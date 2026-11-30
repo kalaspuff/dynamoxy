@@ -22,7 +22,7 @@ import base64
 import contextlib
 import copy
 import json
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
 
 from dynamoxy import _core
 from dynamoxy.errors import DynamoxyError
@@ -108,6 +108,7 @@ class _Reader[T]:
         consistent: bool = False,
         hydrate: Callable[[list[dict[str, Any]], bool], Awaitable[Sequence[dict[str, Any] | None]]] | None = None,
         decode_page: Callable[[list[dict[str, Any]]], list[T]] | None = None,
+        decode_partial: Callable[[frozenset[str]], Callable[[dict[str, Any]], T]] | None = None,
         key_names: KeyNames | None = None,
         auto_filter: Condition | None = None,
         auto_sort: Condition | None = None,
@@ -122,6 +123,9 @@ class _Reader[T]:
         self._table = table
         self._decode = decode
         self._decode_page = decode_page
+        # A decoder of partial instances for the attributes a projection reads (model reads).
+        self._decode_partial = decode_partial
+        self._as_model = False  # project(..., as_model=True)
         self._model = model
         self._index = index
         self._global_index = global_index
@@ -298,15 +302,27 @@ class _Reader[T]:
         start = decode_cursor(cursor) if isinstance(cursor, str) else cursor
         return self._replace(start=start)
 
-    def _with_projection(self, *paths: Path[Any] | str) -> _Reader[dict[str, Any]]:
+    def _with_projection(self, *paths: Path[Any] | str, as_model: bool = False) -> _Reader[Any]:
         if not paths:
             raise ValueError("project() needs at least one attribute")
         projected = tuple(path_of(path) for path in paths)
-        # A hydrate() before or after projects the full items.
-        reader = self._replace(projection=projected, decode_page=None)
         requested = frozenset(str(path.elements[0]) for path in projected)
+        if as_model:
+            if self._decode_partial is None:
+                raise TypeError("project(..., as_model=True) needs a model read (repository.query / repository.scan)")
+            nested = [str(path) for path in projected if len(path.elements) > 1]
+            if nested:
+                raise ValueError(
+                    f"project(..., as_model=True) reads whole attributes into fields, not paths into them "
+                    f"({', '.join(nested)}): project the attributes, or leave out as_model=True for dicts"
+                )
+            # A hydrate() before or after projects the full items.
+            reader = self._replace(projection=projected, decode_page=None, as_model=True)
+            reader._decode = self._decode_partial(requested)
+            return reader
+        reader = self._replace(projection=projected, decode_page=None, as_model=False)
         reader._decode = _projection_decoder(self._model, requested)  # type: ignore[assignment]
-        return reader  # type: ignore[return-value]
+        return reader
 
     def hydrate(self) -> Self:
         """Fetches full items for index entries that hold only some attributes.
@@ -403,11 +419,12 @@ class _Reader[T]:
         builder = ExpressionBuilder()
         checks = self._item_checks()
         # A projection reads the key attributes too when a limit may cut the page (its cursor),
-        # when items are checked on the client (the sort key prefix that where() replaced) and
-        # for hydration (the table key); the decoder leaves out what was not asked for.
+        # when items are checked on the client (the sort key prefix that where() replaced), for
+        # hydration (the table key) and for partial instances (their keys); the decoder of dicts
+        # leaves out what was not asked for.
         names = (
             await self._resolve_key_names()
-            if self._projection and (self._limit is not None or checks or self._hydrate)
+            if self._projection and (self._limit is not None or checks or self._hydrate or self._as_model)
             else None
         )
         params = self._params(builder, start, limit, names)
@@ -809,9 +826,28 @@ class Query[T](_Reader[T]):
             )
         return self._replace(where=checked[0])
 
-    def project(self, *paths: Path[Any] | str) -> Query[dict[str, Any]]:
-        """Returns only these attributes, as dicts (by field name for model queries)."""
-        return self._with_projection(*paths)  # type: ignore[return-value]
+    @overload
+    def project(self, *paths: Path[Any] | str, as_model: Literal[False] = False) -> Query[dict[str, Any]]: ...
+    @overload
+    def project(self, *paths: Path[Any] | str, as_model: Literal[True]) -> Query[T]: ...
+    def project(self, *paths: Path[Any] | str, as_model: bool = False) -> Query[Any]:
+        """Returns only these attributes: as dicts (by field name for model queries), or as partial instances.
+
+        With ``as_model=True`` (model queries), each item is an instance of the model that holds
+        the attributes read (and the keys, always read), so its properties and methods work:
+        the fields left out take what a missing attribute reads as (``None``, an empty set,
+        their default), and required ones stay unset (reading them raises ``AttributeError``).
+        Such an instance is bound but not loaded: ``update()``, ``delete()`` and ``refresh()``
+        work by the key it was read with (``update()`` and ``refresh()`` leave it complete),
+        while ``create()``, ``put()``, ``save()``, upserts and ``copy()`` refuse it, since they
+        would store defaults for the fields it did not read. ``after_load`` hooks do not run for
+        it.
+
+        Raises:
+            ValueError: ``as_model=True`` with a path into an attribute (``Order.lines[0]``).
+            TypeError: ``as_model=True`` on a read that is not of a model (``client.table(...)``).
+        """
+        return self._with_projection(*paths, as_model=as_model)  # type: ignore[return-value]
 
     def _params(
         self,
@@ -843,9 +879,21 @@ class Scan[T](_Reader[T]):
             raise ValueError(f"segment index must be in [0, {total}), got {index}")
         return self._replace(segment=(index, total), segments=None)
 
-    def project(self, *paths: Path[Any] | str) -> Scan[dict[str, Any]]:
-        """Returns only these attributes, as dicts (by field name for model scans)."""
-        return self._with_projection(*paths)  # type: ignore[return-value]
+    @overload
+    def project(self, *paths: Path[Any] | str, as_model: Literal[False] = False) -> Scan[dict[str, Any]]: ...
+    @overload
+    def project(self, *paths: Path[Any] | str, as_model: Literal[True]) -> Scan[T]: ...
+    def project(self, *paths: Path[Any] | str, as_model: bool = False) -> Scan[Any]:
+        """Returns only these attributes: as dicts (by field name for model scans), or as partial instances.
+
+        ``as_model=True`` works as for queries (see :meth:`Query.project`): instances that hold
+        the attributes read, for aggregations over many items that need the model's properties.
+
+        Raises:
+            ValueError: ``as_model=True`` with a path into an attribute.
+            TypeError: ``as_model=True`` on a read that is not of a model.
+        """
+        return self._with_projection(*paths, as_model=as_model)  # type: ignore[return-value]
 
 
 def _projection_decoder(model: type | None, requested: frozenset[str]) -> Callable[[dict[str, Any]], dict[str, Any]]:

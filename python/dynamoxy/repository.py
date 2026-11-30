@@ -48,7 +48,7 @@ import typing
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from dynamoxy import _core
 from dynamoxy._utils import MISSING, stored_identity
@@ -81,10 +81,10 @@ from dynamoxy.errors import (
 from dynamoxy.events import EventKind
 from dynamoxy.expressions import Condition, ExpressionBuilder, F, UpdateAction, Value, and_, as_condition, or_
 from dynamoxy.query import Query, Scan
-from dynamoxy.schema import WRITE_ID_ATTRIBUTE, FieldSpec, IndexSpec, ModelSchema, schema_of
+from dynamoxy.schema import WRITE_ID_ATTRIBUTE, FieldSpec, IndexSpec, ModelSchema, _KnownValues, schema_of
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from dynamoxy.client import Client
     from dynamoxy.schema import GlobalIndex, HookPoint, LocalIndex
@@ -426,6 +426,9 @@ class Repository[M]:
 
     def _target_key(self, target: Any) -> dict[str, Any]:
         if self._own(target) is not None:
+            state = self.schema.state(target)
+            if state is not None and state.partial:
+                return dict(state.partial)  # read by a projection: the key as stored
             key = self.schema.key_of(target)
             stored = self._stored(target)
             return self._check_key_unchanged(stored, key) if stored is not None else key
@@ -527,7 +530,7 @@ class Repository[M]:
         # A loaded instance reloads the item it was loaded from, also when a key field changed.
         self._own(instance)
         stored = self._stored(instance)
-        key = self.schema.key_values(stored) if stored is not None else self.schema.key_of(instance)
+        key = self.schema.key_values(stored) if stored is not None else self._target_key(instance)
         item = await self._get_raw(key, consistent=consistent)
         if item is None:
             raise ItemNotFoundError(
@@ -573,6 +576,12 @@ class Repository[M]:
         if state is not None:
             state.stored = dict(item)
             state.repository = self
+            state.partial = None
+
+    def _partial_decoder(self, read: frozenset[str]) -> Callable[[dict[str, Any]], M]:
+        """How ``project(..., as_model=True)`` decodes items: partial instances bound to this repository."""
+        decode_partial = self.schema.decode_partial
+        return lambda item: decode_partial(item, read, self)
 
     def query(
         self,
@@ -668,6 +677,7 @@ class Repository[M]:
             consistent=consistent,
             hydrate=self._hydrate,
             decode_page=self._load_page,
+            decode_partial=self._partial_decoder,
             auto_sort=automatic,
             explicit_sort=explicit,
             **self._reader_options(spec, query=True),
@@ -781,6 +791,7 @@ class Repository[M]:
             consistent=consistent,
             hydrate=self._hydrate,
             decode_page=self._load_page,
+            decode_partial=self._partial_decoder,
             **self._reader_options(spec, query=False),
         )
 
@@ -842,6 +853,7 @@ class Repository[M]:
         schema = self.schema
         if self._own(instance) is None:
             raise TypeError(f"expected a {self.model_class.__name__}, got {type(instance).__name__}")
+        self._refuse_partial(instance, f"{mode}()")
         schema.validate(instance)
         values = schema.values(instance)
         changes: dict[str, Any] = {}
@@ -879,6 +891,20 @@ class Repository[M]:
         if standalone and schema.write_ids:  # replaces the id of the write that stored the loaded item
             item[WRITE_ID_ATTRIBUTE] = new_write_id()
         return item, changes, expected
+
+    def _refuse_partial(self, instance: M, operation: str) -> None:
+        """Refuses a write of the whole item from an instance that holds only the fields a projection read.
+
+        Raises:
+            ValueError: The instance is partial (``project(..., as_model=True)``).
+        """
+        state = self.schema.state(instance) if isinstance(instance, self.model_class) else None
+        if state is not None and state.partial:
+            raise ValueError(
+                f"{self.model_class.__name__}.{operation}: this instance holds only the fields a projection read "
+                "(project(..., as_model=True)), and writing it would store defaults for the others: change it "
+                "with update(...), or read the whole item (refresh()) first"
+            )
 
     def _with_undeclared(self, stored: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
         """``item`` with the attributes of the ``stored`` item (same key) that no field declares.
@@ -1031,6 +1057,7 @@ class Repository[M]:
         hooks = self.client.hooks
         fresh = prepared is not None
         if prepared is None:
+            self._refuse_partial(instance, f"{mode}()")  # before any hook
             if hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context(mode))
             prepared = self._prepare(instance, mode, standalone=standalone, version_seed=version_seed)
@@ -1123,6 +1150,8 @@ class Repository[M]:
             ItemAlreadyExistsError: An item with the same key exists.
             UniqueConstraintError: A unique value is taken.
             ValidationError: The instance is invalid.
+            ValueError: ``item`` is an instance that holds only the fields a projection read
+                (``project(..., as_model=True)``), which writing the whole item would replace with defaults.
         """
         return await self._write(item, "create", condition)
 
@@ -1133,6 +1162,8 @@ class Repository[M]:
             ConditionalCheckFailedError: ``condition`` did not hold.
             UniqueConstraintError: A unique value is taken.
             ValueError: The instance was loaded and its key or an immutable field changed since.
+            ValueError: ``item`` is an instance that holds only the fields a projection read
+                (``project(..., as_model=True)``), which writing the whole item would replace with defaults.
         """
         return await self._write(item, "put", condition)
 
@@ -1144,6 +1175,8 @@ class Repository[M]:
                 new instance, the key exists).
             ConditionalCheckFailedError: ``condition`` did not hold.
             ValueError: The instance was loaded and its key or an immutable field changed since.
+            ValueError: ``item`` is an instance that holds only the fields a projection read
+                (``project(..., as_model=True)``), which writing the whole item would replace with defaults.
         """
         return await self._write(item, "save", condition)
 
@@ -1167,11 +1200,17 @@ class Repository[M]:
         actions_list = list(actions)
         if not actions_list:
             raise ValueError("update() needs at least one action, e.g. User.visits.add(1)")
+        state = schema.state(instance) if instance is not None else None
+        if upsert and state is not None and state.partial:  # before any hook
+            raise ValueError(
+                f"{self.model_class.__name__}.update(upsert=True): this instance holds only the fields a projection "
+                "read (project(..., as_model=True)), and an upsert that creates the item would store made-up "
+                "values of the others: update it without upsert=, or read the whole item (refresh()) first"
+            )
         hooks = self.client.hooks
         if not fresh and instance is not None and hooks.has("before_update", type(instance)):
             await hooks.run("before_update", instance, self._context("update"))
         key = self._target_key(target)
-        state = schema.state(instance) if instance is not None else None
         touched: dict[str, FieldSpec] = {}
         literals: dict[str, Any] = {}
         removed: set[str] = set()  # fields whose attribute the update removes (their literal reads back)
@@ -1607,18 +1646,18 @@ class Repository[M]:
         applied, so nothing here raises: when the item cannot be read (or is gone), the instance
         forgets its stored copy, as if it had not been loaded, and ``None`` is returned.
         """
-        try:
-            return self._updated_locally(stored, instance, actions, rendered)
-        except DynamoxyError:
-            pass
+        state = self.schema.state(instance)
+        if state is None or not state.partial:  # a partial instance's values are not the item's
+            try:
+                return self._updated_locally(stored, instance, actions, rendered)
+            except DynamoxyError:
+                pass
         try:
             current = await self._get_raw(key)
         except Exception:  # noqa: BLE001 - the commit succeeded: the refresh may not fail it
             current = None
-        if current is None:
-            state = self.schema.state(instance)
-            if state is not None:
-                state.stored = None
+        if current is None and state is not None:
+            state.stored = None
         return current
 
     def _evaluate(
@@ -1674,6 +1713,8 @@ class Repository[M]:
                 key template uses), a unique attribute is set with something other than a plain
                 value, an upsert leaves a required field without a value, or the instance was
                 loaded and its key changed since.
+            ValueError: ``upsert=True`` with an instance that holds only the fields a projection read
+                (``project(..., as_model=True)``), whose creation would store made-up values.
         """
         write = await self._plan_update(target, actions, condition, upsert, standalone=True)
         try:
@@ -2123,6 +2164,8 @@ class Repository[M]:
             ValueError: A loaded instance's key or immutable value changed.
             UnprocessedItemsError: Some writes were not made: still unprocessed after every retry
                 round, or their request failed (``.error``).
+            ValueError: One of ``items`` holds only the fields a projection read
+                (``project(..., as_model=True)``), which writing the whole item would replace with defaults.
         """
         if self.schema.unique_fields:
             raise TypeError(
@@ -2133,6 +2176,9 @@ class Repository[M]:
         prepared: dict[Any, tuple[M, dict[str, Any], dict[str, Any]]] = {}
         hooks = self.client.hooks
         key_identity = self.schema._key_identity
+        items = list(items)
+        for instance in items:  # before any hook runs
+            self._refuse_partial(instance, "batch_put()")
         for instance in items:
             if hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context("batch_put"))
@@ -2239,30 +2285,6 @@ class Repository[M]:
 #: application's own functions) may give another value for each read of the item.
 #: Compared by identity: a factory may be a callable object that cannot be hashed.
 _EMPTY_FACTORIES: tuple[Any, ...] = (list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal)
-
-
-class _KnownValues(dict[str, Any]):
-    """The values an upsert knows an item holds, for a default factory that takes values.
-
-    Reading another field of the model raises ``KeyError``, also with ``get()`` and ``in``: the
-    factory's value would not be the one the item's reads compute.
-    """
-
-    def __init__(self, values: Mapping[str, Any], fields: Mapping[str, Any]) -> None:
-        super().__init__(values)
-        self._unknown = frozenset(fields) - self.keys()
-
-    @override
-    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
-        if key in self._unknown:
-            raise KeyError(key)
-        return super().get(key, default)
-
-    @override
-    def __contains__(self, key: object) -> bool:
-        if key in self._unknown:
-            raise KeyError(key)
-        return super().__contains__(key)
 
 
 def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> bool:

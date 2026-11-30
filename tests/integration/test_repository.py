@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import enum
 import uuid
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Annotated, Any, ClassVar, Literal
 
 import pydantic
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, F, GlobalIndex, Model, Projection, field, partition_key, sort_key, updated_at, version
+from dynamoxy import Attr, F, GlobalIndex, Model, Projection, attr, field, partition_key, sort_key, updated_at, version
 from dynamoxy.schema import schema_of
 from tests.conftest import ClientFactory
 from tests.helpers import at, record_consistent_reads, wait_for
-from tests.models import Article, Customer, Event, Order, OrderStatus, Player, Status, User
+from tests.models import Account, Article, Customer, Event, Order, OrderStatus, Player, Status, User
 
 
 class Ticket(Model, table="tickets"):
@@ -557,6 +559,167 @@ async def test_projection_returns_dicts(events: dynamoxy.Repository[Event]) -> N
     await events.put(Event(stream="p", seq=1, kind="k", payload={"x": 1, "y": 2}))
     rows = await events.query(stream="p").project(Event.kind, F("payload")["x"]).all()
     assert rows == [{"kind": "k", "payload": {"x": 1}}]
+
+
+class Sale(Model, table="sales"):
+    """A wide model read in part: aggregations need a few attributes and the model's properties."""
+
+    store: Attr[str] = partition_key()
+    sale_id: Attr[str] = sort_key()
+    region: Attr[str] = field(default="eu")
+    amount: Attr[Decimal] = field(default=Decimal(0))
+    vat: Attr[Decimal] = field(default=Decimal("0.25"))
+    customer: Attr[str]
+    receipt: Attr[str | None] = field(default=None, unique=True)
+    lines: Attr[list[str]] = field(default_factory=list)
+    version: Attr[str] = version()
+
+    by_region = GlobalIndex(partition_key=region, sort_key=sale_id, projection=Projection.include(amount))
+
+    @property
+    def gross(self) -> Decimal:
+        return self.amount * (1 + self.vat)
+
+
+async def test_projections_read_partial_instances(client: dynamoxy.Client) -> None:
+    await client.create_tables(Sale)
+    sales = client.model(Sale)
+    for index in range(6):
+        await sales.create(
+            Sale(store="s1", sale_id=f"{index}", amount=Decimal(index), vat=Decimal("0.1"), customer=f"c{index}")
+        )
+    await sales.update(Sale.key("s1", "0"), Sale.receipt.set("r0"), Sale.lines.set(["a"]))
+    partial = await sales.query(store="s1").project(Sale.amount, Sale.vat, as_model=True).all()
+    assert [sale.gross for sale in partial] == [Decimal(index) * Decimal("1.1") for index in range(6)]
+    first = partial[0]
+    assert (first.store, first.sale_id, first.region, first.receipt, first.lines) == ("s1", "0", "eu", None, [])
+    assert not first.is_loaded, "not read whole: unread fields read as defaults or not at all"
+    with pytest.raises(AttributeError, match=r"Sale\.customer was not read: the instance holds only the fields"):
+        _ = first.customer
+    for write in (sales.save, sales.put, sales.create):
+        with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
+            await write(first)
+    with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
+        await client.transaction().save(first).commit()
+    # Updates and deletes plan as by key: unique guards and versions as stored.
+    await first.update(Sale.receipt.set("r1"))
+    assert (first.customer, first.receipt, first.lines, first.is_loaded) == ("c0", "r1", ["a"], True), "refreshed"
+    assert (await sales.verify_unique()).ok, "the guard of r0 went with it"
+    scanned = await sales.scan().limit(4).project(Sale.amount, as_model=True).all()
+    assert len(scanned) == 4
+    last = scanned[-1]
+    await last.refresh()
+    assert last.customer.startswith("c")
+    by_index = await sales.query(index=Sale.by_region, region="eu").project(Sale.amount, as_model=True).all()
+    assert sorted(sale.amount for sale in by_index) == [Decimal(index) for index in range(6)], "an INCLUDE index"
+    gone = (await sales.query(store="s1", sale_id="5").project(Sale.amount, as_model=True).all())[0]
+    await gone.delete()
+    assert await sales.get("s1", "5") is None
+    with pytest.raises(ValueError, match=r"reads whole attributes into fields, not paths into them"):
+        sales.query(store="s1").project(Sale.lines[0], as_model=True)
+    with pytest.raises(TypeError, match=r"needs a model read"):
+        client.table("sales").scan().project("amount", as_model=True)
+
+
+async def test_partial_instances_write_only_what_they_know(client: dynamoxy.Client) -> None:
+    await client.create_tables(Sale, Customer, Order)
+    sales = client.model(Sale)
+    await sales.create(Sale(store="s1", sale_id="1", amount=Decimal(1), customer="ada", lines=["a"]))
+    # A transaction's update refreshes the instance from the item as stored, not from made-up values.
+    [sale] = await sales.query(store="s1").project(Sale.amount, as_model=True).all()
+    await client.transaction().update(sale, Sale.amount.set(Decimal(2))).commit()
+    assert (sale.amount, sale.customer, sale.lines, sale.is_loaded) == (Decimal(2), "ada", ["a"], True)
+    [sale] = await sales.query(store="s1").project(Sale.amount, as_model=True).all()
+    with pytest.raises(ValueError, match=r"copy\(\): this instance holds only the fields a projection read"):
+        sale.copy(sale_id="2")
+    with pytest.raises(ValueError, match=r"update\(upsert=True\): this instance holds only the fields"):
+        await sales.update(sale, Sale.amount.set(Decimal(3)), upsert=True)
+    await sale.delete()
+    with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
+        await sales.create(sale), "still partial after a delete: creating it would store made-up values"
+    # Templated keys: the instance addresses its item by the key as read.
+    orders = client.model(Order)
+    await orders.create(
+        Order(customer_id="c1", order_id="o1", placed_at=datetime(2026, 1, 1, tzinfo=UTC), total=Decimal(5))
+    )
+    [order] = await orders.query(customer_id="c1").project(Order.total, as_model=True).all()
+    with pytest.raises(AttributeError, match="was not read"):
+        _ = order.customer_id  # a field the key template uses, not read
+    assert order.primary_key() == {"pk": "CUSTOMER#c1", "sk": "ORDER#o1"}
+    await order.update(Order.total.set(Decimal(6)))
+    assert (order.customer_id, order.total) == ("c1", Decimal(6)), "refreshed whole"
+    [order] = await orders.query(customer_id="c1").project(Order.total, as_model=True).all()
+    await order.refresh()
+    assert order.order_id == "o1"
+    [order] = await orders.query(customer_id="c1").project(Order.total, as_model=True).all()
+    await order.delete()
+    assert await orders.get(customer_id="c1", order_id="o1") is None
+
+
+class Hooked(Model, table="hooked"):
+    """Hooks that read a field projections may leave out."""
+
+    hooked_id: Attr[str] = partition_key()
+    title: Attr[str]
+    amount: Attr[int] = field(default=0)
+    saved: ClassVar[list[str]] = []
+
+    @dynamoxy.before_save
+    def _record(self) -> None:
+        Hooked.saved.append(self.title.lower())
+
+    @dynamoxy.before_update
+    def _record_update(self) -> None:
+        Hooked.saved.append(self.title.lower())
+
+
+async def test_whole_item_writes_refuse_partial_instances_before_their_hooks(client: dynamoxy.Client) -> None:
+    await client.create_tables(Hooked)
+    hooked = client.model(Hooked)
+    await hooked.create(Hooked(hooked_id="h", title="T"))
+    Hooked.saved.clear()
+    [partial] = await hooked.scan().project(Hooked.amount, as_model=True).all()
+    for write in (hooked.save, hooked.put, hooked.create):
+        with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
+            await write(partial)
+    with pytest.raises(ValueError, match=r"Hooked\.batch_put\(\): this instance holds only the fields"):
+        await hooked.batch_put([Hooked(hooked_id="other", title="X"), partial])
+    with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
+        await client.transaction().save(partial).commit()
+    with pytest.raises(ValueError, match=r"update\(upsert=True\): this instance holds only the fields"):
+        await hooked.update(partial, Hooked.amount.add(1), upsert=True)
+    assert Hooked.saved == [], "no hook ran for a write that is refused"
+
+
+async def test_batch_writes_refuse_partial_instances(events: dynamoxy.Repository[Event]) -> None:
+    await events.put(Event(stream="p", seq=1, kind="k", payload={"x": 1}))
+    [event] = await events.query(stream="p").project(Event.kind, as_model=True).all()
+    assert (event.kind, event.payload) == ("k", {}), "payload was not read: its default"
+    with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
+        await events.batch_put([event])
+    async with events.client.batch_writer() as writer:
+        with pytest.raises(ValueError, match=r"Event\.put\(\): this instance holds only the fields"):
+            await writer.put(event)  # at once, before validation or hooks
+    assert (await events.get_or_raise("p", 1)).payload == {"x": 1}
+    with pytest.raises(ValueError, match=r"copy\.replace\(\) of a Event: this instance holds only the fields"):
+        event.__replace__(kind="other")
+    assert copy.copy(event).__dict__["__dynamoxy_state__"].partial, "copy.copy() duplicates it, still partial"
+
+
+async def test_projections_read_partial_pydantic_instances(client: dynamoxy.Client) -> None:
+    await client.create_tables(Account)
+    accounts = client.model(Account)
+    await accounts.create(Account(account_id="a1", owner="Ada", handle="ada", balance=Decimal(5)))
+    [account] = await accounts.scan().project(attr(Account.balance), as_model=True).all()
+    assert (account.account_id, account.balance) == ("a1", Decimal(5))
+    with pytest.raises(AttributeError):
+        _ = account.owner  # required and not read: unset, as pydantic's model_construct() leaves it
+    with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
+        await accounts.save(account)
+    with pytest.raises(ValueError, match=r"copy\.replace\(\) of a Account: this instance holds only the fields"):
+        account.__replace__(balance=Decimal(7))
+    await accounts.update(account, attr(Account.balance).set(Decimal(6)))
+    assert (account.owner, account.balance) == ("Ada", Decimal(6))
 
 
 class Blob(Model, table="blobs"):

@@ -50,7 +50,7 @@ from dynamoxy.attributes import (
     Version,
 )
 from dynamoxy.codecs import DateTimeCodec, UseCodec
-from dynamoxy.models import _STATE, _Persistence
+from dynamoxy.models import _STATE, _Persistence, _refuse_partial_copy
 from dynamoxy.schema import (
     LIBRARY_BASES,
     FieldValue,
@@ -125,6 +125,22 @@ class PydanticAdapter:
             raise _without_inputs(error) from None
         if self._tracks_state:
             instance.__dict__[_STATE] = ModelState(stored, repository)
+        return instance
+
+    def load_partial(self, values: dict[str, Any], state: ModelState, unset: list[str]) -> Any:
+        """An instance of the fields a projection read, built as ``model_construct()`` builds one.
+
+        Fields left out get their defaults, and required ones stay unset; the values are decoded
+        stored values, which are not validated again. The fields of ``unset`` stay unset too: their
+        default factories take other values, which ``model_construct()`` would call with the values
+        read so far (or the defaults of fields the projection left out).
+        """
+        instance = self.model.model_construct(**values, **dict.fromkeys(unset))
+        for name in unset:
+            instance.__dict__.pop(name, None)
+            instance.__pydantic_fields_set__.discard(name)
+        if self._tracks_state:
+            instance.__dict__[_STATE] = state
         return instance
 
     def state(self, instance: Any) -> ModelState | None:
@@ -517,10 +533,13 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         Raises:
             TypeError: ``changes`` names something that is not a field, or a derived (templated)
                 field.
+            ValueError: The instance holds only the fields a projection read
+                (``project(..., as_model=True)``), which validating the result would need.
             pydantic.ValidationError: The changed instance is invalid.
         """
         model = type(self)
         schema = schema_of(model)
+        _refuse_partial_copy(self)
         unknown = [name for name in changes if name not in schema.fields]
         if unknown:
             raise TypeError(

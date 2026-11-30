@@ -222,6 +222,18 @@ class NativeAdapter:
         else:
             state.stored = stored
             state.repository = repository
+            state.partial = None
+
+    def load_partial(self, values: dict[str, Any], state: ModelState, unset: list[str]) -> Any:
+        """An instance of the fields a projection read (``values``), with ``state`` as its state.
+
+        ``unset`` names fields left out of ``values`` on purpose (they stay unset here anyway).
+        """
+        del unset
+        instance = object.__new__(self.model)
+        values[_STATE] = state
+        instance.__dict__.update(values)
+        return instance
 
     def state(self, instance: Any) -> ModelState | None:
         state = instance.__dict__.get(_STATE)
@@ -420,12 +432,20 @@ class Document:
 
         Raises:
             TypeError: ``changes`` names something that is not a field.
+            ValueError: The instance holds only the fields a projection read.
             ValidationError: A changed value is invalid.
         """
         schema = schema_of(type(self))
         unknown = [name for name in changes if name not in schema.fields]
         if unknown:
             raise TypeError(f"{type(self).__name__}.copy() got unexpected field(s) {', '.join(map(repr, unknown))}")
+        state = self.__dict__.get(_STATE)
+        if state is not None and state.partial:
+            raise ValueError(
+                f"{type(self).__name__}.copy(): this instance holds only the fields a projection read "
+                "(project(..., as_model=True)), so a copy would hold made-up values of the others: refresh() it "
+                "first"
+            )
         clone = object.__new__(type(self))
         memo: dict[int, Any] = {id(self): clone}
         clone.__dict__.update({name: _deep(value, memo) for name, value in self.__dict__.items() if name != _STATE})
@@ -472,9 +492,12 @@ class Document:
         Raises:
             TypeError: ``changes`` names something that is not a field, or a derived (templated)
                 field.
+            ValueError: The instance holds only the fields a projection read
+                (``project(..., as_model=True)``), which validating the result would need.
             ValidationError: Changed values are invalid (``.errors`` lists every problem), or a
                 model validator refuses the result.
         """
+        _refuse_partial_copy(self)
         clone = _copy.copy(self)
         clone.__dict__.update(_replacements(self, changes))
         for check in schema_of(type(self)).validators:
@@ -492,6 +515,23 @@ def _deep(value: Any, memo: dict[int, Any]) -> Any:
     if value.__class__ in _SHARED_DEFAULTS or isinstance(value, enum.Enum):
         return value
     return _copy.deepcopy(value, memo)
+
+
+def _refuse_partial_copy(instance: Any) -> None:
+    """Refuses ``copy.replace()`` of an instance that holds only the fields a projection read.
+
+    Its model validators (pydantic's validation too) would need the fields it did not read.
+
+    Raises:
+        ValueError: The instance is partial.
+    """
+    state = instance.__dict__.get(_STATE)
+    if state is not None and state.partial:
+        raise ValueError(
+            f"copy.replace() of a {type(instance).__name__}: this instance holds only the fields a projection read "
+            "(project(..., as_model=True)), and validating a changed instance needs the others: refresh() it "
+            "first, or assign the fields (or update() it) instead"
+        )
 
 
 def _replacements(instance: Any, changes: Mapping[str, Any]) -> dict[str, Any]:

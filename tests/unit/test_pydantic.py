@@ -68,6 +68,21 @@ def test_replace_validates_changes_and_keeps_the_stored_item() -> None:
         profile.__replace__(status_key="x")
 
 
+class Thing(dynamoxy.PydanticModel, table="things-partial"):
+    thing_id: Annotated[str, dynamoxy.PartitionKey()]
+    title: str
+    count: int = 0
+    slug: str = pydantic.Field(default_factory=lambda data: data["title"].lower())
+
+
+def test_partial_pydantic_instances_leave_defaults_that_need_unread_fields_unset() -> None:
+    thing = schema_of(Thing).decode_partial({"thing_id": "t", "count": 2}, frozenset({"count"}))
+    assert (thing.thing_id, thing.count) == ("t", 2), "the read works: model_construct() calls no such factory"
+    with pytest.raises(AttributeError):
+        _ = thing.slug
+    assert "slug" not in thing.model_fields_set
+
+
 class Booking(dynamoxy.PydanticModel, table="bookings"):
     booking_id: Annotated[str, dynamoxy.PartitionKey()]
     start: int = 0

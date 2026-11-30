@@ -159,12 +159,43 @@ await orders.query(customer_id="c1").project(Order.order_id, Order.status).all()
 Global secondary indexes are eventually consistent and cannot be read with `consistent=True`
 (see [Consistency](#consistency)).
 
+### Partial instances
+
+`.project(..., as_model=True)` returns instances of the model that hold the attributes read,
+plus the key attributes, which are always read, instead of dicts. An aggregation over many items
+then reads only what it needs and keeps the model's properties and methods:
+
+```python
+sales = await client.model(Sale).scan().segments(8).project(Sale.amount, Sale.vat, as_model=True).all()
+total = sum(sale.gross for sale in sales)  # a property of Sale
+```
+
+The fields left out take what a missing attribute reads as (`None`, an empty set, their
+default), and required ones stay unset: reading one raises `AttributeError` with a message that
+says it was not read (pydantic's `model_construct()` builds such instances of pydantic models).
+A default whose factory takes the other values (`default_factory=lambda values: ...`) is computed
+only from the values the projection read, for a field it read; it stays unset otherwise, since
+the defaults of fields left out are not the stored values.
+A partial instance is bound to its repository but not loaded, and keeps the key of its item as
+read. `update()`, `delete()` and `refresh()` work on it by that key (unique guards and derived
+attributes are read from the stored item, and the version is checked when it was read);
+`update()` and `refresh()` leave it complete, with the item as stored, also in transactions,
+while after `delete()` it stays partial. `create()`, `put()`, `save()`, upserts, batch writes,
+transaction writes (`batch_writer().put()` at once), `copy()` and `copy.replace()` of it raise
+`ValueError`, since they would store (or copy and validate) made-up values of the fields it did
+not read; `copy.copy()` duplicates it, still partial. `after_load` hooks do not run for partial
+instances, and
+`as_model=True` takes whole attributes (`Sale.amount`, not `Sale.lines[0]`). It also reads the
+entries of a `KEYS_ONLY` or `INCLUDE` global index as instances, from the attributes the index
+holds.
+
 Entries of an index with a `KEYS_ONLY` or `INCLUDE` projection hold only some attributes:
 
 - Model reads of such a *global* index raise `ValueError` before any request, unless they add
   `.hydrate()` (the full items, with `BatchGetItem`) or `.project(...)` (dicts of the attributes
-  the index holds): an instance made from an entry would show defaults instead of the stored
-  values, and writing it would store them. `count()` and `exists()` need neither.
+  the index holds, or [partial instances](#partial-instances) with `as_model=True`): a complete
+  instance made from an entry would show defaults instead of the stored values, and writing it
+  would store them. `count()` and `exists()` need neither.
 - Model reads of such a *local* index ask DynamoDB for every attribute (`Select=ALL_ATTRIBUTES`),
   and its `.project(...)` may name attributes the index does not hold: DynamoDB reads the rest
   from the table, at the cost of a read of each item besides the index entries (a 1 MB page

@@ -543,6 +543,51 @@ def test_validators_and_hooks_are_collected() -> None:
     assert [hook.__name__ for hook in schema.hooks["before_save"]] == ["normalize"]
 
 
+class Paged(Model, table="paged"):
+    paged_id: Attr[str] = partition_key()
+    pages: Attr[int] = field(default=1)
+    need: Attr[str]
+    doubled: Attr[int] = field(default_factory=lambda values: values["pages"] * 2)
+    shout: Attr[str] = field(default_factory=lambda values: values["need"].upper())
+    quad: Attr[int] = field(default_factory=lambda values: values["doubled"] * 2)
+
+
+def test_partial_instances_compute_defaults_from_the_values_they_read() -> None:
+    schema = schema_of(Session)
+    item = {"session_id": "s1", "starts_at": "2026-01-01T00:00:00.000000+00:00"}
+    read_label = schema.decode_partial(item, frozenset({"starts_at", "label"}))
+    assert read_label.label == "session s1", "read and missing: computed from what was read"
+    not_read = schema.decode_partial(item, frozenset({"starts_at"}))
+    with pytest.raises(AttributeError, match=r"Session\.label was not read"):
+        _ = not_read.label  # its factory may read fields that were not read
+    # A factory never sees the made-up values of fields left out: pages (default 1, stored 3) and
+    # need (required) were not read, so neither doubled nor shout is computed, and the read works.
+    paged = schema_of(Paged).decode_partial({"paged_id": "p"}, frozenset({"doubled", "shout"}))
+    for name in ("doubled", "shout"):
+        with pytest.raises(AttributeError, match=rf"Paged\.{name} was not read"):
+            getattr(paged, name)
+    whole = schema_of(Paged).decode_partial({"paged_id": "p", "pages": 3}, frozenset({"pages", "doubled", "quad"}))
+    assert (whole.doubled, whole.quad) == (6, 12), "from the value read, and a default computed from it"
+
+
+def test_partial_instances_survive_copies_and_pickles() -> None:
+    import pickle
+
+    schema = schema_of(User)
+    partial = schema.decode_partial({"user_id": "u1", "visits": 3}, frozenset({"visits"}))
+    assert (partial.user_id, partial.visits, partial.tags) == ("u1", 3, set())
+    for duplicate in (copy.copy(partial), copy.deepcopy(partial), pickle.loads(pickle.dumps(partial))):
+        state = duplicate.__dict__["__dynamoxy_state__"]
+        assert state.partial
+        assert not state.loaded
+    with pytest.raises(
+        dynamoxy.ItemDecodeError, match=r"from a projection of a stored item \(see \.key\): visits: cannot"
+    ):
+        schema.decode_partial({"user_id": "u1", "visits": "many"}, frozenset({"visits"}))
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"name: the stored item has no 'name' attribute"):
+        schema.decode_partial({"user_id": "u1"}, frozenset({"name"}))  # read, and required
+
+
 class Session(Model, table="sessions"):
     """Defaults computed from the fields declared before them."""
 

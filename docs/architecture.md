@@ -117,6 +117,10 @@ dataclass's `__init__`) that reads an item's field values in one pass, starting 
 the defaults instances can share, so that a sparse item (a projection) costs little per missing
 attribute; an item it cannot decode goes through `_decoded_values`, which reports every problem,
 so both give the same values and errors.
+A projection read with `as_model=True` decodes partial instances (`decode_partial`): bound, not
+loaded, with the key of their item as read in `ModelState.partial`, so that writes of the whole
+item, upserts and `copy()` refuse them and updates and deletes plan by that key; a write that
+returns the item, or `refresh()`, makes them complete (a transaction reads the item for it).
 Transactions and batch writers write an instance through its repository when it belongs to
 their client. Model classes hold no client; instances nobody read or wrote are unbound, and
 pickles drop the repository.
