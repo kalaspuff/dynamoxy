@@ -358,6 +358,46 @@ async def test_templates_render_the_stored_form(client: dynamoxy.Client) -> None
     assert [item.sk for item in await prices.query(sku="a").all()] == ["PRICE#1.5#2025-12-31"], "the same item"
 
 
+class BlankAsMissing(dynamoxy.codecs.StrCodec):
+    """Stores ``""`` as no attribute: DynamoDB refuses an empty string as an index key value."""
+
+    def encode(self, value: str) -> str | None:
+        return value or None
+
+
+class Ticket(Model, table="tickets"):
+    """A sparse index keyed on a derived attribute whose input may be stored as no attribute."""
+
+    ticket_id: Attr[str] = partition_key()
+    status: Attr[str]
+    assignee: Attr[str] = field(default="", codec=BlankAsMissing())
+    assignee_status: Attr[str] = field(template="{assignee}#{status}")
+
+    by_assignee = GlobalIndex(partition_key=assignee_status)
+
+
+async def test_templates_store_no_attribute_from_inputs_stored_as_none(client: dynamoxy.Client) -> None:
+    await client.create_tables(Ticket)
+    tickets = client.model(Ticket)
+    unassigned = await tickets.put(Ticket(ticket_id="t1", status="open"))
+    assert unassigned.assignee_status is None
+    assert await tickets.table.get({"ticket_id": "t1"}) == {
+        "ticket_id": "t1",
+        "status": "open",
+        "_wid": unassigned.__dict__["__dynamoxy_state__"].stored["_wid"],
+    }, "neither 'assignee' nor 'None#open'"
+    await tickets.put(Ticket(ticket_id="t2", status="open", assignee="ada"))
+    assert [ticket.ticket_id for ticket in await tickets.scan(index=Ticket.by_assignee).all()] == ["t2"]
+    # Updates of the other input render the derived attribute from the stored item, without it too.
+    closed = await tickets.update(Ticket.key("t1"), Ticket.status.set("closed"))
+    assert (closed.status, closed.assignee, closed.assignee_status) == ("closed", "", None)
+    assert [ticket.assignee_status for ticket in await tickets.scan(index=Ticket.by_assignee).all()] == ["ada#open"]
+    found = await tickets.query(index=Ticket.by_assignee, assignee="ada", status="open").all()
+    assert [ticket.ticket_id for ticket in found] == ["t2"]
+    with pytest.raises(ValueError, match=r"Ticket\.assignee_status: no item has this key \(assignee stored as no"):
+        tickets.query(index=Ticket.by_assignee, assignee="", status="open")
+
+
 class Offer(Model, table="catalog", entity="Offer"):
     """A key template with a number of a union field."""
 

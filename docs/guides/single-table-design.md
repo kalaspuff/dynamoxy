@@ -79,7 +79,11 @@ them as templated fields and the index on them; query by the template's fields:
 paid = await orders.query(index=Order.by_status, status=OrderStatus.PAID).all()
 ```
 
-Models that should not appear in an index simply have no such fields (sparse index).
+Models that should not appear in an index simply have no such fields (sparse index). An item
+stays out of it too while a field the template uses is `None`, or a value its codec stores as
+no attribute (an empty set, or `""` with a codec that stores it as nothing): the derived
+attribute is then not stored at all, on writes and updates alike, and a query of the index with
+such a value raises `ValueError` before any request, since no item can have that key.
 
 An index with a `KEYS_ONLY` or `INCLUDE` projection of a model with an entity type also holds
 the type attribute when dynamoxy creates it, so that queries can filter on it (DynamoDB refuses
