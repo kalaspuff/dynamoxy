@@ -2,7 +2,8 @@
 
 In single-table design one partition holds items of several entity types (a customer, their
 orders and invoices). A collection reads them in one query and decodes each item into its model
-by the type attribute (``_type``, set by ``entity=``)::
+by the type attribute (``_type``, set by ``entity=``, or the attribute of ``entity=FieldValue``)
+or by the prefix of its sort key (``entity=SortKeyPrefix``)::
 
     customer_view = client.collection(Customer, Order, Invoice)
     for item in await customer_view.query(pk="CUSTOMER#c1").all():
@@ -17,10 +18,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from dynamoxy.expressions import F
+from dynamoxy.expressions import F, or_
 from dynamoxy.query import Query, Scan
 from dynamoxy.repository import index_key_attributes, projects_attribute, projects_every_field
-from dynamoxy.schema import schema_of
+from dynamoxy.schema import model_of_prefix, schema_of
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -47,24 +48,61 @@ class Collection[M]:
         tables = {schema.table for schema in schemas}
         if len(tables) != 1 or None in tables:
             raise TypeError(f"the models of a collection must share one table, got {sorted(map(str, tables))}")
-        attributes = {schema.type_attribute for schema in schemas}
-        if len(attributes) != 1 or None in attributes:
-            raise TypeError("every model of a collection needs entity=... and the same type_attribute")
+        typed = [schema for schema in schemas if schema.type_attribute is not None and schema.entity is not None]
+        prefixed = [schema for schema in schemas if schema.sort_key_prefix is not None]
+        if len(typed) + len(prefixed) != len(schemas):
+            raise TypeError(
+                "every model of a collection needs entity=... (an entity name, dynamoxy.FieldValue(...) or "
+                "dynamoxy.SortKeyPrefix(...)), so that its items can be told apart"
+            )
+        attributes = {schema.type_attribute for schema in typed}
+        if len(attributes) > 1:
+            raise TypeError("the models of a collection with entity names need the same type_attribute")
         self.client = client
         self.models = tuple(models)
-        self.type_attribute: str = next(iter(attributes))  # pyrefly: ignore[bad-assignment]
+        self.type_attribute: str | None = next(iter(attributes)) if attributes else None
         self._repositories: dict[str, Repository[Any]] = {}
+        self._prefixes: dict[str, Repository[Any]] = {}
         for model, schema in zip(models, schemas, strict=True):
-            assert schema.entity is not None
-            self._repositories[schema.entity] = client.model(model)
-        self._first = self._repositories[next(iter(self._repositories))]
+            if schema.sort_key_prefix is not None:
+                if schema.sort_key_prefix in self._prefixes:
+                    raise TypeError(f"two models of the collection have the sort key prefix {schema.sort_key_prefix!r}")
+                self._prefixes[schema.sort_key_prefix] = client.model(model)
+            else:
+                assert schema.entity is not None
+                self._repositories[schema.entity] = client.model(model)
+        sorts = {schema.sort_key.attribute for schema in prefixed if schema.sort_key is not None}
+        if len(sorts) > 1:
+            raise TypeError("the models of a collection with sort key prefixes need the same sort key attribute")
+        self.sort_attribute: str | None = next(iter(sorts)) if sorts else None
+        self._first = next(iter((*self._repositories.values(), *self._prefixes.values())))
         self.table_name = self._first.table_name
 
+    def _repository_of(self, item: dict[str, Any]) -> Repository[Any] | None:
+        """The repository of the model an item belongs to, or ``None``."""
+        if self.type_attribute is not None:
+            entity = item.get(self.type_attribute)
+            if entity is not None:
+                repository = self._repositories.get(str(entity))
+                if repository is not None or not self._prefixes:
+                    return repository
+        if self.sort_attribute is not None:
+            model = model_of_prefix(
+                {prefix: repository.model_class for prefix, repository in self._prefixes.items()},
+                item.get(self.sort_attribute),
+            )
+            if model is not None:
+                return next(repository for repository in self._prefixes.values() if repository.model_class is model)
+        return None
+
+    def _matches(self, item: dict[str, Any]) -> bool:
+        return self._repository_of(item) is not None
+
     def _decode(self, item: dict[str, Any]) -> M:
-        entity = item.get(self.type_attribute)
-        repository = self._repositories.get(str(entity))
+        repository = self._repository_of(item)
         if repository is None:
-            if entity is None:
+            entity = item.get(self.type_attribute) if self.type_attribute is not None else None
+            if entity is None and not self._prefixes and self.type_attribute is not None:
                 raise TypeError(
                     f"an item read through this collection has no {self.type_attribute!r} attribute, so its entity "
                     "is unknown: read the table or an index that holds the type attribute (Projection.all(), or "
@@ -73,13 +111,42 @@ class Collection[M]:
             raise TypeError(f"item of unknown entity {entity!r} in a collection query")  # filtered out; defensive
         return repository._load(item)
 
-    def _type_filter(self, schema: ModelSchema, spec: IndexSpec | None) -> Condition:
-        """The entities of the collection; an index that may not hold the type attribute keeps entries without one."""
-        path = F(self.type_attribute)
-        known = path.is_in(list(self._repositories))
-        if spec is None or projects_attribute(schema, spec, self.type_attribute):
-            return known
-        return path.not_exists() | known
+    def _selection(self, schema: ModelSchema, spec: IndexSpec | None, *, query: bool) -> dict[str, Any]:
+        """How a read keeps to the collection's items: a filter, or checks on the client.
+
+        A filter may not name a key attribute that a query's key condition reads (DynamoDB refuses
+        it): the sort key of the table for prefixes, an index key for a type attribute; such reads,
+        and those that mix entity names with prefixes, check each item on the client.
+        """
+        keys = (
+            {spec.partition_key.attribute, *([spec.sort_key.attribute] if spec.sort_key else ())}
+            if spec is not None
+            else set(schema._key_attributes)
+        )
+        parts: list[Condition] = []
+        filterable = True
+        if self.type_attribute is not None:
+            path = F(self.type_attribute)
+            known = path.is_in(list(self._repositories))
+            if query and self.type_attribute in keys:
+                filterable = False
+            elif spec is None or projects_attribute(schema, spec, self.type_attribute):
+                parts.append(known)
+            else:
+                parts.append(path.not_exists() | known)
+        if self.sort_attribute is not None:
+            if query and self.sort_attribute in keys:
+                filterable = False
+            else:
+                parts.extend(F(self.sort_attribute).begins_with(prefix) for prefix in self._prefixes)
+        if filterable and len(parts) == 1:
+            return {"auto_filter": parts[0]}
+        if filterable and not (self.type_attribute is not None and self._prefixes):
+            return {"auto_filter": or_(*parts)}
+        if filterable:
+            # Items of prefixed models carry no type attribute: either part selects an item.
+            return {"auto_filter": or_(*parts), "checks": (self._matches,)}
+        return {"checks": (self._matches,)}
 
     def query(self, *, index: str | None = None, consistent: bool = False, **key_values: Any) -> Query[M]:
         """Every item of the collection's models in one partition.
@@ -88,7 +155,7 @@ class Collection[M]:
         ``consistent=True`` reads with strong consistency (not on global secondary indexes).
         """
         last_error: Exception | None = None
-        for repository in self._repositories.values():
+        for repository in (*self._repositories.values(), *self._prefixes.values()):
             schema = repository.schema
             spec = schema.indexes.get(index) if index is not None else None
             if index is not None and spec is None:
@@ -114,7 +181,7 @@ class Collection[M]:
                 key_condition=F(partition.attribute) == value,
                 consistent=consistent,
                 key_names=index_key_attributes(schema, spec),
-                auto_filter=self._type_filter(schema, spec),
+                **self._selection(schema, spec, query=True),
                 **self._completeness(spec),
             )
         raise ValueError(f"collection query: cannot build the partition key from {sorted(key_values)}: {last_error}")
@@ -133,7 +200,7 @@ class Collection[M]:
             global_index=spec is not None and spec.kind == "global",
             consistent=consistent,
             key_names=index_key_attributes(schema, spec),
-            auto_filter=self._type_filter(schema, spec),
+            **self._selection(schema, spec, query=False),
             **self._completeness(spec),
         )
 
@@ -144,7 +211,7 @@ class Collection[M]:
         complete = all(
             spec.name not in repository.schema.indexes
             or projects_every_field(repository.schema, repository.schema.indexes[spec.name])
-            for repository in self._repositories.values()
+            for repository in (*self._repositories.values(), *self._prefixes.values())
         )
         if complete:
             return {}
@@ -153,7 +220,7 @@ class Collection[M]:
     def _index_spec(self, index: str | None) -> tuple[ModelSchema, IndexSpec | None]:
         """The declaration of ``index`` by one of the models, and that model's schema."""
         if index is not None:
-            for repository in self._repositories.values():
+            for repository in (*self._repositories.values(), *self._prefixes.values()):
                 spec = repository.schema.indexes.get(index)
                 if spec is not None:
                     return repository.schema, spec

@@ -32,6 +32,43 @@ class Order(Model, table="app", entity="Order"):
 only, and collections use it to decode mixed results. Entity names are part of the stored format:
 renaming one needs a data migration.
 
+### Entities of an existing layout
+
+Tables designed without dynamoxy usually tell their rows apart without a `_type`: by a prefix of
+the sort key (`round#0001`, `message#...`), or by an attribute of their own that is often an
+index key (`record_type = "plan"`). Declare such entities as they are stored, and their items
+need no migration:
+
+```python
+class Round(dynamoxy.Model, table="plans", entity=dynamoxy.SortKeyPrefix("round#")):
+    plan_id: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    number: Attr[int] = field(default=0)
+
+
+class Plan(dynamoxy.Model, table="plans", entity=dynamoxy.FieldValue("record_type", "plan")):
+    plan_id: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    record_type: Attr[str] = field(template="plan")
+    title: Attr[str] = field(default="")
+
+    by_type = dynamoxy.GlobalIndex("by-type", partition_key=record_type, sort_key=sk)
+```
+
+- `SortKeyPrefix(prefix)`: queries of the model add `begins_with` on the sort key to the key
+  condition (a check on the client once `where()` replaces it), scans and other indexes filter on
+  it, and writes and keys whose sort key does not start with the prefix raise `ValueError` before
+  any request, since they would address another entity's item. The sort key must be text.
+- `FieldValue(attribute, value)` works like `type_attribute=attribute, entity=value`: reads filter
+  on it and every write stores it. Unlike a type attribute, it may be a field, so that an index can
+  be declared on it; the field then holds the value: `field(template="plan")`, or
+  `field(default="plan")`. A query of an index keyed on it checks the entity on the client,
+  since DynamoDB refuses a filter on a key attribute of what a query reads.
+- Collections, `from_item()` and `dynamoxy.streams.changes()` tell the items apart the same way:
+  an item whose sort key starts with a model's prefix is that model's (the longest prefix wins),
+  also for a model with a type attribute that the item does not carry, and `from_item()` of another
+  model's item raises `ItemDecodeError` naming it.
+
 A subclass of a model is a model of its own (`class Admin(Member, entity="Admin")`), with its own
 repository: a repository of `Member` raises `TypeError` for an `Admin` instance, which it would
 store as a `Member` without the subclass's fields, and its reads by key of an item whose type

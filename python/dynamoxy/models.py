@@ -72,14 +72,17 @@ from dynamoxy.expressions import Arithmetic, IfNotExists, ListAppend, Path, Upda
 from dynamoxy.schema import (
     _SHARED_DEFAULTS,
     LIBRARY_BASES,
+    FieldValue,
     ModelOptions,
     ModelSchema,
     ModelState,
+    SortKeyPrefix,
     _IndexDeclaration,
     collect_hooks,
     make_field,
-    register_entity,
+    register_model,
     resolve_annotations,
+    resolve_options,
     schema_of,
 )
 
@@ -1135,6 +1138,10 @@ class Model(Document, _Persistence):
             design); the client maps logical names to physical ones (``table_prefix=``).
         entity: The entity name written to the type attribute, so mixed query results can be
             decoded into the right model (default: the class name when ``type_attribute`` is set).
+            For an existing layout without a type attribute, ``dynamoxy.SortKeyPrefix("round#")``
+            tells the model's items apart by the start of their sort key, and
+            ``dynamoxy.FieldValue("record_type", "plan")`` by an attribute of their own, which may
+            be a field (an index key).
         type_attribute: The attribute holding the entity name (``"_type"`` by default when
             several models share a table; ``None`` to not store one).
         abstract: A base class with shared fields, not a table item type itself.
@@ -1161,30 +1168,25 @@ class Model(Document, _Persistence):
         cls,
         *,
         table: str | None = None,
-        entity: str | None = None,
+        entity: str | SortKeyPrefix | FieldValue | None = None,
         type_attribute: str | None = MISSING,
         abstract: bool = False,
         datetime_format: DateTimeFormat | None = None,
         write_ids: bool | None = None,
         **kwargs: Any,
     ) -> None:
-        inherited = cls.__dynamoxy_options__
-        resolved_table = table if table is not None else (inherited.table if not abstract else None)
-        resolved_type_attribute = inherited.type_attribute if type_attribute is MISSING else type_attribute
-        if resolved_type_attribute is None and entity is not None:
-            resolved_type_attribute = "_type"
-        cls.__dynamoxy_options__ = ModelOptions(
-            table=resolved_table,
-            entity=entity if entity is not None else (cls.__name__ if resolved_type_attribute else None),
-            type_attribute=resolved_type_attribute,
-            abstract=abstract or resolved_table is None,
-            datetime_format=inherited.datetime_format if datetime_format is None else datetime_format,
-            write_ids=inherited.write_ids if write_ids is None else write_ids,
+        cls.__dynamoxy_options__ = resolve_options(
+            cls,
+            cls.__dynamoxy_options__,
+            table=table,
+            entity=entity,
+            type_attribute=type_attribute,
+            abstract=abstract,
+            datetime_format=datetime_format,
+            write_ids=write_ids,
         )
         super().__init_subclass__(**kwargs)
-        options = cls.__dynamoxy_options__
-        if not options.abstract:
-            register_entity(options.table, options.entity, cls)
+        register_model(cls.__dynamoxy_options__, cls)
 
     def primary_key(self) -> dict[str, Any]:
         """The stored primary key of this instance (attribute names to stored values).

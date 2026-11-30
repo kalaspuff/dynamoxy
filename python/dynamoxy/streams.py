@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 from dynamoxy._core import from_wire
 from dynamoxy.constraints import GUARD_PREFIX
 from dynamoxy.errors import ItemDecodeError, StreamRecordError, ValidationError
-from dynamoxy.schema import schema_of
+from dynamoxy.schema import model_of_prefix, schema_of
 
 if TYPE_CHECKING:
     from dynamoxy.client import Client
@@ -196,11 +196,22 @@ class _Group:
     def __init__(self) -> None:
         self.models: list[tuple[type[Any], ModelSchema]] = []
         self.typed: dict[str, dict[str, type[Any]]] = {}  # type attribute -> entity -> model
+        self.prefixed: dict[str, dict[str, type[Any]]] = {}  # sort key attribute -> prefix -> model
         self.plain: type[Any] | None = None
         self.partitions: set[str] = set()
 
     def add(self, model: type[Any], schema: ModelSchema, *, routed: bool) -> None:
-        if schema.type_attribute is not None and schema.entity is not None:
+        if schema.sort_key_prefix is not None and schema.sort_key is not None:
+            prefixes = self.prefixed.setdefault(schema.sort_key.attribute, {})
+            other = prefixes.get(schema.sort_key_prefix)
+            if other is not None:
+                raise TypeError(
+                    f"{other.__name__} and {model.__name__} have the same sort key prefix, "
+                    f"{schema.sort_key_prefix!r}, so streams.changes() cannot tell their items apart"
+                    f"{_ROUTE_HINT if not routed else ''}"
+                )
+            prefixes[schema.sort_key_prefix] = model
+        elif schema.type_attribute is not None and schema.entity is not None:
             entities = self.typed.setdefault(schema.type_attribute, {})
             other = entities.get(schema.entity)
             if other is not None:
@@ -241,12 +252,24 @@ class _Group:
             if model is not None:
                 return model
             other_entity = True
+        for attribute, prefixes in self.prefixed.items():
+            model = model_of_prefix(prefixes, item.get(attribute))
+            if model is not None:
+                return model
         return None if other_entity else self.plain
 
     def key_models(self, key: Mapping[str, Any]) -> list[type[Any]]:
-        """The models whose keys ``key`` fits (by attributes, types and key templates)."""
+        """The models whose keys ``key`` fits (by attributes, types, key templates and sort key prefixes).
+
+        A key that starts with the sort key prefix of a model (``entity=SortKeyPrefix``) is that
+        model's, the one of the longest prefix, by the model's own declaration.
+        """
         if self.is_guard(key):
             return []
+        for attribute, prefixes in self.prefixed.items():
+            model = model_of_prefix(prefixes, key.get(attribute))
+            if model is not None and _key_fits(schema_of(model), key):
+                return [model]
         return [model for model, schema in self.models if _key_fits(schema, key)]
 
 
@@ -254,10 +277,15 @@ _ROUTE_HINT = ", or pass client= to read the records of each table as its models
 
 
 def _key_fits(schema: ModelSchema, key: Mapping[str, Any]) -> bool:
-    """Whether a stored key can be one of the model's: its attributes, types and key templates."""
+    """Whether a stored key can be one of the model's: its attributes, types, key templates and sort key prefix."""
     specs = schema.key_fields()
     if len(key) != len(specs):
         return False
+    prefix, sort = schema.sort_key_prefix, schema.sort_key
+    if prefix is not None and sort is not None:
+        value = key.get(sort.attribute)
+        if not isinstance(value, str) or not value.startswith(prefix):
+            return False
     for spec in specs:
         value = key.get(spec.attribute)
         if value is None:

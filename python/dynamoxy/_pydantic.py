@@ -53,13 +53,16 @@ from dynamoxy.codecs import DateTimeCodec, UseCodec
 from dynamoxy.models import _STATE, _Persistence
 from dynamoxy.schema import (
     LIBRARY_BASES,
+    FieldValue,
     ModelOptions,
     ModelSchema,
     ModelState,
+    SortKeyPrefix,
     _IndexDeclaration,
     collect_hooks,
     make_field,
-    register_entity,
+    register_model,
+    resolve_options,
     schema_of,
 )
 
@@ -442,25 +445,22 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         cls,
         *,
         table: str | None = None,
-        entity: str | None = None,
+        entity: str | SortKeyPrefix | FieldValue | None = None,
         type_attribute: str | None = MISSING,
         abstract: bool = False,
         datetime_format: DateTimeFormat | None = None,
         write_ids: bool | None = None,
         **kwargs: Any,
     ) -> None:
-        inherited = cls.__dynamoxy_options__
-        resolved_table = table if table is not None else (inherited.table if not abstract else None)
-        resolved_type_attribute = inherited.type_attribute if type_attribute is MISSING else type_attribute
-        if resolved_type_attribute is None and entity is not None:
-            resolved_type_attribute = "_type"
-        cls.__dynamoxy_options__ = ModelOptions(
-            table=resolved_table,
-            entity=entity if entity is not None else (cls.__name__ if resolved_type_attribute else None),
-            type_attribute=resolved_type_attribute,
-            abstract=abstract or resolved_table is None,
-            datetime_format=inherited.datetime_format if datetime_format is None else datetime_format,
-            write_ids=inherited.write_ids if write_ids is None else write_ids,
+        cls.__dynamoxy_options__ = resolve_options(
+            cls,
+            cls.__dynamoxy_options__,
+            table=table,
+            entity=entity,
+            type_attribute=type_attribute,
+            abstract=abstract,
+            datetime_format=datetime_format,
+            write_ids=write_ids,
         )
         super().__init_subclass__(**kwargs)
 
@@ -484,9 +484,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
             )
             type.__setattr__(cls, name, path)
             path.__set_name__(cls, name)
-        options = cls.__dynamoxy_options__
-        if not options.abstract:
-            register_entity(options.table, options.entity, cls)
+        register_model(cls.__dynamoxy_options__, cls)
 
     @classmethod
     def __dynamoxy_build_schema__(cls) -> ModelSchema:
