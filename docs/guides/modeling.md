@@ -18,9 +18,10 @@
   duplicate with some fields changed, as `dataclasses.replace()` makes one of a frozen
   dataclass: it keeps the loaded state, the version and the repository, so `save()` of it
   replaces the item it mirrors (and fails with `VersionConflictError` if that item changed
-  since). Each change is validated like an assignment (pydantic models too, which pydantic's
-  own `__replace__` does not do), unknown and derived fields raise `TypeError`, and, as with
-  `copy.copy()`, lists, sets, maps and documents are shared with the original.
+  since). The result is validated as constructing it would be, model validators included,
+  which see every change at once (pydantic models too, which pydantic's own `__replace__` does
+  not validate); unknown and derived fields raise `TypeError`, and, as with `copy.copy()`,
+  lists, sets, maps and documents are shared with the original.
 
 ```python
 class Timestamped(dynamoxy.Model, abstract=True):

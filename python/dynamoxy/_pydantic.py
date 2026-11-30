@@ -31,7 +31,7 @@ import copy
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, ClassVar, Self, dataclass_transform, overload, override
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, PydanticUndefinedAnnotation
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, PydanticUndefinedAnnotation
 from pydantic import ValidationError as PydanticValidationError
 from pydantic._internal._model_construction import ModelMetaclass
 from pydantic_core import PydanticUndefined, SchemaValidator
@@ -132,6 +132,34 @@ class PydanticAdapter:
             state = ModelState()
             instance.__dict__[_STATE] = state
         return state
+
+
+def _input_keys(model: type[BaseModel]) -> dict[str, str]:
+    """The key pydantic's validator reads each field from, by Python name: the name, or its alias.
+
+    A model takes its fields by name only when its configuration says so (``populate_by_name``,
+    ``validate_by_name``); otherwise a field with an alias takes the alias.
+
+    Raises:
+        TypeError: A field's validation alias is a path, which no flat key gives.
+    """
+    config = model.model_config
+    by_name = bool(config.get("populate_by_name") or config.get("validate_by_name"))
+    keys: dict[str, str] = {}
+    for name, info in model.model_fields.items():
+        alias = info.validation_alias if info.validation_alias is not None else info.alias
+        if by_name or alias is None:
+            keys[name] = name
+        elif isinstance(alias, str):
+            keys[name] = alias
+        elif isinstance(alias, AliasChoices) and isinstance(alias.choices[0], str):
+            keys[name] = alias.choices[0]
+        else:
+            raise TypeError(
+                f"{model.__name__}.{name}: its validation alias is a path ({alias!r}), which dynamoxy cannot give a "
+                "value: use a string alias, or set populate_by_name=True in the model's configuration"
+            )
+    return keys
 
 
 def _without_inputs(error: PydanticValidationError) -> ValueError:
@@ -479,31 +507,38 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
 
         As for native models (``dynamoxy.Model.__replace__``), the duplicate is shallow and keeps
         what the instance knows about its stored item and its repository, so ``save()`` of it
-        replaces the item it mirrors. Unlike pydantic's own ``__replace__``
-        (``model_copy(update=...)``, which validates nothing), each change is validated as an
-        assignment is.
+        replaces the item it mirrors, and it keeps the private attributes and extra values too.
+        Unlike pydantic's own ``__replace__`` (``model_copy(update=...)``, which validates
+        nothing), the result is validated once, as constructing it from its field values would:
+        model validators see every change at once, and pydantic reports every invalid value.
 
         Raises:
             TypeError: ``changes`` names something that is not a field, or a derived (templated)
                 field.
-            pydantic.ValidationError: A changed value is invalid.
+            pydantic.ValidationError: The changed instance is invalid.
         """
-        schema = schema_of(type(self))
+        model = type(self)
+        schema = schema_of(model)
         unknown = [name for name in changes if name not in schema.fields]
         if unknown:
             raise TypeError(
-                f"copy.replace() of a {type(self).__name__} got unexpected field(s) {', '.join(map(repr, unknown))}"
+                f"copy.replace() of a {model.__name__} got unexpected field(s) {', '.join(map(repr, unknown))}"
             )
         for name in changes:
             template = schema.fields[name].template
             if template is not None:
                 raise TypeError(
-                    f"copy.replace() of a {type(self).__name__}: {name} is derived from {template.template!r}; "
+                    f"copy.replace() of a {model.__name__}: {name} is derived from {template.template!r}; "
                     "change the fields it uses instead"
                 )
+        keys = _input_keys(model)
+        current = self.__dict__
+        validated = model.__pydantic_validator__.validate_python(
+            {keys[name]: changes[name] if name in changes else current.get(name) for name in model.model_fields}
+        )
         clone = copy.copy(self)
-        for name, value in changes.items():
-            setattr(clone, name, value)  # validate_assignment
+        clone.__dict__.update({name: validated.__dict__[name] for name in model.model_fields})
+        object.__setattr__(clone, "__pydantic_fields_set__", self.__pydantic_fields_set__ | changes.keys())
         return clone
 
     def to_item(self) -> dict[str, Any]:

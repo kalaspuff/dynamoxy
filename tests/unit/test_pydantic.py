@@ -68,6 +68,34 @@ def test_replace_validates_changes_and_keeps_the_stored_item() -> None:
         profile.__replace__(status_key="x")
 
 
+class Booking(dynamoxy.PydanticModel, table="bookings"):
+    booking_id: Annotated[str, dynamoxy.PartitionKey()]
+    start: int = 0
+    end: int = 0
+    label: str = pydantic.Field(default="", alias="name")  # taken by its alias only
+    _seen: int = pydantic.PrivateAttr(default=0)
+
+    @pydantic.model_validator(mode="after")
+    def ordered(self) -> Booking:
+        if self.start > self.end:
+            raise ValueError("start after end")
+        return self
+
+
+def test_replace_validates_the_changed_instance_once() -> None:
+    stored = Booking.from_item({"booking_id": "b", "start": 1, "end": 5})
+    stored._seen = 3
+    moved = stored.__replace__(start=10, end=20, label="x")
+    assert (moved.start, moved.end, moved.label, moved._seen) == (10, 20, "x", 3), "private attributes are kept"
+    assert (stored.start, stored.end) == (1, 5)
+    assert moved.is_loaded
+    with pytest.raises(pydantic.ValidationError, match="start after end"):
+        stored.__replace__(start=10)
+    with pytest.raises(pydantic.ValidationError) as caught:
+        stored.__replace__(start="x", end="y")
+    assert [problem["loc"] for problem in caught.value.errors()] == [("start",), ("end",)], "every invalid value"
+
+
 class Preferences(pydantic.BaseModel):
     theme: str | None = "light"
 

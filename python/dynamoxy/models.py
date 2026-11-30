@@ -449,8 +449,9 @@ class Document:
         shared with the instance) and keeps what the instance knows about its stored item and the
         repository it is bound to: ``save()`` of a duplicate of a loaded instance replaces the item
         it mirrors (checking its version), as ``dataclasses.replace()`` code that saves the result
-        expects. Each change is validated like an assignment. :meth:`copy` makes a new, unsaved
-        instance instead, for writing a new item.
+        expects. The result is validated as constructing it would be: each change like an
+        assignment, then the model validators, which see every change at once. :meth:`copy` makes
+        a new, unsaved instance instead, for writing a new item.
 
         Example::
 
@@ -460,10 +461,18 @@ class Document:
         Raises:
             TypeError: ``changes`` names something that is not a field, or a derived (templated)
                 field.
-            ValidationError: Changed values are invalid (``.errors`` lists every problem).
+            ValidationError: Changed values are invalid (``.errors`` lists every problem), or a
+                model validator refuses the result.
         """
         clone = _copy.copy(self)
         clone.__dict__.update(_replacements(self, changes))
+        for check in schema_of(type(self)).validators:
+            try:
+                check(clone)
+            except ValueError as error:
+                raise validation_error(
+                    f"{type(self).__name__} is invalid: {error}", [FieldError("__model__", str(error))]
+                ) from None
         return clone
 
 

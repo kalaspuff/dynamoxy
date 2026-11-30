@@ -611,6 +611,23 @@ def test_replace_duplicates_an_instance_with_changed_fields() -> None:
     assert line.__replace__(quantity=2) == LineItem(sku="a", quantity=2, price=Decimal(1)), "documents too"
 
 
+class Span(Document):
+    start: Attr[int]
+    end: Attr[int]
+
+    @dynamoxy.validator
+    def ordered(self) -> None:
+        if self.start > self.end:
+            raise ValueError("start after end")
+
+
+def test_replace_runs_the_model_validators_once() -> None:
+    span = Span(start=1, end=5)
+    assert span.__replace__(start=10, end=20) == Span(start=10, end=20), "the validators see both changes"
+    with pytest.raises(dynamoxy.ValidationError, match="Span is invalid: start after end"):
+        span.__replace__(start=10)
+
+
 @pytest.mark.skipif(sys.version_info < (3, 13), reason="copy.replace() is new in Python 3.13")
 def test_copy_replace_works_on_models() -> None:
     replace = copy.replace  # type: ignore[attr-defined, unused-ignore]
