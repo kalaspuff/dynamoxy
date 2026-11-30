@@ -1331,20 +1331,31 @@ class Repository[M]:
 
         Raises:
             ValidationError: The field's default factory takes the values of the other fields
-                (pydantic), which only a read of the item knows.
+                (pydantic), which only a read of the item knows, or gives values that differ from
+                call to call (``uuid4``, ``datetime.now``), which every read of the item would.
         """
         empty = spec.empty()
         if empty is not MISSING:
             return empty
         if spec.default_factory_takes_data:
-            problem = (
+            self._refuse_removal(
+                spec,
                 "has a default factory that takes the other values, so what an item without the attribute reads "
-                "is only known when it is read: set a value instead"
+                "is only known when it is read: set a value instead",
             )
-            raise validation_error(
-                f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)]
+        if not spec.has_default:
+            return None
+        value = spec.initial()
+        if spec.default_factory is not None and spec.initial() != value:
+            self._refuse_removal(
+                spec,
+                "has a default factory that gives another value on each call, so an item without the attribute "
+                "would read another value each time: set a value instead",
             )
-        return spec.initial() if spec.has_default else None
+        return value
+
+    def _refuse_removal(self, spec: FieldSpec, problem: str) -> typing.NoReturn:
+        raise validation_error(f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)])
 
     def _field_values_of(self, target: Any) -> dict[str, Any]:
         """Field values given as an update target (``{"customer_id": "c1", "order_id": "o1"}``)."""

@@ -142,11 +142,14 @@ Empty sets are no attribute too (DynamoDB has none, and a `NULL` would make late
 and `User.tags == set()` compares like `== None`.
 
 `remove()` also works on a field that is not optional but has a default
-(`text: Attr[str] = field(default="")`): the item then stores no attribute, and reads back the
-default, as items written before the field existed do, so derived attributes, unique guards
-(none for a removed value) and the refreshed instance follow the default. Only fields without a
-default refuse it (`is required and cannot be removed`), since an item without the attribute
-would not decode.
+(`text: Attr[str] = field(default="")`, `labels: Attr[list[str]] = field(default_factory=list)`):
+the item then stores no attribute, and reads back the default, as items written before the field
+existed do, so derived attributes, unique guards (none for a removed value) and the refreshed
+instance follow the default. Fields without a default refuse it (`is required and cannot be
+removed`), since an item without the attribute would not decode, and so do fields whose default
+factory gives another value on each call (`uuid4`, `datetime.now`: every read would make up
+another one) or takes the other values (pydantic's `default_factory=lambda data: ...`): set a
+value instead.
 
 `increment()`, `decrement()` and arithmetic (`User.score + 5`) check their operand against the
 field: an `int` field takes integers (`User.visits.increment(0.5)` raises `ValidationError`), a
