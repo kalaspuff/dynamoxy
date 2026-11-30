@@ -1244,10 +1244,12 @@ class ModelSchema:
             value = spec.template.render(components, self.codecs)
             if value is None:
                 missing = ", ".join(spec.template.missing(components, self.codecs))
-                raise ValueError(
-                    f"{self.model.__name__}.{spec.name}: no item has this key ({missing}): items store no "
-                    f"{spec.attribute!r} attribute then, and are in no index keyed on it"
+                why = (
+                    "a key attribute needs a value, so no item can be written with these values"
+                    if spec.role is not None
+                    else f"items store no {spec.attribute!r} attribute then, and are in no index keyed on it"
                 )
+                raise ValueError(f"{self.model.__name__}.{spec.name}: no item has this key ({missing}): {why}")
         elif positional:
             value = positional.pop(0)
         else:
