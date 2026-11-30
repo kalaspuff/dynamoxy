@@ -473,6 +473,39 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
             clone.__dict__[_STATE] = copy.copy(state)
         return clone
 
+    @override
+    def __replace__(self, **changes: Any) -> Self:
+        """``copy.replace(item, **changes)``: a duplicate with some fields changed, validated.
+
+        As for native models (``dynamoxy.Model.__replace__``), the duplicate is shallow and keeps
+        what the instance knows about its stored item and its repository, so ``save()`` of it
+        replaces the item it mirrors. Unlike pydantic's own ``__replace__``
+        (``model_copy(update=...)``, which validates nothing), each change is validated as an
+        assignment is.
+
+        Raises:
+            TypeError: ``changes`` names something that is not a field, or a derived (templated)
+                field.
+            pydantic.ValidationError: A changed value is invalid.
+        """
+        schema = schema_of(type(self))
+        unknown = [name for name in changes if name not in schema.fields]
+        if unknown:
+            raise TypeError(
+                f"copy.replace() of a {type(self).__name__} got unexpected field(s) {', '.join(map(repr, unknown))}"
+            )
+        for name in changes:
+            template = schema.fields[name].template
+            if template is not None:
+                raise TypeError(
+                    f"copy.replace() of a {type(self).__name__}: {name} is derived from {template.template!r}; "
+                    "change the fields it uses instead"
+                )
+        clone = copy.copy(self)
+        for name, value in changes.items():
+            setattr(clone, name, value)  # validate_assignment
+        return clone
+
     def to_item(self) -> dict[str, Any]:
         """The stored form (attribute names, encoded values, derived keys, type attribute)."""
         return schema_of(type(self)).encode(self)

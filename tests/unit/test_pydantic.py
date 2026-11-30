@@ -53,6 +53,21 @@ def test_mutable_defaults_of_decoded_items_are_copies() -> None:
     assert (Mailbox(mailbox_id="c").address.city, Mailbox(mailbox_id="c").folders) == ("Oslo", ["inbox"])
 
 
+def test_replace_validates_changes_and_keeps_the_stored_item() -> None:
+    stored = Mailbox.from_item({"mailbox_id": "m", "folders": ["inbox", "work"]})
+    changed = stored.__replace__(folders=["archive"])
+    assert (changed.folders, stored.folders) == (["archive"], ["inbox", "work"])
+    assert changed.is_loaded, "a duplicate of a loaded instance, like copy.copy() and model_copy()"
+    assert changed.__dict__["__dynamoxy_state__"] is not stored.__dict__["__dynamoxy_state__"]
+    with pytest.raises(pydantic.ValidationError):
+        stored.__replace__(folders="not a list")  # pydantic's own __replace__ validates nothing
+    with pytest.raises(TypeError, match=r"copy\.replace\(\) of a Mailbox got unexpected field\(s\) 'nope'"):
+        stored.__replace__(nope=1)
+    profile = Profile(user_id="u1", email="ada@example.com")
+    with pytest.raises(TypeError, match=r"status_key is derived from 'EMAIL#\{email\}'"):
+        profile.__replace__(status_key="x")
+
+
 class Preferences(pydantic.BaseModel):
     theme: str | None = "light"
 

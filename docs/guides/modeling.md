@@ -14,6 +14,13 @@
   (pass `created_at=item.created_at` to keep one); an unknown field name raises `TypeError`.
   `copy.copy(item)`, `copy.deepcopy(item)` and pydantic's `model_copy()` make exact duplicates
   that still know the item they mirror.
+- `copy.replace(item, **changes)` (Python 3.13+, `item.__replace__(**changes)` before) is such a
+  duplicate with some fields changed, as `dataclasses.replace()` makes one of a frozen
+  dataclass: it keeps the loaded state, the version and the repository, so `save()` of it
+  replaces the item it mirrors (and fails with `VersionConflictError` if that item changed
+  since). Each change is validated like an assignment (pydantic models too, which pydantic's
+  own `__replace__` does not do), unknown and derived fields raise `TypeError`, and, as with
+  `copy.copy()`, lists, sets, maps and documents are shared with the original.
 
 ```python
 class Timestamped(dynamoxy.Model, abstract=True):

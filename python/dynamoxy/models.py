@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import copy as _copy
 import dataclasses
+import enum
 import sys
 import types
 from collections.abc import Hashable
@@ -69,6 +70,7 @@ from dynamoxy.client import Client
 from dynamoxy.errors import FieldError, ValidationError, validation_error
 from dynamoxy.expressions import Arithmetic, IfNotExists, ListAppend, Path, UpdateAction, Value
 from dynamoxy.schema import (
+    _SHARED_DEFAULTS,
     LIBRARY_BASES,
     ModelOptions,
     ModelSchema,
@@ -413,9 +415,9 @@ class Document:
         unknown = [name for name in changes if name not in schema.fields]
         if unknown:
             raise TypeError(f"{type(self).__name__}.copy() got unexpected field(s) {', '.join(map(repr, unknown))}")
-        values = {name: value for name, value in self.__dict__.items() if name != _STATE}
         clone = object.__new__(type(self))
-        clone.__dict__.update(_copy.deepcopy(values))
+        memo: dict[int, Any] = {id(self): clone}
+        clone.__dict__.update({name: _deep(value, memo) for name, value in self.__dict__.items() if name != _STATE})
         for name in schema._automatic:
             clone.__dict__[name] = None
         for name, value in changes.items():
@@ -431,6 +433,75 @@ class Document:
         if state is not None:
             clone.__dict__[_STATE] = _copy.copy(state)
         return clone
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        # Values that never change (strings, numbers, datetimes, enum members, ...) are shared, as
+        # deepcopy() would return them anyway, without its machinery for each one.
+        clone = object.__new__(type(self))
+        memo[id(self)] = clone
+        clone.__dict__.update({name: _deep(value, memo) for name, value in self.__dict__.items()})
+        return clone
+
+    def __replace__(self, **changes: Any) -> Self:
+        """``copy.replace(item, **changes)``: a duplicate of the instance with some fields changed.
+
+        Like ``copy.copy(item)``, the duplicate is shallow (lists, sets, maps and documents are
+        shared with the instance) and keeps what the instance knows about its stored item and the
+        repository it is bound to: ``save()`` of a duplicate of a loaded instance replaces the item
+        it mirrors (checking its version), as ``dataclasses.replace()`` code that saves the result
+        expects. Each change is validated like an assignment. :meth:`copy` makes a new, unsaved
+        instance instead, for writing a new item.
+
+        Example::
+
+            paid = copy.replace(order, status="paid")  # Python 3.13+; order.__replace__(...) before
+            await paid.save()
+
+        Raises:
+            TypeError: ``changes`` names something that is not a field, or a derived (templated)
+                field.
+            ValidationError: Changed values are invalid (``.errors`` lists every problem).
+        """
+        clone = _copy.copy(self)
+        clone.__dict__.update(_replacements(self, changes))
+        return clone
+
+
+def _deep(value: Any, memo: dict[int, Any]) -> Any:
+    """``copy.deepcopy(value, memo)``, returning values of classes that never change as they are."""
+    if value.__class__ in _SHARED_DEFAULTS or isinstance(value, enum.Enum):
+        return value
+    return _copy.deepcopy(value, memo)
+
+
+def _replacements(instance: Any, changes: Mapping[str, Any]) -> dict[str, Any]:
+    """The validated values of ``changes``, for ``copy.replace(instance, **changes)`` (by Python name).
+
+    Raises:
+        TypeError: A change names something that is not a field, or a derived field.
+        ValidationError: Values are invalid (every problem is listed).
+    """
+    model = type(instance)
+    schema = schema_of(model)
+    unknown = [name for name in changes if name not in schema.fields]
+    if unknown:
+        raise TypeError(f"copy.replace() of a {model.__name__} got unexpected field(s) {', '.join(map(repr, unknown))}")
+    checked: dict[str, Any] = {}
+    errors: list[FieldError] = []
+    for name, value in changes.items():
+        spec = schema.fields[name]
+        if spec.template is not None:
+            raise TypeError(
+                f"copy.replace() of a {model.__name__}: {name} is derived from {spec.template.template!r}; "
+                "change the fields it uses instead"
+            )
+        try:
+            checked[name] = spec.validate(value)
+        except ValueError as error:
+            errors.append(FieldError(name, str(error), value))
+    if errors:
+        raise validation_error(f"{model.__name__} is invalid: " + "; ".join(str(problem) for problem in errors), errors)
+    return checked
 
 
 def own_annotations(cls: type) -> dict[str, Any]:

@@ -573,6 +573,51 @@ def test_copy_refuses_unknown_fields() -> None:
         make_user().copy(nmae="Bob")
 
 
+def test_copies_are_deep_and_share_values_that_never_change() -> None:
+    order = Order(
+        customer_id="c",
+        order_id="o",
+        placed_at=datetime(2026, 1, 1, tzinfo=UTC),
+        total=Decimal(3),
+        lines=[LineItem(sku="a", quantity=1, price=Decimal(1))],
+    )
+    for duplicate in (order.copy(), copy.deepcopy(order)):
+        assert duplicate == order
+        assert duplicate.lines is not order.lines
+        assert duplicate.lines[0] is not order.lines[0]
+        assert duplicate.placed_at is order.placed_at, "a datetime never changes: shared"
+        duplicate.lines[0].quantity = 5
+        assert order.lines[0].quantity == 1
+
+
+def test_replace_duplicates_an_instance_with_changed_fields() -> None:
+    stored = User.from_item(
+        {"user_id": "u1", "email": "ada@example.com", "name": "Ada", "tags": {"a"}, "version": "3f2a"}
+    )
+    changed = stored.__replace__(name="Bob", age=36)
+    assert (changed.name, changed.age, changed.version) == ("Bob", 36, "3f2a"), "automatic fields are kept"
+    assert (stored.name, stored.age) == ("Ada", None), "the original keeps its values"
+    assert changed.is_loaded, "a duplicate of a loaded instance, like copy.copy()"
+    assert changed.__dict__["__dynamoxy_state__"] is not stored.__dict__["__dynamoxy_state__"]
+    assert changed.tags is stored.tags, "shallow, like copy.copy()"
+    with pytest.raises(dynamoxy.ValidationError, match=r"User is invalid: name: .*; age: ") as caught:
+        stored.__replace__(name="", age=-1)
+    assert [error.path for error in caught.value.errors] == ["name", "age"]
+    with pytest.raises(TypeError, match=r"copy\.replace\(\) of a User got unexpected field\(s\) 'nmae'"):
+        stored.__replace__(nmae="Bob")  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match=r"sk is derived from 'PRICE#\{amount\}#\{at:%Y-%m-%d\}'"):
+        Price(sku="a", amount=Decimal(1), at=datetime(2026, 1, 1, tzinfo=UTC)).__replace__(sk="x")  # type: ignore[call-arg]
+    line = LineItem(sku="a", quantity=1, price=Decimal(1))
+    assert line.__replace__(quantity=2) == LineItem(sku="a", quantity=2, price=Decimal(1)), "documents too"
+
+
+@pytest.mark.skipif(sys.version_info < (3, 13), reason="copy.replace() is new in Python 3.13")
+def test_copy_replace_works_on_models() -> None:
+    replace = copy.replace  # type: ignore[attr-defined, unused-ignore]
+    user = make_user()
+    assert replace(user, name="Bob").name == "Bob"
+
+
 def test_key_templates_render_what_is_stored() -> None:
     local = timezone(timedelta(hours=2))
     price = Price(sku="a", amount=Decimal("1.50"), at=datetime(2026, 1, 1, 0, 30, tzinfo=local))
