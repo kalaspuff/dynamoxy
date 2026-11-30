@@ -532,6 +532,8 @@ class Repository[M]:
             entity = item.get(type_attribute) if type_attribute is not None else None
             if entity is None or entity == schema.entity:
                 values = schema._values_of(item)
+                if values is not None and schema._value_defaults:
+                    schema._fill_value_defaults(values)
                 if values is not None and len(values) == len(schema.fields):
                     load_into(instance, values, dict(item), self)
                     return

@@ -82,7 +82,22 @@ field existed), except where a missing attribute is how a value is stored: `X | 
 it as `None` and set fields as an empty set, whatever their default, so that `None` and emptied
 sets read back as written ([ADR 0019](../adr/0019-missing-attributes-read-as-none-or-empty-sets.md)).
 A mutable default (`field(default=[])`, a document) is copied for each instance, as in pydantic;
-`default_factory=` works too.
+`default_factory=` works too. A factory of one parameter gets the values of the fields declared
+before it, by name and validated, as pydantic's `default_factory=lambda data: ...` does, so a
+default can follow other fields:
+
+```python
+class Session(dynamoxy.Model, table="sessions"):
+    session_id: Attr[str] = partition_key()
+    starts_at: Attr[datetime]
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(
+        default_factory=lambda values: values["starts_at"] + timedelta(days=60)
+    )
+```
+
+It runs for new instances that are not given the value, and for stored items without the
+attribute (from their stored values), except where a missing attribute is how a value is stored:
+a TTL field reads it as `None`, no expiry, as DynamoDB applies none.
 
 Invalid values raise `dynamoxy.ValidationError`; `.errors` lists every `FieldError` (`path`,
 `message`, `value`). Validation runs on construction, on attribute assignment, and before every

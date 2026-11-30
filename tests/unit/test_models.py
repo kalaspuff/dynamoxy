@@ -8,6 +8,7 @@ import textwrap
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Any, Literal
+from uuid import uuid4
 
 import pytest
 
@@ -540,6 +541,45 @@ def test_validators_and_hooks_are_collected() -> None:
     schema = schema_of(Checked)
     assert len(schema.validators) == 1
     assert [hook.__name__ for hook in schema.hooks["before_save"]] == ["normalize"]
+
+
+class Session(Model, table="sessions"):
+    """Defaults computed from the fields declared before them."""
+
+    session_id: Attr[str] = partition_key()
+    starts_at: Attr[datetime]
+    expires_at: Attr[datetime | None] = ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))
+    label: Attr[str] = field(default_factory=lambda values: f"session {values['session_id']}", max_length=12)
+    seen: Attr[list[str]] = field(default_factory=list)
+
+
+def test_default_factories_may_take_the_values_of_the_fields_before_them() -> None:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    session = Session(session_id="s1", starts_at=start)
+    assert (session.expires_at, session.label) == (start + timedelta(days=60), "session s1")
+    assert Session(session_id="s1", starts_at=start, expires_at=None, label="mine").label == "mine", "given: not called"
+    with pytest.raises(dynamoxy.ValidationError, match=r"Session is invalid: starts_at: is required$"):
+        Session(session_id="s1")  # type: ignore[call-arg]  # factories are not called with incomplete values
+    with pytest.raises(dynamoxy.ValidationError, match=r"label: must have at most 12"):
+        Session(session_id="a-long-id", starts_at=start)  # the value is validated like a given one
+    # An item without the attribute computes it from its stored values; a TTL attribute that is
+    # missing reads as no expiry, as DynamoDB applies none.
+    stored = Session.from_item({"session_id": "s2", "starts_at": "2026-01-01T00:00:00.000000+00:00"})
+    assert (stored.label, stored.expires_at, stored.seen) == ("session s2", None, [])
+    schema = schema_of(Session)
+    assert [spec.name for spec in schema.fields.values() if spec.default_factory_takes_data] == ["expires_at", "label"]
+    assert schema._values_of({"session_id": "s3", "starts_at": "2026-01-01T00:00:00+00:00"}) is not None
+
+
+def test_only_factories_of_one_required_parameter_take_values() -> None:
+    from dynamoxy.attributes import _takes_values
+
+    def with_default(values: dict[str, Any] | None = None) -> str:
+        return ""
+
+    assert [_takes_values(factory) for factory in (list, dict, set, uuid4, with_default)] == [False] * 5
+    assert _takes_values(lambda values: values)
+    assert _takes_values(lambda values, /: values)
 
 
 def test_copy_is_not_loaded() -> None:

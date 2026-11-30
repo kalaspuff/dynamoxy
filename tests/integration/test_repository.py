@@ -1139,6 +1139,40 @@ async def test_set_none_removes_attributes(users: dynamoxy.Repository[User]) -> 
         await users.update(user, User.name.set(None))  # type: ignore[call-overload]
 
 
+class Pass(Model, table="passes"):
+    """Defaults computed from the fields declared before them."""
+
+    pass_id: Attr[str] = partition_key()
+    starts_at: Attr[datetime]
+    holder: Attr[str] = field(default="")
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(
+        default_factory=lambda values: values["starts_at"] + timedelta(days=60)
+    )
+    label: Attr[str] = field(default_factory=lambda values: f"pass {values['pass_id']}")
+
+
+async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> None:
+    await client.create_tables(Pass)
+    passes = client.model(Pass)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    created = await Pass.create(client, pass_id="p1", starts_at=start)
+    assert (created.expires_at, created.label) == (start + timedelta(days=60), "pass p1")
+    stored = await passes.table.get({"pass_id": "p1"})
+    assert stored is not None
+    assert stored["expires_at"] == int((start + timedelta(days=60)).timestamp()), "a TTL in epoch seconds"
+    # An item written before the field existed computes it from its stored values, also when an
+    # update refreshes an instance from the item it returns.
+    await passes.table.put({"pass_id": "p2", "starts_at": "2026-01-01T00:00:00.000000+00:00", "holder": "ada"})
+    old = await passes.get_or_raise("p2")
+    assert (old.label, old.expires_at) == ("pass p2", None), "a missing TTL attribute is no expiry"
+    renamed = await passes.update(old, Pass.holder.set("bob"))
+    assert (renamed.holder, renamed.label) == ("bob", "pass p2")
+    # An upsert that creates the item computes them from the key and the values it sets; it adds
+    # no TTL, which would also give an existing item without one (no expiry) an expiry.
+    made = await passes.update(Pass.key("p3"), Pass.starts_at.set(start), upsert=True)
+    assert (made.label, made.expires_at) == ("pass p3", None)
+
+
 async def test_templates_follow_automatic_fields(client: dynamoxy.Client) -> None:
     await client.create_tables(Ticket)
     tickets = client.model(Ticket)

@@ -174,3 +174,16 @@ def stream_changes(event: dict[str, Any], client: dynamoxy.Client) -> None:
         next(dynamoxy.streams.changes(event, User))
     except dynamoxy.StreamRecordError as error:
         assert_type(error.sequence_number, str | None)
+
+
+class Session(Model, table="typing-sessions"):
+    session_id: Attr[str] = partition_key()
+    starts_at: Attr[datetime]
+    label: Attr[str] = field(default_factory=lambda values: f"session {values['session_id']}")
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(default_factory=lambda values: values["starts_at"])
+
+
+def value_defaults() -> None:
+    session = Session(session_id="s1", starts_at=datetime.now())  # label and expires_at have defaults
+    assert_type(session.label, str)
+    assert_type(session.expires_at, datetime | None)
