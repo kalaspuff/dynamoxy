@@ -45,9 +45,10 @@ import hashlib
 import os
 import types
 import typing
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
 
 from dynamoxy import _core
 from dynamoxy._utils import MISSING, stored_identity
@@ -73,6 +74,7 @@ from dynamoxy.errors import (
     VersionConflictError,
     WriteOutcomeUnknownError,
     cancellation_reasons,
+    item_too_large,
     unprocessed_items_error,
     validation_error,
 )
@@ -82,7 +84,7 @@ from dynamoxy.query import Query, Scan
 from dynamoxy.schema import WRITE_ID_ATTRIBUTE, FieldSpec, IndexSpec, ModelSchema, schema_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from dynamoxy.client import Client
     from dynamoxy.schema import GlobalIndex, HookPoint, LocalIndex
@@ -468,8 +470,24 @@ class Repository[M]:
 
     # ---- reads ----------------------------------------------------------------------------
 
+    def _read_key(self, key: tuple[Any, ...], key_values: Mapping[str, Any]) -> dict[str, Any]:
+        """The stored key of ``get()``-like arguments: key values, or one stored key as it is.
+
+        A stored key (a dict of the key attributes with their stored values, as ``update()`` and
+        ``delete()`` take) is used as it is, so it reaches an item whose key predates a
+        validator that normalizes values; a dict of field values is checked like keyword values.
+        """
+        if len(key) == 1 and not key_values and isinstance(key[0], Mapping):
+            return self._target_key(dict(key[0]))
+        return self.key(*key, **key_values)
+
     async def get(self, *key: Any, consistent: bool = False, **key_values: Any) -> M | None:
         """The item with this key, or ``None``.
+
+        The key is given as values (positional partition and sort values, key field names, or
+        the fields their templates use), checked like the fields' values on writes, or as one
+        stored key, used as it is (``users.get({"user_id": "Ada"})`` reaches an item stored
+        before a validator lower-cased new ones).
 
         Example::
 
@@ -479,16 +497,16 @@ class Repository[M]:
         Raises:
             ValueError: The key arguments are incomplete or invalid.
         """
-        item = await self._get_raw(self.key(*key, **key_values), consistent=consistent)
+        item = await self._get_raw(self._read_key(key, key_values), consistent=consistent)
         return None if item is None else self._load(item)
 
     async def get_or_raise(self, *key: Any, consistent: bool = False, **key_values: Any) -> M:
-        """The item with this key.
+        """The item with this key (given as for :meth:`get`).
 
         Raises:
             ItemNotFoundError: No item has this key.
         """
-        stored = self.key(*key, **key_values)
+        stored = self._read_key(key, key_values)
         item = await self._get_raw(stored, consistent=consistent)
         if item is None:
             raise ItemNotFoundError(
@@ -497,8 +515,8 @@ class Repository[M]:
         return self._load(item)
 
     async def exists(self, *key: Any, consistent: bool = False, **key_values: Any) -> bool:
-        """Whether an item has this key."""
-        return await self._get_raw(self.key(*key, **key_values), consistent=consistent) is not None
+        """Whether an item has this key (given as for :meth:`get`)."""
+        return await self._get_raw(self._read_key(key, key_values), consistent=consistent) is not None
 
     async def refresh(self, instance: M, *, consistent: bool = True) -> M:
         """Reloads ``instance`` in place from DynamoDB.
@@ -535,6 +553,11 @@ class Repository[M]:
             entity = item.get(type_attribute) if type_attribute is not None else None
             if entity is None or entity == schema.entity:
                 values = schema._values_of(item)
+                if values is not None and schema._value_defaults:
+                    try:
+                        schema._fill_value_defaults(values)
+                    except Exception:  # noqa: BLE001 - the decoded copy below reports it
+                        values = None
                 if values is not None and len(values) == len(schema.fields):
                     load_into(instance, values, dict(item), self)
                     return
@@ -560,12 +583,20 @@ class Repository[M]:
         return lambda item: decode_partial(item, read, self)
 
     def query(
-        self, *, index: str | GlobalIndex | LocalIndex | None = None, consistent: bool = False, **key_values: Any
+        self,
+        *,
+        index: str | GlobalIndex | LocalIndex | None = None,
+        consistent: bool = False,
+        key: Mapping[str, Any] | Any = None,  # also the value of a key attribute stored as "key"
+        **key_values: Any,
     ) -> Query[M]:
         """Items of one partition of the table or of an index.
 
         ``key_values`` give the partition key (its field name, or the fields its template
-        uses) and optionally the sort key. Without a sort key value, a templated sort key with
+        uses) and optionally the sort key, checked like the fields' values on writes. ``key``
+        gives them as stored instead, by attribute name, used as they are
+        (``key={"email": "Ada@Example.com"}`` reaches entries stored before a validator
+        lower-cased new ones). Without a sort key value, a templated sort key with
         a constant prefix (``"ORDER#{order_id}"``) restricts the query to this model's items.
         Add sort key conditions with ``.where()`` and filters with ``.filter()``.
         ``consistent=True`` reads with strong consistency (twice the read cost), which global
@@ -580,21 +611,38 @@ class Repository[M]:
             orders.query(customer_id="c1", consistent=True)  # reflects every write that succeeded
 
         Raises:
-            ValueError: The index or the key arguments are unknown or incomplete, or
-                ``consistent=True`` targets a global secondary index.
+            ValueError: The index or the key arguments are unknown or incomplete, ``key`` holds
+                a value that is not a stored key value, or ``consistent=True`` targets a global
+                secondary index.
         """
         spec = self._index(index)
         partition_spec = spec.partition_key if spec is not None else self.schema.partition_key
         sort_spec = spec.sort_key if spec is not None else self.schema.sort_key
         assert partition_spec is not None
-        if spec is None:
+        if key is not None and not isinstance(key, Mapping):
+            # The value of a key attribute stored as "key" (attribute names are keywords too):
+            # stored keys are mappings, key values never are.
+            key_values = {**key_values, "key": key}
+            key = None
+        if key is not None:
+            if key_values:
+                raise ValueError(
+                    f"{self.model_class.__name__}.query() takes the key as field values or as stored (key=), not both"
+                )
+            key_values = self._stored_query_key(spec, partition_spec, sort_spec, key)
+            partition_value = key_values.pop(partition_spec.attribute)
+            remaining: dict[str, Any] = dict(key_values)
+        elif spec is None:
             partition_value, remaining = self._partition_value(partition_spec, key_values)
         else:
             partition_value, remaining = self.schema.index_key(spec, key_values)
         condition: Condition = F(partition_spec.attribute) == partition_value
         automatic: Condition | None = None
         explicit = False
-        if sort_spec is not None:
+        if sort_spec is not None and key is not None and sort_spec.attribute in remaining:
+            condition = condition & (F(sort_spec.attribute) == remaining.pop(sort_spec.attribute))
+            explicit = True
+        elif sort_spec is not None:
             sort_condition, is_automatic, remaining = self._sort_condition(sort_spec, remaining, key_values)
             if is_automatic:
                 automatic = sort_condition
@@ -621,6 +669,35 @@ class Repository[M]:
             explicit_sort=explicit,
             **self._reader_options(spec, query=True),
         )
+
+    def _stored_query_key(
+        self, spec: IndexSpec | None, partition: FieldSpec, sort: FieldSpec | None, key: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """The values of ``query(key=...)``, by attribute name: the partition key, and the sort key if given.
+
+        Raises:
+            ValueError: An attribute is not a key of what the query reads, the partition key is
+                missing, or a value is not a stored key value (``S``, ``N`` or ``B``).
+        """
+        model = self.model_class.__name__
+        target = f"index {spec.name!r}" if spec is not None else "the table"
+        names = [partition.attribute] + ([sort.attribute] if sort is not None else [])
+        unknown = sorted(name for name in key if name not in names)
+        if unknown or partition.attribute not in key:
+            expected = " and optionally ".join(repr(name) for name in names)
+            raise ValueError(
+                f"{model}.query(key=...) of {target} takes its key attributes as stored, {expected}; got "
+                f"{', '.join(repr(name) for name in key) or 'none'}"
+            )
+        for name, value in key.items():
+            field = partition if name == partition.attribute else sort
+            assert field is not None
+            if not _is_stored_key_value(field, value):
+                raise ValueError(
+                    f"{model}.query(key=...): {name!r} must hold its stored value ({field.codec.key_type()}), not "
+                    f"{type(value).__name__}: give field values as keyword arguments instead"
+                )
+        return dict(key)
 
     def _index(self, index: str | GlobalIndex | LocalIndex | None) -> IndexSpec | None:
         if index is None:
@@ -1282,7 +1359,9 @@ class Repository[M]:
                 parts.extend(_unchanged_conditions(rendered_from))
         if upsert:
             # Derived attributes the actions do not affect: rendered from what a created item holds,
-            # and only written when missing (existing items keep theirs).
+            # and only written when missing (existing items keep theirs). A value of a default
+            # factory that the completion left to the reads is not known: derived attributes built
+            # from it are left out too, rather than rendered from made-up values.
             created = {**completion, **literals}
             for spec in schema.fields.values():
                 if spec.template is None or spec.role is not None or spec in derived_specs:
@@ -1458,6 +1537,25 @@ class Repository[M]:
                 value = spec.validate(provided[spec.name])
             elif spec.has_default and spec.empty() is not MISSING:
                 continue  # an existing item's None or empty set is no attribute either
+            elif spec.default_factory_takes_data:
+                # Only from values the upsert knows an item holds (the key and the values it sets),
+                # not from the defaults of other fields, which if_not_exists would keep for good on
+                # an existing item that stores others. The other fields raise KeyError, also when
+                # the factory reads them with get() or tests them with `in`.
+                assert spec.default_factory is not None
+                try:
+                    value = spec.default_factory(_KnownValues({**(known or {}), **provided}, schema.fields))
+                except KeyError:
+                    # It reads a value the upsert does not know (a default, a value set by another
+                    # action, or by nothing): the item reads it from its stored values instead.
+                    continue
+                if value is not None:
+                    try:
+                        value = spec.validate(value)  # as the constructor validates it
+                    except ValueError as error:
+                        raise validation_error(
+                            f"{model}.{spec.name}: {error}", [FieldError(spec.name, str(error), value)]
+                        ) from None
             else:
                 value = spec.initial({**(known or {}), **provided, **values})
             if value is MISSING or value is None:
@@ -1765,8 +1863,13 @@ class Repository[M]:
         return None
 
     def _cancellation(self, write: _WritePlan, error: TransactionCanceledError) -> DynamoxyError:
-        """The specific error for a canceled transaction of one planned write."""
+        """The specific error for a canceled transaction of one planned write (an item and its guards)."""
         for reason in cancellation_reasons(error):
+            if reason.code == "ValidationError":
+                # The item (with its local index entries) is over DynamoDB's 400 KB limit.
+                too_large = item_too_large(reason.message, f"{write.mode} {self.model_class.__name__}", error)
+                if too_large is not None:
+                    return too_large
             if reason.code != "ConditionalCheckFailed" or reason.index >= len(write.plan.explain):
                 continue
             explain = write.plan.explain[reason.index]
@@ -2157,6 +2260,30 @@ class Repository[M]:
 #: application's own functions) may give another value for each read of the item.
 #: Compared by identity: a factory may be a callable object that cannot be hashed.
 _EMPTY_FACTORIES: tuple[Any, ...] = (list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal)
+
+
+class _KnownValues(dict[str, Any]):
+    """The values an upsert knows an item holds, for a default factory that takes values.
+
+    Reading another field of the model raises ``KeyError``, also with ``get()`` and ``in``: the
+    factory's value would not be the one the item's reads compute.
+    """
+
+    def __init__(self, values: Mapping[str, Any], fields: Mapping[str, Any]) -> None:
+        super().__init__(values)
+        self._unknown = frozenset(fields) - self.keys()
+
+    @override
+    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+        if key in self._unknown:
+            raise KeyError(key)
+        return super().get(key, default)
+
+    @override
+    def __contains__(self, key: object) -> bool:
+        if key in self._unknown:
+            raise KeyError(key)
+        return super().__contains__(key)
 
 
 def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> bool:

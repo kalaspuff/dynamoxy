@@ -164,7 +164,10 @@ class Entry(Model, table="ledger"):
 
 `field()` options: `default`, `default_factory`, `unique`, `min_length`, `max_length`,
 `pattern` (full match), `ge`, `gt`, `le`, `lt`, `validators` (callables `value -> value`),
-`immutable`, `attribute_name`, `codec`, `template`, `description`, `repr`.
+`immutable`, `attribute_name`, `codec`, `template`, `description`, `repr`. A `default_factory`
+of one parameter gets the values of the fields declared before it, as in pydantic
+(`ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))`): it runs for new
+instances without the value and for stored items without the attribute.
 
 Automatic fields are set by dynamoxy and are not constructor arguments:
 
@@ -364,11 +367,14 @@ like stored values: a normalizing validator applies (`field(validators=(str.lowe
 `email="Ada@Example.com"` find `ada@example.com`), and a value the field refuses raises
 `ValueError` before any request; conditions (`where()`, `filter()`) compare the value as given.
 Stored keys (`{"user_id": "u1"}`, `User.key(...)`) are used as they are by the calls that take
-one: `batch_get`, `update`, `delete`, `batch_delete` and transaction operations, but not `get`,
-`exists` or `query`. Read an item whose key predates a constraint or validator with
-`users.batch_get([{"user_id": "Ada"}])`. Pydantic models run the field's pydantic validators on
-key values and on values `update()` sets, except validators that take a `ValidationInfo` and
-model validators (a field whose `PlainValidator` takes one has only its type checked).
+one: `get`, `get_or_raise` and `exists` (in place of the key values), `query(key={...})` (the
+partition and sort key of the table or an index, by attribute name), `batch_get`, `update`,
+`delete`, `batch_delete` and transaction operations. Read an item whose key predates a
+constraint or validator with `users.get({"user_id": "Ada"})`, and index entries with
+`accounts.query(index=Account.by_email, key={"email": "Ada@Example.com"})`. Pydantic models
+run the field's pydantic validators on key values and on values `update()` sets, except
+validators that take a `ValidationInfo` and model validators (a field whose `PlainValidator`
+takes one has only its type checked).
 
 ### Queries
 
@@ -961,6 +967,7 @@ Every error derives from `dynamoxy.DynamoxyError` and has `.retryable`. Service 
 | Error | Raised when | What to do |
 | --- | --- | --- |
 | `ValidationError` | A value or request is invalid (before any I/O for models); `.errors` lists fields | Fix the input |
+| `ItemTooLargeError` | A `ValidationError`: an item is over DynamoDB's 400 KB limit (with its local index entries); in transactions, in `CancellationReason.error` | Store large values elsewhere (S3) and keep a reference |
 | `ItemNotFoundError` | `get_or_raise()`, `one()`, or `update()` of a missing item | 404 or create it |
 | `ItemAlreadyExistsError` | `create()` of an existing key | Conflict; choose another key |
 | `VersionConflictError` | `save()`/`update()`/`delete()` of a stale instance | Reload, re-apply, retry |
@@ -1059,6 +1066,10 @@ async def test_signup(client: dynamoxy.Client) -> None:
 ```
 
 - `testing.memory_client(store=...)`: clients sharing a `dynamoxy.MemoryStore` share data.
+- `testing.create_tables(client_or_store, *models)` and `testing.memory_client(tables=(User,))`
+  create tables at once, without awaiting (`ACTIVE`, TTL enabled), for synchronous fixtures and
+  factories; `store.clear()` empties every table and keeps its definition, and `store.reset()`
+  deletes the tables too.
 - `testing.inject_fault(client, operation="PutItem", error="throttling", times=2)`: throttling,
   server errors, latency (`latency=0.5`), unprocessed batch items (`unprocessed=True`) and
   lost responses of applied writes (`lose_response=True`) and refused connections, which send

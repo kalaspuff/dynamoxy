@@ -236,7 +236,7 @@ def field(
 def field(
     *,
     default: Any = ...,
-    default_factory: Callable[[], Any] | None = None,
+    default_factory: Callable[[], Any] | Callable[[dict[str, Any]], Any] | None = None,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
     unique: bool = False,
@@ -255,7 +255,7 @@ def field(
 def field(
     *,
     default: Any = MISSING,
-    default_factory: Callable[[], Any] | None = None,
+    default_factory: Callable[[], Any] | Callable[[dict[str, Any]], Any] | None = None,
     template: str | None = None,
     init: bool = True,
     attribute_name: str | None = None,
@@ -278,7 +278,11 @@ def field(
     Args:
         default: Value used when none is given; each instance gets its own copy of a mutable
             one (a list, a dict, a document).
-        default_factory: Creates the value when none is given (``list``, ``uuid4``, ...).
+        default_factory: Creates the value when none is given (``list``, ``uuid4``, ...). A
+            function of one parameter gets the values of the fields declared before it, by name
+            and validated, as pydantic's ``default_factory=lambda data: ...`` does
+            (``lambda values: values["starts_at"] + timedelta(days=60)``); items without the
+            attribute read it from their stored values the same way.
         template: Derive the value from other fields (``"STATUS#{status}"``); such fields are
             not passed to the constructor and are recomputed on every write. Typical for
             generic index keys in single-table design.
@@ -308,6 +312,7 @@ def field(
         **_options(
             default=default,
             default_factory=default_factory,
+            default_factory_takes_data=_takes_values(default_factory) or None,
             template=template,
             attribute_name=attribute_name,
             codec=codec,
@@ -516,16 +521,53 @@ def version(*, init: Literal[False] = False, attribute_name: str | None = None, 
     return _auto("version", attribute_name, None, description=description)
 
 
-def ttl(*, default: Any = MISSING, attribute_name: str | None = None, description: str | None = None) -> Any:
+def ttl(
+    *,
+    default: Any = MISSING,
+    default_factory: Callable[[], Any] | Callable[[dict[str, Any]], Any] | None = None,
+    attribute_name: str | None = None,
+    description: str | None = None,
+) -> Any:
     """The Time to Live attribute: when DynamoDB may delete the item.
 
     A ``datetime`` (or ``int`` epoch seconds) after which DynamoDB deletes the item, typically
     within a few days; reads may still return it until then. Like any field it is required
-    unless it has a default: ``expires_at: Attr[datetime | None] = ttl(default=None)``.
+    unless it has a default: ``expires_at: Attr[datetime | None] = ttl(default=None)``, or one
+    computed from the fields declared before it, as with :func:`field`
+    (``ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))``).
 
     Stored as epoch seconds. ``client.create_tables()`` and ``ensure_tables()`` enable TTL on it.
     """
-    return Attr(**_options(auto="ttl", attribute_name=attribute_name, default=default, description=description))
+    return Attr(
+        **_options(
+            auto="ttl",
+            attribute_name=attribute_name,
+            default=default,
+            default_factory=default_factory,
+            default_factory_takes_data=_takes_values(default_factory) or None,
+            description=description,
+        )
+    )
+
+
+def _takes_values(factory: Callable[..., Any] | None) -> bool:
+    """Whether a default factory takes the values of the other fields: one positional parameter, no default.
+
+    The rule of pydantic's ``default_factory``: ``list`` and ``dict`` (an optional parameter) and
+    ``uuid4`` (none) take nothing.
+    """
+    if factory is None:
+        return False
+    import inspect
+
+    try:
+        parameters = list(inspect.signature(factory).parameters.values())
+    except (TypeError, ValueError):  # a builtin without a signature
+        return False
+    positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    return (
+        len(parameters) == 1 and parameters[0].kind in positional and parameters[0].default is inspect.Parameter.empty
+    )
 
 
 # ---- markers for pydantic models (Annotated[...] metadata) ----------------------------------

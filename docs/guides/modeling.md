@@ -100,7 +100,27 @@ field existed), except where a missing attribute is how a value is stored: `X | 
 it as `None` and set fields as an empty set, whatever their default, so that `None` and emptied
 sets read back as written ([ADR 0019](../adr/0019-missing-attributes-read-as-none-or-empty-sets.md)).
 A mutable default (`field(default=[])`, a document) is copied for each instance, as in pydantic;
-`default_factory=` works too.
+`default_factory=` works too. A factory of one parameter gets the values of the fields declared
+before it, by name and validated, as pydantic's `default_factory=lambda data: ...` does, so a
+default can follow other fields:
+
+```python
+class Session(dynamoxy.Model, table="sessions"):
+    session_id: Attr[str] = partition_key()
+    starts_at: Attr[datetime]
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(
+        default_factory=lambda values: values["starts_at"] + timedelta(days=60)
+    )
+```
+
+It runs for new instances that are not given the value, and for stored items without the
+attribute (from their stored values), except where a missing attribute is how a value is stored:
+a TTL field reads it as `None`, no expiry, as DynamoDB applies none. An upsert by key stores its
+value, and derived attributes built from it, only when every value it reads is one the upsert
+knows an item holds (the key, the values the actions set), and leaves them out otherwise: the
+item reads the factory's value, and the next write that knows it (`save()`) stores the derived
+attributes. `remove()` of such a field is refused
+(see [updates](writing-data.md)), since what an item without it reads is known only to a read.
 
 Invalid values raise `dynamoxy.ValidationError`; `.errors` lists every `FieldError` (`path`,
 `message`, `value`). Validation runs on construction, on attribute assignment, and before every
@@ -122,11 +142,16 @@ take prefixes and bounds, which constraints and validators are not made for. Pyd
 run the field's pydantic validators on key values (see the [pydantic guide](pydantic.md)).
 
 A stored key, a dict of the key attributes with their stored values (`User.key("u1")`,
-`{"user_id": "u1"}`), is used as it is. `batch_get()`, `update()`, `delete()`, `batch_delete()`
-and the `update()`, `delete()` and `check()` of transactions take one, so they reach an item
-whose key predates a constraint or validator, which `get()` and `query()` refuse or normalize:
-`await users.batch_get([{"user_id": "Ada"}])`, or `client.table("users").get({"user_id": "Ada"})`
-for the stored item as a dict.
+`{"user_id": "u1"}`), is used as it is. `get()`, `get_or_raise()` and `exists()` take one in
+place of the key values, `query()` takes the partition (and sort) key of the table or an index as
+stored with `key=`, and `batch_get()`, `update()`, `delete()`, `batch_delete()` and the
+`update()`, `delete()` and `check()` of transactions take one too, so they reach an item whose
+key predates a constraint or validator that key values would refuse or normalize:
+
+```python
+await users.get({"user_id": "Ada"})  # stored before user_id was lower-cased
+await accounts.query(index=Account.by_email, key={"email": "Ada@Example.com"}).all()
+```
 
 ## Automatic fields
 

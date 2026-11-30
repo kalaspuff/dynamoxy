@@ -13,6 +13,7 @@ DynamoDB also carry ``.code`` (e.g. ``"ConditionalCheckFailedException"``), ``.m
     DynamoxyError
     ├── ConfigurationError
     ├── ValidationError                  (.errors: field errors for model validation)
+    │   ├── ItemTooLargeError            an item over DynamoDB's 400 KB limit
     │   └── ItemDecodeError              a stored item does not match its model
     ├── ItemNotFoundError                get_or_raise() found nothing
     ├── ServiceError
@@ -38,6 +39,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
+from dynamoxy import _core
 from dynamoxy._core import (
     AccessDeniedError,
     BackupError,
@@ -49,6 +51,7 @@ from dynamoxy._core import (
     IdempotentParameterMismatchError,
     InternalServerError,
     ItemCollectionSizeLimitExceededError,
+    ItemTooLargeError,
     LimitExceededError,
     ResourceInUseError,
     ResourceNotFoundError,
@@ -82,6 +85,7 @@ __all__ = [
     "ItemCollectionSizeLimitExceededError",
     "ItemDecodeError",
     "ItemNotFoundError",
+    "ItemTooLargeError",
     "LimitExceededError",
     "ResourceInUseError",
     "ResourceNotFoundError",
@@ -385,6 +389,22 @@ class CancellationReason:
     def failed(self) -> bool:
         """Whether this operation failed."""
         return self.code != "None"
+
+
+def item_too_large(
+    message: str | None, operation: str | None = None, cause: BaseException | None = None
+) -> ItemTooLargeError | None:
+    """The :class:`ItemTooLargeError` of a cancellation reason whose message is DynamoDB's for the item limit.
+
+    It carries the service fields of ``cause`` (the canceled transaction: ``.request_id``,
+    ``.attempts``, ...), with the reason's own ``.message``.
+    """
+    if not message or not _core.is_item_size_message(message):
+        return None
+    error = ItemTooLargeError(f"{operation}: {message}" if operation else message)
+    _copy_service_fields(error, cause)
+    error.message = message  # pyrefly: ignore[missing-attribute]
+    return error
 
 
 def cancellation_reasons(error: TransactionCanceledError) -> list[CancellationReason]:

@@ -4,6 +4,7 @@
 //! DynamoxyError                        .retryable .code .message .operation .request_id .status_code
 //! ├── ConfigurationError               invalid client configuration
 //! ├── ValidationError                  invalid request (local, or DynamoDB's ValidationException)
+//! │   └── ItemTooLargeError            an item over DynamoDB's 400 KB limit
 //! ├── ServiceError                     any other error returned by DynamoDB
 //! │   ├── ConditionalCheckFailedError  .item (the old item when requested)
 //! │   ├── TransactionCanceledError     .reasons [(code, message, item), ...]
@@ -47,6 +48,12 @@ create_exception!(
     ValidationError,
     DynamoxyError,
     "An invalid request, detected locally or by DynamoDB."
+);
+create_exception!(
+    dynamoxy.errors,
+    ItemTooLargeError,
+    ValidationError,
+    "An item (with its entries in the table's local indexes) is over DynamoDB's 400 KB limit."
 );
 create_exception!(dynamoxy.errors, ServiceError, DynamoxyError, "An error returned by DynamoDB.");
 create_exception!(
@@ -160,6 +167,7 @@ fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
     let err = match &error {
         Error::Config(message) => ConfigurationError::new_err(message.clone()),
         Error::Validation(message) => ValidationError::new_err(message.clone()),
+        Error::Service(service) if service.is_item_too_large() => ItemTooLargeError::new_err(service.to_string()),
         Error::Service(service) => service_class(service.kind)(service.to_string()),
         Error::Transport { .. } => TransportError::new_err(error.to_string()),
         Error::OutcomeUnknown { .. } => WriteOutcomeUnknownError::new_err(error.to_string()),
@@ -214,6 +222,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("DynamoxyError", py.get_type::<DynamoxyError>()),
         ("ConfigurationError", py.get_type::<ConfigurationError>()),
         ("ValidationError", py.get_type::<ValidationError>()),
+        ("ItemTooLargeError", py.get_type::<ItemTooLargeError>()),
         ("ServiceError", py.get_type::<ServiceError>()),
         ("ConditionalCheckFailedError", py.get_type::<ConditionalCheckFailedError>()),
         ("TransactionCanceledError", py.get_type::<TransactionCanceledError>()),

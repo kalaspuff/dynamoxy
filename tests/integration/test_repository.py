@@ -722,6 +722,60 @@ async def test_projections_read_partial_pydantic_instances(client: dynamoxy.Clie
     assert (account.owner, account.balance) == ("Ada", Decimal(6))
 
 
+class Blob(Model, table="blobs"):
+    """Items over DynamoDB's 400 KB limit, alone or with their local index entries."""
+
+    blob_id: Attr[str] = partition_key()
+    part: Attr[str] = sort_key(default="0")
+    data: Attr[str] = field(default="")
+    tag: Attr[str] = field(default="t")
+
+    by_tag = dynamoxy.LocalIndex(sort_key=tag)  # holds every attribute: an item counts twice
+
+
+async def test_items_over_the_size_limit_raise_item_too_large_error(client: dynamoxy.Client, backend: str) -> None:
+    await client.create_tables(Blob)
+    blobs = client.model(Blob)
+    big = "x" * 500_000
+    with pytest.raises(dynamoxy.ItemTooLargeError, match="Item size has exceeded the maximum allowed size") as caught:
+        await blobs.put(Blob(blob_id="b1", data=big))
+    assert isinstance(caught.value, dynamoxy.ValidationError), "a ValidationError, as before"
+    assert (caught.value.code, caught.value.operation) == ("ValidationException", "PutItem")
+    await blobs.put(Blob(blob_id="b2", data="small"))
+    with pytest.raises(dynamoxy.ItemTooLargeError, match="Item size to update has exceeded"):
+        await blobs.update(Blob.key("b2", "0"), Blob.data.set(big))
+    with pytest.raises(dynamoxy.ItemTooLargeError):
+        await client.transaction().put(Blob(blob_id="b3", data=big)).commit()
+    with pytest.raises(dynamoxy.UnprocessedItemsError) as unprocessed:
+        await blobs.batch_put([Blob(blob_id="b4", data=big)])
+    assert isinstance(unprocessed.value.error, dynamoxy.ItemTooLargeError)
+    if backend == "emulator":
+        return  # MiniStack does not count local index entries (docs/parity, "Size limits")
+    # 210 KB, and as much in the local index: DynamoDB cancels the transaction for that operation.
+    with pytest.raises(dynamoxy.TransactionCanceledError) as canceled:
+        await client.transaction().put(Blob(blob_id="b5", data="y" * 210_000)).commit()
+    [reason] = canceled.value.cancellation_reasons
+    assert isinstance(reason.error, dynamoxy.ItemTooLargeError)
+    assert str(reason.error) == "put Blob: Item size has exceeded the maximum allowed size"
+    assert canceled.value.errors == (reason.error,)
+    assert (reason.error.operation, reason.error.attempts) == ("TransactWriteItems", canceled.value.attempts)
+    # A model with unique attributes writes its item and guards in a transaction of its own.
+    await client.create_tables(UniqueBlob)
+    with pytest.raises(dynamoxy.ItemTooLargeError, match=r"^create UniqueBlob: Item size has exceeded"):
+        await client.model(UniqueBlob).create(UniqueBlob(blob_id="u1", handle="h", data="y" * 210_000))
+    assert await client.model(UniqueBlob).get("u1", "0") is None
+
+
+class UniqueBlob(Model, table="unique-blobs"):
+    blob_id: Attr[str] = partition_key()
+    part: Attr[str] = sort_key(default="0")
+    handle: Attr[str] = field(unique=True)
+    data: Attr[str] = field(default="")
+    tag: Attr[str] = field(default="t")
+
+    by_tag = dynamoxy.LocalIndex(sort_key=tag)
+
+
 async def test_global_and_local_indexes(events: dynamoxy.Repository[Event]) -> None:
     await events.batch_put(
         [Event(stream=f"s{index % 3}", seq=index, kind="a" if index < 5 else "b") for index in range(10)]
@@ -1304,6 +1358,118 @@ async def test_set_none_removes_attributes(users: dynamoxy.Repository[User]) -> 
         await users.update(user, User.name.set(None))  # type: ignore[call-overload]
 
 
+class Pass(Model, table="passes"):
+    """Defaults computed from the fields declared before them."""
+
+    pass_id: Attr[str] = partition_key()
+    starts_at: Attr[datetime]
+    holder: Attr[str] = field(default="")
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(
+        default_factory=lambda values: values["starts_at"] + timedelta(days=60)
+    )
+    label: Attr[str] = field(default_factory=lambda values: f"pass {values['pass_id']}")
+    year: Attr[str] = field(default_factory=lambda values: f"{values['starts_at']:%Y}")
+
+
+async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> None:
+    await client.create_tables(Pass)
+    passes = client.model(Pass)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    created = await Pass.create(client, pass_id="p1", starts_at=start)
+    assert (created.expires_at, created.label) == (start + timedelta(days=60), "pass p1")
+    stored = await passes.table.get({"pass_id": "p1"})
+    assert stored is not None
+    assert stored["expires_at"] == int((start + timedelta(days=60)).timestamp()), "a TTL in epoch seconds"
+    # An item written before the field existed computes it from its stored values, also when an
+    # update refreshes an instance from the item it returns.
+    await passes.table.put({"pass_id": "p2", "starts_at": "2026-01-01T00:00:00.000000+00:00", "holder": "ada"})
+    old = await passes.get_or_raise("p2")
+    assert (old.label, old.expires_at) == ("pass p2", None), "a missing TTL attribute is no expiry"
+    renamed = await passes.update(old, Pass.holder.set("bob"))
+    assert (renamed.holder, renamed.label) == ("bob", "pass p2")
+    # An upsert that creates the item computes them from the key and the values it sets; it adds
+    # no TTL, which would also give an existing item without one (no expiry) an expiry.
+    made = await passes.update(Pass.key("p3"), Pass.starts_at.set(start), upsert=True)
+    assert (made.label, made.expires_at) == ("pass p3", None)
+    # A factory that reads a value the upsert does not know leaves the attribute to the reads.
+    late = await passes.update(Pass.key("p4"), Pass.starts_at.set_if_not_exists(start), upsert=True)
+    assert (late.starts_at, late.year, late.label) == (start, "2026", "pass p4"), "read from the stored starts_at"
+    late_item = await passes.table.get({"pass_id": "p4"})
+    assert late_item is not None
+    assert "year" not in late_item, "the upsert did not know starts_at"
+    assert late_item["label"] == "pass p4", "label knew its values"
+    assert (await passes.get_or_raise("p4")).year == "2026"
+    with pytest.raises(ValueError, match="nothing sets the required field"):
+        await passes.update(Pass.key("p5"), Pass.holder.set("cy"), upsert=True)
+
+
+class Item(Model, table="items-defaults"):
+    item_id: Attr[str] = partition_key()
+    kind: Attr[str] = field(default="basic")
+    label: Attr[str] = field(default_factory=lambda values: f"{values['kind']}-{values['item_id']}")
+    tag: Attr[str] = field(default_factory=lambda values: f"tag {values['item_id']}", max_length=8)
+    shade: Attr[str] = field(default_factory=lambda values: f"{values.get('kind', 'basic')} shade")
+    count: Attr[int] = field(default=0)
+    gsi1pk: Attr[str] = field(template="LABEL#{label}")
+
+    by_label = GlobalIndex(partition_key=gsi1pk)
+
+
+class Fraction(Model, table="fractions"):
+    fraction_id: Attr[str] = partition_key()
+    n: Attr[int] = field(default=0)
+    inverse: Attr[float] = field(default_factory=lambda values: 1 / values["n"])
+    count: Attr[int] = field(default=0)
+
+
+async def test_upserts_compute_defaults_from_values_they_know(client: dynamoxy.Client) -> None:
+    await client.create_tables(Item)
+    items = client.model(Item)
+    # An item stored without label and tag: its reads compute them from what it stores.
+    await items.table.put({"item_id": "a", "kind": "premium"})
+    assert (await items.get_or_raise("a")).label == "premium-a"
+    updated = await items.update(Item.key("a"), Item.count.add(1), upsert=True)
+    assert updated.label == "premium-a", "not 'basic-a' from the default of kind, kept for good by if_not_exists"
+    assert updated.shade == "premium shade", "a factory that reads with get() is left to the reads too"
+    stored = await items.table.get({"item_id": "a"})
+    assert stored is not None
+    assert not {"label", "shade"} & stored.keys()
+    assert "gsi1pk" not in stored, "no index key rendered from a made-up label"
+    # A created item reads the factory's value; the derived attributes built from it wait for a
+    # write that knows the values the factory reads.
+    created = await items.update(Item.key("c"), Item.count.add(1), upsert=True)
+    assert (created.label, created.gsi1pk) == ("basic-c", None)
+    await created.save()
+    assert [item.item_id for item in await items.query(index=Item.by_label, gsi1pk="LABEL#basic-c").all()] == ["c"]
+    # A factory that fails on made-up values (the default n=0) is not called with them.
+    await client.create_tables(Fraction)
+    await client.table("fractions").put({"fraction_id": "f", "n": 2})
+    bumped = await client.model(Fraction).update(Fraction.key("f"), Fraction.count.add(1), upsert=True)
+    assert (bumped.inverse, bumped.count) == (0.5, 1)
+
+    made = await items.update(Item.key("b"), Item.kind.set("gold"), upsert=True)
+    assert (made.label, made.tag) == ("gold-b", "tag b"), "from the values the upsert sets"
+    with pytest.raises(dynamoxy.ValidationError, match=r"tag: must have at most 8"):
+        await items.update(Item.key("long-id"), Item.kind.set("gold"), upsert=True)  # validated like given values
+
+
+class Inverse(Model, table="inverses"):
+    inverse_id: Attr[str] = partition_key()
+    n: Attr[int] = field(default=1)
+    inverse: Attr[float] = field(default_factory=lambda values: 1 / values["n"])
+
+
+async def test_errors_of_default_factories_say_the_write_was_applied(client: dynamoxy.Client) -> None:
+    await client.create_tables(Inverse)
+    inverses = client.model(Inverse)
+    await inverses.table.put({"inverse_id": "i1", "n": 2})
+    loaded = await inverses.get_or_raise("i1")
+    assert loaded.inverse == 0.5
+    with pytest.raises(dynamoxy.ItemDecodeError, match="the update was applied, but the item it returned does not"):
+        await inverses.update(loaded, Inverse.n.set(0))
+    assert (await inverses.table.get({"inverse_id": "i1"}) or {})["n"] == 0
+
+
 class BlankAsMissing(dynamoxy.codecs.StrCodec):
     """Stores ``""`` as no attribute (DynamoDB refuses an empty string as an index key value)."""
 
@@ -1502,6 +1668,52 @@ async def test_stored_keys_reach_items_stored_before_a_validator(client: dynamox
     assert await members.get("Bob") is None, "get() looks up 'bob'"
     assert [member.handle for member in await members.batch_get([{"handle": "Bob"}])] == ["Bob"]
     assert await client.table("members").get({"handle": "Bob"}) == legacy
+
+
+async def test_typed_reads_take_keys_as_stored(client: dynamoxy.Client) -> None:
+    await client.create_tables(Member)
+    members = client.model(Member)
+    legacy = {"handle": "Bob", "email": "Bob@Example.com", "team": "core"}  # before the validators lower-cased
+    await client.table("members").put(legacy)
+    await members.create(Member(handle="ada", email="ada@example.com"))
+    assert await members.get("Bob") is None, "values are normalized: get() looks up 'bob'"
+    found = await members.get({"handle": "Bob"})
+    assert found is not None
+    assert (found.handle, found.email) == ("Bob", "Bob@Example.com"), "a stored key is used as it is"
+    assert (await members.get_or_raise({"handle": "Bob"})).handle == "Bob"
+    assert await members.exists({"handle": "Bob"})
+    assert await members.get({"handle": "ADA"}) is None, "a stored key, as update() and delete() take it: not 'ada'"
+    by_email = await members.query(index=Member.by_email, key={"email": "Bob@Example.com"}).all()
+    assert [member.handle for member in by_email] == ["Bob"]
+    assert await members.query(index=Member.by_email, email="Bob@Example.com").all() == [], "normalized"
+    assert [member.handle for member in await members.query(key={"handle": "Bob"}).all()] == ["Bob"]
+    with_sort = await Member.query(client, index=Member.by_team, key={"team": "core", "handle": "Bob"}).all()
+    assert [member.handle for member in with_sort] == ["Bob"]
+    assert len(await members.query(index=Member.by_team, key={"team": "core"}).all()) == 2
+    with pytest.raises(
+        ValueError, match=r"query\(key=\.\.\.\) of index 'by_email' takes its key attributes as stored, 'email'"
+    ):
+        members.query(index=Member.by_email, key={"handle": "Bob"})
+    with pytest.raises(ValueError, match=r"'email' must hold its stored value \(S\), not int"):
+        members.query(index=Member.by_email, key={"email": 5})
+    with pytest.raises(ValueError, match="as field values or as stored"):
+        members.query(index=Member.by_email, key={"email": "x"}, email="x")
+
+
+class Keyed(Model, table="keyed"):
+    """A key attribute stored as ``key``, which reads may name as a keyword."""
+
+    keyed_id: Attr[str] = partition_key(attribute_name="key")
+    note: Attr[str] = field(default="")
+
+
+async def test_queries_take_a_key_attribute_stored_as_key(client: dynamoxy.Client) -> None:
+    await client.create_tables(Keyed)
+    keyed = client.model(Keyed)
+    await keyed.create(Keyed(keyed_id="k1"))
+    assert [item.keyed_id for item in await keyed.query(key="k1").all()] == ["k1"], "the attribute name"
+    assert [item.keyed_id for item in await keyed.query(key={"key": "k1"}).all()] == ["k1"], "a stored key"
+    assert [item.keyed_id for item in await keyed.query(keyed_id="k1").all()] == ["k1"]
 
 
 async def test_writes_by_key_validate_key_values(client: dynamoxy.Client) -> None:

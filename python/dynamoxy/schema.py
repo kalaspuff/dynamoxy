@@ -555,11 +555,12 @@ class FieldSpec:
 
         Instances never share a mutable default (``field(default=[])``, a document), as in
         pydantic: changing the value of one instance would change it for all of them. A factory
-        that takes data gets ``data``, the values of the other fields by Python name.
+        that takes data gets a copy of ``data``, the values of the other fields by Python name
+        (``__dynamoxy_state__`` and other names that are not fields left out).
         """
         if self.default_factory is not None:
             if self.default_factory_takes_data:
-                return self.default_factory(dict(data or {}))
+                return self.default_factory({name: value for name, value in (data or {}).items() if name[:2] != "__"})
             return self.default_factory()
         default = self.default
         if default.__class__ in _SHARED_DEFAULTS or isinstance(default, enum.Enum):
@@ -895,6 +896,13 @@ class ModelSchema:
         self._load_stored: Callable[[dict[str, Any], dict[str, Any], Repository[Any] | None], Any] | None = getattr(
             self.adapter, "load_stored", None
         )
+        # Fields whose default factory takes the other values, which decoding computes for items
+        # without the attribute (adapters whose models do it themselves leave them out: pydantic).
+        self._value_defaults: tuple[FieldSpec, ...] = (
+            ()
+            if getattr(self.adapter, "computes_value_defaults", False)
+            else tuple(spec for spec in fields if spec.default_factory_takes_data)
+        )
         # Sets an instance's fields and stored item at once (adapters whose instances take decoded
         # values as they are: native models).
         self._load_into: Callable[[Any, dict[str, Any], dict[str, Any], Repository[Any] | None], None] | None = getattr(
@@ -1112,6 +1120,8 @@ class ModelSchema:
         if values is None:
             values = self._decoded_values(item)
         try:
+            if self._value_defaults:
+                self._fill_value_defaults(values)  # the application's factories may raise anything
             load_stored = self._load_stored
             if load_stored is not None:
                 return load_stored(values, stored, repository)
@@ -1214,6 +1224,16 @@ class ModelSchema:
             error.errors = tuple(errors)
             raise error
         return values
+
+    def _fill_value_defaults(self, values: dict[str, Any]) -> None:
+        """Sets the fields that a stored item lacks and whose default factory takes the other values.
+
+        In field order, from the item's values (pydantic models compute them themselves, with
+        their validated data).
+        """
+        for spec in self._value_defaults:
+            if spec.name not in values:
+                values[spec.name] = spec.initial(values)
 
     def _decoded_values(self, item: Mapping[str, Any]) -> dict[str, Any]:
         """The field values of a stored item, the slow way: every problem is reported.

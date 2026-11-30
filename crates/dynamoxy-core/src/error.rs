@@ -244,6 +244,14 @@ impl ServiceError {
         Self::new("ValidationException", message)
     }
 
+    /// Whether this is DynamoDB's refusal of an item over its 400 KB limit (counted with the
+    /// item's entries in the table's local secondary indexes): a `ValidationException` whose
+    /// message is one of [`ITEM_SIZE_MESSAGES`], also inside the `1 validation error detected: `
+    /// envelope.
+    pub fn is_item_too_large(&self) -> bool {
+        self.kind == ErrorKind::Validation && is_item_size_message(&self.message)
+    }
+
     /// `ConditionalCheckFailedException`, with the old item if it was requested.
     pub fn conditional_check_failed(item: Option<Item>) -> Self {
         Self { item, ..Self::new("ConditionalCheckFailedException", "The conditional request failed") }
@@ -366,9 +374,39 @@ impl Error {
     }
 }
 
+/// DynamoDB's message for an item over its 400 KB limit: of `PutItem`, `BatchWriteItem` and the
+/// cancellation reasons of `TransactWriteItems` (measured in eu-north-1, docs/parity).
+pub const ITEM_SIZE_MESSAGE: &str = "Item size has exceeded the maximum allowed size";
+
+/// DynamoDB's message for an `UpdateItem` that makes an item exceed its 400 KB limit.
+pub const UPDATE_SIZE_MESSAGE: &str = "Item size to update has exceeded the maximum allowed size";
+
+/// DynamoDB's messages for an item over its 400 KB limit ([`ITEM_SIZE_MESSAGE`],
+/// [`UPDATE_SIZE_MESSAGE`]).
+pub const ITEM_SIZE_MESSAGES: [&str; 2] = [ITEM_SIZE_MESSAGE, UPDATE_SIZE_MESSAGE];
+
+/// Whether `message` is (or holds) one of [`ITEM_SIZE_MESSAGES`].
+pub fn is_item_size_message(message: &str) -> bool {
+    ITEM_SIZE_MESSAGES.iter().any(|known| message.contains(known))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_size_refusals_are_recognized() {
+        assert!(ServiceError::validation("Item size has exceeded the maximum allowed size").is_item_too_large());
+        assert!(
+            ServiceError::validation("Item size to update has exceeded the maximum allowed size").is_item_too_large()
+        );
+        assert!(
+            ServiceError::validation("1 validation error detected: Item size has exceeded the maximum allowed size")
+                .is_item_too_large()
+        );
+        assert!(!ServiceError::validation("One or more parameter values were invalid").is_item_too_large());
+        assert!(!ServiceError::new("InternalServerError", ITEM_SIZE_MESSAGES[0]).is_item_too_large(), "not a refusal");
+    }
 
     #[test]
     fn codes_are_classified() {

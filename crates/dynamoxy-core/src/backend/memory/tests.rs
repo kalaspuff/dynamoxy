@@ -3046,3 +3046,56 @@ async fn names_values_and_messages_follow_dynamodb() {
         "One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."
     );
 }
+
+#[tokio::test]
+async fn clear_empties_the_tables_and_keeps_their_definitions() {
+    let backend = backend_with_table().await;
+    seed_query_data(&backend).await;
+    backend
+        .update_time_to_live(UpdateTimeToLiveInput {
+            table_name: "items".into(),
+            attribute_name: "expires".into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    backend.create_backup("items", "before").await.unwrap();
+    backend.inject_fault(Fault { operation: None, table: None, kind: FaultKind::Unprocessed, times: 5 });
+    backend.clear();
+    let description = backend.describe_table("items").await.unwrap();
+    assert_eq!(description.table_status, TableStatus::Active);
+    assert_eq!(description.item_count, 0);
+    assert_eq!(description.global_secondary_indexes.len(), 1, "the indexes stay");
+    assert!(backend.query(query("pk = :p", values(&[(":p", s("p"))]))).await.unwrap().items.is_empty());
+    let by_status =
+        QueryInput { index_name: Some("by_status".into()), ..query("#s = :s", values(&[(":s", s("even"))])) };
+    let by_status = QueryInput { expression_attribute_names: names(&[("#s", "status")]), ..by_status };
+    assert!(backend.query(by_status.clone()).await.unwrap().items.is_empty(), "and so do their entries");
+    assert!(backend.list_backups(ListBackupsInput::default()).await.unwrap().backups.is_empty());
+    let ttl = backend.describe_time_to_live("items").await.unwrap();
+    assert_eq!(ttl.attribute_name.as_deref(), Some("expires"), "Time to Live stays enabled");
+    // The faults are gone, and the table takes items again.
+    seed_query_data(&backend).await;
+    assert_eq!(backend.query(by_status).await.unwrap().items.len(), 5);
+}
+
+#[tokio::test]
+async fn tables_created_at_once_are_active_with_their_ttl() {
+    let backend = MemoryBackend::default();
+    let description = backend.create_table_active(table_input("items"), Some("expires".into())).unwrap();
+    assert_eq!(description.table_status, TableStatus::Active);
+    let described = backend.describe_table("items").await.unwrap();
+    assert_eq!(described.table_status, TableStatus::Active, "not CREATING first");
+    assert!(described.global_secondary_indexes.iter().all(|index| index.index_status == Some(IndexStatus::Active)));
+    assert_eq!(backend.describe_time_to_live("items").await.unwrap().attribute_name.as_deref(), Some("expires"));
+    put(&backend, item([("pk", s("p")), ("sk", n(1))])).await;
+    let again = backend.create_table_active(table_input("items"), None).unwrap_err();
+    assert_eq!(code(&again), "ResourceInUseException");
+    let mut bad = table_input("bad");
+    bad.key_schema = keys("missing", None);
+    assert_eq!(code(&backend.create_table_active(bad, None).unwrap_err()), "ValidationException");
+    assert_eq!(
+        code(&backend.create_table_active(table_input("x2"), Some(String::new())).unwrap_err()),
+        "ValidationException"
+    );
+}

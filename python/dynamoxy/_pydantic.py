@@ -92,6 +92,9 @@ class PydanticAdapter:
         instance.__dict__[name] = value
         instance.__pydantic_fields_set__.add(name)
 
+    #: Pydantic computes defaults from data itself (``default_factory=lambda data: ...``).
+    computes_value_defaults = True
+
     def create(self, values: dict[str, Any]) -> Any:
         try:
             return self.model.model_validate(values)

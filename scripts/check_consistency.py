@@ -70,6 +70,7 @@ CONFIGURATION: dict[str, Any] = {
     "`client.create_tables(...)`": dynamoxy.Client.create_tables,
     "`Table.create(...)`": dynamoxy.Table.create,
     "`testing.memory_client(...)`": dynamoxy.testing.memory_client,
+    "`testing.create_tables(...)`": dynamoxy.testing.create_tables,
     "`testing.inject_fault(...)`": dynamoxy.testing.inject_fault,
 }
 

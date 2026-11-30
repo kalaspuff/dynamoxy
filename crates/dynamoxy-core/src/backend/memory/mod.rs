@@ -41,7 +41,7 @@ use crate::types::{
     DeleteItemInput, ExecuteStatementInput, ExecuteStatementOutput, ExecuteTransactionInput, ExecuteTransactionOutput,
     GetItemInput, GetItemOutput, ListBackupsInput, ListBackupsOutput, ListTablesInput, ListTablesOutput,
     ListTagsOutput, PutItemInput, QueryInput, QueryOutput, RestoreTableFromBackupInput, RestoreTableToPointInTimeInput,
-    ScanInput, TableDescription, TimeToLiveDescription, TransactGetItemsInput, TransactGetItemsOutput,
+    ScanInput, TableDescription, TableStatus, TimeToLiveDescription, TransactGetItemsInput, TransactGetItemsOutput,
     TransactWriteItemsInput, TransactWriteItemsOutput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput,
     WriteItemOutput,
 };
@@ -272,6 +272,42 @@ impl MemoryBackend {
             }
         }
         deleted
+    }
+
+    /// Deletes every item of every table, and every backup, idempotency token and pending fault.
+    /// The tables keep their keys, indexes, capacity, Time to Live and other settings, so tests can
+    /// share them and start from empty tables.
+    pub fn clear(&self) {
+        let mut state = self.state.lock();
+        for table in state.tables.values_mut() {
+            table.items.clear();
+            for index in &mut table.indexes {
+                index.entries.clear();
+            }
+        }
+        state.backups.clear();
+        state.tokens.clear();
+        state.faults.clear();
+    }
+
+    /// Creates a table at once: `ACTIVE` with its indexes, and with Time to Live enabled on
+    /// `ttl_attribute`. Test setup, without the `CREATING` state that `CreateTable` reports first
+    /// (and without faults); the table is checked as `CreateTable` checks it.
+    pub fn create_table_active(
+        &self,
+        input: CreateTableInput,
+        ttl_attribute: Option<String>,
+    ) -> Result<TableDescription> {
+        if ttl_attribute.as_deref() == Some("") {
+            return Err(ServiceError::validation("TimeToLiveSpecification AttributeName must not be empty").into());
+        }
+        let name = input.table_name.clone();
+        let mut state = self.state.lock();
+        named("CreateTable", admin::create_table(&mut state, input))?;
+        let table = state.tables.get_mut(&name).expect("the table was just created");
+        table.describes_until_active = 0;
+        table.ttl_attribute = ttl_attribute;
+        Ok(table.describe(TableStatus::Active))
     }
 
     /// Deletes every table and backup.

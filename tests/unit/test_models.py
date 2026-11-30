@@ -8,6 +8,7 @@ import textwrap
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Any, Literal
+from uuid import uuid4
 
 import pytest
 
@@ -542,6 +543,16 @@ def test_validators_and_hooks_are_collected() -> None:
     assert [hook.__name__ for hook in schema.hooks["before_save"]] == ["normalize"]
 
 
+def test_partial_instances_compute_defaults_from_the_values_they_read() -> None:
+    schema = schema_of(Session)
+    item = {"session_id": "s1", "starts_at": "2026-01-01T00:00:00.000000+00:00"}
+    read_label = schema.decode_partial(item, frozenset({"starts_at", "label"}))
+    assert read_label.label == "session s1", "read and missing: computed from what was read"
+    not_read = schema.decode_partial(item, frozenset({"starts_at"}))
+    with pytest.raises(AttributeError, match=r"Session\.label was not read"):
+        _ = not_read.label  # its factory may read fields that were not read
+
+
 def test_partial_instances_survive_copies_and_pickles() -> None:
     import pickle
 
@@ -558,6 +569,57 @@ def test_partial_instances_survive_copies_and_pickles() -> None:
         schema.decode_partial({"user_id": "u1", "visits": "many"}, frozenset({"visits"}))
     with pytest.raises(dynamoxy.ItemDecodeError, match=r"name: the stored item has no 'name' attribute"):
         schema.decode_partial({"user_id": "u1"}, frozenset({"name"}))  # read, and required
+
+
+class Session(Model, table="sessions"):
+    """Defaults computed from the fields declared before them."""
+
+    session_id: Attr[str] = partition_key()
+    starts_at: Attr[datetime]
+    expires_at: Attr[datetime | None] = ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))
+    label: Attr[str] = field(default_factory=lambda values: f"session {values['session_id']}", max_length=12)
+    seen: Attr[list[str]] = field(default_factory=list)
+
+
+def test_default_factories_may_take_the_values_of_the_fields_before_them() -> None:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    session = Session(session_id="s1", starts_at=start)
+    assert (session.expires_at, session.label) == (start + timedelta(days=60), "session s1")
+    assert Session(session_id="s1", starts_at=start, expires_at=None, label="mine").label == "mine", "given: not called"
+    with pytest.raises(dynamoxy.ValidationError, match=r"Session is invalid: starts_at: is required$"):
+        Session(session_id="s1")  # type: ignore[call-arg]  # factories are not called with incomplete values
+    with pytest.raises(dynamoxy.ValidationError, match=r"label: must have at most 12"):
+        Session(session_id="a-long-id", starts_at=start)  # the value is validated like a given one
+    # An item without the attribute computes it from its stored values; a TTL attribute that is
+    # missing reads as no expiry, as DynamoDB applies none.
+    stored = Session.from_item({"session_id": "s2", "starts_at": "2026-01-01T00:00:00.000000+00:00"})
+    assert (stored.label, stored.expires_at, stored.seen) == ("session s2", None, [])
+    schema = schema_of(Session)
+    assert [spec.name for spec in schema.fields.values() if spec.default_factory_takes_data] == ["expires_at", "label"]
+    assert schema._values_of({"session_id": "s3", "starts_at": "2026-01-01T00:00:00+00:00"}) is not None
+
+
+class Ratio(Model, table="ratios"):
+    ratio_id: Attr[str] = partition_key()
+    n: Attr[int] = field(default=1)
+    inverse: Attr[float] = field(default_factory=lambda values: 1 / values["n"])
+
+
+def test_errors_of_default_factories_on_reads_are_decode_errors() -> None:
+    with pytest.raises(dynamoxy.ItemDecodeError, match="cannot decode Ratio: division by zero") as caught:
+        Ratio.from_item({"ratio_id": "r", "n": 0})
+    assert caught.value.key == {"ratio_id": "r"}
+
+
+def test_only_factories_of_one_required_parameter_take_values() -> None:
+    from dynamoxy.attributes import _takes_values
+
+    def with_default(values: dict[str, Any] | None = None) -> str:
+        return ""
+
+    assert [_takes_values(factory) for factory in (list, dict, set, uuid4, with_default)] == [False] * 5
+    assert _takes_values(lambda values: values)
+    assert _takes_values(lambda values, /: values)
 
 
 def test_copy_is_not_loaded() -> None:

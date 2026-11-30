@@ -16,7 +16,9 @@ transactions, indexes, paging, capacity), no network, deterministic and fast.
 
 Simulate failures with :func:`inject_fault` (throttling, unprocessed batch items, latency) and
 Time to Live deletion with :func:`purge_expired`. Several clients can share one
-:class:`MemoryStore`.
+:class:`MemoryStore`; :func:`create_tables` (or ``memory_client(tables=...)``) creates tables
+without awaiting, and ``store.clear()`` empties every table while keeping its definition, so
+tests can share the tables and start empty (``store.reset()`` deletes the tables too).
 """
 
 from __future__ import annotations
@@ -27,13 +29,14 @@ from typing import TYPE_CHECKING, Any
 
 from dynamoxy._core import MemoryStore
 from dynamoxy.client import Client, RetryPolicy
+from dynamoxy.errors import ResourceInUseError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
     from dynamoxy.events import Event
 
-__all__ = ["MemoryStore", "capture_events", "inject_fault", "memory_client", "purge_expired"]
+__all__ = ["MemoryStore", "capture_events", "create_tables", "inject_fault", "memory_client", "purge_expired"]
 
 _ERROR_CODES = {
     "throttling": "ProvisionedThroughputExceededException",
@@ -45,14 +48,70 @@ _ERROR_CODES = {
 }
 
 
-def memory_client(*, store: MemoryStore | None = None, **options: Any) -> Client:
+def memory_client(*, store: MemoryStore | None = None, tables: Iterable[type] = (), **options: Any) -> Client:
     """A client backed by an in-memory DynamoDB (a new :class:`MemoryStore` unless given).
+
+    ``tables`` are model classes whose tables the client gets at once, without awaiting, as
+    :func:`create_tables` creates them (with the client's ``table_prefix``), so that synchronous
+    code (a plain pytest fixture, a cached factory) can set up a client::
+
+        client = testing.memory_client(tables=(User, Order))
 
     Retries keep their default policy, with shorter delays so tests stay fast; pass ``retry=``
     to change it. Every other ``Client`` option is accepted.
+
+    Raises:
+        ResourceInUseError: A table of ``tables`` exists in the given ``store`` already.
     """
     options.setdefault("retry", RetryPolicy(base_delay=0.001, max_delay=0.01))
-    return Client(store=store if store is not None else MemoryStore(), **options)
+    client = Client(store=store if store is not None else MemoryStore(), **options)
+    models = tuple(tables)
+    if models:
+        create_tables(client, *models)
+    return client
+
+
+def create_tables(target: Client | MemoryStore, *models: type, exist_ok: bool = False) -> list[str]:
+    """Creates the tables of ``models`` in an in-memory store at once, without awaiting.
+
+    As ``await client.create_tables(*models)`` does (models sharing a table are merged, and Time
+    to Live is enabled on their TTL attributes), but synchronous, and the tables are ``ACTIVE``
+    with their indexes at once: for synchronous fixtures and factories. With a client, the tables
+    get the client's physical names (``table_prefix``); with a store, their logical names.
+
+    Example::
+
+        store = testing.MemoryStore()
+        testing.create_tables(store, User, Order)  # once, e.g. in a session fixture
+        ...
+        store.clear()  # between tests: empty tables, the same definitions
+
+    Args:
+        target: An in-memory client or store.
+        models: Model classes.
+        exist_ok: Skip tables that exist instead of raising ``ResourceInUseError``.
+
+    Returns:
+        The physical names of the tables created.
+
+    Raises:
+        ResourceInUseError: A table exists (unless ``exist_ok``).
+        TypeError: ``target`` is not an in-memory client or store.
+    """
+    from dynamoxy.table import create_table_params, definitions_for
+
+    store = _store(target)
+    created: list[str] = []
+    for definition in definitions_for(models):
+        name = target.table(definition.name).physical_name if isinstance(target, Client) else definition.name
+        try:
+            store.create_table(**create_table_params(definition, name), ttl_attribute=definition.ttl_attribute)
+        except ResourceInUseError:
+            if not exist_ok:
+                raise
+            continue
+        created.append(name)
+    return created
 
 
 def _store(target: Client | MemoryStore) -> MemoryStore:

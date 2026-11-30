@@ -29,6 +29,7 @@ class ValidationError(DynamoxyError):
     # Added by dynamoxy.errors: the field errors of model validation (empty otherwise).
     errors: tuple[FieldError, ...]
 
+class ItemTooLargeError(ValidationError): ...
 class ServiceError(DynamoxyError): ...
 
 class ConditionalCheckFailedError(ServiceError):
@@ -266,6 +267,25 @@ class MemoryStore:
     def clear_faults(self) -> None: ...
     def purge_expired(self, at: float | None = None) -> int: ...
     def reset(self) -> None: ...
+    def clear(self) -> None: ...
+    def create_table(
+        self,
+        table_name: str,
+        *,
+        attribute_definitions: Sequence[tuple[str, str]],
+        key_schema: KeySchemaTuple,
+        local_secondary_indexes: Sequence[Mapping[str, Any]] = ...,
+        global_secondary_indexes: Sequence[Mapping[str, Any]] = ...,
+        billing_mode: str = "PAY_PER_REQUEST",
+        provisioned_throughput: Throughput | None = None,
+        on_demand_throughput: OnDemand | None = None,
+        stream_specification: tuple[bool, str | None] | None = None,
+        sse_specification: tuple[bool, str | None, str | None] | None = None,
+        tags: Mapping[str, str] = ...,
+        table_class: str | None = None,
+        deletion_protection_enabled: bool = False,
+        ttl_attribute: str | None = None,
+    ) -> TableDescriptionDict: ...
 
 @final
 class CoreClient:
@@ -512,6 +532,7 @@ def from_wire(item: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]: ...
 def value_to_wire(value: Any, *, base64_binary: bool = False) -> dict[str, Any]: ...
 def value_from_wire(value: Mapping[str, Any]) -> Any: ...
 def is_reserved_word(name: str) -> bool: ...
+def is_item_size_message(message: str) -> bool: ...
 def _check_expressions(
     *,
     condition: str | None = None,

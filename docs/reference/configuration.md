@@ -87,7 +87,7 @@ subclasses take `datetime_format` too.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `default` | none (required) | Value used when none is given |
-| `default_factory` | `None` | Creates the value when none is given (`list`, `set`, `uuid4`, ...) |
+| `default_factory` | `None` | Creates the value when none is given (`list`, `set`, `uuid4`, ...); a function of one parameter gets the values of the fields declared before it (`lambda values: values["starts_at"] + timedelta(days=60)`) |
 | `template` | `None` | Derive the value from other fields (`"STATUS#{status}"`); not a constructor argument |
 | `init` | `True` | For type checkers only: templated fields pass `init=False` implicitly |
 | `attribute_name` | the field name | DynamoDB attribute name |
@@ -176,6 +176,7 @@ A random token (`Attr[str]`), new on every write, for optimistic locking.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `default` | none (required) | Usually `None`: `expires_at: Attr[datetime \| None] = ttl(default=None)` |
+| `default_factory` | `None` | Creates the value when none is given; a function of one parameter gets the values of the fields declared before it (`lambda values: values["starts_at"] + timedelta(days=60)`) |
 | `attribute_name` | the field name | DynamoDB attribute name (stored as epoch seconds) |
 | `description` | `None` | Documentation of the field |
 
@@ -262,7 +263,16 @@ and TTL settings and never deletes anything.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `store` | a new `MemoryStore` | Share a store between clients to share data |
+| `tables` | `()` | Model classes whose tables the client gets at once, without awaiting, as `testing.create_tables()` creates them (`ACTIVE`, TTL enabled, the client's `table_prefix`) |
 | `options` | — | Any other `Client` option (keyword arguments); `retry` defaults to short delays |
+
+## `testing.create_tables(...)`
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `target` | — | An in-memory client (its physical names) or `MemoryStore` (logical names) |
+| `models` | — | Model classes (positional); models sharing a table are merged |
+| `exist_ok` | `False` | Skip tables that exist instead of raising `ResourceInUseError` |
 
 ## `testing.inject_fault(...)`
 

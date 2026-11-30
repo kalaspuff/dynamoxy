@@ -38,6 +38,37 @@ Every memory client has its own store unless you share one (`store=dynamoxy.Memo
 for example between an application under test and the test's assertions. Configure pytest with
 `asyncio_mode = "auto"` (pytest-asyncio) for async tests.
 
+### Setting up tables without awaiting
+
+`testing.create_tables(client_or_store, *models)` creates the tables of models at once, as
+`await client.create_tables(...)` does (models sharing a table are merged, Time to Live is
+enabled), but synchronously and `ACTIVE` with their indexes right away. With a client the tables
+get its physical names (`table_prefix`), with a store their logical names; `exist_ok=True` skips
+tables that exist. `testing.memory_client(tables=(User, Order))` creates its client's tables the
+same way. So a plain fixture, a cached factory or a FastAPI dependency can build an in-memory
+datastore without an event loop of its own.
+
+`store.clear()` deletes every item of every table, and every backup, idempotency token and
+pending fault, and keeps the tables with their indexes and settings; `store.reset()` deletes the
+tables too. A test suite can create the tables once and empty them for each test:
+
+```python
+@pytest.fixture(scope="session")
+def store() -> dynamoxy.MemoryStore:
+    store = dynamoxy.MemoryStore()
+    testing.create_tables(store, User, Order)
+    return store
+
+
+@pytest.fixture
+def client(store: dynamoxy.MemoryStore) -> dynamoxy.Client:
+    store.clear()  # empty tables, the same definitions
+    return testing.memory_client(store=store)
+```
+
+A new store with its tables for each test costs about 2 ms for 16 tables, so clearing one is
+about convenience, not speed.
+
 ## Simulating failures
 
 ```python

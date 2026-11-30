@@ -149,8 +149,9 @@ instance follow the default. Fields without a default refuse it (`is required an
 removed`), since an item without the attribute would not decode, and so do fields whose default
 comes from a factory other than an empty value's (`list`, `dict`, `set`, ...): each read of such
 an item calls it again, and `uuid4`, `datetime.now` or a function of yours may give another value
-each time, as may pydantic's `default_factory=lambda data: ...`. Set a value instead, or declare
-a fixed default with `default=`.
+each time, as may a factory that takes the values of other fields
+(`default_factory=lambda values: ...`, of native and pydantic models). Set a value instead, or
+declare a fixed default with `default=`.
 
 `increment()`, `decrement()` and arithmetic (`User.score + 5`) check their operand against the
 field: an `int` field takes integers (`User.visits.increment(0.5)` raises `ValidationError`), a
@@ -188,7 +189,13 @@ created item must be a complete model item, so dynamoxy:
 
 - writes the entity type (single-table models) and `created_at`, `updated_at` and `version`;
 - gives every field the actions leave alone its value with `if_not_exists`: the field's default
-  for key targets, the instance's value for instance targets (existing items keep theirs).
+  for key targets, the instance's value for instance targets (existing items keep theirs). A
+  default factory that takes the values of other fields gets the key and the values the
+  actions set; one that reads anything else is left to the item's reads, which compute it from
+  what the item stores, and derived attributes built from its field are left out until a write
+  that knows its value (`save()`, or set the values it reads in the actions). One that fails on
+  the values the upsert knows raises before any I/O, as the constructor would (its reads would
+  fail too);
   `X | None` and set fields of key targets get no default: they store `None` and empty sets as
   no attribute, which `if_not_exists` cannot tell from a new item, so it would replace an
   existing item's. A created item reads `None` or an empty set there unless the actions set it
