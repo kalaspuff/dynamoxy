@@ -91,6 +91,43 @@ class PydanticEntry(dynamoxy.PydanticModel, table="pydantic-entries"):
     at: datetime
 
 
+class Wide(dynamoxy.Model, table="wide"):
+    """A wide model read from projections of a few attributes: most fields keep their defaults."""
+
+    wide_id: Attr[str] = partition_key()
+    kind: Attr[str] = field(default="")
+    total: Attr[int] = field(default=0)
+    label: Attr[str | None] = field(default=None)
+    s1: Attr[str] = field(default="")
+    s2: Attr[str] = field(default="")
+    s3: Attr[str] = field(default="")
+    s4: Attr[str] = field(default="")
+    s5: Attr[str] = field(default="")
+    s6: Attr[str] = field(default="")
+    s7: Attr[str] = field(default="")
+    s8: Attr[str] = field(default="")
+    s9: Attr[str] = field(default="")
+    n1: Attr[int] = field(default=0)
+    n2: Attr[int] = field(default=0)
+    n3: Attr[int] = field(default=0)
+    n4: Attr[int] = field(default=0)
+    n5: Attr[int] = field(default=0)
+    n6: Attr[int] = field(default=0)
+    n7: Attr[int] = field(default=0)
+    n8: Attr[int] = field(default=0)
+    n9: Attr[int] = field(default=0)
+    o1: Attr[Decimal | None] = field(default=None)
+    o2: Attr[Decimal | None] = field(default=None)
+    o3: Attr[Decimal | None] = field(default=None)
+    o4: Attr[datetime | None] = field(default=None)
+    o5: Attr[datetime | None] = field(default=None)
+    o6: Attr[str | None] = field(default=None)
+    o7: Attr[str | None] = field(default=None)
+    o8: Attr[str | None] = field(default=None)
+    o9: Attr[str | None] = field(default=None)
+    tags: Attr[list[str]] = field(default_factory=list)
+
+
 def ada() -> User:
     return User(user_id="u0", email="ada@example.com", name="Ada", tags={"a", "b"})
 
@@ -186,6 +223,11 @@ async def memory(rounds: int, seconds: float) -> dict[str, float]:
         async def decode(model: type[Entry | PydanticEntry]) -> object:
             return [model.from_item(item) for item in stored]
 
+        sparse = [{"wide_id": f"w{index}", "kind": "k", "total": index, "label": "x"} for index in range(1000)]
+
+        async def decode_sparse() -> object:
+            return [Wide.from_item(item) for item in sparse]
+
         async def from_wire() -> object:
             return [dynamoxy.from_wire(item) for item in wire]
 
@@ -215,6 +257,7 @@ async def memory(rounds: int, seconds: float) -> dict[str, float]:
             "create() of an existing key": existing,
             "from_item(), 1,000 items -> models": lambda: decode(Entry),
             "from_item(), 1,000 items -> pydantic": lambda: decode(PydanticEntry),
+            "from_item(), 1,000 items of 4 of 32 fields": decode_sparse,
             "from_wire(), 1,000 items": from_wire,
             "to_wire(), 1,000 items": to_wire,
         }
