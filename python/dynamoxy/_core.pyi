@@ -267,6 +267,25 @@ class MemoryStore:
     def clear_faults(self) -> None: ...
     def purge_expired(self, at: float | None = None) -> int: ...
     def reset(self) -> None: ...
+    def clear(self) -> None: ...
+    def create_table(
+        self,
+        table_name: str,
+        *,
+        attribute_definitions: Sequence[tuple[str, str]],
+        key_schema: KeySchemaTuple,
+        local_secondary_indexes: Sequence[Mapping[str, Any]] = ...,
+        global_secondary_indexes: Sequence[Mapping[str, Any]] = ...,
+        billing_mode: str = "PAY_PER_REQUEST",
+        provisioned_throughput: Throughput | None = None,
+        on_demand_throughput: OnDemand | None = None,
+        stream_specification: tuple[bool, str | None] | None = None,
+        sse_specification: tuple[bool, str | None, str | None] | None = None,
+        tags: Mapping[str, str] = ...,
+        table_class: str | None = None,
+        deletion_protection_enabled: bool = False,
+        ttl_attribute: str | None = None,
+    ) -> TableDescriptionDict: ...
 
 @final
 class CoreClient:

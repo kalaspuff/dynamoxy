@@ -13,7 +13,7 @@ import pytest
 import dynamoxy
 from dynamoxy import _utils, testing
 from dynamoxy._utils import deprecated_backport
-from tests.models import Event, LineItem, User
+from tests.models import Customer, Event, LineItem, Order, User
 
 
 @pytest.mark.parametrize(
@@ -555,6 +555,50 @@ async def test_shared_stores_and_purging_expired_items() -> None:
         testing.purge_expired(dynamoxy.Client())
     await writer.close()
     await reader.close()
+
+
+def test_tables_are_created_without_awaiting() -> None:
+    # A plain (synchronous) fixture or factory sets up a store and clients for every test.
+    store = dynamoxy.MemoryStore()
+    assert testing.create_tables(store, Event, Customer, Order) == ["events", "app"], "models sharing a table: once"
+    assert testing.create_tables(store, Event, exist_ok=True) == []
+    with pytest.raises(dynamoxy.ResourceInUseError):
+        testing.create_tables(store, Event)
+    prefixed = testing.memory_client(tables=(Event,), table_prefix="t1-")
+    assert prefixed.store is not None
+    assert testing.create_tables(prefixed, Event, exist_ok=True) == [], "the client's physical names: t1-events"
+    with pytest.raises(TypeError, match="in-memory client"):
+        testing.create_tables(dynamoxy.Client(), Event)
+
+    async def use() -> None:
+        async with testing.memory_client(store=store) as client:
+            description = await client.table("events").describe()
+            assert description.status == "ACTIVE", "at once, with the indexes"
+            assert (await client.table("events").time_to_live()).attribute == "expires_at"
+            await client.model(Event).put(Event(stream="s", seq=1, kind="k"))
+            assert await client.model(Event).count() == 1
+        async with prefixed as client:
+            assert (await client.table("events").describe()).name == "t1-events"
+
+    asyncio.run(use())
+
+
+async def test_clearing_a_store_keeps_its_tables() -> None:
+    store = dynamoxy.MemoryStore()
+    testing.create_tables(store, Event)
+    async with testing.memory_client(store=store) as client:
+        events = client.model(Event)
+        await events.batch_put([Event(stream="s", seq=index, kind="k") for index in range(5)])
+        testing.inject_fault(client, operation="PutItem", error="throttling", times=10)
+        store.clear()
+        assert await events.count() == 0
+        assert await events.query(index=Event.by_kind, kind="k").all() == [], "index entries too"
+        await events.put(Event(stream="s", seq=9, kind="k")), "no fault left over"
+        assert [event.seq for event in await events.query(index=Event.by_kind, kind="k").all()] == [9]
+        assert (await client.table("events").time_to_live()).attribute == "expires_at"
+        store.reset()
+        with pytest.raises(dynamoxy.ResourceNotFoundError):
+            await events.get("s", 9)
 
 
 def dynamoxy_epoch(seconds: int) -> Any:

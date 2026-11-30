@@ -471,6 +471,107 @@ impl PyMemoryStore {
     fn reset(&self) {
         self.backend.reset();
     }
+
+    /// Deletes every item of every table, and every backup, idempotency token and pending fault;
+    /// the tables keep their keys, indexes and settings.
+    fn clear(&self) {
+        self.backend.clear();
+    }
+
+    /// Creates a table at once, without awaiting: `ACTIVE` with its indexes, and with Time to
+    /// Live enabled on `ttl_attribute`. It takes `CreateTable`'s arguments, like
+    /// `CoreClient.create_table`, and returns the table's description.
+    #[pyo3(signature = (table_name, *, attribute_definitions, key_schema, local_secondary_indexes = Vec::new(), global_secondary_indexes = Vec::new(), billing_mode = "PAY_PER_REQUEST", provisioned_throughput = None, on_demand_throughput = None, stream_specification = None, sse_specification = None, tags = PyStrMap::default(), table_class = None, deletion_protection_enabled = false, ttl_attribute = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn create_table(
+        &self,
+        py: Python<'_>,
+        table_name: String,
+        attribute_definitions: Vec<(String, String)>,
+        key_schema: (String, Option<String>),
+        local_secondary_indexes: Vec<LocalIndexArg>,
+        global_secondary_indexes: Vec<GlobalIndexArg>,
+        billing_mode: &str,
+        provisioned_throughput: Option<(i64, i64)>,
+        on_demand_throughput: Option<(Option<i64>, Option<i64>)>,
+        stream_specification: Option<(bool, Option<String>)>,
+        sse_specification: Option<(bool, Option<String>, Option<String>)>,
+        tags: PyStrMap,
+        table_class: Option<&str>,
+        deletion_protection_enabled: bool,
+        ttl_attribute: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let input = create_table_input(
+            table_name,
+            attribute_definitions,
+            key_schema,
+            local_secondary_indexes,
+            global_secondary_indexes,
+            billing_mode,
+            provisioned_throughput,
+            on_demand_throughput,
+            stream_specification,
+            sse_specification,
+            tags,
+            table_class,
+            deletion_protection_enabled,
+        )?;
+        let description =
+            self.backend.create_table_active(input, ttl_attribute).map_err(|error| error_in(py, error))?;
+        table_output(py, description)
+    }
+}
+
+/// The `CreateTableInput` of `CreateTable`'s arguments (of `CoreClient.create_table` and
+/// `MemoryStore.create_table`).
+#[allow(clippy::too_many_arguments)]
+fn create_table_input(
+    table_name: String,
+    attribute_definitions: Vec<(String, String)>,
+    key_schema: (String, Option<String>),
+    local_secondary_indexes: Vec<LocalIndexArg>,
+    global_secondary_indexes: Vec<GlobalIndexArg>,
+    billing_mode: &str,
+    provisioned_throughput: Option<(i64, i64)>,
+    on_demand_throughput: Option<(Option<i64>, Option<i64>)>,
+    stream_specification: Option<(bool, Option<String>)>,
+    sse_specification: Option<(bool, Option<String>, Option<String>)>,
+    tags: PyStrMap,
+    table_class: Option<&str>,
+    deletion_protection_enabled: bool,
+) -> PyResult<CreateTableInput> {
+    Ok(CreateTableInput {
+        table_name,
+        attribute_definitions: attribute_definitions
+            .into_iter()
+            .map(|(name, kind)| {
+                Ok(AttributeDefinition { name, attribute_type: constant!(&kind, ScalarType, "attribute type")? })
+            })
+            .collect::<PyResult<_>>()?,
+        key_schema: self::key_schema(key_schema),
+        local_secondary_indexes: local_secondary_indexes
+            .into_iter()
+            .map(|index| {
+                Ok(LocalSecondaryIndex {
+                    index_name: index.index_name,
+                    key_schema: self::key_schema(index.key_schema),
+                    projection: projection(index.projection)?,
+                })
+            })
+            .collect::<PyResult<_>>()?,
+        global_secondary_indexes: global_secondary_indexes
+            .into_iter()
+            .map(GlobalIndexArg::into_core)
+            .collect::<PyResult<_>>()?,
+        billing_mode: constant!(billing_mode, BillingMode, "billing_mode")?,
+        provisioned_throughput: throughput(provisioned_throughput),
+        on_demand_throughput: on_demand(on_demand_throughput),
+        stream_specification: stream(stream_specification)?,
+        sse_specification: sse(sse_specification),
+        tags: tags.0,
+        table_class: optional_constant(table_class, |value| constant!(value, TableClass, "table_class"))?,
+        deletion_protection_enabled,
+    })
 }
 
 #[pyclass(name = "CoreClient", module = "dynamoxy._core", frozen)]
@@ -1197,38 +1298,21 @@ impl PyCoreClient {
         deletion_protection_enabled: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
-        let input = CreateTableInput {
+        let input = create_table_input(
             table_name,
-            attribute_definitions: attribute_definitions
-                .into_iter()
-                .map(|(name, kind)| {
-                    Ok(AttributeDefinition { name, attribute_type: constant!(&kind, ScalarType, "attribute type")? })
-                })
-                .collect::<PyResult<_>>()?,
-            key_schema: self::key_schema(key_schema),
-            local_secondary_indexes: local_secondary_indexes
-                .into_iter()
-                .map(|index| {
-                    Ok(LocalSecondaryIndex {
-                        index_name: index.index_name,
-                        key_schema: self::key_schema(index.key_schema),
-                        projection: projection(index.projection)?,
-                    })
-                })
-                .collect::<PyResult<_>>()?,
-            global_secondary_indexes: global_secondary_indexes
-                .into_iter()
-                .map(GlobalIndexArg::into_core)
-                .collect::<PyResult<_>>()?,
-            billing_mode: constant!(billing_mode, BillingMode, "billing_mode")?,
-            provisioned_throughput: throughput(provisioned_throughput),
-            on_demand_throughput: on_demand(on_demand_throughput),
-            stream_specification: stream(stream_specification)?,
-            sse_specification: sse(sse_specification),
-            tags: tags.0,
-            table_class: optional_constant(table_class, |value| constant!(value, TableClass, "table_class"))?,
+            attribute_definitions,
+            key_schema,
+            local_secondary_indexes,
+            global_secondary_indexes,
+            billing_mode,
+            provisioned_throughput,
+            on_demand_throughput,
+            stream_specification,
+            sse_specification,
+            tags,
+            table_class,
             deletion_protection_enabled,
-        };
+        )?;
         self.run(py, async move { finish(client.create_table(input).await, table_output) })
     }
 
