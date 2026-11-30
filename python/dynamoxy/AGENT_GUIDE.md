@@ -420,8 +420,10 @@ partition key must come from your own logic, not from the cursor).
 `page_size(n)` is DynamoDB's `Limit` (items *evaluated* per request, before filters); `limit(n)`
 caps the items returned in total, and `page()` evaluates at most `limit` items too. A filtered page
 can be empty while `cursor` is set. `pages()` cuts its last page at the limit, with a cursor right
-after the page's last item. `first()` and `limit()` read only what they need, also for models with
-an entity type or unique attributes (whose reads carry a filter dynamoxy adds).
+after the page's last item. `first()` and `limit()` read only what they need, also with filters
+(each request asks for what the limit still needs, four times more after a page that filters left
+short) and for models with an entity type or unique attributes (whose reads carry a filter
+dynamoxy adds); only the items returned are decoded.
 
 `.prefetch(pages=1)` makes iteration, `pages()` and `all()` request up to `pages` pages ahead, so
 the next round trip overlaps with decoding, hydration and your loop's work (exports, backfills,

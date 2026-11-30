@@ -115,9 +115,12 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
   filters). A request also stops after reading 1 MB.
 - `limit(n)` caps the items returned in total. `page()` evaluates at most `n` items (like
   `page_size(n)`), so a page never holds more than the limit. Iteration, `all()`, `first()` and
-  `pages()` request what the limit still needs; with your own filters, which may remove most items,
-  they read DynamoDB's pages instead. The page `pages()` cuts at the limit gets a cursor right
-  after its last item, so continuing with it skips nothing.
+  `pages()` request what the limit still needs, also with filters: after a page that filters left
+  short, the next request asks for four times what is still missing (at most `page_size(n)` when
+  it is set), so a selective filter takes a few requests where a whole 1 MB page would evaluate,
+  and charge for, far more items than the limit returns. Only the items returned are decoded. The
+  page `pages()` cuts at the limit gets a cursor right after its last item, so continuing with it
+  skips nothing.
 - `cursor` is `None` when DynamoDB says there is nothing more. A cursor can be set even when the
   next page turns out empty.
 - Cursors are base64url JSON of the last evaluated key: opaque and URL-safe, but not encrypted or

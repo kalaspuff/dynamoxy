@@ -10,8 +10,9 @@ Every builder method returns a new query, so queries can be shared and extended:
 
 ``limit`` caps the number of items returned overall; ``page_size`` sets DynamoDB's ``Limit``
 (items *evaluated* per request, before filters). Iteration follows ``LastEvaluatedKey`` until
-done. Cursors are opaque URL-safe strings; a page cut short by ``limit`` continues right after
-its last item.
+done, and a read with a limit asks each request for what the limit still needs, more after pages
+that filters left short. Cursors are opaque URL-safe strings; a page cut short by ``limit``
+continues right after its last item, and only the items it returns are decoded.
 """
 
 from __future__ import annotations
@@ -77,8 +78,9 @@ type KeyNames = tuple[str, ...] | Callable[[], Awaitable[tuple[str, ...]]]
 #: A check of a stored item on the client, for conditions a request cannot express.
 type ItemCheck = Callable[[dict[str, Any]], bool]
 
-#: How much larger the next request gets when filters dynamoxy adds itself (or checks on the
-#: client) removed items from a page: a few requests then find what a limit asks for.
+#: How much larger the next request gets when filters (the caller's, or those dynamoxy adds
+#: itself) or checks on the client removed items from a page: a few requests then find what a
+#: limit asks for.
 _GROWTH = 4
 
 #: The largest ``Limit`` a request asks for: more items than a 1 MB page holds, so the page size
@@ -358,9 +360,14 @@ class _Reader[T]:
         return params
 
     def _request_limit(self, remaining: int | None, growth: int = 1) -> int | None:
-        """DynamoDB's ``Limit`` for a request that should return ``remaining`` more items."""
-        if remaining is None or self._filter is not None:
-            # The caller's filters may remove most items: read DynamoDB's pages and stop at the limit.
+        """DynamoDB's ``Limit`` for a request that should return ``remaining`` more items.
+
+        Without a limit, ``page_size`` (DynamoDB's own pages when it is unset). With one, what the
+        limit still needs, ``growth`` times over after pages that filters or checks left short (see
+        :meth:`pages`), and at most ``page_size``: a filtered read with a limit does not evaluate a
+        whole page (and pay for it) to return a few items.
+        """
+        if remaining is None:
             return self._page_size
         wanted = min(remaining * growth, _MAX_REQUEST_LIMIT)
         return wanted if self._page_size is None else min(self._page_size, wanted)
@@ -374,16 +381,15 @@ class _Reader[T]:
         return resolved
 
     async def _fetch(
-        self, start: dict[str, Any] | None, limit: int | None, *, segment: tuple[int, int] | None = None
+        self,
+        start: dict[str, Any] | None,
+        limit: int | None,
+        *,
+        segment: tuple[int, int] | None = None,
+        keep: int | None = None,
     ) -> Page[T]:
-        page, _ = await self._fetch_page(start, limit, segment=segment)
-        return page
-
-    async def _fetch_page(
-        self, start: dict[str, Any] | None, limit: int | None, *, segment: tuple[int, int] | None = None
-    ) -> tuple[Page[T], list[dict[str, Any]]]:
-        """One request: the page, and the entries read for its items (index entries for index reads)."""
-        return await self._page_of(await self._request(start, limit, segment=segment))
+        """One request: its page, cut after ``keep`` items (see :meth:`_page_of`)."""
+        return await self._page_of(await self._request(start, limit, segment=segment), keep)
 
     def _item_checks(self) -> tuple[ItemCheck, ...]:
         return self._checks + self._where_checks if self._where is not None else self._checks
@@ -419,8 +425,13 @@ class _Reader[T]:
         params.update(builder.arguments())
         return await self._client.call(self._method, self._operation, table=self._table, model=self._model, **params)
 
-    async def _page_of(self, output: dict[str, Any]) -> tuple[Page[T], list[dict[str, Any]]]:
-        """The page of a request's output (hydrated, checked, decoded), and the entries read for its items."""
+    async def _page_of(self, output: dict[str, Any], keep: int | None = None) -> Page[T]:
+        """The page of a request's output: hydrated, checked, cut after ``keep`` items, decoded.
+
+        Only the items the page returns are decoded (and run ``after_load`` hooks). A page cut
+        short gets the key of its last item as its cursor, so that continuing from it skips
+        nothing; its counts and capacity stay those of the request.
+        """
         checks = self._item_checks()
         entries: list[dict[str, Any]] = output["items"]
         items = entries
@@ -435,8 +446,11 @@ class _Reader[T]:
             entries = items = [item for item in entries if all(check(item) for check in checks)]
         capacity = output["consumed_capacity"]
         last = output["last_evaluated_key"]
+        if keep is not None and len(items) > keep:
+            items = items[:keep]
+            last = await self._key_after(entries[keep - 1], last)
         decode_page = self._decode_page
-        page = Page(
+        return Page(
             items=decode_page(items) if decode_page is not None else [self._decode(item) for item in items],
             cursor=encode_cursor(last),
             count=output["count"],
@@ -444,27 +458,22 @@ class _Reader[T]:
             consumed_capacity=ConsumedCapacity.from_core(capacity) if capacity else None,
             last_evaluated_key=last,
         )
-        return page, entries
 
-    async def _truncate(self, page: Page[T], entries: list[dict[str, Any]], count: int) -> Page[T]:
-        """The first ``count`` items of ``page``, with a cursor right after the last of them."""
+    async def _key_after(self, entry: dict[str, Any], last: dict[str, Any] | None) -> dict[str, Any]:
+        """The start key that continues right after ``entry``: the last item of a page cut at a limit.
+
+        ``last`` is the request's ``LastEvaluatedKey``, whose names are the key attributes when the
+        read does not know them.
+        """
         names = await self._resolve_key_names()
-        if not names and page.last_evaluated_key is not None:
-            names = tuple(page.last_evaluated_key)
-        last = entries[count - 1]
-        key = {name: last[name] for name in names or () if name in last}
+        if not names and last is not None:
+            names = tuple(last)
+        key = {name: entry[name] for name in names or () if name in entry}
         if not names or len(key) != len(names):
             raise TypeError(
                 "cannot tell where a page cut short by limit() ends: the key attributes of the items are unknown"
             )
-        return Page(
-            items=page.items[:count],
-            cursor=encode_cursor(key),
-            count=page.count,
-            scanned_count=page.scanned_count,
-            consumed_capacity=page.consumed_capacity,
-            last_evaluated_key=key,
-        )
+        return key
 
     async def page(self) -> Page[T]:
         """One request: up to ``page_size`` (or ``limit``) evaluated items.
@@ -503,9 +512,9 @@ class _Reader[T]:
                         ahead = None
                 if output is None:  # no read-ahead, or it stopped: the request is made here
                     output = await self._request(start, request)
-                page, entries = await self._page_of(output)
+                page = await self._page_of(output, remaining)
                 if remaining is not None and len(page.items) >= remaining:
-                    yield await self._truncate(page, entries, remaining) if len(page.items) > remaining else page
+                    yield page  # cut at the limit (see _page_of)
                     return
                 yield page
                 if remaining is not None:
@@ -541,14 +550,25 @@ class _Reader[T]:
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=max(total * 4, 16))
 
         async def worker(segment: int) -> None:
+            # Each segment reads as a read of its own with the scan's limit: the others may return
+            # nothing, and the consumer stops at the limit.
             start: dict[str, Any] | None = None
+            remaining = self._limit
+            growth = 1
             try:
                 while True:
-                    page = await self._fetch(start, self._page_size, segment=(segment, total))
+                    request = self._request_limit(remaining, growth)
+                    page = await self._fetch(start, request, segment=(segment, total), keep=remaining)
                     for item in page.items:
                         await queue.put(("item", item))
                     if page.last_evaluated_key is None:
                         break
+                    if remaining is not None:
+                        remaining -= len(page.items)
+                        if remaining <= 0:
+                            break
+                    if len(page.items) < page.scanned_count:
+                        growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
                     start = page.last_evaluated_key
             except asyncio.CancelledError:
                 raise  # the consumer stopped: nobody reads the queue any more
