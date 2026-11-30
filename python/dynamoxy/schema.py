@@ -647,10 +647,15 @@ class ModelState:
         stored: The item as last read or written (stored form), or ``None`` for a new instance.
         repository: The repository that last read or wrote the instance (``None`` until one
             did). The instance's own ``save()``, ``delete()``, ``update()``, ... use it.
+        partial: The instance holds only the fields a projection read
+            (``project(..., as_model=True)``): it is not loaded, and writes of the whole item
+            (``create``, ``put``, ``save``) refuse it, since they would store defaults for the
+            others; ``update()``, ``delete()`` and ``refresh()`` work as by key.
     """
 
     stored: dict[str, Any] | None = None
     repository: Repository[Any] | None = None
+    partial: bool = False
 
     @property
     def loaded(self) -> bool:
@@ -658,13 +663,13 @@ class ModelState:
         return self.stored is not None
 
     def __copy__(self) -> ModelState:
-        return ModelState(self.stored, self.repository)
+        return ModelState(self.stored, self.repository, self.partial)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ModelState:
-        return ModelState(copy.deepcopy(self.stored, memo), self.repository)
+        return ModelState(copy.deepcopy(self.stored, memo), self.repository, self.partial)
 
-    def __reduce__(self) -> tuple[type[ModelState], tuple[dict[str, Any] | None]]:
-        return ModelState, (self.stored,)
+    def __reduce__(self) -> tuple[type[ModelState], tuple[dict[str, Any] | None, None, bool]]:
+        return ModelState, (self.stored, None, self.partial)
 
 
 class ModelAdapter(Protocol):
@@ -878,6 +883,13 @@ class ModelSchema:
         self._values_of: Callable[[Mapping[str, Any]], dict[str, Any] | None] = _compile_decoder(
             self.model.__name__, fields
         )
+        # Decoders of partial instances, by the attributes a projection read (see decode_partial).
+        self._partial_decoders: dict[frozenset[str], Callable[[Mapping[str, Any]], dict[str, Any] | None]] = {}
+        self._load_partial: Callable[[dict[str, Any], ModelState], Any] | None = getattr(
+            self.adapter, "load_partial", None
+        )
+        # Fields whose default factory takes the values of the others (pydantic's `lambda data: ...`).
+        self._data_factories: tuple[FieldSpec, ...] = tuple(spec for spec in fields if spec.default_factory_takes_data)
         self._load_stored: Callable[[dict[str, Any], dict[str, Any], Repository[Any] | None], Any] | None = getattr(
             self.adapter, "load_stored", None
         )
@@ -1115,6 +1127,91 @@ class ModelSchema:
             state.stored = stored
             state.repository = repository
         return instance
+
+    def decode_partial(
+        self, item: Mapping[str, Any], read: frozenset[str], repository: Repository[Any] | None = None
+    ) -> Any:
+        """A partial instance from a projection of a stored item: the fields it read, and the others' defaults.
+
+        ``read`` holds the attribute names the projection asked for. Each field whose attribute
+        the item holds reads its value; a field the projection read that the item lacks reads a
+        missing attribute as :meth:`decode` does; any other field takes what a missing attribute
+        reads as (``None``, an empty set, its default), and a required one stays unset (pydantic's
+        ``model_construct()`` does the same). The instance is bound to ``repository``, not loaded,
+        and marked :attr:`ModelState.partial`.
+
+        Raises:
+            ItemDecodeError: An attribute does not decode, or one the projection read is
+                missing and required.
+        """
+        decoders = self._partial_decoders
+        decoder = decoders.get(read)
+        if decoder is None:
+            if len(decoders) >= _PARTIAL_DECODERS:  # projections built on the fly: keep a few
+                decoders.clear()
+            decoder = decoders[read] = _compile_decoder(self.model.__name__, self.fields.values(), read)
+        values = decoder(item)
+        if values is None:
+            values = self._partial_values(item, read)
+        load_partial = self._load_partial
+        if load_partial is None:
+            raise TypeError(f"{self.model.__name__} cannot be read partially")
+        try:
+            for spec in self._data_factories:
+                if spec.name not in values and spec.attribute in read:
+                    values[spec.name] = spec.initial(values)  # from the values it reads
+            return load_partial(values, ModelState(None, repository, partial=True))
+        except ItemDecodeError:
+            raise
+        except Exception as cause:
+            raise ItemDecodeError(
+                f"cannot decode {self.model.__name__}: {cause}",
+                model=self.model,
+                key=self.key_values(item) if self.is_table else None,
+            ) from cause
+
+    def _partial_values(self, item: Mapping[str, Any], read: frozenset[str]) -> dict[str, Any]:
+        """The values of a partial instance, the slow way: every problem is reported (see :meth:`decode_partial`).
+
+        Raises:
+            ItemDecodeError: An attribute does not decode, or one the projection read is
+                missing and required.
+        """
+        values: dict[str, Any] = {}
+        errors: list[FieldError] = []
+        for spec in self.fields.values():
+            attribute = spec.attribute
+            if attribute in item:
+                raw = item[attribute]
+                try:
+                    values[spec.name] = spec.codec.decode(raw)
+                except (ValueError, TypeError, ArithmeticError):
+                    expected = spec.codec.describe()
+                    errors.append(
+                        FieldError(spec.name, f"cannot decode a stored {type(raw).__name__} as {expected}", raw)
+                    )
+                continue
+            value = spec.empty()
+            if value is MISSING:
+                if spec.default_factory_takes_data:
+                    continue  # computed from the values it reads (decode_partial), or by pydantic
+                value = spec.initial()
+                if value is MISSING:
+                    if attribute in read:
+                        errors.append(FieldError(spec.name, f"the stored item has no {spec.attribute!r} attribute"))
+                    continue  # not read: unset
+            values[spec.name] = value
+        if errors:
+            key = self.key_values(item) if self.is_table else None
+            error = ItemDecodeError(
+                f"cannot decode {self.model.__name__} from a projection of a stored item"
+                f"{' (see .key)' if key else ''}: " + "; ".join(str(problem) for problem in errors),
+                model=self.model,
+                key=key,
+            )
+            error.errors = tuple(errors)
+            raise error
+        return values
 
     def _decoded_values(self, item: Mapping[str, Any]) -> dict[str, Any]:
         """The field values of a stored item, the slow way: every problem is reported.
@@ -1405,11 +1502,16 @@ def _decoding(codec: Codec[Any]) -> tuple[Callable[[Any], Any] | None, type | No
     return _decoder(codec), _UNCHANGED.get(type(inner))
 
 
+#: How many decoders of partial instances a schema keeps (one per set of attributes read).
+_PARTIAL_DECODERS = 64
+
 #: What the generated decoders catch: the errors that :meth:`ModelSchema._decoded_values` reports.
 _DECODE_ERRORS = (ValueError, TypeError, ArithmeticError)
 
 
-def _compile_decoder(model: str, fields: Iterable[FieldSpec]) -> Callable[[Mapping[str, Any]], dict[str, Any] | None]:
+def _compile_decoder(
+    model: str, fields: Iterable[FieldSpec], read: frozenset[str] | None = None
+) -> Callable[[Mapping[str, Any]], dict[str, Any] | None]:
     """A function that decodes the field values of a stored item in one pass, generated for ``fields``.
 
     It walks the fields rather than the item, and applies what :meth:`ModelSchema._decoded_values`
@@ -1426,6 +1528,10 @@ def _compile_decoder(model: str, fields: Iterable[FieldSpec]) -> Callable[[Mappi
     sparse item (a projection of a wide model) decodes about as fast as one of a model that declares
     only its attributes. Fields whose missing attribute needs work of its own (a factory, a copy of
     a mutable default, an empty set) hold a placeholder that the generated code replaces.
+
+    With ``read``, the attribute names a projection read, it decodes partial instances (see
+    :meth:`ModelSchema.decode_partial`): a required field that the projection did not read is
+    left out instead of failing the item.
     """
     namespace: dict[str, Any] = {"MISSING": MISSING, "_Errors": _DECODE_ERRORS}
     template: dict[str, Any] = {}
@@ -1462,6 +1568,8 @@ def _compile_decoder(model: str, fields: Iterable[FieldSpec]) -> Callable[[Mappi
         elif spec.has_default:
             namespace[f"i{position}"] = spec.initial
             lines += ["        else:", f"            values[{name}] = i{position}()"]
+        elif read is not None and spec.attribute not in read:
+            lines += ["        else:", f"            del values[{name}]"]  # not read: unset
         else:
             lines += ["        else:", "            return None"]
     namespace["template"] = template

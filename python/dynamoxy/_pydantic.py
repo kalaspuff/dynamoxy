@@ -121,6 +121,17 @@ class PydanticAdapter:
             instance.__dict__[_STATE] = ModelState(stored, repository)
         return instance
 
+    def load_partial(self, values: dict[str, Any], state: ModelState) -> Any:
+        """An instance of the fields a projection read, built as ``model_construct()`` builds one.
+
+        Fields left out get their defaults, and required ones stay unset; the values are decoded
+        stored values, which are not validated again.
+        """
+        instance = self.model.model_construct(**values)
+        if self._tracks_state:
+            instance.__dict__[_STATE] = state
+        return instance
+
     def state(self, instance: Any) -> ModelState | None:
         if not isinstance(instance, PydanticModel):
             return None

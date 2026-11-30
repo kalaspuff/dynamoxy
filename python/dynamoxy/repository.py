@@ -82,7 +82,7 @@ from dynamoxy.query import Query, Scan
 from dynamoxy.schema import WRITE_ID_ATTRIBUTE, FieldSpec, IndexSpec, ModelSchema, schema_of
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from dynamoxy.client import Client
     from dynamoxy.schema import GlobalIndex, HookPoint, LocalIndex
@@ -549,6 +549,12 @@ class Repository[M]:
         if state is not None:
             state.stored = dict(item)
             state.repository = self
+            state.partial = False
+
+    def _partial_decoder(self, read: frozenset[str]) -> Callable[[dict[str, Any]], M]:
+        """How ``project(..., as_model=True)`` decodes items: partial instances bound to this repository."""
+        decode_partial = self.schema.decode_partial
+        return lambda item: decode_partial(item, read, self)
 
     def query(
         self, *, index: str | GlobalIndex | LocalIndex | None = None, consistent: bool = False, **key_values: Any
@@ -607,6 +613,7 @@ class Repository[M]:
             consistent=consistent,
             hydrate=self._hydrate,
             decode_page=self._load_page,
+            decode_partial=self._partial_decoder,
             auto_sort=automatic,
             explicit_sort=explicit,
             **self._reader_options(spec, query=True),
@@ -685,6 +692,7 @@ class Repository[M]:
             consistent=consistent,
             hydrate=self._hydrate,
             decode_page=self._load_page,
+            decode_partial=self._partial_decoder,
             **self._reader_options(spec, query=False),
         )
 
@@ -746,6 +754,13 @@ class Repository[M]:
         schema = self.schema
         if self._own(instance) is None:
             raise TypeError(f"expected a {self.model_class.__name__}, got {type(instance).__name__}")
+        state = schema.state(instance)
+        if state is not None and state.partial:
+            raise ValueError(
+                f"{self.model_class.__name__}.{mode}(): this instance holds only the fields a projection read "
+                "(project(..., as_model=True)), and writing it would store defaults for the others: change it "
+                "with update(...), or read the whole item (refresh()) first"
+            )
         schema.validate(instance)
         values = schema.values(instance)
         changes: dict[str, Any] = {}

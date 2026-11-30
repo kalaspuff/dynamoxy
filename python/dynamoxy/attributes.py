@@ -173,7 +173,14 @@ class FieldPath[T](Path[T]):
         try:
             return instance.__dict__[self._name]
         except KeyError:
-            raise AttributeError(f"{type(instance).__name__}.{self._name} is not set") from None
+            where = f"{type(instance).__name__}.{self._name}"
+            state = instance.__dict__.get("__dynamoxy_state__")
+            if state is not None and state.partial:
+                raise AttributeError(
+                    f"{where} was not read: the instance holds only the fields a projection read "
+                    "(project(..., as_model=True)); add the field to the projection, or refresh() the instance"
+                ) from None
+            raise AttributeError(f"{where} is not set") from None
 
 
 class Attr[T](FieldPath[T]):

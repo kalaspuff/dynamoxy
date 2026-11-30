@@ -123,6 +123,9 @@ async def repositories(client: dynamoxy.Client, ada: User) -> None:
     await users.create(Wallet(wallet_id="w1", owner="ada"))  # type: ignore[arg-type]
     assert_type(await users.scan().filter(User.visits > 3).all(), list[User])
     assert_type(await users.batch_get(["u1", "u2"]), list[User])
+    assert_type(await users.scan().project(User.visits).all(), list[dict[str, Any]])
+    assert_type(await users.scan().project(User.visits, as_model=True).all(), list[User])
+    assert_type(await users.query(user_id="u1").project(User.visits, as_model=True).first(), User | None)
 
     by_email = UserRepository(client)
     assert_type(await by_email.by_email("ada@example.com"), User | None)

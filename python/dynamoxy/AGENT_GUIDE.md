@@ -398,7 +398,12 @@ reused. `where()` takes the one sort key condition DynamoDB allows: a comparison
 condition dynamoxy adds. Entries of a `KEYS_ONLY` or `INCLUDE` global index hold only some
 attributes: model reads of one need `.hydrate()` (the full items) or `.project(...)` (dicts of the
 attributes it holds) and raise `ValueError` otherwise, before any request; `count()` and
-`exists()` need neither. Local indexes read the missing attributes from the table. A query filter
+`exists()` need neither. Local indexes read the missing attributes from the table.
+`.project(*fields, as_model=True)` returns partial instances instead of dicts (the keys are always
+read; other fields take their defaults, and required ones stay unset, raising `AttributeError`
+when read), for aggregations that need the model's properties. They can be `update()`d,
+`delete()`d and `refresh()`ed; `create()`, `put()`, `save()`, batch and transaction writes of them
+raise `ValueError`, since they would store defaults for what was not read. A query filter
 on an attribute an index does not hold (global or local), a scan filter of such a global index
 (or of a local one that counts, hydrates or projects only what it holds), and a `.project(...)`
 of one from a global index without `.hydrate()`, raise `ValueError`: DynamoDB refuses them (or

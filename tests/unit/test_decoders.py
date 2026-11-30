@@ -21,7 +21,7 @@ from pydantic import Field
 
 import dynamoxy
 from dynamoxy import Attr, Document, Model, PartitionKey, PydanticModel, field, partition_key, sort_key, version
-from dynamoxy.schema import ModelSchema, schema_of
+from dynamoxy.schema import ModelSchema, _compile_decoder, schema_of
 from tests.models import Order, Player, User
 
 
@@ -171,6 +171,26 @@ def test_missing_attributes_share_immutable_defaults_only() -> None:
         assert first[name] is not second[name], f"each instance gets its own {name}"
     first["text"] = "changed"
     assert schema._values_of({"pk": "c", "n": 3, "required": "r"})["text"] == "", "the template is copied"  # type: ignore[index]
+
+
+@pytest.mark.parametrize("model", [Everything, User, Order, Player, PydanticThing])
+@settings(max_examples=150, deadline=None)
+@given(data=st.data())
+def test_the_partial_decoder_agrees_with_its_slow_path(model: type, data: st.DataObject) -> None:
+    schema = schema_of(model)
+    item = data.draw(_items(model))
+    read = frozenset(data.draw(st.sets(st.sampled_from(sorted(schema.attributes)))))
+    fast = _compile_decoder(model.__name__, schema.fields.values(), read)(item)
+    try:
+        slow = schema._partial_values(item, read)
+    except dynamoxy.ItemDecodeError:
+        assert fast is None, f"the partial decoder read {item!r}, which the slow path refuses"
+        return
+    assert fast is not None, f"the partial decoder gave up on {item!r}, which the slow path reads"
+    if any(spec.default_factory_takes_data for spec in schema.fields.values()):
+        fast = {name: value for name, value in fast.items() if name in slow}  # computed after, by both
+    assert fast == slow
+    assert list(fast) == [name for name in schema.fields if name in fast]  # field order
 
 
 @pytest.mark.parametrize("model", list(_VALID))

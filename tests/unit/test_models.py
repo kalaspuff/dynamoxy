@@ -542,6 +542,24 @@ def test_validators_and_hooks_are_collected() -> None:
     assert [hook.__name__ for hook in schema.hooks["before_save"]] == ["normalize"]
 
 
+def test_partial_instances_survive_copies_and_pickles() -> None:
+    import pickle
+
+    schema = schema_of(User)
+    partial = schema.decode_partial({"user_id": "u1", "visits": 3}, frozenset({"visits"}))
+    assert (partial.user_id, partial.visits, partial.tags) == ("u1", 3, set())
+    for duplicate in (copy.copy(partial), copy.deepcopy(partial), pickle.loads(pickle.dumps(partial))):
+        state = duplicate.__dict__["__dynamoxy_state__"]
+        assert state.partial
+        assert not state.loaded
+    with pytest.raises(
+        dynamoxy.ItemDecodeError, match=r"from a projection of a stored item \(see \.key\): visits: cannot"
+    ):
+        schema.decode_partial({"user_id": "u1", "visits": "many"}, frozenset({"visits"}))
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"name: the stored item has no 'name' attribute"):
+        schema.decode_partial({"user_id": "u1"}, frozenset({"name"}))  # read, and required
+
+
 def test_copy_is_not_loaded() -> None:
     user = make_user()
     clone = user.copy(name="Bob")

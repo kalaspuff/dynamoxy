@@ -219,6 +219,14 @@ class NativeAdapter:
         else:
             state.stored = stored
             state.repository = repository
+            state.partial = False
+
+    def load_partial(self, values: dict[str, Any], state: ModelState) -> Any:
+        """An instance of the fields a projection read (``values``), with ``state`` as its state."""
+        instance = object.__new__(self.model)
+        values[_STATE] = state
+        instance.__dict__.update(values)
+        return instance
 
     def state(self, instance: Any) -> ModelState | None:
         state = instance.__dict__.get(_STATE)
