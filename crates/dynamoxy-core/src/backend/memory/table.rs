@@ -466,9 +466,9 @@ impl Table {
         }
         if total > 0 && item_size(item) + total > MAX_ITEM_SIZE {
             return Err(invalid(if update {
-                "Item size to update has exceeded the maximum allowed size"
+                crate::error::UPDATE_SIZE_MESSAGE
             } else {
-                "Item size has exceeded the maximum allowed size"
+                crate::error::ITEM_SIZE_MESSAGE
             }));
         }
         Ok(())
@@ -508,9 +508,9 @@ impl Table {
         }
         if item_size(item) > MAX_ITEM_SIZE {
             return Err(invalid(if update {
-                "Item size to update has exceeded the maximum allowed size"
+                crate::error::UPDATE_SIZE_MESSAGE
             } else {
-                "Item size has exceeded the maximum allowed size"
+                crate::error::ITEM_SIZE_MESSAGE
             }));
         }
         for index in &self.indexes {

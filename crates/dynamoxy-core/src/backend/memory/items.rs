@@ -298,7 +298,7 @@ pub fn update_item(state: &mut State, input: UpdateItemInput) -> Result<WriteIte
         // DynamoDB holds an update to 400 KB by what its request carries before it reads the item
         // (captured by dynoxide-rs, src/actions/update_item.rs).
         if update.request_charge() > MAX_ITEM_SIZE {
-            return Err(Error::validation_exception("Item size to update has exceeded the maximum allowed size"));
+            return Err(Error::validation_exception(crate::error::UPDATE_SIZE_MESSAGE));
         }
     }
     let mut meter = CapacityMeter::default();

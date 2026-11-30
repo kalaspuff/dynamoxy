@@ -74,6 +74,7 @@ from dynamoxy.errors import (
     VersionConflictError,
     WriteOutcomeUnknownError,
     cancellation_reasons,
+    item_too_large,
     unprocessed_items_error,
     validation_error,
 )
@@ -1795,8 +1796,13 @@ class Repository[M]:
         return None
 
     def _cancellation(self, write: _WritePlan, error: TransactionCanceledError) -> DynamoxyError:
-        """The specific error for a canceled transaction of one planned write."""
+        """The specific error for a canceled transaction of one planned write (an item and its guards)."""
         for reason in cancellation_reasons(error):
+            if reason.code == "ValidationError":
+                # The item (with its local index entries) is over DynamoDB's 400 KB limit.
+                too_large = item_too_large(reason.message, f"{write.mode} {self.model_class.__name__}", error)
+                if too_large is not None:
+                    return too_large
             if reason.code != "ConditionalCheckFailed" or reason.index >= len(write.plan.explain):
                 continue
             explain = write.plan.explain[reason.index]

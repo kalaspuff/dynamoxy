@@ -559,6 +559,60 @@ async def test_projection_returns_dicts(events: dynamoxy.Repository[Event]) -> N
     assert rows == [{"kind": "k", "payload": {"x": 1}}]
 
 
+class Blob(Model, table="blobs"):
+    """Items over DynamoDB's 400 KB limit, alone or with their local index entries."""
+
+    blob_id: Attr[str] = partition_key()
+    part: Attr[str] = sort_key(default="0")
+    data: Attr[str] = field(default="")
+    tag: Attr[str] = field(default="t")
+
+    by_tag = dynamoxy.LocalIndex(sort_key=tag)  # holds every attribute: an item counts twice
+
+
+async def test_items_over_the_size_limit_raise_item_too_large_error(client: dynamoxy.Client, backend: str) -> None:
+    await client.create_tables(Blob)
+    blobs = client.model(Blob)
+    big = "x" * 500_000
+    with pytest.raises(dynamoxy.ItemTooLargeError, match="Item size has exceeded the maximum allowed size") as caught:
+        await blobs.put(Blob(blob_id="b1", data=big))
+    assert isinstance(caught.value, dynamoxy.ValidationError), "a ValidationError, as before"
+    assert (caught.value.code, caught.value.operation) == ("ValidationException", "PutItem")
+    await blobs.put(Blob(blob_id="b2", data="small"))
+    with pytest.raises(dynamoxy.ItemTooLargeError, match="Item size to update has exceeded"):
+        await blobs.update(Blob.key("b2", "0"), Blob.data.set(big))
+    with pytest.raises(dynamoxy.ItemTooLargeError):
+        await client.transaction().put(Blob(blob_id="b3", data=big)).commit()
+    with pytest.raises(dynamoxy.UnprocessedItemsError) as unprocessed:
+        await blobs.batch_put([Blob(blob_id="b4", data=big)])
+    assert isinstance(unprocessed.value.error, dynamoxy.ItemTooLargeError)
+    if backend == "emulator":
+        return  # MiniStack does not count local index entries (docs/parity, "Size limits")
+    # 210 KB, and as much in the local index: DynamoDB cancels the transaction for that operation.
+    with pytest.raises(dynamoxy.TransactionCanceledError) as canceled:
+        await client.transaction().put(Blob(blob_id="b5", data="y" * 210_000)).commit()
+    [reason] = canceled.value.cancellation_reasons
+    assert isinstance(reason.error, dynamoxy.ItemTooLargeError)
+    assert str(reason.error) == "put Blob: Item size has exceeded the maximum allowed size"
+    assert canceled.value.errors == (reason.error,)
+    assert (reason.error.operation, reason.error.attempts) == ("TransactWriteItems", canceled.value.attempts)
+    # A model with unique attributes writes its item and guards in a transaction of its own.
+    await client.create_tables(UniqueBlob)
+    with pytest.raises(dynamoxy.ItemTooLargeError, match=r"^create UniqueBlob: Item size has exceeded"):
+        await client.model(UniqueBlob).create(UniqueBlob(blob_id="u1", handle="h", data="y" * 210_000))
+    assert await client.model(UniqueBlob).get("u1", "0") is None
+
+
+class UniqueBlob(Model, table="unique-blobs"):
+    blob_id: Attr[str] = partition_key()
+    part: Attr[str] = sort_key(default="0")
+    handle: Attr[str] = field(unique=True)
+    data: Attr[str] = field(default="")
+    tag: Attr[str] = field(default="t")
+
+    by_tag = dynamoxy.LocalIndex(sort_key=tag)
+
+
 async def test_global_and_local_indexes(events: dynamoxy.Repository[Event]) -> None:
     await events.batch_put(
         [Event(stream=f"s{index % 3}", seq=index, kind="a" if index < 5 else "b") for index in range(10)]

@@ -66,6 +66,13 @@ fn is_reserved_word(name: &str) -> bool {
     reserved::is_reserved(name)
 }
 
+/// Whether `message` is DynamoDB's refusal of an item over its 400 KB limit (the cancellation
+/// reasons of transactions carry it too).
+#[pyfunction]
+fn is_item_size_message(message: &str) -> bool {
+    dynamoxy_core::is_item_size_message(message)
+}
+
 /// Validates expressions with the same parser as the in-memory backend (raises
 /// `ValidationError` like DynamoDB would). Used by tests of the expression builder.
 #[pyfunction]
@@ -154,6 +161,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(value_to_wire, m)?)?;
     m.add_function(wrap_pyfunction!(value_from_wire, m)?)?;
     m.add_function(wrap_pyfunction!(is_reserved_word, m)?)?;
+    m.add_function(wrap_pyfunction!(is_item_size_message, m)?)?;
     m.add_function(wrap_pyfunction!(_check_expressions, m)?)?;
     m.add_function(wrap_pyfunction!(_apply_update, m)?)?;
     m.add_function(wrap_pyfunction!(_reset_after_fork, m)?)?;
