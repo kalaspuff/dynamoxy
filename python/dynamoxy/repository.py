@@ -1425,12 +1425,22 @@ class Repository[M]:
             elif spec.has_default and spec.empty() is not MISSING:
                 continue  # an existing item's None or empty set is no attribute either
             elif spec.default_factory_takes_data:
+                # Only from values the upsert knows an item holds (the key and the values it sets),
+                # not from the defaults of other fields, which if_not_exists would keep for good on
+                # an existing item that stores others.
                 try:
-                    value = spec.initial({**(known or {}), **provided, **values})
+                    value = spec.initial({**(known or {}), **provided})
                 except KeyError:
-                    # It reads a value the upsert does not know (set by another action, or by
-                    # nothing): a created item reads it from its stored values instead.
+                    # It reads a value the upsert does not know (a default, a value set by another
+                    # action, or by nothing): the item reads it from its stored values instead.
                     continue
+                if value is not None:
+                    try:
+                        value = spec.validate(value)  # as the constructor validates it
+                    except ValueError as error:
+                        raise validation_error(
+                            f"{model}.{spec.name}: {error}", [FieldError(spec.name, str(error), value)]
+                        ) from None
             else:
                 value = spec.initial({**(known or {}), **provided, **values})
             if value is MISSING or value is None:

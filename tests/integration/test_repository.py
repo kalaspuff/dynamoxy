@@ -1186,6 +1186,31 @@ async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> N
         await passes.update(Pass.key("p5"), Pass.holder.set("cy"), upsert=True)
 
 
+class Item(Model, table="items-defaults"):
+    item_id: Attr[str] = partition_key()
+    kind: Attr[str] = field(default="basic")
+    label: Attr[str] = field(default_factory=lambda values: f"{values['kind']}-{values['item_id']}")
+    tag: Attr[str] = field(default_factory=lambda values: f"tag {values['item_id']}", max_length=8)
+    count: Attr[int] = field(default=0)
+
+
+async def test_upserts_compute_defaults_from_values_they_know(client: dynamoxy.Client) -> None:
+    await client.create_tables(Item)
+    items = client.model(Item)
+    # An item stored without label and tag: its reads compute them from what it stores.
+    await items.table.put({"item_id": "a", "kind": "premium"})
+    assert (await items.get_or_raise("a")).label == "premium-a"
+    updated = await items.update(Item.key("a"), Item.count.add(1), upsert=True)
+    assert updated.label == "premium-a", "not 'basic-a' from the default of kind, kept for good by if_not_exists"
+    stored = await items.table.get({"item_id": "a"})
+    assert stored is not None
+    assert "label" not in stored
+    made = await items.update(Item.key("b"), Item.kind.set("gold"), upsert=True)
+    assert (made.label, made.tag) == ("gold-b", "tag b"), "from the values the upsert sets"
+    with pytest.raises(dynamoxy.ValidationError, match=r"tag: must have at most 8"):
+        await items.update(Item.key("long-id"), Item.kind.set("gold"), upsert=True)  # validated like given values
+
+
 class Inverse(Model, table="inverses"):
     inverse_id: Attr[str] = partition_key()
     n: Attr[int] = field(default=1)
