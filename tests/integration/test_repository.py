@@ -491,13 +491,31 @@ async def test_filtered_limits_evaluate_and_decode_what_they_return(client: dyna
     limits.clear()
     assert await logged.query(stream="s").filter(Logged.kind == "none").limit(5).all() == []
     assert limits[:3] == [5, 20, 80], "nothing matches: the requests grow until the partition is read"
-    # Each segment of a parallel scan reads like a read of its own with the scan's limit.
+    # The segments of a parallel scan share its limit: each request asks for what the scan still
+    # needs, and the scan decodes only the items it returns.
     limits.clear()
     Logged.decoded = 0
     found = await logged.scan().segments(4).filter(Logged.kind == "x").limit(5).all()
-    assert len(found) == 5
-    assert Logged.decoded <= 4 * 5, "no segment decodes more than the limit"
+    assert (len(found), Logged.decoded) == (5, 5)
     assert all(limit is not None and limit <= 5 * 4**3 for limit in limits), limits
+
+
+async def test_parallel_scans_of_tables_by_name_need_no_key_names(client: dynamoxy.Client) -> None:
+    # A segment stops at the limit without a cursor to continue from: nothing looks up the table's
+    # key attributes (DescribeTable) for a scan of a table by name.
+    await client.create_tables(Logged)
+    await client.model(Logged).batch_put([Logged(stream="s", seq=i, kind="x") for i in range(50)])
+    operations: list[str] = []
+
+    async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        operations.append(request.operation)
+        return await call_next(request)
+
+    client.use(record)
+    table = client.table("logged")
+    rows = await table.scan().segments(4).filter(F("kind") == "x").limit(5).all()
+    assert len(rows) == 5
+    assert set(operations) == {"Scan"}, operations
 
 
 async def test_queries_take_one_sort_key_condition(events: dynamoxy.Repository[Event]) -> None:

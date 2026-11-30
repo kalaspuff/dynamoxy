@@ -2105,8 +2105,9 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
       such an index, and projections of such a global index, are checked against what it holds
       (``projected``): DynamoDB refuses them otherwise.
 
-    The filters are dynamoxy's own (``auto_filter``): they rarely remove items, so a limit still
-    bounds each request.
+    The filters are dynamoxy's own (``auto_filter``), kept apart from the caller's: those are
+    checked against what an index holds, and these may name the type attribute of an index that
+    does not hold it.
     """
     names = index_key_attributes(schema, spec)
     options: dict[str, Any] = {"key_names": names}

@@ -139,8 +139,8 @@ class _Reader[T]:
         self._hydrator = hydrate
         self._hydrate = False
         self._key_names = key_names
-        # Filters dynamoxy adds (the entity type, guard items of unique values): unlike the
-        # caller's filters, they rarely remove items, so a limit still bounds each request.
+        # Filters dynamoxy adds (the entity type, guard items of unique values), kept apart from
+        # the caller's filters, which are checked against what an index holds (see filter()).
         self._auto_filter = auto_filter
         # The sort key condition dynamoxy adds (a template's constant prefix); where() replaces it,
         # since DynamoDB takes one sort key condition per query.
@@ -380,16 +380,9 @@ class _Reader[T]:
         self._key_names = resolved
         return resolved
 
-    async def _fetch(
-        self,
-        start: dict[str, Any] | None,
-        limit: int | None,
-        *,
-        segment: tuple[int, int] | None = None,
-        keep: int | None = None,
-    ) -> Page[T]:
-        """One request: its page, cut after ``keep`` items (see :meth:`_page_of`)."""
-        return await self._page_of(await self._request(start, limit, segment=segment), keep)
+    async def _fetch(self, start: dict[str, Any] | None, limit: int | None) -> Page[T]:
+        """One request: its page (see :meth:`_page_of`)."""
+        return await self._page_of(await self._request(start, limit))
 
     def _item_checks(self) -> tuple[ItemCheck, ...]:
         return self._checks + self._where_checks if self._where is not None else self._checks
@@ -432,6 +425,26 @@ class _Reader[T]:
         short gets the key of its last item as its cursor, so that continuing from it skips
         nothing; its counts and capacity stay those of the request.
         """
+        entries, items = await self._checked(output)
+        last = output["last_evaluated_key"]
+        if keep is not None and len(items) > keep:
+            items = items[:keep]
+            last = await self._key_after(entries[keep - 1], last)
+        capacity = output["consumed_capacity"]
+        return Page(
+            items=self._decoded(items),
+            cursor=encode_cursor(last),
+            count=output["count"],
+            scanned_count=output["scanned_count"],
+            consumed_capacity=ConsumedCapacity.from_core(capacity) if capacity else None,
+            last_evaluated_key=last,
+        )
+
+    async def _checked(self, output: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """The items of a request's output, hydrated and checked, and the entries read for them.
+
+        The entries are index entries for hydrated reads of an index, else the items themselves.
+        """
         checks = self._item_checks()
         entries: list[dict[str, Any]] = output["items"]
         items = entries
@@ -444,20 +457,12 @@ class _Reader[T]:
             items = [item for _, item in pairs]
         elif checks:
             entries = items = [item for item in entries if all(check(item) for check in checks)]
-        capacity = output["consumed_capacity"]
-        last = output["last_evaluated_key"]
-        if keep is not None and len(items) > keep:
-            items = items[:keep]
-            last = await self._key_after(entries[keep - 1], last)
+        return entries, items
+
+    def _decoded(self, items: list[dict[str, Any]]) -> list[T]:
+        """Stored items decoded (model reads run ``after_load`` hooks)."""
         decode_page = self._decode_page
-        return Page(
-            items=decode_page(items) if decode_page is not None else [self._decode(item) for item in items],
-            cursor=encode_cursor(last),
-            count=output["count"],
-            scanned_count=output["scanned_count"],
-            consumed_capacity=ConsumedCapacity.from_core(capacity) if capacity else None,
-            last_evaluated_key=last,
-        )
+        return decode_page(items) if decode_page is not None else [self._decode(item) for item in items]
 
     async def _key_after(self, entry: dict[str, Any], last: dict[str, Any] | None) -> dict[str, Any]:
         """The start key that continues right after ``entry``: the last item of a page cut at a limit.
@@ -548,28 +553,32 @@ class _Reader[T]:
                 ".segment(index, total).after(cursor) instead of .segments(n)"
             )
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=max(total * 4, 16))
+        limit = self._limit
+        claimed = 0  # the items the segments decoded and queued: at most the limit
 
         async def worker(segment: int) -> None:
-            # Each segment reads as a read of its own with the scan's limit: the others may return
-            # nothing, and the consumer stops at the limit.
+            # The segments share the limit: each request asks for what the scan still needs, and a
+            # page decodes only what the others have not taken meanwhile, so the scan decodes (and
+            # runs after_load hooks for) no item it does not return.
+            nonlocal claimed
             start: dict[str, Any] | None = None
-            remaining = self._limit
             growth = 1
             try:
-                while True:
-                    request = self._request_limit(remaining, growth)
-                    page = await self._fetch(start, request, segment=(segment, total), keep=remaining)
-                    for item in page.items:
+                while limit is None or claimed < limit:
+                    remaining = None if limit is None else limit - claimed
+                    output = await self._request(
+                        start, self._request_limit(remaining, growth), segment=(segment, total)
+                    )
+                    _, items = await self._checked(output)
+                    kept = items if limit is None else items[: limit - claimed]
+                    claimed += len(kept)  # no await since `limit - claimed` was read: no other segment ran
+                    for item in self._decoded(kept):
                         await queue.put(("item", item))
-                    if page.last_evaluated_key is None:
+                    start = output["last_evaluated_key"]
+                    if start is None:
                         break
-                    if remaining is not None:
-                        remaining -= len(page.items)
-                        if remaining <= 0:
-                            break
-                    if len(page.items) < page.scanned_count:
+                    if len(items) < output["scanned_count"]:
                         growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
-                    start = page.last_evaluated_key
             except asyncio.CancelledError:
                 raise  # the consumer stopped: nobody reads the queue any more
             except BaseException as error:  # noqa: BLE001 - forwarded to the consumer

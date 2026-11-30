@@ -139,9 +139,9 @@ applied, so none of this makes `commit()` raise.
    (`ModelSchema.index_key`); add `begins_with` for templated sort keys with a constant prefix
    (replaced by a `where()` condition, since DynamoDB takes one sort key condition), and an
    entity filter (`_type`) or guard-item filter where needed (`repository._reader_options`).
-   Such filters are kept apart from the caller's filters: they rarely remove items, so a limit
-   still bounds each request. A guard-item filter is left out where DynamoDB refuses one, on the
-   key attributes of what a query reads.
+   Such filters are kept apart from the caller's filters, which are checked against what an
+   index holds. A guard-item filter is left out where DynamoDB refuses one, on the key
+   attributes of what a query reads.
 2. Each page is one `Query` call (`Limit` = `page_size`, or what a `limit` still needs, four
    times more after a page that filters or checks left short, at most `page_size`);
    `LastEvaluatedKey` becomes an opaque cursor (`query.encode_cursor`: base64url JSON of typed
