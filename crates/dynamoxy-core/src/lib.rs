@@ -23,7 +23,7 @@ pub mod value;
 
 pub use client::{BatchGetResult, BatchWriteResult, Call, Client, OperationStats};
 pub use config::{ClientConfig, RetryConfig};
-pub use error::{CancellationReason, Error, ErrorKind, Result, ServiceError};
+pub use error::{CancellationReason, Error, ErrorKind, ITEM_SIZE_MESSAGES, Result, ServiceError, is_item_size_message};
 pub use value::{AttributeValue, Item, Number};
 
 /// Version of the core crate.

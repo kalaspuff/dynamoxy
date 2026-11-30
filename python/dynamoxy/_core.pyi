@@ -29,6 +29,7 @@ class ValidationError(DynamoxyError):
     # Added by dynamoxy.errors: the field errors of model validation (empty otherwise).
     errors: tuple[FieldError, ...]
 
+class ItemTooLargeError(ValidationError): ...
 class ServiceError(DynamoxyError): ...
 
 class ConditionalCheckFailedError(ServiceError):

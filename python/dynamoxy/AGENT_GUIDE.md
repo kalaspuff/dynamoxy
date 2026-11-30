@@ -958,6 +958,7 @@ Every error derives from `dynamoxy.DynamoxyError` and has `.retryable`. Service 
 | Error | Raised when | What to do |
 | --- | --- | --- |
 | `ValidationError` | A value or request is invalid (before any I/O for models); `.errors` lists fields | Fix the input |
+| `ItemTooLargeError` | A `ValidationError`: an item is over DynamoDB's 400 KB limit (with its local index entries); in transactions, in `CancellationReason.error` | Store large values elsewhere (S3) and keep a reference |
 | `ItemNotFoundError` | `get_or_raise()`, `one()`, or `update()` of a missing item | 404 or create it |
 | `ItemAlreadyExistsError` | `create()` of an existing key | Conflict; choose another key |
 | `VersionConflictError` | `save()`/`update()`/`delete()` of a stale instance | Reload, re-apply, retry |

@@ -13,6 +13,7 @@ DynamoDB also carry ``.code`` (e.g. ``"ConditionalCheckFailedException"``), ``.m
     DynamoxyError
     ├── ConfigurationError
     ├── ValidationError                  (.errors: field errors for model validation)
+    │   ├── ItemTooLargeError            an item over DynamoDB's 400 KB limit
     │   └── ItemDecodeError              a stored item does not match its model
     ├── ItemNotFoundError                get_or_raise() found nothing
     ├── ServiceError
@@ -49,6 +50,7 @@ from dynamoxy._core import (
     IdempotentParameterMismatchError,
     InternalServerError,
     ItemCollectionSizeLimitExceededError,
+    ItemTooLargeError,
     LimitExceededError,
     ResourceInUseError,
     ResourceNotFoundError,
@@ -82,6 +84,7 @@ __all__ = [
     "ItemCollectionSizeLimitExceededError",
     "ItemDecodeError",
     "ItemNotFoundError",
+    "ItemTooLargeError",
     "LimitExceededError",
     "ResourceInUseError",
     "ResourceNotFoundError",
@@ -385,6 +388,22 @@ class CancellationReason:
     def failed(self) -> bool:
         """Whether this operation failed."""
         return self.code != "None"
+
+
+#: DynamoDB's messages for an item over its 400 KB limit (``dynamoxy_core::ITEM_SIZE_MESSAGES``).
+_ITEM_SIZE_MESSAGES = (
+    "Item size has exceeded the maximum allowed size",
+    "Item size to update has exceeded the maximum allowed size",
+)
+
+
+def item_too_large(message: str | None, operation: str | None = None) -> ItemTooLargeError | None:
+    """The :class:`ItemTooLargeError` of a cancellation reason whose message is DynamoDB's for the item limit."""
+    if not message or not any(known in message for known in _ITEM_SIZE_MESSAGES):
+        return None
+    error = ItemTooLargeError(f"{operation}: {message}" if operation else message)
+    error.message = message  # pyrefly: ignore[missing-attribute]
+    return error
 
 
 def cancellation_reasons(error: TransactionCanceledError) -> list[CancellationReason]:

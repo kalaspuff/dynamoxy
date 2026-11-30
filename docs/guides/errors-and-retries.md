@@ -21,6 +21,7 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | You see | It means | Usually |
 | --- | --- | --- |
 | `ValidationError` | invalid input (before I/O) or a request DynamoDB rejected | 400 |
+| `ItemTooLargeError` (a `ValidationError`) | an item over DynamoDB's 400 KB limit | 413, or store the value elsewhere |
 | `ItemNotFoundError` | `get_or_raise`/`one`/`update` found nothing | 404 |
 | `ItemAlreadyExistsError`, `UniqueConstraintError` | conflicts with stored data | 409 |
 | `VersionConflictError` | concurrent modification | reload and retry, or 409 |

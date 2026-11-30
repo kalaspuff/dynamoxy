@@ -30,6 +30,7 @@ from dynamoxy.errors import (
     DynamoxyError,
     TransactionCanceledError,
     cancellation_reasons,
+    item_too_large,
     validation_error,
 )
 from dynamoxy.expressions import Condition, ExpressionBuilder, UpdateAction, as_condition
@@ -342,6 +343,8 @@ class Transaction:
             specific: DynamoxyError | None = None
             if reason.code == "ConditionalCheckFailed" and plan is not None:
                 specific = plan.repository.explain_failure(explain, reason.item, plan, error)
+            elif reason.code == "ValidationError":
+                specific = item_too_large(reason.message, self._steps[step_index].description)
             if specific is not None:
                 errors.append(specific)
             reasons.append(
