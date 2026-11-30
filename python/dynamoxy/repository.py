@@ -1346,7 +1346,7 @@ class Repository[M]:
                 "is only known when it is read: set a value instead",
             )
         factory = spec.default_factory
-        if factory is not None and factory not in _EMPTY_FACTORIES:
+        if factory is not None and not any(factory is empty for empty in _EMPTY_FACTORIES):
             self._refuse_removal(
                 spec,
                 "has a default factory, which each read of an item without the attribute calls again, and may "
@@ -2109,7 +2109,8 @@ class Repository[M]:
 #: Default factories that give equal values on every call: a field with one may be removed by an
 #: update (see ``Repository._after_removal``). Others (``uuid4``, ``datetime.now``, the
 #: application's own functions) may give another value for each read of the item.
-_EMPTY_FACTORIES: frozenset[Any] = frozenset({list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal})
+#: Compared by identity: a factory may be a callable object that cannot be hashed.
+_EMPTY_FACTORIES: tuple[Any, ...] = (list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal)
 
 
 def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> bool:
