@@ -1330,9 +1330,11 @@ class Repository[M]:
         same); a required field has nothing, which validation then refuses.
 
         Raises:
-            ValidationError: The field's default factory takes the values of the other fields
-                (pydantic), which only a read of the item knows, or gives values that differ from
-                call to call (``uuid4``, ``datetime.now``), which every read of the item would.
+            ValidationError: The field's default comes from a factory that may give another value
+                for each read of the item (``uuid4``, ``datetime.now``, a function of the
+                application's), or that takes the values of the other fields (pydantic), which only
+                a read knows. Factories that build an empty value (``list``, ``dict``, ``set``, ...)
+                give the same one every time.
         """
         empty = spec.empty()
         if empty is not MISSING:
@@ -1343,16 +1345,14 @@ class Repository[M]:
                 "has a default factory that takes the other values, so what an item without the attribute reads "
                 "is only known when it is read: set a value instead",
             )
-        if not spec.has_default:
-            return None
-        value = spec.initial()
-        if spec.default_factory is not None and spec.initial() != value:
+        factory = spec.default_factory
+        if factory is not None and factory not in _EMPTY_FACTORIES:
             self._refuse_removal(
                 spec,
-                "has a default factory that gives another value on each call, so an item without the attribute "
-                "would read another value each time: set a value instead",
+                "has a default factory, which each read of an item without the attribute calls again, and may "
+                "give another value each time: set a value instead, or declare the default with default=",
             )
-        return value
+        return spec.initial() if spec.has_default else None
 
     def _refuse_removal(self, spec: FieldSpec, problem: str) -> typing.NoReturn:
         raise validation_error(f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)])
@@ -2104,6 +2104,12 @@ class Repository[M]:
     async def create_table(self, **options: Any) -> None:
         """Creates this model's table (see ``Client.create_tables`` for options)."""
         await self.client.create_tables(self.model_class, **options)
+
+
+#: Default factories that give equal values on every call: a field with one may be removed by an
+#: update (see ``Repository._after_removal``). Others (``uuid4``, ``datetime.now``, the
+#: application's own functions) may give another value for each read of the item.
+_EMPTY_FACTORIES: frozenset[Any] = frozenset({list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal})
 
 
 def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> bool:

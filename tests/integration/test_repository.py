@@ -1085,6 +1085,7 @@ class Memo(Model, table="memos-defaults"):
     owner_text: Attr[str] = field(template="{owner}#{text}")
     labels: Attr[list[str]] = field(default_factory=list)
     token: Attr[str] = field(default_factory=lambda: uuid.uuid4().hex)
+    seen_at: Attr[datetime] = field(default_factory=lambda: datetime(2026, 1, 1, tzinfo=UTC))
     version: Attr[str] = version()
 
     by_owner = GlobalIndex(partition_key=owner_text)
@@ -1121,8 +1122,9 @@ async def test_updates_remove_fields_that_have_a_default(client: dynamoxy.Client
     assert stored is not None
     assert not {"owner", "owner_text", "labels"} & stored.keys()
     assert [found.memo_id for found in await memos.scan(index=Memo.by_owner).all()] == []
-    with pytest.raises(dynamoxy.ValidationError, match=r"Memo\.token: has a default factory that gives another value"):
-        await memos.update(cleared, Memo.token.remove())  # every read would make up another token
+    for path in (Memo.token, Memo.seen_at):  # also a factory that happens to give equal values
+        with pytest.raises(dynamoxy.ValidationError, match=r"Memo\.\w+: has a default factory, which each read"):
+            await memos.update(cleared, path.remove())  # every read of the item could make up another value
     # In a transaction.
     async with client.transaction() as transaction:
         transaction.update(Memo.key("m2"), Memo.text.remove())

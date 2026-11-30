@@ -147,9 +147,10 @@ the item then stores no attribute, and reads back the default, as items written 
 existed do, so derived attributes, unique guards (none for a removed value) and the refreshed
 instance follow the default. Fields without a default refuse it (`is required and cannot be
 removed`), since an item without the attribute would not decode, and so do fields whose default
-factory gives another value on each call (`uuid4`, `datetime.now`: every read would make up
-another one) or takes the other values (pydantic's `default_factory=lambda data: ...`): set a
-value instead.
+comes from a factory other than an empty value's (`list`, `dict`, `set`, ...): each read of such
+an item calls it again, and `uuid4`, `datetime.now` or a function of yours may give another value
+each time, as may pydantic's `default_factory=lambda data: ...`. Set a value instead, or declare
+a fixed default with `default=`.
 
 `increment()`, `decrement()` and arithmetic (`User.score + 5`) check their operand against the
 field: an `int` field takes integers (`User.visits.increment(0.5)` raises `ValidationError`), a
