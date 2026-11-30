@@ -1065,6 +1065,53 @@ async def test_set_none_removes_attributes(users: dynamoxy.Repository[User]) -> 
         await users.update(user, User.name.set(None))  # type: ignore[call-overload]
 
 
+class BlankAsMissing(dynamoxy.codecs.StrCodec):
+    """Stores ``""`` as no attribute (DynamoDB refuses an empty string as an index key value)."""
+
+    def encode(self, value: str) -> str | None:
+        return value or None
+
+
+class Memo(Model, table="memos-defaults"):
+    """Fields with defaults that updates may remove: the items read the defaults back."""
+
+    memo_id: Attr[str] = partition_key()
+    title: Attr[str]
+    text: Attr[str] = field(default="")
+    pages: Attr[int] = field(default=1, ge=1)
+    handle: Attr[str] = field(default="none", unique=True)
+    owner: Attr[str] = field(default="", codec=BlankAsMissing())
+    owner_text: Attr[str] = field(template="{owner}#{text}")
+    version: Attr[str] = version()
+
+    by_owner = GlobalIndex(partition_key=owner_text)
+
+
+async def test_updates_remove_fields_that_have_a_default(client: dynamoxy.Client) -> None:
+    await client.create_tables(Memo)
+    memos = client.model(Memo)
+    memo = await memos.create(Memo(memo_id="m1", title="T", text="hello", pages=3, handle="h1", owner="ada"))
+    assert memo.owner_text == "ada#hello"
+    await memos.update(memo, Memo.text.remove(), Memo.pages.remove(), Memo.handle.remove())
+    assert (memo.text, memo.pages, memo.handle) == ("", 1, "none"), "the instance reads the defaults"
+    stored = await memos.table.get({"memo_id": "m1"})
+    assert stored is not None
+    assert not {"text", "pages", "handle"} & stored.keys(), "nothing is stored for them"
+    assert stored["owner_text"] == "ada#", "derived attributes render what the item reads back"
+    assert (await memos.verify_unique()).ok, "the guard of h1 went with the value"
+    assert await memos.create(Memo(memo_id="m2", title="U", handle="h1")) is not None, "h1 is free again"
+    # By key, and to a value that its codec stores as no attribute.
+    cleared = await memos.update(Memo.key("m1"), Memo.owner.set(""))
+    assert (cleared.owner, cleared.owner_text) == ("", None)
+    assert [found.memo_id for found in await memos.scan(index=Memo.by_owner).all()] == []
+    # In a transaction.
+    async with client.transaction() as transaction:
+        transaction.update(Memo.key("m2"), Memo.text.remove())
+    assert (await memos.get_or_raise("m2")).text == ""
+    with pytest.raises(dynamoxy.ValidationError, match=r"Memo\.title: is required and cannot be removed: give the"):
+        await memos.update(cleared, Memo.title.remove())
+
+
 async def test_templates_follow_automatic_fields(client: dynamoxy.Client) -> None:
     await client.create_tables(Ticket)
     tickets = client.model(Ticket)

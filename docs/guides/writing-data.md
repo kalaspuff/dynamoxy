@@ -141,6 +141,13 @@ Empty sets are no attribute too (DynamoDB has none, and a `NULL` would make late
 `delete()` of the set fail): `User.tags.set(set())` and `User.tags.remove()` empty a set field,
 and `User.tags == set()` compares like `== None`.
 
+`remove()` also works on a field that is not optional but has a default
+(`text: Attr[str] = field(default="")`): the item then stores no attribute, and reads back the
+default, as items written before the field existed do, so derived attributes, unique guards
+(none for a removed value) and the refreshed instance follow the default. Only fields without a
+default refuse it (`is required and cannot be removed`), since an item without the attribute
+would not decode.
+
 `increment()`, `decrement()` and arithmetic (`User.score + 5`) check their operand against the
 field: an `int` field takes integers (`User.visits.increment(0.5)` raises `ValidationError`), a
 `timedelta` field durations.
