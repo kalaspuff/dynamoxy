@@ -21,7 +21,7 @@ import typing
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, override
 from uuid import UUID
 
 from dynamoxy import _core
@@ -888,7 +888,7 @@ class ModelSchema:
         )
         # Decoders of partial instances, by the attributes a projection read (see decode_partial).
         self._partial_decoders: dict[frozenset[str], Callable[[Mapping[str, Any]], dict[str, Any] | None]] = {}
-        self._load_partial: Callable[[dict[str, Any], ModelState], Any] | None = getattr(
+        self._load_partial: Callable[[dict[str, Any], ModelState, list[str]], Any] | None = getattr(
             self.adapter, "load_partial", None
         )
         # Fields whose default factory takes the values of the others (pydantic's `lambda data: ...`).
@@ -1169,10 +1169,29 @@ class ModelSchema:
         if load_partial is None:
             raise TypeError(f"{self.model.__name__} cannot be read partially")
         try:
-            for spec in self._data_factories:
-                if spec.name not in values and spec.attribute in read:
-                    values[spec.name] = spec.initial(values)  # from the values it reads
-            return load_partial(values, ModelState(None, repository, partial=self.key_values(item)))
+            # A default that takes other values comes only from values the projection read (or that
+            # the item lacks as a whole read would see them), never from made-up ones of the fields
+            # it left out: a factory that reads one of those leaves its field unset.
+            unset: list[str] = []
+            if self._data_factories:
+                fields = self.fields.values()
+                known = {
+                    spec.name: values[spec.name]
+                    for spec in fields
+                    if spec.name in values and (spec.attribute in read or spec.attribute in item)
+                }
+                for spec in self._data_factories:
+                    if spec.name in values:
+                        continue
+                    factory = spec.default_factory
+                    if spec.attribute in read and factory is not None:
+                        try:
+                            values[spec.name] = factory(_KnownValues(known, self.fields))
+                            continue
+                        except KeyError:
+                            pass
+                    unset.append(spec.name)
+            return load_partial(values, ModelState(None, repository, partial=self.key_values(item)), unset)
         except ItemDecodeError:
             raise
         except Exception as cause:
@@ -1623,6 +1642,30 @@ def _missing_value(spec: FieldSpec) -> Any:
     if default.__class__ in _SHARED_DEFAULTS or isinstance(default, enum.Enum):
         return default
     return MISSING
+
+
+class _KnownValues(dict[str, Any]):
+    """The values known to be an item's, for a default factory that takes values (upserts, partial reads).
+
+    Reading another field of the model raises ``KeyError``, also with ``get()`` and ``in``: the
+    factory's value would not be the one a read of the whole item computes.
+    """
+
+    def __init__(self, values: Mapping[str, Any], fields: Mapping[str, Any]) -> None:
+        super().__init__(values)
+        self._unknown = frozenset(fields) - self.keys()
+
+    @override
+    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+        if key in self._unknown:
+            raise KeyError(key)
+        return super().get(key, default)
+
+    @override
+    def __contains__(self, key: object) -> bool:
+        if key in self._unknown:
+            raise KeyError(key)
+        return super().__contains__(key)
 
 
 def schema_of(model: type) -> ModelSchema:

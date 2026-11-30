@@ -221,8 +221,12 @@ class NativeAdapter:
             state.repository = repository
             state.partial = None
 
-    def load_partial(self, values: dict[str, Any], state: ModelState) -> Any:
-        """An instance of the fields a projection read (``values``), with ``state`` as its state."""
+    def load_partial(self, values: dict[str, Any], state: ModelState, unset: list[str]) -> Any:
+        """An instance of the fields a projection read (``values``), with ``state`` as its state.
+
+        ``unset`` names fields left out of ``values`` on purpose (they stay unset here anyway).
+        """
+        del unset
         instance = object.__new__(self.model)
         values[_STATE] = state
         instance.__dict__.update(values)

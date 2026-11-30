@@ -48,7 +48,7 @@ import typing
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from dynamoxy import _core
 from dynamoxy._utils import MISSING, stored_identity
@@ -81,7 +81,7 @@ from dynamoxy.errors import (
 from dynamoxy.events import EventKind
 from dynamoxy.expressions import Condition, ExpressionBuilder, F, UpdateAction, Value, and_, as_condition, or_
 from dynamoxy.query import Query, Scan
-from dynamoxy.schema import WRITE_ID_ATTRIBUTE, FieldSpec, IndexSpec, ModelSchema, schema_of
+from dynamoxy.schema import WRITE_ID_ATTRIBUTE, FieldSpec, IndexSpec, ModelSchema, _KnownValues, schema_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -2260,30 +2260,6 @@ class Repository[M]:
 #: application's own functions) may give another value for each read of the item.
 #: Compared by identity: a factory may be a callable object that cannot be hashed.
 _EMPTY_FACTORIES: tuple[Any, ...] = (list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal)
-
-
-class _KnownValues(dict[str, Any]):
-    """The values an upsert knows an item holds, for a default factory that takes values.
-
-    Reading another field of the model raises ``KeyError``, also with ``get()`` and ``in``: the
-    factory's value would not be the one the item's reads compute.
-    """
-
-    def __init__(self, values: Mapping[str, Any], fields: Mapping[str, Any]) -> None:
-        super().__init__(values)
-        self._unknown = frozenset(fields) - self.keys()
-
-    @override
-    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
-        if key in self._unknown:
-            raise KeyError(key)
-        return super().get(key, default)
-
-    @override
-    def __contains__(self, key: object) -> bool:
-        if key in self._unknown:
-            raise KeyError(key)
-        return super().__contains__(key)
 
 
 def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> bool:
