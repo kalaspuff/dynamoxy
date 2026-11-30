@@ -722,7 +722,7 @@ class FieldValue:
     index key) rather than dynamoxy's ``_type``: like ``type_attribute=attribute, entity=value``,
     reads filter on it and writes store it, but the attribute may be a field of the model (so an
     index can be declared on it), which then holds the value: declare it
-    ``field(template="plan")`` (or with ``default="plan"``).
+    ``field(template="plan")``, a derived field that nothing can set to another value.
 
     Attributes:
         attribute: The attribute (DynamoDB name) that holds the entity's value.
@@ -1044,16 +1044,16 @@ class ModelSchema:
         """Refuses a field named by ``entity=FieldValue(...)`` that could hold another value than the entity's.
 
         Raises:
-            TypeError: The field is not text, or neither a constant template nor defaulted to the value.
+            TypeError: The field is not a constant template of the value.
         """
         name, value = self.model.__name__, self.entity
-        if spec.codec.key_type() != "S" and spec.codec.dynamo_type != "S":
-            raise TypeError(f"{name}.{spec.name} holds the entity's value {value!r}: declare it as text (Attr[str])")
         constant = spec.template is not None and spec.template.is_constant and spec.template.template == value
-        if not constant and spec.default != value:
+        if not constant:
+            # A field that an application could set (a default) could hold another entity's value,
+            # which updates would store: only a constant template, derived and never set, holds it.
             raise TypeError(
                 f"{name}.{spec.name} holds the entity's value {value!r} (entity=FieldValue(...)): declare it "
-                f"field(template={value!r}), or with default={value!r}; writes store the value whatever it holds"
+                f"field(template={value!r}), which every write stores and nothing can change"
             )
 
     def check_prefix(self, key: Mapping[str, Any]) -> None:

@@ -57,12 +57,14 @@ class Plan(dynamoxy.Model, table="plans", entity=dynamoxy.FieldValue("record_typ
 
 - `SortKeyPrefix(prefix)`: queries of the model add `begins_with` on the sort key to the key
   condition (a check on the client once `where()` replaces it), scans and other indexes filter on
-  it, and writes and keys whose sort key does not start with the prefix raise `ValueError` before
-  any request, since they would address another entity's item. The sort key must be text.
+  it, and writes, keys and sort key values of queries that do not start with the prefix raise
+  `ValueError` before any request, since they would address another entity's item. The sort key
+  must be text.
 - `FieldValue(attribute, value)` works like `type_attribute=attribute, entity=value`: reads filter
   on it and every write stores it. Unlike a type attribute, it may be a field, so that an index can
-  be declared on it; the field then holds the value: `field(template="plan")`, or
-  `field(default="plan")`. A query of an index keyed on it checks the entity on the client,
+  be declared on it; the field then holds the value as a constant template,
+  `field(template="plan")`, which nothing can set to another entity's. A query of an index keyed
+  on it checks the entity on the client,
   since DynamoDB refuses a filter on a key attribute of what a query reads.
 - Collections, `from_item()` and `dynamoxy.streams.changes()` tell the items apart the same way:
   an item whose sort key starts with a model's prefix is that model's (the longest prefix wins),

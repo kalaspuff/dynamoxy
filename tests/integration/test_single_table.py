@@ -613,6 +613,17 @@ async def test_entities_of_existing_layouts_by_sort_key_prefix_or_field_value(cl
     assert (created.record_type, stored["record_type"], "_type" in stored) == ("plan", "plan", False)
     await client.model(Round).update(Round.key("p1", "round#0002"), Round.number.set(20))
     assert (await Round.get(client, "p1", "round#0002")).number == 20  # type: ignore[union-attr]
+    # A sort key value of a query, as values or as stored, keeps to the prefix too.
+    with pytest.raises(ValueError, match=r"the sort key of a Round starts with 'round#'"):
+        Round.query(client, plan_id="p1", sk="plan#0001")
+    with pytest.raises(ValueError, match=r"the sort key of a Round starts with 'round#'"):
+        Round.query(client, key={"plan_id": "p1", "sk": "plan#0001"})
+    # Upserts write a field value once, as the field.
+    upserted = await client.model(Plan).update(Plan.key("p4", "plan#0001"), Plan.title.set("Fourth"), upsert=True)
+    assert upserted.record_type == "plan"
+    assert (await raw.get({"plan_id": "p4", "sk": "plan#0001"}) or {})["record_type"] == "plan"
+    with pytest.raises(ValueError, match=r"is a key or derived attribute and cannot be updated"):
+        await client.model(Plan).update(upserted, Plan.record_type.set("header"))
 
 
 def test_entities_by_sort_key_prefix_or_field_value_are_declared_correctly() -> None:
@@ -624,7 +635,7 @@ def test_entities_by_sort_key_prefix_or_field_value_are_declared_correctly() -> 
 
     class Loose(Model, table="loose", entity=dynamoxy.FieldValue("record_type", "plan")):
         loose_id: Attr[str] = partition_key()
-        record_type: Attr[str] = field(default="")
+        record_type: Attr[str] = field(default="plan")  # an update could set another entity's value
 
     with pytest.raises(TypeError, match=r"holds the entity's value 'plan'.*field\(template='plan'\)"):
         schema_of(Loose)

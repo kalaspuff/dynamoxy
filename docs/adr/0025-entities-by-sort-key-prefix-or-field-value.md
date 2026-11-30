@@ -27,9 +27,10 @@ dynamoxy 0.5.1).
   start with the prefix are refused before any request, since they would address another
   entity's item.
 * `FieldValue`: the type attribute and entity value, with the attribute allowed to be a field of
-  the model, which must hold the value (a constant template, or that default): writes store the
-  value whatever the field holds. Queries of an index keyed on the attribute check the entity on
-  the client, since DynamoDB refuses filters on key attributes of what a query reads.
+  the model, which must be a constant template of the value: a derived field, which writes store
+  and nothing (an assignment, an update) can set to another entity's value. Queries of an index
+  keyed on the attribute check the entity on the client, since DynamoDB refuses filters on key
+  attributes of what a query reads.
 * An item belongs to the model whose prefix its sort key starts with, the longest one: in
   collections, `from_item()` (which refuses it as another model's) and `streams.changes()`, also
   for records without images, where a prefix decides before keys that several models fit. A

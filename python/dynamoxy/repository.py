@@ -695,6 +695,9 @@ class Repository[M]:
                     f"{model}.query(key=...): {name!r} must hold its stored value ({field.codec.key_type()}), not "
                     f"{type(value).__name__}: give field values as keyword arguments instead"
                 )
+        table_sort = self.schema.sort_key
+        if table_sort is not None and table_sort.attribute in key:
+            self.schema.check_prefix(key)  # another entity's item otherwise
         return dict(key)
 
     def _index(self, index: str | GlobalIndex | LocalIndex | None) -> IndexSpec | None:
@@ -734,6 +737,9 @@ class Repository[M]:
             fields and all(name in arguments for name in fields) and any(name in remaining for name in fields)
         ):
             value, unused = self._partition_value(spec, arguments)
+            table_sort = self.schema.sort_key
+            if table_sort is not None and spec.attribute == table_sort.attribute:
+                self.schema.check_prefix({spec.attribute: value})  # another entity's item otherwise
             return F(spec.attribute) == value, False, {name: remaining[name] for name in remaining if name in unused}
         if template is not None and template.prefix and not template.is_constant:
             return F(spec.attribute).begins_with(template.prefix), True, remaining
@@ -1489,8 +1495,13 @@ class Repository[M]:
         model = self.model_class.__name__
         actions: list[UpdateAction] = []
         values: dict[str, Any] = {}
-        if schema.type_attribute is not None and schema.entity is not None:
-            # Only where the item has none: an existing item of another model keeps its type.
+        if (
+            schema.type_attribute is not None
+            and schema.entity is not None
+            and schema.type_attribute not in schema.attributes
+        ):
+            # Only where the item has none: an existing item of another model keeps its type. A type
+            # attribute that is a field (entity=FieldValue) is written as that field is.
             actions.append(schema._path(schema.type_attribute).set_if_not_exists(schema.entity))
         loaded = instance is not None and (state := schema.state(instance)) is not None and state.loaded
         missing: list[str] = []
