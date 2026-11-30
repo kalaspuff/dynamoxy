@@ -114,7 +114,8 @@ values are stored (see `dynamoxy.codecs`):
 | `dict[str, X]` | `M` |
 | a `dynamoxy.Document` or pydantic model | `M` |
 | `X \| None`, `Literal[..., None]` | `X`, or nothing when `None`, which reads back as `None` (also with a `codec=` of its own) |
-| `Any` | as given |
+| `Any` | as given; numbers read back as `int` when whole, else as `Decimal` |
+| `dynamoxy.JsonValue`, `pydantic.JsonValue` (`dict[str, JsonValue]`, ...) | `M`, `L`, `N`, `S`, `BOOL` (`NULL` inside); numbers read back as `int` or `float`, as JSON gives them |
 
 Reading is exact: a stored value of another type, or one the field's type cannot hold (`2.5` in an
 `int` field, `"false"` in a `bool` field), raises `ItemDecodeError` instead of being converted.

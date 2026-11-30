@@ -23,6 +23,8 @@ Annotation                          Stored as
 nested ``Document`` / pydantic      ``M``
 ``X | None``                        ``X``, or nothing when ``None``
 ``Any``                             as given
+``JsonValue`` (also pydantic's)     DynamoDB's own types (``M``, ``L``, ``N``, ...); numbers
+                                    read back as ``int`` or ``float``, as JSON gives them
 ==================================  ==========================================================
 
 Reading is exact: ``decode`` raises ``ValueError`` (an ``ItemDecodeError`` for the item) for a stored
@@ -42,6 +44,7 @@ from __future__ import annotations
 import enum
 import json
 import operator
+import sys
 import types
 import typing
 import uuid
@@ -69,6 +72,8 @@ __all__ = [
     "FloatCodec",
     "IntCodec",
     "JsonCodec",
+    "JsonValue",
+    "JsonValueCodec",
     "ListCodec",
     "LiteralCodec",
     "OptionalCodec",
@@ -677,10 +682,34 @@ def _literal_stored(value: Any) -> Any:
 
 
 class AnyCodec(Codec[Any]):
-    """Values stored as given (they must be DynamoDB-compatible); ``allowed`` restricts types."""
+    """Values stored as given (they must be DynamoDB-compatible); ``allowed`` restricts types.
 
-    def __init__(self, allowed: tuple[type, ...] = ()) -> None:
+    Stored numbers read back as ``int`` when they are whole, and as ``Decimal`` otherwise, which
+    holds every number DynamoDB stores exactly. ``numbers="float"`` reads the others as ``float``
+    instead, also inside lists, maps and sets: for values that hold JSON (webhook payloads, UI
+    state), which JSON encoders write as numbers rather than as the strings that pydantic makes
+    of a ``Decimal``. A ``float`` holds about 16 significant digits of DynamoDB's 38.
+
+    Args:
+        allowed: The types a value may have (a union such as ``int | str``; any when empty). A
+            number reads back as the first of them that holds it exactly (``float`` last).
+        numbers: ``"decimal"`` or ``"float"``: how numbers that are not whole read back in values
+            of any type (``allowed`` empty).
+
+    Raises:
+        ValueError: ``numbers`` is neither, or is given with ``allowed``.
+    """
+
+    def __init__(self, allowed: tuple[type, ...] = (), *, numbers: Literal["decimal", "float"] = "decimal") -> None:
+        if numbers not in ("decimal", "float"):
+            raise ValueError(f"numbers must be 'decimal' or 'float', got {numbers!r}")
+        if allowed and numbers != "decimal":
+            raise ValueError(
+                "AnyCodec(numbers=...) applies to values of any type: a union of types reads a number as the "
+                "first of them that holds it (int | float reads fractions as float)"
+            )
         self.allowed = allowed
+        self.numbers = numbers
 
     @override
     def validate(self, value: Any) -> Any:
@@ -693,7 +722,9 @@ class AnyCodec(Codec[Any]):
     @override
     def decode(self, value: Any) -> Any:
         allowed = self.allowed
-        if not allowed or value is None:
+        if not allowed:
+            return _json_numbers(value) if self.numbers == "float" else value
+        if value is None:
             return value
         if isinstance(value, bool):
             if bool in allowed:
@@ -741,9 +772,95 @@ class AnyCodec(Codec[Any]):
         return " | ".join(kind.__name__ for kind in self.allowed) if self.allowed else "Any"
 
 
+def _json_numbers(value: Any) -> Any:
+    """A stored value with its numbers as JSON reads them: whole ones as ``int``, others as ``float``.
+
+    Lists, maps and sets are converted element by element; the conversion of stored values gives
+    whole numbers as ``int`` already, and ``Decimal`` for the others.
+    """
+    kind = value.__class__
+    if kind is Decimal:
+        return int(value) if value == value.to_integral_value() else float(value)
+    if kind is list:
+        return [_json_numbers(element) for element in value]
+    if kind is dict:
+        return {key: _json_numbers(element) for key, element in value.items()}
+    if kind is set:
+        return {_json_numbers(element) for element in value}
+    return value
+
+
+#: JSON values: strings, numbers, booleans, ``None``, lists and maps with string keys of them. Fields
+#: of this type (``Attr[dict[str, JsonValue]]``), and of pydantic's ``JsonValue``, are stored with
+#: DynamoDB's own types and read back as JSON gives them: see :class:`JsonValueCodec`.
+type JsonValue = str | int | float | bool | list[JsonValue] | dict[str, JsonValue] | None
+
+
+class JsonValueCodec(AnyCodec):
+    """JSON values (``dynamoxy.JsonValue``, ``pydantic.JsonValue``) with DynamoDB's own types.
+
+    Strings, numbers, booleans, lists and maps with string keys are stored as ``S``, ``N``,
+    ``BOOL``, ``L`` and ``M`` (``None`` as ``NULL`` inside lists and maps, as no attribute at the
+    top), so conditions, updates and projections reach into them, and read back as JSON gives
+    them: whole numbers as ``int``, other numbers as ``float`` (``AnyCodec(numbers="float")``).
+    Other values are refused: ``Decimal``, sets, bytes, datetimes, ... (store a structure as one
+    JSON string with :class:`JsonCodec` instead).
+    """
+
+    def __init__(self) -> None:
+        super().__init__(numbers="float")
+
+    @override
+    def validate(self, value: Any) -> Any:
+        return _json_value(value, "")
+
+    @override
+    def describe(self) -> str:
+        return "JsonValue"
+
+
+def _json_value(value: Any, where: str) -> Any:
+    """``value`` as a plain JSON value (tuples as lists, ``str``/``int`` subclasses as plain values).
+
+    Raises:
+        ValueError: A value inside is not a JSON value (the message names where, not the value).
+    """
+    prefix = f"{where}: " if where else ""
+    if value is None or value is True or value is False:
+        return value
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        return _plain(value)
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError(f"{prefix}DynamoDB numbers cannot be NaN or infinite")
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_json_value(element, f"{where}[{index}]") for index, element in enumerate(value)]
+    if isinstance(value, Mapping):
+        result: dict[str, Any] = {}
+        for key, element in value.items():
+            if not isinstance(key, str):
+                raise ValueError(f"{prefix}map keys must be str, got {type(key).__name__}")
+            result[_plain(key)] = _json_value(element, f"{where}.{key}" if where else key)
+        return result
+    raise ValueError(
+        f"{prefix}a {type(value).__name__} is not a JSON value (str, int, float, bool, None, list or dict)"
+    )
+
+
+def _is_json_value(annotation: Any) -> bool:
+    """Whether ``annotation`` is :data:`JsonValue` or pydantic's ``JsonValue`` (when pydantic is imported)."""
+    if annotation is JsonValue:
+        return True
+    pydantic = sys.modules.get("pydantic")
+    return pydantic is not None and annotation is getattr(pydantic, "JsonValue", None)
+
+
 #: Codec classes whose ``encode`` returns values unchanged (exact types: subclasses may override
 #: it), so collections of their values are copied without calling it.
-_ENCODED_UNCHANGED = frozenset({Codec, AnyCodec, StrCodec, IntCodec, FloatCodec, DecimalCodec, BoolCodec, BytesCodec})
+_ENCODED_UNCHANGED = frozenset(
+    {Codec, AnyCodec, JsonValueCodec, StrCodec, IntCodec, FloatCodec, DecimalCodec, BoolCodec, BytesCodec}
+)
 
 
 def _encodes_unchanged(codec: Codec[Any]) -> bool:
@@ -774,7 +891,7 @@ def _decodes_unchanged(codec: Codec[Any]) -> bool:
     without calling it.
     """
     if type(codec) is AnyCodec:
-        return not codec.allowed
+        return not codec.allowed and codec.numbers == "decimal"
     return type(codec) is Codec
 
 
@@ -1260,6 +1377,8 @@ def resolve_codec(annotation: Any, *, where: str = "attribute", datetime_format:
         return resolve_codec(base, where=where, datetime_format=datetime_format)
     if annotation is Any or annotation is object:
         return AnyCodec()
+    if _is_json_value(annotation):  # its None is no attribute at the top, NULL inside lists and maps
+        return _optional(JsonValueCodec())
     if isinstance(annotation, typing.TypeAliasType):
         return resolve_codec(annotation.__value__, where=where, datetime_format=datetime_format)
     if origin is typing.Union or origin is types.UnionType:
