@@ -220,8 +220,9 @@ Rules that are easy to miss:
   `updated_at`, `version`) start empty, so saving it writes a new item. Unknown field names raise
   `TypeError`. `copy.copy(item)` and pydantic's `model_copy()` duplicate the instance as it is,
   loaded state included, and `copy.replace(item, **changes)` (Python 3.13+; `item.__replace__`
-  before) is such a shallow duplicate with validated changes: `save()` of it replaces the item
-  it mirrors, version checked, as code written for `dataclasses.replace()` expects.
+  before) is such a duplicate with validated changes: `save()` of it replaces the item it
+  mirrors, version checked, as code written for `dataclasses.replace()` expects. A native
+  model's duplicate shares lists, sets, maps and documents with the original, as `copy.copy()`.
 - A loaded instance keeps its key and its `immutable=True` values: `save()`/`put()` of one whose
   key (or a field its key template uses) or immutable value changed raises `ValueError`, and so
   do `update()`, `delete()` and transactions of one whose key changed. Write a copy instead

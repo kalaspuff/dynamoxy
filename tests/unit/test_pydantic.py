@@ -96,6 +96,29 @@ def test_replace_validates_the_changed_instance_once() -> None:
     assert [problem["loc"] for problem in caught.value.errors()] == [("start",), ("end",)], "every invalid value"
 
 
+def test_replace_gives_pydantic_each_field_under_the_key_it_reads() -> None:
+    class ByName(dynamoxy.PydanticModel, table="replace-by-name"):
+        model_config = pydantic.ConfigDict(populate_by_name=True)  # aliases and names alike
+
+        item_id: Annotated[str, dynamoxy.PartitionKey()]
+        search_query: str = pydantic.Field(default="", alias="query")
+
+    class Choices(dynamoxy.PydanticModel, table="replace-choices"):
+        item_id: Annotated[str, dynamoxy.PartitionKey()]
+        title: str = pydantic.Field(default="", validation_alias=pydantic.AliasChoices("name", "label"))
+
+    class Nested(dynamoxy.PydanticModel, table="replace-nested"):
+        item_id: Annotated[str, dynamoxy.PartitionKey()]
+        title: str = pydantic.Field(default="", validation_alias=pydantic.AliasPath("names", 0))
+
+    by_name = ByName(item_id="a", query="x").__replace__(search_query="y")
+    assert (by_name.item_id, by_name.search_query) == ("a", "y")
+    choices = Choices.model_validate({"item_id": "a", "label": "x"}).__replace__(title="y")
+    assert (choices.item_id, choices.title) == ("a", "y")
+    with pytest.raises(TypeError, match=r"Nested\.title: its validation alias is a path"):
+        Nested.model_validate({"item_id": "a", "names": ["x"]}).__replace__(title="y")
+
+
 class Preferences(pydantic.BaseModel):
     theme: str | None = "light"
 

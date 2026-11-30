@@ -505,12 +505,13 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
     def __replace__(self, **changes: Any) -> Self:
         """``copy.replace(item, **changes)``: a duplicate with some fields changed, validated.
 
-        As for native models (``dynamoxy.Model.__replace__``), the duplicate is shallow and keeps
-        what the instance knows about its stored item and its repository, so ``save()`` of it
-        replaces the item it mirrors, and it keeps the private attributes and extra values too.
-        Unlike pydantic's own ``__replace__`` (``model_copy(update=...)``, which validates
-        nothing), the result is validated once, as constructing it from its field values would:
-        model validators see every change at once, and pydantic reports every invalid value.
+        As for native models (``dynamoxy.Model.__replace__``), the duplicate keeps what the
+        instance knows about its stored item and its repository, so ``save()`` of it replaces the
+        item it mirrors, and it keeps the private attributes and extra values too. Unlike
+        pydantic's own ``__replace__`` (``model_copy(update=...)``, which validates nothing), the
+        result is validated once, as constructing it from its field values would: model validators
+        see every change at once, and pydantic reports every invalid value. Validation builds new
+        lists, sets and dicts, unchanged fields' included; nested models are shared.
 
         Raises:
             TypeError: ``changes`` names something that is not a field, or a derived (templated)

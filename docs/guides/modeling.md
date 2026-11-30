@@ -20,8 +20,9 @@
   replaces the item it mirrors (and fails with `VersionConflictError` if that item changed
   since). The result is validated as constructing it would be, model validators included,
   which see every change at once (pydantic models too, which pydantic's own `__replace__` does
-  not validate); unknown and derived fields raise `TypeError`, and, as with `copy.copy()`,
-  lists, sets, maps and documents are shared with the original.
+  not validate); unknown and derived fields raise `TypeError`. As with `copy.copy()`, the
+  lists, sets, maps and documents of a native model are shared with the original; a pydantic
+  model's validation builds new lists, sets and dicts (nested models are shared).
 
 ```python
 class Timestamped(dynamoxy.Model, abstract=True):
