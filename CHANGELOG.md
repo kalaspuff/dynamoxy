@@ -20,7 +20,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **testing:** MemoryStore.clear() keeps the tables, and tables are created without awaiting (#253)
 - **models:** Default factories that take the values of the fields before them (#248)
 - **models:** Entities of existing layouts by sort key prefix or field value (#254)
-- **query:** Project(..., as_model=True) reads partial instances of the model (#250)
+- **query:** `project(..., as_model=True)` reads partial instances of the model (#250)
 
 ### Bug fixes
 
