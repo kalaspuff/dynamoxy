@@ -1419,46 +1419,78 @@ def _compile_decoder(model: str, fields: Iterable[FieldSpec]) -> Callable[[Mappi
     a required attribute missing), and the slow path then reports every problem: messages and errors
     stay the same. Names are written into the source with ``repr()``, and every function and type
     is a parameter of the generated code, as dataclasses do.
+
+    The values start as a copy of a dict of every field, in field order, that holds the value of
+    each field whose missing attribute reads as a value all instances can share (``None``, an
+    immutable default): a missing attribute of such a field costs one membership test, so that a
+    sparse item (a projection of a wide model) decodes about as fast as one of a model that declares
+    only its attributes. Fields whose missing attribute needs work of its own (a factory, a copy of
+    a mutable default, an empty set) hold a placeholder that the generated code replaces.
     """
     namespace: dict[str, Any] = {"MISSING": MISSING, "_Errors": _DECODE_ERRORS}
-    lines = ["def values_of(item):", "    get = item.get", "    values = {}", "    try:"]
+    template: dict[str, Any] = {}
+    lines = ["def values_of(item):", "    values = template.copy()", "    try:"]
     for position, spec in enumerate(fields):
         decode, unchanged = _decoding(spec.codec)
         name, attribute = repr(spec.name), repr(spec.attribute)
+        lines.append(f"        if {attribute} in item:")
         if decode is None:
-            present = "raw"
+            lines.append(f"            values[{name}] = item[{attribute}]")
+        elif unchanged is None:
+            namespace[f"d{position}"] = decode
+            lines.append(f"            values[{name}] = d{position}(item[{attribute}])")
         else:
             namespace[f"d{position}"] = decode
-            if unchanged is None:
-                present = f"d{position}(raw)"
-            else:
-                namespace[f"u{position}"] = unchanged
-                present = f"raw if raw.__class__ is u{position} else d{position}(raw)"
-        lines += [
-            f"        raw = get({attribute}, MISSING)",
-            "        if raw is not MISSING:",
-            f"            values[{name}] = {present}",
-        ]
+            namespace[f"u{position}"] = unchanged
+            lines += [
+                f"            raw = item[{attribute}]",
+                f"            values[{name}] = raw if raw.__class__ is u{position} else d{position}(raw)",
+            ]
         # Missing attributes, as `_decoded_values` reads them (None and empty sets are stored as no
         # attribute; other fields read their default).
+        missing = _missing_value(spec)
+        template[spec.name] = missing
+        if missing is not MISSING:
+            continue  # the template's value
         empty = spec.empty()
-        if empty is None:
-            lines += ["        else:", f"            values[{name}] = None"]
-        elif empty is not MISSING:
+        if empty is not MISSING:
             namespace[f"e{position}"] = spec.codec.decode  # a new empty set per item
             lines += ["        else:", f"            values[{name}] = e{position}(None)"]
         elif spec.default_factory_takes_data:
-            pass  # pydantic calls it with the validated data, in declaration order
+            # Pydantic calls it with the validated data, in declaration order.
+            lines += ["        else:", f"            del values[{name}]"]
         elif spec.has_default:
             namespace[f"i{position}"] = spec.initial
             lines += ["        else:", f"            values[{name}] = i{position}()"]
         else:
             lines += ["        else:", "            return None"]
+    namespace["template"] = template
     lines += ["        pass", "    except _Errors:", "        return None", "    return values"]
     exec("\n".join(lines), namespace)  # noqa: S102 - generated from field names written with repr()
     function = namespace["values_of"]
     function.__qualname__ = f"{model}.values_of"
     return function
+
+
+def _missing_value(spec: FieldSpec) -> Any:
+    """What a missing attribute of ``spec`` reads as when every instance can share it, else ``MISSING``.
+
+    ``None`` for fields that store it as no attribute, an empty ``frozenset`` for frozen set fields,
+    and defaults of the classes :meth:`FieldSpec.initial` returns as they are (numbers, strings,
+    enums, ...). Factories, copies of mutable defaults and empty (mutable) sets are new values per
+    instance, and required fields have none.
+    """
+    empty = spec.empty()
+    if empty is None:
+        return None
+    if empty is not MISSING:
+        return empty if type(empty) is frozenset else MISSING
+    if spec.default_factory is not None or spec.default is MISSING:
+        return MISSING
+    default = spec.default
+    if default.__class__ in _SHARED_DEFAULTS or isinstance(default, enum.Enum):
+        return default
+    return MISSING
 
 
 def schema_of(model: type) -> ModelSchema:

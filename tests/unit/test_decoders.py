@@ -143,6 +143,36 @@ def test_the_generated_decoder_agrees_with_the_slow_path(model: type, data: st.D
     _check_agreement(schema_of(model), data.draw(_items(model)))
 
 
+@st.composite
+def _sparse_items(draw: st.DrawFn, model: type) -> dict[str, Any]:
+    """An item that holds only some of the model's attributes, as a projection returns it."""
+    item = _VALID[model]
+    kept = draw(st.sets(st.sampled_from(sorted(item))))
+    return {attribute: value for attribute, value in item.items() if attribute in kept}
+
+
+@pytest.mark.parametrize("model", [Everything, User, Order, Player, PydanticThing])
+@settings(max_examples=100, deadline=None)
+@given(data=st.data())
+def test_the_generated_decoder_agrees_with_the_slow_path_on_sparse_items(model: type, data: st.DataObject) -> None:
+    _check_agreement(schema_of(model), data.draw(_sparse_items(model)))
+
+
+def test_missing_attributes_share_immutable_defaults_only() -> None:
+    schema = schema_of(Everything)
+    first = schema._values_of({"pk": "a", "n": 1, "required": "r"})
+    second = schema._values_of({"pk": "b", "n": 2, "required": "r"})
+    assert first is not None
+    assert second is not None
+    assert first is not second
+    assert first["color"] is Color.RED, "the declared default itself, as FieldSpec.initial() returns it"
+    assert first["amount"] is schema.fields["amount"].default
+    for name in ("names", "items", "mapping"):
+        assert first[name] is not second[name], f"each instance gets its own {name}"
+    first["text"] = "changed"
+    assert schema._values_of({"pk": "c", "n": 3, "required": "r"})["text"] == "", "the template is copied"  # type: ignore[index]
+
+
 @pytest.mark.parametrize("model", list(_VALID))
 def test_the_valid_items_decode(model: type) -> None:
     assert schema_of(model)._values_of(_VALID[model]) is not None

@@ -113,9 +113,10 @@ the item as last read or written (used for optimistic locking, unique guard tran
 derived attributes), and `repository`, the repository that did it. Both are set together, by
 `_decode` for reads and by `_apply`/`_assign_written` for writes ([ADR 0011](adr/0011-instances-remember-their-repository.md)).
 Each schema compiles a decoder of its own (`_compile_decoder`, generated code like a
-dataclass's `__init__`) that reads an item's field values in one pass; an item it cannot decode
-goes through `_decoded_values`, which reports every problem, so both give the same values and
-errors.
+dataclass's `__init__`) that reads an item's field values in one pass, starting from a copy of
+the defaults instances can share, so that a sparse item (a projection) costs little per missing
+attribute; an item it cannot decode goes through `_decoded_values`, which reports every problem,
+so both give the same values and errors.
 Transactions and batch writers write an instance through its repository when it belongs to
 their client. Model classes hold no client; instances nobody read or wrote are unbound, and
 pickles drop the repository.
