@@ -327,6 +327,14 @@ class Document:
             elif not settable_in_init:
                 stored[name] = None
                 continue
+            elif spec.default_factory_takes_data:
+                if errors:
+                    continue  # the values before it are incomplete, and the constructor raises anyway
+                try:
+                    value = spec.initial(stored)  # the values of the fields before it, validated
+                except ValueError as error:
+                    errors.append(FieldError(name, str(error)))
+                    continue
             else:
                 value = spec.initial()
                 if value is MISSING:

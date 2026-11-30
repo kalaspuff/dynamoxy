@@ -1195,6 +1195,118 @@ async def test_set_none_removes_attributes(users: dynamoxy.Repository[User]) -> 
         await users.update(user, User.name.set(None))  # type: ignore[call-overload]
 
 
+class Pass(Model, table="passes"):
+    """Defaults computed from the fields declared before them."""
+
+    pass_id: Attr[str] = partition_key()
+    starts_at: Attr[datetime]
+    holder: Attr[str] = field(default="")
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(
+        default_factory=lambda values: values["starts_at"] + timedelta(days=60)
+    )
+    label: Attr[str] = field(default_factory=lambda values: f"pass {values['pass_id']}")
+    year: Attr[str] = field(default_factory=lambda values: f"{values['starts_at']:%Y}")
+
+
+async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> None:
+    await client.create_tables(Pass)
+    passes = client.model(Pass)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    created = await Pass.create(client, pass_id="p1", starts_at=start)
+    assert (created.expires_at, created.label) == (start + timedelta(days=60), "pass p1")
+    stored = await passes.table.get({"pass_id": "p1"})
+    assert stored is not None
+    assert stored["expires_at"] == int((start + timedelta(days=60)).timestamp()), "a TTL in epoch seconds"
+    # An item written before the field existed computes it from its stored values, also when an
+    # update refreshes an instance from the item it returns.
+    await passes.table.put({"pass_id": "p2", "starts_at": "2026-01-01T00:00:00.000000+00:00", "holder": "ada"})
+    old = await passes.get_or_raise("p2")
+    assert (old.label, old.expires_at) == ("pass p2", None), "a missing TTL attribute is no expiry"
+    renamed = await passes.update(old, Pass.holder.set("bob"))
+    assert (renamed.holder, renamed.label) == ("bob", "pass p2")
+    # An upsert that creates the item computes them from the key and the values it sets; it adds
+    # no TTL, which would also give an existing item without one (no expiry) an expiry.
+    made = await passes.update(Pass.key("p3"), Pass.starts_at.set(start), upsert=True)
+    assert (made.label, made.expires_at) == ("pass p3", None)
+    # A factory that reads a value the upsert does not know leaves the attribute to the reads.
+    late = await passes.update(Pass.key("p4"), Pass.starts_at.set_if_not_exists(start), upsert=True)
+    assert (late.starts_at, late.year, late.label) == (start, "2026", "pass p4"), "read from the stored starts_at"
+    late_item = await passes.table.get({"pass_id": "p4"})
+    assert late_item is not None
+    assert "year" not in late_item, "the upsert did not know starts_at"
+    assert late_item["label"] == "pass p4", "label knew its values"
+    assert (await passes.get_or_raise("p4")).year == "2026"
+    with pytest.raises(ValueError, match="nothing sets the required field"):
+        await passes.update(Pass.key("p5"), Pass.holder.set("cy"), upsert=True)
+
+
+class Item(Model, table="items-defaults"):
+    item_id: Attr[str] = partition_key()
+    kind: Attr[str] = field(default="basic")
+    label: Attr[str] = field(default_factory=lambda values: f"{values['kind']}-{values['item_id']}")
+    tag: Attr[str] = field(default_factory=lambda values: f"tag {values['item_id']}", max_length=8)
+    shade: Attr[str] = field(default_factory=lambda values: f"{values.get('kind', 'basic')} shade")
+    count: Attr[int] = field(default=0)
+    gsi1pk: Attr[str] = field(template="LABEL#{label}")
+
+    by_label = GlobalIndex(partition_key=gsi1pk)
+
+
+class Fraction(Model, table="fractions"):
+    fraction_id: Attr[str] = partition_key()
+    n: Attr[int] = field(default=0)
+    inverse: Attr[float] = field(default_factory=lambda values: 1 / values["n"])
+    count: Attr[int] = field(default=0)
+
+
+async def test_upserts_compute_defaults_from_values_they_know(client: dynamoxy.Client) -> None:
+    await client.create_tables(Item)
+    items = client.model(Item)
+    # An item stored without label and tag: its reads compute them from what it stores.
+    await items.table.put({"item_id": "a", "kind": "premium"})
+    assert (await items.get_or_raise("a")).label == "premium-a"
+    updated = await items.update(Item.key("a"), Item.count.add(1), upsert=True)
+    assert updated.label == "premium-a", "not 'basic-a' from the default of kind, kept for good by if_not_exists"
+    assert updated.shade == "premium shade", "a factory that reads with get() is left to the reads too"
+    stored = await items.table.get({"item_id": "a"})
+    assert stored is not None
+    assert not {"label", "shade"} & stored.keys()
+    assert "gsi1pk" not in stored, "no index key rendered from a made-up label"
+    # A created item reads the factory's value; the derived attributes built from it wait for a
+    # write that knows the values the factory reads.
+    created = await items.update(Item.key("c"), Item.count.add(1), upsert=True)
+    assert (created.label, created.gsi1pk) == ("basic-c", None)
+    await created.save()
+    assert [item.item_id for item in await items.query(index=Item.by_label, gsi1pk="LABEL#basic-c").all()] == ["c"]
+    # A factory that fails on made-up values (the default n=0) is not called with them.
+    await client.create_tables(Fraction)
+    await client.table("fractions").put({"fraction_id": "f", "n": 2})
+    bumped = await client.model(Fraction).update(Fraction.key("f"), Fraction.count.add(1), upsert=True)
+    assert (bumped.inverse, bumped.count) == (0.5, 1)
+
+    made = await items.update(Item.key("b"), Item.kind.set("gold"), upsert=True)
+    assert (made.label, made.tag) == ("gold-b", "tag b"), "from the values the upsert sets"
+    with pytest.raises(dynamoxy.ValidationError, match=r"tag: must have at most 8"):
+        await items.update(Item.key("long-id"), Item.kind.set("gold"), upsert=True)  # validated like given values
+
+
+class Inverse(Model, table="inverses"):
+    inverse_id: Attr[str] = partition_key()
+    n: Attr[int] = field(default=1)
+    inverse: Attr[float] = field(default_factory=lambda values: 1 / values["n"])
+
+
+async def test_errors_of_default_factories_say_the_write_was_applied(client: dynamoxy.Client) -> None:
+    await client.create_tables(Inverse)
+    inverses = client.model(Inverse)
+    await inverses.table.put({"inverse_id": "i1", "n": 2})
+    loaded = await inverses.get_or_raise("i1")
+    assert loaded.inverse == 0.5
+    with pytest.raises(dynamoxy.ItemDecodeError, match="the update was applied, but the item it returned does not"):
+        await inverses.update(loaded, Inverse.n.set(0))
+    assert (await inverses.table.get({"inverse_id": "i1"}) or {})["n"] == 0
+
+
 class BlankAsMissing(dynamoxy.codecs.StrCodec):
     """Stores ``""`` as no attribute (DynamoDB refuses an empty string as an index key value)."""
 

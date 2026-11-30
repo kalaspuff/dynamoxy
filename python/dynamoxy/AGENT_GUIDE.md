@@ -164,7 +164,10 @@ class Entry(Model, table="ledger"):
 
 `field()` options: `default`, `default_factory`, `unique`, `min_length`, `max_length`,
 `pattern` (full match), `ge`, `gt`, `le`, `lt`, `validators` (callables `value -> value`),
-`immutable`, `attribute_name`, `codec`, `template`, `description`, `repr`.
+`immutable`, `attribute_name`, `codec`, `template`, `description`, `repr`. A `default_factory`
+of one parameter gets the values of the fields declared before it, as in pydantic
+(`ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))`): it runs for new
+instances without the value and for stored items without the attribute.
 
 Automatic fields are set by dynamoxy and are not constructor arguments:
 
