@@ -139,15 +139,16 @@ applied, so none of this makes `commit()` raise.
    (`ModelSchema.index_key`); add `begins_with` for templated sort keys with a constant prefix
    (replaced by a `where()` condition, since DynamoDB takes one sort key condition), and an
    entity filter (`_type`) or guard-item filter where needed (`repository._reader_options`).
-   Such filters are kept apart from the caller's filters: they rarely remove items, so a limit
-   still bounds each request. A guard-item filter is left out where DynamoDB refuses one, on the
-   key attributes of what a query reads.
-2. Each page is one `Query` call (`Limit` = `page_size`, or what a `limit` still needs);
+   Such filters are kept apart from the caller's filters, which are checked against what an
+   index holds. A guard-item filter is left out where DynamoDB refuses one, on the key
+   attributes of what a query reads.
+2. Each page is one `Query` call (`Limit` = `page_size`, or what a `limit` still needs, four
+   times more after a page that filters or checks left short, at most `page_size`);
    `LastEvaluatedKey` becomes an opaque cursor (`query.encode_cursor`: base64url JSON of typed
-   values), and a page cut at the limit gets the key of its last item. Items are decoded into
-   model instances (`after_load` hooks run), or hydrated with `BatchGetItem`: entries of a
-   global index that does not hold every field are never decoded into instances, and reads of
-   such a local index ask for every attribute (`Select=ALL_ATTRIBUTES`).
+   values), and a page cut at the limit gets the key of its last item. The items a page returns
+   are decoded into model instances (`after_load` hooks run), or hydrated with `BatchGetItem`:
+   entries of a global index that does not hold every field are never decoded into instances,
+   and reads of such a local index ask for every attribute (`Select=ALL_ATTRIBUTES`).
    With `prefetch(n)`, a task (`_ReadAhead`) sends the requests of the next pages, at most `n`
    ahead of the page being read, while the reader hydrates, decodes and hands over pages in
    order; it uses an answer only when its `Limit` is the one the reader would have sent (checks

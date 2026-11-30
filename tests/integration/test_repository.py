@@ -6,7 +6,7 @@ import asyncio
 import enum
 import uuid
 from datetime import UTC, date, datetime, timedelta
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 import pytest
 
@@ -444,6 +444,80 @@ async def test_limits_bound_requests_and_cursors_continue_after_the_last_item(
     assert seen == list(range(0, 40, 2))
     rows = await even.limit(3).project(Event.kind).all()
     assert rows == [{"kind": "even"}] * 3, "key attributes read for cursors stay out of projections"
+
+
+class Logged(Model, table="logged"):
+    """Counts the instances it decodes (``after_load`` runs once per decoded item)."""
+
+    stream: Attr[str] = partition_key()
+    seq: Attr[int] = sort_key()
+    kind: Attr[str] = field(default="")
+    decoded: ClassVar[int] = 0
+
+    @dynamoxy.after_load
+    def _count(self) -> None:
+        Logged.decoded += 1
+
+
+async def test_filtered_limits_evaluate_and_decode_what_they_return(client: dynamoxy.Client) -> None:
+    await client.create_tables(Logged)
+    logged = client.model(Logged)
+    await logged.batch_put([Logged(stream="s", seq=i, kind="skip" if i % 10 == 0 else "x") for i in range(1000)])
+    limits: list[int | None] = []
+
+    async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation in ("Query", "Scan"):
+            limits.append(request.params.get("limit"))
+        return await call_next(request)
+
+    client.use(record)
+    Logged.decoded = 0
+    matching = logged.query(stream="s").filter(Logged.kind == "x")
+    rows = await matching.limit(10).all()
+    assert [row.seq for row in rows] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 11]
+    assert Logged.decoded == 10, "items past the limit are not decoded"
+    assert limits == [10, 4], "the first page left one item to find: the next request asks for four times that"
+    # The page cut at the limit continues right after its last item.
+    pages = [page async for page in matching.limit(10).pages()]
+    rest = await matching.after(pages[-1].cursor).limit(2).all()
+    assert [row.seq for row in rest] == [12, 13]
+    limits.clear()
+    assert (await matching.page_size(3).limit(10).all())[-1].seq == 11
+    assert limits == [3, 3, 3, 3], "page_size() bounds what the limit asks for"
+    limits.clear()
+    Logged.decoded = 0
+    assert (await logged.query(stream="s").filter(Logged.kind == "skip").descending().first()).seq == 990  # type: ignore[union-attr]
+    assert (limits, Logged.decoded) == ([1, 4, 16], 1), "first() of a rare value: requests grow fourfold"
+    limits.clear()
+    assert await logged.query(stream="s").filter(Logged.kind == "none").limit(5).all() == []
+    assert limits[:3] == [5, 20, 80], "nothing matches: the requests grow until the partition is read"
+    # The segments of a parallel scan share its limit: each request asks for what the scan still
+    # needs, and the scan decodes only the items it returns.
+    limits.clear()
+    Logged.decoded = 0
+    found = await logged.scan().segments(4).filter(Logged.kind == "x").limit(5).all()
+    assert (len(found), Logged.decoded) == (5, 5)
+    assert all(limit is not None and limit <= 5 * 4**3 for limit in limits), limits
+
+
+async def test_parallel_scans_of_tables_by_name_need_no_key_names(client: dynamoxy.Client) -> None:
+    # A segment stops at the limit without a cursor to continue from: nothing looks up the table's
+    # key attributes (DescribeTable) for a scan of a table by name. One item in 20 matches, so pages
+    # come back short and later requests ask for more than the limit leaves: such a page is cut.
+    await client.create_tables(Logged)
+    items = [Logged(stream=f"s{i % 40}", seq=i, kind="x" if i % 20 == 0 else "y") for i in range(400)]
+    await client.model(Logged).batch_put(items)
+    operations: list[str] = []
+
+    async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        operations.append(request.operation)
+        return await call_next(request)
+
+    client.use(record)
+    table = client.table("logged")
+    rows = await table.scan().segments(4).filter(F("kind") == "x").limit(3).all()
+    assert len(rows) == 3
+    assert set(operations) == {"Scan"}, operations
 
 
 async def test_queries_take_one_sort_key_condition(events: dynamoxy.Repository[Event]) -> None:
