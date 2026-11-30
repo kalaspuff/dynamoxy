@@ -657,7 +657,7 @@ async def test_partial_instances_write_only_what_they_know(client: dynamoxy.Clie
 
 
 class Hooked(Model, table="hooked"):
-    """A before_save hook that reads a field projections may leave out."""
+    """Hooks that read a field projections may leave out."""
 
     hooked_id: Attr[str] = partition_key()
     title: Attr[str]
@@ -666,6 +666,10 @@ class Hooked(Model, table="hooked"):
 
     @dynamoxy.before_save
     def _record(self) -> None:
+        Hooked.saved.append(self.title.lower())
+
+    @dynamoxy.before_update
+    def _record_update(self) -> None:
         Hooked.saved.append(self.title.lower())
 
 
@@ -682,6 +686,8 @@ async def test_whole_item_writes_refuse_partial_instances_before_their_hooks(cli
         await hooked.batch_put([Hooked(hooked_id="other", title="X"), partial])
     with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
         await client.transaction().save(partial).commit()
+    with pytest.raises(ValueError, match=r"update\(upsert=True\): this instance holds only the fields"):
+        await hooked.update(partial, Hooked.amount.add(1), upsert=True)
     assert Hooked.saved == [], "no hook ran for a write that is refused"
 
 

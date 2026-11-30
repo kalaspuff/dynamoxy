@@ -1053,6 +1053,8 @@ class Repository[M]:
             ItemAlreadyExistsError: An item with the same key exists.
             UniqueConstraintError: A unique value is taken.
             ValidationError: The instance is invalid.
+            ValueError: ``item`` is an instance that holds only the fields a projection read
+                (``project(..., as_model=True)``), which writing the whole item would replace with defaults.
         """
         return await self._write(item, "create", condition)
 
@@ -1063,6 +1065,8 @@ class Repository[M]:
             ConditionalCheckFailedError: ``condition`` did not hold.
             UniqueConstraintError: A unique value is taken.
             ValueError: The instance was loaded and its key or an immutable field changed since.
+            ValueError: ``item`` is an instance that holds only the fields a projection read
+                (``project(..., as_model=True)``), which writing the whole item would replace with defaults.
         """
         return await self._write(item, "put", condition)
 
@@ -1074,6 +1078,8 @@ class Repository[M]:
                 new instance, the key exists).
             ConditionalCheckFailedError: ``condition`` did not hold.
             ValueError: The instance was loaded and its key or an immutable field changed since.
+            ValueError: ``item`` is an instance that holds only the fields a projection read
+                (``project(..., as_model=True)``), which writing the whole item would replace with defaults.
         """
         return await self._write(item, "save", condition)
 
@@ -1097,17 +1103,17 @@ class Repository[M]:
         actions_list = list(actions)
         if not actions_list:
             raise ValueError("update() needs at least one action, e.g. User.visits.add(1)")
-        hooks = self.client.hooks
-        if not fresh and instance is not None and hooks.has("before_update", type(instance)):
-            await hooks.run("before_update", instance, self._context("update"))
-        key = self._target_key(target)
         state = schema.state(instance) if instance is not None else None
-        if upsert and state is not None and state.partial:
+        if upsert and state is not None and state.partial:  # before any hook
             raise ValueError(
                 f"{self.model_class.__name__}.update(upsert=True): this instance holds only the fields a projection "
                 "read (project(..., as_model=True)), and an upsert that creates the item would store made-up "
                 "values of the others: update it without upsert=, or read the whole item (refresh()) first"
             )
+        hooks = self.client.hooks
+        if not fresh and instance is not None and hooks.has("before_update", type(instance)):
+            await hooks.run("before_update", instance, self._context("update"))
+        key = self._target_key(target)
         touched: dict[str, FieldSpec] = {}
         literals: dict[str, Any] = {}
         removed: set[str] = set()  # fields whose attribute the update removes (their literal reads back)
@@ -1584,6 +1590,8 @@ class Repository[M]:
                 key template uses), a unique attribute is set with something other than a plain
                 value, an upsert leaves a required field without a value, or the instance was
                 loaded and its key changed since.
+            ValueError: ``upsert=True`` with an instance that holds only the fields a projection read
+                (``project(..., as_model=True)``), whose creation would store made-up values.
         """
         write = await self._plan_update(target, actions, condition, upsert, standalone=True)
         try:
@@ -2028,6 +2036,8 @@ class Repository[M]:
             ValueError: A loaded instance's key or immutable value changed.
             UnprocessedItemsError: Some writes were not made: still unprocessed after every retry
                 round, or their request failed (``.error``).
+            ValueError: One of ``items`` holds only the fields a projection read
+                (``project(..., as_model=True)``), which writing the whole item would replace with defaults.
         """
         if self.schema.unique_fields:
             raise TypeError(
