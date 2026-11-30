@@ -334,6 +334,9 @@ attributes are expression paths at runtime; wrap them in `dynamoxy.attr()` for s
 `dynamoxy.attr(Wallet.balance) >= 10`. Install with `pip install 'dynamoxy[pydantic]'`.
 `use_enum_values=True`, forward references to classes declared later, `RootModel` fields
 (stored as their root value) and default factories that take the data work as in pydantic.
+Aliases (`Field(alias=...)`, `alias_generator`) rename fields in pydantic's input and output
+only: items store field names (or `AttributeName`), and read back with or without
+`populate_by_name`; only an `AliasPath` validation alias needs `populate_by_name=True`.
 
 To store an existing pydantic model without changing it, subclass it together with
 `dynamoxy.PydanticModel` and re-declare only the fields that need a marker

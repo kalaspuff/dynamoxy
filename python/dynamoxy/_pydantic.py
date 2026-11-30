@@ -81,9 +81,18 @@ class PydanticAdapter:
     dict_backed = True
 
     def __init__(self, model: type[BaseModel]) -> None:
+        """An adapter of ``model``.
+
+        Raises:
+            TypeError: A field's validation alias is a path, under which decoding could not give
+                pydantic the field's value (see :func:`_input_keys`).
+        """
         self.model = model
         # Plain pydantic models (nested documents) have no persistence state.
         self._tracks_state = issubclass(model, PydanticModel)
+        # The fields that pydantic reads under another key than their name (their alias), by name:
+        # decoded values come by field name, and pydantic would ignore them under it.
+        self._renamed = {name: key for name, key in _input_keys(model).items() if key != name}
 
     def get(self, instance: Any, name: str) -> Any:
         return instance.__dict__.get(name)
@@ -96,14 +105,23 @@ class PydanticAdapter:
     computes_value_defaults = True
 
     def create(self, values: dict[str, Any]) -> Any:
+        """An instance from an application's mapping, which pydantic reads as its input (aliases)."""
         try:
             return self.model.model_validate(values)
         except PydanticValidationError as error:
             raise _without_inputs(error) from None
 
+    def _inputs(self, values: dict[str, Any]) -> dict[str, Any]:
+        """Decoded ``values`` (by field name) under the keys pydantic reads them from."""
+        renamed = self._renamed
+        if not renamed:
+            return values
+        return {renamed.get(name, name): value for name, value in values.items()}
+
     def load(self, values: dict[str, Any]) -> Any:
+        """An instance from decoded values, by field name."""
         try:
-            return self.model.model_validate(values)
+            return self.model.model_validate(self._inputs(values))
         except PydanticValidationError as error:
             raise _without_inputs(error) from None
 
@@ -117,7 +135,7 @@ class PydanticAdapter:
             ValueError: Pydantic refused the values (the message leaves out the input values).
         """
         try:
-            instance = self.model.__pydantic_validator__.validate_python(values)
+            instance = self.model.__pydantic_validator__.validate_python(self._inputs(values))
         except PydanticValidationError as error:
             raise _without_inputs(error) from None
         if self._tracks_state:
@@ -141,7 +159,8 @@ def _input_keys(model: type[BaseModel]) -> dict[str, str]:
     """The key pydantic's validator reads each field from, by Python name: the name, or its alias.
 
     A model takes its fields by name only when its configuration says so (``populate_by_name``,
-    ``validate_by_name``); otherwise a field with an alias takes the alias.
+    ``validate_by_name``); otherwise a field with an alias (its own, or one of the model's
+    ``alias_generator``) takes the alias, and one with ``AliasChoices`` its first string choice.
 
     Raises:
         TypeError: A field's validation alias is a path, which no flat key gives.
@@ -155,8 +174,8 @@ def _input_keys(model: type[BaseModel]) -> dict[str, str]:
             keys[name] = name
         elif isinstance(alias, str):
             keys[name] = alias
-        elif isinstance(alias, AliasChoices) and isinstance(alias.choices[0], str):
-            keys[name] = alias.choices[0]
+        elif isinstance(alias, AliasChoices) and any(isinstance(choice, str) for choice in alias.choices):
+            keys[name] = next(choice for choice in alias.choices if isinstance(choice, str))
         else:
             raise TypeError(
                 f"{model.__name__}.{name}: its validation alias is a path ({alias!r}), which dynamoxy cannot give a "

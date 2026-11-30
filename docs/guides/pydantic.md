@@ -89,8 +89,6 @@ Python name and keep its name in pydantic's input and output with an alias, and 
 
 ```python
 class SearchRequest(BaseModel):  # an API schema whose JSON has a "query" field
-    model_config = ConfigDict(populate_by_name=True)  # dynamoxy fills fields by name
-
     search_id: str
     search_query: str = Field(alias="query")
 
@@ -99,6 +97,15 @@ class SearchRecord(SearchRequest, dynamoxy.PydanticModel, table="searches"):
     search_id: Annotated[str, dynamoxy.PartitionKey()]
     search_query: Annotated[str, dynamoxy.AttributeName("query")] = Field(alias="query")
 ```
+
+Aliases (`Field(alias=...)`, `validation_alias`, a model's `alias_generator`) name a field in
+pydantic's input and output only: DynamoDB stores it under its name, or its `AttributeName`.
+Reads hand pydantic each value under the key it reads, so aliased fields read back their stored
+value whether or not the model sets `populate_by_name=True`: the alias (the first string of
+`AliasChoices`), or the name when the model takes fields by name. Model validators of
+`mode="before"` see the values of a read under those keys too, as they see an application's
+input. A `validation_alias` that is a path (`AliasPath("names", 0)`), which no single key gives,
+needs `populate_by_name=True`: without it the model raises `TypeError` when it is first used.
 
 ## Markers
 
