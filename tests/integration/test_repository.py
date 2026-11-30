@@ -1198,6 +1198,13 @@ class Item(Model, table="items-defaults"):
     by_label = GlobalIndex(partition_key=gsi1pk)
 
 
+class Fraction(Model, table="fractions"):
+    fraction_id: Attr[str] = partition_key()
+    n: Attr[int] = field(default=0)
+    inverse: Attr[float] = field(default_factory=lambda values: 1 / values["n"])
+    count: Attr[int] = field(default=0)
+
+
 async def test_upserts_compute_defaults_from_values_they_know(client: dynamoxy.Client) -> None:
     await client.create_tables(Item)
     items = client.model(Item)
@@ -1210,9 +1217,19 @@ async def test_upserts_compute_defaults_from_values_they_know(client: dynamoxy.C
     stored = await items.table.get({"item_id": "a"})
     assert stored is not None
     assert not {"label", "shade"} & stored.keys()
-    # A created item renders derived attributes from what it holds, the factories' values included.
-    await items.update(Item.key("c"), Item.count.add(1), upsert=True)
+    assert "gsi1pk" not in stored, "no index key rendered from a made-up label"
+    # A created item reads the factory's value; the derived attributes built from it wait for a
+    # write that knows the values the factory reads.
+    created = await items.update(Item.key("c"), Item.count.add(1), upsert=True)
+    assert (created.label, created.gsi1pk) == ("basic-c", None)
+    await created.save()
     assert [item.item_id for item in await items.query(index=Item.by_label, gsi1pk="LABEL#basic-c").all()] == ["c"]
+    # A factory that fails on made-up values (the default n=0) is not called with them.
+    await client.create_tables(Fraction)
+    await client.table("fractions").put({"fraction_id": "f", "n": 2})
+    bumped = await client.model(Fraction).update(Fraction.key("f"), Fraction.count.add(1), upsert=True)
+    assert (bumped.inverse, bumped.count) == (0.5, 1)
+
     made = await items.update(Item.key("b"), Item.kind.set("gold"), upsert=True)
     assert (made.label, made.tag) == ("gold-b", "tag b"), "from the values the upsert sets"
     with pytest.raises(dynamoxy.ValidationError, match=r"tag: must have at most 8"):

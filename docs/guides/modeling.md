@@ -116,8 +116,10 @@ class Session(dynamoxy.Model, table="sessions"):
 It runs for new instances that are not given the value, and for stored items without the
 attribute (from their stored values), except where a missing attribute is how a value is stored:
 a TTL field reads it as `None`, no expiry, as DynamoDB applies none. An upsert by key stores its
-value only when every value it reads is one the upsert knows an item holds (the key, the values
-the actions set), and leaves it to the reads otherwise; `remove()` of such a field is refused
+value, and derived attributes built from it, only when every value it reads is one the upsert
+knows an item holds (the key, the values the actions set), and leaves them out otherwise: the
+item reads the factory's value, and the next write that knows it (`save()`) stores the derived
+attributes. `remove()` of such a field is refused
 (see [updates](writing-data.md)), since what an item without it reads is known only to a read.
 
 Invalid values raise `dynamoxy.ValidationError`; `.errors` lists every `FieldError` (`path`,

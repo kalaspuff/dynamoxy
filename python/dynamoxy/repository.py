@@ -1248,23 +1248,10 @@ class Repository[M]:
                 parts.extend(_unchanged_conditions(rendered_from))
         if upsert:
             # Derived attributes the actions do not affect: rendered from what a created item holds,
-            # and only written when missing (existing items keep theirs). That includes the values
-            # of default factories the completion left to the reads: a created item reads them from
-            # its stored values, which these are.
-            keys = (
-                self._key_field_values(target)
-                if instance is None
-                else {
-                    spec.name: schema.adapter.get(instance, spec.name)
-                    for spec in schema.key_fields()
-                    if spec.template is None
-                }
-            )
-            created = {**keys, **completion, **literals}
-            for spec in schema.fields.values():
-                if spec.default_factory_takes_data and spec.name not in created:
-                    with contextlib.suppress(KeyError):
-                        created[spec.name] = spec.initial(created)
+            # and only written when missing (existing items keep theirs). A value of a default
+            # factory that the completion left to the reads is not known: derived attributes built
+            # from it are left out too, rather than rendered from made-up values.
+            created = {**completion, **literals}
             for spec in schema.fields.values():
                 if spec.template is None or spec.role is not None or spec in derived_specs:
                     continue
