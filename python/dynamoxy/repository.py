@@ -1077,6 +1077,7 @@ class Repository[M]:
         state = schema.state(instance) if instance is not None else None
         touched: dict[str, FieldSpec] = {}
         literals: dict[str, Any] = {}
+        removed: set[str] = set()  # fields whose attribute the update removes (their literal reads back)
         attributes = schema.attributes
         for position, action in enumerate(actions_list):
             elements = action.path.elements
@@ -1100,29 +1101,38 @@ class Repository[M]:
                 if is_literal and value is not None:
                     literals[spec.name] = spec.codec.decode(value)
                 elif is_literal or action.kind == "REMOVE":
-                    # No attribute: None, or an empty set for set fields (see FieldSpec.empty).
-                    empty = spec.empty()
-                    literals[spec.name] = None if empty is MISSING else empty
+                    # No attribute: the item reads back what the field reads a missing attribute as.
+                    literals[spec.name] = self._after_removal(spec)
+                    removed.add(spec.name)
                 else:
                     continue
                 # Values set outright must satisfy the field like a constructor argument would
-                # (arithmetic such as add() cannot be checked locally: guard it with a condition).
+                # (arithmetic such as add() cannot be checked locally: guard it with a condition);
+                # so must the default that a removed attribute reads back as.
                 try:
                     checked = spec.validate(literals[spec.name])
                 except ValueError as error:
                     model = self.model_class.__name__
-                    problem = "is required and cannot be removed" if literals[spec.name] is None else str(error)
+                    problem = (
+                        "is required and cannot be removed: give the field a default (which items without the "
+                        "attribute read) or make it optional"
+                        if literals[spec.name] is None and spec.name in removed
+                        else str(error)
+                    )
                     raise validation_error(
                         f"{model}.{spec.name}: {problem}", [FieldError(spec.name, problem, literals[spec.name])]
                     ) from None
+                if spec.name in removed:
+                    continue  # the action stores nothing, whatever the field reads back
                 if checked is not None and checked != literals[spec.name]:  # a validator normalized it
-                    literals[spec.name] = checked
                     encoded = spec.codec.encode(checked)
-                    actions_list[position] = (
-                        UpdateAction("SET", action.path, Value(encoded))
-                        if encoded is not None
-                        else UpdateAction("REMOVE", action.path, None)  # an empty set
-                    )
+                    if encoded is None:  # to a value stored as no attribute (an empty set)
+                        literals[spec.name] = self._after_removal(spec)
+                        removed.add(spec.name)
+                        actions_list[position] = UpdateAction("REMOVE", action.path, None)
+                    else:
+                        literals[spec.name] = checked
+                        actions_list[position] = UpdateAction("SET", action.path, Value(encoded))
         assert schema.partition_key is not None
         parts: list[Condition] = []
         if not upsert:
@@ -1276,8 +1286,11 @@ class Repository[M]:
             ("item", "update"),
         )
         if unique_touched:
+            # A removed attribute has no guard, also when the field reads it back as its default.
             new_values = {
-                spec.attribute: spec.codec.encode(literals[spec.name]) if literals[spec.name] is not None else None
+                spec.attribute: None
+                if spec.name in removed or literals[spec.name] is None
+                else spec.codec.encode(literals[spec.name])
                 for spec in unique_touched
             }
             self._plan_guards(plan, stored_old or {}, new_values, key, unique_touched)
@@ -1308,6 +1321,41 @@ class Repository[M]:
             write_id=write_id,
             rendered_from=rendered_from or None,
         )
+
+    def _after_removal(self, spec: FieldSpec) -> Any:
+        """What ``spec`` reads back once an update removed its attribute (``None`` when it would not decode).
+
+        ``None`` for fields that store it as no attribute, an empty set for set fields, and the
+        default for other fields that have one (items written before the field existed read the
+        same); a required field has nothing, which validation then refuses.
+
+        Raises:
+            ValidationError: The field's default comes from a factory that may give another value
+                for each read of the item (``uuid4``, ``datetime.now``, a function of the
+                application's), or that takes the values of the other fields (pydantic), which only
+                a read knows. Factories that build an empty value (``list``, ``dict``, ``set``, ...)
+                give the same one every time.
+        """
+        empty = spec.empty()
+        if empty is not MISSING:
+            return empty
+        if spec.default_factory_takes_data:
+            self._refuse_removal(
+                spec,
+                "has a default factory that takes the other values, so what an item without the attribute reads "
+                "is only known when it is read: set a value instead",
+            )
+        factory = spec.default_factory
+        if factory is not None and not any(factory is empty for empty in _EMPTY_FACTORIES):
+            self._refuse_removal(
+                spec,
+                "has a default factory, which each read of an item without the attribute calls again, and may "
+                "give another value each time: set a value instead, or declare the default with default=",
+            )
+        return spec.initial() if spec.has_default else None
+
+    def _refuse_removal(self, spec: FieldSpec, problem: str) -> typing.NoReturn:
+        raise validation_error(f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)])
 
     def _field_values_of(self, target: Any) -> dict[str, Any]:
         """Field values given as an update target (``{"customer_id": "c1", "order_id": "o1"}``)."""
@@ -2056,6 +2104,13 @@ class Repository[M]:
     async def create_table(self, **options: Any) -> None:
         """Creates this model's table (see ``Client.create_tables`` for options)."""
         await self.client.create_tables(self.model_class, **options)
+
+
+#: Default factories that give equal values on every call: a field with one may be removed by an
+#: update (see ``Repository._after_removal``). Others (``uuid4``, ``datetime.now``, the
+#: application's own functions) may give another value for each read of the item.
+#: Compared by identity: a factory may be a callable object that cannot be hashed.
+_EMPTY_FACTORIES: tuple[Any, ...] = (list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal)
 
 
 def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> bool:

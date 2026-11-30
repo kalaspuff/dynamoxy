@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import enum
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, ClassVar, Literal
 
+import pydantic
 import pytest
 
 import dynamoxy
@@ -1137,6 +1139,101 @@ async def test_set_none_removes_attributes(users: dynamoxy.Repository[User]) -> 
     assert await users.scan(consistent=True).filter(User.age != None).count() == 0  # noqa: E711
     with pytest.raises(dynamoxy.ValidationError, match="is required and cannot be removed"):
         await users.update(user, User.name.set(None))  # type: ignore[call-overload]
+
+
+class BlankAsMissing(dynamoxy.codecs.StrCodec):
+    """Stores ``""`` as no attribute (DynamoDB refuses an empty string as an index key value)."""
+
+    def encode(self, value: str) -> str | None:
+        return value or None
+
+
+@dataclasses.dataclass
+class Constant:
+    """A default factory that is a dataclass instance: it compares by value, so it cannot be hashed."""
+
+    value: str
+
+    def __call__(self) -> str:
+        return self.value
+
+
+class Memo(Model, table="memos-defaults"):
+    """Fields with defaults that updates may remove: the items read the defaults back."""
+
+    memo_id: Attr[str] = partition_key()
+    title: Attr[str]
+    text: Attr[str] = field(default="")
+    pages: Attr[int] = field(default=1, ge=1)
+    handle: Attr[str] = field(default="none", unique=True)
+    owner: Attr[str] = field(default="", codec=BlankAsMissing(), validators=(str.strip,))
+    owner_text: Attr[str] = field(template="{owner}#{text}")
+    labels: Attr[list[str]] = field(default_factory=list)
+    token: Attr[str] = field(default_factory=lambda: uuid.uuid4().hex)
+    seen_at: Attr[datetime] = field(default_factory=lambda: datetime(2026, 1, 1, tzinfo=UTC))
+    tag: Attr[str] = field(default_factory=Constant("x"))  # a callable object that cannot be hashed
+    version: Attr[str] = version()
+
+    by_owner = GlobalIndex(partition_key=owner_text)
+
+
+class PydanticMemo(dynamoxy.PydanticModel, table="pydantic-memos-defaults"):
+    memo_id: Annotated[str, dynamoxy.PartitionKey()]
+    text: str = ""
+    pages: int = pydantic.Field(default=1, ge=1)
+    labels: list[str] = pydantic.Field(default_factory=list)
+    doubled: int = pydantic.Field(default_factory=lambda data: data["pages"] * 2)
+
+
+async def test_updates_remove_fields_that_have_a_default(client: dynamoxy.Client) -> None:
+    await client.create_tables(Memo)
+    memos = client.model(Memo)
+    memo = await memos.create(Memo(memo_id="m1", title="T", text="hello", pages=3, handle="h1", owner="ada"))
+    assert memo.owner_text == "ada#hello"
+    await memos.update(memo, Memo.text.remove(), Memo.pages.remove(), Memo.handle.remove())
+    assert (memo.text, memo.pages, memo.handle) == ("", 1, "none"), "the instance reads the defaults"
+    stored = await memos.table.get({"memo_id": "m1"})
+    assert stored is not None
+    assert not {"text", "pages", "handle"} & stored.keys(), "nothing is stored for them"
+    assert stored["owner_text"] == "ada#", "derived attributes render what the item reads back"
+    assert (await memos.verify_unique()).ok, "the guard of h1 went with the value"
+    assert await memos.create(Memo(memo_id="m2", title="U", handle="h1")) is not None, "h1 is free again"
+    # By key, and to a value that its codec stores as no attribute, also once a validator made it one.
+    await memos.update(Memo.key("m2"), Memo.owner.set("bob"), Memo.labels.set(["a"]))
+    cleared = await memos.update(Memo.key("m1"), Memo.owner.set(""))
+    assert (cleared.owner, cleared.owner_text) == ("", None)
+    stripped = await memos.update(Memo.key("m2"), Memo.owner.set("   "), Memo.labels.remove())
+    assert (stripped.owner, stripped.owner_text, stripped.labels) == ("", None, [])
+    stored = await memos.table.get({"memo_id": "m2"})
+    assert stored is not None
+    assert not {"owner", "owner_text", "labels"} & stored.keys()
+    assert [found.memo_id for found in await memos.scan(index=Memo.by_owner).all()] == []
+    for path in (Memo.token, Memo.seen_at, Memo.tag):  # also a factory that happens to give equal values
+        with pytest.raises(dynamoxy.ValidationError, match=r"Memo\.\w+: has a default factory, which each read"):
+            await memos.update(cleared, path.remove())  # every read of the item could make up another value
+    # In a transaction.
+    async with client.transaction() as transaction:
+        transaction.update(Memo.key("m2"), Memo.text.remove())
+    assert (await memos.get_or_raise("m2")).text == ""
+    with pytest.raises(dynamoxy.ValidationError, match=r"Memo\.title: is required and cannot be removed: give the"):
+        await memos.update(cleared, Memo.title.remove())
+
+
+async def test_updates_remove_fields_of_pydantic_models_that_have_a_default(client: dynamoxy.Client) -> None:
+    await client.create_tables(PydanticMemo)
+    memos = client.model(PydanticMemo)
+    memo = await memos.create(PydanticMemo(memo_id="m1", text="hello", pages=3, labels=["a"]))
+    assert memo.doubled == 6
+    attr = dynamoxy.attr
+    await memos.update(
+        memo, attr(PydanticMemo.text).remove(), attr(PydanticMemo.pages).remove(), attr(PydanticMemo.labels).remove()
+    )
+    assert (memo.text, memo.pages, memo.labels) == ("", 1, [])
+    stored = await memos.table.get({"memo_id": "m1"})
+    assert stored is not None
+    assert not {"text", "pages", "labels"} & stored.keys()
+    with pytest.raises(dynamoxy.ValidationError, match=r"PydanticMemo\.doubled: has a default factory that takes"):
+        await memos.update(memo, attr(PydanticMemo.doubled).remove())
 
 
 async def test_templates_follow_automatic_fields(client: dynamoxy.Client) -> None:
