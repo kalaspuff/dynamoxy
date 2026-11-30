@@ -620,6 +620,41 @@ async def test_projections_read_partial_instances(client: dynamoxy.Client) -> No
         client.table("sales").scan().project("amount", as_model=True)
 
 
+async def test_partial_instances_write_only_what_they_know(client: dynamoxy.Client) -> None:
+    await client.create_tables(Sale, Customer, Order)
+    sales = client.model(Sale)
+    await sales.create(Sale(store="s1", sale_id="1", amount=Decimal(1), customer="ada", lines=["a"]))
+    # A transaction's update refreshes the instance from the item as stored, not from made-up values.
+    [sale] = await sales.query(store="s1").project(Sale.amount, as_model=True).all()
+    await client.transaction().update(sale, Sale.amount.set(Decimal(2))).commit()
+    assert (sale.amount, sale.customer, sale.lines, sale.is_loaded) == (Decimal(2), "ada", ["a"], True)
+    [sale] = await sales.query(store="s1").project(Sale.amount, as_model=True).all()
+    with pytest.raises(ValueError, match=r"copy\(\): this instance holds only the fields a projection read"):
+        sale.copy(sale_id="2")
+    with pytest.raises(ValueError, match=r"update\(upsert=True\): this instance holds only the fields"):
+        await sales.update(sale, Sale.amount.set(Decimal(3)), upsert=True)
+    await sale.delete()
+    with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
+        await sales.create(sale), "still partial after a delete: creating it would store made-up values"
+    # Templated keys: the instance addresses its item by the key as read.
+    orders = client.model(Order)
+    await orders.create(
+        Order(customer_id="c1", order_id="o1", placed_at=datetime(2026, 1, 1, tzinfo=UTC), total=Decimal(5))
+    )
+    [order] = await orders.query(customer_id="c1").project(Order.total, as_model=True).all()
+    with pytest.raises(AttributeError, match="was not read"):
+        _ = order.customer_id  # a field the key template uses, not read
+    assert order.primary_key() == {"pk": "CUSTOMER#c1", "sk": "ORDER#o1"}
+    await order.update(Order.total.set(Decimal(6)))
+    assert (order.customer_id, order.total) == ("c1", Decimal(6)), "refreshed whole"
+    [order] = await orders.query(customer_id="c1").project(Order.total, as_model=True).all()
+    await order.refresh()
+    assert order.order_id == "o1"
+    [order] = await orders.query(customer_id="c1").project(Order.total, as_model=True).all()
+    await order.delete()
+    assert await orders.get(customer_id="c1", order_id="o1") is None
+
+
 async def test_batch_writes_refuse_partial_instances(events: dynamoxy.Repository[Event]) -> None:
     await events.put(Event(stream="p", seq=1, kind="k", payload={"x": 1}))
     [event] = await events.query(stream="p").project(Event.kind, as_model=True).all()

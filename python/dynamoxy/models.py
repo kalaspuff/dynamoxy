@@ -219,7 +219,7 @@ class NativeAdapter:
         else:
             state.stored = stored
             state.repository = repository
-            state.partial = False
+            state.partial = None
 
     def load_partial(self, values: dict[str, Any], state: ModelState) -> Any:
         """An instance of the fields a projection read (``values``), with ``state`` as its state."""
@@ -417,12 +417,20 @@ class Document:
 
         Raises:
             TypeError: ``changes`` names something that is not a field.
+            ValueError: The instance holds only the fields a projection read.
             ValidationError: A changed value is invalid.
         """
         schema = schema_of(type(self))
         unknown = [name for name in changes if name not in schema.fields]
         if unknown:
             raise TypeError(f"{type(self).__name__}.copy() got unexpected field(s) {', '.join(map(repr, unknown))}")
+        state = self.__dict__.get(_STATE)
+        if state is not None and state.partial:
+            raise ValueError(
+                f"{type(self).__name__}.copy(): this instance holds only the fields a projection read "
+                "(project(..., as_model=True)), so a copy would hold made-up values of the others: refresh() it "
+                "first, or copy.replace() it to keep it partial"
+            )
         clone = object.__new__(type(self))
         memo: dict[int, Any] = {id(self): clone}
         clone.__dict__.update({name: _deep(value, memo) for name, value in self.__dict__.items() if name != _STATE})

@@ -424,6 +424,9 @@ class Repository[M]:
 
     def _target_key(self, target: Any) -> dict[str, Any]:
         if self._own(target) is not None:
+            state = self.schema.state(target)
+            if state is not None and state.partial:
+                return dict(state.partial)  # read by a projection: the key as stored
             key = self.schema.key_of(target)
             stored = self._stored(target)
             return self._check_key_unchanged(stored, key) if stored is not None else key
@@ -508,7 +511,7 @@ class Repository[M]:
         # A loaded instance reloads the item it was loaded from, also when a key field changed.
         self._own(instance)
         stored = self._stored(instance)
-        key = self.schema.key_values(stored) if stored is not None else self.schema.key_of(instance)
+        key = self.schema.key_values(stored) if stored is not None else self._target_key(instance)
         item = await self._get_raw(key, consistent=consistent)
         if item is None:
             raise ItemNotFoundError(
@@ -549,7 +552,7 @@ class Repository[M]:
         if state is not None:
             state.stored = dict(item)
             state.repository = self
-            state.partial = False
+            state.partial = None
 
     def _partial_decoder(self, read: frozenset[str]) -> Callable[[dict[str, Any]], M]:
         """How ``project(..., as_model=True)`` decodes items: partial instances bound to this repository."""
@@ -1090,6 +1093,12 @@ class Repository[M]:
             await hooks.run("before_update", instance, self._context("update"))
         key = self._target_key(target)
         state = schema.state(instance) if instance is not None else None
+        if upsert and state is not None and state.partial:
+            raise ValueError(
+                f"{self.model_class.__name__}.update(upsert=True): this instance holds only the fields a projection "
+                "read (project(..., as_model=True)), and an upsert that creates the item would store made-up "
+                "values of the others: update it without upsert=, or read the whole item (refresh()) first"
+            )
         touched: dict[str, FieldSpec] = {}
         literals: dict[str, Any] = {}
         removed: set[str] = set()  # fields whose attribute the update removes (their literal reads back)
@@ -1499,18 +1508,18 @@ class Repository[M]:
         applied, so nothing here raises: when the item cannot be read (or is gone), the instance
         forgets its stored copy, as if it had not been loaded, and ``None`` is returned.
         """
-        try:
-            return self._updated_locally(stored, instance, actions, rendered)
-        except DynamoxyError:
-            pass
+        state = self.schema.state(instance)
+        if state is None or not state.partial:  # a partial instance's values are not the item's
+            try:
+                return self._updated_locally(stored, instance, actions, rendered)
+            except DynamoxyError:
+                pass
         try:
             current = await self._get_raw(key)
         except Exception:  # noqa: BLE001 - the commit succeeded: the refresh may not fail it
             current = None
-        if current is None:
-            state = self.schema.state(instance)
-            if state is not None:
-                state.stored = None
+        if current is None and state is not None:
+            state.stored = None
         return current
 
     def _evaluate(

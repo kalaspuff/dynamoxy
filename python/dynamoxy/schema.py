@@ -647,15 +647,17 @@ class ModelState:
         stored: The item as last read or written (stored form), or ``None`` for a new instance.
         repository: The repository that last read or wrote the instance (``None`` until one
             did). The instance's own ``save()``, ``delete()``, ``update()``, ... use it.
-        partial: The instance holds only the fields a projection read
-            (``project(..., as_model=True)``): it is not loaded, and writes of the whole item
-            (``create``, ``put``, ``save``) refuse it, since they would store defaults for the
-            others; ``update()``, ``delete()`` and ``refresh()`` work as by key.
+        partial: For an instance that holds only the fields a projection read
+            (``project(..., as_model=True)``): the key of its item as stored, which its writes
+            address (``None`` for other instances). It is not loaded, and writes of the whole item
+            (``create``, ``put``, ``save``), upserts and ``copy()`` refuse it, since they would
+            store defaults for the other fields; ``update()``, ``delete()`` and ``refresh()``
+            work as by this key.
     """
 
     stored: dict[str, Any] | None = None
     repository: Repository[Any] | None = None
-    partial: bool = False
+    partial: dict[str, Any] | None = None
 
     @property
     def loaded(self) -> bool:
@@ -666,9 +668,9 @@ class ModelState:
         return ModelState(self.stored, self.repository, self.partial)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ModelState:
-        return ModelState(copy.deepcopy(self.stored, memo), self.repository, self.partial)
+        return ModelState(copy.deepcopy(self.stored, memo), self.repository, copy.deepcopy(self.partial, memo))
 
-    def __reduce__(self) -> tuple[type[ModelState], tuple[dict[str, Any] | None, None, bool]]:
+    def __reduce__(self) -> tuple[type[ModelState], tuple[dict[str, Any] | None, None, dict[str, Any] | None]]:
         return ModelState, (self.stored, None, self.partial)
 
 
@@ -1160,7 +1162,7 @@ class ModelSchema:
             for spec in self._data_factories:
                 if spec.name not in values and spec.attribute in read:
                     values[spec.name] = spec.initial(values)  # from the values it reads
-            return load_partial(values, ModelState(None, repository, partial=True))
+            return load_partial(values, ModelState(None, repository, partial=self.key_values(item)))
         except ItemDecodeError:
             raise
         except Exception as cause:
@@ -1324,6 +1326,8 @@ class ModelSchema:
             ValueError: A key component is missing.
         """
         state = self.state(instance)
+        if state is not None and state.partial:
+            return dict(state.partial)  # read by a projection: the key as stored
         if state is None or not state.loaded or state.stored is None:
             return None
         return self.addresses(state.stored, self.key_of(instance))

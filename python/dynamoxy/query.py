@@ -838,8 +838,10 @@ class Query[T](_Reader[T]):
         the fields left out take what a missing attribute reads as (``None``, an empty set,
         their default), and required ones stay unset (reading them raises ``AttributeError``).
         Such an instance is bound but not loaded: ``update()``, ``delete()`` and ``refresh()``
-        work as by key, while ``create()``, ``put()`` and ``save()`` refuse it, since they would
-        store defaults for the fields it did not read. ``after_load`` hooks do not run for it.
+        work by the key it was read with (``update()`` and ``refresh()`` leave it complete),
+        while ``create()``, ``put()``, ``save()``, upserts and ``copy()`` refuse it, since they
+        would store defaults for the fields it did not read. ``after_load`` hooks do not run for
+        it.
 
         Raises:
             ValueError: ``as_model=True`` with a path into an attribute (``Order.lines[0]``).

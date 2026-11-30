@@ -173,11 +173,14 @@ total = sum(sale.gross for sale in sales)  # a property of Sale
 The fields left out take what a missing attribute reads as (`None`, an empty set, their
 default), and required ones stay unset: reading one raises `AttributeError` with a message that
 says it was not read (pydantic's `model_construct()` builds such instances of pydantic models).
-A partial instance is bound to its repository but not loaded. `update()`, `delete()` and
-`refresh()` work on it as by key (unique guards and derived attributes are read from the stored
-item, and the version is checked when it was read), and leave it complete. `create()`, `put()`,
-`save()`, batch writes and transaction writes of it raise `ValueError`, since they would store
-defaults for the fields it did not read. `after_load` hooks do not run for partial instances, and
+A partial instance is bound to its repository but not loaded, and keeps the key of its item as
+read. `update()`, `delete()` and `refresh()` work on it by that key (unique guards and derived
+attributes are read from the stored item, and the version is checked when it was read);
+`update()` and `refresh()` leave it complete, with the item as stored, also in transactions,
+while after `delete()` it stays partial. `create()`, `put()`, `save()`, upserts, batch writes,
+transaction writes and `copy()` of it raise `ValueError`, since they would store (or copy)
+made-up values of the fields it did not read; `copy.replace()` keeps it partial. `after_load`
+hooks do not run for partial instances, and
 `as_model=True` takes whole attributes (`Sale.amount`, not `Sale.lines[0]`). It also reads the
 entries of a `KEYS_ONLY` or `INCLUDE` global index as instances, from the attributes the index
 holds.

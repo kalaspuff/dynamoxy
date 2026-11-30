@@ -402,8 +402,9 @@ attributes it holds) and raise `ValueError` otherwise, before any request; `coun
 `.project(*fields, as_model=True)` returns partial instances instead of dicts (the keys are always
 read; other fields take their defaults, and required ones stay unset, raising `AttributeError`
 when read), for aggregations that need the model's properties. They can be `update()`d,
-`delete()`d and `refresh()`ed; `create()`, `put()`, `save()`, batch and transaction writes of them
-raise `ValueError`, since they would store defaults for what was not read. A query filter
+`delete()`d and `refresh()`ed, by the key as read; `create()`, `put()`, `save()`, upserts, batch
+and transaction writes and `copy()` of them raise `ValueError`, since they would store defaults
+for what was not read. A query filter
 on an attribute an index does not hold (global or local), a scan filter of such a global index
 (or of a local one that counts, hydrates or projects only what it holds), and a `.project(...)`
 of one from a global index without `.hydrate()`, raise `ValueError`: DynamoDB refuses them (or
