@@ -187,3 +187,14 @@ def value_defaults() -> None:
     session = Session(session_id="s1", starts_at=datetime.now())  # label and expires_at have defaults
     assert_type(session.label, str)
     assert_type(session.expires_at, datetime | None)
+
+
+class Hook(Model, table="typing-hooks"):
+    hook_id: Attr[str] = partition_key()
+    payload: Attr[dict[str, dynamoxy.JsonValue]] = field(default_factory=dict)
+
+
+def json_values() -> None:
+    hook = Hook(hook_id="h1", payload={"ratio": 0.5, "rows": [{"x": 1}, None, "s"], "on": True})
+    assert_type(hook.payload, dict[str, dynamoxy.JsonValue])
+    Hook(hook_id="h2", payload={"at": datetime.now()})  # type: ignore[dict-item]

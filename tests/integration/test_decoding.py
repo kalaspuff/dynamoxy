@@ -6,14 +6,18 @@ the converted value, and a converted key pointed at another item.
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from decimal import Decimal
+from typing import Annotated, Any
 from uuid import UUID, uuid4
 
+import pydantic
 import pytest
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key, sort_key
+from dynamoxy.codecs import AnyCodec
 
 
 class Account(Model, table="decoding-accounts"):
@@ -135,3 +139,44 @@ async def test_keys_stored_in_another_form_address_their_item(client: dynamoxy.C
     device.device_id = device_id
     await devices.delete(device)
     assert await devices.table.scan(consistent=True).all() == []
+
+
+class Hook(Model, table="decoding-hooks"):
+    """Free-form JSON: webhook payloads and UI state."""
+
+    hook_id: Attr[str] = partition_key()
+    payload: Attr[dict[str, dynamoxy.JsonValue]] = field(default_factory=dict)
+    state: Attr[Any | None] = field(default=None, codec=AnyCodec(numbers="float"))
+    raw: Attr[Any | None] = field(default=None)
+
+
+class PydanticHook(dynamoxy.PydanticModel, table="decoding-pydantic-hooks"):
+    hook_id: Annotated[str, dynamoxy.PartitionKey()]
+    payload: dict[str, pydantic.JsonValue] = pydantic.Field(default_factory=dict)
+
+
+async def test_json_values_read_their_numbers_as_json_does(client: dynamoxy.Client) -> None:
+    await client.create_tables(Hook, PydanticHook)
+    hooks = client.model(Hook)
+    payload: dict[str, dynamoxy.JsonValue] = {"ratio": 0.5, "count": 3, "rows": [{"x": 1.25}, None, "s"], "on": True}
+    await hooks.create(Hook(hook_id="h1", payload=payload, state={"zoom": 1.5, "tabs": [2, 2.5]}, raw={"r": 0.5}))
+    stored = await hooks.get_or_raise("h1")
+    assert stored.payload == payload
+    assert (type(stored.payload["ratio"]), type(stored.payload["count"])) == (float, int)
+    assert stored.state == {"zoom": 1.5, "tabs": [2, 2.5]}
+    assert stored.raw == {"r": Decimal("0.5")}, "Any keeps reading Decimal: every stored number exactly"
+    item = await hooks.table.get({"hook_id": "h1"})
+    assert item is not None
+    assert item["payload"]["ratio"] == Decimal("0.5"), "stored as a number (a map, not a JSON string)"
+    found = await hooks.scan().filter(Hook.payload["ratio"] == 0.5).all()
+    assert [hook.hook_id for hook in found] == ["h1"], "conditions reach into the map"
+    with pytest.raises(
+        dynamoxy.ValidationError, match=r"Hook is invalid: payload: \.at: a Decimal is not a JSON value"
+    ):
+        Hook(hook_id="h2", payload={"at": Decimal("1.5")})  # type: ignore[dict-item]
+    pydantic_hooks = client.model(PydanticHook)
+    await pydantic_hooks.create(PydanticHook(hook_id="h1", payload=payload))
+    read = await pydantic_hooks.get_or_raise("h1")
+    assert read.payload == payload
+    as_json = json.loads(read.model_dump_json())
+    assert as_json == {"hook_id": "h1", "payload": payload}, "numbers, not the strings pydantic makes of Decimals"

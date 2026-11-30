@@ -115,7 +115,8 @@ replaces (in a transaction, it cancels with a `ConditionalCheckFailedError` that
   changed meanwhile costs that read and a second transaction.
 - The table's partition key must be a string attribute (guards share it).
 - Batch writes are refused (they cannot be transactional).
-- `update()` must set unique fields with `set()` or `remove()`.
+- `update()` must set unique fields with `set()` or `remove()`. A removed value has no guard,
+  also when the field reads back its default.
 - Guards are skipped by repository reads; dict-level scans and exports see them (`pk` starts with
   `_unique#`).
 - Only writes made by dynamoxy maintain guards. If other services write the table, they must

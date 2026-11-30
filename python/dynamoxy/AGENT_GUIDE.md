@@ -114,7 +114,8 @@ values are stored (see `dynamoxy.codecs`):
 | `dict[str, X]` | `M` |
 | a `dynamoxy.Document` or pydantic model | `M` |
 | `X \| None`, `Literal[..., None]` | `X`, or nothing when `None`, which reads back as `None` (also with a `codec=` of its own) |
-| `Any` | as given |
+| `Any` | as given; numbers read back as `int` when whole, else as `Decimal` |
+| `dynamoxy.JsonValue`, `pydantic.JsonValue` (`dict[str, JsonValue]`, ...) | `M`, `L`, `N`, `S`, `BOOL` (`NULL` inside); numbers read back as `int` or `float`, as JSON gives them |
 
 Reading is exact: a stored value of another type, or one the field's type cannot hold (`2.5` in an
 `int` field, `"false"` in a `bool` field), raises `ItemDecodeError` instead of being converted.
@@ -222,7 +223,10 @@ Rules that are easy to miss:
 - `item.copy(**changes)` is a new, unsaved instance: its automatic fields (`created_at`,
   `updated_at`, `version`) start empty, so saving it writes a new item. Unknown field names raise
   `TypeError`. `copy.copy(item)` and pydantic's `model_copy()` duplicate the instance as it is,
-  loaded state included.
+  loaded state included, and `copy.replace(item, **changes)` (Python 3.13+; `item.__replace__`
+  before) is such a duplicate with validated changes: `save()` of it replaces the item it
+  mirrors, version checked, as code written for `dataclasses.replace()` expects. A native
+  model's duplicate shares lists, sets, maps and documents with the original, as `copy.copy()`.
 - A loaded instance keeps its key and its `immutable=True` values: `save()`/`put()` of one whose
   key (or a field its key template uses) or immutable value changed raises `ValueError`, and so
   do `update()`, `delete()` and transactions of one whose key changed. Write a copy instead
@@ -482,7 +486,8 @@ Update actions: `set(value or path or arithmetic)`, `set_if_not_exists(value)`, 
 `increment(n)`, `decrement(n)`, `remove()`, `delete(set)` (alias `discard`), `append(list)`,
 `append_or_create(list)`, `prepend(list)`. Nested paths work: `User.address["city"].set("Lund")`.
 `User.nickname.set(None)` and `User.tags.set(set())` remove the attribute (as `put()` stores
-nothing for `None` and empty sets). Numbers are checked against the field
+nothing for `None` and empty sets). `remove()` of a field with a default stores no attribute, and
+the item reads back the default; fields without one refuse it. Numbers are checked against the field
 (`User.visits.increment(0.5)` raises `ValidationError`). Updates refresh the instance in place
 with the stored result, and re-render templated attributes whose fields change, `updated_at` and
 `version` included. Key, derived (templated) and immutable attributes cannot be updated, nor the
