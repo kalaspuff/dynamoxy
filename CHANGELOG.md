@@ -8,6 +8,32 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-30
+
+### Features
+
+- **models:** `copy.replace()` duplicates an instance with validated changes (#244)
+- **codecs:** JsonValue fields, and Any values that read fractions as floats (#247)
+- **repository:** Updates may remove a field that has a default (#245)
+- **repository:** Typed reads take keys as stored, to reach items stored before a validator (#249)
+- **errors:** ItemTooLargeError for items over DynamoDB's 400 KB limit (#251)
+- **testing:** MemoryStore.clear() keeps the tables, and tables are created without awaiting (#253)
+- **models:** Default factories that take the values of the fields before them (#248)
+- **models:** Entities of existing layouts by sort key prefix or field value (#254)
+- **query:** `project(..., as_model=True)` reads partial instances of the model (#250)
+
+### Bug fixes
+
+- **models:** An index key that is not a field raises a TypeError naming the index (#241)
+- **models:** Key templates store no attribute when an input is stored as none (#240)
+- **runtime:** A closed event loop that stays alive keeps no socket pair open (#252)
+- **models:** Pydantic fields with an alias read back their stored value (#255)
+
+### Performance
+
+- **query:** Filtered reads with a limit ask for what it needs and decode only what they return (#242)
+- **models:** Decode sparse items of wide models without filling defaults one by one (#243)
+
 ## [0.5.1] - 2026-11-02
 
 ### Added
