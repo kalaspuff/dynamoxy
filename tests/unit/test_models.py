@@ -581,6 +581,58 @@ def test_key_templates_render_what_is_stored() -> None:
     assert Price.from_item({**item, "amount": Decimal("1.5")}).to_item()["sk"] == item["sk"], "read back: the same key"
 
 
+class BlankAsMissing(dynamoxy.codecs.StrCodec):
+    """Stores ``""`` as no attribute (an empty string is not a valid index key value)."""
+
+    def encode(self, value: str) -> str | None:
+        return value or None
+
+
+class Ticket(Model, table="tickets"):
+    ticket_id: Attr[str] = partition_key()
+    status: Attr[str]
+    assignee: Attr[str] = field(default="", codec=BlankAsMissing())
+    assignee_status: Attr[str] = field(template="{assignee}#{status}")
+    padded: Attr[str] = field(template="{assignee:>8}#{status}")
+
+
+class Assignment(Model, table="assignments"):
+    pk: Attr[str] = partition_key(template="ASSIGNEE#{assignee}#{status}")
+    assignee: Attr[str] = field(default="", codec=BlankAsMissing())
+    status: Attr[str | None] = field(default=None)
+
+
+def test_key_templates_render_nothing_from_inputs_stored_as_no_attribute() -> None:
+    unassigned = Ticket(ticket_id="t1", status="open")
+    assert unassigned.to_item() == {"ticket_id": "t1", "status": "open"}, "no 'None#open': out of sparse indexes"
+    assigned = Ticket(ticket_id="t2", status="open", assignee="ada")
+    assert assigned.to_item()["assignee_status"] == "ada#open"
+    assert assigned.to_item()["padded"] == "     ada#open"
+    with pytest.raises(
+        ValueError,
+        match=r"Assignment\.pk \(a key attribute\) has no value \(assignee stored as no attribute, status not set\)",
+    ):
+        Assignment().to_item()
+    schema = schema_of(Ticket)
+    assert schema.fields["assignee_status"].template.missing({"assignee": "", "status": "open"}, schema.codecs) == [  # type: ignore[union-attr]
+        "assignee stored as no attribute"
+    ]
+    # A key of the table that would render nothing: no item can even be written with such values.
+    with pytest.raises(
+        ValueError,
+        match=r"Shelving\.sk: no item has this key \(cat stored as no attribute\): a key attribute needs a value, so "
+        "no item can be written",
+    ):
+        Shelving.key("a", cat="")
+    assert Shelving.key("a", cat="c") == {"pk": "a", "sk": "c#x"}
+
+
+class Shelving(Model, table="shelving"):
+    pk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key(template="{cat}#x")
+    cat: Attr[str] = field(default="", codec=BlankAsMissing())
+
+
 class Quote(Model, table="quotes"):
     pk: Attr[str] = partition_key(template="QUOTE#{price}#{amount}#{figure}")
     price: Attr[Decimal | str]

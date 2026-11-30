@@ -300,7 +300,8 @@ dynamoxy also projects the type attribute (`_type`) into `KEYS_ONLY`/`INCLUDE` i
 Key templates build keys from other fields (`partition_key(template="CUSTOMER#{customer_id}")`,
 `field(template="STATUS#{status}")`). Templated fields are derived, never passed to the
 constructor, and are recomputed on every write, including `update()` of the fields they use.
-See section 9.
+A template whose field is `None`, or a value its codec stores as no attribute, stores no
+attribute at all (the item stays out of sparse indexes keyed on it). See section 9.
 
 ### Pydantic models
 

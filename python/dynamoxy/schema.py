@@ -133,6 +133,10 @@ class KeyTemplate:
     def render(self, values: Mapping[str, Any], codecs: Mapping[str, Codec[Any]]) -> str | None:
         """The key for ``values`` (Python values by field name), or ``None`` if one is missing.
 
+        A value is missing when it is ``None``, and when its field stores it as no attribute (an
+        empty set, or a codec whose ``encode`` returns ``None``): the item has no such attribute,
+        so it has no key built from it either, and stays out of sparse indexes keyed on it.
+
         The text is the same for a new instance and for the item read back: ``Decimal`` values
         are rendered as DynamoDB stores them (``1.5`` for ``Decimal("1.50")``), and datetimes
         formatted with a spec are formatted in UTC, as they are stored.
@@ -145,13 +149,15 @@ class KeyTemplate:
             value = values.get(name)
             if value is None:
                 return None
+            codec = codecs.get(name)
+            stored = codec.encode(value) if codec is not None else value
+            if stored is None:  # stored as no attribute
+                return None
             if spec:
                 if isinstance(value, datetime) and value.tzinfo is not None:
                     value = value.astimezone(UTC)
                 text += format(value, spec)
                 continue
-            codec = codecs.get(name)
-            stored = codec.encode(value) if codec is not None else value
             if isinstance(stored, bytes):
                 raise ValueError(f"key template {self.template!r}: {name} is binary and cannot be part of a text key")
             inner = _inner_codec(codec) if codec is not None else None
@@ -164,6 +170,22 @@ class KeyTemplate:
                     continue
             text += str(stored)
         return text
+
+    def missing(self, values: Mapping[str, Any], codecs: Mapping[str, Codec[Any]]) -> list[str]:
+        """Why :meth:`render` returns ``None`` for ``values``: a description of each missing field.
+
+        ``"status not set"`` for a field whose value is ``None``, ``"assignee stored as no
+        attribute"`` for one whose codec stores its value as no attribute.
+        """
+        problems: list[str] = []
+        for name in dict.fromkeys(self.fields):
+            value = values.get(name)
+            codec = codecs.get(name)
+            if value is None:
+                problems.append(f"{name} not set")
+            elif codec is not None and codec.encode(value) is None:
+                problems.append(f"{name} stored as no attribute")
+        return problems
 
     def __repr__(self) -> str:
         return f"KeyTemplate({self.template!r})"
@@ -995,8 +1017,8 @@ class ModelSchema:
         return item
 
     def _missing_key(self, spec: FieldSpec, values: Mapping[str, Any]) -> typing.NoReturn:
-        missing = [name for name in (spec.template.fields if spec.template else ()) if values.get(name) is None]
-        detail = f" ({', '.join(missing)} not set)" if missing else ""
+        missing = spec.template.missing(values, self.codecs) if spec.template is not None else []
+        detail = f" ({', '.join(missing)})" if missing else ""
         raise ValueError(f"{self.model.__name__}.{spec.name} (a key attribute) has no value{detail}")
 
     def decode_values(self, item: Mapping[str, Any]) -> dict[str, Any]:
@@ -1269,6 +1291,14 @@ class ModelSchema:
             components = {name: self._checked_key(self.fields[name], kwargs[name]) for name in spec.template.fields}
             used.update(spec.template.fields)
             value = spec.template.render(components, self.codecs)
+            if value is None:
+                missing = ", ".join(spec.template.missing(components, self.codecs))
+                why = (
+                    "a key attribute needs a value, so no item can be written with these values"
+                    if spec.role is not None
+                    else f"items store no {spec.attribute!r} attribute then, and are in no index keyed on it"
+                )
+                raise ValueError(f"{self.model.__name__}.{spec.name}: no item has this key ({missing}): {why}")
         elif positional:
             value = positional.pop(0)
         else:
