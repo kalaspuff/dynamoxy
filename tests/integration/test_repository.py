@@ -1151,6 +1151,7 @@ class Pass(Model, table="passes"):
         default_factory=lambda values: values["starts_at"] + timedelta(days=60)
     )
     label: Attr[str] = field(default_factory=lambda values: f"pass {values['pass_id']}")
+    year: Attr[str] = field(default_factory=lambda values: f"{values['starts_at']:%Y}")
 
 
 async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> None:
@@ -1175,7 +1176,12 @@ async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> N
     assert (made.label, made.expires_at) == ("pass p3", None)
     # A factory that reads a value the upsert does not know leaves the attribute to the reads.
     late = await passes.update(Pass.key("p4"), Pass.starts_at.set_if_not_exists(start), upsert=True)
-    assert late.starts_at == start
+    assert (late.starts_at, late.year, late.label) == (start, "2026", "pass p4"), "read from the stored starts_at"
+    late_item = await passes.table.get({"pass_id": "p4"})
+    assert late_item is not None
+    assert "year" not in late_item, "the upsert did not know starts_at"
+    assert late_item["label"] == "pass p4", "label knew its values"
+    assert (await passes.get_or_raise("p4")).year == "2026"
     with pytest.raises(ValueError, match="nothing sets the required field"):
         await passes.update(Pass.key("p5"), Pass.holder.set("cy"), upsert=True)
 
