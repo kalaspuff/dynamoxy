@@ -214,7 +214,8 @@ Rules that are easy to miss:
   `Annotated[str, dynamoxy.AttributeName("query")]`, plus `Field(alias="query")` to keep the
   name in pydantic's input and output).
 - A field annotated without a specifier (`kind: Attr[str]`) has no class attribute while the
-  class body runs. Refer to it by name in index declarations: `GlobalIndex(partition_key="kind")`.
+  class body runs. Refer to it by name in index declarations: `GlobalIndex(partition_key="kind")`
+  (`sort_key=id` would pass Python's builtin `id`, which raises `TypeError`).
 - `item.copy(**changes)` is a new, unsaved instance: its automatic fields (`created_at`,
   `updated_at`, `version`) start empty, so saving it writes a new item. Unknown field names raise
   `TypeError`. `copy.copy(item)` and pydantic's `model_copy()` duplicate the instance as it is,

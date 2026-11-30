@@ -10,6 +10,7 @@ Schemas are built lazily, on first use, so models can refer to classes defined l
 
 from __future__ import annotations
 
+import builtins
 import copy
 import enum
 import functools
@@ -216,9 +217,16 @@ class Projection:
 
         Fields may be given as class attributes, also those of the class body that declares the
         index (their names are resolved with the model's schema).
+
+        Raises:
+            ValueError: No attribute is given.
+            TypeError: An attribute is neither a field nor a name (a builtin such as ``id``, which
+                a field declared without a specifier leaves its name to in the class body).
         """
         if not attributes:
             raise ValueError("Projection.include() needs at least one attribute")
+        for attribute in attributes:
+            _check_field_argument(attribute, "Projection.include()", None)
         if any(not isinstance(attribute, str) and not attribute.field_name for attribute in attributes):
             return cls("INCLUDE", (), attributes)
         return cls("INCLUDE", tuple(_include_name(attribute) for attribute in attributes))
@@ -278,6 +286,9 @@ class _IndexDeclaration:
         if self.name is None:
             self.name = name
         self.owner = owner
+        where = f"{owner.__name__}.{name}: index {self.name!r}"
+        _check_field_argument(self.partition_key, where, "partition_key")
+        _check_field_argument(self.sort_key, where, "sort_key")
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self.name!r})"
@@ -293,6 +304,37 @@ def _field_name(value: str | FieldPath[Any] | None) -> str | None:
     if value is None or isinstance(value, str):
         return value
     return value.field_name
+
+
+def _check_field_argument(value: object, where: str, keyword: str | None) -> None:
+    """Refuses an argument that should name a field (``sort_key=``, ``Projection.include()``) but does not.
+
+    A field declared without a specifier (``id: Attr[str]``) has no class attribute while the class
+    body runs, so its name there is whatever Python finds outside the class: often a builtin
+    (``id``, ``type``, ``hash``, ``format``), which would otherwise fail later with an
+    ``AttributeError`` that names neither the model nor the index.
+
+    Raises:
+        TypeError: ``value`` is neither ``None``, a string nor a field (the message says to pass
+            the field name as a string).
+    """
+    from dynamoxy.attributes import FieldPath
+
+    if value is None or isinstance(value, (str, FieldPath)):
+        return
+    argument = keyword or "an attribute"
+    name = getattr(value, "__name__", None)
+    if isinstance(name, str) and getattr(builtins, name, None) is value:
+        suggestion = f"{keyword}={name!r}" if keyword else repr(name)
+        raise TypeError(
+            f"{where}: {argument} is Python's builtin {name}, not a field: a field declared without a specifier "
+            f"({name}: Attr[...]) has no class attribute while the class body runs, so the name is the builtin's "
+            f"there. Pass the field name as a string: {suggestion}"
+        )
+    raise TypeError(
+        f"{where}: {argument} must be a field (a class attribute declared with a specifier) or the field's name as "
+        f"a string, not {type(value).__name__}"
+    )
 
 
 class GlobalIndex(_IndexDeclaration):
@@ -846,8 +888,15 @@ class ModelSchema:
             raise TypeError(f"{self.model.__name__} declares {len(matching)} {auto} fields; at most one is allowed")
         return matching[0] if matching else None
 
-    def _resolve_field(self, value: str | FieldPath[Any] | None, what: str) -> FieldSpec:
+    def _resolve_field(self, value: str | FieldPath[Any] | None, index: str, keyword: str) -> FieldSpec:
+        what = f"index {index!r} {keyword.replace('_', ' ')}"
+        _check_field_argument(value, f"{self.model.__name__}: index {index!r}", keyword)
         name = _field_name(value)
+        if name == "":
+            raise TypeError(
+                f"{self.model.__name__}: {what} is a field that is not declared on a model class: pass the field "
+                "name as a string"
+            )
         if name is None:
             raise TypeError(f"{self.model.__name__}: {what} is required")
         spec = self.fields.get(name) or self.attributes.get(name)
@@ -877,10 +926,10 @@ class ModelSchema:
                 raise TypeError(f"{self.model.__name__}: local index {name!r} needs a table with a sort key")
             partition = self.partition_key
         else:
-            partition = self._resolve_field(declaration.partition_key, f"index {name!r} partition key")
+            partition = self._resolve_field(declaration.partition_key, name, "partition_key")
         sort = None
         if declaration.sort_key is not None:
-            sort = self._resolve_field(declaration.sort_key, f"index {name!r} sort key")
+            sort = self._resolve_field(declaration.sort_key, name, "sort_key")
         self.indexes[name] = IndexSpec(
             name=name,
             kind=declaration.kind,

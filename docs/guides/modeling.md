@@ -208,7 +208,9 @@ class Order(dynamoxy.Model, table="orders"):
   table (see [indexes and projections](reading-data.md#indexes-and-projections)).
 - Indexes are sparse: items without the index key attributes are not indexed.
 - Fields declared without a specifier have no class attribute yet while the class body runs:
-  name them as strings (`GlobalIndex(partition_key="kind")`).
+  name them as strings (`GlobalIndex(partition_key="kind")`). A field named like a builtin (`id`,
+  `type`, `hash`) would otherwise pass the builtin, which raises `TypeError` when the class is
+  created.
 
 ## Lifecycle hooks
 
