@@ -174,3 +174,14 @@ def stream_changes(event: dict[str, Any], client: dynamoxy.Client) -> None:
         next(dynamoxy.streams.changes(event, User))
     except dynamoxy.StreamRecordError as error:
         assert_type(error.sequence_number, str | None)
+
+
+class Hook(Model, table="typing-hooks"):
+    hook_id: Attr[str] = partition_key()
+    payload: Attr[dict[str, dynamoxy.JsonValue]] = field(default_factory=dict)
+
+
+def json_values() -> None:
+    hook = Hook(hook_id="h1", payload={"ratio": 0.5, "rows": [{"x": 1}, None, "s"], "on": True})
+    assert_type(hook.payload, dict[str, dynamoxy.JsonValue])
+    Hook(hook_id="h2", payload={"at": datetime.now()})  # type: ignore[dict-item]

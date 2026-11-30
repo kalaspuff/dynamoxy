@@ -76,7 +76,7 @@ from dynamoxy.attributes import (
 )
 from dynamoxy.batch import BatchWriter
 from dynamoxy.client import Client, Credentials, RetryPolicy
-from dynamoxy.codecs import Codec, UseCodec
+from dynamoxy.codecs import Codec, JsonValue, UseCodec
 from dynamoxy.collection import Collection
 from dynamoxy.constraints import DuplicateValue, MissingGuard, OrphanedGuard, UniqueRepair, UniqueReport
 from dynamoxy.errors import (
@@ -196,6 +196,7 @@ __all__ = [
     "ItemCollectionSizeLimitExceededError",
     "ItemDecodeError",
     "ItemNotFoundError",
+    "JsonValue",
     "KeyTemplate",
     "LimitExceededError",
     "LocalIndex",

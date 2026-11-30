@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
+import pydantic
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -353,6 +354,49 @@ def test_json_codec_stores_one_string() -> None:
     assert codec.decode(stored) == {"a": None, "b": [1, 2.5]}
     with pytest.raises(ValueError, match="not JSON-serializable"):
         codec.validate({"x": object()})
+
+
+def test_any_values_can_read_their_fractions_as_floats() -> None:
+    stored = {
+        "ratio": Decimal("0.5"),
+        "n": 3,
+        "rows": [{"x": Decimal("1.25")}, "s", None, True],
+        "ns": {Decimal("2.5"), 1},
+    }
+    assert codecs.AnyCodec().decode(stored) == stored, "Decimal by default: every stored number exactly"
+    decoded = codecs.AnyCodec(numbers="float").decode(stored)
+    assert decoded == {"ratio": 0.5, "n": 3, "rows": [{"x": 1.25}, "s", None, True], "ns": {2.5, 1}}
+    assert type(decoded["ratio"]) is float
+    assert type(decoded["n"]) is int, "whole numbers stay int, as JSON reads them"
+    assert type(codecs.AnyCodec(numbers="float").decode(Decimal("12.0"))) is int
+    assert codecs.DictCodec(codecs.AnyCodec(numbers="float")).decode({"a": Decimal("0.1")}) == {"a": 0.1}
+    with pytest.raises(ValueError, match="numbers must be 'decimal' or 'float'"):
+        codecs.AnyCodec(numbers="int")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="applies to values of any type"):
+        codecs.AnyCodec((int, float), numbers="float")
+
+
+def test_json_values_are_stored_as_dynamodb_types_and_read_as_json() -> None:
+    for annotation in (codecs.JsonValue, pydantic.JsonValue):
+        codec = resolve_codec(annotation)
+        assert isinstance(codec, codecs.OptionalCodec), "None is a JSON value: no attribute at the top"
+        assert isinstance(codec.inner, codecs.JsonValueCodec)
+    payload = resolve_codec(dict[str, codecs.JsonValue])
+    assert payload.describe() == "dict[str, JsonValue | None]"
+    value = {"ratio": 0.5, "rows": ({"x": 1}, Color.RED), "none": None, "flag": False}
+    assert payload.validate(value) == {"ratio": 0.5, "rows": [{"x": 1}, "red"], "none": None, "flag": False}
+    assert payload.decode({"ratio": Decimal("0.5"), "rows": [{"x": 1}]}) == {"ratio": 0.5, "rows": [{"x": 1}]}
+    json_value = codecs.JsonValueCodec()
+    for invalid, problem in (
+        (Decimal("1.5"), r"^a Decimal is not a JSON value"),
+        ({"a": {"b": {1, 2}}}, r"a\.b: a set is not a JSON value"),
+        ([1, b"x"], r"\[1\]: a bytes is not a JSON value"),
+        ({"at": datetime(2026, 1, 1, tzinfo=UTC)}, r"at: a datetime is not a JSON value"),
+        ({1: "x"}, r"map keys must be str, got int"),
+        ([float("nan")], r"\[0\]: DynamoDB numbers cannot be NaN or infinite"),
+    ):
+        with pytest.raises(ValueError, match=problem):
+            json_value.validate(invalid)
 
 
 def test_annotated_use_codec_wins() -> None:

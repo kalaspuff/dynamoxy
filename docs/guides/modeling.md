@@ -53,6 +53,15 @@ the important rules:
   member of a plain `Enum` in a `Literal` (`Literal[Color.RED]`) is stored as its value and
   reads back as the member, as in an `Enum` field.
 - Nested `Document`s and pydantic models are maps; `list[Document]` works too.
+- `Any` values are stored as given, and their numbers read back as `int` when they are whole
+  and as `Decimal` otherwise (exact). Free-form JSON (webhook payloads, UI state) is better
+  declared as `JsonValue` (`Attr[dict[str, dynamoxy.JsonValue]]`, or pydantic's `JsonValue`):
+  stored as maps and lists all the same, so conditions and updates reach into it, but validated
+  as JSON (no `Decimal`, sets, bytes or datetimes) and read back as JSON gives it, fractions as
+  `float`, so an API returns `{"ratio": 0.5}` rather than the `"0.5"` that pydantic makes of a
+  `Decimal`. A `float` holds about 16 significant digits of DynamoDB's 38. To keep `Any`,
+  `field(codec=AnyCodec(numbers="float"))` reads its fractions as `float` too
+  (`DictCodec(AnyCodec(numbers="float"))` for a `dict[str, Any]`; both in `dynamoxy.codecs`).
 
 Custom storage: pass `codec=` (or `Annotated[T, dynamoxy.UseCodec(codec)]`). `JsonCodec` stores
 any JSON-compatible structure as one string. A codec implements `encode`, `decode`, `validate`
