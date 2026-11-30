@@ -12,7 +12,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Features
 
-- **models:** Copy.replace() duplicates an instance with validated changes (#244)
+- **models:** `copy.replace()` duplicates an instance with validated changes (#244)
 - **codecs:** JsonValue fields, and Any values that read fractions as floats (#247)
 - **repository:** Updates may remove a field that has a default (#245)
 - **repository:** Typed reads take keys as stored, to reach items stored before a validator (#249)
