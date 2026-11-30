@@ -235,12 +235,21 @@ impl<F: Future> Future for CatchUnwind<F> {
 /// How the runtime's threads wake an event loop.
 enum Wake {
     /// Write one byte to a socket pair whose other end the loop watches with `add_reader`. Both
-    /// ends live as long as a task may still write (no write ever meets a closed peer).
+    /// ends are closed together, under the lock that writes take, once the loop is closed (see
+    /// [`release_closed`]): no write ever meets a closed peer, and a closed loop that something
+    /// keeps alive keeps no file descriptors open.
     #[cfg(unix)]
-    Socket { reader: UnixStream, writer: UnixStream },
+    Socket(Mutex<Option<Sockets>>),
     /// `loop.call_soon_threadsafe(port.drain)` from a blocking thread (needs the GIL). Weak
     /// references, so that pending calls keep neither the loop nor the port alive.
     Threadsafe { event_loop: Py<PyWeakrefReference>, port: Py<PyWeakrefReference> },
+}
+
+/// The socket pair of a [`Wake::Socket`].
+#[cfg(unix)]
+struct Sockets {
+    reader: UnixStream,
+    writer: UnixStream,
 }
 
 /// What the runtime's threads share with one event loop: finished calls and how to wake it.
@@ -265,8 +274,10 @@ impl Shared {
     fn wake(self: &Arc<Self>) {
         match self.wake.get() {
             #[cfg(unix)]
-            Some(Wake::Socket { writer, .. }) => {
-                if !write_wakeup(&mut &*writer) {
+            Some(Wake::Socket(sockets)) => {
+                // Closed: the loop is closed, and nobody waits for its calls any more.
+                let written = sockets.lock().as_ref().is_none_or(|sockets| write_wakeup(&mut &sockets.writer));
+                if !written {
                     // No byte is pending (ENOBUFS, ENOMEM, ...): the calls finishing later would
                     // not write one either, so write it again until it is.
                     let shared = Arc::clone(self);
@@ -274,8 +285,10 @@ impl Shared {
                         let mut delay = std::time::Duration::from_millis(1);
                         loop {
                             tokio::time::sleep(delay).await;
-                            let Some(Wake::Socket { writer, .. }) = shared.wake.get() else { return };
-                            if is_shut_down() || write_wakeup(&mut &*writer) {
+                            let Some(Wake::Socket(sockets)) = shared.wake.get() else { return };
+                            let done = is_shut_down()
+                                || sockets.lock().as_ref().is_none_or(|sockets| write_wakeup(&mut &sockets.writer));
+                            if done {
                                 return;
                             }
                             delay = (delay * 2).min(std::time::Duration::from_millis(100));
@@ -340,10 +353,12 @@ impl Port {
         // Read the wake-up bytes before taking the queue: a byte read here was written after a
         // call was queued, so that call is taken below. Bytes written later wake the loop again.
         #[cfg(unix)]
-        if let Some(Wake::Socket { reader, .. }) = port.shared.wake.get() {
+        if let Some(Wake::Socket(sockets)) = port.shared.wake.get()
+            && let Some(sockets) = sockets.lock().as_ref()
+        {
             let mut buffer = [0u8; 256];
             // A short read took every byte; bytes left over only cause another (empty) drain.
-            while matches!((&*reader).read(&mut buffer), Ok(count) if count == buffer.len()) {}
+            while matches!((&sockets.reader).read(&mut buffer), Ok(count) if count == buffer.len()) {}
         }
         {
             let mut converting = port.calls.converting.lock();
@@ -556,9 +571,13 @@ fn port_for<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<'py
     Ok(port)
 }
 
-/// Drops the pending calls of ports whose event loop is closed: nobody can await them any more,
-/// and their futures would keep the loop (and, through the registry, the port) alive for good.
-/// asyncio drops the callbacks of a closed loop too. Their tasks finish on their own.
+/// Releases what the ports of closed event loops hold: their pending calls, whose futures nobody
+/// can await any more and would keep the loop (and, through the registry, the port) alive for
+/// good (asyncio drops the callbacks of a closed loop too; their tasks finish on their own), the
+/// outcomes of calls that finished meanwhile, and their socket pairs, which a closed loop that
+/// something else keeps alive (a framework that keeps a reference to every loop it ran) would
+/// otherwise keep open. The ports leave the registry. It runs when a loop registers its port, so
+/// at most the loops closed since the last registration hold their sockets.
 ///
 /// It goes over a copy of the registry's dict (weak references to loops, and their ports), taken
 /// in one step: before Python 3.15 `WeakKeyDictionary.items()` iterates the dict itself in Python
@@ -573,15 +592,24 @@ fn release_closed(registry: &Bound<'_, PyAny>) -> PyResult<()> {
             && let Ok(port) = port.cast_into::<Port>()
             && event_loop.call_method0(intern!(py, "is_closed"))?.is_truthy()?
         {
-            closed.push(port);
+            closed.push((event_loop, port));
         }
     }
-    for port in closed {
+    for (event_loop, port) in closed {
+        registry.call_method1(intern!(py, "pop"), (event_loop, py.None()))?;
+        let port = port.get();
         // Dropped after the lock is released (dropping Python objects may run code).
-        let calls = std::mem::take(&mut *port.get().calls.futures.lock());
+        let calls = std::mem::take(&mut *port.calls.futures.lock());
         drop(calls);
-        let converting = std::mem::take(&mut port.get().calls.converting.lock().0);
+        let converting = std::mem::take(&mut port.calls.converting.lock().0);
         drop(converting);
+        let finished = std::mem::take(&mut *port.shared.finished.lock());
+        drop(finished);
+        #[cfg(unix)]
+        if let Some(Wake::Socket(sockets)) = port.shared.wake.get() {
+            let pair = sockets.lock().take();
+            drop(pair);
+        }
     }
     Ok(())
 }
@@ -614,7 +642,7 @@ fn create_port<'py>(event_loop: &Bound<'py, PyAny>, pid: u32) -> PyResult<Bound<
         let fd = reader.as_raw_fd();
         match event_loop.call_method1(intern!(py, "add_reader"), (fd, port.getattr(intern!(py, "drain"))?)) {
             Ok(_) => {
-                let _ = shared.wake.set(Wake::Socket { reader, writer });
+                let _ = shared.wake.set(Wake::Socket(Mutex::new(Some(Sockets { reader, writer }))));
                 return Ok(port);
             }
             Err(error) if error.is_instance_of::<PyNotImplementedError>(py) => {}

@@ -353,6 +353,38 @@ def test_a_closed_loop_does_not_keep_its_pending_calls(new_loop: Callable[[], as
     assert closed() is None
 
 
+def _open_descriptors() -> int:
+    for directory in ("/proc/self/fd", "/dev/fd"):
+        if os.path.isdir(directory):
+            return len(os.listdir(directory))
+    pytest.skip("cannot count the open file descriptors here")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the proactor loop is woken threadsafe, without sockets")
+def test_closed_loops_that_stay_alive_keep_no_sockets(new_loop: Callable[[], asyncio.AbstractEventLoop]) -> None:
+    # A framework may keep a reference to every loop it ran (anyio's run variables keep the root
+    # task of a portal loop, Starlette's TestClient runs one per client): each such loop kept its
+    # port's socket pair open, and a few hundred tests ran out of file descriptors.
+    async def call() -> None:
+        client = testing.memory_client()
+        await (await items_table(client)).get({"pk": "a"})
+
+    kept: list[asyncio.AbstractEventLoop] = []
+    loop = new_loop()  # the bridge, MiniStack-free clients and the loop's own descriptors warmed up
+    loop.run_until_complete(call())
+    loop.close()
+    kept.append(loop)
+    before = _open_descriptors()
+    for _ in range(30):
+        loop = new_loop()
+        loop.run_until_complete(call())
+        loop.close()
+        kept.append(loop)
+    assert _open_descriptors() - before <= 2, "only the last loop's pair, until another loop registers"
+    assert asyncio.run(scenario(), loop_factory=new_loop) == EXPECTED, "a new loop still works"
+    assert _open_descriptors() - before <= 2
+
+
 def test_uvloop() -> None:
     uvloop = pytest.importorskip("uvloop")
     assert uvloop.run(scenario()) == EXPECTED
