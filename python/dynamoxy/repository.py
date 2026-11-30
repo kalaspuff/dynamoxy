@@ -572,7 +572,7 @@ class Repository[M]:
         *,
         index: str | GlobalIndex | LocalIndex | None = None,
         consistent: bool = False,
-        key: Mapping[str, Any] | None = None,
+        key: Mapping[str, Any] | Any = None,  # also the value of a key attribute stored as "key"
         **key_values: Any,
     ) -> Query[M]:
         """Items of one partition of the table or of an index.
@@ -604,6 +604,11 @@ class Repository[M]:
         partition_spec = spec.partition_key if spec is not None else self.schema.partition_key
         sort_spec = spec.sort_key if spec is not None else self.schema.sort_key
         assert partition_spec is not None
+        if key is not None and not isinstance(key, Mapping):
+            # The value of a key attribute stored as "key" (attribute names are keywords too):
+            # stored keys are mappings, key values never are.
+            key_values = {**key_values, "key": key}
+            key = None
         if key is not None:
             if key_values:
                 raise ValueError(

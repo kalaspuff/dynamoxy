@@ -718,7 +718,7 @@ class _Persistence:
         *,
         index: str | GlobalIndex | LocalIndex | None = None,
         consistent: bool = False,
-        key: Mapping[str, Any] | None = None,
+        key: Mapping[str, Any] | Any = None,  # also the value of a key attribute stored as "key"
         **key_values: Any,
     ) -> Query[Self]:
         """Items of one partition of the table or of an index (``client.model(Model).query``).

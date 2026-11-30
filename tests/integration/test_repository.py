@@ -1274,6 +1274,22 @@ async def test_typed_reads_take_keys_as_stored(client: dynamoxy.Client) -> None:
         members.query(index=Member.by_email, key={"email": "x"}, email="x")
 
 
+class Keyed(Model, table="keyed"):
+    """A key attribute stored as ``key``, which reads may name as a keyword."""
+
+    keyed_id: Attr[str] = partition_key(attribute_name="key")
+    note: Attr[str] = field(default="")
+
+
+async def test_queries_take_a_key_attribute_stored_as_key(client: dynamoxy.Client) -> None:
+    await client.create_tables(Keyed)
+    keyed = client.model(Keyed)
+    await keyed.create(Keyed(keyed_id="k1"))
+    assert [item.keyed_id for item in await keyed.query(key="k1").all()] == ["k1"], "the attribute name"
+    assert [item.keyed_id for item in await keyed.query(key={"key": "k1"}).all()] == ["k1"], "a stored key"
+    assert [item.keyed_id for item in await keyed.query(keyed_id="k1").all()] == ["k1"]
+
+
 async def test_writes_by_key_validate_key_values(client: dynamoxy.Client) -> None:
     await client.create_tables(Member)
     members = client.model(Member)
