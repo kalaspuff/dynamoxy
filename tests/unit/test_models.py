@@ -289,6 +289,44 @@ def test_projection_refuses_a_field_that_is_never_declared() -> None:
         schema_of(Thing)
 
 
+def test_index_keys_that_are_builtins_say_to_name_the_field() -> None:
+    # `id: Attr[str]` has no class attribute while the class body runs: `id` there is the builtin.
+    with pytest.raises(TypeError, match=r"Message\.by_id: index 'by-id': sort_key is Python's builtin id, not a field"):
+
+        class Message(Model, table="messages"):
+            thread: Attr[str] = partition_key()
+            sent_at: Attr[str] = sort_key()
+            id: Attr[str]
+            by_id = dynamoxy.LocalIndex("by-id", sort_key=id)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match=r"Pass the field name as a string: partition_key='type'"):
+
+        class Thing(Model, table="things"):
+            pk: Attr[str] = partition_key()
+            type: Attr[str]
+            by_type = dynamoxy.GlobalIndex(partition_key=type)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match=r"index 'by_n': partition_key must be a field .* not int"):
+
+        class Numbered(Model, table="things"):
+            pk: Attr[str] = partition_key()
+            by_n = dynamoxy.GlobalIndex(partition_key=3)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match=r"Projection\.include\(\): an attribute is Python's builtin hash.*: 'hash'"):
+        dynamoxy.Projection.include("a", hash)  # type: ignore[arg-type]
+
+    # Declarations that never went through a class body are checked when the schema is built.
+    class Late(Model, table="things"):
+        pk: Attr[str] = partition_key()
+        id: Attr[str]
+
+    index = dynamoxy.GlobalIndex("by-id", partition_key="pk")
+    index.partition_key = id  # type: ignore[assignment]
+    type.__setattr__(Late, "by_id", index)
+    with pytest.raises(TypeError, match=r"Late: index 'by-id': partition_key is Python's builtin id"):
+        schema_of(Late)
+
+
 def test_schema_errors_are_explained() -> None:
     class NoKey(Model, table="broken"):
         name: Attr[str]
