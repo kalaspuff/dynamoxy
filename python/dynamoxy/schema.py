@@ -1149,7 +1149,10 @@ class ModelSchema:
         the item holds reads its value; a field the projection read that the item lacks reads a
         missing attribute as :meth:`decode` does; any other field takes what a missing attribute
         reads as (``None``, an empty set, its default), and a required one stays unset (pydantic's
-        ``model_construct()`` does the same). The instance is bound to ``repository``, not loaded,
+        ``model_construct()`` does the same). A default whose factory takes the other values is
+        computed only from the values the projection read (and the defaults computed so, in field
+        order), for a field it read, and stays unset otherwise. The instance is bound to
+        ``repository``, not loaded,
         and marked :attr:`ModelState.partial`.
 
         Raises:
@@ -1186,8 +1189,8 @@ class ModelSchema:
                     factory = spec.default_factory
                     if spec.attribute in read and factory is not None:
                         try:
-                            values[spec.name] = factory(_KnownValues(known, self.fields))
-                            continue
+                            values[spec.name] = known[spec.name] = factory(_KnownValues(known, self.fields))
+                            continue  # in field order: the next factories may read it
                         except KeyError:
                             pass
                     unset.append(spec.name)

@@ -549,6 +549,7 @@ class Paged(Model, table="paged"):
     need: Attr[str]
     doubled: Attr[int] = field(default_factory=lambda values: values["pages"] * 2)
     shout: Attr[str] = field(default_factory=lambda values: values["need"].upper())
+    quad: Attr[int] = field(default_factory=lambda values: values["doubled"] * 2)
 
 
 def test_partial_instances_compute_defaults_from_the_values_they_read() -> None:
@@ -565,8 +566,8 @@ def test_partial_instances_compute_defaults_from_the_values_they_read() -> None:
     for name in ("doubled", "shout"):
         with pytest.raises(AttributeError, match=rf"Paged\.{name} was not read"):
             getattr(paged, name)
-    whole = schema_of(Paged).decode_partial({"paged_id": "p", "pages": 3}, frozenset({"pages", "doubled"}))
-    assert whole.doubled == 6, "from the value read, as a read of the whole item gives"
+    whole = schema_of(Paged).decode_partial({"paged_id": "p", "pages": 3}, frozenset({"pages", "doubled", "quad"}))
+    assert (whole.doubled, whole.quad) == (6, 12), "from the value read, and a default computed from it"
 
 
 def test_partial_instances_survive_copies_and_pickles() -> None:

@@ -173,6 +173,9 @@ total = sum(sale.gross for sale in sales)  # a property of Sale
 The fields left out take what a missing attribute reads as (`None`, an empty set, their
 default), and required ones stay unset: reading one raises `AttributeError` with a message that
 says it was not read (pydantic's `model_construct()` builds such instances of pydantic models).
+A default whose factory takes the other values (`default_factory=lambda values: ...`) is computed
+only from the values the projection read, for a field it read; it stays unset otherwise, since
+the defaults of fields left out are not the stored values.
 A partial instance is bound to its repository but not loaded, and keeps the key of its item as
 read. `update()`, `delete()` and `refresh()` work on it by that key (unique guards and derived
 attributes are read from the stored item, and the version is checked when it was read);
