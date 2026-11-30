@@ -429,7 +429,7 @@ class Document:
             raise ValueError(
                 f"{type(self).__name__}.copy(): this instance holds only the fields a projection read "
                 "(project(..., as_model=True)), so a copy would hold made-up values of the others: refresh() it "
-                "first, or copy.replace() it to keep it partial"
+                "first"
             )
         clone = object.__new__(type(self))
         memo: dict[int, Any] = {id(self): clone}
@@ -480,6 +480,7 @@ class Document:
             ValidationError: Changed values are invalid (``.errors`` lists every problem), or a
                 model validator refuses the result.
         """
+        _refuse_partial_copy(self)
         clone = _copy.copy(self)
         clone.__dict__.update(_replacements(self, changes))
         for check in schema_of(type(self)).validators:
@@ -497,6 +498,23 @@ def _deep(value: Any, memo: dict[int, Any]) -> Any:
     if value.__class__ in _SHARED_DEFAULTS or isinstance(value, enum.Enum):
         return value
     return _copy.deepcopy(value, memo)
+
+
+def _refuse_partial_copy(instance: Any) -> None:
+    """Refuses ``copy.replace()`` of an instance that holds only the fields a projection read.
+
+    Its model validators (pydantic's validation too) would need the fields it did not read.
+
+    Raises:
+        ValueError: The instance is partial.
+    """
+    state = instance.__dict__.get(_STATE)
+    if state is not None and state.partial:
+        raise ValueError(
+            f"copy.replace() of a {type(instance).__name__}: this instance holds only the fields a projection read "
+            "(project(..., as_model=True)), and validating a changed instance needs the others: refresh() it "
+            "first, or assign the fields (or update() it) instead"
+        )
 
 
 def _replacements(instance: Any, changes: Mapping[str, Any]) -> dict[str, Any]:

@@ -757,13 +757,7 @@ class Repository[M]:
         schema = self.schema
         if self._own(instance) is None:
             raise TypeError(f"expected a {self.model_class.__name__}, got {type(instance).__name__}")
-        state = schema.state(instance)
-        if state is not None and state.partial:
-            raise ValueError(
-                f"{self.model_class.__name__}.{mode}(): this instance holds only the fields a projection read "
-                "(project(..., as_model=True)), and writing it would store defaults for the others: change it "
-                "with update(...), or read the whole item (refresh()) first"
-            )
+        self._refuse_partial(instance, f"{mode}()")
         schema.validate(instance)
         values = schema.values(instance)
         changes: dict[str, Any] = {}
@@ -800,6 +794,20 @@ class Repository[M]:
         if standalone and schema.write_ids:  # replaces the id of the write that stored the loaded item
             item[WRITE_ID_ATTRIBUTE] = new_write_id()
         return item, changes, expected
+
+    def _refuse_partial(self, instance: M, operation: str) -> None:
+        """Refuses a write of the whole item from an instance that holds only the fields a projection read.
+
+        Raises:
+            ValueError: The instance is partial (``project(..., as_model=True)``).
+        """
+        state = self.schema.state(instance)
+        if state is not None and state.partial:
+            raise ValueError(
+                f"{self.model_class.__name__}.{operation}: this instance holds only the fields a projection read "
+                "(project(..., as_model=True)), and writing it would store defaults for the others: change it "
+                "with update(...), or read the whole item (refresh()) first"
+            )
 
     def _with_undeclared(self, stored: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
         """``item`` with the attributes of the ``stored`` item (same key) that no field declares.

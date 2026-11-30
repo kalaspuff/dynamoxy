@@ -178,9 +178,10 @@ read. `update()`, `delete()` and `refresh()` work on it by that key (unique guar
 attributes are read from the stored item, and the version is checked when it was read);
 `update()` and `refresh()` leave it complete, with the item as stored, also in transactions,
 while after `delete()` it stays partial. `create()`, `put()`, `save()`, upserts, batch writes,
-transaction writes and `copy()` of it raise `ValueError`, since they would store (or copy)
-made-up values of the fields it did not read; `copy.replace()` keeps it partial. `after_load`
-hooks do not run for partial instances, and
+transaction writes (`batch_writer().put()` at once), `copy()` and `copy.replace()` of it raise
+`ValueError`, since they would store (or copy and validate) made-up values of the fields it did
+not read; `copy.copy()` duplicates it, still partial. `after_load` hooks do not run for partial
+instances, and
 `as_model=True` takes whole attributes (`Sale.amount`, not `Sale.lines[0]`). It also reads the
 entries of a `KEYS_ONLY` or `INCLUDE` global index as instances, from the attributes the index
 holds.

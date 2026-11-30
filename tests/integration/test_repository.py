@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import enum
 import uuid
@@ -661,7 +662,13 @@ async def test_batch_writes_refuse_partial_instances(events: dynamoxy.Repository
     assert (event.kind, event.payload) == ("k", {}), "payload was not read: its default"
     with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
         await events.batch_put([event])
+    async with events.client.batch_writer() as writer:
+        with pytest.raises(ValueError, match=r"Event\.put\(\): this instance holds only the fields"):
+            await writer.put(event)  # at once, before validation or hooks
     assert (await events.get_or_raise("p", 1)).payload == {"x": 1}
+    with pytest.raises(ValueError, match=r"copy\.replace\(\) of a Event: this instance holds only the fields"):
+        event.__replace__(kind="other")
+    assert copy.copy(event).__dict__["__dynamoxy_state__"].partial, "copy.copy() duplicates it, still partial"
 
 
 async def test_projections_read_partial_pydantic_instances(client: dynamoxy.Client) -> None:
@@ -674,6 +681,8 @@ async def test_projections_read_partial_pydantic_instances(client: dynamoxy.Clie
         _ = account.owner  # required and not read: unset, as pydantic's model_construct() leaves it
     with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
         await accounts.save(account)
+    with pytest.raises(ValueError, match=r"copy\.replace\(\) of a Account: this instance holds only the fields"):
+        account.__replace__(balance=Decimal(7))
     await accounts.update(account, attr(Account.balance).set(Decimal(6)))
     assert (account.owner, account.balance) == ("Ada", Decimal(6))
 

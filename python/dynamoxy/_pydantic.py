@@ -50,7 +50,7 @@ from dynamoxy.attributes import (
     Version,
 )
 from dynamoxy.codecs import DateTimeCodec, UseCodec
-from dynamoxy.models import _STATE, _Persistence
+from dynamoxy.models import _STATE, _Persistence, _refuse_partial_copy
 from dynamoxy.schema import (
     LIBRARY_BASES,
     ModelOptions,
@@ -531,6 +531,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         """
         model = type(self)
         schema = schema_of(model)
+        _refuse_partial_copy(self)
         unknown = [name for name in changes if name not in schema.fields]
         if unknown:
             raise TypeError(

@@ -180,7 +180,17 @@ def test_the_partial_decoder_agrees_with_its_slow_path(model: type, data: st.Dat
     schema = schema_of(model)
     item = data.draw(_items(model))
     read = frozenset(data.draw(st.sets(st.sampled_from(sorted(schema.attributes)))))
-    fast = _compile_decoder(model.__name__, schema.fields.values(), read)(item)
+    nested: str | None = None
+    fast: dict[str, Any] | None = None
+    try:
+        fast = _compile_decoder(model.__name__, schema.fields.values(), read)(item)
+    except dynamoxy.ItemDecodeError as error:  # a nested document that does not decode: both raise it
+        nested = str(error)
+    if nested is not None:
+        with pytest.raises(dynamoxy.ItemDecodeError) as caught:
+            schema._partial_values(item, read)
+        assert str(caught.value) == nested
+        return
     try:
         slow = schema._partial_values(item, read)
     except dynamoxy.ItemDecodeError:
