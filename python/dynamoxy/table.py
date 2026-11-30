@@ -139,6 +139,40 @@ def _merge(table: str, current: Any, new: Any, what: str, models: Sequence[type]
     return current if current is not None else new
 
 
+def create_table_params(
+    definition: TableDefinition,
+    table_name: str,
+    *,
+    billing: Billing | None = None,
+    stream: str | None = None,
+    table_class: str | None = None,
+    deletion_protection: bool = False,
+    tags: Mapping[str, str] | None = None,
+    encryption_key: str | None = None,
+) -> dict[str, Any]:
+    """The arguments of the native ``create_table`` for a :class:`TableDefinition`, named ``table_name``."""
+    billing = billing or Billing()
+    params: dict[str, Any] = {
+        "table_name": table_name,
+        "attribute_definitions": definition.attribute_definitions(),
+        "key_schema": (definition.partition_key[0], definition.sort_key[0] if definition.sort_key else None),
+        "global_secondary_indexes": [index.native(billing) for index in definition.indexes if index.kind == "global"],
+        "local_secondary_indexes": [index.native(billing) for index in definition.indexes if index.kind == "local"],
+        "billing_mode": billing.mode,
+        "deletion_protection_enabled": deletion_protection,
+        "tags": dict(tags or {}),
+    }
+    if billing.throughput is not None:
+        params["provisioned_throughput"] = (billing.throughput.read, billing.throughput.write)
+    if stream is not None:
+        params["stream_specification"] = (True, stream)
+    if table_class is not None:
+        params["table_class"] = table_class
+    if encryption_key is not None:
+        params["sse_specification"] = (True, "KMS", encryption_key)
+    return params
+
+
 def definitions_for(models: Iterable[type]) -> list[TableDefinition]:
     """Table definitions for models; models sharing a table are merged.
 
@@ -563,27 +597,16 @@ class Table:
         wait: bool = True,
     ) -> TableDescription:
         """Creates the table from a :class:`TableDefinition` (see :meth:`create`)."""
-        billing = billing or Billing()
-        params: dict[str, Any] = {
-            "table_name": self.physical_name,
-            "attribute_definitions": definition.attribute_definitions(),
-            "key_schema": (definition.partition_key[0], definition.sort_key[0] if definition.sort_key else None),
-            "global_secondary_indexes": [
-                index.native(billing) for index in definition.indexes if index.kind == "global"
-            ],
-            "local_secondary_indexes": [index.native(billing) for index in definition.indexes if index.kind == "local"],
-            "billing_mode": billing.mode,
-            "deletion_protection_enabled": deletion_protection,
-            "tags": dict(tags or {}),
-        }
-        if billing.throughput is not None:
-            params["provisioned_throughput"] = (billing.throughput.read, billing.throughput.write)
-        if stream is not None:
-            params["stream_specification"] = (True, stream)
-        if table_class is not None:
-            params["table_class"] = table_class
-        if encryption_key is not None:
-            params["sse_specification"] = (True, "KMS", encryption_key)
+        params = create_table_params(
+            definition,
+            self.physical_name,
+            billing=billing,
+            stream=stream,
+            table_class=table_class,
+            deletion_protection=deletion_protection,
+            tags=tags,
+            encryption_key=encryption_key,
+        )
         output = await self.client.call("create_table", "CreateTable", table=self.physical_name, **params)
         description = TableDescription.from_core(output)
         if wait or definition.ttl_attribute is not None:  # Time to Live needs an active table

@@ -1056,6 +1056,10 @@ async def test_signup(client: dynamoxy.Client) -> None:
 ```
 
 - `testing.memory_client(store=...)`: clients sharing a `dynamoxy.MemoryStore` share data.
+- `testing.create_tables(client_or_store, *models)` and `testing.memory_client(tables=(User,))`
+  create tables at once, without awaiting (`ACTIVE`, TTL enabled), for synchronous fixtures and
+  factories; `store.clear()` empties every table and keeps its definition, and `store.reset()`
+  deletes the tables too.
 - `testing.inject_fault(client, operation="PutItem", error="throttling", times=2)`: throttling,
   server errors, latency (`latency=0.5`), unprocessed batch items (`unprocessed=True`) and
   lost responses of applied writes (`lose_response=True`) and refused connections, which send

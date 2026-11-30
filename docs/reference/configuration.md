@@ -262,7 +262,16 @@ and TTL settings and never deletes anything.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `store` | a new `MemoryStore` | Share a store between clients to share data |
+| `tables` | `()` | Model classes whose tables the client gets at once, without awaiting, as `testing.create_tables()` creates them (`ACTIVE`, TTL enabled, the client's `table_prefix`) |
 | `options` | — | Any other `Client` option (keyword arguments); `retry` defaults to short delays |
+
+## `testing.create_tables(...)`
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `target` | — | An in-memory client (its physical names) or `MemoryStore` (logical names) |
+| `models` | — | Model classes (positional); models sharing a table are merged |
+| `exist_ok` | `False` | Skip tables that exist instead of raising `ResourceInUseError` |
 
 ## `testing.inject_fault(...)`
 
