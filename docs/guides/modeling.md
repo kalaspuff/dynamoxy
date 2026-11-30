@@ -113,11 +113,16 @@ take prefixes and bounds, which constraints and validators are not made for. Pyd
 run the field's pydantic validators on key values (see the [pydantic guide](pydantic.md)).
 
 A stored key, a dict of the key attributes with their stored values (`User.key("u1")`,
-`{"user_id": "u1"}`), is used as it is. `batch_get()`, `update()`, `delete()`, `batch_delete()`
-and the `update()`, `delete()` and `check()` of transactions take one, so they reach an item
-whose key predates a constraint or validator, which `get()` and `query()` refuse or normalize:
-`await users.batch_get([{"user_id": "Ada"}])`, or `client.table("users").get({"user_id": "Ada"})`
-for the stored item as a dict.
+`{"user_id": "u1"}`), is used as it is. `get()`, `get_or_raise()` and `exists()` take one in
+place of the key values, `query()` takes the partition (and sort) key of the table or an index as
+stored with `key=`, and `batch_get()`, `update()`, `delete()`, `batch_delete()` and the
+`update()`, `delete()` and `check()` of transactions take one too, so they reach an item whose
+key predates a constraint or validator that key values would refuse or normalize:
+
+```python
+await users.get({"user_id": "Ada"})  # stored before user_id was lower-cased
+await accounts.query(index=Account.by_email, key={"email": "Ada@Example.com"}).all()
+```
 
 ## Automatic fields
 
