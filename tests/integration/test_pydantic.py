@@ -57,6 +57,39 @@ async def test_model_copies_track_their_own_stored_item(client: dynamoxy.Client)
         await accounts.create(Account(account_id="a4", owner="Di", handle="bob"))  # still taken
 
 
+class SavedSearch(dynamoxy.PydanticModel, table="saved-searches"):
+    """Fields that pydantic reads only under their alias (the model does not populate by name)."""
+
+    search_id: Annotated[str, dynamoxy.PartitionKey()]
+    # A name of the model API, kept in pydantic's input and output and in DynamoDB.
+    search_query: Annotated[str, dynamoxy.AttributeName("query")] = pydantic.Field(default="", alias="query")
+    owner_name: str = pydantic.Field(alias="owner")
+    hits: int = 0
+
+    by_owner = dynamoxy.GlobalIndex(partition_key="owner_name")
+
+
+async def test_aliased_fields_read_back_their_stored_values(client: dynamoxy.Client) -> None:
+    await client.create_tables(SavedSearch)
+    searches = client.model(SavedSearch)
+    await SavedSearch.create(client, search_id="s1", query="dynamodb", owner="ada")
+    stored = await searches.table.get({"search_id": "s1"})
+    assert stored is not None
+    assert (stored["query"], stored["owner_name"]) == ("dynamodb", "ada")
+    loaded = await searches.get_or_raise("s1")
+    assert (loaded.search_query, loaded.owner_name) == ("dynamodb", "ada")
+    assert [found.search_query async for found in searches.query(index="by_owner", owner_name="ada")] == ["dynamodb"]
+    loaded.hits = 1
+    await loaded.save()  # writes back the stored value, not the default
+    stored = await searches.table.get({"search_id": "s1"})
+    assert stored is not None
+    assert (stored["query"], stored["owner_name"], stored["hits"]) == ("dynamodb", "ada", 1)
+    await loaded.increment(dynamoxy.attr(SavedSearch.hits))
+    assert (loaded.search_query, loaded.hits) == ("dynamodb", 2)
+    await loaded.refresh()
+    assert loaded == SavedSearch(search_id="s1", query="dynamodb", owner="ada", hits=2)
+
+
 class Reminder(dynamoxy.PydanticModel, table="reminders"):
     """Optional fields with a codec of their own (``UseCodec``) or a ``Literal`` of ``None``."""
 

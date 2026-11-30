@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 
 import pydantic
 import pytest
+from pydantic.alias_generators import to_camel
 
 import dynamoxy
 from dynamoxy import F, schema_of
@@ -122,16 +123,10 @@ def test_replace_gives_pydantic_each_field_under_the_key_it_reads() -> None:
         item_id: Annotated[str, dynamoxy.PartitionKey()]
         title: str = pydantic.Field(default="", validation_alias=pydantic.AliasChoices("name", "label"))
 
-    class Nested(dynamoxy.PydanticModel, table="replace-nested"):
-        item_id: Annotated[str, dynamoxy.PartitionKey()]
-        title: str = pydantic.Field(default="", validation_alias=pydantic.AliasPath("names", 0))
-
     by_name = ByName(item_id="a", query="x").__replace__(search_query="y")
     assert (by_name.item_id, by_name.search_query) == ("a", "y")
     choices = Choices.model_validate({"item_id": "a", "label": "x"}).__replace__(title="y")
     assert (choices.item_id, choices.title) == ("a", "y")
-    with pytest.raises(TypeError, match=r"Nested\.title: its validation alias is a path"):
-        Nested.model_validate({"item_id": "a", "names": ["x"]}).__replace__(title="y")
 
 
 class Preferences(pydantic.BaseModel):
@@ -270,8 +265,6 @@ def test_existing_models_keep_api_names_through_aliases() -> None:
             search_id: Annotated[str, dynamoxy.PartitionKey()]
 
     class AliasedRequest(pydantic.BaseModel):  # the same schema: `query` in input and output
-        model_config = pydantic.ConfigDict(populate_by_name=True)
-
         search_id: str
         search_query: str = pydantic.Field(alias="query")
 
@@ -284,6 +277,83 @@ def test_existing_models_keep_api_names_through_aliases() -> None:
     assert record.to_item() == {"search_id": "s1", "query": "dynamodb"}
     assert AliasedRecord.from_item(record.to_item()) == record
     assert ExpressionBuilder().condition(dynamoxy.attr(AliasedRecord.search_query) == "x") == "#a0 = :v0"
+
+
+class Tag(pydantic.BaseModel):  # a nested document whose field pydantic reads by its alias
+    tag_name: str = pydantic.Field(alias="tag")
+
+
+def test_aliased_fields_read_back_their_stored_values() -> None:
+    # Without populate_by_name, pydantic reads such fields only under their alias (issue #246).
+    class Search(dynamoxy.PydanticModel, table="aliased-searches"):
+        model_config = pydantic.ConfigDict(extra="forbid")
+
+        search_id: Annotated[str, dynamoxy.PartitionKey()]
+        search_query: str = pydantic.Field(default="", alias="query")
+        owner_name: str = pydantic.Field(alias="owner")
+        label: Annotated[str, dynamoxy.AttributeName("l")] = pydantic.Field(
+            default="", validation_alias=pydantic.AliasChoices(pydantic.AliasPath("labels", 0), "label_text")
+        )
+        tags: list[Tag] = pydantic.Field(default_factory=list)
+
+    search = Search.model_validate(
+        {"search_id": "s1", "query": "dynamodb", "owner": "ada", "label_text": "x", "tags": [{"tag": "t"}]}
+    )
+    item = search.to_item()
+    assert item == {
+        "search_id": "s1",
+        "search_query": "dynamodb",
+        "owner_name": "ada",
+        "l": "x",
+        "tags": [{"tag_name": "t"}],
+    }, "stored by field (or attribute) name, as before"
+    loaded = Search.from_item(item)
+    assert loaded == search
+    assert loaded.model_fields_set == set(Search.model_fields)
+    assert Search.from_item({"search_id": "s2", "owner_name": "bo"}).search_query == "", "a missing one: the default"
+    with pytest.raises(dynamoxy.ItemDecodeError, match="owner_name"):
+        Search.from_item({"search_id": "s3"})
+
+
+def test_fields_named_by_an_alias_generator_read_back_their_stored_values() -> None:
+    class Camel(dynamoxy.PydanticModel, table="camel-searches"):
+        model_config = pydantic.ConfigDict(alias_generator=to_camel)
+
+        search_id: Annotated[str, dynamoxy.PartitionKey()]
+        search_query: str = ""
+
+    camel = Camel.model_validate({"searchId": "s1", "searchQuery": "dynamodb"})
+    assert camel.to_item() == {"search_id": "s1", "search_query": "dynamodb"}
+    assert Camel.from_item(camel.to_item()) == camel
+
+
+def test_models_that_take_fields_by_name_read_them_by_name() -> None:
+    class Checked(dynamoxy.PydanticModel, table="checked-searches"):
+        model_config = pydantic.ConfigDict(populate_by_name=True)
+
+        search_id: Annotated[str, dynamoxy.PartitionKey()]
+        search_query: str = pydantic.Field(default="", alias="query")
+        title: str = pydantic.Field(default="", validation_alias=pydantic.AliasPath("names", 0))
+
+        @pydantic.model_validator(mode="before")
+        @classmethod
+        def by_name(cls, data: Any) -> Any:
+            assert "query" not in data, "decoded values come by field name"
+            return data
+
+    item = {"search_id": "s1", "search_query": "dynamodb", "title": "t"}
+    assert Checked.from_item(item).to_item() == item
+
+
+def test_fields_under_a_path_alias_need_a_model_that_takes_fields_by_name() -> None:
+    class Nested(dynamoxy.PydanticModel, table="path-searches"):
+        search_id: Annotated[str, dynamoxy.PartitionKey()]
+        title: str = pydantic.Field(default="", validation_alias=pydantic.AliasPath("names", 0))
+
+    with pytest.raises(TypeError, match=r"Nested\.title: its validation alias is a path .* populate_by_name=True"):
+        schema_of(Nested)
+    with pytest.raises(TypeError, match=r"Nested\.title: its validation alias is a path"):
+        Nested.model_validate({"search_id": "s1", "names": ["x"]}).__replace__(title="y")
 
 
 def test_plain_pydantic_models_nest_in_native_models() -> None:
