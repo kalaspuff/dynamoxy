@@ -711,6 +711,12 @@ class Order(Model, table="app", entity="Order"):
   raises `TypeError` for an `Admin` instance and `ItemDecodeError` when it reads an `Admin` item.
   Document fields refuse instances of subclasses of their document class.
 - `client.create_tables(Customer, Order)` creates the shared table once, with every index.
+- Existing layouts without `_type`: `entity=dynamoxy.SortKeyPrefix("round#")` (the model's items
+  are those whose sort key starts with it: queries add `begins_with`, scans filter, writes and keys
+  without the prefix raise `ValueError`) or `entity=dynamoxy.FieldValue("record_type", "plan")`
+  (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
+  index key, declared `field(template="plan")`). Collections, `from_item()` and
+  `streams.changes()` tell items apart the same way.
 
 ## 10. Tables
 

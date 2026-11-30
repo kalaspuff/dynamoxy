@@ -424,3 +424,27 @@ async def test_repository_from_item_binds_the_instance() -> None:
             users.from_item(guard_of("ada@example.com"))
         with pytest.raises(dynamoxy.ItemDecodeError, match=r"read it with client.model\(Order\).from_item\(\)"):
             client.model(Customer).from_item(order_item())
+
+
+def test_entities_by_sort_key_prefix_or_field_value_are_dispatched() -> None:
+    from tests.integration.test_single_table import Header, Plan, Round
+
+    round_item = {"plan_id": "p1", "sk": "round#0001", "number": 1}
+    plan_item = {"plan_id": "p1", "sk": "plan#0001", "record_type": "plan", "title": "First"}
+    other = {"plan_id": "p1", "sk": "note#1"}  # an entity of the layout that no model was given for
+    event = {
+        "Records": [
+            record("INSERT", {"plan_id": "p1", "sk": item["sk"]}, new=item, table="plans", sequence=str(index))
+            for index, item in enumerate((round_item, plan_item, other))
+        ]
+    }
+    changes = list(dynamoxy.streams.changes(event, Round, Plan, Header))
+    assert [type(change.new).__name__ for change in changes] == ["Round", "Plan"], "the note has no model"
+    keys_only = {
+        "Records": [
+            record("REMOVE", {"plan_id": "p1", "sk": sk}, table="plans", view="KEYS_ONLY", sequence=sk)
+            for sk in ("round#0002", "plan#0002")
+        ]
+    }
+    removed = list(dynamoxy.streams.changes(keys_only, Round, Plan))
+    assert [change.model for change in removed] == [Round, Plan], "keys alone: the sort key prefix decides"

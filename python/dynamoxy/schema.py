@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FieldSpec",
+    "FieldValue",
     "GlobalIndex",
     "IndexSpec",
     "KeyTemplate",
@@ -62,6 +63,7 @@ __all__ = [
     "ModelSchema",
     "ModelState",
     "Projection",
+    "SortKeyPrefix",
     "Throughput",
     "bound_repository",
     "schema_of",
@@ -692,6 +694,52 @@ class ModelAdapter(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class SortKeyPrefix:
+    """``entity=SortKeyPrefix("round#")``: the model's items are those whose sort key starts with ``prefix``.
+
+    For single-table layouts that tell their rows apart by the sort key (``round#0001``,
+    ``message#...``) and store no type attribute: reads of the model select its items with
+    ``begins_with`` (a key condition of queries, a filter of scans), writes and keys refuse sort
+    keys without the prefix, and collections and ``dynamoxy.streams.changes()`` decode each item
+    into the model whose prefix it starts with. The sort key must be stored as text.
+
+    Attributes:
+        prefix: The start of every sort key of the model's items.
+    """
+
+    prefix: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.prefix, str) or not self.prefix:
+            raise ValueError(f"SortKeyPrefix needs a non-empty prefix, got {self.prefix!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class FieldValue:
+    """``entity=FieldValue("record_type", "plan")``: the model's items are those whose ``attribute`` holds ``value``.
+
+    For single-table layouts that tell their rows apart by an attribute of their own (often an
+    index key) rather than dynamoxy's ``_type``: like ``type_attribute=attribute, entity=value``,
+    reads filter on it and writes store it, but the attribute may be a field of the model (so an
+    index can be declared on it), which then holds the value: declare it
+    ``field(template="plan")``, a derived field that nothing can set to another value.
+
+    Attributes:
+        attribute: The attribute (DynamoDB name) that holds the entity's value.
+        value: The value of the model's items.
+    """
+
+    attribute: str
+    value: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.attribute, str) or not self.attribute:
+            raise ValueError(f"FieldValue needs an attribute name, got {self.attribute!r}")
+        if not isinstance(self.value, str) or not self.value:
+            raise ValueError(f"FieldValue needs a non-empty value (text), got {self.value!r}")
+
+
 @dataclass(eq=False)
 class ModelOptions:
     """Class keyword options (``class User(Model, table="users", entity="User")``)."""
@@ -702,6 +750,10 @@ class ModelOptions:
     abstract: bool = False
     datetime_format: DateTimeFormat = "iso"
     write_ids: bool = True
+    #: ``entity=SortKeyPrefix(...)``: the prefix of the sort keys of the model's items.
+    sort_key_prefix: str | None = None
+    #: ``entity=FieldValue(...)``: the type attribute may be a field of the model.
+    entity_field: bool = False
 
     def __post_init__(self) -> None:
         _check_datetime_format(self.datetime_format, "datetime_format")
@@ -725,6 +777,81 @@ def register_entity(table: str | None, entity: str | None, model: type) -> None:
     if table is None or entity is None:
         return
     _REGISTRY[(table, entity)] = model
+
+
+def resolve_options(
+    model: type,
+    inherited: ModelOptions,
+    *,
+    table: str | None,
+    entity: str | SortKeyPrefix | FieldValue | None,
+    type_attribute: Any,
+    abstract: bool,
+    datetime_format: DateTimeFormat | None,
+    write_ids: bool | None,
+) -> ModelOptions:
+    """The options of a model class from its class keywords and its base's (``type_attribute`` ``MISSING``: not given).
+
+    Raises:
+        TypeError: ``entity=SortKeyPrefix(...)`` or ``FieldValue(...)`` with ``type_attribute=``.
+    """
+    resolved_table = table if table is not None else (inherited.table if not abstract else None)
+    sort_key_prefix: str | None = None
+    entity_field = False
+    if isinstance(entity, (SortKeyPrefix, FieldValue)):
+        if type_attribute is not MISSING:
+            raise TypeError(
+                f"{model.__name__}: entity={entity!r} tells the model's items apart by itself: leave out "
+                "type_attribute="
+            )
+        if isinstance(entity, SortKeyPrefix):
+            sort_key_prefix, entity, type_attribute = entity.prefix, None, None
+        else:
+            entity_field, type_attribute, entity = True, entity.attribute, entity.value
+    resolved_type_attribute = inherited.type_attribute if type_attribute is MISSING else type_attribute
+    if resolved_type_attribute is None and entity is not None:
+        resolved_type_attribute = "_type"
+    return ModelOptions(
+        table=resolved_table,
+        entity=entity if entity is not None else (model.__name__ if resolved_type_attribute else None),
+        type_attribute=resolved_type_attribute,
+        abstract=abstract or resolved_table is None,
+        datetime_format=inherited.datetime_format if datetime_format is None else datetime_format,
+        write_ids=inherited.write_ids if write_ids is None else write_ids,
+        sort_key_prefix=sort_key_prefix,
+        entity_field=entity_field,
+    )
+
+
+def register_model(options: ModelOptions, model: type) -> None:
+    """Registers a model class that is stored in a table under its entity name or sort key prefix."""
+    if options.abstract:
+        return
+    register_entity(options.table, options.entity, model)
+    register_prefix(options.table, options.sort_key_prefix, model)
+
+
+_PREFIXES: dict[tuple[str, str], type] = {}
+
+
+def register_prefix(table: str | None, prefix: str | None, model: type) -> None:
+    """Registers a model of ``entity=SortKeyPrefix(prefix)`` under its table."""
+    if table is None or prefix is None:
+        return
+    _PREFIXES[(table, prefix)] = model
+
+
+def prefixed_models(table: str) -> dict[str, type]:
+    """Models of ``entity=SortKeyPrefix(...)`` registered for a (logical) table, by prefix."""
+    return {prefix: model for (name, prefix), model in _PREFIXES.items() if name == table}
+
+
+def model_of_prefix(prefixes: Mapping[str, type], value: Any) -> type | None:
+    """The model whose prefix starts the sort key ``value`` (the longest one), or ``None``."""
+    if not isinstance(value, str):
+        return None
+    best = max((prefix for prefix in prefixes if value.startswith(prefix)), key=len, default=None)
+    return prefixes[best] if best is not None else None
 
 
 class ModelSchema:
@@ -756,11 +883,15 @@ class ModelSchema:
         self.table = options.table
         self.entity = options.entity
         self.type_attribute = options.type_attribute
+        self.sort_key_prefix = options.sort_key_prefix
         if self.type_attribute is not None and self.type_attribute in self.attributes:
-            raise TypeError(
-                f"{model.__name__}: the type attribute {self.type_attribute!r} clashes with a field; "
-                "choose another type_attribute="
-            )
+            if not options.entity_field:
+                raise TypeError(
+                    f"{model.__name__}: the type attribute {self.type_attribute!r} clashes with a field; "
+                    "choose another type_attribute=, or declare the entity with "
+                    f"entity=dynamoxy.FieldValue({self.type_attribute!r}, {self.entity!r})"
+                )
+            self._check_entity_field(self.attributes[self.type_attribute])
         partitions = [spec for spec in fields if spec.role == "partition"]
         sorts = [spec for spec in fields if spec.role == "sort"]
         self.is_table = self.table is not None and not options.abstract
@@ -801,6 +932,11 @@ class ModelSchema:
                         raise TypeError(
                             f"{model.__name__}.{spec.name}: templates cannot refer to derived fields ({name})"
                         )
+        if self.sort_key_prefix is not None and (self.sort_key is None or self.sort_key.codec.key_type() != "S"):
+            raise TypeError(
+                f"{model.__name__}: entity=SortKeyPrefix({self.sort_key_prefix!r}) tells items apart by their sort "
+                "key, which the model needs, stored as text"
+            )
         self.unique_fields = [spec for spec in fields if spec.unique]
         for spec in self.unique_fields:
             if spec.role is not None:
@@ -911,6 +1047,39 @@ class ModelSchema:
         if path is None:
             path = self._paths[attribute] = Path(attribute)
         return path
+
+    def _check_entity_field(self, spec: FieldSpec) -> None:
+        """Refuses a field named by ``entity=FieldValue(...)`` that could hold another value than the entity's.
+
+        Raises:
+            TypeError: The field is not a constant template of the value.
+        """
+        name, value = self.model.__name__, self.entity
+        constant = spec.template is not None and spec.template.is_constant and spec.template.template == value
+        if not constant:
+            # A field that an application could set (a default) could hold another entity's value,
+            # which updates would store: only a constant template, derived and never set, holds it.
+            raise TypeError(
+                f"{name}.{spec.name} holds the entity's value {value!r} (entity=FieldValue(...)): declare it "
+                f"field(template={value!r}), which every write stores and nothing can change"
+            )
+
+    def check_prefix(self, key: Mapping[str, Any]) -> None:
+        """Refuses a key (or an item) whose sort key does not start with ``entity=SortKeyPrefix(...)``'s prefix.
+
+        Raises:
+            ValueError: The sort key does not start with the prefix (the message names the
+                prefix, not the value).
+        """
+        prefix = self.sort_key_prefix
+        if prefix is None or self.sort_key is None:
+            return
+        value = key.get(self.sort_key.attribute)
+        if not isinstance(value, str) or not value.startswith(prefix):
+            raise ValueError(
+                f"{self.model.__name__}.{self.sort_key.name}: the sort key of a {self.model.__name__} starts with "
+                f"{prefix!r} (entity=SortKeyPrefix(...)); another one would address another entity's item"
+            )
 
     def _single(self, fields: list[FieldSpec], auto: AutoField) -> FieldSpec | None:
         matching = [spec for spec in fields if spec.auto == auto]
@@ -1079,10 +1248,38 @@ class ModelSchema:
                     model=self.model,
                     key=self.key_values(item),
                 )
+        prefix = self.sort_key_prefix
+        if prefix is not None and self.sort_key is not None:
+            value = item.get(self.sort_key.attribute)
+            if isinstance(value, str) and not value.startswith(prefix):
+                other = model_of_prefix(prefixed_models(self.table or ""), value)
+                stores = (
+                    f"it stores another model, {other.__name__} (its sort key does not start with {prefix!r}): read "
+                    "it with " + read_with.format(model=other.__name__)
+                    if other is not None
+                    else f"its sort key does not start with {prefix!r}, the prefix of {name}'s items"
+                )
+                raise ItemDecodeError(
+                    f"cannot decode {name} from a stored item (see .key): {stores}",
+                    model=self.model,
+                    key=self.key_values(item),
+                )
         if self.type_attribute is None:
             return
         stored = item.get(self.type_attribute)
-        if stored is None or stored == self.entity or not isinstance(stored, str):
+        if stored is None and self.sort_key is not None:
+            # No type attribute: an item that another model's sort key prefix claims is that model's.
+            other = model_of_prefix(prefixed_models(self.table or ""), item.get(self.sort_key.attribute))
+            if other is not None and other is not self.model:
+                raise ItemDecodeError(
+                    f"cannot decode {name} from a stored item (see .key): it stores another model, "
+                    f"{other.__name__} (it has no {self.type_attribute!r} attribute, and its sort key starts with "
+                    f"{schema_of(other).sort_key_prefix!r}): read it with " + read_with.format(model=other.__name__),
+                    model=self.model,
+                    key=self.key_values(item),
+                )
+            return
+        if stored == self.entity or not isinstance(stored, str):
             return
         other = models_for_table(self.table or "").get(stored)
         if other is None:
@@ -1282,6 +1479,7 @@ class ModelSchema:
             encoded = spec.codec.encode(value)
             if encoded is not None:
                 key[spec.attribute] = encoded
+        self.check_prefix(key)
         return key
 
     def _checked_key(self, spec: FieldSpec, value: Any) -> Any:
@@ -1344,10 +1542,12 @@ class ModelSchema:
         if not kwargs and len(args) == len(self._key_specs):
             # Only positional values (the common case): each key field takes the next one.
             checked = self._checked_key
-            return {
+            key = {
                 spec.attribute: spec.codec.encode(checked(spec, value))
                 for spec, value in zip(self._key_specs, args, strict=True)
             }
+            self.check_prefix(key)
+            return key
         positional = list(args)
         remaining = dict(kwargs)
         used: set[str] = set()
@@ -1357,6 +1557,7 @@ class ModelSchema:
             extra = [f"{len(positional)} more positional value(s)"] if positional else []
             extra += [f"{name}=" for name in unexpected]
             raise ValueError(f"{self.model.__name__}: unexpected key arguments {', '.join(extra)}")
+        self.check_prefix(key)
         return key
 
     def index_key(self, index: IndexSpec, kwargs: Mapping[str, Any]) -> tuple[Any, dict[str, Any]]:

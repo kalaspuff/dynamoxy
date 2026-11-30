@@ -144,7 +144,16 @@ from dynamoxy.results import (
     TableDescription,
     TimeToLive,
 )
-from dynamoxy.schema import GlobalIndex, KeyTemplate, LocalIndex, Projection, Throughput, schema_of
+from dynamoxy.schema import (
+    FieldValue,
+    GlobalIndex,
+    KeyTemplate,
+    LocalIndex,
+    Projection,
+    SortKeyPrefix,
+    Throughput,
+    schema_of,
+)
 from dynamoxy.table import Billing, IndexDefinition, Table, TableDefinition
 from dynamoxy.telemetry import Collector, Telemetry, collect
 from dynamoxy.transactions import Get, Transaction
@@ -186,6 +195,7 @@ __all__ = [
     "F",
     "FieldError",
     "FieldPath",
+    "FieldValue",
     "Get",
     "GlobalIndex",
     "HookContext",
@@ -226,6 +236,7 @@ __all__ = [
     "ServiceError",
     "ShutdownError",
     "SortKey",
+    "SortKeyPrefix",
     "StreamRecordError",
     "Table",
     "TableDefinition",

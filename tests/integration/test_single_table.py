@@ -9,6 +9,7 @@ import pytest
 
 import dynamoxy
 from dynamoxy import Attr, GlobalIndex, IndexDefinition, Model, Projection, field, partition_key, sort_key
+from dynamoxy.schema import schema_of
 from tests.helpers import record_consistent_reads
 from tests.models import Customer, LineItem, Order, OrderStatus
 
@@ -545,3 +546,104 @@ async def test_documents_refuse_instances_of_subclasses(client: dynamoxy.Client)
     with pytest.raises(dynamoxy.ValidationError, match="expected Place, got PostalPlace"):
         await members.update(member, Member.place.set(PostalPlace(city="Lund", postcode="22100")))
     assert (await members.get_or_raise("m")).place == Place(city="Lund")
+
+
+class Round(Model, table="plans", entity=dynamoxy.SortKeyPrefix("round#")):
+    """Rows of an existing layout told apart by their sort key (no type attribute)."""
+
+    plan_id: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    number: Attr[int] = field(default=0)
+
+
+class Plan(Model, table="plans", entity=dynamoxy.FieldValue("record_type", "plan")):
+    """Rows told apart by an attribute of their own, which an index is keyed on."""
+
+    plan_id: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    record_type: Attr[str] = field(template="plan")
+    title: Attr[str] = field(default="")
+
+    by_type = GlobalIndex("by-type", partition_key=record_type, sort_key=sk)
+
+
+class Header(Model, table="plans", entity=dynamoxy.FieldValue("record_type", "header")):
+    plan_id: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    record_type: Attr[str] = field(template="header")
+    owner: Attr[str] = field(default="")
+
+    by_type = GlobalIndex("by-type", partition_key=record_type, sort_key=sk)
+
+
+async def test_entities_of_existing_layouts_by_sort_key_prefix_or_field_value(client: dynamoxy.Client) -> None:
+    await client.create_tables(Round, Plan, Header)
+    raw = client.table("plans")
+    for item in (
+        {"plan_id": "p1", "sk": "round#0001", "number": 1},
+        {"plan_id": "p1", "sk": "round#0002", "number": 2},
+        {"plan_id": "p1", "sk": "plan#0001", "record_type": "plan", "title": "First"},
+        {"plan_id": "p1", "sk": "header", "record_type": "header", "owner": "ada"},
+        {"plan_id": "p2", "sk": "round#0001", "number": 7},
+    ):
+        await raw.put(item)  # as the application stored them, without dynamoxy's _type
+    rounds = await Round.query(client, plan_id="p1").all()
+    assert [round_.number for round_ in rounds] == [1, 2], "a key condition on the prefix"
+    assert sorted(round_.number for round_ in await Round.scan(client).all()) == [1, 2, 7]
+    assert [plan.title for plan in await Plan.query(client, plan_id="p1").all()] == ["First"]
+    by_type = await Plan.query(client, index=Plan.by_type, record_type="plan").all()
+    assert [plan.title for plan in by_type] == ["First"], "no filter on the index key: DynamoDB refuses one"
+    assert [header.owner for header in await Header.scan(client).all()] == ["ada"]
+    mixed = await client.collection(Round, Plan, Header).query(plan_id="p1").all()
+    assert sorted(type(item).__name__ for item in mixed) == ["Header", "Plan", "Round", "Round"]
+    later = await Round.query(client, plan_id="p1").where(Round.sk >= "plan#").all()
+    assert [round_.number for round_ in later] == [1, 2], "where() replaces the prefix: checked on the client"
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"its sort key does not start with 'round#'"):
+        Round.from_item({"plan_id": "p1", "sk": "plan#0001", "record_type": "plan"})
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"it stores another model, Round"):
+        Plan.from_item({"plan_id": "p1", "sk": "round#0001", "number": 1})
+    # Writes and keys keep to the prefix; a field value is stored by every write.
+    with pytest.raises(ValueError, match=r"the sort key of a Round starts with 'round#'"):
+        await Round.create(client, plan_id="p1", sk="plan#0002")
+    with pytest.raises(ValueError, match=r"the sort key of a Round starts with 'round#'"):
+        await client.model(Round).update(Round.key("p1", "header"), Round.number.set(3))
+    created = await Plan.create(client, plan_id="p3", sk="plan#0001", title="Third")
+    stored = await raw.get({"plan_id": "p3", "sk": "plan#0001"})
+    assert stored is not None
+    assert (created.record_type, stored["record_type"], "_type" in stored) == ("plan", "plan", False)
+    await client.model(Round).update(Round.key("p1", "round#0002"), Round.number.set(20))
+    assert (await Round.get(client, "p1", "round#0002")).number == 20  # type: ignore[union-attr]
+    # A sort key value of a query, as values or as stored, keeps to the prefix too.
+    with pytest.raises(ValueError, match=r"the sort key of a Round starts with 'round#'"):
+        Round.query(client, plan_id="p1", sk="plan#0001")
+    with pytest.raises(ValueError, match=r"the sort key of a Round starts with 'round#'"):
+        Round.query(client, key={"plan_id": "p1", "sk": "plan#0001"})
+    # Upserts write a field value once, as the field.
+    upserted = await client.model(Plan).update(Plan.key("p4", "plan#0001"), Plan.title.set("Fourth"), upsert=True)
+    assert upserted.record_type == "plan"
+    assert (await raw.get({"plan_id": "p4", "sk": "plan#0001"}) or {})["record_type"] == "plan"
+    with pytest.raises(ValueError, match=r"is a key or derived attribute and cannot be updated"):
+        await client.model(Plan).update(upserted, Plan.record_type.set("header"))
+
+
+def test_entities_by_sort_key_prefix_or_field_value_are_declared_correctly() -> None:
+    class Flat(Model, table="flat", entity=dynamoxy.SortKeyPrefix("x#")):
+        flat_id: Attr[str] = partition_key()
+
+    with pytest.raises(TypeError, match=r"tells items apart by their sort key, which the model needs"):
+        schema_of(Flat)
+
+    class Loose(Model, table="loose", entity=dynamoxy.FieldValue("record_type", "plan")):
+        loose_id: Attr[str] = partition_key()
+        record_type: Attr[str] = field(default="plan")  # an update could set another entity's value
+
+    with pytest.raises(TypeError, match=r"holds the entity's value 'plan'.*field\(template='plan'\)"):
+        schema_of(Loose)
+    with pytest.raises(TypeError, match=r"leave out type_attribute="):
+
+        class Both(Model, table="both", entity=dynamoxy.SortKeyPrefix("x#"), type_attribute="kind"):
+            both_id: Attr[str] = partition_key()
+            sk: Attr[str] = sort_key()
+
+    with pytest.raises(ValueError, match="non-empty prefix"):
+        dynamoxy.SortKeyPrefix("")

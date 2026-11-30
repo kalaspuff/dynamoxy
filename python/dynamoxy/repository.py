@@ -339,7 +339,7 @@ class Repository[M]:
 
     def _load(self, item: dict[str, Any]) -> M:
         schema = self.schema
-        if schema.type_attribute is not None:
+        if schema.type_attribute is not None or schema.sort_key_prefix is not None:
             self._check_entity(item)
         # Items come straight from responses: the instance's stored copy is the item itself.
         instance = schema._decode(item, item, self)
@@ -434,6 +434,7 @@ class Repository[M]:
             if target.keys() == schema._key_attribute_set and all(
                 _is_stored_key_value(spec, target[spec.attribute]) for spec in schema._key_specs
             ):
+                schema.check_prefix(target)
                 return dict(target)
             # Field values (a UUID, a datetime, ... where the attribute has the field's name).
             return schema.key_from((), target)
@@ -644,6 +645,18 @@ class Repository[M]:
             raise ValueError(
                 f"{self.model_class.__name__}.query(): unexpected arguments {', '.join(sorted(remaining))}"
             )
+        prefix = self.schema.sort_key_prefix
+        table_sort = self.schema.sort_key
+        reads_table_sort = (
+            sort_spec is not None and table_sort is not None and sort_spec.attribute == table_sort.attribute
+        )
+        if prefix is not None and not explicit and reads_table_sort:
+            # The model's items in the partition (entity=SortKeyPrefix): a template's longer prefix
+            # selects them already.
+            assert sort_spec is not None
+            template = sort_spec.template
+            if template is None or not template.prefix.startswith(prefix):
+                automatic = F(sort_spec.attribute).begins_with(prefix)
         return Query(
             self.client,
             self.table_name,
@@ -687,6 +700,9 @@ class Repository[M]:
                     f"{model}.query(key=...): {name!r} must hold its stored value ({field.codec.key_type()}), not "
                     f"{type(value).__name__}: give field values as keyword arguments instead"
                 )
+        table_sort = self.schema.sort_key
+        if table_sort is not None and table_sort.attribute in key:
+            self.schema.check_prefix(key)  # another entity's item otherwise
         return dict(key)
 
     def _index(self, index: str | GlobalIndex | LocalIndex | None) -> IndexSpec | None:
@@ -726,6 +742,9 @@ class Repository[M]:
             fields and all(name in arguments for name in fields) and any(name in remaining for name in fields)
         ):
             value, unused = self._partition_value(spec, arguments)
+            table_sort = self.schema.sort_key
+            if table_sort is not None and spec.attribute == table_sort.attribute:
+                self.schema.check_prefix({spec.attribute: value})  # another entity's item otherwise
             return F(spec.attribute) == value, False, {name: remaining[name] for name in remaining if name in unused}
         if template is not None and template.prefix and not template.is_constant:
             return F(spec.attribute).begins_with(template.prefix), True, remaining
@@ -842,6 +861,7 @@ class Repository[M]:
             values.update(derived)
             changes.update(derived)
         item = schema._encode_rendered(values)
+        schema.check_prefix(item)
         if mode != "create":
             stored = self._stored(instance)
             if stored is not None:
@@ -1482,8 +1502,13 @@ class Repository[M]:
         model = self.model_class.__name__
         actions: list[UpdateAction] = []
         values: dict[str, Any] = {}
-        if schema.type_attribute is not None and schema.entity is not None:
-            # Only where the item has none: an existing item of another model keeps its type.
+        if (
+            schema.type_attribute is not None
+            and schema.entity is not None
+            and schema.type_attribute not in schema.attributes
+        ):
+            # Only where the item has none: an existing item of another model keeps its type. A type
+            # attribute that is a field (entity=FieldValue) is written as that field is.
             actions.append(schema._path(schema.type_attribute).set_if_not_exists(schema.entity))
         loaded = instance is not None and (state := schema.state(instance)) is not None and state.loaded
         missing: list[str] = []
@@ -2297,14 +2322,32 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
         # Entries of such an index are not complete items: instances decoded from them would hold
         # defaults instead of the stored values (and writing them would store the defaults).
         options["partial" if spec.kind == "global" else "select_all"] = True
+    # The key attributes a query's key condition reads, which DynamoDB refuses in its filter.
+    query_keys = (
+        ({spec.partition_key.attribute, *([spec.sort_key.attribute] if spec.sort_key else ())})
+        if spec is not None
+        else set(schema._key_attributes)
+    )
     type_attribute, entity = schema.type_attribute, schema.entity
+    prefix, table_sort = schema.sort_key_prefix, schema.sort_key
     if type_attribute is not None and entity is not None:
         path = schema._path(type_attribute)
-        if spec is None or projects_attribute(schema, spec, type_attribute):
+        if query and type_attribute in query_keys:
+            # An index keyed on the type attribute (entity=FieldValue): checked on the client.
+            options["checks"] = (functools.partial(_has_entity, type_attribute, entity),)
+        elif spec is None or projects_attribute(schema, spec, type_attribute):
             options["auto_filter"] = path == entity
         else:
             options["auto_filter"] = path.not_exists() | (path == entity)
             options["checks"] = (functools.partial(_has_entity, type_attribute, entity),)
+    elif prefix is not None and table_sort is not None:
+        # entity=SortKeyPrefix: a key condition selects the model's items where the query reads the
+        # table's sort key as its own (see query()); elsewhere a filter, or a check on the client
+        # where the query's key condition reads the attribute.
+        if not query or table_sort.attribute not in query_keys:
+            options["auto_filter"] = schema._path(table_sort.attribute).begins_with(prefix)
+        elif spec is not None and (spec.sort_key is None or spec.sort_key.attribute != table_sort.attribute):
+            options["checks"] = (functools.partial(_has_prefix, table_sort.attribute, prefix),)
     elif schema.unique_fields and schema.partition_key is not None:
         partition = schema.partition_key.attribute
         target_keys = (
@@ -2322,6 +2365,9 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
             options["where_checks"] = (functools.partial(_has_value, sort.attribute, template.template),)  # type: ignore[union-attr]
         else:
             options["where_checks"] = (functools.partial(_has_prefix, sort.attribute, template.prefix),)  # type: ignore[union-attr]
+    elif prefix is not None and sort is not None and table_sort is not None and sort.attribute == table_sort.attribute:
+        # where() replaces the condition on the prefix: the items are checked on the client.
+        options["where_checks"] = (functools.partial(_has_prefix, sort.attribute, prefix),)
     if spec is not None and spec.projection.type != "ALL":
         held = set(names)
         held.update(
