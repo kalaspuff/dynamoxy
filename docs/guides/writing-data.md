@@ -191,9 +191,11 @@ created item must be a complete model item, so dynamoxy:
 - gives every field the actions leave alone its value with `if_not_exists`: the field's default
   for key targets, the instance's value for instance targets (existing items keep theirs). A
   default factory that takes the values of other fields gets the key and the values the
-  actions set; one that reads anything else (or fails) is left to the item's reads, which compute
-  it from what the item stores, and derived attributes built from its field are left out until a
-  write that knows its value (`save()`, or set the values it reads in the actions);
+  actions set; one that reads anything else is left to the item's reads, which compute it from
+  what the item stores, and derived attributes built from its field are left out until a write
+  that knows its value (`save()`, or set the values it reads in the actions). One that fails on
+  the values the upsert knows raises before any I/O, as the constructor would (its reads would
+  fail too);
   `X | None` and set fields of key targets get no default: they store `None` and empty sets as
   no attribute, which `if_not_exists` cannot tell from a new item, so it would replace an
   existing item's. A created item reads `None` or an empty set there unless the actions set it
