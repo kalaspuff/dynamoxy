@@ -728,6 +728,20 @@ async def test_copies_share_the_binding_and_pickles_drop_it(players: dynamoxy.Re
         await player.copy(player_id="p2").save()  # copy() makes a new, unsaved instance
 
 
+async def test_replaced_instances_save_the_item_they_mirror(players: dynamoxy.Repository[Player]) -> None:
+    # Code written for frozen dataclasses saves the result of replace(): it is the stored item.
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    renamed = player.__replace__(name="Ada L.", score=3)
+    await renamed.save()
+    stored = await players.get_or_raise("p1")
+    assert (stored.name, stored.score, stored.rank) == ("Ada L.", 3, "SCORE#00000003")
+    assert stored.version == renamed.version != player.version
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await player.__replace__(name="Stale").save()  # the original's version is not the stored one
+    bumped = await renamed.__replace__(name="Ada Lovelace").increment(Player.score)  # bound, and current
+    assert (bumped.score, bumped.name) == (4, "Ada L."), "an update writes its actions only, and refreshes"
+
+
 async def test_lifecycle_hooks_run_around_instance_methods(client: dynamoxy.Client) -> None:
     calls: list[str] = []
 

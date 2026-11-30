@@ -53,6 +53,72 @@ def test_mutable_defaults_of_decoded_items_are_copies() -> None:
     assert (Mailbox(mailbox_id="c").address.city, Mailbox(mailbox_id="c").folders) == ("Oslo", ["inbox"])
 
 
+def test_replace_validates_changes_and_keeps_the_stored_item() -> None:
+    stored = Mailbox.from_item({"mailbox_id": "m", "folders": ["inbox", "work"]})
+    changed = stored.__replace__(folders=["archive"])
+    assert (changed.folders, stored.folders) == (["archive"], ["inbox", "work"])
+    assert changed.is_loaded, "a duplicate of a loaded instance, like copy.copy() and model_copy()"
+    assert changed.__dict__["__dynamoxy_state__"] is not stored.__dict__["__dynamoxy_state__"]
+    with pytest.raises(pydantic.ValidationError):
+        stored.__replace__(folders="not a list")  # pydantic's own __replace__ validates nothing
+    with pytest.raises(TypeError, match=r"copy\.replace\(\) of a Mailbox got unexpected field\(s\) 'nope'"):
+        stored.__replace__(nope=1)
+    profile = Profile(user_id="u1", email="ada@example.com")
+    with pytest.raises(TypeError, match=r"status_key is derived from 'EMAIL#\{email\}'"):
+        profile.__replace__(status_key="x")
+
+
+class Booking(dynamoxy.PydanticModel, table="bookings"):
+    booking_id: Annotated[str, dynamoxy.PartitionKey()]
+    start: int = 0
+    end: int = 0
+    label: str = pydantic.Field(default="", alias="name")  # taken by its alias only
+    _seen: int = pydantic.PrivateAttr(default=0)
+
+    @pydantic.model_validator(mode="after")
+    def ordered(self) -> Booking:
+        if self.start > self.end:
+            raise ValueError("start after end")
+        return self
+
+
+def test_replace_validates_the_changed_instance_once() -> None:
+    stored = Booking.from_item({"booking_id": "b", "start": 1, "end": 5})
+    stored._seen = 3
+    moved = stored.__replace__(start=10, end=20, label="x")
+    assert (moved.start, moved.end, moved.label, moved._seen) == (10, 20, "x", 3), "private attributes are kept"
+    assert (stored.start, stored.end) == (1, 5)
+    assert moved.is_loaded
+    with pytest.raises(pydantic.ValidationError, match="start after end"):
+        stored.__replace__(start=10)
+    with pytest.raises(pydantic.ValidationError) as caught:
+        stored.__replace__(start="x", end="y")
+    assert [problem["loc"] for problem in caught.value.errors()] == [("start",), ("end",)], "every invalid value"
+
+
+def test_replace_gives_pydantic_each_field_under_the_key_it_reads() -> None:
+    class ByName(dynamoxy.PydanticModel, table="replace-by-name"):
+        model_config = pydantic.ConfigDict(populate_by_name=True)  # aliases and names alike
+
+        item_id: Annotated[str, dynamoxy.PartitionKey()]
+        search_query: str = pydantic.Field(default="", alias="query")
+
+    class Choices(dynamoxy.PydanticModel, table="replace-choices"):
+        item_id: Annotated[str, dynamoxy.PartitionKey()]
+        title: str = pydantic.Field(default="", validation_alias=pydantic.AliasChoices("name", "label"))
+
+    class Nested(dynamoxy.PydanticModel, table="replace-nested"):
+        item_id: Annotated[str, dynamoxy.PartitionKey()]
+        title: str = pydantic.Field(default="", validation_alias=pydantic.AliasPath("names", 0))
+
+    by_name = ByName(item_id="a", query="x").__replace__(search_query="y")
+    assert (by_name.item_id, by_name.search_query) == ("a", "y")
+    choices = Choices.model_validate({"item_id": "a", "label": "x"}).__replace__(title="y")
+    assert (choices.item_id, choices.title) == ("a", "y")
+    with pytest.raises(TypeError, match=r"Nested\.title: its validation alias is a path"):
+        Nested.model_validate({"item_id": "a", "names": ["x"]}).__replace__(title="y")
+
+
 class Preferences(pydantic.BaseModel):
     theme: str | None = "light"
 
