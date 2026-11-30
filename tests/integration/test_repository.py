@@ -502,9 +502,11 @@ async def test_filtered_limits_evaluate_and_decode_what_they_return(client: dyna
 
 async def test_parallel_scans_of_tables_by_name_need_no_key_names(client: dynamoxy.Client) -> None:
     # A segment stops at the limit without a cursor to continue from: nothing looks up the table's
-    # key attributes (DescribeTable) for a scan of a table by name.
+    # key attributes (DescribeTable) for a scan of a table by name. One item in 20 matches, so pages
+    # come back short and later requests ask for more than the limit leaves: such a page is cut.
     await client.create_tables(Logged)
-    await client.model(Logged).batch_put([Logged(stream="s", seq=i, kind="x") for i in range(50)])
+    items = [Logged(stream=f"s{i % 40}", seq=i, kind="x" if i % 20 == 0 else "y") for i in range(400)]
+    await client.model(Logged).batch_put(items)
     operations: list[str] = []
 
     async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
@@ -513,8 +515,8 @@ async def test_parallel_scans_of_tables_by_name_need_no_key_names(client: dynamo
 
     client.use(record)
     table = client.table("logged")
-    rows = await table.scan().segments(4).filter(F("kind") == "x").limit(5).all()
-    assert len(rows) == 5
+    rows = await table.scan().segments(4).filter(F("kind") == "x").limit(3).all()
+    assert len(rows) == 3
     assert set(operations) == {"Scan"}, operations
 
 
