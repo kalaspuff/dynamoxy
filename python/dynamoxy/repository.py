@@ -47,7 +47,7 @@ import types
 import typing
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
 
 from dynamoxy import _core
 from dynamoxy._utils import MISSING, stored_identity
@@ -1248,8 +1248,23 @@ class Repository[M]:
                 parts.extend(_unchanged_conditions(rendered_from))
         if upsert:
             # Derived attributes the actions do not affect: rendered from what a created item holds,
-            # and only written when missing (existing items keep theirs).
-            created = {**completion, **literals}
+            # and only written when missing (existing items keep theirs). That includes the values
+            # of default factories the completion left to the reads: a created item reads them from
+            # its stored values, which these are.
+            keys = (
+                self._key_field_values(target)
+                if instance is None
+                else {
+                    spec.name: schema.adapter.get(instance, spec.name)
+                    for spec in schema.key_fields()
+                    if spec.template is None
+                }
+            )
+            created = {**keys, **completion, **literals}
+            for spec in schema.fields.values():
+                if spec.default_factory_takes_data and spec.name not in created:
+                    with contextlib.suppress(KeyError):
+                        created[spec.name] = spec.initial(created)
             for spec in schema.fields.values():
                 if spec.template is None or spec.role is not None or spec in derived_specs:
                     continue
@@ -1427,9 +1442,11 @@ class Repository[M]:
             elif spec.default_factory_takes_data:
                 # Only from values the upsert knows an item holds (the key and the values it sets),
                 # not from the defaults of other fields, which if_not_exists would keep for good on
-                # an existing item that stores others.
+                # an existing item that stores others. The other fields raise KeyError, also when
+                # the factory reads them with get() or tests them with `in`.
+                assert spec.default_factory is not None
                 try:
-                    value = spec.initial({**(known or {}), **provided})
+                    value = spec.default_factory(_KnownValues({**(known or {}), **provided}, schema.fields))
                 except KeyError:
                     # It reads a value the upsert does not know (a default, a value set by another
                     # action, or by nothing): the item reads it from its stored values instead.
@@ -2133,6 +2150,30 @@ class Repository[M]:
 #: application's own functions) may give another value for each read of the item.
 #: Compared by identity: a factory may be a callable object that cannot be hashed.
 _EMPTY_FACTORIES: tuple[Any, ...] = (list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal)
+
+
+class _KnownValues(dict[str, Any]):
+    """The values an upsert knows an item holds, for a default factory that takes values.
+
+    Reading another field of the model raises ``KeyError``, also with ``get()`` and ``in``: the
+    factory's value would not be the one the item's reads compute.
+    """
+
+    def __init__(self, values: Mapping[str, Any], fields: Mapping[str, Any]) -> None:
+        super().__init__(values)
+        self._unknown = frozenset(fields) - self.keys()
+
+    @override
+    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+        if key in self._unknown:
+            raise KeyError(key)
+        return super().get(key, default)
+
+    @override
+    def __contains__(self, key: object) -> bool:
+        if key in self._unknown:
+            raise KeyError(key)
+        return super().__contains__(key)
 
 
 def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> bool:

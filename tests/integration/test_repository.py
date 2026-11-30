@@ -1191,7 +1191,11 @@ class Item(Model, table="items-defaults"):
     kind: Attr[str] = field(default="basic")
     label: Attr[str] = field(default_factory=lambda values: f"{values['kind']}-{values['item_id']}")
     tag: Attr[str] = field(default_factory=lambda values: f"tag {values['item_id']}", max_length=8)
+    shade: Attr[str] = field(default_factory=lambda values: f"{values.get('kind', 'basic')} shade")
     count: Attr[int] = field(default=0)
+    gsi1pk: Attr[str] = field(template="LABEL#{label}")
+
+    by_label = GlobalIndex(partition_key=gsi1pk)
 
 
 async def test_upserts_compute_defaults_from_values_they_know(client: dynamoxy.Client) -> None:
@@ -1202,9 +1206,13 @@ async def test_upserts_compute_defaults_from_values_they_know(client: dynamoxy.C
     assert (await items.get_or_raise("a")).label == "premium-a"
     updated = await items.update(Item.key("a"), Item.count.add(1), upsert=True)
     assert updated.label == "premium-a", "not 'basic-a' from the default of kind, kept for good by if_not_exists"
+    assert updated.shade == "premium shade", "a factory that reads with get() is left to the reads too"
     stored = await items.table.get({"item_id": "a"})
     assert stored is not None
-    assert "label" not in stored
+    assert not {"label", "shade"} & stored.keys()
+    # A created item renders derived attributes from what it holds, the factories' values included.
+    await items.update(Item.key("c"), Item.count.add(1), upsert=True)
+    assert [item.item_id for item in await items.query(index=Item.by_label, gsi1pk="LABEL#basic-c").all()] == ["c"]
     made = await items.update(Item.key("b"), Item.kind.set("gold"), upsert=True)
     assert (made.label, made.tag) == ("gold-b", "tag b"), "from the values the upsert sets"
     with pytest.raises(dynamoxy.ValidationError, match=r"tag: must have at most 8"):
