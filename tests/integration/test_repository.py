@@ -1341,6 +1341,52 @@ async def test_stored_keys_reach_items_stored_before_a_validator(client: dynamox
     assert await client.table("members").get({"handle": "Bob"}) == legacy
 
 
+async def test_typed_reads_take_keys_as_stored(client: dynamoxy.Client) -> None:
+    await client.create_tables(Member)
+    members = client.model(Member)
+    legacy = {"handle": "Bob", "email": "Bob@Example.com", "team": "core"}  # before the validators lower-cased
+    await client.table("members").put(legacy)
+    await members.create(Member(handle="ada", email="ada@example.com"))
+    assert await members.get("Bob") is None, "values are normalized: get() looks up 'bob'"
+    found = await members.get({"handle": "Bob"})
+    assert found is not None
+    assert (found.handle, found.email) == ("Bob", "Bob@Example.com"), "a stored key is used as it is"
+    assert (await members.get_or_raise({"handle": "Bob"})).handle == "Bob"
+    assert await members.exists({"handle": "Bob"})
+    assert await members.get({"handle": "ADA"}) is None, "a stored key, as update() and delete() take it: not 'ada'"
+    by_email = await members.query(index=Member.by_email, key={"email": "Bob@Example.com"}).all()
+    assert [member.handle for member in by_email] == ["Bob"]
+    assert await members.query(index=Member.by_email, email="Bob@Example.com").all() == [], "normalized"
+    assert [member.handle for member in await members.query(key={"handle": "Bob"}).all()] == ["Bob"]
+    with_sort = await Member.query(client, index=Member.by_team, key={"team": "core", "handle": "Bob"}).all()
+    assert [member.handle for member in with_sort] == ["Bob"]
+    assert len(await members.query(index=Member.by_team, key={"team": "core"}).all()) == 2
+    with pytest.raises(
+        ValueError, match=r"query\(key=\.\.\.\) of index 'by_email' takes its key attributes as stored, 'email'"
+    ):
+        members.query(index=Member.by_email, key={"handle": "Bob"})
+    with pytest.raises(ValueError, match=r"'email' must hold its stored value \(S\), not int"):
+        members.query(index=Member.by_email, key={"email": 5})
+    with pytest.raises(ValueError, match="as field values or as stored"):
+        members.query(index=Member.by_email, key={"email": "x"}, email="x")
+
+
+class Keyed(Model, table="keyed"):
+    """A key attribute stored as ``key``, which reads may name as a keyword."""
+
+    keyed_id: Attr[str] = partition_key(attribute_name="key")
+    note: Attr[str] = field(default="")
+
+
+async def test_queries_take_a_key_attribute_stored_as_key(client: dynamoxy.Client) -> None:
+    await client.create_tables(Keyed)
+    keyed = client.model(Keyed)
+    await keyed.create(Keyed(keyed_id="k1"))
+    assert [item.keyed_id for item in await keyed.query(key="k1").all()] == ["k1"], "the attribute name"
+    assert [item.keyed_id for item in await keyed.query(key={"key": "k1"}).all()] == ["k1"], "a stored key"
+    assert [item.keyed_id for item in await keyed.query(keyed_id="k1").all()] == ["k1"]
+
+
 async def test_writes_by_key_validate_key_values(client: dynamoxy.Client) -> None:
     await client.create_tables(Member)
     members = client.model(Member)

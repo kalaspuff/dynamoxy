@@ -693,7 +693,8 @@ class _Persistence:
         """The item with this key, or ``None`` (``client.model(Model).get``).
 
         The key is given as for ``Repository.get``: positional partition (and sort) values, key
-        field names, or the fields their templates use. ``consistent=True`` reads with strong
+        field names, the fields their templates use, or one stored key (``{"user_id": "Ada"}``,
+        used as it is). ``consistent=True`` reads with strong
         consistency. The instance returned is bound to ``client.model(Model)``, so its
         ``save()``, ``update()``, ``delete()``, ... work.
 
@@ -717,9 +718,13 @@ class _Persistence:
         *,
         index: str | GlobalIndex | LocalIndex | None = None,
         consistent: bool = False,
+        key: Mapping[str, Any] | Any = None,  # also the value of a key attribute stored as "key"
         **key_values: Any,
     ) -> Query[Self]:
         """Items of one partition of the table or of an index (``client.model(Model).query``).
+
+        ``key_values`` give the partition (and sort) key as field values; ``key`` gives them as
+        stored, by attribute name, used as they are (see ``Repository.query``).
 
         It returns the immutable :class:`dynamoxy.Query` of ``Repository.query``, and reads
         nothing yet: refine it with ``where()``, ``filter()``, ``descending()``, ``limit()``, ...
@@ -736,7 +741,7 @@ class _Persistence:
             TypeError: ``client`` is not a ``dynamoxy.Client``, or the model is not stored in a
                 table.
         """
-        return _model_on(cls, client, "query").query(index=index, consistent=consistent, **key_values)
+        return _model_on(cls, client, "query").query(index=index, consistent=consistent, key=key, **key_values)
 
     @classmethod
     def scan(

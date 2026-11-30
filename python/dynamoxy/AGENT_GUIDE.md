@@ -364,11 +364,14 @@ like stored values: a normalizing validator applies (`field(validators=(str.lowe
 `email="Ada@Example.com"` find `ada@example.com`), and a value the field refuses raises
 `ValueError` before any request; conditions (`where()`, `filter()`) compare the value as given.
 Stored keys (`{"user_id": "u1"}`, `User.key(...)`) are used as they are by the calls that take
-one: `batch_get`, `update`, `delete`, `batch_delete` and transaction operations, but not `get`,
-`exists` or `query`. Read an item whose key predates a constraint or validator with
-`users.batch_get([{"user_id": "Ada"}])`. Pydantic models run the field's pydantic validators on
-key values and on values `update()` sets, except validators that take a `ValidationInfo` and
-model validators (a field whose `PlainValidator` takes one has only its type checked).
+one: `get`, `get_or_raise` and `exists` (in place of the key values), `query(key={...})` (the
+partition and sort key of the table or an index, by attribute name), `batch_get`, `update`,
+`delete`, `batch_delete` and transaction operations. Read an item whose key predates a
+constraint or validator with `users.get({"user_id": "Ada"})`, and index entries with
+`accounts.query(index=Account.by_email, key={"email": "Ada@Example.com"})`. Pydantic models
+run the field's pydantic validators on key values and on values `update()` sets, except
+validators that take a `ValidationInfo` and model validators (a field whose `PlainValidator`
+takes one has only its type checked).
 
 ### Queries
 
