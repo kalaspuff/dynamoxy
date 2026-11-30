@@ -595,6 +595,22 @@ async def test_items_over_the_size_limit_raise_item_too_large_error(client: dyna
     assert isinstance(reason.error, dynamoxy.ItemTooLargeError)
     assert str(reason.error) == "put Blob: Item size has exceeded the maximum allowed size"
     assert canceled.value.errors == (reason.error,)
+    assert (reason.error.operation, reason.error.attempts) == ("TransactWriteItems", canceled.value.attempts)
+    # A model with unique attributes writes its item and guards in a transaction of its own.
+    await client.create_tables(UniqueBlob)
+    with pytest.raises(dynamoxy.ItemTooLargeError, match=r"^create UniqueBlob: Item size has exceeded"):
+        await client.model(UniqueBlob).create(UniqueBlob(blob_id="u1", handle="h", data="y" * 210_000))
+    assert await client.model(UniqueBlob).get("u1", "0") is None
+
+
+class UniqueBlob(Model, table="unique-blobs"):
+    blob_id: Attr[str] = partition_key()
+    part: Attr[str] = sort_key(default="0")
+    handle: Attr[str] = field(unique=True)
+    data: Attr[str] = field(default="")
+    tag: Attr[str] = field(default="t")
+
+    by_tag = dynamoxy.LocalIndex(sort_key=tag)
 
 
 async def test_global_and_local_indexes(events: dynamoxy.Repository[Event]) -> None:

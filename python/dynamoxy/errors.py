@@ -39,6 +39,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
+from dynamoxy import _core
 from dynamoxy._core import (
     AccessDeniedError,
     BackupError,
@@ -390,18 +391,18 @@ class CancellationReason:
         return self.code != "None"
 
 
-#: DynamoDB's messages for an item over its 400 KB limit (``dynamoxy_core::ITEM_SIZE_MESSAGES``).
-_ITEM_SIZE_MESSAGES = (
-    "Item size has exceeded the maximum allowed size",
-    "Item size to update has exceeded the maximum allowed size",
-)
+def item_too_large(
+    message: str | None, operation: str | None = None, cause: BaseException | None = None
+) -> ItemTooLargeError | None:
+    """The :class:`ItemTooLargeError` of a cancellation reason whose message is DynamoDB's for the item limit.
 
-
-def item_too_large(message: str | None, operation: str | None = None) -> ItemTooLargeError | None:
-    """The :class:`ItemTooLargeError` of a cancellation reason whose message is DynamoDB's for the item limit."""
-    if not message or not any(known in message for known in _ITEM_SIZE_MESSAGES):
+    It carries the service fields of ``cause`` (the canceled transaction: ``.request_id``,
+    ``.attempts``, ...), with the reason's own ``.message``.
+    """
+    if not message or not _core.is_item_size_message(message):
         return None
     error = ItemTooLargeError(f"{operation}: {message}" if operation else message)
+    _copy_service_fields(error, cause)
     error.message = message  # pyrefly: ignore[missing-attribute]
     return error
 

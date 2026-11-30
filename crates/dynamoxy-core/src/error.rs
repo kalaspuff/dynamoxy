@@ -374,11 +374,16 @@ impl Error {
     }
 }
 
-/// DynamoDB's messages for an item over its 400 KB limit: of `PutItem`, `BatchWriteItem` and the
-/// cancellation reasons of `TransactWriteItems`, and of `UpdateItem` (measured in eu-north-1,
-/// docs/parity).
-pub const ITEM_SIZE_MESSAGES: [&str; 2] =
-    ["Item size has exceeded the maximum allowed size", "Item size to update has exceeded the maximum allowed size"];
+/// DynamoDB's message for an item over its 400 KB limit: of `PutItem`, `BatchWriteItem` and the
+/// cancellation reasons of `TransactWriteItems` (measured in eu-north-1, docs/parity).
+pub const ITEM_SIZE_MESSAGE: &str = "Item size has exceeded the maximum allowed size";
+
+/// DynamoDB's message for an `UpdateItem` that makes an item exceed its 400 KB limit.
+pub const UPDATE_SIZE_MESSAGE: &str = "Item size to update has exceeded the maximum allowed size";
+
+/// DynamoDB's messages for an item over its 400 KB limit ([`ITEM_SIZE_MESSAGE`],
+/// [`UPDATE_SIZE_MESSAGE`]).
+pub const ITEM_SIZE_MESSAGES: [&str; 2] = [ITEM_SIZE_MESSAGE, UPDATE_SIZE_MESSAGE];
 
 /// Whether `message` is (or holds) one of [`ITEM_SIZE_MESSAGES`].
 pub fn is_item_size_message(message: &str) -> bool {

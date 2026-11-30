@@ -344,7 +344,7 @@ class Transaction:
             if reason.code == "ConditionalCheckFailed" and plan is not None:
                 specific = plan.repository.explain_failure(explain, reason.item, plan, error)
             elif reason.code == "ValidationError":
-                specific = item_too_large(reason.message, self._steps[step_index].description)
+                specific = item_too_large(reason.message, self._steps[step_index].description, error)
             if specific is not None:
                 errors.append(specific)
             reasons.append(
