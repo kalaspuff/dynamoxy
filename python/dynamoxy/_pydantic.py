@@ -527,6 +527,8 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
         Raises:
             TypeError: ``changes`` names something that is not a field, or a derived (templated)
                 field.
+            ValueError: The instance holds only the fields a projection read
+                (``project(..., as_model=True)``), which validating the result would need.
             pydantic.ValidationError: The changed instance is invalid.
         """
         model = type(self)

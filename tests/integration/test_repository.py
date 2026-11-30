@@ -656,6 +656,35 @@ async def test_partial_instances_write_only_what_they_know(client: dynamoxy.Clie
     assert await orders.get(customer_id="c1", order_id="o1") is None
 
 
+class Hooked(Model, table="hooked"):
+    """A before_save hook that reads a field projections may leave out."""
+
+    hooked_id: Attr[str] = partition_key()
+    title: Attr[str]
+    amount: Attr[int] = field(default=0)
+    saved: ClassVar[list[str]] = []
+
+    @dynamoxy.before_save
+    def _record(self) -> None:
+        Hooked.saved.append(self.title.lower())
+
+
+async def test_whole_item_writes_refuse_partial_instances_before_their_hooks(client: dynamoxy.Client) -> None:
+    await client.create_tables(Hooked)
+    hooked = client.model(Hooked)
+    await hooked.create(Hooked(hooked_id="h", title="T"))
+    Hooked.saved.clear()
+    [partial] = await hooked.scan().project(Hooked.amount, as_model=True).all()
+    for write in (hooked.save, hooked.put, hooked.create):
+        with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
+            await write(partial)
+    with pytest.raises(ValueError, match=r"Hooked\.batch_put\(\): this instance holds only the fields"):
+        await hooked.batch_put([Hooked(hooked_id="other", title="X"), partial])
+    with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
+        await client.transaction().save(partial).commit()
+    assert Hooked.saved == [], "no hook ran for a write that is refused"
+
+
 async def test_batch_writes_refuse_partial_instances(events: dynamoxy.Repository[Event]) -> None:
     await events.put(Event(stream="p", seq=1, kind="k", payload={"x": 1}))
     [event] = await events.query(stream="p").project(Event.kind, as_model=True).all()

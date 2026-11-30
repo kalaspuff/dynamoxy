@@ -801,7 +801,7 @@ class Repository[M]:
         Raises:
             ValueError: The instance is partial (``project(..., as_model=True)``).
         """
-        state = self.schema.state(instance)
+        state = self.schema.state(instance) if isinstance(instance, self.model_class) else None
         if state is not None and state.partial:
             raise ValueError(
                 f"{self.model_class.__name__}.{operation}: this instance holds only the fields a projection read "
@@ -960,6 +960,7 @@ class Repository[M]:
         hooks = self.client.hooks
         fresh = prepared is not None
         if prepared is None:
+            self._refuse_partial(instance, f"{mode}()")  # before any hook
             if hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context(mode))
             prepared = self._prepare(instance, mode, standalone=standalone, version_seed=version_seed)
@@ -2037,6 +2038,9 @@ class Repository[M]:
         prepared: dict[Any, tuple[M, dict[str, Any], dict[str, Any]]] = {}
         hooks = self.client.hooks
         key_identity = self.schema._key_identity
+        items = list(items)
+        for instance in items:  # before any hook runs
+            self._refuse_partial(instance, "batch_put()")
         for instance in items:
             if hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context("batch_put"))

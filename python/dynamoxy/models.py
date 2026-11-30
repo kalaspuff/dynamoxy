@@ -477,6 +477,8 @@ class Document:
         Raises:
             TypeError: ``changes`` names something that is not a field, or a derived (templated)
                 field.
+            ValueError: The instance holds only the fields a projection read
+                (``project(..., as_model=True)``), which validating the result would need.
             ValidationError: Changed values are invalid (``.errors`` lists every problem), or a
                 model validator refuses the result.
         """
