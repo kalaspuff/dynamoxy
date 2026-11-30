@@ -1136,13 +1136,16 @@ async def test_updates_remove_fields_of_pydantic_models_that_have_a_default(clie
     memos = client.model(PydanticMemo)
     memo = await memos.create(PydanticMemo(memo_id="m1", text="hello", pages=3, labels=["a"]))
     assert memo.doubled == 6
-    await memos.update(memo, PydanticMemo.text.remove(), PydanticMemo.pages.remove(), PydanticMemo.labels.remove())
+    attr = dynamoxy.attr
+    await memos.update(
+        memo, attr(PydanticMemo.text).remove(), attr(PydanticMemo.pages).remove(), attr(PydanticMemo.labels).remove()
+    )
     assert (memo.text, memo.pages, memo.labels) == ("", 1, [])
     stored = await memos.table.get({"memo_id": "m1"})
     assert stored is not None
     assert not {"text", "pages", "labels"} & stored.keys()
     with pytest.raises(dynamoxy.ValidationError, match=r"PydanticMemo\.doubled: has a default factory that takes"):
-        await memos.update(memo, PydanticMemo.doubled.remove())
+        await memos.update(memo, attr(PydanticMemo.doubled).remove())
 
 
 async def test_templates_follow_automatic_fields(client: dynamoxy.Client) -> None:
