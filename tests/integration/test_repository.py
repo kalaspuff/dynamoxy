@@ -1171,6 +1171,28 @@ async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> N
     # no TTL, which would also give an existing item without one (no expiry) an expiry.
     made = await passes.update(Pass.key("p3"), Pass.starts_at.set(start), upsert=True)
     assert (made.label, made.expires_at) == ("pass p3", None)
+    # A factory that reads a value the upsert does not know leaves the attribute to the reads.
+    late = await passes.update(Pass.key("p4"), Pass.starts_at.set_if_not_exists(start), upsert=True)
+    assert late.starts_at == start
+    with pytest.raises(ValueError, match="nothing sets the required field"):
+        await passes.update(Pass.key("p5"), Pass.holder.set("cy"), upsert=True)
+
+
+class Inverse(Model, table="inverses"):
+    inverse_id: Attr[str] = partition_key()
+    n: Attr[int] = field(default=1)
+    inverse: Attr[float] = field(default_factory=lambda values: 1 / values["n"])
+
+
+async def test_errors_of_default_factories_say_the_write_was_applied(client: dynamoxy.Client) -> None:
+    await client.create_tables(Inverse)
+    inverses = client.model(Inverse)
+    await inverses.table.put({"inverse_id": "i1", "n": 2})
+    loaded = await inverses.get_or_raise("i1")
+    assert loaded.inverse == 0.5
+    with pytest.raises(dynamoxy.ItemDecodeError, match="the update was applied, but the item it returned does not"):
+        await inverses.update(loaded, Inverse.n.set(0))
+    assert (await inverses.table.get({"inverse_id": "i1"}) or {})["n"] == 0
 
 
 async def test_templates_follow_automatic_fields(client: dynamoxy.Client) -> None:

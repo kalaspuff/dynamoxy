@@ -571,6 +571,18 @@ def test_default_factories_may_take_the_values_of_the_fields_before_them() -> No
     assert schema._values_of({"session_id": "s3", "starts_at": "2026-01-01T00:00:00+00:00"}) is not None
 
 
+class Ratio(Model, table="ratios"):
+    ratio_id: Attr[str] = partition_key()
+    n: Attr[int] = field(default=1)
+    inverse: Attr[float] = field(default_factory=lambda values: 1 / values["n"])
+
+
+def test_errors_of_default_factories_on_reads_are_decode_errors() -> None:
+    with pytest.raises(dynamoxy.ItemDecodeError, match="cannot decode Ratio: division by zero") as caught:
+        Ratio.from_item({"ratio_id": "r", "n": 0})
+    assert caught.value.key == {"ratio_id": "r"}
+
+
 def test_only_factories_of_one_required_parameter_take_values() -> None:
     from dynamoxy.attributes import _takes_values
 

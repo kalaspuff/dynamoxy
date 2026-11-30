@@ -533,7 +533,10 @@ class Repository[M]:
             if entity is None or entity == schema.entity:
                 values = schema._values_of(item)
                 if values is not None and schema._value_defaults:
-                    schema._fill_value_defaults(values)
+                    try:
+                        schema._fill_value_defaults(values)
+                    except Exception:  # noqa: BLE001 - the decoded copy below reports it
+                        values = None
                 if values is not None and len(values) == len(schema.fields):
                     load_into(instance, values, dict(item), self)
                     return
@@ -1373,6 +1376,13 @@ class Repository[M]:
                 value = spec.validate(provided[spec.name])
             elif spec.has_default and spec.empty() is not MISSING:
                 continue  # an existing item's None or empty set is no attribute either
+            elif spec.default_factory_takes_data:
+                try:
+                    value = spec.initial({**(known or {}), **provided, **values})
+                except KeyError:
+                    # It reads a value the upsert does not know (set by another action, or by
+                    # nothing): a created item reads it from its stored values instead.
+                    continue
             else:
                 value = spec.initial({**(known or {}), **provided, **values})
             if value is MISSING or value is None:

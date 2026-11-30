@@ -1105,9 +1105,9 @@ class ModelSchema:
         values = self._values_of(item)
         if values is None:
             values = self._decoded_values(item)
-        if self._value_defaults:
-            self._fill_value_defaults(values)
         try:
+            if self._value_defaults:
+                self._fill_value_defaults(values)  # the application's factories may raise anything
             load_stored = self._load_stored
             if load_stored is not None:
                 return load_stored(values, stored, repository)
