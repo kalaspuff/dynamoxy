@@ -784,6 +784,18 @@ WRITE_ID_ATTRIBUTE = "_wid"
 
 
 _REGISTRY: dict[tuple[str, str], type] = {}
+#: The type attribute of each model of ``_REGISTRY``, by the same key: ``_type``, another
+#: ``type_attribute=``, or the attribute of ``entity=FieldValue(...)``.
+_TYPE_ATTRIBUTES: dict[tuple[str, str], str] = {}
+#: Counts the registrations of models: what depends on the other models of a table (what they
+#: claim of the items of a model without an entity, see :meth:`ModelSchema.rest_claims`) is
+#: computed again once another model registers.
+_registrations = 0
+
+
+def registry_generation() -> int:
+    """A number that changes whenever a model registers under its table (see :func:`register_model`)."""
+    return _registrations
 
 
 def models_for_table(table: str) -> dict[str, type]:
@@ -791,11 +803,14 @@ def models_for_table(table: str) -> dict[str, type]:
     return {entity: model for (name, entity), model in _REGISTRY.items() if name == table}
 
 
-def register_entity(table: str | None, entity: str | None, model: type) -> None:
+def register_entity(table: str | None, entity: str | None, model: type, type_attribute: str = "_type") -> None:
     """Registers a model under its table and entity name (for decoding mixed collections)."""
+    global _registrations
     if table is None or entity is None:
         return
     _REGISTRY[(table, entity)] = model
+    _TYPE_ATTRIBUTES[(table, entity)] = type_attribute
+    _registrations += 1
 
 
 def resolve_options(
@@ -846,7 +861,7 @@ def register_model(options: ModelOptions, model: type) -> None:
     """Registers a model class that is stored in a table under its entity name or sort key prefix."""
     if options.abstract:
         return
-    register_entity(options.table, options.entity, model)
+    register_entity(options.table, options.entity, model, options.type_attribute or "_type")
     register_prefix(options.table, options.sort_key_prefix, model)
 
 
@@ -855,9 +870,11 @@ _PREFIXES: dict[tuple[str, str], type] = {}
 
 def register_prefix(table: str | None, prefix: str | None, model: type) -> None:
     """Registers a model of ``entity=SortKeyPrefix(prefix)`` under its table."""
+    global _registrations
     if table is None or prefix is None:
         return
     _PREFIXES[(table, prefix)] = model
+    _registrations += 1
 
 
 def prefixed_models(table: str) -> dict[str, type]:
@@ -867,10 +884,65 @@ def prefixed_models(table: str) -> dict[str, type]:
 
 def model_of_prefix(prefixes: Mapping[str, type], value: Any) -> type | None:
     """The model whose prefix starts the sort key ``value`` (the longest one), or ``None``."""
+    prefix = prefix_of(prefixes, value)
+    return prefixes[prefix] if prefix is not None else None
+
+
+def prefix_of(prefixes: Iterable[str], value: Any) -> str | None:
+    """The longest of ``prefixes`` that starts the sort key ``value``, or ``None``."""
     if not isinstance(value, str):
         return None
-    best = max((prefix for prefix in prefixes if value.startswith(prefix)), key=len, default=None)
-    return prefixes[best] if best is not None else None
+    return max((prefix for prefix in prefixes if value.startswith(prefix)), key=len, default=None)
+
+
+class EntityClaims:
+    """The entities of the other models of a table, which a model without an entity leaves to them.
+
+    A model without an entity (no ``entity=``) reads as its own the items that no other model of
+    its table claims (ADR 0028): an item is another model's when its type attribute holds that
+    model's entity name (``entity="Admin"``, or ``entity=FieldValue(...)``), or when its sort key
+    starts with that model's ``entity=SortKeyPrefix(...)``.
+
+    Args:
+        typed: For each type attribute, the models by the entity name their items store in it.
+        prefixes: The models of sort key prefixes, by prefix.
+    """
+
+    __slots__ = ("prefixes", "typed")
+
+    def __init__(self, typed: dict[str, dict[str, type]], prefixes: dict[str, type]) -> None:
+        self.typed = typed
+        self.prefixes = prefixes
+
+    def __bool__(self) -> bool:
+        return bool(self.typed or self.prefixes)
+
+    def owner(self, item: Mapping[str, Any], sort_attribute: str | None) -> tuple[type, str] | None:
+        """The model that claims ``item`` (or a key), and how, for messages; ``None`` where none does.
+
+        ``sort_attribute`` is the table's sort key, whose prefixes tell the items of
+        ``entity=SortKeyPrefix(...)`` (the longest one wins).
+        """
+        for attribute, entities in self.typed.items():
+            value = item.get(attribute)
+            model = entities.get(value) if isinstance(value, str) else None
+            if model is not None:
+                return model, f"{attribute} is {value!r}"
+        if self.prefixes and sort_attribute is not None:
+            prefix = prefix_of(self.prefixes, item.get(sort_attribute))
+            if prefix is not None:
+                return self.prefixes[prefix], f"its sort key starts with {prefix!r}"
+        return None
+
+
+def table_claims(table: str, model: type) -> EntityClaims:
+    """What the models of ``table`` other than ``model`` claim of its items (see :class:`EntityClaims`)."""
+    typed: dict[str, dict[str, type]] = {}
+    for key, other in _REGISTRY.items():
+        if key[0] == table and other is not model:
+            typed.setdefault(_TYPE_ATTRIBUTES[key], {})[key[1]] = other
+    prefixes = {prefix: other for (name, prefix), other in _PREFIXES.items() if name == table and other is not model}
+    return EntityClaims(typed, prefixes)
 
 
 class ModelSchema:
@@ -903,6 +975,9 @@ class ModelSchema:
         self.entity = options.entity
         self.type_attribute = options.type_attribute
         self.sort_key_prefix = options.sort_key_prefix
+        # What the other models of the table claim, for a model without an entity, and the
+        # registry generation it was computed for (see rest_claims()).
+        self._claims: tuple[int, EntityClaims] | None = None
         if self.type_attribute is not None and self.type_attribute in self.attributes:
             if not options.entity_field:
                 raise TypeError(
@@ -1106,6 +1181,45 @@ class ModelSchema:
                 f"{prefix!r} (entity=SortKeyPrefix(...)); another one would address another entity's item"
             )
 
+    def rest_claims(self) -> EntityClaims | None:
+        """What the other models of the table claim of the items of a model without an entity.
+
+        Such a model reads as its own the items that no other model of its table claims, by an
+        entity name, a ``FieldValue`` or a ``SortKeyPrefix`` (ADR 0028). Computed again once
+        another model registers.
+
+        Returns:
+            ``None`` for a model with an entity, or not stored in a table.
+        """
+        if self.type_attribute is not None or self.sort_key_prefix is not None or not self.is_table:
+            return None
+        cached = self._claims
+        if cached is None or cached[0] != _registrations:
+            assert self.table is not None
+            cached = self._claims = (_registrations, table_claims(self.table, self.model))
+        return cached[1]
+
+    def check_claims(self, item: Mapping[str, Any]) -> None:
+        """Refuses a key (or an item) of a model without an entity that another model's entity claims.
+
+        Stored, it would be the other model's item, which reads of this model leave out.
+
+        Raises:
+            ValueError: Another model of the table claims the key or item (the message names it and
+                how, not the value).
+        """
+        claims = self.rest_claims()
+        if not claims:
+            return
+        found = claims.owner(item, self.sort_key.attribute if self.sort_key is not None else None)
+        if found is not None:
+            name = self.model.__name__
+            other, why = found
+            raise ValueError(
+                f"{name}: an item with this key is another model's, {other.__name__} ({why}), and reads of {name} "
+                f"leave such items out: give the {name} a key that no other model of the table claims"
+            )
+
     def _single(self, fields: list[FieldSpec], auto: AutoField) -> FieldSpec | None:
         matching = [spec for spec in fields if spec.auto == auto]
         if len(matching) > 1:
@@ -1293,6 +1407,8 @@ class ModelSchema:
         ``entity=SortKeyPrefix(...)``, when its type attribute names another model of the table,
         or when it has no type attribute and another model's sort key prefix claims it. Entity
         names that no model of the table declares (an entity renamed since) are this model's.
+        A model without an entity reads the items no other model of its table claims (see
+        :meth:`rest_claims`).
 
         Returns:
             ``None`` for an item of this model; otherwise the other model (``None`` when no model
@@ -1306,7 +1422,10 @@ class ModelSchema:
                     f"its sort key does not start with {prefix!r}"
                 )
         if self.type_attribute is None:
-            return None
+            claims = self.rest_claims()
+            if not claims:
+                return None
+            return claims.owner(item, self.sort_key.attribute if self.sort_key is not None else None)
         stored = item.get(self.type_attribute)
         if stored is None and self.sort_key is not None:
             # No type attribute: an item that another model's sort key prefix claims is that model's.

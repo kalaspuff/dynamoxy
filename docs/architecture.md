@@ -143,7 +143,9 @@ applied, so none of this makes `commit()` raise.
 1. **Python**: resolve the index and render key values through templates
    (`ModelSchema.index_key`); add `begins_with` for templated sort keys with a constant prefix
    (replaced by a `where()` condition, since DynamoDB takes one sort key condition), and an
-   entity filter (`_type`) or guard-item filter where needed (`repository._reader_options`).
+   entity filter (`_type`) or guard-item filter where needed (`repository._reader_options`); a
+   model without an entity leaves out the items other models of its table claim, by their
+   entity names and sort key prefixes (`ModelSchema.rest_claims`, from the registry of models).
    Such filters are kept apart from the caller's filters, which are checked against what an
    index holds. A guard-item filter is left out where DynamoDB refuses one, on the key
    attributes of what a query reads. Conditions no request can express (a sort key prefix once

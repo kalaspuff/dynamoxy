@@ -21,8 +21,9 @@ model instances::
         return {"batchItemFailures": []}
 
 Records of guard items (unique values, see :mod:`dynamoxy.constraints`) and of entities that were
-not given are skipped. Each image is decoded into the model its type attribute (``_type``) names;
-items without one into the model without an entity type. Records without images (``KEYS_ONLY``
+not given are skipped. Each image is decoded into the model its type attribute (``_type``) names,
+or whose sort key prefix it starts with; the other items into the model without an entity type,
+unless a model of the table that was not given claims them. Records without images (``KEYS_ONLY``
 streams, a ``REMOVE`` in a ``NEW_IMAGE`` stream) go to the model whose key templates their key
 fits.
 """
@@ -149,7 +150,8 @@ def changes(event: StreamEvent, *models: type[Any], client: Client | None = None
     Args:
         event: A Lambda event (``{"Records": [...]}``), a list of records, or one record.
         *models: The models to decode. Models of one table need an entity type each
-            (``entity=...``), except one, which takes the items without a type attribute.
+            (``entity=...``), except one, which takes the items that no other model of the table
+            claims (by its type attribute or sort key prefix, also a model not given).
         client: Decode into instances bound to this client's repositories (``save()`` and
             ``update()`` on them write through it; ``after_load`` hooks run), and route records
             by their table: only records of the tables of ``models`` (by ``eventSourceARN``, with
@@ -256,7 +258,14 @@ class _Group:
             model = model_of_prefix(prefixes, item.get(attribute))
             if model is not None:
                 return model
-        return None if other_entity else self.plain
+        if other_entity or self.plain is None or self._claimed(item):
+            return None
+        return self.plain
+
+    def _claimed(self, item: Mapping[str, Any]) -> bool:
+        """Whether another model of the table, not given, claims an item (or a key) of the model without an entity."""
+        assert self.plain is not None
+        return schema_of(self.plain).other_entity(item) is not None
 
     def key_models(self, key: Mapping[str, Any]) -> list[type[Any]]:
         """The models whose keys ``key`` fits (by attributes, types, key templates and sort key prefixes).
@@ -270,7 +279,11 @@ class _Group:
             model = model_of_prefix(prefixes, key.get(attribute))
             if model is not None and _key_fits(schema_of(model), key):
                 return [model]
-        return [model for model, schema in self.models if _key_fits(schema, key)]
+        return [
+            model
+            for model, schema in self.models
+            if _key_fits(schema, key) and not (model is self.plain and self._claimed(key))
+        ]
 
 
 _ROUTE_HINT = ", or pass client= to read the records of each table as its models"

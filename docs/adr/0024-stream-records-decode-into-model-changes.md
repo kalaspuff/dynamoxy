@@ -1,6 +1,8 @@
 # 0024: Stream records decode into changes of models; `from_item()` refuses items that are not the model's
 
-Status: Accepted (amends [0011](0011-instances-remember-their-repository.md))
+Status: Accepted (amends [0011](0011-instances-remember-their-repository.md)), amended by
+[0025](0025-entities-by-sort-key-prefix-or-field-value.md) and
+[0028](0028-models-without-an-entity-read-the-items-no-other-model-claims.md)
 
 ## Context
 

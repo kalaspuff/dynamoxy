@@ -84,7 +84,55 @@ await client.model(Run).get(run_id)  # None where run_id is "settings", the Sett
 ```
 
 Writes by key are not checked against the entity before they are made: an update of another
-model's key is applied, and then raises `ItemDecodeError` saying so.
+model's key is applied, and then raises `ItemDecodeError` saying so. A model without an entity
+refuses such keys (below).
+
+### The table's other rows
+
+A layout often keeps one or two rows under a fixed or prefixed sort key (a thread's header, its
+tags) next to many rows whose sort keys are ids or hashes without a common prefix (its replies).
+Declare entities for the prefixed rows and none for the rest: a model without an entity reads as
+its own the items that no other model of its table claims, by an entity name, a `FieldValue` or a
+`SortKeyPrefix`
+([ADR 0028](../adr/0028-models-without-an-entity-read-the-items-no-other-model-claims.md)).
+
+```python
+class Header(dynamoxy.Model, table="threads", entity=dynamoxy.SortKeyPrefix("header")):
+    thread: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key(default="header")
+    title: Attr[str]
+
+
+class Tagged(dynamoxy.Model, table="threads", entity=dynamoxy.SortKeyPrefix("tag#")):
+    thread: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    tag: Attr[str]
+
+
+class Reply(dynamoxy.Model, table="threads"):  # no entity: the table's other rows
+    thread: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()  # ids, without a common prefix
+    body: Attr[str]
+
+
+await client.model(Reply).get("t", "header")  # None: that item is a Header
+replies = await client.model(Reply).query(thread="t").all()  # the replies, not the header or tags
+```
+
+- Reads by key find no item where another model claims the item, as for models with an entity
+  (above), and `from_item()` of such an item raises `ItemDecodeError` naming the model.
+- Queries and scans leave such items out: with a filter where DynamoDB takes one, and with a check
+  on the client where it does not, as for the other models' prefixes in a query of the table (no
+  key condition says "does not begin with"). The items left out still consume read capacity, and
+  `count()` of such a query transfers the keys of the items it counts. On an index that does not
+  hold another model's type attribute, only `hydrate()` tells that model's entries apart.
+- Writes refuse a key that another model claims, with `ValueError` before any request
+  (`Reply.create(client, thread="t", sk="header", body="...")`): the item would be a `Header`,
+  which reads of `Reply` leave out.
+- `dynamoxy.streams.changes()` gives it the items that no other model of the table claims, also a
+  model that was not given, and `verify_unique()` audits its own items only.
+- The other models are those defined for the table: a model defined later claims its items from
+  then on. Two models without an entity in one table still read each other's items.
 
 A subclass of a model is a model of its own (`class Admin(Member, entity="Admin")`), with its own
 repository: a repository of `Member` raises `TypeError` for an `Admin` instance, which it would

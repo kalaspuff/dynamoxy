@@ -30,8 +30,9 @@ Which model a record is:
 - Guard items of unique values ([Constraints](constraints-and-concurrency.md)), which dynamoxy
   stores in the same table, are skipped.
 - An image whose type attribute (`_type`, set by `entity=`) names a model given is that model's;
-  other entities are skipped, so a handler lists only the entities it cares about. Items without
-  a type attribute are the model's without an entity type, at most one per table, and are
+  other entities are skipped, so a handler lists only the entities it cares about. Items that no
+  other model of the table claims, by its type attribute or its sort key prefix (also a model
+  that was not given), are the model's without an entity type, at most one per table, and are
   skipped when there is none.
 - A record without images (a `KEYS_ONLY` stream, a `REMOVE` in a `NEW_IMAGE` stream, an `INSERT`
   in an `OLD_IMAGE` stream) is the model's whose key it fits: key attributes and types, and the

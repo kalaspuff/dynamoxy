@@ -90,13 +90,13 @@ class BatchWriter:
         repository = self._repository(type(item), item)
         repository._refuse_partial(item, "put()")
         repository.schema.validate(item)
-        await self._queue(repository.table_name, "put", {}, self._identity(repository._target_key(item)), item)
+        await self._queue(repository.table_name, "put", {}, self._identity(repository._write_key(item)), item)
 
     async def delete(self, target: Any, *, model: type | None = None) -> None:
         """Queues a delete by instance, or by stored key with ``model=``."""
         resolved = model or type(target)
         repository = self._repository(resolved, target)
-        key = repository._target_key(target)
+        key = repository._write_key(target)
         instance = target if isinstance(target, resolved) else None
         await self._queue(repository.table_name, "delete", key, self._identity(key), instance)
 

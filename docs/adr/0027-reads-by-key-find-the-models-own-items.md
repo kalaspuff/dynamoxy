@@ -1,6 +1,6 @@
 # 0027: Reads by key find only the model's own items
 
-Status: Accepted
+Status: Accepted, amended by [0028](0028-models-without-an-entity-read-the-items-no-other-model-claims.md)
 
 ## Context
 
