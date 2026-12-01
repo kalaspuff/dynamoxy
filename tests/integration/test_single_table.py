@@ -650,6 +650,109 @@ async def test_entities_of_existing_layouts_by_sort_key_prefix_or_field_value(cl
         await client.model(Plan).update(upserted, Plan.record_type.set("header"))
 
 
+class Task(Model, table="boards", entity=dynamoxy.FieldValue("kind", "task")):
+    """Rows of two entities in one partition of an index whose sort key is their type attribute."""
+
+    board: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    kind: Attr[str] = field(template="task")
+    lane: Attr[str] = field(default="todo")
+
+    by_lane = GlobalIndex("by-lane", partition_key=lane, sort_key=kind)
+
+
+class Marker(Model, table="boards", entity=dynamoxy.FieldValue("kind", "marker")):
+    board: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    kind: Attr[str] = field(template="marker")
+    lane: Attr[str] = field(default="todo")
+
+    by_lane = GlobalIndex("by-lane", partition_key=lane, sort_key=kind)
+
+
+async def test_counts_and_key_reads_apply_the_checks_made_on_the_client(client: dynamoxy.Client) -> None:
+    # No request can express these conditions, so dynamoxy checks the items on the client: the
+    # prefix of a model's sort keys once where() replaced it, and the entity of each item of a
+    # collection that mixes field values and sort key prefixes. Counts, exists() and projections
+    # see what iteration returns.
+    await client.create_tables(Round, Plan, Header, Memo)
+    raw = client.table("plans")
+    for item in (
+        {"plan_id": "p1", "sk": "round#0001", "number": 1},
+        {"plan_id": "p1", "sk": "plan#0001", "record_type": "plan", "title": "First"},
+        {"plan_id": "p1", "sk": "other"},  # an item of no model
+        {"plan_id": "p2", "sk": "plan#0001", "record_type": "plan", "title": "Second"},
+    ):
+        await raw.put(item)
+    later = Round.query(client, plan_id="p1").where(Round.sk >= "other")
+    assert [round_.number for round_ in await later.all()] == [1]
+    requests: list[dict[str, object]] = []
+
+    async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        requests.append(request.params)
+        return await call_next(request)
+
+    remove = client.use(record)
+    assert await later.count() == 1, "neither the Plan nor the item of no model"
+    assert await client.model(Round).count(plan_id="p1") == 1
+    remove()
+    # The checked count reads the keys (the same read capacity); a key condition selects the rest.
+    assert [(params.get("select"), "projection_expression" in params) for params in requests] == [
+        (None, True),
+        ("COUNT", False),
+    ]
+    plans = client.collection(Round, Plan, Header)
+    assert sorted(type(item).__name__ for item in await plans.query(plan_id="p1").all()) == ["Plan", "Round"]
+    assert await plans.query(plan_id="p1").count() == 2
+    # A projection of the keys alone left the checks without the type attribute: the Plan was lost.
+    assert await plans.query(plan_id="p2").exists()
+    assert await plans.query(plan_id="p2").project("sk").all() == [{"sk": "plan#0001"}]
+    assert await plans.query(plan_id="p2").count() == 1
+    assert await plans.scan().count() == 3
+    # A model without an entity, whose sort key template has a constant prefix.
+    await Memo.create(client, user_id="u1", memo_id="m1")
+    await client.table("memos").put({"pk": "USER#u1", "sk": "ZZZ"})
+    memos = Memo.query(client, user_id="u1").where(Memo.sk >= "MEMO#")
+    assert [memo.memo_id for memo in await memos.all()] == ["m1"]
+    assert await memos.count() == 1
+    assert await memos.limit(1).count() == 1
+    # Where no check can tell more than DynamoDB's filter, counts stay Select=COUNT: an index that
+    # does not declare the type attribute (whose entries may lack it, and pass), and an index
+    # keyed on it, whose partition holds one entity (another's holds none of the model's items).
+    await client.create_tables(Payment, Refund)
+    await Payment.create(client, account_id="a1", payment_id="p1")
+    await Refund.create(client, account_id="a1", refund_id="r1")
+    await Plan.create(client, plan_id="p3", sk="plan#0001")
+    requests.clear()
+    client.use(record)
+    assert await Payment.query(client, index=Payment.by_state, state="open").count() == 1
+    assert await Plan.query(client, index=Plan.by_type, record_type="plan").count() == 3
+    assert await Plan.query(client, index=Plan.by_type, record_type="header").count() == 0
+    assert await Plan.query(client, index=Plan.by_type, key={"record_type": "header"}).all() == []
+    assert [params.get("select") for params in requests] == ["COUNT", "COUNT"], "no request for another entity"
+    # An index whose sort key is the type attribute holds several entities in a partition: its
+    # constant template selects the model's items, until where() replaces that condition or a
+    # sort key value is given; then the entity is checked on the client, also by counts, exists()
+    # and projections (it is a key of the index).
+    await client.create_tables(Task, Marker)
+    await Task.create(client, board="b1", sk="t1")
+    await Marker.create(client, board="b1", sk="m1")
+    await Marker.create(client, board="b1", sk="m2", lane="done")
+    todo = Task.query(client, index=Task.by_lane, lane="todo")
+    later = todo.where(Task.kind >= "a")  # the markers too
+    done = Task.query(client, index=Task.by_lane, lane="done").where(Task.kind >= "a")
+    marked = Task.query(client, index=Task.by_lane, lane="todo", kind="marker")
+    for read in (todo, later):
+        assert [task.sk for task in await read.all()] == ["t1"]
+        assert await read.project("sk").all() == [{"sk": "t1"}]
+        assert await read.exists()
+    assert not await done.exists(), "a marker only"
+    assert await marked.all() == []
+    requests.clear()
+    assert [await todo.count(), await later.count(), await done.count(), await marked.count()] == [1, 1, 0, 0]
+    assert [params.get("select") for params in requests] == ["COUNT", None, None, None]
+
+
 class Run(Model, table="reviews", entity=dynamoxy.FieldValue("record_type", "run")):
     """Many rows of one entity, keyed by ids from user input..."""
 
