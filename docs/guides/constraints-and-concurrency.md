@@ -14,7 +14,11 @@ class User(dynamoxy.Model, table="users"):
 
 **How it works.** For each unique value, dynamoxy stores a *guard item* in the same table, keyed
 by the value (`pk = "_unique#User#email#ada@example.com"`; `sk = "_unique"` when the table has a
-sort key). A write that sets or changes a unique value is a transaction:
+sort key). Reads of the model never return guard items: scans leave them out, reads by key find
+no item at a guard's key (`get()` returns `None`, `exists()` `False`), and a query of a guard's
+partition reads nothing, so no read tells whether a value is taken
+([ADR 0027](../adr/0027-reads-by-key-find-the-models-own-items.md)). A write that sets or changes
+a unique value is a transaction:
 
 | Operation | Transaction |
 | --- | --- |

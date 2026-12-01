@@ -147,6 +147,50 @@ async def test_partitions_of_unique_models_can_be_queried(client: dynamoxy.Clien
     assert sorted(member.user_id for member in await memberships.scan().all()) == ["u1", "u2", "u3"]
 
 
+class Badge(Model, table="badges", entity="Badge"):
+    """Unique values of a model with an entity type."""
+
+    badge_id: Attr[str] = partition_key()
+    code: Attr[str] = field(unique=True)
+
+
+async def test_reads_never_return_guard_items(client: dynamoxy.Client, users: dynamoxy.Repository[User]) -> None:
+    # A guard item's key holds no item of the model, as scans see it: reads by key and queries of
+    # its partition find nothing there, whether the unique value is taken or not, so that none of
+    # them tells whether it is.
+    await client.create_tables(Membership, Badge)
+    memberships, badges, accounts = client.model(Membership), client.model(Badge), client.model(Account)
+    await users.create(make_user("u1", "ada@example.com"))
+    await memberships.create(Membership(org_id="o1", user_id="u1", email="ada@example.com"))
+    await badges.create(Badge(badge_id="b1", code="gold"))
+    await accounts.create(Account(account_id="a1", owner="Ada", handle="ada"))
+    [taken] = await guards(users)
+    for key in (taken, "_unique#User#email#bob@example.com"):
+        assert await users.get(key) is None
+        assert not await users.exists(key)
+        with pytest.raises(dynamoxy.ItemNotFoundError, match=r"^User does not exist \(see \.key\)$"):
+            await users.get_or_raise(key)
+        assert [user.user_id for user in await users.batch_get([key, "u1"])] == ["u1"]
+        assert await client.transact_get(dynamoxy.Get(User, key)) == (None,)
+        assert await users.query(user_id=key).all() == []
+        assert not await users.query(user_id=key).exists()
+        assert await users.count(user_id=key) == 0
+    [membership_guard] = await guards(memberships)
+    assert await memberships.get(membership_guard, "_unique") is None
+    with dynamoxy.collect() as collected:
+        assert await memberships.query(org_id=membership_guard).all() == []
+        assert await memberships.count(org_id=membership_guard) == 0
+    assert collected.calls == 0, "a guard item's partition holds nothing to read"
+    [badge_guard] = await guards(badges)
+    assert await badges.get(badge_guard) is None
+    assert not await badges.exists(badge_guard)
+    assert await badges.query(badge_id=badge_guard).count() == 0
+    [account_guard] = await guards(accounts)
+    assert await accounts.get(account_guard) is None
+    assert not await accounts.exists(account_guard)
+    assert await accounts.query(account_id=account_guard).count() == 0
+
+
 async def test_optional_unique_values_can_be_removed_and_set_again(client: dynamoxy.Client) -> None:
     await client.create_tables(Profile)
     profiles = client.model(Profile)

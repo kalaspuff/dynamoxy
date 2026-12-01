@@ -18,6 +18,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   written back without one, so they never expired. Without a default, such an item raises
   `ItemDecodeError`, and an upsert by key must set the field. Fields declared `X | None` behave as
   before: declare `Attr[datetime | None]` where items may have no expiry.
+- [**breaking**] Reads by key find no item where the item with the key belongs to another model
+  of the table, as queries do ([ADR 0027](docs/adr/0027-reads-by-key-find-the-models-own-items.md)):
+  `get()` returns `None` and `batch_get()` and `client.transact_get()` skip the key, where they
+  raised `ItemDecodeError`; `get_or_raise()` and `refresh()` raise `ItemNotFoundError`, naming the
+  other model; and `exists()` returns `False`, where it returned `True`. To tell whether any item
+  has a key, read the table: `await client.model(Run).table.get(Run.key(run_id)) is not None`.
+  Guard items of unique values read as no item the same way, and a query of a guard item's
+  partition reads nothing, without a request: no read tells whether a unique value is taken.
 
 ## [0.6.0] - 2026-11-30
 

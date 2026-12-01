@@ -837,7 +837,9 @@ class Client:
             )
 
         Returns:
-            A tuple of one model instance (or ``None``) per :class:`dynamoxy.Get`, in order.
+            A tuple of one model instance per :class:`dynamoxy.Get`, in order: ``None`` where no
+            item of its model has the key (none at all, another model's or a guard item, as for
+            ``get()``).
         """
         from dynamoxy.transactions import transact_get
 

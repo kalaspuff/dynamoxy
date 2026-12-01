@@ -511,19 +511,39 @@ async def test_repositories_refuse_instances_of_subclasses(client: dynamoxy.Clie
     assert await admins.query(member_id="a").all() == [admin]
 
 
-async def test_reads_refuse_items_that_another_model_stores(client: dynamoxy.Client) -> None:
+async def test_reads_by_key_find_no_item_where_another_model_stores_one(client: dynamoxy.Client) -> None:
     await client.create_tables(Member)
     members, admins = client.model(Member), client.model(Admin)
     await admins.create(Admin(member_id="a", level=9))
-    # Read as a Member, its save() would have stored it as one.
-    with pytest.raises(
-        dynamoxy.ItemDecodeError, match=r"it stores another model, Admin \(_type is 'Admin'\)"
-    ) as caught:
-        await members.get("a")
-    assert caught.value.key == {"member_id": "a"}
-    with pytest.raises(dynamoxy.ItemDecodeError, match=r"read it with client\.model\(Admin\)"):
-        await members.batch_get(["a"])
+    await members.create(Member(member_id="m1", name="Ada"))
+    # No Member has the key, as queries see it (read as a Member, its save() would have stored the
+    # item as one), and the reads by key agree.
     assert await members.query(member_id="a").all() == []
+    assert await members.get("a") is None
+    assert await Member.get(client, "a") is None
+    assert not await members.exists("a")
+    assert [member.member_id for member in await members.batch_get(["a", "m1"])] == ["m1"]
+    assert await client.transact_get(dynamoxy.Get(Member, "a"), dynamoxy.Get(Member, "m1")) == (
+        None,
+        await members.get_or_raise("m1"),
+    )
+    with pytest.raises(
+        dynamoxy.ItemNotFoundError,
+        match=r"^Member does not exist \(see \.key\): the item with this key is another model's, Admin "
+        r"\(_type is 'Admin'\)$",
+    ) as caught:
+        await members.get_or_raise("a")
+    assert caught.value.key == {"member_id": "a"}
+    # An item replaced by another model's no longer exists for an instance read before.
+    member = await members.get_or_raise("m1")
+    await admins.put(Admin(member_id="m1", level=1))
+    with pytest.raises(dynamoxy.ItemNotFoundError, match=r"^Member no longer exists \(see \.key\): .*, Admin"):
+        await members.refresh(member)
+    # An item given to decode is refused: it is not this model's.
+    item = await members.table.get({"member_id": "a"})
+    assert item is not None
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"it stores another model, Admin \(_type is 'Admin'\)"):
+        members.from_item(item)
     # Writes by key are not refused before they are made; the item they return is. An upsert
     # does not re-type the item either.
     for upsert in (False, True):
@@ -602,6 +622,10 @@ async def test_entities_of_existing_layouts_by_sort_key_prefix_or_field_value(cl
         Round.from_item({"plan_id": "p1", "sk": "plan#0001", "record_type": "plan"})
     with pytest.raises(dynamoxy.ItemDecodeError, match=r"it stores another model, Round"):
         Plan.from_item({"plan_id": "p1", "sk": "round#0001", "number": 1})
+    # A read by key finds no Plan where a Round is, as queries do (DynamoDB's reads by key take any
+    # sort key of a model with a type attribute).
+    assert await Plan.get(client, "p1", "round#0001") is None
+    assert not await client.model(Plan).exists("p1", "round#0001")
     # Writes and keys keep to the prefix; a field value is stored by every write.
     with pytest.raises(ValueError, match=r"the sort key of a Round starts with 'round#'"):
         await Round.create(client, plan_id="p1", sk="plan#0002")
@@ -624,6 +648,60 @@ async def test_entities_of_existing_layouts_by_sort_key_prefix_or_field_value(cl
     assert (await raw.get({"plan_id": "p4", "sk": "plan#0001"}) or {})["record_type"] == "plan"
     with pytest.raises(ValueError, match=r"is a key or derived attribute and cannot be updated"):
         await client.model(Plan).update(upserted, Plan.record_type.set("header"))
+
+
+class Run(Model, table="reviews", entity=dynamoxy.FieldValue("record_type", "run")):
+    """Many rows of one entity, keyed by ids from user input..."""
+
+    review_id: Attr[str] = partition_key()
+    record_type: Attr[str] = field(template="run")
+    title: Attr[str] = field(default="")
+
+
+class Settings(Model, table="reviews", entity=dynamoxy.FieldValue("record_type", "settings")):
+    """...and one row of another entity under a well-known id, in the same key space."""
+
+    review_id: Attr[str] = partition_key(default="settings")
+    record_type: Attr[str] = field(template="settings")
+
+
+async def test_reads_by_key_of_a_field_value_entity_skip_the_other_entities(client: dynamoxy.Client) -> None:
+    await client.create_tables(Run, Settings)
+    runs = client.model(Run)
+    await Settings.create(client)
+    await Run.create(client, review_id="r1", title="First")
+    assert await runs.get("settings") is None, "a Run of an id from user input: no special case"
+    assert not await runs.exists("settings")
+    assert [run.title for run in await runs.batch_get(["settings", "r1"])] == ["First"]
+    with pytest.raises(dynamoxy.ItemNotFoundError, match=r"another model's, Settings \(record_type is 'settings'\)"):
+        await runs.get_or_raise("settings")
+    assert (await client.model(Settings).get_or_raise("settings")).record_type == "settings"
+    assert await client.model(Settings).get("r1") is None
+
+
+class Coach(Model, table="teams", entity=dynamoxy.SortKeyPrefix("coach#")):
+    """A prefixed model with a unique value: its guard items share the table."""
+
+    team_id: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    email: Attr[str] = field(unique=True)
+
+
+class Athlete(Model, table="teams", entity=dynamoxy.SortKeyPrefix("athlete#")):
+    team_id: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+
+
+async def test_collection_queries_of_a_guard_partition_read_nothing(client: dynamoxy.Client) -> None:
+    await client.create_tables(Coach, Athlete)
+    await Coach.create(client, team_id="t1", sk="coach#1", email="ada@example.com")
+    [guard] = [item for item in await client.table("teams").scan().all() if item["team_id"].startswith("_unique#")]
+    teams = client.collection(Coach, Athlete)
+    # The collection checks prefixes on the client, which a count does not apply: a guard item's
+    # partition is read as holding nothing instead.
+    assert await teams.query(team_id=guard["team_id"]).all() == []
+    assert await teams.query(team_id=guard["team_id"]).count() == 0
+    assert [type(item).__name__ for item in await teams.query(team_id="t1").all()] == ["Coach"]
 
 
 def test_entities_by_sort_key_prefix_or_field_value_are_declared_correctly() -> None:

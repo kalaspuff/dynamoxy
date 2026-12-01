@@ -61,6 +61,7 @@ from dynamoxy.constraints import (
     audit,
     guard_item,
     guard_key,
+    is_guard,
 )
 from dynamoxy.errors import (
     ConditionalCheckFailedError,
@@ -356,6 +357,42 @@ class Repository[M]:
         """
         self.schema.check_stored(item, read_with="client.model({model})", guards=False)
 
+    def _other_entity(self, item: dict[str, Any]) -> tuple[type | None, str] | None:
+        """Whose ``item`` is when another model of the table stores it: :meth:`ModelSchema.other_entity`."""
+        schema = self.schema
+        if schema.type_attribute is None and schema.sort_key_prefix is None:
+            return None
+        return schema.other_entity(item)
+
+    def _not_own(self, item: dict[str, Any]) -> bool:
+        """Whether ``item`` is no item of this model: a guard item of a unique value, or another model's."""
+        return is_guard(self.schema, item) or self._other_entity(item) is not None
+
+    def _found(self, item: dict[str, Any] | None) -> M | None:
+        """An item read by key as an instance: ``None`` when there is none, or when it is not this model's.
+
+        Reads by key see the items of this model only, as queries and scans do: the item of
+        another entity of the table (``entity=``) is not one, and decoded as this model, its
+        ``save()`` would store it as one; nor is a guard item of a unique value.
+        """
+        if item is None or self._not_own(item):
+            return None
+        return self._load(item)
+
+    def _not_found(self, key: dict[str, Any], item: dict[str, Any] | None, what: str) -> ItemNotFoundError:
+        """The error of a read by ``key`` that found no item of this model (``item``: what it found instead).
+
+        Another model's item is named, and a guard item reads as no item at all: a message that
+        said so would tell that its unique value is taken.
+        """
+        message = f"{self.model_class.__name__} {what} (see .key)"
+        other = self._other_entity(item) if item is not None and not is_guard(self.schema, item) else None
+        if other is not None:
+            model, why = other
+            whose = f"another model's, {model.__name__}" if model is not None else "another entity's"
+            message += f": the item with this key is {whose} ({why})"
+        return ItemNotFoundError(message, model=self.model_class, key=key)
+
     def _load_written(self, item: dict[str, Any], operation: str) -> M:
         """:meth:`_load` of the item a write returned: a decode error says that the write was made."""
         try:
@@ -483,12 +520,16 @@ class Repository[M]:
         return self.key(*key, **key_values)
 
     async def get(self, *key: Any, consistent: bool = False, **key_values: Any) -> M | None:
-        """The item with this key, or ``None``.
+        """The item with this key, or ``None``: also when the item with this key is another model's.
 
         The key is given as values (positional partition and sort values, key field names, or
         the fields their templates use), checked like the fields' values on writes, or as one
         stored key, used as it is (``users.get({"user_id": "Ada"})`` reaches an item stored
         before a validator lower-cased new ones).
+
+        Reads by key see this model's items only, as queries and scans do: the item of another
+        model of the table (``entity=``, such as a settings row under a well-known id among ids
+        from user input), or a guard item of a unique value, is no item of this one.
 
         Example::
 
@@ -498,26 +539,25 @@ class Repository[M]:
         Raises:
             ValueError: The key arguments are incomplete or invalid.
         """
-        item = await self._get_raw(self._read_key(key, key_values), consistent=consistent)
-        return None if item is None else self._load(item)
+        return self._found(await self._get_raw(self._read_key(key, key_values), consistent=consistent))
 
     async def get_or_raise(self, *key: Any, consistent: bool = False, **key_values: Any) -> M:
         """The item with this key (given as for :meth:`get`).
 
         Raises:
-            ItemNotFoundError: No item has this key.
+            ItemNotFoundError: No item of this model has this key: none at all, a guard item of a
+                unique value, or another model's (the message names that model).
         """
         stored = self._read_key(key, key_values)
         item = await self._get_raw(stored, consistent=consistent)
-        if item is None:
-            raise ItemNotFoundError(
-                f"{self.model_class.__name__} does not exist (see .key)", model=self.model_class, key=stored
-            )
+        if item is None or self._not_own(item):
+            raise self._not_found(stored, item, "does not exist")
         return self._load(item)
 
     async def exists(self, *key: Any, consistent: bool = False, **key_values: Any) -> bool:
-        """Whether an item has this key (given as for :meth:`get`)."""
-        return await self._get_raw(self._read_key(key, key_values), consistent=consistent) is not None
+        """Whether an item of this model has this key (given as for :meth:`get`): not another model's or a guard."""
+        item = await self._get_raw(self._read_key(key, key_values), consistent=consistent)
+        return item is not None and not self._not_own(item)
 
     async def refresh(self, instance: M, *, consistent: bool = True) -> M:
         """Reloads ``instance`` in place from DynamoDB.
@@ -525,17 +565,15 @@ class Repository[M]:
         A loaded instance reloads the item it was loaded from, also when a key field changed.
 
         Raises:
-            ItemNotFoundError: The item no longer exists.
+            ItemNotFoundError: The item no longer exists, or another model's item has its key now.
         """
         # A loaded instance reloads the item it was loaded from, also when a key field changed.
         self._own(instance)
         stored = self._stored(instance)
         key = self.schema.key_values(stored) if stored is not None else self._target_key(instance)
         item = await self._get_raw(key, consistent=consistent)
-        if item is None:
-            raise ItemNotFoundError(
-                f"{self.model_class.__name__} no longer exists (see .key)", model=self.model_class, key=key
-            )
+        if item is None or self._not_own(item):
+            raise self._not_found(key, item, "no longer exists")
         self._assign(instance, self._load(item), item)
         return instance
 
@@ -604,6 +642,7 @@ class Repository[M]:
         secondary indexes do not support. Entries of a global index that does not hold every
         field (``KEYS_ONLY``, ``INCLUDE``) are read with ``.hydrate()`` (full items) or
         ``.project(...)`` (dicts); other reads of them raise ``ValueError`` before any request.
+        A query of a guard item's partition (a unique value's) reads nothing, without a request.
 
         Example::
 
@@ -680,6 +719,7 @@ class Repository[M]:
             decode_partial=self._partial_decoder,
             auto_sort=automatic,
             explicit_sort=explicit,
+            empty=guard_partition(self.schema, partition_spec.attribute, partition_value),
             **self._reader_options(spec, query=True),
         )
 
@@ -807,7 +847,8 @@ class Repository[M]:
         """Reads many items by key; missing keys are skipped and order follows ``keys``.
 
         Keys may be stored keys (``User.key(...)``), partition values, or ``(partition, sort)``
-        tuples.
+        tuples. Keys whose item is another model's, or a guard item, are skipped as missing (see
+        :meth:`get`).
         """
         stored = [self._target_key(key) for key in keys]
         identity = self.schema._key_identity
@@ -831,9 +872,9 @@ class Repository[M]:
         found = {identity(item): item for item in output["items"].get(self.table_name, [])}
         result: list[M] = []
         for key in stored:
-            item = found.get(identity(key))
-            if item is not None:
-                result.append(self._load(item))
+            instance = self._found(found.get(identity(key)))
+            if instance is not None:
+                result.append(instance)
         return result
 
     # ---- writes ---------------------------------------------------------------------------
@@ -2297,6 +2338,22 @@ def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> 
 def projects_every_field(schema: ModelSchema, spec: IndexSpec) -> bool:
     """Whether the entries of the index ``spec`` hold every attribute of the model."""
     return all(projects_attribute(schema, spec, field.attribute) for field in schema.fields.values())
+
+
+def guard_partition(schema: ModelSchema, attribute: str, value: Any) -> bool:
+    """Whether a query of ``attribute = value`` reads the partition of a guard item of a unique value.
+
+    Guard items have partition keys of their own (``_unique#...``, see
+    :func:`dynamoxy.constraints.guard_key`), so such a partition holds a guard item only, which
+    reads of models never return (``from_item()`` and ``streams.changes()`` refuse and skip it too).
+    """
+    partition = schema.partition_key
+    return (
+        partition is not None
+        and attribute == partition.attribute
+        and isinstance(value, str)
+        and value.startswith(GUARD_PREFIX)
+    )
 
 
 def index_key_attributes(schema: ModelSchema, spec: IndexSpec | None) -> tuple[str, ...]:

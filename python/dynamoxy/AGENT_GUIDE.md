@@ -605,7 +605,10 @@ keep the guards consistent; a taken value raises `UniqueConstraintError` (`.fiel
   `update()` and `delete()` of unversioned models without a `condition=`, read the stored item
   and write again. In a transaction, or for an upsert (`update(..., upsert=True)`), such a write
   raises `ConditionalCheckFailedError` instead: `refresh()` the instance and retry.
-- Guard items are hidden from repository queries, scans and counts; dict-level scans see them.
+- Guard items are hidden from repository reads: at a guard's key, `get()` returns `None`,
+  `exists()` `False` and `get_or_raise()` raises `ItemNotFoundError`, and queries of its partition
+  read nothing (without a request), so no read tells whether a value is taken. Scans and counts
+  leave guards out; dict-level reads (`repo.table`) see them.
 - Writing such items with other tools bypasses the guards: route writes through dynamoxy.
   Items stored before a field became `unique=True` have no guards either. A guard is only
   deleted by a write of the item that owns it: when two items hold one value, writes that would
@@ -723,8 +726,14 @@ class Order(Model, table="app", entity="Order"):
 - `client.collection(Customer, Order).query(customer_id="c1").all()` returns both entity types,
   decoded by `_type`.
 - A subclass (`class Admin(Member, entity="Admin")`) has its own repository: `client.model(Member)`
-  raises `TypeError` for an `Admin` instance and `ItemDecodeError` when it reads an `Admin` item.
-  Document fields refuse instances of subclasses of their document class.
+  raises `TypeError` for an `Admin` instance. Document fields refuse instances of subclasses of
+  their document class.
+- Reads by key see the model's own items, as queries do: where the item with a key is another
+  model's (or a guard item), `get()` returns `None`, `exists()` `False`, `batch_get()` and
+  `transact_get()` skip it,
+  and `get_or_raise()` and `refresh()` raise `ItemNotFoundError` naming the other model. A key
+  from user input needs no special case for another entity's well-known id (a settings row).
+  `from_item()` of another model's item raises `ItemDecodeError`.
 - `client.create_tables(Customer, Order)` creates the shared table once, with every index.
 - Existing layouts without `_type`: `entity=dynamoxy.SortKeyPrefix("round#")` (the model's items
   are those whose sort key starts with it: queries add `begins_with`, scans filter, writes and keys

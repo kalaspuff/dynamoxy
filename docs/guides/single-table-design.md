@@ -66,16 +66,30 @@ class Plan(dynamoxy.Model, table="plans", entity=dynamoxy.FieldValue("record_typ
   `field(template="plan")`, which nothing can set to another entity's. A query of an index keyed
   on it checks the entity on the client,
   since DynamoDB refuses a filter on a key attribute of what a query reads.
-- Collections, `from_item()` and `dynamoxy.streams.changes()` tell the items apart the same way:
-  an item whose sort key starts with a model's prefix is that model's (the longest prefix wins),
-  also for a model with a type attribute that the item does not carry, and `from_item()` of another
-  model's item raises `ItemDecodeError` naming it.
+- Collections, reads by key, `from_item()` and `dynamoxy.streams.changes()` tell the items apart
+  the same way: an item whose sort key starts with a model's prefix is that model's (the longest
+  prefix wins), also for a model with a type attribute that the item does not carry, and
+  `from_item()` of another model's item raises `ItemDecodeError` naming it.
+
+Reads by key see the model's own items, as queries and scans do
+([ADR 0027](../adr/0027-reads-by-key-find-the-models-own-items.md)). Where the item with a key is
+another model's (its type attribute names another model of the table, or another model's sort
+key prefix claims it), `get()` returns `None`, `exists()` returns `False`, `batch_get()` and
+`client.transact_get()` skip it as a missing key, and `get_or_raise()` and `refresh()` raise
+`ItemNotFoundError`, whose message names the other model. So a table that holds many rows of one
+entity and a settings row under a well-known id reads ids from user input without a special case:
+
+```python
+await client.model(Run).get(run_id)  # None where run_id is "settings", the Settings row's id
+```
+
+Writes by key are not checked against the entity before they are made: an update of another
+model's key is applied, and then raises `ItemDecodeError` saying so.
 
 A subclass of a model is a model of its own (`class Admin(Member, entity="Admin")`), with its own
 repository: a repository of `Member` raises `TypeError` for an `Admin` instance, which it would
-store as a `Member` without the subclass's fields, and its reads by key of an item whose type
-attribute names another model of the table raise `ItemDecodeError`. Write and read such items
-through `client.model(Admin)`, or a collection.
+store as a `Member` without the subclass's fields, and finds no `Member` where an `Admin` is
+stored. Write and read such items through `client.model(Admin)`, or a collection.
 
 ## Key templates
 

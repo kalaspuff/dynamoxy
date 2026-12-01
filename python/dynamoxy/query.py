@@ -118,6 +118,7 @@ class _Reader[T]:
         projected: frozenset[str] | None = None,
         partial: bool = False,
         select_all: bool = False,
+        empty: bool = False,
     ) -> None:
         self._client = client
         self._table = table
@@ -162,6 +163,9 @@ class _Reader[T]:
         # A local index that does not hold every attribute: DynamoDB reads the rest from the table.
         self._select_all = select_all
         self._prefetch = 0  # pages requested ahead of the one being read (see prefetch())
+        # A query of a partition that holds no item of the model, such as a guard item's: it reads
+        # nothing, and sends no request.
+        self._empty = empty
 
     def _replace(self, **changes: Any) -> Self:
         clone = copy.copy(self)
@@ -433,6 +437,8 @@ class _Reader[T]:
         if segment is not None:
             params["segment"], params["total_segments"] = segment
         params.update(builder.arguments())
+        if self._empty:
+            return {"items": [], "count": 0, "scanned_count": 0, "last_evaluated_key": None, "consumed_capacity": None}
         return await self._client.call(self._method, self._operation, table=self._table, model=self._model, **params)
 
     async def _page_of(self, output: dict[str, Any], keep: int | None = None) -> Page[T]:
@@ -695,6 +701,8 @@ class _Reader[T]:
                 params["segment"], params["total_segments"] = self._segment
             params["select"] = "COUNT"
             self._check_scan_filter(params)
+            if self._empty:
+                return 0
             params.update(builder.arguments())
             output = await self._client.call(
                 self._method, self._operation, table=self._table, model=self._model, **params
