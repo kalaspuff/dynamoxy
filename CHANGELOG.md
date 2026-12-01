@@ -8,6 +8,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-01
+
 ### Changed
 
 - [**breaking**] A model without an entity reads the items that no other model of its table
@@ -24,6 +26,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   where it decoded them as the model without an entity. Read such items through their own model,
   or `client.table(...)`. `verify_unique()` and `repair_unique()` audit the model's own items
   only, also for `SortKeyPrefix` models.
+
+### Bug fixes
+
+- **query:** Counts and key-only reads apply the checks made on the client (#261)
+- **repository:** [**breaking**] Models without an entity read only the items no other model claims (#262)
 
 ## [0.7.0] - 2026-12-01
 
