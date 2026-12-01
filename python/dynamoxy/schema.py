@@ -914,9 +914,6 @@ class EntityClaims:
         self.typed = typed
         self.prefixes = prefixes
 
-    def __bool__(self) -> bool:
-        return bool(self.typed or self.prefixes)
-
     def owner(self, item: Mapping[str, Any], sort_attribute: str | None) -> tuple[type, str] | None:
         """The model that claims ``item`` (or a key), and how, for messages; ``None`` where none does.
 
@@ -935,14 +932,17 @@ class EntityClaims:
         return None
 
 
-def table_claims(table: str, model: type) -> EntityClaims:
-    """What the models of ``table`` other than ``model`` claim of its items (see :class:`EntityClaims`)."""
+def table_claims(table: str, model: type) -> EntityClaims | None:
+    """What the models of ``table`` other than ``model`` claim of its items (``None``: nothing).
+
+    See :class:`EntityClaims`.
+    """
     typed: dict[str, dict[str, type]] = {}
     for key, other in _REGISTRY.items():
         if key[0] == table and other is not model:
             typed.setdefault(_TYPE_ATTRIBUTES[key], {})[key[1]] = other
     prefixes = {prefix: other for (name, prefix), other in _PREFIXES.items() if name == table and other is not model}
-    return EntityClaims(typed, prefixes)
+    return EntityClaims(typed, prefixes) if typed or prefixes else None
 
 
 class ModelSchema:
@@ -977,7 +977,7 @@ class ModelSchema:
         self.sort_key_prefix = options.sort_key_prefix
         # What the other models of the table claim, for a model without an entity, and the
         # registry generation it was computed for (see rest_claims()).
-        self._claims: tuple[int, EntityClaims] | None = None
+        self._claims: tuple[int, EntityClaims | None] = (-1, None)
         if self.type_attribute is not None and self.type_attribute in self.attributes:
             if not options.entity_field:
                 raise TypeError(
@@ -1189,14 +1189,15 @@ class ModelSchema:
         another model registers.
 
         Returns:
-            ``None`` for a model with an entity, or not stored in a table.
+            ``None`` when the other models claim nothing, and for a model with an entity or not
+            stored in a table.
         """
-        if self.type_attribute is not None or self.sort_key_prefix is not None or not self.is_table:
-            return None
         cached = self._claims
-        if cached is None or cached[0] != _registrations:
-            assert self.table is not None
-            cached = self._claims = (_registrations, table_claims(self.table, self.model))
+        if cached[0] != _registrations:
+            table = self.table
+            entityless = self.type_attribute is None and self.sort_key_prefix is None and self.is_table
+            claims = table_claims(table, self.model) if entityless and table is not None else None
+            cached = self._claims = (_registrations, claims)
         return cached[1]
 
     def check_claims(self, item: Mapping[str, Any]) -> None:
@@ -1209,7 +1210,7 @@ class ModelSchema:
                 how, not the value).
         """
         claims = self.rest_claims()
-        if not claims:
+        if claims is None:
             return
         found = claims.owner(item, self.sort_key.attribute if self.sort_key is not None else None)
         if found is not None:
@@ -1423,7 +1424,7 @@ class ModelSchema:
                 )
         if self.type_attribute is None:
             claims = self.rest_claims()
-            if not claims:
+            if claims is None:
                 return None
             return claims.owner(item, self.sort_key.attribute if self.sort_key is not None else None)
         stored = item.get(self.type_attribute)

@@ -350,7 +350,7 @@ class Repository[M]:
 
     def _load(self, item: dict[str, Any]) -> M:
         schema = self.schema
-        if schema.type_attribute is not None or schema.sort_key_prefix is not None or schema.rest_claims():
+        if schema.type_attribute is not None or schema.sort_key_prefix is not None or schema.rest_claims() is not None:
             self._check_entity(item)
         # Items come straight from responses: the instance's stored copy is the item itself.
         instance = schema._decode(item, item, self)
@@ -614,7 +614,9 @@ class Repository[M]:
         if load_into is not None and not self.client.hooks.has("after_load", self.model_class):
             type_attribute = schema.type_attribute
             entity = item.get(type_attribute) if type_attribute is not None else None
-            if (entity is None or entity == schema.entity) and not (schema.rest_claims() and self._other_entity(item)):
+            if (entity is None or entity == schema.entity) and not (
+                schema.rest_claims() is not None and self._other_entity(item) is not None
+            ):
                 values = schema._values_of(item)
                 if values is not None and schema._value_defaults:
                     try:
@@ -2060,7 +2062,7 @@ class Repository[M]:
         if schema.type_attribute is not None:
             names.append(schema.type_attribute)
         claims = schema.rest_claims()
-        if claims:
+        if claims is not None:
             names.extend(claims.typed)  # the other models' type attributes tell their items apart
         scan = self.table.scan(consistent=True).project(*dict.fromkeys(names))
         if segments is not None:
@@ -2470,7 +2472,7 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
         if not query or partition not in target_keys:
             options["auto_filter"] = ~schema._path(partition).begins_with(GUARD_PREFIX)
     claims = schema.rest_claims()
-    if claims:
+    if claims is not None:
         parts, checks = _rest_selection(schema, spec, claims, query_keys if query else set())
         guard = options.get("auto_filter")
         parts = [guard, *parts] if guard is not None else parts
