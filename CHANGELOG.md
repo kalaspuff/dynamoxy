@@ -8,6 +8,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Changed
 
 - [**breaking**] `ttl()` fields follow their annotation, as other fields do
@@ -26,6 +28,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   has a key, read the table: `await client.model(Run).table.get(Run.key(run_id)) is not None`.
   Guard items of unique values read as no item the same way, and a query of a guard item's
   partition reads nothing, without a request: no read tells whether a unique value is taken.
+
+### Bug fixes
+
+- **models:** [**breaking**] `ttl()` fields follow their annotation like other fields (#257)
+- **repository:** [**breaking**] Reads skip other models' items and the guard items of unique values (#258)
+
+### Documentation
+
+- `AnyCodec(numbers="float")` in the usage guide's table of types (#259)
 
 ## [0.6.0] - 2026-11-30
 
