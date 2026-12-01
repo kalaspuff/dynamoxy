@@ -35,7 +35,8 @@ await users.refresh(user)                          # reload in place (consistent
 In a table that several models share, a read by key finds the model's own items only, as queries
 do: where another model's item has the key, `get()` returns `None`, `exists()` `False`,
 `batch_get()` skips it, and `get_or_raise()` raises `ItemNotFoundError` naming the other model
-(see [single-table design](single-table-design.md)).
+(see [single-table design](single-table-design.md)). The guard items of unique values read as no
+item the same way (see [constraints](constraints-and-concurrency.md)).
 
 Key values are validated like the stored values, so a field's validators apply: with
 `email: Attr[str] = field(validators=(str.lower,))` as an index key,

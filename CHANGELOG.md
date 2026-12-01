@@ -24,6 +24,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   raised `ItemDecodeError`; `get_or_raise()` and `refresh()` raise `ItemNotFoundError`, naming the
   other model; and `exists()` returns `False`, where it returned `True`. To tell whether any item
   has a key, read the table: `await client.model(Run).table.get(Run.key(run_id)) is not None`.
+  Guard items of unique values read as no item the same way, and a query of a guard item's
+  partition reads nothing, without a request: no read tells whether a unique value is taken.
 
 ## [0.6.0] - 2026-11-30
 

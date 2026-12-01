@@ -679,6 +679,31 @@ async def test_reads_by_key_of_a_field_value_entity_skip_the_other_entities(clie
     assert await client.model(Settings).get("r1") is None
 
 
+class Coach(Model, table="teams", entity=dynamoxy.SortKeyPrefix("coach#")):
+    """A prefixed model with a unique value: its guard items share the table."""
+
+    team_id: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    email: Attr[str] = field(unique=True)
+
+
+class Athlete(Model, table="teams", entity=dynamoxy.SortKeyPrefix("athlete#")):
+    team_id: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+
+
+async def test_collection_queries_of_a_guard_partition_read_nothing(client: dynamoxy.Client) -> None:
+    await client.create_tables(Coach, Athlete)
+    await Coach.create(client, team_id="t1", sk="coach#1", email="ada@example.com")
+    [guard] = [item for item in await client.table("teams").scan().all() if item["team_id"].startswith("_unique#")]
+    teams = client.collection(Coach, Athlete)
+    # The collection checks prefixes on the client, which a count does not apply: a guard item's
+    # partition is read as holding nothing instead.
+    assert await teams.query(team_id=guard["team_id"]).all() == []
+    assert await teams.query(team_id=guard["team_id"]).count() == 0
+    assert [type(item).__name__ for item in await teams.query(team_id="t1").all()] == ["Coach"]
+
+
 def test_entities_by_sort_key_prefix_or_field_value_are_declared_correctly() -> None:
     class Flat(Model, table="flat", entity=dynamoxy.SortKeyPrefix("x#")):
         flat_id: Attr[str] = partition_key()
