@@ -85,7 +85,7 @@ await client.model(Run).get(run_id)  # None where run_id is "settings", the Sett
 
 Writes by key are not checked against the entity before they are made: an update of another
 model's key is applied, and then raises `ItemDecodeError` saying so. A model without an entity
-refuses such keys (below).
+refuses the keys that another model's sort key prefix claims (below).
 
 A subclass of a model is a model of its own (`class Admin(Member, entity="Admin")`), with its own
 repository: a repository of `Member` raises `TypeError` for an `Admin` instance, which it would
@@ -131,9 +131,12 @@ replies = await client.model(Reply).query(thread="t").all()  # the replies, not 
   key condition says "does not begin with"). The items left out still consume read capacity, and
   `count()` of such a query transfers the keys of the items it reads. On an index that does not
   hold another model's type attribute, only `hydrate()` tells that model's entries apart.
-- Writes refuse a key that another model claims, with `ValueError` before any request
-  (`Reply.create(client, thread="t", sk="header", body="...")`): the item would be a `Header`,
-  which reads of `Reply` leave out.
+- Writes refuse a key that another model's sort key prefix claims, with `ValueError` before any
+  request (`Reply.create(client, thread="t", sk="header", body="...")`): the item would be a
+  `Header`, which reads of `Reply` leave out. A key holds no type attribute, so a write by key
+  cannot tell an item that another model claims by its entity name or `FieldValue`: as for models
+  with an entity, an update or delete by key of such an item is applied, and then raises
+  `ItemDecodeError` saying so.
 - `dynamoxy.streams.changes()` gives it the items that no other model of the table claims, also a
   model that was not given, and `verify_unique()` audits its own items only.
 - The other models are those defined for the table: a model defined later claims its items from

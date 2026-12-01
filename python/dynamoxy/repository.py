@@ -493,9 +493,13 @@ class Repository[M]:
     def _write_key(self, target: Any) -> dict[str, Any]:
         """The key a write of ``target`` addresses (see :meth:`_target_key`), refused where it is another entity's.
 
+        A key holds no type attribute: an item that another model claims by its entity name is
+        refused once the write returns it (:meth:`_load_written`), as for models with an entity.
+
         Raises:
-            ValueError: The model has no entity, and another model of the table claims the key:
-                an item written there would be that model's (see :meth:`ModelSchema.check_claims`).
+            ValueError: The model has no entity, and another model's sort key prefix claims the
+                key: an item written there would be that model's (see
+                :meth:`ModelSchema.check_claims`).
         """
         key = self._target_key(target)
         self.schema.check_claims(key)

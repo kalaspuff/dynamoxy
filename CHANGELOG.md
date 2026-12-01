@@ -18,7 +18,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `get_or_raise()` and `refresh()` raise `ItemNotFoundError`), its queries and scans leave the item
   out, and `from_item()` raises `ItemDecodeError`, where they decoded it as the model or raised
   `ItemDecodeError`. Its writes raise `ValueError` before any request for a key that another
-  model claims, and `streams.changes()` skips the records of other models that were not given,
+  model's sort key prefix claims (an update or delete by key of an item that another model claims
+  by its entity name is applied, and then raises `ItemDecodeError`, as for models with an
+  entity), and `streams.changes()` skips the records of other models that were not given,
   where it decoded them as the model without an entity. Read such items through their own model,
   or `client.table(...)`. `verify_unique()` and `repair_unique()` audit the model's own items
   only, also for `SortKeyPrefix` models.

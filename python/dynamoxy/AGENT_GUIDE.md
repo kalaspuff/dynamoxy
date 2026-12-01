@@ -746,7 +746,9 @@ class Order(Model, table="app", entity="Order"):
   `SortKeyPrefix("header")` row). Its reads by key find no item where another model claims the
   item, its queries and scans leave such items out (prefixes in a query of the table are checked
   on the client, and `count()` then transfers the keys of the items it reads), and its writes
-  raise `ValueError` for a key that another model claims.
+  raise `ValueError` for a key that another model's sort key prefix claims (an update or delete
+  by key of an item that another model claims by its entity name is applied, and then raises
+  `ItemDecodeError`).
 
 ## 10. Tables
 

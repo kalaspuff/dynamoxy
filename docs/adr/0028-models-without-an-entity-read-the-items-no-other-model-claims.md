@@ -41,12 +41,18 @@ dynamoxy 0.7.0). A reply written at such a key was an item that collections, `fr
   not begin with", and DynamoDB refuses filters on the key attributes of what a query reads), and
   a type attribute that an index may not hold. `count()`, `exists()` and projections apply the
   checks too.
-* Writes of the model refuse a key or an item that another model claims, with `ValueError`
-  before any request (create, put, save, update and upserts, delete, batch and transaction
-  writes): stored, the item would be the other model's, and reads of the model would not find
-  it. `SortKeyPrefix` models refuse keys outside their prefix the same way, also for reads; a
-  model without an entity refuses them for writes only, so that a read of a key from user input
-  finds no item rather than raising.
+* Writes of the model refuse a key that another model's sort key prefix claims, and an item
+  whose type attribute holds another model's entity name, with `ValueError` before any request
+  (create, put, save, update and upserts, delete, batch and transaction writes): stored, the item
+  would be the other model's, and reads of the model would not find it. `SortKeyPrefix` models
+  refuse keys outside their prefix the same way, also for reads; a model without an entity
+  refuses them for writes only, so that a read of a key from user input finds no item rather
+  than raising.
+* A key holds no type attribute, so a write by key cannot tell an item that another model
+  claims by its entity name or `FieldValue`. As ADR 0027 decided for models with an entity, such
+  writes are not checked against the stored item before they are made: an update or delete by
+  key of another model's item is applied, and then raises `ItemDecodeError` saying so, and a
+  `put()` replaces it with an item of the model.
 * `streams.changes()` gives the model without an entity the items that no other model of its
   table claims, also a model that was not given: those records are skipped, as records of entity
   names that were not given are.

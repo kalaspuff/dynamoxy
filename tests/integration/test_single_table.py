@@ -935,6 +935,15 @@ async def test_a_model_without_an_entity_writes_no_item_that_another_model_claim
     # Keys that no other model claims are written as before, also the lock's id.
     await Reply.create(client, thread="t", sk="lock", body="x")
     assert await replies.get("t", "lock") is not None
+    # A key holds no type attribute: a write by key cannot tell the lock's item, and is applied
+    # before the item it returns is refused, as for models with an entity (ADR 0027).
+    await ThreadLock.create(client, thread="t", sk="lock#2")
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"^Reply: the update was applied, .*another model, ThreadLock"):
+        await replies.update(Reply.key("t", "lock#2"), Reply.body.set("x"))
+    assert (await client.model(ThreadLock).get_or_raise("t", "lock#2")).kind == "lock"
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"^Reply: the delete was applied, .*another model, ThreadLock"):
+        await replies.delete(Reply.key("t", "lock#2"))
+    assert await client.model(ThreadLock).get("t", "lock#2") is None
 
 
 async def test_a_model_registered_later_claims_its_items_from_the_model_without_an_entity(

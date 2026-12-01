@@ -1203,7 +1203,9 @@ class ModelSchema:
     def check_claims(self, item: Mapping[str, Any]) -> None:
         """Refuses a key (or an item) of a model without an entity that another model's entity claims.
 
-        Stored, it would be the other model's item, which reads of this model leave out.
+        Stored, it would be the other model's item, which reads of this model leave out. A key
+        tells the claims of sort key prefixes (and of a type attribute that is a key attribute);
+        an item, those of the type attributes it holds too.
 
         Raises:
             ValueError: Another model of the table claims the key or item (the message names it and
