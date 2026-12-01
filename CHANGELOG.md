@@ -10,6 +10,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changed
 
+- [**breaking**] `ttl()` fields follow their annotation, as other fields do
+  ([ADR 0026](docs/adr/0026-ttl-fields-follow-their-annotation.md)). A field declared
+  `Attr[datetime]` (or `Annotated[datetime, TTL()]`) refuses `None`, and a stored item without the
+  attribute reads its default (a `default_factory=lambda values: ...` computes it from the stored
+  values), so that the next write stores an expiry; such items read `None` before, and were
+  written back without one, so they never expired. Without a default, such an item raises
+  `ItemDecodeError`, and an upsert by key must set the field. Fields declared `X | None` behave as
+  before: declare `Attr[datetime | None]` where items may have no expiry.
 - [**breaking**] Reads by key find no item where the item with the key belongs to another model
   of the table, as queries do ([ADR 0027](docs/adr/0027-reads-by-key-find-the-models-own-items.md)):
   `get()` returns `None` and `batch_get()` and `client.transact_get()` skip the key, where they

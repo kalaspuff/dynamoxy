@@ -116,7 +116,8 @@ needs `populate_by_name=True`: without it the model raises `TypeError` when it i
 | `Unique()` | unique value with guard items |
 | `AttributeName("name")` | stored attribute name |
 | `Template("STATUS#{status}")` | derived field |
-| `CreatedAt()`, `UpdatedAt()`, `Version()`, `TTL()` | automatic fields (declare them optional with a `None` default); `CreatedAt("iso_z")` chooses a timestamp format |
+| `CreatedAt()`, `UpdatedAt()`, `Version()` | automatic fields (declare them optional with a `None` default); `CreatedAt("iso_z")` chooses a timestamp format |
+| `TTL()` | the Time to Live attribute (epoch seconds), set like any field: `Annotated[datetime \| None, TTL()] = None` for items that may never expire, `Annotated[datetime, TTL()]` when every item must |
 | `UseCodec(codec)` | custom storage (`Annotated[X \| None, UseCodec(...)]` stays optional) |
 
 Class keywords are the same as for native models, including `datetime_format`

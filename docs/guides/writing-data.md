@@ -271,6 +271,6 @@ holds for a missing item.
 
 ## Time to Live
 
-Set a `ttl(default=None)` field to a `datetime`; DynamoDB deletes expired items within a few
-days. Until then they are still returned: filter them out in reads that must not see them
-(`.filter(Session.expires_at > now)`).
+Set a `ttl()` field to a `datetime` (`None`, in a field declared `X | None`, is no expiry);
+DynamoDB deletes expired items within a few days. Until then they are still returned: filter them
+out in reads that must not see them (`.filter(Session.expires_at > now)`).

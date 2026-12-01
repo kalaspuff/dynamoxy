@@ -1,6 +1,7 @@
 # 0019: A missing attribute reads as `None` or an empty set where the field can hold one
 
-Status: Accepted (amends [0008](0008-stored-formats.md))
+Status: Accepted (amends [0008](0008-stored-formats.md)), amended by
+[0026](0026-ttl-fields-follow-their-annotation.md) (`ttl()` fields follow their annotation)
 
 ## Context
 

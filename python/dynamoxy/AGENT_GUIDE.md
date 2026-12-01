@@ -114,7 +114,7 @@ values are stored (see `dynamoxy.codecs`):
 | `dict[str, X]` | `M` |
 | a `dynamoxy.Document` or pydantic model | `M` |
 | `X \| None`, `Literal[..., None]` | `X`, or nothing when `None`, which reads back as `None` (also with a `codec=` of its own) |
-| `Any` | as given; numbers read back as `int` when whole, else as `Decimal` |
+| `Any` | as given; numbers read back as `int` when whole, else as `Decimal`, or as `float` with `field(codec=AnyCodec(numbers="float"))` (`DictCodec(AnyCodec(numbers="float"))` for a `dict[str, Any]`; both in `dynamoxy.codecs`) |
 | `dynamoxy.JsonValue`, `pydantic.JsonValue` (`dict[str, JsonValue]`, ...) | `M`, `L`, `N`, `S`, `BOOL` (`NULL` inside); numbers read back as `int` or `float`, as JSON gives them |
 
 Reading is exact: a stored value of another type, or one the field's type cannot hold (`2.5` in an
@@ -176,7 +176,13 @@ Automatic fields are set by dynamoxy and are not constructor arguments:
 | `dynamoxy.created_at()` | `datetime` of the first write |
 | `dynamoxy.updated_at()` | `datetime` of every write |
 | `dynamoxy.version()` | `str`, a random token, new on every write; enables optimistic locking |
-| `dynamoxy.ttl(default=None)` | `datetime` (stored as epoch seconds) after which DynamoDB deletes the item |
+
+`dynamoxy.ttl()` declares the Time to Live attribute: a `datetime` (stored as epoch seconds) or
+`int` after which DynamoDB deletes the item. The application sets it like any field, and its
+annotation decides whether it can be `None`, which is no expiry (no attribute):
+`expires_at: Attr[datetime | None] = ttl(default=None)` for items that may never expire, or
+`expires_at: Attr[datetime] = ttl(default_factory=lambda values: ...)` when every item must:
+`None` is then refused, and a stored item without the attribute reads the default.
 
 Timestamp formats: `"iso"` (default, `2026-10-13T08:48:47.966937+00:00`), `"iso_z"`
 (`2026-10-13T08:48:47.966937Z`, the RFC 3339 style with a `Z` suffix), `"epoch"` and
