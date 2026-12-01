@@ -15,6 +15,7 @@ import pytest
 
 import dynamoxy
 from dynamoxy import F, testing
+from dynamoxy.query import ItemCheck
 from tests.models import Event
 
 
@@ -57,7 +58,9 @@ async def test_reads_ahead_keep_limits_filters_and_cursors(events: dynamoxy.Repo
 async def test_reads_ahead_give_the_same_pages_when_checks_on_the_client_remove_items(
     events: dynamoxy.Repository[Event],
 ) -> None:
-    even = events.query(stream="s").page_size(4)._replace(checks=(lambda item: item["seq"] % 2 == 0,))
+    even = (
+        events.query(stream="s").page_size(4)._replace(checks=(ItemCheck(("seq",), lambda item: item["seq"] % 2 == 0),))
+    )
     for limit in (5, 2, None):
         reader = even.limit(limit) if limit is not None else even
         expected = await pages_of(reader)

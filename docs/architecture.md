@@ -146,7 +146,11 @@ applied, so none of this makes `commit()` raise.
    entity filter (`_type`) or guard-item filter where needed (`repository._reader_options`).
    Such filters are kept apart from the caller's filters, which are checked against what an
    index holds. A guard-item filter is left out where DynamoDB refuses one, on the key
-   attributes of what a query reads.
+   attributes of what a query reads. Conditions no request can express (a sort key prefix once
+   `where()` replaced it, an entity on a key attribute of what a query reads) are checked on the
+   client (`query.ItemCheck`, which names the attributes it reads): projections read those
+   attributes too, and `count()` reads them instead of sending `Select=COUNT`, and counts the
+   items that pass.
 2. Each page is one `Query` call (`Limit` = `page_size`, or what a `limit` still needs, four
    times more after a page that filters or checks left short, at most `page_size`);
    `LastEvaluatedKey` becomes an opaque cursor (`query.encode_cursor`: base64url JSON of typed

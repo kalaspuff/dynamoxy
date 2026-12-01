@@ -650,6 +650,54 @@ async def test_entities_of_existing_layouts_by_sort_key_prefix_or_field_value(cl
         await client.model(Plan).update(upserted, Plan.record_type.set("header"))
 
 
+async def test_counts_and_key_reads_apply_the_checks_made_on_the_client(client: dynamoxy.Client) -> None:
+    # No request can express these conditions, so dynamoxy checks the items on the client: the
+    # prefix of a model's sort keys once where() replaced it, and the entity of each item of a
+    # collection that mixes field values and sort key prefixes. Counts, exists() and projections
+    # see what iteration returns.
+    await client.create_tables(Round, Plan, Header, Memo)
+    raw = client.table("plans")
+    for item in (
+        {"plan_id": "p1", "sk": "round#0001", "number": 1},
+        {"plan_id": "p1", "sk": "plan#0001", "record_type": "plan", "title": "First"},
+        {"plan_id": "p1", "sk": "other"},  # an item of no model
+        {"plan_id": "p2", "sk": "plan#0001", "record_type": "plan", "title": "Second"},
+    ):
+        await raw.put(item)
+    later = Round.query(client, plan_id="p1").where(Round.sk >= "other")
+    assert [round_.number for round_ in await later.all()] == [1]
+    requests: list[dict[str, object]] = []
+
+    async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        requests.append(request.params)
+        return await call_next(request)
+
+    remove = client.use(record)
+    assert await later.count() == 1, "neither the Plan nor the item of no model"
+    assert await client.model(Round).count(plan_id="p1") == 1
+    remove()
+    # The checked count reads the keys (the same read capacity); a key condition selects the rest.
+    assert [(params.get("select"), "projection_expression" in params) for params in requests] == [
+        (None, True),
+        ("COUNT", False),
+    ]
+    plans = client.collection(Round, Plan, Header)
+    assert sorted(type(item).__name__ for item in await plans.query(plan_id="p1").all()) == ["Plan", "Round"]
+    assert await plans.query(plan_id="p1").count() == 2
+    # A projection of the keys alone left the checks without the type attribute: the Plan was lost.
+    assert await plans.query(plan_id="p2").exists()
+    assert await plans.query(plan_id="p2").project("sk").all() == [{"sk": "plan#0001"}]
+    assert await plans.query(plan_id="p2").count() == 1
+    assert await plans.scan().count() == 3
+    # A model without an entity, whose sort key template has a constant prefix.
+    await Memo.create(client, user_id="u1", memo_id="m1")
+    await client.table("memos").put({"pk": "USER#u1", "sk": "ZZZ"})
+    memos = Memo.query(client, user_id="u1").where(Memo.sk >= "MEMO#")
+    assert [memo.memo_id for memo in await memos.all()] == ["m1"]
+    assert await memos.count() == 1
+    assert await memos.limit(1).count() == 1
+
+
 class Run(Model, table="reviews", entity=dynamoxy.FieldValue("record_type", "run")):
     """Many rows of one entity, keyed by ids from user input..."""
 

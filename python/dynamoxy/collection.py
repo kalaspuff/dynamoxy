@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from dynamoxy.expressions import F, or_
-from dynamoxy.query import Query, Scan
+from dynamoxy.query import ItemCheck, Query, Scan
 from dynamoxy.repository import guard_partition, index_key_attributes, projects_attribute, projects_every_field
 from dynamoxy.schema import model_of_prefix, schema_of
 
@@ -143,10 +143,12 @@ class Collection[M]:
             return {"auto_filter": parts[0]}
         if filterable and not (self.type_attribute is not None and self._prefixes):
             return {"auto_filter": or_(*parts)}
+        attributes = tuple(name for name in (self.type_attribute, self.sort_attribute) if name is not None)
+        check = ItemCheck(attributes, self._matches)
         if filterable:
             # Items of prefixed models carry no type attribute: either part selects an item.
-            return {"auto_filter": or_(*parts), "checks": (self._matches,)}
-        return {"checks": (self._matches,)}
+            return {"auto_filter": or_(*parts), "checks": (check,)}
+        return {"checks": (check,)}
 
     def query(self, *, index: str | None = None, consistent: bool = False, **key_values: Any) -> Query[M]:
         """Every item of the collection's models in one partition.

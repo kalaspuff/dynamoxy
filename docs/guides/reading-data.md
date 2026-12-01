@@ -242,7 +242,11 @@ continue a scan with one segment's cursor, `.segment(index, total).after(cursor)
 
 `await users.count()` scans the model's items; `await orders.count(customer_id="c1")` counts a
 partition with a query. Both read every matching item (without transferring them), and ignore a
-`.project(...)`. A parallel scan counts every segment from its start, so
+`.project(...)`. A read whose items dynamoxy checks on the client, for a condition no request can
+express (the prefix of a model's sort keys once `where()` replaced it, or the entity of each item
+of a collection that mixes entity names and sort key prefixes), transfers the keys and what the
+checks read instead, at the same read capacity, and counts the items that pass, as iterating it
+returns them. A parallel scan counts every segment from its start, so
 `scan().segments(n).after(cursor).count()` raises `TypeError`, as iterating it does. For counters
 that must be cheap, maintain them in an item with `update(..., X.count.add(1))`.
 

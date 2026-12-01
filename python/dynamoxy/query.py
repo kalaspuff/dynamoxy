@@ -75,8 +75,28 @@ def decode_cursor(cursor: str) -> dict[str, Any]:
 #: reads), or an async function that looks them up (dict-level reads of any table).
 type KeyNames = tuple[str, ...] | Callable[[], Awaitable[tuple[str, ...]]]
 
-#: A check of a stored item on the client, for conditions a request cannot express.
-type ItemCheck = Callable[[dict[str, Any]], bool]
+
+class ItemCheck:
+    """A check of each stored item on the client, for a condition a request cannot express.
+
+    Reads that return only some attributes (``project()``, ``exists()``, ``count()``) read the
+    attributes it names too, so that it sees what it checks.
+
+    Args:
+        attributes: The top-level attributes such reads must return for the check: none for a
+            check that lets an item without them pass.
+        test: Whether an item passes.
+    """
+
+    __slots__ = ("attributes", "test")
+
+    def __init__(self, attributes: tuple[str, ...], test: Callable[[dict[str, Any]], bool]) -> None:
+        self.attributes = attributes
+        self.test = test
+
+    def __call__(self, item: dict[str, Any]) -> bool:
+        return self.test(item)
+
 
 #: How much larger the next request gets when filters (the caller's, or those dynamoxy adds
 #: itself) or checks on the client removed items from a page: a few requests then find what a
@@ -407,6 +427,17 @@ class _Reader[T]:
     def _item_checks(self) -> tuple[ItemCheck, ...]:
         return self._checks + self._where_checks if self._where is not None else self._checks
 
+    def _checked_attributes(self, checks: tuple[ItemCheck, ...]) -> tuple[str, ...]:
+        """The attributes ``checks`` read that the read can return: those the index holds.
+
+        An index entry lacks the others, as the checks expect of entries (a type attribute that
+        an index created before dynamoxy projected it does not hold); a projection that named
+        one would be refused by a global index and read the item from the table for a local one.
+        """
+        projected = self._projected
+        names = dict.fromkeys(name for check in checks for name in check.attributes)
+        return tuple(name for name in names if projected is None or name in projected)
+
     async def _request(
         self, start: dict[str, Any] | None, limit: int | None, *, segment: tuple[int, int] | None = None
     ) -> dict[str, Any]:
@@ -424,13 +455,16 @@ class _Reader[T]:
         checks = self._item_checks()
         # A projection reads the key attributes too when a limit may cut the page (its cursor),
         # when items are checked on the client (the sort key prefix that where() replaced), for
-        # hydration (the table key) and for partial instances (their keys); the decoder of dicts
-        # leaves out what was not asked for.
+        # hydration (the table key) and for partial instances (their keys), and the attributes
+        # the checks read (hydrated items are checked whole); the decoder of dicts leaves out
+        # what was not asked for.
         names = (
             await self._resolve_key_names()
             if self._projection and (self._limit is not None or checks or self._hydrate or self._as_model)
             else None
         )
+        if self._projection and checks and not self._hydrate:
+            names = tuple(dict.fromkeys((*(names or ()), *self._checked_attributes(checks))))
         params = self._params(builder, start, limit, names)
         self._check_scan_filter(params)
         segment = segment or self._segment
@@ -672,8 +706,11 @@ class _Reader[T]:
     async def count(self) -> int:
         """The number of matching items (``Select=COUNT``; reads every page, returns no items).
 
-        DynamoDB counts what matches the key condition and the filters; checks dynamoxy makes on
-        the client (see ``where()``) do not apply.
+        DynamoDB counts what matches the key condition and the filters. A read whose items
+        dynamoxy checks on the client, for a condition no request can express (the prefix of a
+        model's sort keys once ``where()`` replaced it, a collection that mixes entity names
+        and sort key prefixes), reads the attributes the checks need instead, which consumes the
+        same read capacity, and counts the items that pass, as iterating it returns them.
         """
         if self._projection:
             # A count returns no attributes: a projection's names would be unused in the request.
@@ -692,6 +729,14 @@ class _Reader[T]:
             )
             total = sum(totals)
             return min(total, self._limit) if self._limit is not None else total
+        checks = self._item_checks()
+        # The keys and what the checks read, of each item (index entries are checked as the index
+        # holds them, not hydrated); whole items where the keys are unknown.
+        names = (
+            tuple(dict.fromkeys((*(await self._resolve_key_names() or ()), *self._checked_attributes(checks))))
+            if checks
+            else ()
+        )
         total = 0
         start = self._start
         while True:
@@ -699,7 +744,12 @@ class _Reader[T]:
             params = self._params(builder, start, self._page_size)
             if self._segment is not None:
                 params["segment"], params["total_segments"] = self._segment
-            params["select"] = "COUNT"
+            if checks:
+                params.pop("select", None)
+                if names:
+                    params["projection_expression"] = builder.projection(tuple(F(name) for name in names))
+            else:
+                params["select"] = "COUNT"
             self._check_scan_filter(params)
             if self._empty:
                 return 0
@@ -707,7 +757,10 @@ class _Reader[T]:
             output = await self._client.call(
                 self._method, self._operation, table=self._table, model=self._model, **params
             )
-            total += output["count"]
+            if checks:
+                total += sum(1 for item in output["items"] if all(check(item) for check in checks))
+            else:
+                total += output["count"]
             if self._limit is not None and total >= self._limit:
                 return self._limit
             start = output["last_evaluated_key"]
