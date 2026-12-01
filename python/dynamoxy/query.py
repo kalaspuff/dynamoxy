@@ -83,8 +83,10 @@ class ItemCheck:
     attributes it names too, so that it sees what it checks.
 
     Args:
-        attributes: The top-level attributes such reads must return for the check: none for a
-            check that lets an item without them pass.
+        attributes: The top-level attributes the check reads, which such reads ask for where the
+            index holds them; ``count()`` applies only the checks whose attributes it can read.
+            None for a check that passes the entries without its attribute, which an index may
+            not hold.
         test: Whether an item passes.
     """
 
@@ -427,6 +429,20 @@ class _Reader[T]:
     def _item_checks(self) -> tuple[ItemCheck, ...]:
         return self._checks + self._where_checks if self._where is not None else self._checks
 
+    def _counted_checks(self) -> tuple[ItemCheck, ...]:
+        """The checks ``count()`` applies: those whose attributes the read returns.
+
+        A check that names no attribute passes the entries that lack the one it checks, and a
+        check of an attribute the index does not hold would see none: counts leave both to
+        DynamoDB (``Select=COUNT``), as its filter already selected those entries.
+        """
+        projected = self._projected
+        return tuple(
+            check
+            for check in self._item_checks()
+            if check.attributes and (projected is None or projected.issuperset(check.attributes))
+        )
+
     def _checked_attributes(self, checks: tuple[ItemCheck, ...]) -> tuple[str, ...]:
         """The attributes ``checks`` read that the read can return: those the index holds.
 
@@ -707,9 +723,10 @@ class _Reader[T]:
         """The number of matching items (``Select=COUNT``; reads every page, returns no items).
 
         DynamoDB counts what matches the key condition and the filters. A read whose items
-        dynamoxy checks on the client, for a condition no request can express (the prefix of a
-        model's sort keys once ``where()`` replaced it, a collection that mixes entity names
-        and sort key prefixes), reads the attributes the checks need instead, which consumes the
+        dynamoxy checks on the client, for a condition on a key attribute of what a query reads
+        (where DynamoDB refuses filters: the prefix of a model's sort keys once ``where()``
+        replaced it, the entities of a collection that mixes entity names and sort key
+        prefixes), reads the keys and the attributes the checks need instead, which consumes the
         same read capacity, and counts the items that pass, as iterating it returns them.
         """
         if self._projection:
@@ -729,7 +746,7 @@ class _Reader[T]:
             )
             total = sum(totals)
             return min(total, self._limit) if self._limit is not None else total
-        checks = self._item_checks()
+        checks = self._counted_checks()
         # The keys and what the checks read, of each item (index entries are checked as the index
         # holds them, not hydrated); whole items where the keys are unknown.
         names = (
