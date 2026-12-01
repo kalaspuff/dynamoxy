@@ -705,6 +705,13 @@ class Repository[M]:
             template = sort_spec.template
             if template is None or not template.prefix.startswith(prefix):
                 automatic = F(sort_spec.attribute).begins_with(prefix)
+        options: dict[str, Any] = self._reader_options(spec, query=True)
+        empty = guard_partition(self.schema, partition_spec.attribute, partition_value)
+        if spec is not None and partition_spec.attribute == self.schema.type_attribute:
+            # An index keyed on the type attribute (entity=FieldValue): each partition holds the
+            # entries of one entity, the model's (nothing to check) or another's (none of its items).
+            options = dict(options, checks=())
+            empty = empty or partition_value != self.schema.entity
         return Query(
             self.client,
             self.table_name,
@@ -719,8 +726,8 @@ class Repository[M]:
             decode_partial=self._partial_decoder,
             auto_sort=automatic,
             explicit_sort=explicit,
-            empty=guard_partition(self.schema, partition_spec.attribute, partition_value),
-            **self._reader_options(spec, query=True),
+            empty=empty,
+            **options,
         )
 
     def _stored_query_key(
@@ -2410,13 +2417,14 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
     if type_attribute is not None and entity is not None:
         path = schema._path(type_attribute)
         if query and type_attribute in query_keys:
-            # An index keyed on the type attribute (entity=FieldValue): checked on the client.
-            options["checks"] = (_entity_check(type_attribute, entity),)
+            # An index keyed on the type attribute (entity=FieldValue): checked on the client, where
+            # the partition value does not decide it (see query()).
+            options["checks"] = (_entity_check(type_attribute, entity, keyed=True),)
         elif spec is None or projects_attribute(schema, spec, type_attribute):
             options["auto_filter"] = path == entity
         else:
             options["auto_filter"] = path.not_exists() | (path == entity)
-            options["checks"] = (_entity_check(type_attribute, entity),)
+            options["checks"] = (_entity_check(type_attribute, entity, keyed=False),)
     elif prefix is not None and table_sort is not None:
         # entity=SortKeyPrefix: a key condition selects the model's items where the query reads the
         # table's sort key as its own (see query()); elsewhere a filter, or a check on the client
@@ -2488,15 +2496,16 @@ def _same_value(spec: FieldSpec, old: Any, new: Any) -> bool:
         return False
 
 
-def _entity_check(attribute: str, entity: str) -> ItemCheck:
+def _entity_check(attribute: str, entity: str, *, keyed: bool) -> ItemCheck:
     """Items whose ``attribute`` names ``entity``, or that lack it.
 
-    Entries of an index keyed on the attribute hold it as a key, and entries of an index created
-    before dynamoxy projected the type attribute lack it, and pass: there the check applies to
-    the items ``hydrate()`` reads. So projections need not read it (and must not: an index may
-    not hold it).
+    ``keyed``: the attribute is a key of what the query reads, so every entry holds it, and
+    counts check it. Otherwise the entries of an index created before dynamoxy projected the
+    type attribute lack it, and pass: the check applies to the items ``hydrate()`` reads, and
+    names no attribute, so that projections do not ask the index for it (a global index refuses
+    that) and counts leave it to the filter DynamoDB applies.
     """
-    return ItemCheck((), functools.partial(_has_entity, attribute, entity))
+    return ItemCheck((attribute,) if keyed else (), functools.partial(_has_entity, attribute, entity))
 
 
 def _prefix_check(attribute: str, prefix: str) -> ItemCheck:

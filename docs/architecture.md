@@ -149,8 +149,9 @@ applied, so none of this makes `commit()` raise.
    attributes of what a query reads. Conditions no request can express (a sort key prefix once
    `where()` replaced it, an entity on a key attribute of what a query reads) are checked on the
    client (`query.ItemCheck`, which names the attributes it reads): projections read those
-   attributes too, and `count()` reads them instead of sending `Select=COUNT`, and counts the
-   items that pass.
+   attributes too, where the index holds them, and `count()` of a read with checks it can apply
+   reads the keys and those attributes instead of sending `Select=COUNT`, and counts the items
+   that pass.
 2. Each page is one `Query` call (`Limit` = `page_size`, or what a `limit` still needs, four
    times more after a page that filters or checks left short, at most `page_size`);
    `LastEvaluatedKey` becomes an opaque cursor (`query.encode_cursor`: base64url JSON of typed

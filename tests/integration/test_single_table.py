@@ -696,6 +696,20 @@ async def test_counts_and_key_reads_apply_the_checks_made_on_the_client(client: 
     assert [memo.memo_id for memo in await memos.all()] == ["m1"]
     assert await memos.count() == 1
     assert await memos.limit(1).count() == 1
+    # Where no check can tell more than DynamoDB's filter, counts stay Select=COUNT: an index that
+    # does not declare the type attribute (whose entries may lack it, and pass), and an index
+    # keyed on it, whose partition holds one entity (another's holds none of the model's items).
+    await client.create_tables(Payment, Refund)
+    await Payment.create(client, account_id="a1", payment_id="p1")
+    await Refund.create(client, account_id="a1", refund_id="r1")
+    await Plan.create(client, plan_id="p3", sk="plan#0001")
+    requests.clear()
+    client.use(record)
+    assert await Payment.query(client, index=Payment.by_state, state="open").count() == 1
+    assert await Plan.query(client, index=Plan.by_type, record_type="plan").count() == 3
+    assert await Plan.query(client, index=Plan.by_type, record_type="header").count() == 0
+    assert await Plan.query(client, index=Plan.by_type, key={"record_type": "header"}).all() == []
+    assert [params.get("select") for params in requests] == ["COUNT", "COUNT"], "no request for another entity"
 
 
 class Run(Model, table="reviews", entity=dynamoxy.FieldValue("record_type", "run")):
