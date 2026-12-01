@@ -21,7 +21,8 @@ It is authoritative for the installed version; this skill only summarizes it.
    table names in models.
 2. Models subclass `dynamoxy.Model` (or `dynamoxy.PydanticModel`) with `table="..."`; fields are
    `Attr[T]` with `field()`, `partition_key()`, `sort_key()`; automatic fields use `created_at()`,
-   `updated_at()`, `version()`, `ttl(default=None)`.
+   `updated_at()`, `version()`; the Time to Live attribute is a field set with `ttl()`
+   (`Attr[datetime | None] = ttl(default=None)` when items may never expire).
 3. All access goes through the model's classmethods (`Model.create(client, ...)`,
    `Model.get(client, ...)`, `Model.query(client, ...)`, `Model.scan(client)`), the client's typed model operations
    (`client.model(Model)`, a `Repository[Model]`) or a `Repository[Model]` subclass with domain

@@ -531,10 +531,14 @@ def ttl(
     """The Time to Live attribute: when DynamoDB may delete the item.
 
     A ``datetime`` (or ``int`` epoch seconds) after which DynamoDB deletes the item, typically
-    within a few days; reads may still return it until then. Like any field it is required
-    unless it has a default: ``expires_at: Attr[datetime | None] = ttl(default=None)``, or one
-    computed from the fields declared before it, as with :func:`field`
-    (``ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))``).
+    within a few days; reads may still return it until then. The application sets it, and it
+    follows its annotation like any field: it is required unless it has a default, and can be
+    ``None`` (no expiry, stored as no attribute) only when declared so:
+    ``expires_at: Attr[datetime | None] = ttl(default=None)``. A default can be computed from the
+    fields declared before it, as with :func:`field`
+    (``ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))``); in a field
+    declared without ``None`` it also fills stored items without the attribute, so that every
+    item expires.
 
     Stored as epoch seconds. ``client.create_tables()`` and ``ensure_tables()`` enable TTL on it.
     """

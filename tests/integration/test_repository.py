@@ -1403,6 +1403,53 @@ async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> N
         await passes.update(Pass.key("p5"), Pass.holder.set("cy"), upsert=True)
 
 
+class Stay(Model, table="stays"):
+    """A TTL field declared without ``None``: every item expires."""
+
+    stay_id: Attr[str] = partition_key()
+    starts_at: Attr[datetime]
+    guest: Attr[str] = field(default="")
+    expires_at: Attr[datetime] = dynamoxy.ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))
+
+
+class Lease(Model, table="leases"):
+    """A required TTL field without a default."""
+
+    lease_id: Attr[str] = partition_key()
+    holder: Attr[str] = field(default="")
+    expires_at: Attr[int] = dynamoxy.ttl()
+
+
+async def test_a_ttl_field_declared_without_none_keeps_items_expiring(client: dynamoxy.Client) -> None:
+    await client.create_tables(Stay, Lease)
+    stays, leases = client.model(Stay), client.model(Lease)
+    start = datetime(2026, 11, 1, tzinfo=UTC)
+    expiry = int((start + timedelta(days=60)).timestamp())
+    # An item without the attribute (written by an older version, or by another writer) reads the
+    # default from its stored values, and the next write stores it: the item expires.
+    await stays.table.put({"stay_id": "s1", "starts_at": "2026-11-01T00:00:00.000000+00:00"})
+    old = await stays.get_or_raise("s1")
+    assert old.expires_at == start + timedelta(days=60)
+    await old.save()
+    assert (await stays.table.get({"stay_id": "s1"}) or {}).get("expires_at") == expiry
+    # An update that would store no attribute is refused, as for other required fields.
+    with pytest.raises(dynamoxy.ValidationError, match=r"Stay.expires_at: has a default factory that takes"):
+        await stays.update(old, Stay.expires_at.set(None))  # type: ignore[call-overload]
+    with pytest.raises(dynamoxy.ValidationError, match=r"Stay.expires_at: has a default factory that takes"):
+        await stays.update(old, Stay.expires_at.remove())
+    lease = await leases.create(Lease(lease_id="l1", expires_at=expiry))
+    with pytest.raises(dynamoxy.ValidationError, match=r"Lease.expires_at: is required and cannot be removed"):
+        await leases.update(lease, Lease.expires_at.remove())
+    assert (await stays.table.get({"stay_id": "s1"}) or {}).get("expires_at") == expiry, "nothing was written"
+    # An upsert by key computes it from the values it knows an item holds, as for other fields, and
+    # one that cannot is refused before it creates an item that never expires.
+    made = await stays.update(Stay.key("s2"), Stay.starts_at.set(start), upsert=True)
+    assert made.expires_at == start + timedelta(days=60)
+    assert (await stays.table.get({"stay_id": "s2"}) or {}).get("expires_at") == expiry
+    with pytest.raises(ValueError, match=r"nothing sets the required field\(s\) expires_at"):
+        await leases.update(Lease.key("l2"), Lease.holder.set("ada"), upsert=True)
+
+
 class Item(Model, table="items-defaults"):
     item_id: Attr[str] = partition_key()
     kind: Attr[str] = field(default="basic")

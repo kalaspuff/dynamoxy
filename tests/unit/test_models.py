@@ -607,13 +607,64 @@ def test_default_factories_may_take_the_values_of_the_fields_before_them() -> No
         Session(session_id="s1")  # type: ignore[call-arg]  # factories are not called with incomplete values
     with pytest.raises(dynamoxy.ValidationError, match=r"label: must have at most 12"):
         Session(session_id="a-long-id", starts_at=start)  # the value is validated like a given one
-    # An item without the attribute computes it from its stored values; a TTL attribute that is
-    # missing reads as no expiry, as DynamoDB applies none.
+    # An item without the attribute computes it from its stored values; a TTL attribute that can be
+    # None reads a missing attribute as None, no expiry, as DynamoDB applies none.
     stored = Session.from_item({"session_id": "s2", "starts_at": "2026-01-01T00:00:00.000000+00:00"})
     assert (stored.label, stored.expires_at, stored.seen) == ("session s2", None, [])
     schema = schema_of(Session)
     assert [spec.name for spec in schema.fields.values() if spec.default_factory_takes_data] == ["expires_at", "label"]
     assert schema._values_of({"session_id": "s3", "starts_at": "2026-01-01T00:00:00+00:00"}) is not None
+
+
+class Booking(Model, table="bookings"):
+    """A TTL field declared without ``None``, like the fields before it."""
+
+    booking_id: Attr[str] = partition_key()
+    name: Attr[str]
+    slug: Attr[str] = field(default_factory=lambda values: values["name"].lower())
+    starts_at: Attr[datetime]
+    expires_at: Attr[datetime] = ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))
+
+
+class Lease(Model, table="leases"):
+    """A required TTL field in epoch seconds."""
+
+    lease_id: Attr[str] = partition_key()
+    expires_at: Attr[int] = ttl()
+
+
+class Coupon(Model, table="coupons"):
+    """A TTL field declared without ``None``, with a default."""
+
+    code: Attr[str] = partition_key()
+    expires_at: Attr[datetime] = ttl(default=datetime(2030, 1, 1, tzinfo=UTC))
+
+
+def test_ttl_fields_follow_their_annotation_like_other_fields() -> None:
+    start = datetime(2026, 11, 1, tzinfo=UTC)
+    expiry = start + timedelta(days=60)
+    # An item without the attribute (written by an older version, or by another writer) reads the
+    # default, computed from its stored values, so that the next write stores an expiry.
+    old = Booking.from_item({"booking_id": "b1", "name": "Ada", "starts_at": "2026-11-01T00:00:00.000000+00:00"})
+    assert (old.slug, old.expires_at) == ("ada", expiry)
+    assert old.to_item()["expires_at"] == int(expiry.timestamp())
+    assert Coupon.from_item({"code": "c1"}).expires_at == datetime(2030, 1, 1, tzinfo=UTC)
+    # None is refused, as in the fields around it: it would store no attribute, and the item would
+    # never expire.
+    with pytest.raises(dynamoxy.ValidationError, match=r"Booking is invalid: expires_at: must not be None$"):
+        Booking(booking_id="b2", name="Ada", starts_at=start, expires_at=None)  # type: ignore[arg-type]
+    booking = Booking(booking_id="b2", name="Ada", starts_at=start)
+    assert booking.expires_at == expiry
+    with pytest.raises(dynamoxy.ValidationError, match=r"Booking.expires_at: must not be None"):
+        booking.expires_at = None  # type: ignore[assignment]
+    # Without a default it is required, also in stored items.
+    with pytest.raises(dynamoxy.ValidationError, match=r"Lease is invalid: expires_at: is required$"):
+        Lease(lease_id="l1")  # type: ignore[call-arg]
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"expires_at: the stored item has no 'expires_at' attribute"):
+        Lease.from_item({"lease_id": "l1"})
+    assert Lease.from_item({"lease_id": "l1", "expires_at": 1798761600}).expires_at == 1798761600
+    assert not schema_of(Booking).fields["expires_at"].optional
+    assert schema_of(Session).fields["expires_at"].optional, "declared datetime | None"
 
 
 class Ratio(Model, table="ratios"):

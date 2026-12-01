@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import textwrap
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
@@ -82,6 +82,31 @@ def test_partial_pydantic_instances_leave_defaults_that_need_unread_fields_unset
     with pytest.raises(AttributeError):
         _ = thing.slug
     assert "slug" not in thing.model_fields_set
+
+
+class Stay(dynamoxy.PydanticModel, table="stays"):
+    stay_id: Annotated[str, dynamoxy.PartitionKey()]
+    starts_at: datetime
+    expires_at: Annotated[datetime, dynamoxy.TTL()] = pydantic.Field(
+        default_factory=lambda data: data["starts_at"] + timedelta(days=60)
+    )
+
+
+class Hold(dynamoxy.PydanticModel, table="holds"):
+    hold_id: Annotated[str, dynamoxy.PartitionKey()]
+    expires_at: Annotated[int, dynamoxy.TTL()]
+
+
+def test_ttl_fields_follow_their_annotation_like_other_fields() -> None:
+    # A stored item without the attribute reads the default, which pydantic computes from the
+    # stored values; it read as None before, which pydantic refused.
+    stay = Stay.from_item({"stay_id": "s1", "starts_at": "2026-11-01T00:00:00.000000+00:00"})
+    assert stay.expires_at == datetime(2026, 12, 31, tzinfo=UTC)
+    assert stay.to_item()["expires_at"] == 1798675200, "the next write stores it, in epoch seconds"
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"expires_at: the stored item has no 'expires_at' attribute"):
+        Hold.from_item({"hold_id": "h1"})
+    assert not schema_of(Stay).fields["expires_at"].optional
+    assert schema_of(Profile).fields["expires"].optional, "declared datetime | None"
 
 
 class Booking(dynamoxy.PydanticModel, table="bookings"):

@@ -1552,9 +1552,7 @@ class Repository[M]:
         loaded = instance is not None and (state := schema.state(instance)) is not None and state.loaded
         missing: list[str] = []
         for spec in schema.fields.values():
-            if spec.name in touched or spec.role is not None or spec.derived:
-                continue
-            if spec.auto in ("created_at", "updated_at", "version"):
+            if spec.name in touched or spec.role is not None or spec.derived or spec.set_on_writes:
                 continue
             if instance is not None:
                 value = schema.adapter.get(instance, spec.name)
