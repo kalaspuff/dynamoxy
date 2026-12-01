@@ -745,8 +745,8 @@ class Order(Model, table="app", entity="Order"):
   entity name, `FieldValue` or `SortKeyPrefix` (a thread's replies, keyed by ids, next to a
   `SortKeyPrefix("header")` row). Its reads by key find no item where another model claims the
   item, its queries and scans leave such items out (prefixes in a query of the table are checked
-  on the client, and `count()` then transfers the keys it counts), and its writes raise
-  `ValueError` for a key that another model claims.
+  on the client, and `count()` then transfers the keys of the items it reads), and its writes
+  raise `ValueError` for a key that another model claims.
 
 ## 10. Tables
 

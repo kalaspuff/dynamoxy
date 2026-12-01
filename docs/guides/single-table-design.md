@@ -87,6 +87,11 @@ Writes by key are not checked against the entity before they are made: an update
 model's key is applied, and then raises `ItemDecodeError` saying so. A model without an entity
 refuses such keys (below).
 
+A subclass of a model is a model of its own (`class Admin(Member, entity="Admin")`), with its own
+repository: a repository of `Member` raises `TypeError` for an `Admin` instance, which it would
+store as a `Member` without the subclass's fields, and finds no `Member` where an `Admin` is
+stored. Write and read such items through `client.model(Admin)`, or a collection.
+
 ### The table's other rows
 
 A layout often keeps one or two rows under a fixed or prefixed sort key (a thread's header, its
@@ -124,7 +129,7 @@ replies = await client.model(Reply).query(thread="t").all()  # the replies, not 
 - Queries and scans leave such items out: with a filter where DynamoDB takes one, and with a check
   on the client where it does not, as for the other models' prefixes in a query of the table (no
   key condition says "does not begin with"). The items left out still consume read capacity, and
-  `count()` of such a query transfers the keys of the items it counts. On an index that does not
+  `count()` of such a query transfers the keys of the items it reads. On an index that does not
   hold another model's type attribute, only `hydrate()` tells that model's entries apart.
 - Writes refuse a key that another model claims, with `ValueError` before any request
   (`Reply.create(client, thread="t", sk="header", body="...")`): the item would be a `Header`,
@@ -133,11 +138,6 @@ replies = await client.model(Reply).query(thread="t").all()  # the replies, not 
   model that was not given, and `verify_unique()` audits its own items only.
 - The other models are those defined for the table: a model defined later claims its items from
   then on. Two models without an entity in one table still read each other's items.
-
-A subclass of a model is a model of its own (`class Admin(Member, entity="Admin")`), with its own
-repository: a repository of `Member` raises `TypeError` for an `Admin` instance, which it would
-store as a `Member` without the subclass's fields, and finds no `Member` where an `Admin` is
-stored. Write and read such items through `client.model(Admin)`, or a collection.
 
 ## Key templates
 
