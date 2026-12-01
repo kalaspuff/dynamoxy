@@ -10,7 +10,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changed
 
-- [**breaking**] `ttl()` fields follow their annotation, as other fields do. A field declared
+- [**breaking**] `ttl()` fields follow their annotation, as other fields do
+  ([ADR 0026](docs/adr/0026-ttl-fields-follow-their-annotation.md)). A field declared
   `Attr[datetime]` (or `Annotated[datetime, TTL()]`) refuses `None`, and a stored item without the
   attribute reads its default (a `default_factory=lambda values: ...` computes it from the stored
   values), so that the next write stores an expiry; such items read `None` before, and were

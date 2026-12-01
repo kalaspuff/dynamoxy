@@ -173,7 +173,8 @@ is stored as no attribute, no expiry: `expires_at: Attr[datetime | None] = ttl(d
 for items that may never expire. Declared `Attr[datetime]`, it is required unless it has a
 default, `None` is refused, and a stored item without the attribute (written by an older version
 or another writer) reads the default, as other fields do, so that the next write stores an
-expiry; without a default, such an item raises `ItemDecodeError`.
+expiry; without a default, such an item raises `ItemDecodeError`
+([ADR 0026](../adr/0026-ttl-fields-follow-their-annotation.md)).
 
 ## Timestamp formats
 
