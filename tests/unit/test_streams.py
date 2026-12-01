@@ -448,3 +448,34 @@ def test_entities_by_sort_key_prefix_or_field_value_are_dispatched() -> None:
     }
     removed = list(dynamoxy.streams.changes(keys_only, Round, Plan))
     assert [change.model for change in removed] == [Round, Plan], "keys alone: the sort key prefix decides"
+
+
+async def test_the_model_without_an_entity_takes_the_items_no_other_model_claims() -> None:
+    from tests.integration.test_single_table import Reply, ThreadHeader
+
+    items = [
+        {"thread": "t", "sk": "header", "title": "Hello"},
+        {"thread": "t", "sk": "tag#x", "tag": "x"},
+        {"thread": "t", "sk": "lock", "kind": "lock"},
+        {"thread": "t", "sk": "0193ab", "body": "hi"},
+    ]
+    event = [
+        record("INSERT", {"thread": "t", "sk": item["sk"]}, new=item, table="threads", sequence=str(index))
+        for index, item in enumerate(items)
+    ]
+    # The header, the tag and the lock are other models' (not given), not replies that fail to decode.
+    assert [change.key["sk"] for change in streams.changes(event, Reply)] == ["0193ab"]
+    assert [type(change.new).__name__ for change in streams.changes(event, Reply, ThreadHeader)] == [
+        "ThreadHeader",
+        "Reply",
+    ]
+    async with testing.memory_client() as client:
+        bound = list(streams.changes(event, Reply, client=client))
+        assert [change.key["sk"] for change in bound] == ["0193ab"]
+        assert bound[0].new is not None
+        assert bound[0].new.is_loaded
+    keys_only = [
+        record("REMOVE", {"thread": "t", "sk": sk}, table="threads", view="KEYS_ONLY", sequence=sk)
+        for sk in ("header", "tag#x", "0193ab")
+    ]
+    assert [change.key["sk"] for change in streams.changes(keys_only, Reply)] == ["0193ab"]

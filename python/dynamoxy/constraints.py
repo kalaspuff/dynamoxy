@@ -256,7 +256,9 @@ def audit(schema: ModelSchema, scanned: Iterable[dict[str, Any]]) -> UniqueRepor
     """Compares the items of a model with its guard items, from a scan of its table.
 
     ``scanned`` holds every item of the table (with at least the key attributes, the type
-    attribute, the unique attributes and the guards' ``_owner`` and ``_attribute``).
+    attributes, the unique attributes and the guards' ``_owner`` and ``_attribute``). The items
+    of a model with an entity name are those that store it; those of a model without one, or of
+    a sort key prefix, the items no other model claims (see ``ModelSchema.other_entity``).
     """
     partition = schema.partition_key
     assert partition is not None
@@ -272,7 +274,10 @@ def audit(schema: ModelSchema, scanned: Iterable[dict[str, Any]]) -> UniqueRepor
         if isinstance(pk, str) and pk.startswith(GUARD_PREFIX):
             if pk.startswith(prefix):
                 guards[identity] = item
-        elif not typed or item.get(schema.type_attribute) == schema.entity:  # type: ignore[arg-type]
+        elif typed:
+            if item.get(schema.type_attribute) == schema.entity:  # type: ignore[arg-type]
+                items[identity] = item
+        elif schema.other_entity(item) is None:
             items[identity] = item
     # Values held by items: (guard key identity) -> (spec, stored value, holder keys).
     held: dict[Any, tuple[FieldSpec, Any, list[dict[str, Any]]]] = {}

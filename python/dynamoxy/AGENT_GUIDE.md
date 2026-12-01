@@ -741,6 +741,14 @@ class Order(Model, table="app", entity="Order"):
   (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
   index key, declared `field(template="plan")`). Collections, `from_item()` and
   `streams.changes()` tell items apart the same way.
+- A model without an entity takes the table's other items: those no other model claims by its
+  entity name, `FieldValue` or `SortKeyPrefix` (a thread's replies, keyed by ids, next to a
+  `SortKeyPrefix("header")` row). Its reads by key find no item where another model claims the
+  item, its queries and scans leave such items out (prefixes in a query of the table are checked
+  on the client, and `count()` then transfers the keys of the items it reads), and its writes
+  raise `ValueError` for a key that another model's sort key prefix claims (an update or delete
+  by key of an item that another model claims by its entity name is applied, and then raises
+  `ItemDecodeError`).
 
 ## 10. Tables
 

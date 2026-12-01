@@ -82,7 +82,17 @@ from dynamoxy.errors import (
 from dynamoxy.events import EventKind
 from dynamoxy.expressions import Condition, ExpressionBuilder, F, UpdateAction, Value, and_, as_condition, or_
 from dynamoxy.query import ItemCheck, Query, Scan
-from dynamoxy.schema import WRITE_ID_ATTRIBUTE, FieldSpec, IndexSpec, ModelSchema, _KnownValues, schema_of
+from dynamoxy.schema import (
+    WRITE_ID_ATTRIBUTE,
+    EntityClaims,
+    FieldSpec,
+    IndexSpec,
+    ModelSchema,
+    _KnownValues,
+    prefix_of,
+    registry_generation,
+    schema_of,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -340,7 +350,7 @@ class Repository[M]:
 
     def _load(self, item: dict[str, Any]) -> M:
         schema = self.schema
-        if schema.type_attribute is not None or schema.sort_key_prefix is not None:
+        if schema.type_attribute is not None or schema.sort_key_prefix is not None or schema.rest_claims() is not None:
             self._check_entity(item)
         # Items come straight from responses: the instance's stored copy is the item itself.
         instance = schema._decode(item, item, self)
@@ -350,7 +360,7 @@ class Repository[M]:
         return instance
 
     def _check_entity(self, item: dict[str, Any]) -> None:
-        """Refuses an item that the type attribute says another model of the table stores.
+        """Refuses an item that another model of the table stores (see :meth:`ModelSchema.other_entity`).
 
         Raises:
             ItemDecodeError: The item is another model's.
@@ -359,10 +369,7 @@ class Repository[M]:
 
     def _other_entity(self, item: dict[str, Any]) -> tuple[type | None, str] | None:
         """Whose ``item`` is when another model of the table stores it: :meth:`ModelSchema.other_entity`."""
-        schema = self.schema
-        if schema.type_attribute is None and schema.sort_key_prefix is None:
-            return None
-        return schema.other_entity(item)
+        return self.schema.other_entity(item)
 
     def _not_own(self, item: dict[str, Any]) -> bool:
         """Whether ``item`` is no item of this model: a guard item of a unique value, or another model's."""
@@ -373,7 +380,8 @@ class Repository[M]:
 
         Reads by key see the items of this model only, as queries and scans do: the item of
         another entity of the table (``entity=``) is not one, and decoded as this model, its
-        ``save()`` would store it as one; nor is a guard item of a unique value.
+        ``save()`` would store it as one; nor is a guard item of a unique value. A model without
+        an entity leaves out the items that another model's entity claims.
         """
         if item is None or self._not_own(item):
             return None
@@ -482,17 +490,35 @@ class Repository[M]:
             return self.schema.key_from(target, {})
         return self.schema.key_from((target,), {})
 
+    def _write_key(self, target: Any) -> dict[str, Any]:
+        """The key a write of ``target`` addresses (see :meth:`_target_key`), refused where it is another entity's.
+
+        A key holds no type attribute: an item that another model claims by its entity name is
+        refused once the write returns it (:meth:`_load_written`), as for models with an entity.
+
+        Raises:
+            ValueError: The model has no entity, and another model's sort key prefix claims the
+                key: an item written there would be that model's (see
+                :meth:`ModelSchema.check_claims`).
+        """
+        key = self._target_key(target)
+        self.schema.check_claims(key)
+        return key
+
     def _reader_options(self, spec: IndexSpec | None, *, query: bool) -> dict[str, Any]:
         """What reads of the table or of an index need to return this model's items only."""
-        # Options depend on the schema alone (conditions are immutable): built once per target.
-        cache: dict[tuple[str | None, bool], dict[str, Any]] = self.schema.__dict__.setdefault(
+        # Options depend on the schema (conditions are immutable) and, for a model without an
+        # entity, on the other models of its table: built once per target, and again after
+        # another model registers.
+        cache: dict[tuple[str | None, bool], tuple[int, dict[str, Any]]] = self.schema.__dict__.setdefault(
             "_reader_options_cache", {}
         )
         key = (spec.name if spec is not None else None, query)
-        options = cache.get(key)
-        if options is None:
-            options = cache[key] = _reader_options(self.schema, spec, query=query)
-        return options
+        generation = registry_generation()
+        cached = cache.get(key)
+        if cached is None or cached[0] != generation:
+            cached = cache[key] = (generation, _reader_options(self.schema, spec, query=query))
+        return cached[1]
 
     async def _get_raw(self, key: dict[str, Any], *, consistent: bool = True) -> dict[str, Any] | None:
         output = await self.client.call(
@@ -529,7 +555,9 @@ class Repository[M]:
 
         Reads by key see this model's items only, as queries and scans do: the item of another
         model of the table (``entity=``, such as a settings row under a well-known id among ids
-        from user input), or a guard item of a unique value, is no item of this one.
+        from user input), or a guard item of a unique value, is no item of this one. A model
+        without an entity reads the items that no other model of its table claims (by an entity
+        name, a ``FieldValue`` or a ``SortKeyPrefix``).
 
         Example::
 
@@ -590,7 +618,9 @@ class Repository[M]:
         if load_into is not None and not self.client.hooks.has("after_load", self.model_class):
             type_attribute = schema.type_attribute
             entity = item.get(type_attribute) if type_attribute is not None else None
-            if entity is None or entity == schema.entity:
+            if (entity is None or entity == schema.entity) and not (
+                schema.rest_claims() is not None and self._other_entity(item) is not None
+            ):
                 values = schema._values_of(item)
                 if values is not None and schema._value_defaults:
                     try:
@@ -644,7 +674,9 @@ class Repository[M]:
         ``.project(...)`` (dicts); other reads of them raise ``ValueError`` before any request.
         A query of a guard item's partition (a unique value's) reads nothing, without a request,
         and so does a query of an index keyed on the type attribute (``entity=FieldValue``) with
-        another entity's value: that partition holds no item of the model.
+        another entity's value: that partition holds no item of the model. A query of a model
+        without an entity leaves out the items another model of the table claims, checking sort
+        key prefixes on the client where the key condition reads the sort key.
 
         Example::
 
@@ -825,6 +857,8 @@ class Repository[M]:
     def scan(self, *, index: str | GlobalIndex | LocalIndex | None = None, consistent: bool = False) -> Scan[M]:
         """Every item of this model, in the table or an index.
 
+        Other models' items are left out (for a model without an entity, the items that another
+        model of the table claims), and so are guard items of unique values.
         Combine with ``.filter()``, ``.segments(n)`` for parallel scans and ``.limit()``.
         ``consistent=True`` reads with strong consistency (not on global secondary indexes).
 
@@ -927,6 +961,7 @@ class Repository[M]:
             changes.update(derived)
         item = schema._encode_rendered(values)
         schema.check_prefix(item)
+        schema.check_claims(item)
         if mode != "create":
             stored = self._stored(instance)
             if stored is not None:
@@ -1263,7 +1298,7 @@ class Repository[M]:
         hooks = self.client.hooks
         if not fresh and instance is not None and hooks.has("before_update", type(instance)):
             await hooks.run("before_update", instance, self._context("update"))
-        key = self._target_key(target)
+        key = self._write_key(target)
         touched: dict[str, FieldSpec] = {}
         literals: dict[str, Any] = {}
         removed: set[str] = set()  # fields whose attribute the update removes (their literal reads back)
@@ -1808,7 +1843,7 @@ class Repository[M]:
         """
         schema = self.schema
         instance = self._own(target)
-        key = self._target_key(target)
+        key = self._write_key(target)
         hooks = self.client.hooks
         if not fresh and instance is not None and hooks.has("before_delete", type(instance)):
             await hooks.run("before_delete", instance, self._context("delete"))
@@ -2041,6 +2076,9 @@ class Repository[M]:
         names = [*schema._key_attributes, *(spec.attribute for spec in schema.unique_fields), "_owner", "_attribute"]
         if schema.type_attribute is not None:
             names.append(schema.type_attribute)
+        claims = schema.rest_claims()
+        if claims is not None:
+            names.extend(claims.typed)  # the other models' type attributes tell their items apart
         scan = self.table.scan(consistent=True).project(*dict.fromkeys(names))
         if segments is not None:
             scan = scan.segments(segments)
@@ -2261,7 +2299,7 @@ class Repository[M]:
             if self._own(target) is not None and hooks.has("before_delete", type(target)):
                 await hooks.run("before_delete", target, self._context("batch_delete"))
         key_identity = self.schema._key_identity
-        keys = {key_identity(key): key for key in (self._target_key(target) for target in targets)}
+        keys = {key_identity(key): key for key in (self._write_key(target) for target in targets)}
         if not keys:
             return
         left, error = await self._batch_write([("delete", key) for key in keys.values()])
@@ -2394,6 +2432,8 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
       prefix. Queries of the table, of local indexes and of global indexes keyed on the table's
       partition key need no filter: they select one partition key value (and DynamoDB refuses
       filters on the key attributes of what a query reads).
+    * Models without an entity leave out the items that another model's entity claims (see
+      :func:`_rest_selection`).
     * Queries of templated sort keys check the prefix on the client when ``where()`` replaces
       the ``begins_with`` condition and no entity type tells the models apart.
     * Reads of an index that does not hold every field never decode its entries into instances
@@ -2452,6 +2492,15 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
         )
         if not query or partition not in target_keys:
             options["auto_filter"] = ~schema._path(partition).begins_with(GUARD_PREFIX)
+    claims = schema.rest_claims()
+    if claims is not None:
+        parts, checks = _rest_selection(schema, spec, claims, query_keys if query else set())
+        guard = options.get("auto_filter")
+        parts = [guard, *parts] if guard is not None else parts
+        if parts:
+            options["auto_filter"] = parts[0] if len(parts) == 1 else and_(*parts)
+        if checks:
+            options["checks"] = checks
     sort = (spec.sort_key if spec is not None else schema.sort_key) if query else None
     template = sort.template if sort is not None else None
     typed = type_attribute is not None and entity is not None
@@ -2472,6 +2521,37 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
             held.add(type_attribute)
         options["projected"] = frozenset(held)
     return options
+
+
+def _rest_selection(
+    schema: ModelSchema, spec: IndexSpec | None, claims: EntityClaims, query_keys: set[str]
+) -> tuple[list[Condition], tuple[ItemCheck, ...]]:
+    """The filters and checks that keep a read of a model without an entity to its own items.
+
+    Such a model's items are those that no other model of the table claims (ADR 0028): the read
+    leaves out each item whose type attribute holds another model's entity name, or whose sort
+    key starts with another model's prefix. A filter says so where DynamoDB takes one, and a
+    check on the client where it does not: on a key attribute of what a query reads
+    (``query_keys``; a key condition cannot say "does not begin with"), and on a type attribute
+    that the index may not hold (its entries pass, and ``hydrate()`` reads the items checked).
+    """
+    parts: list[Condition] = []
+    checks: list[ItemCheck] = []
+    for attribute, entities in claims.typed.items():
+        names = sorted(entities)
+        if attribute in query_keys or (spec is not None and not projects_attribute(schema, spec, attribute)):
+            checks.append(ItemCheck((attribute,), functools.partial(_lacks_entities, attribute, frozenset(names))))
+        else:
+            path = schema._path(attribute)
+            parts.append(~(path == names[0]) if len(names) == 1 else ~path.is_in(names))
+    sort = schema.sort_key
+    if claims.prefixes and sort is not None:
+        prefixes = tuple(sorted(claims.prefixes))
+        if sort.attribute in query_keys:
+            checks.append(ItemCheck((sort.attribute,), functools.partial(_lacks_prefixes, sort.attribute, prefixes)))
+        else:
+            parts.extend(~schema._path(sort.attribute).begins_with(prefix) for prefix in prefixes)
+    return parts, tuple(checks)
 
 
 def _is_stored_key_value(spec: FieldSpec, value: Any) -> bool:
@@ -2530,6 +2610,15 @@ def _value_check(attribute: str, expected: str) -> ItemCheck:
 
 def _has_entity(attribute: str, entity: str, item: dict[str, Any]) -> bool:
     return item.get(attribute, entity) == entity
+
+
+def _lacks_entities(attribute: str, entities: frozenset[str], item: dict[str, Any]) -> bool:
+    value = item.get(attribute)
+    return not (isinstance(value, str) and value in entities)
+
+
+def _lacks_prefixes(attribute: str, prefixes: tuple[str, ...], item: dict[str, Any]) -> bool:
+    return prefix_of(prefixes, item.get(attribute)) is None
 
 
 def _has_prefix(attribute: str, prefix: str, item: dict[str, Any]) -> bool:

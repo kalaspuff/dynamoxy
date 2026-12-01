@@ -76,7 +76,7 @@ subclasses take `datetime_format` too.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `table` | inherited | Logical table name; models without one are abstract (fields only, for inheritance) |
-| `entity` | `None` | Entity name stored in the type attribute, for several models in one table; for a layout without one, `dynamoxy.SortKeyPrefix("round#")` (the model's items are those whose sort key starts with it) or `dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own, which may be a field) |
+| `entity` | `None` | Entity name stored in the type attribute, for several models in one table; for a layout without one, `dynamoxy.SortKeyPrefix("round#")` (the model's items are those whose sort key starts with it) or `dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own, which may be a field). Without one, a model of a table that other models with an entity share reads the items that none of them claims ([ADR 0028](../adr/0028-models-without-an-entity-read-the-items-no-other-model-claims.md)) |
 | `type_attribute` | `"_type"` with `entity`, else `None` | Attribute that stores the entity name |
 | `abstract` | `False` | A base model that is not stored itself |
 | `datetime_format` | inherited, else `"iso"` | How `datetime` fields and automatic timestamps are stored unless a field chooses a codec: `"iso"` (`2026-10-13T08:48:47.966937+00:00`), `"iso_z"` (`2026-10-13T08:48:47.966937Z`), `"epoch"` or `"epoch_ms"` (numbers). Both ISO styles are always read |

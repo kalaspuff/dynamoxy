@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -805,6 +806,239 @@ async def test_collection_queries_of_a_guard_partition_read_nothing(client: dyna
     assert await teams.query(team_id=guard["team_id"]).all() == []
     assert await teams.query(team_id=guard["team_id"]).count() == 0
     assert [type(item).__name__ for item in await teams.query(team_id="t1").all()] == ["Coach"]
+
+
+class ThreadHeader(Model, table="threads", entity=dynamoxy.SortKeyPrefix("header")):
+    """A layout of one row under a fixed sort key..."""
+
+    thread: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key(default="header")
+    title: Attr[str]
+
+
+class ThreadTag(Model, table="threads", entity=dynamoxy.SortKeyPrefix("tag#")):
+    """...rows under a sort key prefix..."""
+
+    thread: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    tag: Attr[str]
+    author: Attr[str | None] = field(default=None)
+
+
+class ThreadLock(Model, table="threads", entity=dynamoxy.FieldValue("kind", "lock")):
+    """...a row told apart by an attribute of its own..."""
+
+    thread: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    kind: Attr[str] = field(template="lock")
+    author: Attr[str | None] = field(default=None)
+
+
+class Reply(Model, table="threads"):
+    """...and many rows keyed by ids without a common prefix: the model without an entity takes them."""
+
+    thread: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    body: Attr[str]
+    author: Attr[str | None] = field(default=None)
+
+    by_author = GlobalIndex("by-author", partition_key=author, sort_key=sk)
+    by_author_keys = GlobalIndex("by-author-keys", partition_key=author, projection=Projection.keys_only())
+
+
+async def thread_items(client: dynamoxy.Client) -> dynamoxy.Repository[Reply]:
+    await client.create_tables(ThreadHeader, ThreadTag, ThreadLock, Reply)
+    await ThreadHeader.create(client, thread="t", title="Hello")
+    await ThreadTag.create(client, thread="t", sk="tag#x", tag="x", author="ada")
+    await ThreadLock.create(client, thread="t", sk="lock", author="ada")
+    await Reply.create(client, thread="t", sk="0193ab", body="hi", author="ada")
+    await Reply.create(client, thread="t", sk="0193ac", body="ho")
+    return client.model(Reply)
+
+
+async def test_reads_by_key_of_a_model_without_an_entity_skip_the_items_other_models_claim(
+    client: dynamoxy.Client,
+) -> None:
+    replies = await thread_items(client)
+    # Ids from user input need no special case for the header, a tag or the lock.
+    for sk in ("header", "tag#x", "lock"):
+        assert await replies.get("t", sk) is None, sk
+        assert await Reply.get(client, "t", sk) is None, sk
+        assert not await replies.exists("t", sk), sk
+    keys = [("t", "header"), ("t", "0193ab"), ("t", "tag#x"), ("t", "lock"), ("t", "0193ac")]
+    assert [reply.body for reply in await replies.batch_get(keys)] == ["hi", "ho"]
+    assert [
+        reply.body if reply else None for reply in await client.transact_get(dynamoxy.Get(Reply, "t", "header"))
+    ] == [None]
+    with pytest.raises(
+        dynamoxy.ItemNotFoundError,
+        match=r"^Reply does not exist \(see \.key\): the item with this key is another model's, ThreadHeader \(its "
+        r"sort key starts with 'header'\)$",
+    ):
+        await replies.get_or_raise("t", "header")
+    with pytest.raises(dynamoxy.ItemNotFoundError, match=r"another model's, ThreadLock \(kind is 'lock'\)"):
+        await replies.get_or_raise("t", "lock")
+    # A reply replaced by another model's item no longer exists for an instance read before.
+    reply = await replies.get_or_raise("t", "0193ac")
+    await client.table("threads").put({"thread": "t", "sk": "0193ac", "kind": "lock"})
+    with pytest.raises(dynamoxy.ItemNotFoundError, match=r"^Reply no longer exists \(see \.key\): .*, ThreadLock"):
+        await replies.refresh(reply)
+    # An item given to decode is refused: it is not a Reply.
+    header = await client.table("threads").get({"thread": "t", "sk": "header"})
+    assert header is not None
+    with pytest.raises(
+        dynamoxy.ItemDecodeError,
+        match=r"it stores another model, ThreadHeader \(its sort key starts with 'header'\): read it with "
+        r"ThreadHeader\.from_item\(\)",
+    ):
+        Reply.from_item(header)
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"read it with client\.model\(ThreadHeader\)\.from_item\(\)"):
+        replies.from_item(header)
+    # The other models read their own items.
+    stored_header = await ThreadHeader.get(client, "t", "header")
+    assert stored_header is not None
+    assert stored_header.title == "Hello"
+    assert await client.model(ThreadTag).get("t", "tag#x") is not None
+
+
+async def test_queries_and_scans_of_a_model_without_an_entity_leave_out_the_items_other_models_claim(
+    client: dynamoxy.Client,
+) -> None:
+    replies = await thread_items(client)
+    # The key condition reads the sort key, which no key condition says "does not begin with":
+    # the prefixes are checked on the client, and the entity value is a filter.
+    partition = replies.query(thread="t")
+    assert [reply.body for reply in await partition.all()] == ["hi", "ho"]
+    assert await partition.count() == 2
+    assert await replies.count(thread="t") == 2
+    assert await partition.exists()
+    assert [row["body"] for row in await partition.project(Reply.body).all()] == ["hi", "ho"]
+    first = await partition.descending().first()
+    assert first is not None
+    assert first.body == "ho", "the tags sort last"
+    assert [reply.body for reply in await partition.where(Reply.sk >= "0193ac").all()] == ["ho"]
+    assert [reply.body for reply in await partition.limit(1).all()] == ["hi"]
+    assert await partition.where(Reply.sk.begins_with("tag#")).count() == 0
+    assert await replies.query(thread="t", sk="header").all() == []
+    # Scans filter on both.
+    assert sorted(reply.body for reply in await replies.scan().all()) == ["hi", "ho"]
+    assert await replies.count() == 2
+    assert await Reply.scan(client).count() == 2
+    # An index that holds the other models' items: keyed on the sort key, checked on the client.
+    by_author = replies.query(index=Reply.by_author, author="ada")
+    assert [reply.body for reply in await by_author.all()] == ["hi"]
+    assert await by_author.count() == 1
+    assert [reply.body for reply in await replies.scan(index=Reply.by_author).all()] == ["hi"]
+    # An index that does not hold the type attribute of another model: its entries pass, and the
+    # items hydrate() reads are checked. (The projection does not ask the index for it, which a
+    # global index would refuse.)
+    keys_only = replies.query(index=Reply.by_author_keys, author="ada")
+    assert [reply.body for reply in await keys_only.hydrate().all()] == ["hi"]
+    assert sorted(row["sk"] for row in await keys_only.project("sk").all()) == ["0193ab", "lock"]
+    assert await keys_only.count() == 2
+    # The other models read their own items: a collection of them too.
+    assert [
+        type(item).__name__ for item in await client.collection(ThreadHeader, ThreadTag).query(thread="t").all()
+    ] == [
+        "ThreadHeader",
+        "ThreadTag",
+    ]
+    assert [lock.sk for lock in await client.model(ThreadLock).query(thread="t").all()] == ["lock"]
+
+
+async def test_a_model_without_an_entity_writes_no_item_that_another_model_claims(client: dynamoxy.Client) -> None:
+    await client.create_tables(ThreadHeader, ThreadTag, ThreadLock, Reply)
+    replies = client.model(Reply)
+    header = r"^Reply: an item with this key is another model's, ThreadHeader \(its sort key starts with 'header'\)"
+    tag = r"another model's, ThreadTag \(its sort key starts with 'tag#'\)"
+    with pytest.raises(ValueError, match=header):
+        await Reply.create(client, thread="t", sk="header", body="x")
+    with pytest.raises(ValueError, match=tag):
+        await replies.put(Reply(thread="t", sk="tag#x", body="x"))
+    with pytest.raises(ValueError, match=tag):
+        await replies.update(Reply.key("t", "tag#x"), Reply.body.set("x"), upsert=True)
+    with pytest.raises(ValueError, match=header):
+        await replies.update(Reply.key("t", "header"), Reply.body.set("x"))
+    with pytest.raises(ValueError, match=header):
+        await replies.delete(Reply.key("t", "header"))
+    with pytest.raises(ValueError, match=tag):
+        await replies.batch_put([Reply(thread="t", sk="tag#y", body="x")])
+    with pytest.raises(ValueError, match=header):
+        await replies.batch_delete([Reply.key("t", "header")])
+    with pytest.raises(ValueError, match=header):
+        await client.transaction().put(Reply(thread="t", sk="header", body="x")).commit()
+    async with client.batch_writer() as batch:
+        with pytest.raises(ValueError, match=tag):
+            await batch.put(Reply(thread="t", sk="tag#z", body="x"))
+        with pytest.raises(ValueError, match=header):
+            await batch.delete(Reply.key("t", "header"), model=Reply)
+    assert await client.table("threads").scan().all() == [], "nothing was written"
+    # Keys that no other model claims are written as before, also the lock's id.
+    await Reply.create(client, thread="t", sk="lock", body="x")
+    assert await replies.get("t", "lock") is not None
+    # A key holds no type attribute: a write by key cannot tell the lock's item, and is applied
+    # before the item it returns is refused, as for models with an entity (ADR 0027).
+    await ThreadLock.create(client, thread="t", sk="lock#2")
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"^Reply: the update was applied, .*another model, ThreadLock"):
+        await replies.update(Reply.key("t", "lock#2"), Reply.body.set("x"))
+    assert (await client.model(ThreadLock).get_or_raise("t", "lock#2")).kind == "lock"
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"^Reply: the delete was applied, .*another model, ThreadLock"):
+        await replies.delete(Reply.key("t", "lock#2"))
+    assert await client.model(ThreadLock).get("t", "lock#2") is None
+
+
+async def test_a_model_registered_later_claims_its_items_from_the_model_without_an_entity(
+    client: dynamoxy.Client,
+) -> None:
+    table = f"journal-{uuid.uuid4().hex[:8]}"  # models of this test only
+
+    class Entry(Model, table=table):
+        day: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+        email: Attr[str] = field(default="", unique=True)
+
+    await client.create_tables(Entry)
+    await Entry.create(client, day="d1", sk="0001", email="ada@example.com")
+    await client.table(table).put({"day": "d1", "sk": "summary"})
+    entries = client.model(Entry)
+    assert [entry.sk for entry in await entries.query(day="d1").all()] == ["0001", "summary"]
+    assert len(await entries.scan().all()) == 2, "guard items stay out of scans"
+
+    class Summary(Model, table=table, entity=dynamoxy.SortKeyPrefix("summary")):
+        day: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key(default="summary")
+
+    assert [entry.sk for entry in await entries.query(day="d1").all()] == ["0001"]
+    assert [entry.sk for entry in await entries.scan().all()] == ["0001"], "neither guard items nor the summary"
+    assert await entries.get("d1", "summary") is None
+    assert await Summary.get(client, "d1", "summary") is not None
+
+
+async def test_unique_values_of_a_model_without_an_entity_are_audited_on_its_own_items(client: dynamoxy.Client) -> None:
+    table = f"accounts-{uuid.uuid4().hex[:8]}"  # models of this test only
+
+    class Account(Model, table=table):
+        org: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+        email: Attr[str] = field(unique=True)
+
+    class Invite(Model, table=table, entity=dynamoxy.SortKeyPrefix("invite#")):
+        """Invitations repeat the addresses of accounts, in an attribute of the same name."""
+
+        org: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+        email: Attr[str]
+
+    await client.create_tables(Account, Invite)
+    accounts = client.model(Account)
+    await Account.create(client, org="o1", sk="a1", email="ada@example.com")
+    await Invite.create(client, org="o1", sk="invite#1", email="ada@example.com")
+    await Invite.create(client, org="o1", sk="invite#2", email="bob@example.com")
+    report = await accounts.verify_unique()
+    assert (report.ok, report.items, report.guards) == (True, 1, 1), "the invitations hold no Account's values"
+    repair = await accounts.repair_unique()
+    assert (repair.created, repair.deleted) == ((), ()), "no guards for the invitations' addresses"
+    assert [account.sk for account in await accounts.scan().all()] == ["a1"]
 
 
 def test_entities_by_sort_key_prefix_or_field_value_are_declared_correctly() -> None:

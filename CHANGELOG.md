@@ -8,6 +8,23 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Changed
+
+- [**breaking**] A model without an entity reads the items that no other model of its table
+  claims ([ADR 0028](docs/adr/0028-models-without-an-entity-read-the-items-no-other-model-claims.md)).
+  Where an item's type attribute holds another model's entity name (`entity="..."`, `FieldValue`)
+  or its sort key starts with another model's `SortKeyPrefix`, its reads by key find no item
+  (`get()` returns `None`, `exists()` `False`, `batch_get()` and `client.transact_get()` skip it,
+  `get_or_raise()` and `refresh()` raise `ItemNotFoundError`), its queries and scans leave the item
+  out, and `from_item()` raises `ItemDecodeError`, where they decoded it as the model or raised
+  `ItemDecodeError`. Its writes raise `ValueError` before any request for a key that another
+  model's sort key prefix claims (an update or delete by key of an item that another model claims
+  by its entity name is applied, and then raises `ItemDecodeError`, as for models with an
+  entity), and `streams.changes()` skips the records of other models that were not given,
+  where it decoded them as the model without an entity. Read such items through their own model,
+  or `client.table(...)`. `verify_unique()` and `repair_unique()` audit the model's own items
+  only, also for `SortKeyPrefix` models.
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed
