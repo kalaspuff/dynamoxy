@@ -651,6 +651,26 @@ async def test_entities_of_existing_layouts_by_sort_key_prefix_or_field_value(cl
         await client.model(Plan).update(upserted, Plan.record_type.set("header"))
 
 
+class Task(Model, table="boards", entity=dynamoxy.FieldValue("kind", "task")):
+    """Rows of two entities in one partition of an index whose sort key is their type attribute."""
+
+    board: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    kind: Attr[str] = field(template="task")
+    lane: Attr[str] = field(default="todo")
+
+    by_lane = GlobalIndex("by-lane", partition_key=lane, sort_key=kind)
+
+
+class Marker(Model, table="boards", entity=dynamoxy.FieldValue("kind", "marker")):
+    board: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    kind: Attr[str] = field(template="marker")
+    lane: Attr[str] = field(default="todo")
+
+    by_lane = GlobalIndex("by-lane", partition_key=lane, sort_key=kind)
+
+
 async def test_counts_and_key_reads_apply_the_checks_made_on_the_client(client: dynamoxy.Client) -> None:
     # No request can express these conditions, so dynamoxy checks the items on the client: the
     # prefix of a model's sort keys once where() replaced it, and the entity of each item of a
@@ -711,6 +731,27 @@ async def test_counts_and_key_reads_apply_the_checks_made_on_the_client(client: 
     assert await Plan.query(client, index=Plan.by_type, record_type="header").count() == 0
     assert await Plan.query(client, index=Plan.by_type, key={"record_type": "header"}).all() == []
     assert [params.get("select") for params in requests] == ["COUNT", "COUNT"], "no request for another entity"
+    # An index whose sort key is the type attribute holds several entities in a partition: its
+    # constant template selects the model's items, until where() replaces that condition or a
+    # sort key value is given; then the entity is checked on the client, also by counts, exists()
+    # and projections (it is a key of the index).
+    await client.create_tables(Task, Marker)
+    await Task.create(client, board="b1", sk="t1")
+    await Marker.create(client, board="b1", sk="m1")
+    await Marker.create(client, board="b1", sk="m2", lane="done")
+    todo = Task.query(client, index=Task.by_lane, lane="todo")
+    later = todo.where(Task.kind >= "a")  # the markers too
+    done = Task.query(client, index=Task.by_lane, lane="done").where(Task.kind >= "a")
+    marked = Task.query(client, index=Task.by_lane, lane="todo", kind="marker")
+    for read in (todo, later):
+        assert [task.sk for task in await read.all()] == ["t1"]
+        assert await read.project("sk").all() == [{"sk": "t1"}]
+        assert await read.exists()
+    assert not await done.exists(), "a marker only"
+    assert await marked.all() == []
+    requests.clear()
+    assert [await todo.count(), await later.count(), await done.count(), await marked.count()] == [1, 1, 0, 0]
+    assert [params.get("select") for params in requests] == ["COUNT", None, None, None]
 
 
 class Run(Model, table="reviews", entity=dynamoxy.FieldValue("record_type", "run")):

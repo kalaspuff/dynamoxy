@@ -672,10 +672,11 @@ class Repository[M]:
         secondary indexes do not support. Entries of a global index that does not hold every
         field (``KEYS_ONLY``, ``INCLUDE``) are read with ``.hydrate()`` (full items) or
         ``.project(...)`` (dicts); other reads of them raise ``ValueError`` before any request.
-        A query of a guard item's partition (a unique value's) reads nothing, without a request.
-        A query of a model without an entity leaves out the items another model of the table
-        claims, checking sort key prefixes on the client where the key condition reads the sort
-        key.
+        A query of a guard item's partition (a unique value's) reads nothing, without a request,
+        and so does a query of an index keyed on the type attribute (``entity=FieldValue``) with
+        another entity's value: that partition holds no item of the model. A query of a model
+        without an entity leaves out the items another model of the table claims, checking sort
+        key prefixes on the client where the key condition reads the sort key.
 
         Example::
 
@@ -740,11 +741,14 @@ class Repository[M]:
                 automatic = F(sort_spec.attribute).begins_with(prefix)
         options: dict[str, Any] = self._reader_options(spec, query=True)
         empty = guard_partition(self.schema, partition_spec.attribute, partition_value)
-        if spec is not None and partition_spec.attribute == self.schema.type_attribute:
-            # An index keyed on the type attribute (entity=FieldValue): each partition holds the
-            # entries of one entity, the model's (nothing to check) or another's (none of its items).
-            options = dict(options, checks=())
+        type_attribute = self.schema.type_attribute
+        if type_attribute is not None and partition_spec.attribute == type_attribute:
+            # Keyed on the type attribute (entity=FieldValue): each partition holds the items of one
+            # entity, the model's or another's (none of the model's items).
             empty = empty or partition_value != self.schema.entity
+        elif explicit and sort_spec is not None and sort_spec.attribute == type_attribute:
+            # A sort key value of the type attribute, which may be another entity's.
+            options = dict(options, checks=(*options.get("checks", ()), *options.get("where_checks", ())))
         return Query(
             self.client,
             self.table_name,
@@ -2458,9 +2462,14 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
     if type_attribute is not None and entity is not None:
         path = schema._path(type_attribute)
         if query and type_attribute in query_keys:
-            # An index keyed on the type attribute (entity=FieldValue): checked on the client, where
-            # the partition value does not decide it (see query()).
-            options["checks"] = (_entity_check(type_attribute, entity, keyed=True),)
+            # The type attribute is a key of what the query reads (entity=FieldValue), which no
+            # filter may name. As the partition key, the partition value decides (see query()); as
+            # the sort key, its constant template selects the entity's items until where()
+            # replaces that condition, and then they are checked on the client (also where a sort
+            # key value is given, see query()).
+            sort_key = spec.sort_key if spec is not None else table_sort
+            if sort_key is not None and sort_key.attribute == type_attribute:
+                options["where_checks"] = (_entity_check(type_attribute, entity, keyed=True),)
         elif spec is None or projects_attribute(schema, spec, type_attribute):
             options["auto_filter"] = path == entity
         else:

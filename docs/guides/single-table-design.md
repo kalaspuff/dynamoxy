@@ -63,9 +63,12 @@ class Plan(dynamoxy.Model, table="plans", entity=dynamoxy.FieldValue("record_typ
 - `FieldValue(attribute, value)` works like `type_attribute=attribute, entity=value`: reads filter
   on it and every write stores it. Unlike a type attribute, it may be a field, so that an index can
   be declared on it; the field then holds the value as a constant template,
-  `field(template="plan")`, which nothing can set to another entity's. A query of an index keyed
-  on it checks the entity on the client,
-  since DynamoDB refuses a filter on a key attribute of what a query reads.
+  `field(template="plan")`, which nothing can set to another entity's. A query of an index whose
+  partition key it is reads the partition of the model's value (another value's partition holds
+  none of the model's items: such a query reads nothing, without a request). A query of an index
+  whose sort key it is selects the model's items with that constant, and checks the entity on the
+  client once `where()` replaces the condition (or a sort key value is given), since DynamoDB
+  refuses a filter on a key attribute of what a query reads.
 - Collections, reads by key, `from_item()` and `dynamoxy.streams.changes()` tell the items apart
   the same way: an item whose sort key starts with a model's prefix is that model's (the longest
   prefix wins), also for a model with a type attribute that the item does not carry, and
