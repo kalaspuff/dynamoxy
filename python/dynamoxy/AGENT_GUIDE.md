@@ -176,7 +176,13 @@ Automatic fields are set by dynamoxy and are not constructor arguments:
 | `dynamoxy.created_at()` | `datetime` of the first write |
 | `dynamoxy.updated_at()` | `datetime` of every write |
 | `dynamoxy.version()` | `str`, a random token, new on every write; enables optimistic locking |
-| `dynamoxy.ttl(default=None)` | `datetime` (stored as epoch seconds) after which DynamoDB deletes the item |
+
+`dynamoxy.ttl()` declares the Time to Live attribute: a `datetime` (stored as epoch seconds) or
+`int` after which DynamoDB deletes the item. The application sets it like any field, and its
+annotation decides whether it can be `None`, which is no expiry (no attribute):
+`expires_at: Attr[datetime | None] = ttl(default=None)` for items that may never expire, or
+`expires_at: Attr[datetime] = ttl(default_factory=lambda values: ...)` when every item must:
+`None` is then refused, and a stored item without the attribute reads the default.
 
 Timestamp formats: `"iso"` (default, `2026-10-13T08:48:47.966937+00:00`), `"iso_z"`
 (`2026-10-13T08:48:47.966937Z`, the RFC 3339 style with a `Z` suffix), `"epoch"` and

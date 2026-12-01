@@ -115,11 +115,13 @@ class Session(dynamoxy.Model, table="sessions"):
 
 It runs for new instances that are not given the value, and for stored items without the
 attribute (from their stored values), except where a missing attribute is how a value is stored:
-a TTL field reads it as `None`, no expiry, as DynamoDB applies none. An upsert by key stores its
-value, and derived attributes built from it, only when every value it reads is one the upsert
-knows an item holds (the key, the values the actions set), and leaves them out otherwise: the
-item reads the factory's value, and the next write that knows it (`save()`) stores the derived
-attributes. `remove()` of such a field is refused
+a field that can be `None` reads it as `None`, so this TTL field reads it as no expiry, as
+DynamoDB applies none. Declared `Attr[datetime]`, every item expires: `None` is refused, and a
+stored item without the attribute reads the factory's value, which the next write stores. An
+upsert by key stores its value, and derived attributes built from it, only when every value it
+reads is one the upsert knows an item holds (the key, the values the actions set), and leaves them
+out otherwise: the item reads the factory's value, and the next write that knows it (`save()`)
+stores the derived attributes. `remove()` of such a field is refused
 (see [updates](writing-data.md)), since what an item without it reads is known only to a read.
 
 Invalid values raise `dynamoxy.ValidationError`; `.errors` lists every `FieldError` (`path`,
@@ -160,10 +162,18 @@ await accounts.query(index=Account.by_email, key={"email": "Ada@Example.com"}).a
 | `created_at()` | Set on the first write (`create`, `put` of a new item, upserts) |
 | `updated_at()` | Set on every write, including `update()` |
 | `version()` | a random token (`str`), new on every write; enables optimistic locking |
-| `ttl(default=None)` | When DynamoDB may delete the item (stored as epoch seconds); `ensure_tables()` enables TTL |
 
 They are not constructor arguments (type checkers know this too) and are `None` until the
 instance is written. Timestamps use the model's `datetime_format` unless they pass `format=`.
+
+`ttl()` declares the Time to Live attribute, when DynamoDB may delete the item: a `datetime`, or
+an `int` of epoch seconds, stored as epoch seconds; `ensure_tables()` enables TTL on it. The
+application sets it, like any field, and the annotation decides whether it can be `None`, which
+is stored as no attribute, no expiry: `expires_at: Attr[datetime | None] = ttl(default=None)`
+for items that may never expire. Declared `Attr[datetime]`, it is required unless it has a
+default, `None` is refused, and a stored item without the attribute (written by an older version
+or another writer) reads the default, as other fields do, so that the next write stores an
+expiry; without a default, such an item raises `ItemDecodeError`.
 
 ## Timestamp formats
 

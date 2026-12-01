@@ -175,7 +175,7 @@ A random token (`Attr[str]`), new on every write, for optimistic locking.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `default` | none (required) | Usually `None`: `expires_at: Attr[datetime \| None] = ttl(default=None)` |
+| `default` | none (required) | Often `None`, no expiry, in a field declared `X \| None`: `expires_at: Attr[datetime \| None] = ttl(default=None)`; a field declared without `None` refuses it, and reads its default for stored items without the attribute |
 | `default_factory` | `None` | Creates the value when none is given; a function of one parameter gets the values of the fields declared before it (`lambda values: values["starts_at"] + timedelta(days=60)`) |
 | `attribute_name` | the field name | DynamoDB attribute name (stored as epoch seconds) |
 | `description` | `None` | Documentation of the field |

@@ -71,6 +71,10 @@ __all__ = [
 
 type KeyRole = Literal["partition", "sort"]
 type AutoField = Literal["created_at", "updated_at", "version", "ttl"]
+#: The automatic fields whose values dynamoxy sets on writes: they are not constructor arguments,
+#: and can be ``None`` until the first write. ``ttl`` fields hold the application's values, and
+#: follow their annotation as other fields do.
+_SET_ON_WRITES: tuple[AutoField, ...] = ("created_at", "updated_at", "version")
 type HookPoint = Literal[
     "before_save", "after_save", "before_update", "after_update", "before_delete", "after_delete", "after_load"
 ]
@@ -548,9 +552,17 @@ class FieldSpec:
         return self.template is not None
 
     @property
+    def set_on_writes(self) -> bool:
+        """Whether dynamoxy sets the value on writes (``created_at()``, ``updated_at()``, ``version()``).
+
+        A ``ttl()`` field holds the application's value, like any field.
+        """
+        return self.auto in _SET_ON_WRITES
+
+    @property
     def settable_in_init(self) -> bool:
         """Whether the constructor accepts this field."""
-        return self.template is None and self.auto not in ("created_at", "updated_at", "version")
+        return self.template is None and not self.set_on_writes
 
     def initial(self, data: Mapping[str, Any] | None = None) -> Any:
         """The default value: a new one per call for factories, and a copy of a mutable default.
@@ -578,7 +590,7 @@ class FieldSpec:
         written before the field existed). A set field that can be ``None`` stores ``None`` and
         an empty set alike, and reads both back as ``None``.
         """
-        if self.optional or self.auto is not None or self.template is not None:
+        if self.optional or self.set_on_writes or self.template is not None:
             return None
         if self.codec.dynamo_type in ("SS", "NS", "BS"):
             return self.codec.decode(None)
@@ -605,7 +617,7 @@ class FieldSpec:
             ValueError: The value is invalid (the message says why).
         """
         if value is None:
-            if not self.optional and self.auto is None and self.template is None:
+            if not self.optional and not self.set_on_writes and self.template is None:
                 raise ValueError("must not be None")
             return None
         value = self.codec.validate(value)
@@ -967,7 +979,6 @@ class ModelSchema:
 
     def _plan(self, fields: list[FieldSpec]) -> None:
         """Precomputes what every validation, encoding and decoding does (fields never change)."""
-        automatic = ("created_at", "updated_at", "version")
         self._key_specs: tuple[FieldSpec, ...] = tuple(self.key_fields())
         self._key_attributes: tuple[str, ...] = tuple(spec.attribute for spec in self._key_specs)
         self._key_attribute_set: frozenset[str] = frozenset(self._key_attributes)
@@ -998,7 +1009,7 @@ class ModelSchema:
         self._validated: tuple[tuple[str, Callable[[Any], Any], bool], ...] = tuple(
             (spec.name, _value_check(spec), spec.optional)
             for spec in fields
-            if spec.template is None and spec.auto not in automatic
+            if spec.template is None and not spec.set_on_writes
         )
         # name -> how `_checked_key` checks the key values callers give: like `validate` does
         # (constraints and validators), or with the codec alone for derived and automatic fields,
@@ -1050,7 +1061,7 @@ class ModelSchema:
         )
         self._timestamps = self.created_at_field is not None or self.updated_at_field is not None
         # Fields dynamoxy sets on writes (empty in new instances and copies).
-        self._automatic: tuple[str, ...] = tuple(spec.name for spec in fields if spec.auto in automatic)
+        self._automatic: tuple[str, ...] = tuple(spec.name for spec in fields if spec.set_on_writes)
         self._settable: frozenset[str] = frozenset(spec.name for spec in fields if spec.settable_in_init)
         self._dict_backed: bool = bool(getattr(self.adapter, "dict_backed", False))
         self._paths: dict[str, Path[Any]] = {}
@@ -1953,7 +1964,7 @@ def make_field(
         codec = _ttl_codec(codec, where)
     if auto == "version":
         _check_version_codec(codec, where)
-    if auto in ("created_at", "updated_at", "version") or template is not None:
+    if auto in _SET_ON_WRITES or template is not None:
         codec = _optional(codec)
     return FieldSpec(
         name=name,
@@ -1998,14 +2009,19 @@ def _check_version_codec(codec: Codec[Any], where: str) -> None:
 
 
 def _ttl_codec(codec: Codec[Any], where: str) -> Codec[Any]:
-    """TTL attributes are epoch seconds: ``datetime`` fields switch to the epoch format."""
+    """TTL attributes are epoch seconds: ``datetime`` fields switch to the epoch format.
+
+    The field can be ``None`` (no expiry) only when its annotation says so, as with other fields.
+    """
     from dynamoxy.codecs import DateTimeCodec
 
-    inner = codec.inner if isinstance(codec, OptionalCodec) else codec
+    optional = isinstance(codec, OptionalCodec)
+    inner = codec.inner if optional else codec
     if isinstance(inner, DateTimeCodec):
-        return OptionalCodec(DateTimeCodec("epoch"))
+        epoch = DateTimeCodec("epoch")
+        return OptionalCodec(epoch) if optional else epoch
     if isinstance(inner, IntCodec):
-        return OptionalCodec(inner)
+        return codec
     raise TypeError(f"{where}: a TTL field must be a datetime or an int (epoch seconds), not {codec.describe()}")
 
 

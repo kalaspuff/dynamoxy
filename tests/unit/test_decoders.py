@@ -9,7 +9,7 @@ gives up.
 from __future__ import annotations
 
 import enum
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
@@ -20,7 +20,7 @@ from hypothesis import strategies as st
 from pydantic import Field
 
 import dynamoxy
-from dynamoxy import Attr, Document, Model, PartitionKey, PydanticModel, field, partition_key, sort_key, version
+from dynamoxy import Attr, Document, Model, PartitionKey, PydanticModel, field, partition_key, sort_key, ttl, version
 from dynamoxy.schema import ModelSchema, _compile_decoder, schema_of
 from tests.models import Order, Player, User
 
@@ -56,6 +56,7 @@ class Everything(Model, table="decoders-everything"):
     stored_as: Attr[str] = field(default="x", attribute_name="other-name")
     required: Attr[str]
     version: Attr[str] = version()
+    expires_at: Attr[datetime] = ttl(default=datetime(2030, 1, 1, tzinfo=UTC))  # an expiry in every item
 
 
 class Empty(Model, abstract=True):
