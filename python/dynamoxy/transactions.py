@@ -91,10 +91,7 @@ async def transact_get(client: Client, gets: Sequence[Get[Any]]) -> tuple[Any, .
             repositories[get.model] = client.model(get.model)
     items = [{"table_name": repositories[get.model].table_name, "key": get.key} for get in gets]
     output = await client.call("transact_get_items", "TransactGetItems", transact_items=items)
-    return tuple(
-        None if item is None else repositories[get.model]._load(item)
-        for get, item in zip(gets, output["responses"], strict=True)
-    )
+    return tuple(repositories[get.model]._found(item) for get, item in zip(gets, output["responses"], strict=True))
 
 
 @dataclass(eq=False)

@@ -35,3 +35,4 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0023](0023-models-scan-and-instances-create-themselves.md) | `Model.scan(client)`, and instances create themselves with `instance.create(client)` | Accepted |
 | [0024](0024-stream-records-decode-into-model-changes.md) | DynamoDB Streams records decode into changes of models (`dynamoxy.streams`); `from_item()` refuses guard items and other models' items | Accepted, amended by 0025 |
 | [0025](0025-entities-by-sort-key-prefix-or-field-value.md) | Entities of existing layouts are told apart by a sort key prefix (`SortKeyPrefix`) or a field value (`FieldValue`) | Accepted |
+| [0027](0027-reads-by-key-find-the-models-own-items.md) | Reads by key find no item where another model's item has the key: `get()` returns `None`, `exists()` `False`, `get_or_raise()` raises `ItemNotFoundError` | Accepted |

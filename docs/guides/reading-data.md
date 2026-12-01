@@ -32,6 +32,11 @@ found = await users.batch_get(["u1", "u2"])        # any number of keys, order k
 await users.refresh(user)                          # reload in place (consistent by default)
 ```
 
+In a table that several models share, a read by key finds the model's own items only, as queries
+do: where another model's item has the key, `get()` returns `None`, `exists()` `False`,
+`batch_get()` skips it, and `get_or_raise()` raises `ItemNotFoundError` naming the other model
+(see [single-table design](single-table-design.md)).
+
 Key values are validated like the stored values, so a field's validators apply: with
 `email: Attr[str] = field(validators=(str.lower,))` as an index key,
 `users.query(index=User.by_email, email="Ada@Example.com")` finds the item stored with

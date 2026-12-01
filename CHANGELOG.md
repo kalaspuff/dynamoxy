@@ -8,6 +8,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Changed
+
+- Reads by key find no item where the item with the key belongs to another model of the table,
+  as queries do ([ADR 0027](docs/adr/0027-reads-by-key-find-the-models-own-items.md)): `get()`
+  returns `None` and `batch_get()` and `client.transact_get()` skip the key, where they raised
+  `ItemDecodeError`; `get_or_raise()` and `refresh()` raise `ItemNotFoundError`, naming the other
+  model; and `exists()` returns `False`, where it returned `True`.
+
 ## [0.6.0] - 2026-11-30
 
 ### Features

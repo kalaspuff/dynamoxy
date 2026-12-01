@@ -1235,7 +1235,7 @@ class ModelSchema:
         return self._decode(item, dict(item))
 
     def check_stored(self, item: Mapping[str, Any], *, read_with: str, guards: bool = True) -> None:
-        """Refuses an item that is not this model's: a guard item, or another model's by its type attribute.
+        """Refuses an item that is not this model's: a guard item, or another model's (see :meth:`other_entity`).
 
         Decoded as this model, another model's item would lose that model's fields, and a save would
         store it as this model. Entity names no model of the table declares (an entity renamed
@@ -1262,49 +1262,56 @@ class ModelSchema:
                     model=self.model,
                     key=self.key_values(item),
                 )
+        found = self.other_entity(item)
+        if found is None:
+            return
+        other, why = found
+        stores = (
+            f"it stores another model, {other.__name__} ({why}): read it with " + read_with.format(model=other.__name__)
+            if other is not None
+            else f"{why}, the prefix of {name}'s items"
+        )
+        raise ItemDecodeError(
+            f"cannot decode {name} from a stored item (see .key): {stores}", model=self.model, key=self.key_values(item)
+        )
+
+    def other_entity(self, item: Mapping[str, Any]) -> tuple[type | None, str] | None:
+        """The model of the table that stores ``item`` when it is not this model's, and how the item tells.
+
+        An item is another model's when its sort key does not start with this model's
+        ``entity=SortKeyPrefix(...)``, when its type attribute names another model of the table,
+        or when it has no type attribute and another model's sort key prefix claims it. Entity
+        names that no model of the table declares (an entity renamed since) are this model's.
+
+        Returns:
+            ``None`` for an item of this model; otherwise the other model (``None`` when no model
+            of the table claims the item) and why, for messages (``"_type is 'Admin'"``).
+        """
         prefix = self.sort_key_prefix
         if prefix is not None and self.sort_key is not None:
             value = item.get(self.sort_key.attribute)
             if isinstance(value, str) and not value.startswith(prefix):
-                other = model_of_prefix(prefixed_models(self.table or ""), value)
-                stores = (
-                    f"it stores another model, {other.__name__} (its sort key does not start with {prefix!r}): read "
-                    "it with " + read_with.format(model=other.__name__)
-                    if other is not None
-                    else f"its sort key does not start with {prefix!r}, the prefix of {name}'s items"
-                )
-                raise ItemDecodeError(
-                    f"cannot decode {name} from a stored item (see .key): {stores}",
-                    model=self.model,
-                    key=self.key_values(item),
+                return model_of_prefix(prefixed_models(self.table or ""), value), (
+                    f"its sort key does not start with {prefix!r}"
                 )
         if self.type_attribute is None:
-            return
+            return None
         stored = item.get(self.type_attribute)
         if stored is None and self.sort_key is not None:
             # No type attribute: an item that another model's sort key prefix claims is that model's.
             other = model_of_prefix(prefixed_models(self.table or ""), item.get(self.sort_key.attribute))
             if other is not None and other is not self.model:
-                raise ItemDecodeError(
-                    f"cannot decode {name} from a stored item (see .key): it stores another model, "
-                    f"{other.__name__} (it has no {self.type_attribute!r} attribute, and its sort key starts with "
-                    f"{schema_of(other).sort_key_prefix!r}): read it with " + read_with.format(model=other.__name__),
-                    model=self.model,
-                    key=self.key_values(item),
+                return other, (
+                    f"it has no {self.type_attribute!r} attribute, and its sort key starts with "
+                    f"{schema_of(other).sort_key_prefix!r}"
                 )
-            return
+            return None
         if stored == self.entity or not isinstance(stored, str):
-            return
+            return None
         other = models_for_table(self.table or "").get(stored)
         if other is None:
-            return
-        raise ItemDecodeError(
-            f"cannot decode {name} from a stored item (see .key): it stores another model, "
-            f"{other.__name__} ({self.type_attribute} is {stored!r}): read it with "
-            + read_with.format(model=other.__name__),
-            model=self.model,
-            key=self.key_values(item),
-        )
+            return None
+        return other, f"{self.type_attribute} is {stored!r}"
 
     def _decode(
         self, item: Mapping[str, Any], stored: dict[str, Any], repository: Repository[Any] | None = None
