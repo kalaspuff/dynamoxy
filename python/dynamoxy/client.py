@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import os
 import time
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
     from dynamoxy.table import Billing, Table
     from dynamoxy.transactions import Get, Transaction
 
-__all__ = ["Client", "Credentials", "RetryPolicy"]
+__all__ = ["Client", "ClientScope", "Credentials", "RetryPolicy", "current_client", "set_default_client", "use"]
 
 _FORK_HOOK_REGISTERED = False
 
@@ -1043,6 +1044,134 @@ class Client:
         """Collects every operation made in the block (see :func:`dynamoxy.collect`)."""
         with collect() as collector:
             yield collector
+
+
+# ---- the default client ----------------------------------------------------------------------
+#
+# Model calls without a client (``User.get("u1")``) take the innermost ``use()`` scope of the
+# current context, else the process-wide default. The process-wide default is the one piece of
+# global mutable state dynamoxy keeps on purpose (ADR 0029): one module-level reference, which
+# assignments replace atomically, also on free-threaded Python.
+
+_SCOPED: ContextVar[Client | None] = ContextVar("dynamoxy_client", default=None)
+_default: Client | None = None
+
+
+class ClientScope:
+    """The context manager of :func:`dynamoxy.use`: model calls without a client use its client.
+
+    Each ``use()`` call returns a scope of its own, to enter once.
+    """
+
+    __slots__ = ("_client", "_token")
+
+    def __init__(self, client: Client) -> None:
+        self._client = client
+        self._token: Token[Client | None] | None = None
+
+    def __repr__(self) -> str:
+        return f"dynamoxy.use({self._client!r})"
+
+    def __enter__(self) -> Client:
+        if self._token is not None:
+            raise RuntimeError("this dynamoxy.use() scope is active already: nest a new one, dynamoxy.use(client)")
+        self._token = _SCOPED.set(self._client)
+        return self._client
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        token, self._token = self._token, None
+        if token is not None:
+            _SCOPED.reset(token)
+
+
+def use(client: Client) -> ClientScope:
+    """A scope in which model calls without a client use ``client``.
+
+    ``with dynamoxy.use(client):`` sets the client of model calls that pass none
+    (``User.get("u1")``, ``User.query(...)``, ``User.create(...)``, the methods of instances no
+    repository read or wrote), in the block and in the tasks created inside it: asyncio copies
+    the context when it creates a task. Scopes nest (the innermost wins), concurrent tasks do
+    not see each other's, and a client passed explicitly always wins. A thread started in the
+    block does not see it unless it runs in a copy of the context (``asyncio.to_thread`` and
+    ``loop.run_in_executor`` with ``contextvars.copy_context().run`` do). Outside every scope,
+    model calls fall back on :func:`set_default_client`. Instances read or written in the scope
+    stay bound to ``client`` after it.
+
+    It is a plain ``with``, which works in ``async`` code. It neither opens nor closes the
+    client.
+
+    Example::
+
+        async with dynamoxy.Client(region="eu-west-1") as client:
+            with dynamoxy.use(client):
+                user = await User.get("u1")
+                await User.create(user_id="u2", email="bo@example.com", name="Bo")
+
+    Raises:
+        TypeError: ``client`` is not a ``dynamoxy.Client``.
+    """
+    if not isinstance(client, Client):
+        raise TypeError(f"dynamoxy.use() takes a dynamoxy.Client, got {type(client).__name__}")
+    return ClientScope(client)
+
+
+def set_default_client(client: Client | None) -> None:
+    """Sets the process-wide client of model calls that pass none, or clears it (``None``).
+
+    The process-wide default applies where no :func:`use` scope is active, from any task, thread
+    or event loop. Set it where the application creates its client (a web framework's lifespan,
+    whose context does not reach request handlers), and clear it where the application closes
+    the client. A client passed explicitly, and a ``use()`` scope, win over it.
+
+    Example::
+
+        client = dynamoxy.Client(region="eu-west-1")
+        dynamoxy.set_default_client(client)
+        user = await User.get("u1")
+        ...
+        dynamoxy.set_default_client(None)
+        await client.close()
+
+    Raises:
+        TypeError: ``client`` is neither a ``dynamoxy.Client`` nor ``None``.
+    """
+    global _default  # the one process-wide default, on purpose (ADR 0029)
+    if client is not None and not isinstance(client, Client):
+        raise TypeError(f"dynamoxy.set_default_client() takes a dynamoxy.Client or None, got {type(client).__name__}")
+    _default = client
+
+
+def current_client() -> Client:
+    """The client a model call without one would use: the innermost ``use()`` scope's, else the default.
+
+    For what is not a model call: transactions, batch writers, collections and the dict-level
+    table API take a client of their own.
+
+    Example::
+
+        async with dynamoxy.current_client().transaction() as tx:
+            tx.create(User(user_id="u3", email="cy@example.com", name="Cy"))
+
+    Raises:
+        RuntimeError: No ``use()`` scope is active and no process-wide default is set.
+    """
+    client = _SCOPED.get()
+    if client is None:
+        client = _default
+        if client is None:
+            raise RuntimeError(
+                "dynamoxy.current_client(): no client is set; set one with `with dynamoxy.use(client):` "
+                "or `dynamoxy.set_default_client(client)`, or pass the client where it is needed"
+            )
+    return client
+
+
+def _current() -> Client | None:
+    """The client of model calls without one, or ``None`` when none is set."""
+    client = _SCOPED.get()
+    return client if client is not None else _default
 
 
 def _incomplete(method: str, output: Any, stats: tuple[int, int, int, float]) -> UnprocessedItemsError | None:
