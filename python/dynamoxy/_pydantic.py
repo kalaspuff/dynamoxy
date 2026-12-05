@@ -472,7 +472,9 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
     ``Model.get(client, ...)`` and ``Model.query(client, ...)`` create and read items, and
     instances that a repository read or wrote can persist themselves: ``save()``,
     ``delete()``, ``update(...)``, ``add(...)``, ``increment(...)``, ``decrement(...)`` and
-    ``refresh()`` (paths as ``dynamoxy.attr(Model.field)`` for static typing).
+    ``refresh()`` (paths as ``dynamoxy.attr(Model.field)`` for static typing). The client is
+    optional, as for native models: ``dynamoxy.use(client)`` or
+    ``dynamoxy.set_default_client(client)`` supply it.
     """
 
     model_config = ConfigDict(ignored_types=(_IndexDeclaration,), validate_assignment=True)

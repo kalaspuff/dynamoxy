@@ -75,7 +75,7 @@ from dynamoxy.attributes import (
     version,
 )
 from dynamoxy.batch import BatchWriter
-from dynamoxy.client import Client, Credentials, RetryPolicy
+from dynamoxy.client import Client, Credentials, RetryPolicy, current_client, set_default_client, use
 from dynamoxy.codecs import Codec, JsonValue, UseCodec
 from dynamoxy.collection import Collection
 from dynamoxy.constraints import DuplicateValue, MissingGuard, OrphanedGuard, UniqueRepair, UniqueReport
@@ -278,17 +278,20 @@ __all__ = [
     "collect",
     "condition",
     "created_at",
+    "current_client",
     "field",
     "from_wire",
     "not_",
     "or_",
     "partition_key",
     "schema_of",
+    "set_default_client",
     "sort_key",
     "testing",
     "to_wire",
     "ttl",
     "updated_at",
+    "use",
     "validator",
     "version",
 ]

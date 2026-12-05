@@ -20,21 +20,22 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0008](0008-stored-formats.md) | Stored formats: codecs, sortable timestamps, entity types, cursors | Accepted, amended by 0013, 0019 and 0025 |
 | [0009](0009-timestamp-formats.md) | Timestamps with a `Z` suffix (`"iso_z"`), chosen per model with `datetime_format` | Accepted |
 | [0010](0010-asyncio-bridge.md) | An own asyncio bridge: results delivered through per-loop ports, in-memory calls polled inline | Accepted |
-| [0011](0011-instances-remember-their-repository.md) | Model instances remember the repository that read or wrote them and persist themselves through it | Accepted, amended by 0017 and 0024 |
+| [0011](0011-instances-remember-their-repository.md) | Model instances remember the repository that read or wrote them and persist themselves through it | Accepted, amended by 0017, 0024 and 0029 |
 | [0012](0012-reads-of-partial-indexes.md) | Model reads of indexes that hold only some attributes: the type attribute is projected, entries are never decoded into instances | Accepted, amended by 0021 |
 | [0013](0013-stored-forms-read-back-as-written.md) | Stored numbers and timestamps read back as written: canonical numbers in guards and templates, UTC for formatted datetimes, exact epochs | Accepted |
 | [0014](0014-writes-keep-undeclared-attributes.md) | Writes of loaded instances keep the attributes their model does not declare | Accepted |
 | [0015](0015-stored-values-decode-exactly.md) | Stored values decode exactly to their declared type, or raise `ItemDecodeError` | Accepted |
 | [0016](0016-writes-store-a-write-id.md) | Model writes store a random write id (`_wid`), so a retry recognises its own earlier attempt | Accepted |
-| [0017](0017-models-create-items-with-an-explicit-client.md) | Models create items with an explicit client: `Model.create(client, ...)`, typed like the constructor | Accepted, amended by 0018 and 0023 |
-| [0018](0018-models-read-items-with-an-explicit-client.md) | Models read items with an explicit client: `Model.get(client, ...)` and `Model.query(client, ...)` | Accepted, amended by 0023 |
+| [0017](0017-models-create-items-with-an-explicit-client.md) | Models create items with an explicit client: `Model.create(client, ...)`, typed like the constructor | Accepted, amended by 0018, 0023 and 0029 |
+| [0018](0018-models-read-items-with-an-explicit-client.md) | Models read items with an explicit client: `Model.get(client, ...)` and `Model.query(client, ...)` | Accepted, amended by 0023 and 0029 |
 | [0019](0019-missing-attributes-read-as-none-or-empty-sets.md) | A missing attribute reads as `None` or an empty set where the field can hold one, not as the field's default | Accepted, amended by 0026 |
 | [0020](0020-documents-keep-undeclared-keys.md) | Documents read from an item keep the map keys their class does not declare | Accepted |
 | [0021](0021-index-reads-follow-dynamodbs-refusals.md) | Filters and projections of indexes follow DynamoDB's refusals, measured against it; queries of an index without the type attribute fail | Accepted |
 | [0022](0022-versions-are-random-tokens.md) | Versions are random tokens, new on every write, so a stale instance never matches again | Accepted |
-| [0023](0023-models-scan-and-instances-create-themselves.md) | `Model.scan(client)`, and instances create themselves with `instance.create(client)` | Accepted |
+| [0023](0023-models-scan-and-instances-create-themselves.md) | `Model.scan(client)`, and instances create themselves with `instance.create(client)` | Accepted, amended by 0029 |
 | [0024](0024-stream-records-decode-into-model-changes.md) | DynamoDB Streams records decode into changes of models (`dynamoxy.streams`); `from_item()` refuses guard items and other models' items | Accepted, amended by 0025 and 0028 |
 | [0025](0025-entities-by-sort-key-prefix-or-field-value.md) | Entities of existing layouts are told apart by a sort key prefix (`SortKeyPrefix`) or a field value (`FieldValue`) | Accepted |
 | [0026](0026-ttl-fields-follow-their-annotation.md) | `ttl()` fields follow their annotation: `None` (no expiry) only where declared, and items without the attribute read the default | Accepted |
 | [0027](0027-reads-by-key-find-the-models-own-items.md) | Reads by key find only the model's own items: where another model's item or a guard item has the key, `get()` returns `None`, `exists()` `False`, `get_or_raise()` raises `ItemNotFoundError`; queries of a guard item's partition read nothing | Accepted, amended by 0028 |
 | [0028](0028-models-without-an-entity-read-the-items-no-other-model-claims.md) | A model without an entity reads the items no other model of its table claims (by entity name, `FieldValue` or `SortKeyPrefix`), and refuses writes at the keys of other models' sort key prefixes | Accepted |
+| [0029](0029-a-default-client-for-model-calls.md) | A default client for model calls: `dynamoxy.use(client)` (a scope of the current context) and `dynamoxy.set_default_client(client)` (process-wide); a client passed explicitly wins | Accepted |

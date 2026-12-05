@@ -197,7 +197,10 @@ The README stays short and links to the docs.
   with `runtime::future_into_py` (`PyCoreClient::run` picks it or `future_into_py_inline`).
 * Holding a `parking_lot` lock across `.await`.
 * Putting values into expression strings, or attribute names without placeholders.
-* Long timeouts in tests; `time.sleep` in async code; global mutable state in Python modules.
+* Long timeouts in tests; `time.sleep` in async code; global mutable state in Python modules. The
+  one exception is the process-wide default client of `dynamoxy.set_default_client()` (`_default`
+  in `client.py`, [ADR 0029](docs/adr/0029-a-default-client-for-model-calls.md)); add no other, and
+  keep that one a single reference that an assignment replaces.
 * Logging item contents or key values (they may contain personal data).
 * Weakening validation to make a test pass; skipping the memory backend; listing a class (rather
   than functions) in `dataclass_transform(field_specifiers=...)`.

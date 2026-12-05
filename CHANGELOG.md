@@ -8,6 +8,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Added
+
+- A default client for model calls ([ADR 0029](docs/adr/0029-a-default-client-for-model-calls.md)).
+  `Model.create`, `Model.get`, `Model.query`, `Model.scan` and `instance.create()` take the
+  client as an optional first argument: without one, they use the innermost
+  `with dynamoxy.use(client):` block of the current context, else the process-wide
+  `dynamoxy.set_default_client(client)` (`None` clears it), and raise `TypeError` before any I/O
+  when there is neither. A client passed explicitly always wins, and instances stay bound to the
+  client that read or wrote them. The methods of instances no repository read or wrote (`save()`,
+  `delete()`, `refresh()`, ...) use the current client too, where they raised `RuntimeError`.
+  `dynamoxy.current_client()` returns that client, for transactions, batch writers and the table
+  API. Type checkers infer the same results in both forms.
+
 ## [0.8.0] - 2026-12-01
 
 ### Changed

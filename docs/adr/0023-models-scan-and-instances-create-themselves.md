@@ -1,7 +1,9 @@
 # 0023: `Model.scan(client)`, and instances create themselves: `instance.create(client)`
 
 Status: Accepted (amends [0017](0017-models-create-items-with-an-explicit-client.md) and
-[0018](0018-models-read-items-with-an-explicit-client.md))
+[0018](0018-models-read-items-with-an-explicit-client.md)), amended by
+[0029](0029-a-default-client-for-model-calls.md) (the client is optional, from `dynamoxy.use()` or
+`dynamoxy.set_default_client()`)
 
 ## Context
 

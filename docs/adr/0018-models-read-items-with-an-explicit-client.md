@@ -1,7 +1,9 @@
 # 0018: Models read items with an explicit client: `Model.get` and `Model.query`
 
 Status: Accepted (amends [0017](0017-models-create-items-with-an-explicit-client.md)), amended by
-[0023](0023-models-scan-and-instances-create-themselves.md) (`Model.scan`)
+[0023](0023-models-scan-and-instances-create-themselves.md) (`Model.scan`) and
+[0029](0029-a-default-client-for-model-calls.md) (the client is optional, from `dynamoxy.use()` or
+`dynamoxy.set_default_client()`)
 
 ## Context
 

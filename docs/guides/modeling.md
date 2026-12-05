@@ -24,6 +24,12 @@
   lists, sets, maps and documents of a native model are shared with the original; a pydantic
   model's validation builds new lists, sets and dicts (nested models are shared).
 
+- Models hold no client. `User.create(client, ...)`, `User.get(client, ...)`,
+  `User.query(client, ...)`, `User.scan(client)` and `user.create(client)` take it first; without
+  it they use the current client, from `dynamoxy.use(client)` or
+  `dynamoxy.set_default_client(client)`: `await User.get("u1")`
+  ([getting started](getting-started.md#without-passing-the-client)).
+
 ```python
 class Timestamped(dynamoxy.Model, abstract=True):
     created_at: Attr[datetime] = dynamoxy.created_at()

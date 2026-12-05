@@ -29,7 +29,11 @@ It is authoritative for the installed version; this skill only summarizes it.
    methods. No raw DynamoDB calls in services. Instances a repository read or wrote write
    themselves through it: `await item.save()`, `await item.delete()`,
    `await item.increment(Model.counter)`, `await item.add(Model.tags, "x")`,
-   `await item.update(*actions)`, `await item.refresh()`.
+   `await item.update(*actions)`, `await item.refresh()`. The client of model calls is
+   optional: with one client per process, `dynamoxy.set_default_client(client)` where it is
+   created (a web framework's lifespan; clear it with `None` before closing the client), and
+   `with dynamoxy.use(client):` per test; then `await Model.get("k")`. A client passed
+   explicitly always wins; code with several clients passes them.
 4. Pick the write that states the intent: `create` (new only; `await Model.create(client,
    field=...)` builds and writes in one call, `await item.create(client)` writes an instance), `save` (optimistic locking), `update` with atomic
    actions (`Model.counter.add(1)`), `put` (overwrite), `delete`.

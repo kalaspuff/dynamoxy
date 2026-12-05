@@ -40,6 +40,12 @@ through it::
     await user.save()  # users.save(user), where users = client.model(User)
     await user.increment(User.visits)  # users.update(user, User.visits.increment())
     await user.delete()  # users.delete(user)
+
+The client is optional: without one, model calls use the innermost ``dynamoxy.use(client)``
+scope of the current context, else the process-wide ``dynamoxy.set_default_client(client)``::
+
+    with dynamoxy.use(client):
+        user = await User.get("u1")
 """
 
 from __future__ import annotations
@@ -67,6 +73,7 @@ from dynamoxy.attributes import (
     version,
 )
 from dynamoxy.client import Client
+from dynamoxy.client import _current as _current_client
 from dynamoxy.errors import FieldError, ValidationError, validation_error
 from dynamoxy.expressions import Arithmetic, IfNotExists, ListAppend, Path, UpdateAction, Value
 from dynamoxy.schema import (
@@ -628,7 +635,7 @@ type _ListPath[E] = Path[list[E]] | Path[tuple[E, ...]] | Path[list[E] | None] |
 type _Condition = Condition | bool | None
 
 
-async def _create_from_values(model: Any, client: Client, /, *args: Any, **kwargs: Any) -> Any:
+async def _create_from_values(model: Any, /, *args: Any, **kwargs: Any) -> Any:
     """Builds an instance from field values and writes it as a new item.
 
     ``await User.create(client, user_id="u1", name="Ada")`` is
@@ -638,7 +645,9 @@ async def _create_from_values(model: Any, client: Client, /, *args: Any, **kwarg
     ``update()``, ``delete()``, ... work. ``before_save`` and ``after_save`` hooks run.
     An instance built already is written with ``await instance.create(client)``.
 
-    The client comes first and positionally, so a field may be named ``client``.
+    The client comes first and positionally, so a field may be named ``client``. Without one,
+    ``await User.create(user_id="u1", name="Ada")`` uses the current client
+    (:func:`dynamoxy.use`, else :func:`dynamoxy.set_default_client`).
 
     Example::
 
@@ -649,10 +658,19 @@ async def _create_from_values(model: Any, client: Client, /, *args: Any, **kwarg
         ItemAlreadyExistsError: An item with the same key exists.
         UniqueConstraintError: A unique value is taken.
         ValidationError: A value is invalid (pydantic's for ``PydanticModel``), before any I/O.
-        TypeError: Before any I/O: ``client`` is not a ``dynamoxy.Client``, a value is
-            positional or not a settable field, or the model is not stored in a table.
+        TypeError: Before any I/O: no client is passed or set, a value is positional or not a
+            settable field, or the model is not stored in a table.
     """
-    repository = _model_on(model, client, "create")
+    if not args:
+        repository = _default_model(model, "create")
+    elif isinstance(args[0], Client):
+        repository = args[0].model(model)
+        args = args[1:]
+    else:  # field values are keywords: a first positional argument can only be the client
+        raise TypeError(
+            f"{model.__name__}.create() takes a dynamoxy.Client first, got {type(args[0]).__name__}: "
+            + _usage(model, "create")
+        )
     if args:
         raise TypeError(
             f"{model.__name__}.create() takes field values as keyword arguments, got {len(args)} positional: "
@@ -661,7 +679,7 @@ async def _create_from_values(model: Any, client: Client, /, *args: Any, **kwarg
     return await repository.create(model(**kwargs))
 
 
-async def _create_instance(instance: Any, client: Client, /) -> Any:
+async def _create_instance(instance: Any, client: Any = MISSING, /) -> Any:
     """Writes this instance as a new item (``client.model(type(instance)).create(instance)``).
 
     ``await User(user_id="u1", name="Ada").create(client)`` is ``await User.create(client,
@@ -676,14 +694,19 @@ async def _create_instance(instance: Any, client: Client, /) -> Any:
         await ada.create(client)
         await ada.increment(User.visits)
 
+    Without a client, ``await ada.create()`` uses the current client (:func:`dynamoxy.use`,
+    else :func:`dynamoxy.set_default_client`).
+
     Raises:
         ItemAlreadyExistsError: An item with the same key exists.
         UniqueConstraintError: A unique value is taken.
         ValidationError: The instance is invalid, before any I/O.
-        TypeError: ``client`` is not a ``dynamoxy.Client``, or the model is not stored in a
-            table, before any I/O.
+        TypeError: ``client`` is not a ``dynamoxy.Client``, no client is passed or set, or the
+            model is not stored in a table, before any I/O.
     """
     model = type(instance)
+    if client is MISSING:
+        return await _default_model(model, "create").create(instance)
     if not isinstance(client, Client):
         raise TypeError(
             f"{model.__name__}.create() of an instance takes a dynamoxy.Client, got {type(client).__name__}: "
@@ -712,35 +735,52 @@ class _Persistence:
 
     ``Model.create(client, ...)``, ``instance.create(client)``, ``Model.get(client, ...)``,
     ``Model.query(client, ...)`` and ``Model.scan(client)`` go through ``client.model(Model)``.
+    The client is optional: without one they use the current client, the innermost
+    :func:`dynamoxy.use` scope's, else the process-wide :func:`dynamoxy.set_default_client`, and
+    raise ``TypeError`` before any I/O when there is none.
     An instance remembers the repository that last read or wrote it, next to the stored copy;
     the instance methods call that repository's public methods (``save``,
     ``update``, ``delete``, ``refresh``), so they behave exactly like them (validation, hooks,
     versions, unique guards, automatic and derived fields) and go through the overrides of
     repository subclasses. Instances no repository read or wrote (new ones, ``copy()``,
-    unpickled ones) are not bound: their methods other than ``create(client)`` raise
-    ``RuntimeError`` before any I/O.
+    unpickled ones) are not bound: their methods go through ``client.model(Model)`` of the
+    current client, which binds them, and raise ``RuntimeError`` before any I/O when there is
+    none.
     """
 
     __slots__ = ()
 
     if TYPE_CHECKING:
         # `cls` is typed as the constructor, so type checkers check the field values of
-        # `Model.create(client, ...)` like those of `Model(...)`: names, types and required
-        # fields. The second form is `instance.create(client)`, which takes no values.
+        # `Model.create(client, ...)` and `Model.create(...)` like those of `Model(...)`: names,
+        # types and required fields. The last two forms are `instance.create(client)` and
+        # `instance.create()`, which take no values.
         @overload
         @classmethod
         async def create[**P, M](cls: Callable[P, M], client: Client, /, *args: P.args, **kwargs: P.kwargs) -> M: ...
         @overload
         @classmethod
-        async def create[M](cls: type[M], client: Client, /) -> M: ...
+        async def create[**P, M](cls: Callable[P, M], /, *args: P.args, **kwargs: P.kwargs) -> M: ...
+        @overload
         @classmethod
-        async def create(cls, client: Client, /, *args: Any, **kwargs: Any) -> Any:
-            """``Model.create(client, **fields)`` or ``instance.create(client)``: writes a new item."""
+        async def create[M](cls: type[M], client: Client, /) -> M: ...
+        @overload
+        @classmethod
+        async def create[M](cls: type[M], /) -> M: ...
+        @classmethod
+        async def create(cls, /, *args: Any, **kwargs: Any) -> Any:
+            """``Model.create([client], **fields)`` or ``instance.create([client])``: writes a new item."""
     else:
         create = _CreateMethod()
 
+    @overload
     @classmethod
-    async def get(cls, client: Client, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self | None:
+    async def get(cls, client: Client, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self | None: ...
+    @overload
+    @classmethod
+    async def get(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self | None: ...
+    @classmethod
+    async def get(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self | None:
         """The item with this key, or ``None`` (``client.model(Model).get``).
 
         The key is given as for ``Repository.get``: positional partition (and sort) values, key
@@ -749,22 +789,53 @@ class _Persistence:
         consistency. The instance returned is bound to ``client.model(Model)``, so its
         ``save()``, ``update()``, ``delete()``, ... work.
 
+        The client is optional: a first positional argument that is a ``dynamoxy.Client`` is
+        the client (a key value never is one); without it, the current client is used
+        (:func:`dynamoxy.use`, else :func:`dynamoxy.set_default_client`).
+
         Example::
 
             user = await User.get(client, "u1")
             order = await Order.get(client, customer_id="c1", order_id="o1", consistent=True)
+            with dynamoxy.use(client):
+                user = await User.get("u1")
 
         Raises:
             ValueError: The key arguments are incomplete or invalid, before any I/O.
-            TypeError: ``client`` is not a ``dynamoxy.Client``, or the model is not stored in a
-                table, before any I/O.
+            TypeError: No client is passed or set, or the model is not stored in a table, before
+                any I/O.
         """
-        return await _model_on(cls, client, "get").get(*key, consistent=consistent, **key_values)
+        if key and isinstance(key[0], Client):
+            return await key[0].model(cls).get(*key[1:], consistent=consistent, **key_values)
+        return await _default_model(cls, "get").get(*key, consistent=consistent, **key_values)
 
+    @overload
     @classmethod
     def query(
         cls,
         client: Client,
+        /,
+        *,
+        index: str | GlobalIndex | LocalIndex | None = None,
+        consistent: bool = False,
+        key: Mapping[str, Any] | Any = None,
+        **key_values: Any,
+    ) -> Query[Self]: ...
+    @overload
+    @classmethod
+    def query(
+        cls,
+        /,
+        *,
+        index: str | GlobalIndex | LocalIndex | None = None,
+        consistent: bool = False,
+        key: Mapping[str, Any] | Any = None,
+        **key_values: Any,
+    ) -> Query[Self]: ...
+    @classmethod
+    def query(
+        cls,
+        client: Any = MISSING,
         /,
         *,
         index: str | GlobalIndex | LocalIndex | None = None,
@@ -780,23 +851,37 @@ class _Persistence:
         It returns the immutable :class:`dynamoxy.Query` of ``Repository.query``, and reads
         nothing yet: refine it with ``where()``, ``filter()``, ``descending()``, ``limit()``, ...
         and read it with ``async for``, ``all()``, ``first()``, ``page()``, ... The instances it
-        reads are bound to ``client.model(Model)``.
+        reads are bound to ``client.model(Model)``. Without a client, the current client is
+        used (:func:`dynamoxy.use`, else :func:`dynamoxy.set_default_client`), when ``query``
+        is called.
 
         Example::
 
             recent = await Order.query(client, customer_id="c1").descending().limit(10).all()
             ada = await User.query(client, index=User.by_email, email="ada@example.com").first()
+            with dynamoxy.use(client):
+                recent = await Order.query(customer_id="c1").descending().limit(10).all()
 
         Raises:
             ValueError: The index or the key arguments are unknown or incomplete.
-            TypeError: ``client`` is not a ``dynamoxy.Client``, or the model is not stored in a
-                table.
+            TypeError: ``client`` is not a ``dynamoxy.Client``, no client is passed or set, or
+                the model is not stored in a table.
         """
         return _model_on(cls, client, "query").query(index=index, consistent=consistent, key=key, **key_values)
 
+    @overload
     @classmethod
     def scan(
         cls, client: Client, /, *, index: str | GlobalIndex | LocalIndex | None = None, consistent: bool = False
+    ) -> Scan[Self]: ...
+    @overload
+    @classmethod
+    def scan(
+        cls, /, *, index: str | GlobalIndex | LocalIndex | None = None, consistent: bool = False
+    ) -> Scan[Self]: ...
+    @classmethod
+    def scan(
+        cls, client: Any = MISSING, /, *, index: str | GlobalIndex | LocalIndex | None = None, consistent: bool = False
     ) -> Scan[Self]:
         """Every item of the model, in the table or an index (``client.model(Model).scan``).
 
@@ -804,7 +889,9 @@ class _Persistence:
         nothing yet: refine it with ``filter()``, ``segments(n)``, ``limit()``, ... and read it
         with ``async for``, ``all()``, ``first()``, ``page()``, ``count()``, ... The instances it
         reads are bound to ``client.model(Model)``. A scan reads the whole table (every model
-        stored in it), so prefer ``query`` where a key is known.
+        stored in it), so prefer ``query`` where a key is known. Without a client, the current
+        client is used (:func:`dynamoxy.use`, else :func:`dynamoxy.set_default_client`), when
+        ``scan`` is called.
 
         Example::
 
@@ -815,8 +902,8 @@ class _Persistence:
         Raises:
             ValueError: The index is unknown, or ``consistent=True`` targets a global secondary
                 index.
-            TypeError: ``client`` is not a ``dynamoxy.Client``, or the model is not stored in a
-                table.
+            TypeError: ``client`` is not a ``dynamoxy.Client``, no client is passed or set, or
+                the model is not stored in a table.
         """
         return _model_on(cls, client, "scan").scan(index=index, consistent=consistent)
 
@@ -837,7 +924,7 @@ class _Persistence:
             ConditionalCheckFailedError: ``condition`` did not hold.
             UniqueConstraintError: A unique value is taken.
             ValidationError: The instance is invalid.
-            RuntimeError: The instance is not bound to a repository.
+            RuntimeError: The instance is not bound to a repository, and no client is set.
         """
         return await _repository_of(self, "save", "save").save(self, condition=condition)
 
@@ -853,7 +940,7 @@ class _Persistence:
             VersionConflictError: The item changed since it was loaded (versioned models).
             ConditionalCheckFailedError: ``condition`` did not hold.
             ValueError: The key of the instance changed since it was loaded.
-            RuntimeError: The instance is not bound to a repository.
+            RuntimeError: The instance is not bound to a repository, and no client is set.
         """
         return await _repository_of(self, "delete", "delete").delete(self, condition=condition)
 
@@ -872,7 +959,7 @@ class _Persistence:
             ConditionalCheckFailedError: ``condition`` did not hold.
             ValueError: An action targets a key, immutable or derived attribute, or the key of
                 the instance changed since it was loaded (see ``update``).
-            RuntimeError: The instance is not bound to a repository.
+            RuntimeError: The instance is not bound to a repository, and no client is set.
         """
         repository = _repository_of(self, "update", "update")
         return await repository.update(self, *actions, condition=condition, upsert=upsert)
@@ -918,7 +1005,7 @@ class _Persistence:
             ValidationError: ``value`` does not fit the attribute.
             VersionConflictError: The item changed since it was loaded (versioned models).
             ConditionalCheckFailedError: ``condition`` did not hold.
-            RuntimeError: The instance is not bound to a repository.
+            RuntimeError: The instance is not bound to a repository, and no client is set.
         """
         repository = _repository_of(self, "add", "update")
         return await repository.update(self, _add_action(self, path, value), condition=condition)
@@ -958,7 +1045,7 @@ class _Persistence:
             ValidationError: ``amount`` does not fit the attribute (``0.5`` for an ``int``).
             VersionConflictError: The item changed since it was loaded (versioned models).
             ConditionalCheckFailedError: ``condition`` did not hold.
-            RuntimeError: The instance is not bound to a repository.
+            RuntimeError: The instance is not bound to a repository, and no client is set.
         """
         repository = _repository_of(self, "increment", "update")
         return await repository.update(self, _number_action(self, "increment", path, amount), condition=condition)
@@ -993,7 +1080,7 @@ class _Persistence:
             ValidationError: ``amount`` does not fit the attribute.
             VersionConflictError: The item changed since it was loaded (versioned models).
             ConditionalCheckFailedError: ``condition`` did not hold.
-            RuntimeError: The instance is not bound to a repository.
+            RuntimeError: The instance is not bound to a repository, and no client is set.
         """
         repository = _repository_of(self, "decrement", "update")
         return await repository.update(self, _number_action(self, "decrement", path, amount), condition=condition)
@@ -1005,7 +1092,7 @@ class _Persistence:
 
         Raises:
             ItemNotFoundError: The item no longer exists.
-            RuntimeError: The instance is not bound to a repository.
+            RuntimeError: The instance is not bound to a repository, and no client is set.
         """
         return await _repository_of(self, "refresh", "refresh").refresh(self, consistent=consistent)
 
@@ -1018,17 +1105,23 @@ _USAGE = {
     "scan": "`{name}.scan(client)`",
 }
 
+#: Where the client of model calls without one comes from, for the messages of calls without one.
+_SET_CLIENT = "set one with `with dynamoxy.use(client):` or `dynamoxy.set_default_client(client)`"
+
 
 def _usage(model: type, method: str) -> str:
     return _USAGE[method].format(name=model.__name__)
 
 
 def _model_on[M](model: type[M], client: Any, method: str) -> Repository[M]:
-    """``client.model(model)``, for the classmethod ``method`` of ``model``.
+    """``client.model(model)``, for the classmethod ``method`` of ``model`` (the current client when missing).
 
     Raises:
-        TypeError: ``client`` is not a ``dynamoxy.Client``, or the model is not stored in a table.
+        TypeError: ``client`` is not a ``dynamoxy.Client``, no client is passed or set, or the
+            model is not stored in a table.
     """
+    if client is MISSING:
+        return _default_model(model, method)
     if not isinstance(client, Client):
         raise TypeError(
             f"{model.__name__}.{method}() takes a dynamoxy.Client first, got {type(client).__name__}: "
@@ -1037,21 +1130,41 @@ def _model_on[M](model: type[M], client: Any, method: str) -> Repository[M]:
     return client.model(model)
 
 
-def _repository_of(instance: Any, method: str, repository_method: str) -> Repository[Any]:
-    """The repository an instance is bound to.
+def _default_model[M](model: type[M], method: str) -> Repository[M]:
+    """``client.model(model)`` of the current client, for the classmethod ``method`` called without one.
 
     Raises:
-        RuntimeError: No repository read or wrote the instance.
+        TypeError: No ``dynamoxy.use()`` scope is active and no process-wide default is set, or
+            the model is not stored in a table.
+    """
+    client = _current_client()
+    if client is None:
+        raise TypeError(
+            f"{model.__name__}.{method}() needs a client: pass one ({_usage(model, method)}), or {_SET_CLIENT}"
+        )
+    return client.model(model)
+
+
+def _repository_of(instance: Any, method: str, repository_method: str) -> Repository[Any]:
+    """The repository an instance is bound to, else ``client.model()`` of the current client.
+
+    Raises:
+        RuntimeError: No repository read or wrote the instance, and no client is set.
     """
     state = instance.__dict__.get(_STATE)
     repository = state.repository if state is not None else None
     if repository is None:
-        name = type(instance).__name__
+        model = type(instance)
+        client = _current_client()
+        if client is not None:
+            return client.model(model)
+        name = model.__name__
         arguments = "item, ..." if repository_method == "update" else "item"
         raise RuntimeError(
             f"{name}.{method}(): this instance is not bound to a repository (no repository read or wrote it; "
-            "new instances, copies and unpickled instances are not bound). Use a repository once, for example "
-            f"`await client.model({name}).{repository_method}({arguments})`; that binds the instance"
+            "new instances, copies and unpickled instances are not bound) and no client is set. Use a repository "
+            f"once, for example `await client.model({name}).{repository_method}({arguments})`, which binds the "
+            f"instance, or {_SET_CLIENT}"
         )
     return repository
 

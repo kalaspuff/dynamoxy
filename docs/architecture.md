@@ -14,7 +14,7 @@ preserve. Decisions behind it are recorded in [docs/adr](adr/README.md).
 │ Python API  python/dynamoxy                                                              │
 │                                                                                          │
 │  models.py  attributes.py  _pydantic.py   declare models (Attr descriptors / pydantic),  │
-│                                           Model.create/get/query(client, ...), instances │
+│                                           Model.create/get/query([client], ...), instances│
 │  schema.py  codecs.py                     ModelSchema: fields, keys, templates, indexes,  │
 │                                           encode/decode/validate (per model, cached)      │
 │  repository.py  transactions.py  batch.py  plan writes (_WritePlan), run hooks, guards    │
@@ -63,7 +63,11 @@ calls it with an instance built already; `User.get(client, ...)`, `User.query(cl
 `User.scan(client)` call `client.model(User).get(...)`, `.query(...)` and `.scan(...)`
 ([ADR 0018](adr/0018-models-read-items-with-an-explicit-client.md),
 [ADR 0023](adr/0023-models-scan-and-instances-create-themselves.md)). The client builds one
-plain repository per model, on first use, and returns it afterwards.
+plain repository per model, on first use, and returns it afterwards. Called without a client,
+they take the innermost `dynamoxy.use(client)` scope (a `ContextVar` in `client.py`), else the
+process-wide `dynamoxy.set_default_client(client)` (one module-level reference, the only global
+mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O without either
+([ADR 0029](adr/0029-a-default-client-for-model-calls.md)).
 
 1. **Python, `repository.py`**: validate the instance (`ModelSchema.validate`: codecs,
    constraints, validators), run `before_*` hooks (model methods, then client hooks), compute
@@ -122,7 +126,8 @@ loaded, with the key of their item as read in `ModelState.partial`, so that writ
 item, upserts and `copy()` refuse them and updates and deletes plan by that key; a write that
 returns the item, or `refresh()`, makes them complete (a transaction reads the item for it).
 Transactions and batch writers write an instance through its repository when it belongs to
-their client. Model classes hold no client; instances nobody read or wrote are unbound, and
+their client. Model classes hold no client; instances nobody read or wrote are unbound (their
+methods go through `client.model()` of the current default client, which binds them), and
 pickles drop the repository.
 
 ### A transaction (`client.transaction()`)
@@ -209,7 +214,8 @@ These are relied upon across layers; tests cover each of them.
     awaitables raise `ShutdownError` (`tests/unit/test_lifecycle.py`).
 12. **Instances know where they are stored.** Every read and write through a repository
     records the stored item and the repository on the instance; instance methods, transactions
-    and batch writers write through that repository. Model classes never hold a client.
+    and batch writers write through that repository. Model classes never hold a client; a
+    default client only fills in a missing argument, never replaces a bound repository.
 13. **Stored formats are API.** Codecs (`codecs.py`), guard item keys (`constraints.py`), the
     entity type attribute (`_type`), write ids (`_wid`) and cursors are formats: changing one is a breaking change
     that needs an ADR, a migration path and a changelog entry.

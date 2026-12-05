@@ -9,6 +9,10 @@
   a fork refuses to work in the child process.
 - Close the client at shutdown (`async with` or `await client.close()`) so buffered events reach
   hooks. dynamoxy also stops its runtime cleanly when the interpreter exits.
+- A process-wide default client (`dynamoxy.set_default_client(client)`, for model calls without
+  a client) is set in each worker after the fork, like the client itself, and cleared
+  (`set_default_client(None)`) where the client is closed: calls without a client then raise
+  `TypeError`, not `ShutdownError`.
 - Any asyncio event loop works, including [uvloop](https://github.com/MagicStack/uvloop) (which
   uvicorn picks when it is installed): dynamoxy's test suite runs on both, against the in-memory
   backend and an emulator.
