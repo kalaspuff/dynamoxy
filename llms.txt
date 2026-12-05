@@ -9,6 +9,7 @@ Read the usage guide first; it ships with the package (`dynamoxy guide`) and alw
 - [Usage guide (AGENT_GUIDE.md)](python/dynamoxy/AGENT_GUIDE.md): rules of thumb, a complete program, recipes for every feature, errors, observability, testing, limits
 - [Skill for application repositories](skills/dynamoxy/SKILL.md): non-negotiable rules and a skeleton
 - [Examples](examples/README.md): runnable programs (quickstart, single-table design, transactions, unique constraints, pydantic, repository pattern, pagination, observability, testing)
+- [A default client](docs/guides/getting-started.md#without-passing-the-client): model calls without a client use `dynamoxy.use(client)` (a scope) or `dynamoxy.set_default_client(client)` (process-wide)
 - [Guides](docs/index.md): modeling, reading, writing, constraints, transactions, single-table design, tables, errors and retries, observability, testing, patterns, deployment
 
 ## Reference

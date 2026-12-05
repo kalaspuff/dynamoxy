@@ -23,7 +23,10 @@ optimistic locking · transactions · single-table design · tables · the dict-
    every typed operation (a `dynamoxy.Repository[User]`). Collect the queries of an aggregate
    in a subclass of `dynamoxy.Repository` instead of scattering raw calls. Instances a
    repository read or wrote write themselves through it: `await user.save()`,
-   `await user.increment(User.visits)`, `await user.delete()`.
+   `await user.increment(User.visits)`, `await user.delete()`. The client is optional in model
+   calls: without it they use the innermost `with dynamoxy.use(client):` block, else
+   `dynamoxy.set_default_client(client)` (section 4, "A default client"). Pass it explicitly
+   where an application has several clients.
 3. **Pick the write that states your intent.** `create()` fails if the key exists, `save()`
    checks the version (optimistic locking), `put()` overwrites, and `update()` changes attributes
    in place without reading. Prefer `update()` with atomic actions (`User.visits.add(1)`) over
@@ -371,6 +374,38 @@ key for APIs that take one. `User.get(client, ...)`, `User.query(client, ...)` a
 `User.scan(client)` take the same arguments as the repository's `get`, `query` and `scan`, after
 the client.
 
+### A default client
+
+The client of model calls is optional. A call without one uses the innermost
+`dynamoxy.use(client)` block of the current context, else the process-wide
+`dynamoxy.set_default_client(client)`; with neither, it raises `TypeError` before any I/O. A
+client passed explicitly always wins.
+
+```python
+with dynamoxy.use(client):  # this block and the tasks created in it; blocks nest
+    user = await User.get("u1")  # User | None, as User.get(client, "u1")
+    recent = await Order.query(customer_id="c1").limit(10).all()
+    await User.create(user_id="u2", email="bo@example.com", name="Bo")
+    await User(user_id="u3", email="cy@example.com", name="Cy").save()  # unbound: current client
+    async with dynamoxy.current_client().transaction() as tx:  # for what is not a model call
+        tx.create(order)
+
+dynamoxy.set_default_client(client)  # process-wide: any task, thread or event loop
+dynamoxy.set_default_client(None)  # clears it
+```
+
+- Instances read or written without a client stay bound to the client that did it, also after
+  the block. Methods of instances nothing read or wrote use the current client, as
+  `client.model(User).save(user)` would.
+- Concurrent tasks do not see each other's blocks; a thread sees one only through a copied
+  context (`asyncio.to_thread` copies it).
+- Web applications: a `use()` block in the lifespan does not reach request handlers (another
+  task); call `set_default_client(client)` there and `set_default_client(None)` before the
+  client closes, or wrap requests in `use()` with a middleware.
+- Tests: wrap each test in `with dynamoxy.use(memory_client):` (section 16).
+- Repository subclasses (`UserRepository(client)`), transactions, batch writers and
+  `client.table()` keep taking the client explicitly.
+
 Key values (of `get`, `query` and index queries, `User.key(...)`, writes by key) are validated
 like stored values: a normalizing validator applies (`field(validators=(str.lower,))` makes
 `email="Ada@Example.com"` find `ada@example.com`), and a value the field refuses raises
@@ -515,8 +550,9 @@ fields a key template uses. Keys can be stored keys or field values
 `User.create(client, ...)` validates its values like the constructor (type checkers check
 them too) and writes through `client.model(User)`, a plain repository: code that relies on the
 overrides of a repository subclass calls the subclass's `create()`. The client comes first, so
-a field may be named `client`. `await user.create(client)` writes an instance built already the
-same way and returns it, stored and bound.
+a field may be named `client`, and is optional (`await User.create(user_id="u1", ...)` with a
+default client). `await user.create(client)` writes an instance built already the same way and
+returns it, stored and bound.
 
 Every write of a repository takes `condition=`; when it does not hold,
 `ConditionalCheckFailedError` is raised with `.item` set to the stored item.
@@ -553,7 +589,9 @@ missing lists). `add`, `increment` and `decrement` take nested paths too
 (`player.increment(Player.stats["wins"])`) and validate the value against the attribute before
 any I/O. New instances, `copy()` results and unpickled instances are not bound: write them with
 a repository first (`await user.create(client)`, or build and write in one call with
-`User.create(client, ...)`); their methods raise `RuntimeError` before any I/O. Instance
+`User.create(client, ...)`). Their methods use the current client (`dynamoxy.use()` or
+`set_default_client()`) as `client.model(User)` would, and raise `RuntimeError` before any I/O
+without one. Instance
 updates check the version of versioned models; update hot counters by key instead.
 
 ### Batches
@@ -910,6 +948,20 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 ```
 
+For model calls without a client in handlers, set the process-wide default in the lifespan (a
+`dynamoxy.use()` block there does not reach requests, which run in other tasks):
+
+```python
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with dynamoxy.Client() as client:
+        dynamoxy.set_default_client(client)
+        try:
+            yield
+        finally:
+            dynamoxy.set_default_client(None)
+```
+
 Measure what a request costs with `dynamoxy.collect()` (section 15) and expose it in logs.
 
 ### Idempotent consumers
@@ -1097,6 +1149,10 @@ async def test_signup(client: dynamoxy.Client) -> None:
         await users.create(User(user_id="u2", email="a@example.com", name="Bob"))
 ```
 
+- Code under test that calls models without a client: wrap each test in
+  `with dynamoxy.use(client):` inside the fixture (`with dynamoxy.use(client): yield client`);
+  tests stay apart, also concurrent ones. Avoid `set_default_client()` in tests: it is shared by
+  the whole process.
 - `testing.memory_client(store=...)`: clients sharing a `dynamoxy.MemoryStore` share data.
 - `testing.create_tables(client_or_store, *models)` and `testing.memory_client(tables=(User,))`
   create tables at once, without awaiting (`ACTIVE`, TTL enabled), for synchronous fixtures and

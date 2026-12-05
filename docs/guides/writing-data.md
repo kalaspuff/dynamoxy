@@ -51,8 +51,11 @@ condition, use `client.model(User).create(user, condition=...)`.
   relies on the overrides of a repository subclass (auditing, tenant checks) calls
   `UserRepository(client).create(...)` instead.
 - The client comes first and positionally, so a field may be named `client`. Models hold no
-  client, and there is no implicit one
-  ([ADR 0017](../adr/0017-models-create-items-with-an-explicit-client.md)).
+  client ([ADR 0017](../adr/0017-models-create-items-with-an-explicit-client.md)). The client is
+  optional: `await User.create(user_id="u1", ...)` and `await bo.create()` use the client of the
+  current `dynamoxy.use(client)` block, else the process-wide `dynamoxy.set_default_client(client)`,
+  and raise `TypeError` before any I/O without one
+  ([ADR 0029](../adr/0029-a-default-client-for-model-calls.md)).
 
 ## Writing through an instance
 
@@ -93,7 +96,10 @@ await user.delete()                                   # users.delete(user)
   transactions and batch writers keep that binding.
 - New instances are not bound until a repository writes them: `await user.create(client)` (or
   `users.create(user)`, `save`/`put`, `User.create(client, ...)`) first. `copy()` results and unpickled instances
-  are not bound either. Their methods raise `RuntimeError` before any I/O.
+  are not bound either. Their methods go through `client.model(User)` of the current client (a
+  `dynamoxy.use(client)` block, else `dynamoxy.set_default_client(client)`), exactly as
+  `client.model(User).save(user)` and the others would, which binds them; without a current
+  client they raise `RuntimeError` before any I/O.
 - `add`, `increment` and `decrement` check the value against the attribute before any I/O, and
   type checkers check it too: `increment(User.name)` raises `TypeError`,
   `increment(User.visits, 0.5)` a `ValidationError`.

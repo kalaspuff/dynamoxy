@@ -38,6 +38,30 @@ Every memory client has its own store unless you share one (`store=dynamoxy.Memo
 for example between an application under test and the test's assertions. Configure pytest with
 `asyncio_mode = "auto"` (pytest-asyncio) for async tests.
 
+### A default client per test
+
+Code that calls models without a client (`await User.get("u1")`) gets one from
+`dynamoxy.use(client)`. A fixture that wraps every test in a block keeps the tests apart, also
+when they run concurrently in one event loop, since each test's task sees only its own block:
+
+```python
+@pytest.fixture(autouse=True)
+async def client():
+    async with testing.memory_client() as client:
+        await client.create_tables(User, Order)
+        with dynamoxy.use(client):
+            yield client
+
+
+async def test_signup(client: dynamoxy.Client) -> None:
+    await sign_up("u1", "ada@example.com", "Ada")  # calls User.create(...) without a client
+    assert await User.get("u1") is not None
+```
+
+pytest-asyncio runs a test in the context its fixtures set up, sync and async fixtures alike.
+Prefer `use()` over `dynamoxy.set_default_client()` in tests: the process-wide default outlives
+the test unless a fixture clears it, and is shared by every test of the process.
+
 ### Setting up tables without awaiting
 
 `testing.create_tables(client_or_store, *models)` creates the tables of models at once, as

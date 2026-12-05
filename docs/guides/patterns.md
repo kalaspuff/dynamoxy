@@ -75,6 +75,35 @@ async def list_orders(customer_id: str, cursor: str | None = None, repo: OrderRe
     return {"items": [order.to_dict() for order in page.items], "cursor": page.cursor}
 ```
 
+Code that calls models without a client (`await Order.get(customer_id=..., order_id=...)`)
+needs a default client in request handlers. A `dynamoxy.use(client)` block in the lifespan does
+not reach them: ASGI servers such as Uvicorn run the lifespan in a task of its own, and requests
+in other tasks, which never see the lifespan's context. Set the process-wide default there
+instead, and clear it before the client closes:
+
+```python
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with dynamoxy.Client(table_prefix=settings.table_prefix) as client:
+        dynamoxy.set_default_client(client)
+        try:
+            yield
+        finally:
+            dynamoxy.set_default_client(None)
+```
+
+Or wrap each request in `use()` with a middleware, for example to pick a client per request:
+
+```python
+class DefaultClient:
+    def __init__(self, app: ASGIApp, client: dynamoxy.Client) -> None:
+        self.app, self.client = app, client
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        with dynamoxy.use(self.client):
+            await self.app(scope, receive, send)
+```
+
 Map errors to responses in one exception handler (`ItemNotFoundError` → 404,
 `UniqueConstraintError`/`ItemAlreadyExistsError`/`VersionConflictError` → 409,
 `ValidationError` → 422 with `.errors`).

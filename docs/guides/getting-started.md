@@ -94,6 +94,37 @@ read or wrote it, so with `users = client.model(User)`, `ada.save()` is `users.s
 `ada.increment(User.visits)` is `users.update(ada, User.visits.add(1))`. The repository does the
 same by key, without an instance: `await users.update(User.key("u1"), User.visits.add(1))`.
 
+## Without passing the client
+
+Every model call above takes the client first. It is optional: a call without one uses the
+client of the innermost `dynamoxy.use(client)` block of the current context, else the
+process-wide default that `dynamoxy.set_default_client(client)` sets:
+
+```python
+with dynamoxy.use(client):                           # this block, and the tasks created in it
+    ada = await User.create(user_id="u1", email="ada@example.com", name="Ada")
+    same = await User.get("u1")
+    by_email = await User.query(index=User.by_email, email="ada@example.com").first()
+    await User(user_id="u2", email="bo@example.com", name="Bo").create()
+
+dynamoxy.set_default_client(client)                  # everywhere else in the process
+dynamoxy.set_default_client(None)                    # clears it
+```
+
+- A client passed explicitly always wins over a `use()` block, and a block over the
+  process-wide default. Without any of them, the call raises `TypeError` before any I/O.
+- Blocks nest (the innermost wins), and concurrent tasks do not see each other's. A thread sees
+  a block only when it runs in a copy of the context (`asyncio.to_thread` copies it).
+- Instances read or written without a client are bound to the client that did it, like any
+  other: their `save()`, `update()` and `delete()` go there, also after the block. A new
+  instance that nothing read or wrote writes through the current client
+  (`await User(...).save()`).
+- `dynamoxy.current_client()` returns the client a call without one would use, for what is not
+  a model call: `async with dynamoxy.current_client().transaction() as tx: ...`.
+- Applications with several clients (accounts, regions) keep passing them. Web applications set
+  the process-wide default in their lifespan (see [web applications](patterns.md#web-applications)),
+  and tests use a block per test (see [testing](testing.md#a-default-client-per-test)).
+
 ## Next steps
 
 - [Modeling](modeling.md) for every field option.

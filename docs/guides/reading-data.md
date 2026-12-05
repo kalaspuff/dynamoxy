@@ -21,6 +21,12 @@ same arguments, the same results, and instances bound to `client.model(User)`, s
 or of your own repository subclass. `client.model(User)` returns the same repository every time,
 so calling it where you need it costs a dictionary lookup.
 
+The client is optional: `User.get("u1")`, `User.query(customer_id="c1")` and `User.scan()` use
+the client of the current `dynamoxy.use(client)` block, else the one
+`dynamoxy.set_default_client(client)` set, with the same results and types
+([getting started](getting-started.md#without-passing-the-client)). A first positional argument
+of `get` is the client only when it is a `dynamoxy.Client`; a key value never is one.
+
 ## Single items
 
 ```python
