@@ -98,8 +98,10 @@ two libraries keep one model API.
   several accounts or regions keep passing clients, and the error for a missing client names both
   ways to set one.
 * An explicit-client call costs one `isinstance` check, as before: the classmethods checked the
-  client's type already (measured on the in-memory backend: `User.get(client, "u1")` 9.9 µs vs
-  10.3 µs before, `User.query(client, ...)` 2.6 µs vs 2.7 µs; through a scope the same).
+  client's type already. Measured on the in-memory backend, interleaved with `main`:
+  `User.get(client, "u1")` 9.8-9.9 µs (9.9-10.0 µs before), `User.query(client, ...)` 2.60-2.65
+  µs (2.59-2.67 µs before). Without a client, through a scope or the process-wide default, the
+  same calls cost 0.1-0.3 µs more (a context variable lookup).
 * A default client closed by the application makes calls without a client raise `ShutdownError`;
   clear the default where the client is closed. After `fork()`, a default set before it is a
   client created before the fork, which refuses to work in the child.
