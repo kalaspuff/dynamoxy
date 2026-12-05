@@ -8,6 +8,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-05
+
 ### Added
 
 - A default client for model calls ([ADR 0029](docs/adr/0029-a-default-client-for-model-calls.md)).
@@ -20,6 +22,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `delete()`, `refresh()`, ...) use the current client too, where they raised `RuntimeError`.
   `dynamoxy.current_client()` returns that client, for transactions, batch writers and the table
   API. Type checkers infer the same results in both forms.
+
+### Features
+
+- **models:** A default client for model calls (dynamoxy.use and set_default_client) (#264)
 
 ## [0.8.0] - 2026-12-01
 
