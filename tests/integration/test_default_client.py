@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import sys
 import threading
 from typing import TYPE_CHECKING, assert_type
 
@@ -157,8 +158,10 @@ async def test_threads_see_a_scope_only_in_a_copied_context(client: dynamoxy.Cli
         thread.join()
         return found[0]
 
+    # Free-threaded builds of Python 3.14+ start threads in a copy of the caller's context.
+    inherits = bool(getattr(sys.flags, "thread_inherit_context", False))
     with dynamoxy.use(client):
-        assert in_thread(current) is None, "a thread starts in a context of its own"
+        assert in_thread(current) is (client if inherits else None)
         context = contextvars.copy_context()
         assert in_thread(lambda: context.run(current)) is client
         assert await asyncio.to_thread(current) is client, "asyncio.to_thread copies the context"
@@ -167,7 +170,7 @@ async def test_threads_see_a_scope_only_in_a_copied_context(client: dynamoxy.Cli
     dynamoxy.set_default_client(other)
     assert in_thread(current) is other, "the process-wide default reaches every thread"
     with dynamoxy.use(client):
-        assert in_thread(current) is other
+        assert in_thread(current) is (client if inherits else other)
         assert await asyncio.to_thread(current) is client
 
 

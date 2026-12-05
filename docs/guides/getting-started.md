@@ -114,7 +114,8 @@ dynamoxy.set_default_client(None)                    # clears it
 - A client passed explicitly always wins over a `use()` block, and a block over the
   process-wide default. Without any of them, the call raises `TypeError` before any I/O.
 - Blocks nest (the innermost wins), and concurrent tasks do not see each other's. A thread sees
-  a block only when it runs in a copy of the context (`asyncio.to_thread` copies it).
+  a block only when it runs in a copy of the context: `asyncio.to_thread` copies it, and so does
+  `threading.Thread` on free-threaded Python 3.14+ (`sys.flags.thread_inherit_context`).
 - Instances read or written without a client are bound to the client that did it, like any
   other: their `save()`, `update()` and `delete()` go there, also after the block. A new
   instance that nothing read or wrote writes through the current client

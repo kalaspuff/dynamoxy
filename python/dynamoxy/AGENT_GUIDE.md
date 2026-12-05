@@ -398,7 +398,7 @@ dynamoxy.set_default_client(None)  # clears it
   the block. Methods of instances nothing read or wrote use the current client, as
   `client.model(User).save(user)` would.
 - Concurrent tasks do not see each other's blocks; a thread sees one only through a copied
-  context (`asyncio.to_thread` copies it).
+  context (`asyncio.to_thread` copies it, and `threading.Thread` does on free-threaded 3.14+).
 - Web applications: a `use()` block in the lifespan does not reach request handlers (another
   task); call `set_default_client(client)` there and `set_default_client(None)` before the
   client closes, or wrap requests in `use()` with a middleware.

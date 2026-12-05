@@ -1094,8 +1094,9 @@ def use(client: Client) -> ClientScope:
     repository read or wrote), in the block and in the tasks created inside it: asyncio copies
     the context when it creates a task. Scopes nest (the innermost wins), concurrent tasks do
     not see each other's, and a client passed explicitly always wins. A thread started in the
-    block does not see it unless it runs in a copy of the context (``asyncio.to_thread`` and
-    ``loop.run_in_executor`` with ``contextvars.copy_context().run`` do). Outside every scope,
+    block does not see it unless it runs in a copy of the context: ``asyncio.to_thread`` copies
+    it, and so does ``threading.Thread`` where ``sys.flags.thread_inherit_context`` is set (the
+    default of free-threaded builds of Python 3.14 and later). Outside every scope,
     model calls fall back on :func:`set_default_client`. Instances read or written in the scope
     stay bound to ``client`` after it.
 

@@ -27,7 +27,9 @@ two libraries keep one model API.
   sets a `contextvars.ContextVar` and resets it with its token on exit. Scopes nest (the innermost
   wins), concurrent tasks do not see each other's, and tasks created inside a scope keep it, as
   asyncio copies the context into a new task. A thread sees it only when it runs in a copy of the
-  context (`asyncio.to_thread` copies it). It is a plain `with`, which works in `async` code, and
+  context: `asyncio.to_thread` copies it, and so does `threading.Thread` where
+  `sys.flags.thread_inherit_context` is set (the default of free-threaded builds of Python 3.14
+  and later; other builds start threads in an empty context). It is a plain `with`, which works in `async` code, and
   not a decorator: `contextlib`'s decorator form would wrap a coroutine function's call, not its
   run. A scope object is entered once at a time; each `use()` call makes a new one.
 * `dynamoxy.set_default_client(client)` sets the process-wide default, and
