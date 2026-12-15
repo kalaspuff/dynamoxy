@@ -169,7 +169,9 @@ async def test_a_refused_connection_is_one_short_line() -> None:
     assert "refused" in message.lower()
     assert "DispatchFailure" not in message
     assert "ConnectorError" not in message
-    assert len(message) < 120
+    # One line: the OS wording varies (Windows: "No connection could be made because the target machine
+    # actively refused it. (os error 10061)"), the SDK's dump was about 390 characters.
+    assert len(message) < 200
     assert caught.value.retryable is True
 
 

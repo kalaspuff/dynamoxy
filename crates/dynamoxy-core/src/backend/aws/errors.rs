@@ -246,9 +246,10 @@ mod tests {
         let message = error.to_string();
         let expected = format!("PutItem failed: cannot connect to http://127.0.0.1:{port}: ");
         assert!(message.starts_with(&expected), "{message}");
-        assert!(message.to_lowercase().contains("connection refused"), "{message}");
+        assert!(message.to_lowercase().contains("refused"), "{message}");
         assert!(!message.contains("DispatchFailure") && !message.contains("ConnectorError"), "{message}");
-        assert!(message.len() < 120, "{message}");
+        // The OS wording varies (longer on Windows); the SDK's dump was about 390 characters.
+        assert!(message.len() < 200, "{message}");
     }
 
     #[tokio::test]
@@ -281,10 +282,8 @@ mod tests {
         let error = put_to(format!("https://127.0.0.1:{port}")).await;
         server.join().unwrap();
         let message = error.to_string();
-        assert!(
-            message.starts_with(&format!("PutItem failed: cannot connect to https://127.0.0.1:{port}: ")),
-            "{message}"
-        );
+        let expected = format!("PutItem failed: cannot connect to https://127.0.0.1:{port}: TLS handshake failed: ");
+        assert!(message.starts_with(&expected), "{message}");
         assert!(!message.contains("DispatchFailure") && !message.contains("ConnectorError"), "{message}");
         assert!(message.len() < 200, "{message}");
     }
