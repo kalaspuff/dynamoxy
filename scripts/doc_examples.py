@@ -179,17 +179,19 @@ def parse(document: str, text: str | None = None) -> list[Part]:
 
 
 def _add_block(parts: list[Part], pending: list[tuple[str, str, int]], block: Block, document: str) -> None:
-    kinds = [kind for kind, _, _ in pending]
-    if "new-namespace" in kinds and parts[-1].blocks:
-        parts.append(Part(document, len(parts)))
+    """Adds a block and the markers before it, in their order (a setup before ``new-namespace`` ends the part)."""
+    skip = False
     for kind, value, line_number in pending:
         if kind == "setup":
             parts[-1].blocks.append(Block(value, line_number, hidden=True))
+        elif kind == "new-namespace":
+            if parts[-1].blocks:
+                parts.append(Part(document, len(parts)))
         elif kind == "no-run":
             block.run, block.reason = False, value
-        elif kind == "skip":
-            block.reason = value
-    if "skip" not in kinds:
+        else:  # skip
+            block.reason, skip = value, True
+    if not skip:
         parts[-1].blocks.append(block)
 
 

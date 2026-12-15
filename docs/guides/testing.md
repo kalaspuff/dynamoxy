@@ -13,6 +13,41 @@ Docker or emulator. A table or global index it creates reads `CREATING` in the f
 active (`wait_until_active()`, the default `wait=True`; on the in-memory backend without
 sleeping): changes before that fail as they do while DynamoDB is still creating it.
 
+<!-- example: setup
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+
+
+class Order(dynamoxy.Model, table="orders"):
+    customer_id: Attr[str] = partition_key()
+    order_id: Attr[str] = sort_key()
+
+
+class EmailTakenError(Exception):
+    pass
+
+
+class UserRepository(dynamoxy.Repository[User]):
+    pass
+
+
+class SignupService:
+    def __init__(self, users: UserRepository) -> None:
+        self.users = users
+
+    async def sign_up(self, user_id: str, email: str, name: str) -> User:
+        try:
+            return await self.users.create(User(user_id=user_id, email=email, name=name))
+        except dynamoxy.UniqueConstraintError:
+            raise EmailTakenError(email) from None
+-->
+
 ```python
 import pytest
 
@@ -34,6 +69,11 @@ async def test_signup_rejects_duplicate_emails(client: dynamoxy.Client) -> None:
         await service.sign_up("u2", "ada@example.com", "Bob")
 ```
 
+<!-- example: setup
+async with testing.memory_client(tables=(User, Order)) as memory:  # what pytest does with the fixture
+    await test_signup_rejects_duplicate_emails(memory)
+-->
+
 Every memory client has its own store unless you share one (`store=dynamoxy.MemoryStore()`),
 for example between an application under test and the test's assertions. Configure pytest with
 `asyncio_mode = "auto"` (pytest-asyncio) for async tests.
@@ -43,6 +83,32 @@ for example between an application under test and the test's assertions. Configu
 Code that calls models without a client (`await User.get("u1")`) gets one from
 `dynamoxy.use(client)`. A fixture that wraps every test in a block keeps the tests apart, also
 when they run concurrently in one event loop, since each test's task sees only its own block:
+
+<!-- example: new-namespace: another version of the client fixture -->
+
+<!-- example: setup
+import pytest
+
+from dynamoxy import testing
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+
+
+class Order(dynamoxy.Model, table="orders"):
+    customer_id: Attr[str] = partition_key()
+    order_id: Attr[str] = sort_key()
+
+
+async def sign_up(user_id: str, email: str, name: str) -> User:
+    return await User.create(user_id=user_id, email=email, name=name)
+-->
 
 ```python
 @pytest.fixture(autouse=True)
@@ -57,6 +123,12 @@ async def test_signup(client: dynamoxy.Client) -> None:
     await sign_up("u1", "ada@example.com", "Ada")  # calls User.create(...) without a client
     assert await User.get("u1") is not None
 ```
+
+<!-- example: setup
+async with testing.memory_client(tables=(User, Order)) as memory:  # what pytest does with the fixture
+    with dynamoxy.use(memory):
+        await test_signup(memory)
+-->
 
 pytest-asyncio runs a test in the context its fixtures set up, sync and async fixtures alike.
 Prefer `use()` over `dynamoxy.set_default_client()` in tests: the process-wide default outlives
@@ -76,6 +148,28 @@ datastore without an event loop of its own.
 pending fault, and keeps the tables with their indexes and settings; `store.reset()` deletes the
 tables too. A test suite can create the tables once and empty them for each test:
 
+<!-- example: new-namespace: another version of the client fixture -->
+
+<!-- example: setup
+import pytest
+
+from dynamoxy import testing
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+
+
+class Order(dynamoxy.Model, table="orders"):
+    customer_id: Attr[str] = partition_key()
+    order_id: Attr[str] = sort_key()
+-->
+
 ```python
 @pytest.fixture(scope="session")
 def store() -> dynamoxy.MemoryStore:
@@ -94,6 +188,31 @@ A new store with its tables for each test costs about 2 ms for 16 tables, so cle
 about convenience, not speed.
 
 ## Simulating failures
+
+<!-- example: new-namespace: a client, not the fixture above -->
+
+<!-- example: setup
+from uuid import uuid4
+
+from dynamoxy import testing
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+
+
+class Order(dynamoxy.Model, table="orders"):
+    customer_id: Attr[str] = partition_key()
+    order_id: Attr[str] = sort_key()
+
+
+client = testing.memory_client(tables=(User,))
+-->
 
 ```python
 testing.inject_fault(client, operation="PutItem", error="throttling", times=3)
@@ -123,15 +242,34 @@ for expiry.
 
 ## Events
 
+<!-- example: setup
+client = testing.memory_client(tables=(User,))  # without the faults above
+testing.inject_fault(client, error="throttling")
+users = client.model(User)
+user = User(user_id="u1", email="ada@example.com", name="Ada")
+-->
+
 ```python
 with testing.capture_events(client, "request.*") as events:
-    await users.put(user)
-assert [event.kind for event in events] == [dynamoxy.EventKind.REQUEST_RETRY, ...]
+    await users.put(user)  # throttled once (testing.inject_fault), then retried
+assert [event.kind for event in events] == [dynamoxy.EventKind.REQUEST_THROTTLED, dynamoxy.EventKind.REQUEST_RETRY]
 ```
 
 ## Cost assertions
 
 `dynamoxy.collect()` makes performance regressions testable:
+
+<!-- example: setup
+class DashboardService:
+    def __init__(self, client: dynamoxy.Client) -> None:
+        self.users = client.model(User)
+
+    async def dashboard(self, user_id: str) -> User | None:
+        return await self.users.get(user_id)
+
+
+service = DashboardService(client)
+-->
 
 ```python
 with dynamoxy.collect() as usage:
