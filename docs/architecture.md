@@ -163,7 +163,8 @@ The transaction was applied, so none of this makes `commit()` raise.
 2. Each page is one `Query` call (`Limit` = `page_size`, or what a `limit` still needs, four
    times more after a page that filters or checks left short, at most `page_size`);
    `LastEvaluatedKey` becomes an opaque cursor (`query.encode_cursor`: base64url JSON of typed
-   values), and a page cut at the limit gets the key of its last item. The items a page returns
+   values; sealed with AES-256-GCM-SIV in the core, `seal.rs`, and bound to the query when the
+   client has a `cursor_secret`, ADR 0031), and a page cut at the limit gets the key of its last item. The items a page returns
    are decoded into model instances (`after_load` hooks run), or hydrated with `BatchGetItem`:
    entries of a global index that does not hold every field are never decoded into instances,
    and reads of such a local index ask for every attribute (`Select=ALL_ATTRIBUTES`).

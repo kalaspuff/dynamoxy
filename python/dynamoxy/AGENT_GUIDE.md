@@ -553,11 +553,25 @@ page.cursor  # opaque string, None on the last page
 next_page = await entries.query(account_id="a1").page_size(50).after(page.cursor).page()
 ```
 
-Cursors are URL-safe but **not signed**: they encode the last key read. Do not trust cursors
-from untrusted clients for authorization decisions; re-check access on every page (the query's
-partition key must come from your own logic, not from the cursor). `after()` raises
-`InvalidCursorError`, a `ValidationError` (a 400 in an API), for a cursor dynamoxy did not
-produce or one of another partition, before any request.
+Cursors come back from clients: `after()` raises `InvalidCursorError`, a `ValidationError` (a
+400 in an API), before any request, for a cursor dynamoxy did not produce, one of another
+partition, or (model reads) one without the key attributes of what the query reads. By default a cursor is
+base64url JSON of the last key read: clients can read the key values in it and change it. In a
+web API, give the client a secret and cursors are sealed: encrypted, authenticated and bound to
+the query's table, index and partition, so they neither show keys nor continue another query:
+
+<!-- example: no-run: reads a secret from the environment and connects to AWS -->
+```python
+import os
+
+import dynamoxy
+
+client = dynamoxy.Client(region="eu-west-1", cursor_secret=os.environ["CURSOR_SECRET"])
+# a random secret of at least 32 bytes (secrets.token_urlsafe(32)); [new, old] rotates
+```
+
+Either way, the query's partition key comes from your own logic (the authenticated user or
+tenant), never from the cursor: re-check access on every page.
 
 `page_size(n)` is DynamoDB's `Limit` (items *evaluated* per request, before filters); `limit(n)`
 caps the items returned in total, and `page()` evaluates at most `limit` items too. A filtered page
@@ -1156,7 +1170,9 @@ async def lifespan(app: FastAPI):
             dynamoxy.set_default_client(None)
 ```
 
-Measure what a request costs with `dynamoxy.collect()` (section 15) and expose it in logs.
+Give an API's client a `cursor_secret` (see Pagination) so the cursors it hands out are sealed,
+and treat `InvalidCursorError` like any other invalid input. Measure what a request costs with
+`dynamoxy.collect()` (section 15) and expose it in logs.
 
 Tests of such an application build it with a memory client (a factory parameter of the app, or
 a dependency override) and run its lifespan around the requests: httpx's `ASGITransport` does not

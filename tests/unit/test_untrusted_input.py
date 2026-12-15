@@ -22,7 +22,7 @@ from hypothesis import strategies as st
 
 import dynamoxy
 from dynamoxy import _core
-from dynamoxy.query import decode_cursor, encode_cursor
+from dynamoxy.query import _open_cursor, cursor_keys, decode_cursor, encode_cursor
 
 #: The type descriptors of DynamoDB's typed JSON, and a few near misses.
 TAGS = ["S", "N", "B", "BOOL", "NULL", "M", "L", "SS", "NS", "BS", "s", "n", "", "X"]
@@ -114,6 +114,26 @@ def _refused_as_documented(call: Any, allowed: tuple[type[BaseException], ...]) 
 @given(cursors)
 def test_any_cursor_decodes_or_raises_invalid_cursor_error(cursor: str) -> None:
     _refused_as_documented(lambda: decode_cursor(cursor), (dynamoxy.InvalidCursorError,))
+
+
+_KEYS = cursor_keys("k" * 32)
+
+
+@UNTRUSTED
+@given(st.one_of(cursors, st.binary(max_size=200).map(lambda data: base64.urlsafe_b64encode(b"\x01" + data).decode())))
+def test_any_cursor_opens_sealed_or_raises_invalid_cursor_error(cursor: str) -> None:
+    # A client with a cursor_secret opens cursors with the native unseal(): any text, and any
+    # bytes (a version byte and a nonce among them), opens or raises InvalidCursorError.
+    _refused_as_documented(lambda: _open_cursor(_KEYS, cursor, b"context"), (dynamoxy.InvalidCursorError,))
+
+
+@UNTRUSTED
+@given(wire_items)
+def test_a_sealed_cursor_of_any_item_opens_or_raises_invalid_cursor_error(item: dict[str, Any]) -> None:
+    # What a sealed cursor holds is authenticated, but a leaked secret makes it client input too.
+    text = json.dumps(item, separators=(",", ":")).encode()
+    sealed = base64.urlsafe_b64encode(_core.seal(_KEYS[0], b"context", text)).decode().rstrip("=")
+    _refused_as_documented(lambda: _open_cursor(_KEYS, sealed, b"context"), (dynamoxy.InvalidCursorError,))
 
 
 @UNTRUSTED

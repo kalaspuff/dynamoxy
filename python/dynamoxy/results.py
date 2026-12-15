@@ -335,8 +335,9 @@ class Page[T]:
 
     Attributes:
         items: Items of the page (may be empty when a filter removed every item).
-        cursor: Opaque text to continue after this page (``None`` on the last page). Safe to send
-            to API clients; pass it back with ``.after(cursor)``.
+        cursor: Opaque text to continue after this page (``None`` on the last page), to send to
+            API clients and take back with ``.after(cursor)``. It holds the last key read:
+            readable by anyone unless the client has a ``cursor_secret``, which seals it.
         count: Items that matched (after the filter).
         scanned_count: Items read (before the filter).
         consumed_capacity: Capacity the request consumed.
