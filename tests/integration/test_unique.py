@@ -304,7 +304,8 @@ async def test_conditional_deletes_of_missing_items_guard_transactions(client: d
     assert await profiles.get("p2") is not None
     with dynamoxy.collect() as collected:
         await client.transaction().delete(Profile.key("p1"), model=Profile).commit()
-    assert collected.by_operation() == {"GetItem": 1}, "nothing to delete, and nothing to check"
+    # Nothing to delete: the transaction still requires that nothing is stored when it commits.
+    assert collected.by_operation() == {"GetItem": 1, "TransactWriteItems": 1}
 
 
 async def test_conditional_deletes_read_again_when_the_item_is_stored_meanwhile(client: dynamoxy.Client) -> None:

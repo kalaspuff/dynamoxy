@@ -25,6 +25,7 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self
 
+from dynamoxy._utils import stored_identity
 from dynamoxy.errors import (
     CancellationReason,
     DynamoxyError,
@@ -304,6 +305,7 @@ class Transaction:
             for operation, explain in zip(planned.plan.operations, planned.plan.explain, strict=True):
                 operations.append(operation)
                 owners.append((index, planned, explain))
+        self._check_items_once(operations, owners)
         if len(operations) > MAX_OPERATIONS:
             raise validation_error(
                 f"the transaction has {len(operations)} operations (guard items of unique attributes included); "
@@ -329,6 +331,48 @@ class Transaction:
                 errors.append(error)
         if errors:
             raise errors[0]
+
+    def _check_items_once(
+        self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]
+    ) -> None:
+        """Refuses, before any request, a transaction with two operations on one item.
+
+        DynamoDB refuses them with a ``ValidationException`` that names no operation. Guard items
+        of unique values count: two steps that take the same value, or one that frees a value and
+        another that takes it (moving it between items), write the same guard item.
+
+        Raises:
+            ValidationError: Two operations address the same item.
+        """
+        seen: dict[Any, int] = {}
+        for position, (operation, (step, plan, explain)) in enumerate(zip(operations, owners, strict=True)):
+            key = operation.get("key")
+            if key is None and plan is not None:
+                item = operation.get("item") or {}
+                key = {name: item.get(name) for name in plan.repository.schema._key_attributes}
+            if key is None:
+                continue  # a dict-level put: its key attributes are not known here
+            values = frozenset((name, stored_identity(value)) for name, value in key.items())
+            identity = (operation["table_name"], values)
+            first = seen.setdefault(identity, position)
+            if first == position:
+                continue
+            what = self._item_described(owners[first]) or self._item_described((step, plan, explain)) or "one item"
+            steps = sorted({self._steps[owners[first][0]].description, self._steps[step].description})
+            one = owners[first][0] == step
+            raise validation_error(
+                f"the transaction writes {what} twice ({' and '.join(steps) if not one else f'{steps[0]}, twice'}), "
+                "and DynamoDB allows one operation per item in a transaction: write them in separate transactions"
+            )
+
+    @staticmethod
+    def _item_described(owner: tuple[int, _WritePlan | None, Any]) -> str | None:
+        _, plan, explain = owner
+        if plan is not None and isinstance(explain, tuple) and explain and explain[0] in ("guard", "owned guard"):
+            return f"the guard item of a value of {plan.repository.model_class.__name__}.{explain[1].name}"
+        if plan is not None:
+            return f"one {plan.repository.model_class.__name__} item"
+        return None
 
     def _explain(self, error: TransactionCanceledError, owners: list[tuple[int, _WritePlan | None, Any]]) -> None:
         reasons: list[CancellationReason] = []
