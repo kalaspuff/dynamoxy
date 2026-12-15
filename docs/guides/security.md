@@ -1,0 +1,137 @@
+# Security
+
+dynamoxy usually runs in a web service, between clients it does not trust and DynamoDB. This
+page says what an attacker can reach through it, what dynamoxy guarantees, and what the
+application must do. To report a vulnerability, see
+[SECURITY.md](https://github.com/kalaspuff/dynamoxy/blob/main/SECURITY.md).
+
+## Threat model
+
+| Who | Controls | dynamoxy's position |
+| --- | --- | --- |
+| API clients | Request data that becomes key values, field values, values in `where()`, `filter()` and update actions, PartiQL parameters, and cursors they hand back | Untrusted input: validated, never written into expressions, and refused before any request when it cannot be right |
+| The application's developers | Model definitions (field names, `attribute_name=`, templates, entities, indexes), expression text given to `dynamoxy.condition()`, PartiQL statements, the client's configuration and credentials | Trusted: dynamoxy checks them for mistakes, not for malice |
+| Whoever reads logs, traces and error reports | Event records, log lines, span attributes and statuses, exception messages | Should learn operations, tables, counts and error codes, never item contents or key values |
+| The AWS account | IAM policies, tables, backups, streams, exports | Holds everything dynamoxy stores, guard items of unique values included |
+
+What an attacker gains when a layer fails: reading or changing another tenant's items (a key or
+partition taken from a request), breaking uniqueness (a write that reaches a guard item), personal
+data in logs (a value quoted in a message), a stalled or exhausted process (input that is cheap to
+send and expensive to handle), or code that runs in the build of the wheels (the supply chain).
+
+## What dynamoxy guarantees
+
+- **No injection through values or names.** Every value in an expression is an expression
+  attribute value (`:v0`), and every attribute name a placeholder (`#a0`), on every path:
+  conditions, filters, key conditions, update actions, projections, transactions, batches and the
+  dict-level API. `F("a.b")` names one attribute called `a.b`; paths into documents are built from
+  model attributes or `F("a")["b"]`, never parsed from strings. The PartiQL helpers take `?`
+  parameters.
+- **Validation before I/O.** Model values are validated as the constructor does, and key values a
+  field refuses raise `ValidationError` before any request. Numbers outside DynamoDB's range are
+  refused before anything writes their digits out, nesting deeper than 32 levels before any
+  request, expressions over DynamoDB's size and operator limits before they are sent.
+- **Unique values hold.** Guard items share the model's table under `_unique#...` partition keys;
+  model writes refuse a partition key value with that prefix (`ValidationError`), and reads find
+  nothing at a guard's key, so no read or write of a model tells whether a value is taken or
+  changes a guard ([ADR 0032](../adr/0032-writes-refuse-keys-of-guard-items.md)).
+- **Cursors are checked.** `after()` refuses, with `InvalidCursorError` before any request, a
+  cursor longer than any key needs, one that does not decode, one of another partition, and (model
+  reads) one without the key attributes of the query. With `Client(cursor_secret=...)` cursors are
+  sealed: encrypted and authenticated, bound to the query's table, index and partition
+  ([reading data](reading-data.md#sealed-cursors)).
+- **No payload logging.** Events, log records, metrics, `dynamoxy.collect()` records and
+  OpenTelemetry spans carry operation names, table and index names, counts, durations, error codes
+  and request ids. `Telemetry(record_expressions=True)` adds expressions with their placeholders,
+  never values. Exception messages name fields, not values: `FieldError.value` holds
+  the refused value, and errors about items hold their key and item (`.key` of
+  `ItemNotFoundError`, `ItemDecodeError` and `ConditionalCheckFailedError`, `.item` of the
+  latter) for code that needs them, out of `str()` and `repr()`. Where DynamoDB
+  quotes values in a message (`AttributeValue: {...}`), dynamoxy leaves them out.
+- **Credentials stay hidden.** `Credentials` and the core's configuration hide secrets in
+  `repr()`; `endpoint_url` must be `http://` or `https://` and may not hold credentials. TLS
+  certificates are always verified; there is no option to turn that off.
+- **Built in the open.** Wheels are built and published from this repository's workflows, with
+  actions pinned to commits, no cache shared with other runs, PyPI trusted publishing, and build
+  provenance attestations; dependencies are audited daily.
+
+## What the application must do
+
+- **Decide access from your own data, never from a request's key or a cursor.** The partition
+  key of a query (the tenant, the user) comes from the authenticated session. A key from a request
+  addresses only what that caller may see: check ownership after a `get()`, or put the owner in
+  the key.
+- **Seal cursors in APIs.** Give the client a `cursor_secret` (a random secret of at least 32
+  bytes from your secret store), so cursors show no key values and cannot be forged or taken to
+  another query.
+
+<!-- example: no-run: reads a secret from the environment and connects to AWS -->
+```python
+import os
+
+import dynamoxy
+
+client = dynamoxy.Client(region="eu-west-1", cursor_secret=os.environ["CURSOR_SECRET"])
+```
+
+- **Bound what clients send.** Limit request body sizes in the web framework, cap `limit()` and
+  `page_size()` values taken from query strings, and do not take `segments(n)` from a client. Give
+  text fields `max_length=` (a `pattern=` is checked after it, with Python's backtracking `re`).
+- **Choose attribute names from an allowlist.** A sort, filter or projection field taken from a
+  query string can name any stored attribute (`_wid`, another entity's data), and a filter on it
+  answers whether a value matches even when the attribute is not returned. Map request names to
+  model attributes yourself:
+
+<!-- example: setup
+from typing import Any
+
+import dynamoxy
+from dynamoxy import Attr, Model, field, partition_key, sort_key
+
+
+class Article(Model, table="security-articles"):
+    author_id: Attr[str] = partition_key()
+    article_id: Attr[str] = sort_key()
+    title: Attr[str] = field(default="")
+    rating: Attr[int] = field(default=0)
+
+
+client = dynamoxy.testing.memory_client(tables=(Article,))
+articles = client.model(Article)
+-->
+
+```python
+PUBLIC: dict[str, dynamoxy.Path[Any]] = {"title": Article.title, "rating": Article.rating}
+
+
+async def list_articles(author_id: str, fields: list[str]) -> list[dict[str, Any]]:
+    try:
+        attributes = [PUBLIC[name] for name in fields]
+    except KeyError:
+        raise ValueError("unknown field") from None  # answer 400
+    page = await articles.query(author_id=author_id).project(*attributes).page()
+    return page.items
+
+
+assert await list_articles("a1", ["title"]) == []
+```
+
+- **Keep expression text and statements constant.** `dynamoxy.condition()` takes expression text,
+  and PartiQL helpers take statements: write them in code, and pass what comes from requests in
+  `names=`/`values=` and `?` parameters only.
+- **Validate the fields of key templates.** A value that holds the template's separator (`#`) can
+  render another item's key: give such fields a `pattern=` that refuses it
+  ([single-table design](single-table-design.md)).
+- **Keep secrets and personal data out of keys and unique fields where you can.** Keys and guard
+  keys (which hold unique values as they are) appear in table exports, backups, streams and
+  CloudWatch Contributor Insights. Model `repr()` shows field values, as dataclasses do: mark
+  sensitive fields `field(repr=False)` before logging instances.
+- **Grant least privilege.** Give the service's role only the item actions it uses, on its own
+  tables and their indexes (`arn:...:table/<name>` and `arn:...:table/<name>/index/*`), and keep
+  admin actions (`CreateTable`, `UpdateTable`, `DeleteTable`, backups) for deploy roles; see
+  [Deployment](deployment.md#iam-permissions). Separate environments by table prefix in IAM too.
+- **Send nothing in clear text.** Use `http://` endpoints only for local emulators; proxies from
+  `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are honoured, as the AWS SDKs do.
+- **Map errors to answers.** `ValidationError` (`InvalidCursorError` included) is invalid input
+  (400 or 422); `ItemNotFoundError` 404; `ConditionalCheckFailedError` 409. Do not return
+  `str(error)` of other errors to clients.
