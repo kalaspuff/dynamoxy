@@ -40,7 +40,7 @@ pub fn cancellation_reasons(error: &sdk::error::TransactionCanceledException) ->
             .iter()
             .map(|reason| CancellationReason {
                 code: reason_code(reason.code()),
-                message: reason.message().map(str::to_owned),
+                message: reason.message().map(|message| crate::error::without_values(message.to_owned())),
                 item: optional_item(reason.item().cloned()).ok().flatten(),
             })
             .collect(),
