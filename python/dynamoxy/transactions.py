@@ -307,6 +307,7 @@ class Transaction:
             for operation, explain in zip(planned.plan.operations, planned.plan.explain, strict=True):
                 operations.append(operation)
                 owners.append((index, planned, explain))
+        self._drop_absence_checks(operations, owners)
         self._check_items_once(operations, owners)
         if len(operations) > MAX_OPERATIONS:
             raise validation_error(
@@ -348,24 +349,54 @@ class Transaction:
         """
         seen: dict[Any, int] = {}
         for position, (operation, (step, plan, explain)) in enumerate(zip(operations, owners, strict=True)):
-            key = operation.get("key")
-            if key is None and plan is not None:
-                item = operation.get("item") or {}
-                key = {name: item.get(name) for name in plan.repository.schema._key_attributes}
-            if key is None:
+            identity = self._item_identity(operation, plan)
+            if identity is None:
                 continue  # a dict-level put: its key attributes are not known here
-            values = frozenset((name, stored_identity(value)) for name, value in key.items())
-            identity = (operation["table_name"], values)
             first = seen.setdefault(identity, position)
             if first == position:
                 continue
             what = self._item_described(owners[first]) or self._item_described((step, plan, explain)) or "one item"
-            steps = sorted({self._steps[owners[first][0]].description, self._steps[step].description})
-            one = owners[first][0] == step
+            positions = sorted({owners[first][0], step})
+            named = " and ".join(f"step {index + 1} ({self._steps[index].description})" for index in positions)
             raise validation_error(
-                f"the transaction writes {what} twice ({' and '.join(steps) if not one else f'{steps[0]}, twice'}), "
+                f"the transaction writes {what} twice ({named if len(positions) > 1 else f'{named}, twice'}), "
                 "and DynamoDB allows one operation per item in a transaction: write them in separate transactions"
             )
+
+    @staticmethod
+    def _item_identity(operation: dict[str, Any], plan: _WritePlan | None) -> Any:
+        """The table and key of the item an operation writes, ``None`` when not known."""
+        key = operation.get("key")
+        if key is None and plan is not None:
+            item = operation.get("item") or {}
+            key = {name: item.get(name) for name in plan.repository.schema._key_attributes}
+        if key is None:
+            return None
+        return (operation["table_name"], frozenset((name, stored_identity(value)) for name, value in key.items()))
+
+    def _drop_absence_checks(
+        self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]
+    ) -> None:
+        """Drops the absence checks of deletes of missing items whose key another step writes.
+
+        A delete of an item its read did not find only checks that none is stored at the commit;
+        another step's write of that key (a create after the delete) has its own condition, and
+        DynamoDB allows one operation per item.
+        """
+        written = {
+            self._item_identity(operation, plan)
+            for operation, (_, plan, _) in zip(operations, owners, strict=True)
+            if plan is None or not plan.checks_absence_only
+        }
+        kept = [
+            (operation, owner)
+            for operation, owner in zip(operations, owners, strict=True)
+            if owner[1] is None
+            or not owner[1].checks_absence_only
+            or self._item_identity(operation, owner[1]) not in written
+        ]
+        operations[:] = [operation for operation, _ in kept]
+        owners[:] = [owner for _, owner in kept]
 
     @staticmethod
     def _item_described(owner: tuple[int, _WritePlan | None, Any]) -> str | None:

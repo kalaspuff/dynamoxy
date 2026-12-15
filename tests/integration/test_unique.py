@@ -660,7 +660,8 @@ async def test_transactions_refuse_two_operations_on_one_item(client: dynamoxy.C
     profiles = client.model(Profile)
     await profiles.create(Profile(profile_id="p1", handle="one"))
     with dynamoxy.collect() as collected:
-        with pytest.raises(dynamoxy.ValidationError, match=r"guard item of a value of Profile\.handle twice"):
+        guard_twice = r"guard item of a value of Profile\.handle twice \(step 1 \(create Profile\) and step 2 \(create"
+        with pytest.raises(dynamoxy.ValidationError, match=guard_twice):
             await (
                 client.transaction()
                 .create(Profile(profile_id="p2", handle="two"))
@@ -701,3 +702,27 @@ async def test_transaction_deletes_of_missing_items_fail_when_the_item_is_create
     assert (await profiles.get_or_raise("p1")).handle == "one"
     assert await profiles.get("p2") is None, "the rest of the transaction was not applied"
     assert await guards(profiles) == ["_unique#Profile#handle#one"]
+
+
+async def test_transactions_delete_missing_items_and_create_them(client: dynamoxy.Client) -> None:
+    await client.create_tables(Profile)
+    profiles = client.model(Profile)
+    # The delete finds no item: the create, which requires that none is stored, checks it alone.
+    async with client.transaction() as tx:
+        tx.delete(Profile.key("p1"), model=Profile)
+        tx.create(Profile(profile_id="p1", handle="one"))
+    assert (await profiles.get_or_raise("p1")).handle == "one"
+    assert await guards(profiles) == ["_unique#Profile#handle#one"]
+
+
+async def test_transactions_explain_unique_values_changed_after_the_read(client: dynamoxy.Client) -> None:
+    await client.create_tables(Profile)
+    profiles = client.model(Profile)
+    await profiles.create(Profile(profile_id="p1", handle="one"))
+    write_after_the_first_read(client, lambda: profiles.update(Profile.key("p1"), Profile.handle.set("two")))
+    with pytest.raises(dynamoxy.TransactionCanceledError) as caught:
+        await client.transaction().update(Profile.key("p1"), Profile.handle.set("three")).commit()
+    error = next(error for error in caught.value.errors if error is not None)
+    assert type(error) is dynamoxy.ConditionalCheckFailedError
+    assert "another writer changed the item's unique values after it was read: retry" in str(error)
+    assert (await profiles.get_or_raise("p1")).handle == "two"

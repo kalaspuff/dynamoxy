@@ -212,6 +212,10 @@ class _WritePlan:
         # The read found no item, and the write requires that there still is none: a failure that
         # returns an item means that another writer stored one since.
         self.absent = absent
+        # A transaction's delete of an item the read did not find, whose operation only checks
+        # that none is stored when it commits: a transaction that writes the key in another step
+        # drops it (that write has its own condition), as DynamoDB allows one operation per item.
+        self.checks_absence_only = False
         # The id this write stores in the item (None: the model stores none, or a delete).
         self.write_id = write_id
         # Whether the instance was loaded (a save of one without a version expects no version).
@@ -233,11 +237,7 @@ class _WritePlan:
         """
         if self.stale or (self.absent and item is not None):
             return True
-        guarded = self.guarded
-        if guarded is not None and (
-            item is None
-            or any(stored_identity(item.get(name)) != stored_identity(value) for name, value in guarded.items())
-        ):
+        if self.unique_values_changed(item):
             return True
         rendered_from = self.rendered_from
         return (
@@ -247,6 +247,14 @@ class _WritePlan:
                 stored_identity(item.get(attribute)) != stored_identity(None if value is MISSING else value)
                 for attribute, value in rendered_from.items()
             )
+        )
+
+    def unique_values_changed(self, item: dict[str, Any] | None) -> bool:
+        """Whether the item, as stored now, lacks the unique values the plan's guards were made from."""
+        guarded = self.guarded
+        return guarded is not None and (
+            item is None
+            or any(stored_identity(item.get(name)) != stored_identity(value) for name, value in guarded.items())
         )
 
     async def execute(self) -> dict[str, Any] | None:
@@ -1938,9 +1946,11 @@ class Repository[M]:
                 if hooks.has("after_delete", type(instance)):
                     await hooks.run("after_delete", instance, self._context("delete"))
 
-        return _WritePlan(
+        write = _WritePlan(
             self, plan, "delete", key, expected, finalize, old=old, stale=stale, absent=absent, guarded=guarded
         )
+        write.checks_absence_only = absent and len(parts) == 1
+        return write
 
     async def delete(
         self, target: M | Mapping[str, Any] | Any, /, *, condition: Condition | bool | None = None
@@ -2075,6 +2085,12 @@ class Repository[M]:
             )
         elif write.absent and item is not None:
             message += " (another writer stored the item after it was read: retry)"
+        elif write.unique_values_changed(item):
+            message += (
+                " (another writer changed the item's unique values after it was read: retry)"
+                if item is not None
+                else " (another writer deleted the item after it was read: retry)"
+            )
         elif write.outdated(item):
             message += " (another writer changed the fields derived attributes are rendered from: retry)"
         failed = ConditionalCheckFailedError(message)
