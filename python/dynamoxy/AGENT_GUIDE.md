@@ -786,8 +786,11 @@ except dynamoxy.TransactionCanceledError as error:
             print(reason.operation, reason.code, reason.error)  # e.g. "create Order", ItemAlreadyExistsError
 ```
 
-`error.errors` holds the specific errors (`ItemAlreadyExistsError`, `VersionConflictError`,
-`UniqueConstraintError`).
+`error.errors` holds the specific error of each failed condition (`ItemAlreadyExistsError`,
+`VersionConflictError`, `UniqueConstraintError`, `ItemNotFoundError`, else
+`ConditionalCheckFailedError` with `.item`, `None` for a missing item). Match reasons to your
+`tx.*()` calls by `reason.step`, their position: `reason.index` counts the guard items of unique
+values too.
 
 dynamoxy's own retries of a commit reuse its idempotency token, so a retried commit is applied
 once. To make *your* retries idempotent (after a timeout, say), pass
