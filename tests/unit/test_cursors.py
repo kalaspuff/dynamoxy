@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import warnings
 from decimal import Decimal
 from typing import Any
 
@@ -45,6 +46,26 @@ def test_no_key_means_no_cursor() -> None:
 def test_invalid_cursors(cursor: str) -> None:
     with pytest.raises(dynamoxy.ValidationError, match="invalid cursor"):
         decode_cursor(cursor)
+
+
+@pytest.mark.parametrize("change", ["+", "/", " ", "!", "\n", "é", "=="])
+def test_cursors_hold_only_url_safe_base64(change: str) -> None:
+    # Found by tests/unit/test_untrusted_input.py: base64.urlsafe_b64decode() skipped characters
+    # outside its alphabet, so a cursor with others decoded as the cursor without them, and on
+    # Python 3.15 "+" and "/" raised a FutureWarning (an error under -W error) instead.
+    cursor = encode_cursor({"pk": "a"})
+    assert cursor is not None
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(dynamoxy.InvalidCursorError, match="invalid cursor: not URL-safe base64"):
+            decode_cursor(cursor[:4] + change + cursor[4:])
+
+
+def test_padded_cursors_decode() -> None:
+    cursor = encode_cursor({"pk": "ab"})
+    assert cursor is not None
+    padded = cursor + "=" * (-len(cursor) % 4)
+    assert decode_cursor(padded) == {"pk": "ab"}
 
 
 def test_invalid_cursors_do_not_quote_their_contents() -> None:
