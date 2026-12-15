@@ -38,7 +38,7 @@ CONDITION = re.compile(
     r"(<>|<=|>=|[=<>]|\b(?:BETWEEN|IN|AND|OR|NOT)\b|attribute_(?:not_)?exists|attribute_type|begins_with|contains|size)\s*",
     re.IGNORECASE,
 )
-PROJECTION = re.compile(r"^[#\w]+(?:[.\[\]\w#]*)(?:\s*,\s*[#\w]+(?:[.\[\]\w#]*))*$")
+PROJECTION = re.compile(r"^[#\w][.\[\]\w#]*(?:\s*,\s*[#\w][.\[\]\w#]*)*$")
 NUMBER = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
 NUMBER_CALL = re.compile(r'(?:Number::parse|n_str|Number::from_str)\(\s*"([^"]*)"')
 #: Probe messages and test names that only look like expressions.

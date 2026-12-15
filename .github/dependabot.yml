@@ -1,7 +1,8 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    directory: /
+    # The fuzz crate (fuzz/) is a workspace of its own, with its own Cargo.lock.
+    directories: ["/", "/fuzz"]
     schedule:
       interval: weekly
     groups:
