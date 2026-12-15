@@ -90,7 +90,7 @@ class ExpressionBuilder:
         """A document path with placeholders (``#a0.#a1[2]``)."""
         elements = path._elements
         if len(elements) == 1:  # a top-level attribute (always a name)
-            return self.name(elements[0])  # type: ignore[arg-type]
+            return self.name(elements[0])  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
         parts: list[str] = []
         for element in elements:
             if isinstance(element, int):
@@ -206,10 +206,10 @@ class Size(Operand):
     def _compare(self, operator: str, other: Any) -> Condition:
         return Compare(self, operator, _operand(other, None))
 
-    def __eq__(self, other: object) -> Condition:  # type: ignore[override]
+    def __eq__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         return self._compare("=", other)
 
-    def __ne__(self, other: object) -> Condition:  # type: ignore[override]
+    def __ne__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         return self._compare("<>", other)
 
     def __lt__(self, other: int) -> Condition:
@@ -381,7 +381,7 @@ class Path[T](Operand):
     ) -> Condition: ...
     @overload
     def __eq__(self, other: T | Operand) -> Condition: ...
-    def __eq__(self, other: object) -> Condition:  # type: ignore[override]
+    def __eq__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         operand = self._value(other)
         if self._stores_nothing(operand):
             # None or an empty set; a NULL that another writer stored reads as None too.
@@ -394,7 +394,7 @@ class Path[T](Operand):
     ) -> Condition: ...
     @overload
     def __ne__(self, other: T | Operand) -> Condition: ...
-    def __ne__(self, other: object) -> Condition:  # type: ignore[override]
+    def __ne__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         operand = self._value(other)
         if self._stores_nothing(operand):
             return Function("attribute_exists", self, None) & ~self.is_type("NULL")
