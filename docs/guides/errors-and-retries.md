@@ -192,7 +192,7 @@ it when an update was not sent again. If the item holds this write's id, the wri
 `request.outcome_settled`. The outcome stays unknown when another writer wrote in between, for
 deletes, for the dict-level API, for models declared with `write_ids=False`, and for writes
 that run as a transaction: those of a model with `unique` fields that write guard items
-(`create()`, `put()`, or a `save()` or `update()` that sets or changes a unique value).
+(`create()`, or a `put()`, `save()` or `update()` that sets or changes a unique value).
 
 `WriteOutcomeUnknownError` is a `TransportError` and never a `ConditionalCheckFailedError`, so
 code that handles lost races does not mistake a write that happened for one. It is not
