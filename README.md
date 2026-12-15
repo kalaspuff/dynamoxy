@@ -141,6 +141,7 @@ uv add 'dynamoxy[otel]'       # OpenTelemetry
 | [Usage guide](https://github.com/kalaspuff/dynamoxy/blob/main/python/dynamoxy/AGENT_GUIDE.md) | The compact reference (`dynamoxy guide`) |
 | [Guides](https://github.com/kalaspuff/dynamoxy/blob/main/docs/index.md) | Modeling, reading, writing, transactions, single-table design, testing, ... |
 | [Examples](https://github.com/kalaspuff/dynamoxy/blob/main/examples/README.md) | Runnable programs |
+| [Security](https://github.com/kalaspuff/dynamoxy/blob/main/docs/guides/security.md) | Threat model, guarantees, and what applications must do |
 | [Reference](https://github.com/kalaspuff/dynamoxy/blob/main/docs/reference/configuration.md) | Configuration, [errors](https://github.com/kalaspuff/dynamoxy/blob/main/docs/reference/errors.md), [events](https://github.com/kalaspuff/dynamoxy/blob/main/docs/reference/events.md) |
 | [Architecture](https://github.com/kalaspuff/dynamoxy/blob/main/docs/architecture.md) | How it works, invariants, [decisions](https://github.com/kalaspuff/dynamoxy/blob/main/docs/adr/README.md) |
 | [Parity with DynamoDB](https://github.com/kalaspuff/dynamoxy/blob/main/docs/parity/README.md) | DynamoDB's answers next to the in-memory backend's, MiniStack's and LocalStack's |

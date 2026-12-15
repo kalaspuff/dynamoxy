@@ -11,6 +11,9 @@ advisories) on the repository, or by email to hello@carloscar.com.
 
 ## Security-relevant behaviour
 
+[docs/guides/security.md](docs/guides/security.md) has the threat model, what dynamoxy
+guarantees, and what an application must do itself.
+
 - **Credentials** come from the AWS credential chain unless `Credentials` are passed; their
   secrets are hidden in `repr()` and never logged. Prefer IAM roles over static keys.
 - **No payload logging.** Events, logs, spans and metrics contain operation names, table and

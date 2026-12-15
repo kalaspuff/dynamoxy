@@ -771,6 +771,8 @@ def condition(
     """A hand-written condition: ``condition("#s = :s", names={"#s": "status"}, values={":s": "x"})``.
 
     Placeholders are renamed when the condition is combined with others, so they never clash.
+    ``text`` is trusted code: write it as a constant, never format request data into it (it
+    could add ``OR`` clauses); pass request data in ``values`` (and names in ``names``).
     """
     return RawCondition(text, names or {}, values or {})
 
