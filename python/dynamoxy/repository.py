@@ -194,6 +194,7 @@ class _WritePlan:
         write_id: str | None = None,
         loaded: bool = False,
         rendered_from: dict[str, Any] | None = None,
+        guarded: dict[str, Any] | None = None,
     ) -> None:
         self.repository = repository
         self.plan = plan
@@ -211,6 +212,10 @@ class _WritePlan:
         # The read found no item, and the write requires that there still is none: a failure that
         # returns an item means that another writer stored one since.
         self.absent = absent
+        # A transaction's delete of an item the read did not find, whose operation only checks
+        # that none is stored when it commits: a transaction that writes the key in another step
+        # drops it (that write has its own condition), as DynamoDB allows one operation per item.
+        self.checks_absence_only = False
         # The id this write stores in the item (None: the model stores none, or a delete).
         self.write_id = write_id
         # Whether the instance was loaded (a save of one without a version expects no version).
@@ -219,6 +224,10 @@ class _WritePlan:
         # derived attributes from, and requires still: a failure that returns an item with
         # others means that another writer changed them since.
         self.rendered_from = rendered_from
+        # The unique values (attribute -> value, None: no attribute) of the stored item that the
+        # guard conditions require still, as read or loaded: a failure that returns an item with
+        # others, or none, means that another writer changed or deleted the item since.
+        self.guarded = guarded
 
     def outdated(self, item: dict[str, Any] | None) -> bool:
         """Whether a failed condition of the item, which returned ``item``, means the plan is outdated.
@@ -228,6 +237,8 @@ class _WritePlan:
         """
         if self.stale or (self.absent and item is not None):
             return True
+        if self.unique_values_changed(item):
+            return True
         rendered_from = self.rendered_from
         return (
             rendered_from is not None
@@ -236,6 +247,14 @@ class _WritePlan:
                 stored_identity(item.get(attribute)) != stored_identity(None if value is MISSING else value)
                 for attribute, value in rendered_from.items()
             )
+        )
+
+    def unique_values_changed(self, item: dict[str, Any] | None) -> bool:
+        """Whether the item, as stored now, lacks the unique values the plan's guards were made from."""
+        guarded = self.guarded
+        return guarded is not None and (
+            item is None
+            or any(stored_identity(item.get(name)) != stored_identity(value) for name, value in guarded.items())
         )
 
     async def execute(self) -> dict[str, Any] | None:
@@ -1019,6 +1038,11 @@ class Repository[M]:
             state.stored = dict(item) if item is not None else None
             state.repository = self
 
+    @staticmethod
+    def _guarded(old: Mapping[str, Any], specs: Iterable[FieldSpec]) -> dict[str, Any]:
+        """The unique values of ``old`` that :meth:`_guard_conditions` require (``_WritePlan.guarded``)."""
+        return {spec.attribute: old.get(spec.attribute) for spec in specs}
+
     def _guard_conditions(self, old: Mapping[str, Any], specs: Iterable[FieldSpec]) -> list[Condition]:
         """Conditions that the unique values of the stored item are still ``old``'s.
 
@@ -1177,7 +1201,8 @@ class Repository[M]:
         if user_condition is not None:
             parts.append(user_condition)
         old: dict[str, Any] | None = None
-        stale = False
+        stale = absent = False
+        guarded: dict[str, Any] | None = None
         if schema.unique_fields and mode != "create":
             if loaded is not None and not fresh:
                 old = loaded
@@ -1185,10 +1210,12 @@ class Repository[M]:
                 stale = user_condition is None and not versioned
             else:
                 old = await self._get_raw(key)
+                absent = old is None
             if old is None:
                 parts.append(partition.not_exists())
             else:
                 parts.extend(self._guard_conditions(old, schema.unique_fields))
+                guarded = self._guarded(old, schema.unique_fields)
         plan = _Plan()
         builder = ExpressionBuilder()
         plan.add(
@@ -1220,8 +1247,10 @@ class Repository[M]:
             finalize,
             prepared=prepared,
             stale=stale,
+            absent=absent,
             write_id=write_id,
             loaded=loaded is not None,
+            guarded=guarded,
         )
 
     async def _write(self, instance: M, mode: WriteMode, condition: Condition | bool | None) -> M:
@@ -1438,12 +1467,10 @@ class Repository[M]:
             if any(computed.intersection(spec.template.fields) for spec in derived_specs):  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
                 # The new values of such fields are what the update makes of the item as last read,
                 # evaluated like DynamoDB does (exact for versioned models, whose version is checked).
-                if stored_old is not None:
-                    base = stored_old
-                elif instance is not None:
-                    base = schema.encode(instance)
-                else:
-                    base = {}  # an upsert that creates the item
+                # When the read found no item, the upsert creates it: the actions apply to no item
+                # (an increment starts from nothing), also for an instance, whose untouched values
+                # the completion actions write, not the values of the fields the actions change.
+                base = stored_old if stored_old is not None else {}
                 known.update(schema.decode_values(self._evaluate(base, actions_list)))
             elif stored_old is not None:
                 known.update(schema.decode_values(stored_old))
@@ -1486,8 +1513,10 @@ class Repository[M]:
         # only if it is still missing, since an item another writer created meanwhile has a guard
         # of its own unique value to delete, and its own values to render derived attributes from.
         absent = needs_read and stored_old is None
+        guarded: dict[str, Any] | None = None
         if unique_touched and stored_old is not None:
             parts.extend(self._guard_conditions(stored_old, unique_touched))
+            guarded = self._guarded(stored_old, unique_touched)
         elif absent:
             parts.append(schema._path(schema.partition_key.attribute).not_exists())
         user_condition = as_condition(condition)
@@ -1530,8 +1559,14 @@ class Repository[M]:
             if instance is None:
                 return
             if attributes is None:  # in a transaction, which returns nothing
+                # The update evaluated on the item as last read is the item now only when its
+                # version was checked. Otherwise another writer may have changed the item since it
+                # was read (or the instance was never loaded): the instance would hold values the
+                # item does not, and a versioned one would take the new version with them, so that
+                # a save() of it would pass the version check and replace the other writer's values.
+                exact = expected is not None
                 attributes = await self._refreshed_after_commit(
-                    stored_old, instance, actions_list, key, rendered_update
+                    stored_old, instance, actions_list, key, rendered_update, exact=exact
                 )
             if attributes is not None:
                 self._assign_written(instance, attributes, "update")
@@ -1551,6 +1586,7 @@ class Repository[M]:
             absent=absent,
             write_id=write_id,
             rendered_from=rendered_from or None,
+            guarded=guarded,
         )
 
     def _after_removal(self, spec: FieldSpec) -> Any:
@@ -1728,17 +1764,20 @@ class Repository[M]:
         actions: Sequence[UpdateAction],
         key: dict[str, Any],
         rendered: _RenderedUpdate | None = None,
+        *,
+        exact: bool = True,
     ) -> dict[str, Any] | None:
         """The item an update in a committed transaction left, to refresh ``instance`` with.
 
         The update evaluated on the item as last read; when it does not apply to that item
         (another writer changed an unversioned item since it was read: a ``list_append`` to an
-        attribute the instance read as missing), the item as stored now. The transaction was
+        attribute the instance read as missing), or that would not be ``exact`` (a versioned
+        model's update that checked no version), the item as stored now. The transaction was
         applied, so nothing here raises: when the item cannot be read (or is gone), the instance
         forgets its stored copy, as if it had not been loaded, and ``None`` is returned.
         """
         state = self.schema.state(instance)
-        if state is None or not state.partial:  # a partial instance's values are not the item's
+        if exact and (state is None or not state.partial):  # a partial instance's values are not the item's
             try:
                 return self._updated_locally(stored, instance, actions, rendered)
             except DynamoxyError:
@@ -1837,14 +1876,18 @@ class Repository[M]:
             return target
         return self._load_written(attributes, "update")
 
-    async def _plan_delete(self, target: Any, condition: Condition | bool | None, *, fresh: bool = False) -> _WritePlan:
+    async def _plan_delete(
+        self, target: Any, condition: Condition | bool | None, *, fresh: bool = False, standalone: bool = False
+    ) -> _WritePlan:
         """Plans a delete; a ``fresh`` plan is made again, from the item as stored now (its hooks ran already).
 
         Models with unique attributes delete the guards of the stored item: the item the instance
-        was loaded with, or the one a read finds. When none is stored, the plan has no operations,
-        unless a condition applies (the caller's, or the version): then it deletes the key on
-        condition that still no item is stored, so the condition holds or fails for the missing
-        item as it does for other models.
+        was loaded with, or the one a read finds. When none is stored, a ``standalone`` delete
+        (not part of a transaction) has no operations, unless a condition applies (the caller's,
+        or the version): then it deletes the key on condition that still no item is stored, so
+        the condition holds or fails for the missing item as it does for other models. In a
+        transaction it always does: the transaction must not commit when another writer stored
+        the item after the read, as the delete would have deleted it then.
         """
         schema = self.schema
         instance = self._own(target)
@@ -1863,6 +1906,7 @@ class Repository[M]:
             parts.append(user_condition)
         old: dict[str, Any] | None = None
         stale = absent = False
+        guarded: dict[str, Any] | None = None
         if schema.unique_fields:
             loaded = self._stored(instance) if instance is not None and not fresh else None
             old = loaded if loaded is not None else await self._get_raw(key)
@@ -1870,7 +1914,8 @@ class Repository[M]:
 
             if old is not None:
                 parts.extend(self._guard_conditions(old, schema.unique_fields))
-            elif parts:
+                guarded = self._guarded(old, schema.unique_fields)
+            elif parts or not standalone:
                 # An item stored after the read has guards that this plan does not delete.
                 assert schema.partition_key is not None
                 parts.append(schema._path(schema.partition_key.attribute).not_exists())
@@ -1901,7 +1946,11 @@ class Repository[M]:
                 if hooks.has("after_delete", type(instance)):
                     await hooks.run("after_delete", instance, self._context("delete"))
 
-        return _WritePlan(self, plan, "delete", key, expected, finalize, old=old, stale=stale, absent=absent)
+        write = _WritePlan(
+            self, plan, "delete", key, expected, finalize, old=old, stale=stale, absent=absent, guarded=guarded
+        )
+        write.checks_absence_only = absent and len(parts) == 1
+        return write
 
     async def delete(
         self, target: M | Mapping[str, Any] | Any, /, *, condition: Condition | bool | None = None
@@ -1918,7 +1967,7 @@ class Repository[M]:
             ConditionalCheckFailedError: ``condition`` did not hold.
             ValueError: The instance was loaded and its key changed since.
         """
-        write = await self._plan_delete(target, condition)
+        write = await self._plan_delete(target, condition, standalone=True)
         try:
             deleted = await write.execute()
         except ConditionalCheckFailedError as error:
@@ -1926,7 +1975,7 @@ class Repository[M]:
                 raise
             # Another writer changed or deleted the item since the instance was loaded (or stored
             # one since the read found none): plan the delete again from the item as stored now.
-            write = await self._plan_delete(target, condition, fresh=True)
+            write = await self._plan_delete(target, condition, fresh=True, standalone=True)
             deleted = await write.execute()
         if deleted is None and len(write.plan.operations) > 1:  # transactions return no item
             deleted = write.old
@@ -2036,6 +2085,12 @@ class Repository[M]:
             )
         elif write.absent and item is not None:
             message += " (another writer stored the item after it was read: retry)"
+        elif write.unique_values_changed(item):
+            message += (
+                " (another writer changed the item's unique values after it was read: retry)"
+                if item is not None
+                else " (another writer deleted the item after it was read: retry)"
+            )
         elif write.outdated(item):
             message += " (another writer changed the fields derived attributes are rendered from: retry)"
         failed = ConditionalCheckFailedError(message)
