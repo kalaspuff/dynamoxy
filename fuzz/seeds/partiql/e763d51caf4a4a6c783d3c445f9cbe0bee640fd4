@@ -1,0 +1,3 @@
+M b
+S SELECT name FROM items."by_status" WHERE status = 'odd' AND secret = 's' AND rank > 1
+S SELECT name, sk FROM items."by_status" WHERE status = 'odd' AND name <> 'item 1'

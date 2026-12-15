@@ -1,0 +1,1 @@
+S UPDATE items WHERE pk = 'a' AND sk = 1

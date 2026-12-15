@@ -1,0 +1,4 @@
+M t
+S SELECT name, tags FROM items WHERE pk = ? AND sk = 1
+? S user#1
+S SELECT pk FROM "items" WHERE pk = 'a' AND EXISTS(tags)

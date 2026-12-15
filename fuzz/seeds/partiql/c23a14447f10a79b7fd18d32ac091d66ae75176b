@@ -1,0 +1,3 @@
+M b
+S SELECT * FROM items WHERE visits >= 1 AND tags IS NOT MISSING
+S SELECT * FROM items WHERE x = 1 ORDER BY x

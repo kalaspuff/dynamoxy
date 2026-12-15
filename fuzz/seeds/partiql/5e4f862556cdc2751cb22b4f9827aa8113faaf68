@@ -1,0 +1,3 @@
+M b
+S SELECT * FROM missing WHERE pk = 'a' AND sk = 1
+S SELECT * FROM other

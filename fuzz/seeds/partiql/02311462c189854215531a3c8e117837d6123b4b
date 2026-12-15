@@ -1,0 +1,3 @@
+M b
+S SELECT * FROM items."by_status" WHERE status = 'odd' AND (sk = 1 OR name = 'item 3')
+S SELECT * FROM items."by_status" WHERE status = 'open'

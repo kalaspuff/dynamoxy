@@ -1,0 +1,1 @@
+S UPDATE items SET v = 2 WHERE pk = 'a' AND sk = 1 AND v = 5

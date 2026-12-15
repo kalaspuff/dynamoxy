@@ -1,0 +1,1 @@
+S SELECT * FROM items."by_status" WHERE status = 'odd' AND (sk = 1 OR name = 'item 3')

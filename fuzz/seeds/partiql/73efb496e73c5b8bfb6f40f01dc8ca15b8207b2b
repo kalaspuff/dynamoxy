@@ -1,0 +1,1 @@
+S SELECT pk FROM "items" WHERE pk = 'a' AND EXISTS(tags)

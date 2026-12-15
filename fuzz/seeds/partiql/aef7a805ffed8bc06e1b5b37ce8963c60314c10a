@@ -1,0 +1,1 @@
+S SELECT * FROM items WHERE pk = 'a' AND x = 1 ORDER BY sk DESC

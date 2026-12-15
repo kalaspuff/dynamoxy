@@ -1,0 +1,3 @@
+M t
+S SELECT * FROM items."by_status" WHERE status = 'open' ORDER BY sk DESC
+S SELECT * FROM items."by_status" WHERE status IN ['odd', 'even'] AND NOT (secret = 's' OR secret.a = 't')

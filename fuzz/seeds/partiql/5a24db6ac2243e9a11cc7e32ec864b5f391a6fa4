@@ -1,0 +1,1 @@
+S INSERT INTO items.by_status VALUE {'pk': 'b', 'sk': 1}

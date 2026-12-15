@@ -1,0 +1,1 @@
+F # dynamoxy DynamoDB probes, round $ROUND, $(date -u +%Y-%m-%dT%H:%M:%SZ), region $REGION, $(aws --version 2>&1)

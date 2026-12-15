@@ -1,0 +1,3 @@
+M b
+S SELECT * FROM items WHERE pk = 'a' ORDER BY x
+S SELECT * FROM items WHERE pk = 'a' order by sk asc

@@ -1,0 +1,3 @@
+S INSERT INTO "{table}" VALUE {{'pk': ?, 'sk': ?, 'n': 1}}
+? S user#1
+? N 1

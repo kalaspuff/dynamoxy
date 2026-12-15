@@ -1,0 +1,2 @@
+S SELECT name, tags FROM items WHERE pk = ? AND sk = 1
+? S user#1

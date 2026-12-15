@@ -1,0 +1,1 @@
+C !!! could not delete $t, delete it yourself: aws dynamodb delete-table --table-name $t ($(cat 

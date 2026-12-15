@@ -1,0 +1,3 @@
+M t
+S SELECT * FROM items WHERE pk = 'z' AND sk = 1
+S SELECT * FROM items WHERE pk BETWEEN 'a' AND 'b' ORDER BY pk

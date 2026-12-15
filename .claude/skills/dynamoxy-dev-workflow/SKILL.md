@@ -16,6 +16,10 @@ description: Default workflow for any change to the dynamoxy library (Rust core,
      `#[tokio::test(start_paused = true)]`.
    - Python behaviour: `tests/integration/test_*.py` with the `client` fixture (runs on the memory
      backend and on MiniStack), or `tests/unit/` for pure logic. Reuse `tests/models.py`.
+   - Parsers of input dynamoxy does not control (expressions, PartiQL, numbers, cursors): after
+     the unit test, run the fuzz target that reaches the change (`make fuzz FUZZ_TARGETS=expr`,
+     CONTRIBUTING.md: Fuzzing), and add its new syntax to `fuzz/dict/` and to the seeds
+     (`make fuzz-seeds`).
 3. **Implement** following the surrounding style: small functions, docstrings with examples,
    precise types, actionable error messages. Model writes go through `_plan_*` in
    `repository.py` so transactions behave identically.

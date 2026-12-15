@@ -1,0 +1,1 @@
+S SELECT * FROM items WHERE visits >= 1 AND tags IS NOT MISSING

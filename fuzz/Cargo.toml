@@ -1,0 +1,44 @@
+# Fuzz targets of the input dynamoxy parses but does not control (issue #189): `make fuzz`, or
+# `cargo +nightly fuzz run <target>` here. A workspace of its own, so that stable builds of the
+# project never build it (cargo-fuzz needs a nightly toolchain).
+[package]
+name = "dynamoxy-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dynamoxy-core = { path = "../crates/dynamoxy-core" }
+libfuzzer-sys = "0.4"
+# The reference the `number` target checks `Number` against.
+num-bigint = "0.4"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "expr"
+path = "fuzz_targets/expr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "partiql"
+path = "fuzz_targets/partiql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "number"
+path = "fuzz_targets/number.rs"
+test = false
+doc = false
+bench = false
