@@ -111,6 +111,18 @@ class RetryPolicy:
             applied, as when the attempts run out. A managed batch (``batch_write``,
             ``batch_get``) is one call: its rounds end at the limit and leave what is left
             unprocessed.
+        throttle_base_delay: Seconds (or a ``timedelta``) before the first retry after
+            throttling, and before the second round of a managed batch's unprocessed items;
+            doubles each time, with full jitter. Longer than ``base_delay``: a partition or table
+            at its limit needs time, not another request at once.
+        throttle_max_delay: Longest delay after throttling and between rounds of unprocessed
+            items, in seconds (or a ``timedelta``).
+        budget: Tokens of the client's retry budget, shared by all its calls (``None`` disables
+            it). A retry after throttling takes 5 tokens, any other retry 14; a call that
+            succeeds at once gives one back, one that succeeds after retries the tokens of its
+            last retry. When too few are left, calls stop retrying and raise their error
+            (``request.gave_up`` with ``reason="retry_budget"``), so that an outage or heavy
+            throttling is not multiplied by ``max_attempts``.
     """
 
     max_attempts: int = 4
@@ -118,6 +130,9 @@ class RetryPolicy:
     max_delay: float | timedelta = 5.0
     retry_timeouts: bool = True
     total_timeout: float | timedelta | None = None
+    throttle_base_delay: float | timedelta = 1.0
+    throttle_max_delay: float | timedelta = 20.0
+    budget: int | None = 500
 
     def __post_init__(self) -> None:
         count(self.max_attempts, "max_attempts", hint=" (1 disables retries)")
@@ -127,6 +142,16 @@ class RetryPolicy:
         object.__setattr__(self, "base_delay", base_delay)
         object.__setattr__(self, "max_delay", max_delay)
         object.__setattr__(self, "total_timeout", seconds(self.total_timeout, "total_timeout"))
+        throttle_base_delay = seconds(self.throttle_base_delay, "throttle_base_delay", allow_zero=True)
+        throttle_max_delay = seconds(self.throttle_max_delay, "throttle_max_delay", allow_zero=True)
+        object.__setattr__(self, "throttle_base_delay", throttle_base_delay)
+        object.__setattr__(self, "throttle_max_delay", throttle_max_delay)
+        if throttle_max_delay < throttle_base_delay:
+            raise ValueError(
+                f"throttle_max_delay ({throttle_max_delay}) must be >= throttle_base_delay ({throttle_base_delay})"
+            )
+        if self.budget is not None:
+            count(self.budget, "budget", hint=" (None disables it)")
         if max_delay < base_delay:
             raise ValueError(f"max_delay ({max_delay}) must be >= base_delay ({base_delay})")
 
@@ -143,6 +168,9 @@ class RetryPolicy:
             "max_delay": self.max_delay,
             "retry_timeouts": self.retry_timeouts,
             "total_timeout": self.total_timeout,
+            "throttle_base_delay": self.throttle_base_delay,
+            "throttle_max_delay": self.throttle_max_delay,
+            "budget": self.budget,
         }
 
 

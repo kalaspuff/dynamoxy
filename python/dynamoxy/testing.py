@@ -63,7 +63,9 @@ def memory_client(*, store: MemoryStore | None = None, tables: Iterable[type] = 
     Raises:
         ResourceInUseError: A table of ``tables`` exists in the given ``store`` already.
     """
-    options.setdefault("retry", RetryPolicy(base_delay=0.001, max_delay=0.01))
+    options.setdefault(
+        "retry", RetryPolicy(base_delay=0.001, max_delay=0.01, throttle_base_delay=0.001, throttle_max_delay=0.01)
+    )
     client = Client(store=store if store is not None else MemoryStore(), **options)
     models = tuple(tables)
     if models:

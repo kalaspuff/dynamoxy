@@ -50,7 +50,7 @@ use crate::error::{Error, ErrorKind, Result, ServiceError};
 use crate::events::{Event, EventBus, EventKind};
 use crate::expr::{Placeholders, is_idempotent, parse_update};
 use crate::metrics::{Metrics, Operation};
-use crate::retry::{backoff, backoff_at_least};
+use crate::retry::{RETRY_COST, RetryBudget, THROTTLING_RETRY_COST, backoff, backoff_at_least, throttle_backoff};
 use crate::types::{
     BackupDescription, BackupDetails, BackupStatus, BatchExecuteStatementInput, BatchExecuteStatementOutput,
     BatchGetItemInput, BatchGetItemOutput, BatchWriteItemInput, BatchWriteItemOutput, BillingMode, ConsumedCapacity,
@@ -223,6 +223,8 @@ struct Inner {
     events: EventBus,
     metrics: Metrics,
     closed: AtomicBool,
+    /// The retry budget (`retry.budget`), shared by every call of the client.
+    budget: Option<RetryBudget>,
 }
 
 /// What one chunk of a managed batch did.
@@ -654,10 +656,11 @@ impl Client {
             inner: Arc::new(Inner {
                 backend,
                 memory,
-                config,
                 events,
                 metrics: Metrics::default(),
                 closed: AtomicBool::new(false),
+                budget: config.retry.budget.map(RetryBudget::new),
+                config,
             }),
         })
     }
@@ -703,6 +706,11 @@ impl Client {
     /// Refuses new calls from now on (calls in progress finish, retries included).
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
+    }
+
+    /// The client's retry budget (`None` when `retry.budget` is `None`).
+    pub fn retry_budget(&self) -> Option<&RetryBudget> {
+        self.inner.budget.as_ref()
     }
 
     /// Whether [`Self::close`] was called.
@@ -765,6 +773,8 @@ impl Client {
         // last attempt of the call.
         let mut uncertain: Option<(String, u32)> = None;
         let deadline = self.deadline(started);
+        // Tokens the last retry took from the budget (0: no retry).
+        let mut retry_cost = 0;
         let total_timeout = config.retry.total_timeout.unwrap_or_default();
         let result = loop {
             // Calls in progress finish their retries after `close()`; new calls are refused.
@@ -853,7 +863,9 @@ impl Client {
                 });
                 break Err(error);
             }
-            let delay = backoff(&config.retry, attempts);
+            let throttled = error.kind() == Some(ErrorKind::Throttling);
+            let delay =
+                if throttled { throttle_backoff(&config.retry, attempts) } else { backoff(&config.retry, attempts) };
             // No retry that would start past the deadline: the call ends with this attempt's error.
             if let Some(deadline) = deadline
                 && Instant::now().checked_add(delay).is_none_or(|start| start >= deadline)
@@ -874,6 +886,28 @@ impl Client {
                 });
                 break Err(error);
             }
+            // Nor one the retry budget has no tokens left for: the dependency is failing for
+            // other calls too.
+            let cost = if throttled { THROTTLING_RETRY_COST } else { RETRY_COST };
+            if let Some(budget) = &self.inner.budget
+                && !budget.take(cost)
+            {
+                self.emit(EventKind::RequestGaveUp, || {
+                    Event::new(
+                        EventKind::RequestGaveUp,
+                        format!(
+                            "{} failed after {attempts} attempts, the client's retry budget is spent: {error}",
+                            operation.as_str()
+                        ),
+                    )
+                    .field("operation", operation.as_str())
+                    .field("table", table)
+                    .field("attempts", attempts)
+                    .field("reason", "retry_budget")
+                });
+                break Err(error);
+            }
+            retry_cost = cost;
             self.emit(EventKind::RequestRetry, || {
                 Event::new(EventKind::RequestRetry, format!("retrying {} after: {error}", operation.as_str()))
                     .field("operation", operation.as_str())
@@ -883,6 +917,10 @@ impl Client {
             });
             tokio::time::sleep(delay).await;
         };
+        // A success gives the budget one token, or the last retry's tokens back.
+        if let (Some(budget), Ok(_)) = (&self.inner.budget, &result) {
+            budget.refill(retry_cost.max(1));
+        }
         let result = match &uncertain {
             Some((earlier, _)) => settle(result, earlier.clone()).await,
             None => result,
@@ -1847,7 +1885,7 @@ impl Client {
             if round == rounds {
                 break;
             }
-            let delay = backoff_at_least(&self.inner.config.retry, round, Duration::from_millis(10));
+            let delay = throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10));
             if self.past_deadline(delay) {
                 late = true;
                 break;
@@ -1987,7 +2025,7 @@ impl Client {
             if round == rounds {
                 break;
             }
-            let delay = backoff_at_least(&self.inner.config.retry, round, Duration::from_millis(10));
+            let delay = throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10));
             if self.past_deadline(delay) {
                 late = true;
                 break;
