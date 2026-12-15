@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::{Error, Result};
 use crate::expr::Path;
@@ -427,13 +427,99 @@ pub struct Table {
     pub ttl_attribute: Option<String>,
     /// Tags.
     pub tags: BTreeMap<String, String>,
-    /// Point-in-time recovery period in days, when enabled.
-    pub pitr_days: Option<i64>,
+    /// When `UpdateTimeToLive` last changed Time to Live (DynamoDB refuses another change within
+    /// [`TTL_CHANGE_INTERVAL`] seconds).
+    pub ttl_changed_at: Option<f64>,
+    /// Point-in-time recovery and the history it restores from, when enabled.
+    pub pitr: Option<Pitr>,
     /// `DescribeTable` calls until the table being created is `ACTIVE` (0: it is), like a
     /// caller that polls until it is (see `admin`).
     pub describes_until_active: u8,
     /// `DescribeTable` calls until the global index being created is `ACTIVE` (0: none is).
     pub index_describes_until_active: u8,
+}
+
+/// How long DynamoDB refuses another `UpdateTimeToLive` of a table after one changed it: an hour
+/// ("you can't make any further UpdateTimeToLive calls for the same table during this one hour
+/// duration", DynamoDB API reference).
+pub const TTL_CHANGE_INTERVAL: f64 = 3600.0;
+
+/// How far the latest restorable time of point-in-time recovery stays behind the current time:
+/// "typically five minutes" (DynamoDB developer guide); MiniStack 1.6.1 models the same.
+pub const PITR_LAG: f64 = 300.0;
+
+/// Point-in-time recovery of a table: its period and the history a restore reads.
+///
+/// The history is the table's items when recovery was enabled (or as they were at the start of
+/// the recovery period) and every write since, so it grows with the writes of the period.
+#[derive(Clone, Debug)]
+pub struct Pitr {
+    /// Recovery period in days (1-35).
+    pub days: i64,
+    /// When recovery was enabled (seconds since the Unix epoch).
+    pub since: f64,
+    /// The items at the start of the history.
+    base: BTreeMap<StoredKey, Item>,
+    /// Writes since `base`, in time order: when, the key, and the new item (`None`: deleted).
+    log: VecDeque<(f64, StoredKey, Option<Item>)>,
+}
+
+impl Pitr {
+    /// Recovery enabled at `since` on a table holding `items`.
+    pub fn new(days: i64, since: f64, items: BTreeMap<StoredKey, Item>) -> Self {
+        Self { days, since, base: items, log: VecDeque::new() }
+    }
+
+    /// The earliest restorable time at `now`: the whole second recovery was enabled in, or the
+    /// start of the recovery period.
+    pub fn earliest(&self, now: f64) -> f64 {
+        self.since.floor().max((now - self.days as f64 * 86_400.0).floor())
+    }
+
+    /// The latest restorable time at `now`: [`PITR_LAG`] behind it, and not before the earliest.
+    pub fn latest(&self, now: f64) -> f64 {
+        self.earliest(now).max(now - PITR_LAG)
+    }
+
+    /// Records a write at `at`, and folds writes older than the recovery period into the base.
+    fn record(&mut self, at: f64, key: StoredKey, item: Option<Item>) {
+        self.log.push_back((at, key, item));
+        let horizon = at - self.days as f64 * 86_400.0;
+        while self.log.front().is_some_and(|(when, _, _)| *when < horizon) {
+            let (_, key, item) = self.log.pop_front().expect("checked above");
+            match item {
+                Some(item) => self.base.insert(key, item),
+                None => self.base.remove(&key),
+            };
+        }
+    }
+
+    /// The items as they were at `at` (writes up to and including `at`).
+    pub fn items_at(&self, at: f64) -> BTreeMap<StoredKey, Item> {
+        let mut items = self.base.clone();
+        for (_, key, item) in self.log.iter().take_while(|(when, _, _)| *when <= at) {
+            match item {
+                Some(item) => items.insert(key.clone(), item.clone()),
+                None => items.remove(key),
+            };
+        }
+        items
+    }
+
+    /// Moves the history `seconds` into the past (tests).
+    #[cfg(test)]
+    pub fn backdate(&mut self, seconds: f64) {
+        self.since -= seconds;
+        for (when, _, _) in &mut self.log {
+            *when -= seconds;
+        }
+    }
+
+    /// Forgets the history: the table holds no items from now on (`MemoryBackend::clear`).
+    pub fn forget(&mut self) {
+        self.base.clear();
+        self.log.clear();
+    }
 }
 
 impl Table {
@@ -522,6 +608,9 @@ impl Table {
     /// Replaces (or with `None` deletes) the item at `key`, keeping the indexes current.
     /// Returns the previous item.
     pub fn write(&mut self, key: &StoredKey, item: Option<Item>) -> Option<Item> {
+        if let Some(pitr) = &mut self.pitr {
+            pitr.record(super::now(), key.clone(), item.clone());
+        }
         let old = match item {
             Some(item) => {
                 for index in &mut self.indexes {

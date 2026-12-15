@@ -811,7 +811,10 @@ await table.restore_to("events-yesterday", at=some_datetime)
 of an index with the same name or the TTL attribute differs from the models, or when an index
 projects less than the models declare (`KEYS_ONLY`/`INCLUDE` where they expect `ALL`), before it
 changes that table (create a new table or index and migrate). An index that projects more is
-fine. Local indexes can only be created with the table. In production, prefer
+fine. Local indexes can only be created with the table. DynamoDB allows one change of a table's
+TTL an hour (`ValidationError` otherwise, in tests too), `delete_table()` waits for an index
+being created first, and `restore_to()` without `at` restores the table as it was about five
+minutes ago (the latest restorable time). In production, prefer
 infrastructure as code for tables and call `ensure_tables()` only in development and tests.
 
 `Client(table_prefix="dev-")` separates environments sharing an account (`users` →

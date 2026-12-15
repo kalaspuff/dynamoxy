@@ -995,6 +995,8 @@ async fn a_lost_update_time_to_live_response_is_settled_by_describing_time_to_li
     let call = client.update_time_to_live(ttl(true, "other")).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Validation));
 
+    // An hour later (DynamoDB allows one change of Time to Live an hour).
+    backend.with_table("things", |table| table.ttl_changed_at = Some(0.0));
     backend.inject_fault(lose("UpdateTimeToLive"));
     let call = client.update_time_to_live(ttl(false, "expires")).await;
     assert_eq!(call.result.unwrap().status, TimeToLiveStatus::Disabled);

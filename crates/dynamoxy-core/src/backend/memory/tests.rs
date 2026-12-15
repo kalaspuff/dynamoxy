@@ -3099,3 +3099,125 @@ async fn tables_created_at_once_are_active_with_their_ttl() {
         "ValidationException"
     );
 }
+
+#[tokio::test]
+async fn time_to_live_changes_once_an_hour() {
+    // "It can take up to one hour for the change to fully process. You can't make any further
+    // UpdateTimeToLive calls for the same table during this one hour duration" (DynamoDB API
+    // reference); the message is the one MiniStack 1.6.1 answers with.
+    let backend = backend_with_table().await;
+    let ttl =
+        |enabled: bool| UpdateTimeToLiveInput { table_name: "items".into(), enabled, attribute_name: "expires".into() };
+    backend.update_time_to_live(ttl(true)).await.unwrap();
+    let error = backend.update_time_to_live(ttl(false)).await.unwrap_err();
+    assert_eq!(
+        (code(&error), message(&error)),
+        ("ValidationException", "Time to live has been modified multiple times within a fixed interval".into())
+    );
+    assert_eq!(backend.describe_time_to_live("items").await.unwrap().status, TimeToLiveStatus::Enabled);
+    backend.with_table("items", |table| table.ttl_changed_at = table.ttl_changed_at.map(|at| at - 3_599.0));
+    assert!(backend.update_time_to_live(ttl(false)).await.is_err(), "not quite an hour");
+    backend.with_table("items", |table| table.ttl_changed_at = table.ttl_changed_at.map(|at| at - 2.0));
+    backend.update_time_to_live(ttl(false)).await.unwrap();
+    assert_eq!(backend.describe_time_to_live("items").await.unwrap().status, TimeToLiveStatus::Disabled);
+}
+
+#[tokio::test]
+async fn delete_table_waits_for_the_table_and_its_indexes() {
+    // DynamoDB refuses to delete a table it is still creating or updating (DeleteTable's API
+    // reference); MiniStack 1.6.1 refuses it while an index is being created too, with this message.
+    let backend = MemoryBackend::default();
+    backend.create_table(table_input("items")).await.unwrap();
+    let error = backend.delete_table("items").await.unwrap_err();
+    assert_eq!(
+        (code(&error), message(&error)),
+        (
+            "ResourceInUseException",
+            "Attempt to change a resource which is still in use: Table is being created: items".into()
+        )
+    );
+    wait_until_active(&backend, "items").await;
+    backend
+        .update_table(UpdateTableInput {
+            table_name: "items".into(),
+            attribute_definitions: vec![definition("email", ScalarType::S)],
+            global_secondary_index_updates: vec![GlobalSecondaryIndexUpdate::Create(GlobalSecondaryIndex {
+                index_name: "by_email".into(),
+                key_schema: keys("email", None),
+                projection: Projection::all(),
+                provisioned_throughput: None,
+                on_demand_throughput: None,
+            })],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let error = backend.delete_table("items").await.unwrap_err();
+    assert_eq!(
+        (code(&error), message(&error)),
+        (
+            "ResourceInUseException",
+            "Attempt to change a resource which is still in use: Cannot delete table while indexes are being created, updated, or deleted.".into()
+        )
+    );
+    wait_until_active(&backend, "items").await;
+    assert_eq!(backend.delete_table("items").await.unwrap().table_status, TableStatus::Deleting);
+}
+
+#[tokio::test]
+async fn point_in_time_restores_read_the_history_up_to_five_minutes_ago() {
+    // The earliest restorable time is when recovery was enabled (or the start of its period), the
+    // latest "typically five minutes before the current time" (DynamoDB developer guide), and a
+    // restore reads the items as they were then.
+    let backend = backend_with_table().await;
+    put(&backend, item([("pk", s("before")), ("sk", n(1))])).await;
+    backend.update_continuous_backups("items", true, Some(1)).await.unwrap();
+    let state = backend.describe_continuous_backups("items").await.unwrap();
+    let (earliest, latest) = (state.earliest_restorable_date_time.unwrap(), state.latest_restorable_date_time.unwrap());
+    assert_eq!(earliest, latest, "the latest is not before the earliest");
+    assert_eq!(earliest, earliest.floor(), "whole seconds");
+
+    put(&backend, item([("pk", s("ten-minutes-ago")), ("sk", n(1))])).await;
+    backend
+        .delete_item(DeleteItemInput {
+            table_name: "items".into(),
+            key: item([("pk", s("before")), ("sk", n(1))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    backend.with_table("items", |table| table.pitr.as_mut().unwrap().backdate(600.0));
+    put(&backend, item([("pk", s("just-now")), ("sk", n(1))])).await;
+    let state = backend.describe_continuous_backups("items").await.unwrap();
+    let (earliest, latest) = (state.earliest_restorable_date_time.unwrap(), state.latest_restorable_date_time.unwrap());
+    let now = super::now();
+    assert!((now - 302.0..=now - 299.0).contains(&latest), "{latest} vs {now}");
+    assert!((now - 602.0..=now - 599.0).contains(&earliest), "{earliest} vs {now}");
+
+    let restore = |target: &str, at: Option<f64>| RestoreTableToPointInTimeInput {
+        source_table_name: "items".into(),
+        target_table_name: target.into(),
+        use_latest_restorable_time: at.is_none(),
+        restore_date_time: at,
+        overrides: RestoreOverrides::default(),
+    };
+    let contents = |table: &'static str| {
+        let backend = backend.clone();
+        async move {
+            wait_until_active(&backend, table).await;
+            let output = backend.scan(ScanInput { table_name: table.into(), ..Default::default() }).await.unwrap();
+            let mut keys: Vec<_> = output.items.iter().map(|item| item["pk"].clone()).collect();
+            keys.sort_by_key(|key| format!("{key:?}"));
+            keys
+        }
+    };
+    backend.restore_table_to_point_in_time(restore("latest", None)).await.unwrap();
+    assert_eq!(contents("latest").await, [s("ten-minutes-ago")], "not the write of the last five minutes");
+    backend.restore_table_to_point_in_time(restore("earliest", Some(earliest))).await.unwrap();
+    assert_eq!(contents("earliest").await, [s("before")]);
+    for at in [earliest - 1.0, now] {
+        let error = backend.restore_table_to_point_in_time(restore("outside", Some(at))).await.unwrap_err();
+        assert_eq!(code(&error), "InvalidRestoreTimeException");
+        assert!(message(&error).contains("must be within EarliestRestorableDateTime"), "{}", message(&error));
+    }
+}

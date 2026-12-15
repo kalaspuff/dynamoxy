@@ -8,6 +8,27 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Changed
+
+- [**breaking**] The in-memory backend follows three rules of DynamoDB that MiniStack 1.6 models
+  too: it allows one change of a table's Time to Live an hour (a second `UpdateTimeToLive` within
+  the hour raises `ValidationError`, "Time to live has been modified multiple times within a fixed
+  interval"; `enable_time_to_live()` and `disable_time_to_live()` say so and what to do), refuses
+  `DeleteTable` while the table or one of its global indexes is being created
+  (`ResourceInUseError`), and keeps the history of tables with point-in-time recovery: a restore
+  reads the table as it was at the requested time, which must lie between the earliest restorable
+  time and the latest, five minutes behind the current time (`BackupError`,
+  `InvalidRestoreTimeException`, otherwise). It restored the current items before. Tests that
+  toggle Time to Live twice, or restore to the latest time and expect the writes just made, need
+  to change.
+
+### Fixed
+
+- `table.delete_table()` and `client.delete_tables()` wait until a table being created or updated,
+  or an index being created or deleted, is active, and delete it then, where they raised
+  `ResourceInUseError` ("Cannot delete table while indexes are being created, updated, or
+  deleted"), also with `wait=False`.
+
 ## [0.8.1] - 2026-12-05
 
 ### Added

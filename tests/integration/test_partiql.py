@@ -95,6 +95,8 @@ async def test_pages_continue_after_the_rows_a_page_returned(client: dynamoxy.Cl
         token = output["next_token"]
         if token is None:
             break
-        if target != "localstack":  # LocalStack (DynamoDB Local) returns no LastEvaluatedKey here
+        # DynamoDB returns the LastEvaluatedKey of a page (docs/parity, round 3); LocalStack
+        # (DynamoDB Local) and MiniStack (since 1.6, which applies Limit) return none.
+        if target == "memory":
             assert output["last_evaluated_key"] == {"pk": "a", "sk": rows[-1]}
     assert seen == list(range(7))

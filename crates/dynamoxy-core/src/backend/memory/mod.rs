@@ -281,6 +281,9 @@ impl MemoryBackend {
         let mut state = self.state.lock();
         for table in state.tables.values_mut() {
             table.items.clear();
+            if let Some(pitr) = &mut table.pitr {
+                pitr.forget();
+            }
             for index in &mut table.indexes {
                 index.entries.clear();
             }
@@ -308,6 +311,12 @@ impl MemoryBackend {
         table.describes_until_active = 0;
         table.ttl_attribute = ttl_attribute;
         Ok(table.describe(TableStatus::Active))
+    }
+
+    /// Changes the table `name` in place (tests: back-date a change, for one).
+    #[cfg(test)]
+    pub(crate) fn with_table(&self, name: &str, change: impl FnOnce(&mut table::Table)) {
+        change(self.state.lock().tables.get_mut(name).expect("the table exists"));
     }
 
     /// Deletes every table and backup.

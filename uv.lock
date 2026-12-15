@@ -81,30 +81,30 @@ wheels = [
 
 [[package]]
 name = "boto3"
-version = "1.43.106"
+version = "1.44.19"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "botocore" },
     { name = "jmespath" },
     { name = "s3transfer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/49/01/97aaee4d3e94467983a0c1b986ed4f4da48960d7ebc948e7d739c818cb59/boto3-1.43.106.tar.gz", hash = "sha256:c11ad4c429a983493ba10014c7af9831a455c2c0eea91c1cefff74530e480277", size = 112730, upload-time = "2026-09-30T19:36:41.684Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/44/c7/818162a4f641b24c30e04075256817fd8f781da0b7da3fbb47c635bff433/boto3-1.44.19.tar.gz", hash = "sha256:34e1d0fd923c25435c95131e9c2da4bef1c937d2fe2655d59f200601ab53f3fd", size = 113572, upload-time = "2026-12-04T20:21:46.104Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/72/d8/a01764ffd32fbcd66c5575eb85764ae9ea7b7d03dc591592e132c43af1f5/boto3-1.43.106-py3-none-any.whl", hash = "sha256:fdf2e304f9e8864b8613591b18b36ee995560c9666033622eda1cb9057866880", size = 140045, upload-time = "2026-09-30T19:36:40.228Z" },
+    { url = "https://files.pythonhosted.org/packages/96/6c/3e29cde4d4145bc5a9b550098694d8461b7c08f9925b37c92adc4d4e8b96/boto3-1.44.19-py3-none-any.whl", hash = "sha256:44a0df026f03730a3b075c0aa21262d2d8361d1457d6d9c86a038548f7e4b537", size = 140588, upload-time = "2026-12-04T20:21:44.886Z" },
 ]
 
 [[package]]
 name = "botocore"
-version = "1.43.106"
+version = "1.44.19"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jmespath" },
     { name = "python-dateutil" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/11/b9/10ca68d0092895d5ea60f485a61a9840d5aff9d732c66ed60da53a20b1d4/botocore-1.43.106.tar.gz", hash = "sha256:006870b3b4e40547232ad12c3bb4faec91bbbe0659aafaa3b7fa48a112c4ee97", size = 16271399, upload-time = "2026-09-30T19:36:35.836Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/05/05/5f8a00fb3304d9861944b087c360ea67539ea2515188e9bc5390653237ac/botocore-1.44.19.tar.gz", hash = "sha256:52d58a57c30c460fd167c6548327636cb1c9f03e99a0a9194827589d5e843a57", size = 17807334, upload-time = "2026-12-04T20:21:40.887Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a8/eb/c51d3b54dfaa9267a687359d946dc2a1ca6a27fb4d381773e59b7bd72bf4/botocore-1.43.106-py3-none-any.whl", hash = "sha256:c1fb8818f9957cb5037f73db34ac1a12ba43562e31d6e7f9cb7e5fc64e1dba78", size = 15965506, upload-time = "2026-09-30T19:36:32.625Z" },
+    { url = "https://files.pythonhosted.org/packages/00/d8/2fd3579cd466dc24fddb092a767ee2addfd36914765d3499b0a2dc531eae/botocore-1.44.19-py3-none-any.whl", hash = "sha256:9988f00452e58376f2836b27af8572747f14ac00a873b3f4132efeac9c0a12a0", size = 17519907, upload-time = "2026-12-04T20:21:38.456Z" },
 ]
 
 [[package]]
@@ -295,7 +295,7 @@ dev = [
     { name = "boto3", specifier = ">=1.34" },
     { name = "hypothesis", specifier = ">=6.140" },
     { name = "maturin", specifier = ">=1.15,<2" },
-    { name = "ministack", specifier = ">=1.5" },
+    { name = "ministack", specifier = ">=1.6.1" },
     { name = "mypy", specifier = ">=2.4" },
     { name = "opentelemetry-api", specifier = ">=1.25" },
     { name = "opentelemetry-sdk", specifier = ">=1.25" },
@@ -319,7 +319,7 @@ lint = [
 test = [
     { name = "boto3", specifier = ">=1.34" },
     { name = "hypothesis", specifier = ">=6.140" },
-    { name = "ministack", specifier = ">=1.5" },
+    { name = "ministack", specifier = ">=1.6.1" },
     { name = "opentelemetry-api", specifier = ">=1.25" },
     { name = "opentelemetry-sdk", specifier = ">=1.25" },
     { name = "pydantic", specifier = ">=2.7" },
@@ -636,7 +636,7 @@ wheels = [
 
 [[package]]
 name = "ministack"
-version = "1.5.35"
+version = "1.6.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "botocore" },
@@ -646,9 +646,9 @@ dependencies = [
     { name = "jsonata-python" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ba/8a/65f316081c30e0874c961160eea1ab394f9b1adc7c4dfc369e06a0871dae/ministack-1.5.35.tar.gz", hash = "sha256:dd733c28f6bf48ca3577063880bceebe839480111daf1f6620e3e3b7a1255962", size = 4730373, upload-time = "2026-10-30T09:18:16.202Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/77/74/fb3ccea7d47ec4e8b1e91b20b68663935860207edb9c4227753df47c256a/ministack-1.6.2.tar.gz", hash = "sha256:1187be227edd31fa3502019d6e2ad9a86957a74300094bc0a7081bb0754f22c5", size = 5505746, upload-time = "2026-12-15T14:35:58.448Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c8/63/f8b563cedd97ed2aa49649ba77186dda816ce87fc5aeb7b2404b278c7ffd/ministack-1.5.35-py3-none-any.whl", hash = "sha256:6c8eec2b436c7f228d869d5c7cfe39f3c60dca846b630a716fdd021075d1441c", size = 2453579, upload-time = "2026-10-30T09:18:14.032Z" },
+    { url = "https://files.pythonhosted.org/packages/08/ab/17af33ba1568c30a1a339c56f04a070afa1603436675a02ff967129a4149/ministack-1.6.2-py3-none-any.whl", hash = "sha256:14e488f17e9e9e9147abade3f11e44cde984daee637ee067d8572028aafa5377", size = 2860134, upload-time = "2026-12-15T14:35:56.241Z" },
 ]
 
 [[package]]

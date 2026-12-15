@@ -14,7 +14,14 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from dynamoxy._utils import seconds
-from dynamoxy.errors import ResourceNotFoundError, unprocessed_items_error
+from dynamoxy.errors import (
+    ResourceInUseError,
+    ResourceNotFoundError,
+    ValidationError,
+    _copy_service_fields,
+    unprocessed_items_error,
+    validation_error,
+)
 from dynamoxy.expressions import Condition, ExpressionBuilder, UpdateAction, as_condition
 from dynamoxy.query import Query, Scan
 from dynamoxy.results import Backup, ContinuousBackups, TableDescription, TimeToLive
@@ -299,6 +306,10 @@ def _fields(definition: IndexDefinition) -> dict[str, Any]:
 
 def _identity(item: dict[str, Any]) -> dict[str, Any]:
     return item
+
+
+# How many times delete_table() waits for a change in progress before it gives up.
+_DELETE_ROUNDS = 5
 
 
 class Table:
@@ -714,17 +725,36 @@ class Table:
     async def delete_table(self, *, wait: bool = True, missing_ok: bool = False) -> None:
         """Deletes the table.
 
+        DynamoDB refuses to delete a table while it is being created or updated, or while one of its
+        indexes is being created or deleted (a backfill takes minutes): then it waits until the
+        table and its indexes are active and deletes it, also with ``wait=False`` (which only skips
+        waiting for the deletion itself).
+
         Raises:
             ResourceNotFoundError: The table does not exist (unless ``missing_ok``).
+            ResourceInUseError: DynamoDB still refused it after the table was active several times.
+            TransportError: The change in progress did not finish within the waiter's 300 seconds.
         """
-        try:
-            await self.client.call(
-                "delete_table", "DeleteTable", table=self.physical_name, table_name=self.physical_name
-            )
-        except ResourceNotFoundError:
-            if not missing_ok:
-                raise
-            return
+        for attempt in range(_DELETE_ROUNDS):
+            try:
+                await self.client.call(
+                    "delete_table", "DeleteTable", table=self.physical_name, table_name=self.physical_name
+                )
+                break
+            except ResourceNotFoundError:
+                if not missing_ok:
+                    raise
+                return
+            except ResourceInUseError:
+                if attempt == _DELETE_ROUNDS - 1:  # active each time, and still refused
+                    raise
+                try:
+                    description = await self.describe()
+                except ResourceNotFoundError:
+                    return  # deleted meanwhile
+                if description.status == "DELETING":  # by another caller
+                    break
+                await self.wait_until_active()
         if wait:
             await self.wait_until_deleted()
 
@@ -832,7 +862,8 @@ class Table:
         """Enables Time to Live on ``attribute`` (epoch seconds); a no-op when already enabled on it.
 
         Raises:
-            ValidationError: TTL is enabled on another attribute.
+            ValidationError: TTL is enabled on another attribute, or was changed less than an hour
+                ago (DynamoDB allows one change of a table's TTL an hour).
         """
         current = await self.time_to_live()
         if current.enabled:
@@ -844,29 +875,41 @@ class Table:
             raise validation_error(
                 f"TTL of {self.physical_name} is enabled on {enabled!r}; disable it before using {attribute!r}"
             )
-        status, name = await self.client.call(
-            "update_time_to_live",
-            "UpdateTimeToLive",
-            table=self.physical_name,
-            table_name=self.physical_name,
-            enabled=True,
-            attribute_name=attribute,
-        )
-        return TimeToLive(status=status, attribute=name)
+        return await self._update_time_to_live(True, attribute)
 
     async def disable_time_to_live(self) -> TimeToLive:
-        """Disables Time to Live (a no-op when disabled)."""
+        """Disables Time to Live (a no-op when disabled).
+
+        Raises:
+            ValidationError: TTL was changed less than an hour ago (DynamoDB allows one change of a
+                table's TTL an hour).
+        """
         current = await self.time_to_live()
         if not current.enabled or current.attribute is None:
             return current
-        status, name = await self.client.call(
-            "update_time_to_live",
-            "UpdateTimeToLive",
-            table=self.physical_name,
-            table_name=self.physical_name,
-            enabled=False,
-            attribute_name=current.attribute,
-        )
+        return await self._update_time_to_live(False, current.attribute)
+
+    async def _update_time_to_live(self, enabled: bool, attribute: str) -> TimeToLive:
+        try:
+            status, name = await self.client.call(
+                "update_time_to_live",
+                "UpdateTimeToLive",
+                table=self.physical_name,
+                table_name=self.physical_name,
+                enabled=enabled,
+                attribute_name=attribute,
+            )
+        except ValidationError as error:
+            if "modified multiple times within a fixed interval" not in str(error):
+                raise
+            action = "enable" if enabled else "disable"
+            refused = validation_error(
+                f"cannot {action} TTL of {self.physical_name}: its TTL was changed less than an hour ago, and "
+                "DynamoDB allows one change of a table's TTL an hour; try again later "
+                f"(DynamoDB: {_service_message(error)})"
+            )
+            _copy_service_fields(refused, error)
+            raise refused from error
         return TimeToLive(status=status, attribute=name)
 
     async def _arn(self) -> str:
@@ -971,7 +1014,14 @@ class Table:
         """Restores this table into a new table ``target`` (a logical name).
 
         The table is restored as it was at ``at`` (default: the latest restorable time). Needs
-        point-in-time recovery.
+        point-in-time recovery. The latest restorable time is typically five minutes before the
+        current time (``continuous_backups().latest_restorable``), so the writes of the last
+        minutes are not restored, and ``at`` must lie between the earliest and the latest
+        restorable time.
+
+        Raises:
+            BackupError: Point-in-time recovery is not enabled, ``at`` is outside the restorable
+                window (``InvalidRestoreTimeException``), or the target exists.
         """
         target_name = self.client.table_name(target)
         output = await self.client.call(
@@ -986,3 +1036,8 @@ class Table:
         if not wait:
             return TableDescription.from_core(output)
         return await Table(self.client, target).wait_until_active()
+
+
+def _service_message(error: BaseException) -> str:
+    """The service's message in a dynamoxy error (``"DynamoDB: <code>: <message>"`` and the like)."""
+    return getattr(error, "message", None) or str(error)
