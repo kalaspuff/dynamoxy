@@ -28,6 +28,7 @@ class Order(dynamoxy.Model, table="app", entity="Order"):
     sk: Attr[str] = sort_key(template="ORDER#{order_id}")
     customer_id: Attr[str]
     order_id: Attr[str]
+    counted_at: Attr[datetime | None] = field(default=None)  # set by the stream handler
 
 
 def stream_event(table: str, item: dict[str, Any]) -> dict[str, Any]:  # as Lambda gets it
@@ -100,7 +101,9 @@ Enable a stream with `await client.table("shop").update_settings(stream="NEW_AND
 Create the client once per execution environment (at module level), and report the record that
 failed as a [partial batch response](https://docs.aws.amazon.com/lambda/latest/dg/services-ddb-batchfailurereporting.html)
 (`ReportBatchItemFailures` on the event source mapping): Lambda retries the batch from that
-record, so the changes before it are not processed again.
+record, so the changes before it are not processed again. It also delivers a record more than
+once at times, so an effect that must happen once, such as a counter, is written in a
+transaction with a marker that refuses the second time:
 
 ```python
 import asyncio
@@ -117,14 +120,22 @@ async def handle(event):
         for change in streams.changes(event, Order, client=client):
             current = change.sequence_number
             if change.event_name == "INSERT" and change.new is not None:
-                await client.model(Customer).update(
-                    {"customer_id": change.new.customer_id}, Customer.orders.add(1)
-                )
+                await count(change.new)
     except dynamoxy.StreamRecordError as error:      # a record that does not decode
         return {"batchItemFailures": [{"itemIdentifier": error.sequence_number}]}
     except dynamoxy.DynamoxyError:                   # a write of the handler failed
         return {"batchItemFailures": [{"itemIdentifier": current}]}
     return {"batchItemFailures": []}
+
+
+async def count(order: Order) -> None:
+    try:
+        async with client.transaction() as tx:
+            tx.update(order, Order.counted_at.set(datetime.now(UTC)), condition=Order.counted_at.not_exists())
+            tx.update({"customer_id": order.customer_id}, Customer.orders.add(1), model=Customer)
+    except dynamoxy.TransactionCanceledError as error:
+        if not any(reason.failed and reason.step == 0 for reason in error.cancellation_reasons):
+            raise  # another failure: the marker's own means the order was counted already
 
 
 def handler(event, context):
@@ -134,15 +145,15 @@ def handler(event, context):
 <!-- example: setup
 await client.ensure_tables(Customer, Order)  # what AWS invokes the handler with:
 await Customer.create(client, customer_id="c1")
-assert await handle(stream_event(client.table_name("app"), Order(customer_id="c1", order_id="o1").to_item())) == {
-    "batchItemFailures": []
-}
+placed = stream_event(client.table_name("app"), (await Order.create(client, customer_id="c1", order_id="o1")).to_item())
+assert await handle(placed) == {"batchItemFailures": []}
+assert await handle(placed) == {"batchItemFailures": []}  # delivered again: counted once
 assert (await client.model(Customer).get_or_raise(customer_id="c1")).orders == 1
 -->
 
 [examples/stream_handler.py](../../examples/stream_handler.py) runs such a handler on records
-built from the in-memory DynamoDB. Lambda delivers a record at least once: make effects that must
-happen once idempotent ([Application patterns](patterns.md), idempotent consumers).
+built from the in-memory DynamoDB. Other ways to make effects idempotent are in
+[Application patterns](patterns.md) (idempotent consumers).
 
 With `client=`:
 

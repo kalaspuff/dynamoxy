@@ -235,12 +235,31 @@ as a dropped connection does: use it to test how your code handles
 `refuse_connection=True` fails the call before anything is sent, as a refused connection does:
 nothing is applied, and every write, increments too, is sent again.
 
+Faults belong to the store: every client that shares it (`memory_client(store=client.store)`)
+meets them, so a second client to check the results with does too, until the faults are used up
+or `client.store.clear_faults()` drops them. Faults are used in the order they were injected: a
+lost response followed by throttling of every retry leaves the outcome of a transaction, a
+delete or a dict-level write unknown (`WriteOutcomeUnknownError`), as when DynamoDB stays
+unreachable after a dropped connection:
+
+```python
+testing.inject_fault(client, operation="DeleteItem", lose_response=True)  # applied, response lost
+testing.inject_fault(client, operation="DeleteItem", error="throttling", times=3)  # the retries
+```
+
+Model `create()`, `save()` and `update()` (and `increment()`) store a write id, so the same faults
+make them find their earlier attempt applied and succeed, which tests that path instead; models
+declared with `write_ids=False` raise `WriteOutcomeUnknownError` too.
+
+Concurrent calls (`asyncio.gather(...)`) interleave on the memory backend as they do on
+DynamoDB, so races between requests can be tested; `latency=` widens their window.
+
 ## Time to Live
 
-`testing.purge_expired(client, at=datetime)` deletes items whose TTL is at or before `at` (now by
-default), as DynamoDB's background process would. Like DynamoDB, it leaves items whose TTL is
-more than five years in the past, such as `0` or a date decades ago: they are never considered
-for expiry.
+`testing.purge_expired(client, at=datetime)` (synchronous, returns how many it deleted) deletes
+items whose TTL is at or before `at` (now by default), as DynamoDB's background process would.
+Like DynamoDB, it leaves items whose TTL is more than five years in the past, such as `0` or a
+date decades ago: they are never considered for expiry.
 
 ## Events
 
