@@ -3,6 +3,59 @@
 `TransactWriteItems` applies up to 100 writes and checks atomically: all of them or none. dynamoxy
 wraps it so that model writes inside a transaction behave exactly like repository writes.
 
+<!-- example: setup
+from decimal import Decimal
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+
+
+class Customer(dynamoxy.Model, table="customers"):
+    customer_id: Attr[str] = partition_key()
+    name: Attr[str]
+    version: Attr[str] = dynamoxy.version()
+
+
+class Order(dynamoxy.Model, table="orders"):
+    customer_id: Attr[str] = partition_key()
+    order_id: Attr[str] = sort_key()
+    total: Attr[Decimal]
+
+
+class Account(dynamoxy.Model, table="accounts"):
+    account_id: Attr[str] = partition_key()
+    balance: Attr[Decimal]
+
+
+class Inventory(dynamoxy.Model, table="inventory"):
+    sku: Attr[str] = partition_key()
+    stock: Attr[int]
+
+
+class Cart(dynamoxy.Model, table="carts"):
+    cart_id: Attr[str] = partition_key()
+
+
+class Coupon(dynamoxy.Model, table="coupons"):
+    code: Attr[str] = partition_key()
+    redeemed: Attr[bool] = field(default=False)
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+
+
+client = dynamoxy.testing.memory_client(tables=(Customer, Order, Account, Inventory, Cart, Coupon, User))
+customer = await Customer.create(client, customer_id="c1", name="Ada")
+customer.name = "Ada Lovelace"
+account = await Account.create(client, account_id="a1", balance=Decimal(100))
+await Inventory.create(client, sku="sku-1", stock=3)
+cart = await Cart.create(client, cart_id="cart-1")
+code = "WELCOME"
+await Coupon.create(client, code=code)
+order = Order(customer_id="c1", order_id="o1", total=Decimal(40))
+-->
+
 ```python
 async with client.transaction() as tx:
     tx.create(order)                                   # fails the transaction if the key exists
@@ -101,8 +154,12 @@ as creating an item keyed by the operation id in the same transaction (see
 
 ## Transactional reads
 
+<!-- example: setup
+await User.create(client, user_id="u1")
+-->
+
 ```python
-user, order, missing = await client.transact_get(
+user, stored_order, missing = await client.transact_get(
     dynamoxy.Get(User, "u1"),
     dynamoxy.Get(Order, customer_id="c1", order_id="o1"),
     dynamoxy.Get(Order, customer_id="c1", order_id="nope"),

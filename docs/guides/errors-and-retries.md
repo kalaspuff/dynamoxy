@@ -253,6 +253,7 @@ class Event(dynamoxy.Model, table="events"):
 
 events = client.model(Event)  # its table is missing
 items = [Event(stream="s1", seq=seq) for seq in range(30)]
+left: list[Any] = []
 -->
 
 ```python
