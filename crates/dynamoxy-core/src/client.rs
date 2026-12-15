@@ -725,6 +725,25 @@ impl Client {
         }
     }
 
+    /// Emits `request.gave_up` for a call that `total_timeout` ended after `attempts` attempts.
+    fn gave_up_at_deadline(&self, operation: Operation, table: &str, attempts: u32, error: &Error) {
+        let total_timeout = self.inner.config.retry.total_timeout.unwrap_or_default();
+        self.emit(EventKind::RequestGaveUp, || {
+            Event::new(
+                EventKind::RequestGaveUp,
+                format!(
+                    "{} failed after {attempts} attempts, the next would start past total_timeout ({total_timeout} \
+                     seconds): {error}",
+                    operation.as_str()
+                ),
+            )
+            .field("operation", operation.as_str())
+            .field("table", table)
+            .field("attempts", attempts)
+            .field("reason", "total_timeout")
+        });
+    }
+
     /// Runs `attempt` with retries, timeouts, events and metrics; `safety` says what to do after
     /// an attempt that may have been applied.
     async fn run<T, F, Fut>(&self, operation: Operation, table: Option<&str>, safety: Safety<T>, attempt: F) -> Call<T>
@@ -765,16 +784,24 @@ impl Client {
         // last attempt of the call.
         let mut uncertain: Option<(String, u32)> = None;
         let deadline = self.deadline(started);
+        // The error of the attempt before the backoff that just ended.
+        let mut previous: Option<Error> = None;
         let total_timeout = config.retry.total_timeout.unwrap_or_default();
         let result = loop {
             // Calls in progress finish their retries after `close()`; new calls are refused.
             if attempts == 0 && !safety.lookup && self.is_closed() {
                 break Err(Error::Shutdown);
             }
-            // The time left before the deadline caps the attempt's timeout. None is left only
-            // before a managed batch's later requests: they are not sent.
+            // The time left before the deadline caps the attempt's timeout. None is left before
+            // a managed batch's later requests, which are not sent, and after a backoff that
+            // ended late (a loaded machine): the call ends with the last attempt's error.
             let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            let last = previous.take();
             if left == Some(Duration::ZERO) {
+                if let Some(error) = last {
+                    self.gave_up_at_deadline(operation, table, attempts, &error);
+                    break Err(error);
+                }
                 break Err(Error::Transport {
                     operation: operation.as_str(),
                     message: format!("not sent: total_timeout of {total_timeout} seconds passed"),
@@ -858,20 +885,7 @@ impl Client {
             if let Some(deadline) = deadline
                 && Instant::now().checked_add(delay).is_none_or(|start| start >= deadline)
             {
-                self.emit(EventKind::RequestGaveUp, || {
-                    Event::new(
-                        EventKind::RequestGaveUp,
-                        format!(
-                            "{} failed after {attempts} attempts, the next would start past total_timeout \
-                             ({total_timeout} seconds): {error}",
-                            operation.as_str()
-                        ),
-                    )
-                    .field("operation", operation.as_str())
-                    .field("table", table)
-                    .field("attempts", attempts)
-                    .field("reason", "total_timeout")
-                });
+                self.gave_up_at_deadline(operation, table, attempts, &error);
                 break Err(error);
             }
             self.emit(EventKind::RequestRetry, || {
@@ -882,6 +896,7 @@ impl Client {
                     .field("delay_ms", delay.as_millis())
             });
             tokio::time::sleep(delay).await;
+            previous = Some(error);
         };
         let result = match &uncertain {
             Some((earlier, _)) => settle(result, earlier.clone()).await,
