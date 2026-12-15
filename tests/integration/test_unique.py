@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from decimal import Decimal
 from typing import Any
 
@@ -189,6 +190,77 @@ async def test_reads_never_return_guard_items(client: dynamoxy.Client, users: dy
     assert await accounts.get(account_guard) is None
     assert not await accounts.exists(account_guard)
     assert await accounts.query(account_id=account_guard).count() == 0
+
+
+async def test_writes_refuse_keys_of_guard_items(client: dynamoxy.Client, users: dynamoxy.Repository[User]) -> None:
+    # A key value comes from a request, and guard items share the table: a write at a guard
+    # item's key would replace, change or delete it, and so free a unique value someone holds,
+    # or take one before its owner registers. Every write refuses such a key before any request.
+    await client.create_tables(Membership)
+    memberships = client.model(Membership)
+    bob = await users.create(make_user("bob", "bob@example.com"))
+    await memberships.create(Membership(org_id="o1", user_id="u1", email="bob@example.com"))
+    before = await guards(users) + await guards(memberships)
+    assert len(before) == 2
+    taken, free = "_unique#User#email#bob@example.com", "_unique#User#email#eve@example.com"
+    org_guard = (await guards(memberships))[0]
+    with dynamoxy.collect() as collected:
+        for key in (taken, free):
+            attempts: list[Any] = [
+                users.create(make_user(key, "mallory@example.com")),
+                users.put(make_user(key, "mallory@example.com")),
+                users.save(make_user(key, "mallory@example.com")),
+                users.delete(key),
+                users.delete(key, condition=User.name == "x"),
+                users.update(key, User.name.set("x")),
+                users.update(key, User.name.set("x"), upsert=True),
+                memberships.delete((org_guard, "_unique")),
+                memberships.update((org_guard, "_unique"), Membership.email.set("x@example.com")),
+                memberships.put(Membership(org_id=org_guard, user_id="_unique", email="x@example.com")),
+            ]
+            for attempt in attempts:
+                with pytest.raises(dynamoxy.ValidationError, match="must not start with '_unique#'") as caught:
+                    await attempt
+                assert key not in str(caught.value), "the message names the prefix, not the value"
+                assert [error.path for error in caught.value.errors] in (["user_id"], ["org_id"])
+            with pytest.raises(dynamoxy.ValidationError, match="guard items"):
+                async with client.transaction() as tx:
+                    tx.delete({"user_id": key}, model=User)
+            with pytest.raises(dynamoxy.ValidationError, match="guard items"):
+                async with client.transaction() as tx:
+                    tx.put(make_user(key, "mallory@example.com"))
+    assert collected.calls == 0
+    assert await guards(users) + await guards(memberships) == before
+    await users.delete(bob)
+    assert await guards(users) == []
+
+
+async def test_batches_of_other_models_refuse_keys_of_guard_items(client: dynamoxy.Client) -> None:
+    # Batches refuse models with unique attributes, but another model of the same table batches.
+    table = f"guarded-{uuid.uuid4().hex[:8]}"
+
+    class Member(Model, table=table, entity="Member"):
+        member_id: Attr[str] = partition_key()
+        email: Attr[str] = field(unique=True)
+
+    class Note(Model, table=table, entity="Note"):
+        member_id: Attr[str] = partition_key()
+        text: Attr[str] = ""
+
+    await client.create_tables(Member)
+    await client.model(Member).create(Member(member_id="m1", email="bob@example.com"))
+    notes = client.model(Note)
+    key = "_unique#Member#email#bob@example.com"
+    with dynamoxy.collect() as collected:
+        with pytest.raises(dynamoxy.ValidationError, match="guard items"):
+            await notes.batch_delete([key])
+        with pytest.raises(dynamoxy.ValidationError, match="guard items"):
+            await notes.batch_put([Note(member_id=key)])
+        with pytest.raises(dynamoxy.ValidationError, match="guard items"):
+            async with client.batch_writer() as batch:
+                await batch.delete({"member_id": key}, model=Note)
+    assert collected.calls == 0
+    assert await guards(client.model(Member)) == [key]
 
 
 async def test_optional_unique_values_can_be_removed_and_set_again(client: dynamoxy.Client) -> None:
