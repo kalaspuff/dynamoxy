@@ -1,0 +1,1 @@
+C pk = :p AND sk BETWEEN :lo AND :hi

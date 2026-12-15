@@ -1,0 +1,1 @@
+S DELETE FROM items.by_status WHERE pk = 'a' AND sk = 1

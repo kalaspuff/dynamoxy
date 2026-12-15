@@ -1,0 +1,1 @@
+S UPDATE "items" SET t = set_add(tags, <<'y'>>) WHERE pk = 'a' AND sk = 1

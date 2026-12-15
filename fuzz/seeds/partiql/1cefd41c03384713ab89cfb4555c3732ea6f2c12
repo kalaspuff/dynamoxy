@@ -1,0 +1,1 @@
+S SELECT * FROM "$P-pq" WHERE pk = 'a'

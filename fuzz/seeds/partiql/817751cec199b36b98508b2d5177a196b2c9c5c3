@@ -1,0 +1,7 @@
+M t
+S SELECT a FROM items WHERE pk = ? AND sk = ?
+? S user#1
+? N 1
+S SELECT n FROM "{table}" WHERE pk = ? AND sk = ?
+? S user#1
+? N 1

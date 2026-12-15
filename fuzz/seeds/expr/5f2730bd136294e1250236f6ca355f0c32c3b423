@@ -1,0 +1,1 @@
+C pk = :pk AND begins_with(sk, :p)

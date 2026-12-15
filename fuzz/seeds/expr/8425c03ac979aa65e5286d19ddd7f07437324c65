@@ -1,0 +1,1 @@
+F contains(tags, :a) AND contains(l, :x) AND contains(#s, :act)

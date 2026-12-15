@@ -1,0 +1,1 @@
+S SELECT name, sk FROM items."by_status" WHERE status = 'odd' AND name <> 'item 1'

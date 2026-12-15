@@ -1,0 +1,1 @@
+S SELECT secret, rank FROM items."by_rank" WHERE pk = 'p'

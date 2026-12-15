@@ -1,0 +1,1 @@
+F Validation failed in TransactStatements[0]: RETURNING clause is not supported in ExecuteTransaction.

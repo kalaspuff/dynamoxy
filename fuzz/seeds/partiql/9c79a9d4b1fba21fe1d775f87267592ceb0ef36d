@@ -1,0 +1,1 @@
+S SELECT * FROM items WHERE pk = 'b' OR pk = 'a' ORDER BY pk, sk DESC

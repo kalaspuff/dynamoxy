@@ -1,0 +1,3 @@
+M b
+S SELECT * FROM items.by_status WHERE status = 'open'
+S SELECT * FROM missing WHERE pk = 'a'

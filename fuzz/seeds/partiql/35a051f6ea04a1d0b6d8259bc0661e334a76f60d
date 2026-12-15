@@ -1,0 +1,1 @@
+S SELECT * FROM items."by_status" WHERE status = 'open' ORDER BY sk DESC

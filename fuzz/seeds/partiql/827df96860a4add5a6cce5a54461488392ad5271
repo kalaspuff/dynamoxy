@@ -1,0 +1,1 @@
+S INSERT INTO "$P-pq" VALUE {'pk': 'a', 'sk': '$sk'}

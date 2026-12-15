@@ -1,0 +1,1 @@
+S DELETE FROM items WHERE pk = 'p1' AND sk = 1

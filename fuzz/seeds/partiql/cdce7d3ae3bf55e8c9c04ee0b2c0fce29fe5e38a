@@ -1,0 +1,2 @@
+S UPDATE items SET visits = 1 SET name = ? WHERE pk = 'p1' AND sk = 1 RETURNING ALL NEW *
+? S user#1

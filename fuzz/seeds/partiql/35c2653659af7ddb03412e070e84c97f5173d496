@@ -1,0 +1,1 @@
+S SELECT secret FROM items."by_rank" WHERE secret = 'not projected'

@@ -26,12 +26,13 @@ python/dynamoxy/_core.pyi        Type stubs of the native module - keep in sync 
 python/dynamoxy/AGENT_GUIDE.md   Usage guide shipped in the wheel (`dynamoxy guide`)
 tests/unit|integration|e2e       pytest suites (integration runs on the memory backend AND MiniStack)
 tests/models.py                  Shared test models (plain, single-table, pydantic)
+fuzz/                            cargo-fuzz targets (expr, partiql, number), seeds and dictionaries; not a workspace member
 tests/typecheck/                 Typing suite: what pyright, mypy, pyrefly and ty infer and refuse (scripts/check_typing.py)
 examples/                        Runnable examples (executed by tests/integration/test_examples.py)
 docs/                            Guides, reference (configuration/errors checked, events generated), ADRs
 skills/dynamoxy/SKILL.md         Skill for agents of applications using dynamoxy (copy into a project)
 .claude/skills/                  Skills for agents developing dynamoxy (this repository)
-scripts/                         check_consistency.py, check_typing.py, doc_examples.py, doc_api_names.py, generate_reference.py, release.py, release_notes.py, smoke_test.py, benchmark.py,
+scripts/                         check_consistency.py, check_typing.py, doc_examples.py, doc_api_names.py, generate_reference.py, release.py, release_notes.py, smoke_test.py, benchmark.py, fuzz_seeds.py,
                                  probe_dynamodb.sh and probe_backends.py (DynamoDB's answers, docs/parity)
 .github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml
 ```
@@ -57,6 +58,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Regenerate generated reference docs | `uv run python scripts/generate_reference.py` |
 | Release wheels for all Linux targets | `make wheels` |
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
+| Fuzz the expression, PartiQL and number parsers (nightly, cargo-fuzz) | `make fuzz` (`FUZZ_TARGETS=expr FUZZ_SECONDS=600`) |
 | Measure the README's performance numbers | `uv run --with aiobotocore python scripts/benchmark.py` |
 | Lint GitHub workflows | `uvx --from actionlint-py actionlint` (part of `make lint`) |
 
@@ -154,6 +156,10 @@ protocol issue), fix, keep the test.
 * `DYNAMOXY_TEST_EVENT_LOOP=uvloop uv run pytest ...` runs every async test on uvloop's event loop
   (CI does for `tests/unit/test_runtime.py` and `tests/integration` on Linux, Python 3.15);
   `tests/unit/test_runtime.py` also runs its loop scenarios on both loops by itself.
+* Input dynamoxy parses but does not control (expressions, PartiQL, numbers, cursors) is fuzzed:
+  `make fuzz` (nightly and cargo-fuzz, `fuzz/`), weekly in `.github/workflows/fuzz.yml`, and
+  `tests/unit/test_untrusted_input.py` with hypothesis. A crash becomes a regular unit test;
+  CONTRIBUTING.md (Fuzzing) has the details.
 * Examples are tests: if you change the API, update `examples/`.
 * Never pipe test output through `head`/`tail` without `set -o pipefail`.
 

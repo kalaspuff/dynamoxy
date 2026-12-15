@@ -1,0 +1,1 @@
+F secret = :s OR attribute_not_exists(secret)

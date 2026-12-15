@@ -1,0 +1,3 @@
+M t
+S UPDATE items SET visits = 2 WHERE pk = 'nope' AND sk = 1
+S UPDATE items SET visits = 2 WHERE pk = 'p1'

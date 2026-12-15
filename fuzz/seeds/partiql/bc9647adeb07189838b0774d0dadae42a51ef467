@@ -1,0 +1,3 @@
+M t
+S UPDATE items SET v = 1 WHERE pk = 'a' AND pk = 'a' AND sk = 1
+S UPDATE items SET v = 1 WHERE pk = 'a' AND pk = 'b' AND sk = 1
