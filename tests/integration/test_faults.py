@@ -7,6 +7,7 @@ emulator.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections.abc import AsyncIterator
 
 import pytest
@@ -612,3 +613,40 @@ async def test_a_lost_last_attempt_of_create_tables_is_settled() -> None:
         testing.inject_fault(client, operation="CreateTable", lose_response=True)
         assert await client.create_tables(User) == [client.table_name("users")]
         assert client.metrics().operations["CreateTable"].attempts == 1
+
+
+@pytest.mark.parametrize("found", ["gone", "deleting", "refused"])
+async def test_a_table_refused_deletion_is_described_before_it_is_tried_again(
+    found: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with testing.memory_client() as client:
+        table = client.table("doomed")
+        await table.create(partition_key=("pk", "S"))
+        deletes: list[str] = []
+
+        async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            if request.operation == "DeleteTable":
+                deletes.append(request.operation)
+            return await call_next(request)
+
+        client.use(record)
+        describe = dynamoxy.table.Table.describe
+
+        async def described(self: dynamoxy.table.Table) -> dynamoxy.TableDescription:
+            if found == "gone":  # deleted by someone else meanwhile
+                raise dynamoxy.ResourceNotFoundError("Requested resource not found")
+            description = await describe(self)
+            return dataclasses.replace(description, status="DELETING") if found == "deleting" else description
+
+        monkeypatch.setattr(dynamoxy.table.Table, "describe", described)
+        refusals = 5 if found == "refused" else 1
+        testing.inject_fault(client, operation="DeleteTable", error="ResourceInUseException", times=refusals)
+        if found == "refused":  # active after each wait, and still refused: it gives up after five
+            with pytest.raises(dynamoxy.ResourceInUseError):
+                await table.delete_table(wait=False)
+            assert len(deletes) == 5
+            monkeypatch.setattr(dynamoxy.table.Table, "describe", describe)
+            assert await table.exists()
+        else:  # nothing more to do: no second DeleteTable
+            await table.delete_table(wait=False)
+            assert deletes == ["DeleteTable"]
