@@ -496,7 +496,7 @@ def _reduce_error(error: BaseException) -> tuple[Any, ...]:
                 state = {name: _picklable(value) for name, value in state.items()}
         finally:
             checking.discard(id(error))
-    return (copyreg.__newobj__, (type(error), *error.args), state)  # pyrefly: ignore[missing-attribute]
+    return (copyreg.__newobj__, (type(error), *error.args), state)  # pyrefly: ignore[missing-attribute]  # ty: ignore[missing-attribute]
 
 
 # The errors whose pickle this thread is checking (pickles run in several threads: a
@@ -507,7 +507,7 @@ _checking = threading.local()
 def _blank[E: BaseException](error: E, args: tuple[Any, ...]) -> E:
     # A new instance of the error's class, created without calling its constructor, like unpickling.
     cls = type(error)
-    return cast("E", cls.__new__(cls, *args))
+    return cast("E", cls.__new__(cls, *args))  # ty: ignore[redundant-cast]
 
 
 def _copy_error[E: BaseException](error: E) -> E:

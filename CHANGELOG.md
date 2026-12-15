@@ -8,6 +8,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Added
+
+- dynamoxy is tested with ty (Astral's type checker, from 1.4) as well as pyright, mypy and
+  pyrefly: the typing suite (`scripts/check_typing.py`) and the examples run under all four in
+  CI, and ty checks the library's sources too. ty infers the same types for the public API as the
+  others, with no known gaps; note that it ignores `# type: ignore[code]` comments with other
+  checkers' codes ([getting started](docs/guides/getting-started.md#type-checkers)).
+
 ## [0.8.1] - 2026-12-05
 
 ### Added

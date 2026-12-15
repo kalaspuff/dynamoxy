@@ -1297,7 +1297,7 @@ class ModelSchema:
     def render_derived(self, values: Mapping[str, Any]) -> dict[str, Any]:
         """Values of derived (templated) fields for ``values``."""
         codecs = self.codecs
-        return {spec.name: spec.template.render(values, codecs) for spec in self._derived}  # type: ignore[union-attr]
+        return {spec.name: spec.template.render(values, codecs) for spec in self._derived}  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     def encode(self, instance: Any, *, include_type: bool = True) -> dict[str, Any]:
         """The stored form of an instance (``None`` values and empty sets are left out).
@@ -2000,7 +2000,7 @@ class _KnownValues(dict[str, Any]):
         self._unknown = frozenset(fields) - self.keys()
 
     @override
-    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         if key in self._unknown:
             raise KeyError(key)
         return super().get(key, default)
@@ -2012,7 +2012,7 @@ class _KnownValues(dict[str, Any]):
         return super().__contains__(key)
 
 
-def schema_of(model: type) -> ModelSchema:
+def schema_of(model: type[Any]) -> ModelSchema:
     """The schema of a model class (built on first use, then cached).
 
     Raises:

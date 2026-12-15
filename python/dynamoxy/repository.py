@@ -142,7 +142,7 @@ def new_write_id() -> str:
     return os.urandom(8).hex()
 
 
-def _model_of_class(cls: type) -> type | None:
+def _model_of_class(cls: type) -> type[Any] | None:
     """The model of a repository class, inherited too.
 
     It is the class's ``model``, or ``Model`` of a ``Repository[Model]`` base (also of a generic
@@ -1406,7 +1406,7 @@ class Repository[M]:
             [
                 spec
                 for spec in schema._derived
-                if spec.role is None and set(spec.template.fields) & changed  # type: ignore[union-attr]
+                if spec.role is None and set(spec.template.fields) & changed  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
             ]
             if schema._derived
             else []
@@ -1418,7 +1418,7 @@ class Repository[M]:
             needs_read = needs_read or any(
                 name not in assigned
                 for spec in derived_specs
-                for name in spec.template.fields  # pyrefly: ignore[missing-attribute]
+                for name in spec.template.fields  # pyrefly: ignore[missing-attribute]  # ty: ignore[missing-union-attribute]
             )
         if needs_read:
             stored_old = await self._get_raw(key)
@@ -1430,7 +1430,7 @@ class Repository[M]:
             known: dict[str, Any] = {}
             # Changed by arithmetic, functions or in nested paths (the version is set: assigned).
             computed = changed - assigned.keys()
-            if any(computed.intersection(spec.template.fields) for spec in derived_specs):  # type: ignore[union-attr]
+            if any(computed.intersection(spec.template.fields) for spec in derived_specs):  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
                 # The new values of such fields are what the update makes of the item as last read,
                 # evaluated like DynamoDB does (exact for versioned models, whose version is checked).
                 if stored_old is not None:
@@ -1460,7 +1460,7 @@ class Repository[M]:
                 # attributes behind. A version that is checked already guarantees it.
                 rendered_from = {}
                 for spec in derived_specs:
-                    for name in spec.template.fields:  # type: ignore[union-attr]
+                    for name in spec.template.fields:  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
                         if name not in assigned:
                             attribute = schema.fields[name].attribute
                             rendered_from[attribute] = stored_old.get(attribute, MISSING)
@@ -2506,9 +2506,9 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
     typed = type_attribute is not None and entity is not None
     if template is not None and template.prefix and not typed:
         if template.is_constant:
-            options["where_checks"] = (_value_check(sort.attribute, template.template),)  # type: ignore[union-attr]
+            options["where_checks"] = (_value_check(sort.attribute, template.template),)  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
         else:
-            options["where_checks"] = (_prefix_check(sort.attribute, template.prefix),)  # type: ignore[union-attr]
+            options["where_checks"] = (_prefix_check(sort.attribute, template.prefix),)  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     elif prefix is not None and sort is not None and table_sort is not None and sort.attribute == table_sort.attribute:
         # where() replaces the condition on the prefix: the items are checked on the client.
         options["where_checks"] = (_prefix_check(sort.attribute, prefix),)

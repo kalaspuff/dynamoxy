@@ -32,7 +32,7 @@ from dynamoxy.client import Client, RetryPolicy
 from dynamoxy.errors import ResourceInUseError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Generator, Iterable
 
     from dynamoxy.events import Event
 
@@ -182,7 +182,7 @@ def purge_expired(target: Client | MemoryStore, at: datetime | float | None = No
 
 
 @contextlib.contextmanager
-def capture_events(client: Client, pattern: str = "*") -> Iterator[list[Event]]:
+def capture_events(client: Client, pattern: str = "*") -> Generator[list[Event]]:
     """Collects the events matching ``pattern`` emitted inside the block.
 
     Example::

@@ -20,7 +20,7 @@ from dynamoxy.results import CallStats, ConsumedCapacity, MetricsSnapshot, Opera
 from dynamoxy.telemetry import Collector, Telemetry, TelemetryRecorder, active_collectors, collect
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
     from datetime import timedelta
     from types import TracebackType
 
@@ -1040,7 +1040,7 @@ class Client:
             self._core_client.reset_metrics()
 
     @contextlib.contextmanager
-    def collect(self) -> Iterator[Collector]:
+    def collect(self) -> Generator[Collector]:
         """Collects every operation made in the block (see :func:`dynamoxy.collect`)."""
         with collect() as collector:
             yield collector

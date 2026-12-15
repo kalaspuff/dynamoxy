@@ -97,6 +97,12 @@ point it at an emulator with `dynamoxy.Client(endpoint_url="http://localhost:456
 
 ## 3. Modeling
 
+dynamoxy is tested with pyright (Pylance), mypy, pyrefly and ty (from 1.4): all four infer the
+same types for models, repositories, queries, transactions and streams, and refuse the same
+mistakes, so run the application's checker over code that uses dynamoxy. ty 1.4 has no known gaps
+there, but it ignores `# type: ignore[code]` with other checkers' codes (mypy's `arg-type`): use a
+bare `# type: ignore` or `# ty: ignore[<rule>]` where ty must be silenced too.
+
 ### Fields
 
 A model is a class with `table=`; fields are annotated `Attr[T]`. The annotation decides how

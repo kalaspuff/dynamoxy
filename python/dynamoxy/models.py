@@ -121,7 +121,7 @@ _STATE = "__dynamoxy_state__"
 
 def _mark[F: Callable[..., Any]](function: F, mark: str) -> F:
     marks = getattr(function, "__dynamoxy_hooks__", ())
-    function.__dynamoxy_hooks__ = (*marks, mark)  # type: ignore[attr-defined]
+    function.__dynamoxy_hooks__ = (*marks, mark)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     return function
 
 
