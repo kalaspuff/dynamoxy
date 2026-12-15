@@ -1934,7 +1934,8 @@ def _compile_decoder(
     lines = ["def values_of(item):", "    values = template.copy()", "    try:"]
     for position, spec in enumerate(fields):
         decode, unchanged = _decoding(spec.codec)
-        name, attribute = repr(spec.name), repr(spec.attribute)
+        # str's own repr: a str subclass's __repr__ never reaches the source.
+        name, attribute = str.__repr__(spec.name), str.__repr__(spec.attribute)
         lines.append(f"        if {attribute} in item:")
         if decode is None:
             lines.append(f"            values[{name}] = item[{attribute}]")
@@ -2104,9 +2105,13 @@ def make_field(
         _check_version_codec(codec, where)
     if auto in _SET_ON_WRITES or template is not None:
         codec = _optional(codec)
+    attribute = options.get("attribute_name") or name
+    if not isinstance(attribute, str):
+        raise TypeError(f"{where}: attribute_name must be a str, got {type(attribute).__name__}")
     return FieldSpec(
         name=name,
-        attribute=options.get("attribute_name") or name,
+        # The plain text of a str subclass: the generated decoder writes names into its source.
+        attribute=str.__str__(attribute),
         codec=codec,
         annotation=annotation,
         default=options.get("default", MISSING),
