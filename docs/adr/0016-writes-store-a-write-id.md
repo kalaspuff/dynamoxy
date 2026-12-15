@@ -1,6 +1,6 @@
 # 0016: Model writes store a write id, so a retry recognises its own earlier attempt
 
-Status: Accepted
+Status: Accepted, amended by [0035](0035-model-transactions-settle-by-write-id.md)
 
 ## Context
 

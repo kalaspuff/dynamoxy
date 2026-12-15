@@ -133,13 +133,17 @@ def new_version(seed: str | None = None) -> str:
     return hashlib.sha256(seed.encode()).hexdigest()[:16]
 
 
-def new_write_id() -> str:
-    """A random id for one write (64 bits as hex text), stored in the item's ``_wid``.
+def new_write_id(seed: str | None = None) -> str:
+    """An id for one write (64 bits as hex text), stored in the item's ``_wid``.
 
     From the operating system's random source: ids of different processes never follow one
-    seeded sequence (an application may seed ``random``).
+    seeded sequence (an application may seed ``random``). Unless a ``seed`` derives it: the
+    operations of a transaction derive theirs from its client request token, so that the
+    transaction planned again with an idempotency token sends the same request (ADR 0035).
     """
-    return os.urandom(8).hex()
+    if seed is None:
+        return os.urandom(8).hex()
+    return hashlib.sha256(f"wid#{seed}".encode()).hexdigest()[:16]
 
 
 def _model_of_class(cls: type) -> type[Any] | None:
@@ -218,6 +222,10 @@ class _WritePlan:
         self.checks_absence_only = False
         # The id this write stores in the item (None: the model stores none, or a delete).
         self.write_id = write_id
+        # A delete of a unique model's item and its guards (a transaction) whose only conditions
+        # are that the item still holds the unique values it read: when its outcome is unknown,
+        # an item that is gone settles it (ADR 0035).
+        self.settles_when_gone = False
         # Whether the instance was loaded (a save of one without a version expects no version).
         self.loaded = loaded
         # The stored values (attribute -> value, MISSING: no attribute) that the update rendered
@@ -303,6 +311,13 @@ class _WritePlan:
             )
         except TransactionCanceledError as error:
             raise repository._cancellation(self, error) from error
+        except WriteOutcomeUnknownError as error:
+            # The item and its guards are written together: the item holding this write's id
+            # proves that the guard items were written (or deleted) too.
+            attributes = await self._settle(error, "TransactWriteItems")
+            if attributes is not None:  # an update: the item as the consistent read found it
+                await self.finalize(attributes)
+                return attributes
         if self.mode != "update":
             await self.finalize(None)
         return None
@@ -313,12 +328,14 @@ class _WritePlan:
         An attempt that may have been applied was followed by no answer that settled it (see
         ``WriteOutcomeUnknownError``). The item DynamoDB returned to the next attempt, or a
         consistent read when it returned none, holds this write's id only if the write was applied
-        (ids are random): then the write succeeded, and an update returns that item. Otherwise
-        ``error`` is raised with the item as stored now (another writer may have written after
-        this write, or the write may still be in flight).
+        (ids are random): then the write succeeded, and an update returns that item. A write that
+        runs as a transaction with guard items settles the same way, by its item (ADR 0035). A
+        delete of a unique model's item (``settles_when_gone``) succeeded when the item is gone.
+        Otherwise ``error`` is raised with the item as stored now (another writer may have written
+        after this write, or the write may still be in flight).
         """
         repository = self.repository
-        if self.write_id is None:
+        if self.write_id is None and not self.settles_when_gone:
             raise error
         item = error.item
         if item is None:
@@ -326,13 +343,20 @@ class _WritePlan:
                 item = await repository._get_raw(self.key, consistent=True)
             except DynamoxyError:
                 raise error from None  # the write's outcome is what matters; the read changes nothing
-        if item is None or item.get(WRITE_ID_ATTRIBUTE) != self.write_id:
+        if self.write_id is None:
+            applied = item is None  # settles_when_gone
+        else:
+            applied = item is not None and item.get(WRITE_ID_ATTRIBUTE) == self.write_id
+        if not applied:
             error.item = item
             raise error
+        model = repository.model_class.__name__
         repository.client.events.emit(
             EventKind.REQUEST_OUTCOME_SETTLED,
-            f"{operation} of {repository.model_class.__name__} was applied by an earlier attempt",
-            {"operation": operation, "table": repository.table_name, "model": repository.model_class.__name__},
+            f"{operation} of {model} was applied by an earlier attempt"
+            if self.write_id is not None
+            else f"{operation} of {model} settled: the item and its guards are deleted",
+            {"operation": operation, "table": repository.table_name, "model": model},
         )
         return item if self.mode == "update" else None
 
@@ -958,12 +982,19 @@ class Repository[M]:
     # Transactions (`client.transaction()`) execute the plans of several writes together.
 
     def _prepare(
-        self, instance: M, mode: str, *, standalone: bool = False, version_seed: str | None = None
+        self,
+        instance: M,
+        mode: str,
+        *,
+        standalone: bool = False,
+        version_seed: str | None = None,
+        write_seed: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
         """Validates and computes the stored item. Returns (item, changes to apply, expected version).
 
         Except for creates, the item keeps the attributes of the loaded item that no field declares.
-        A ``standalone`` write (not part of a transaction or batch) stores a new write id.
+        A ``standalone`` write (not part of a transaction or batch) stores a new write id; one of a
+        transaction stores the id its ``write_seed`` derives.
         """
         schema = self.schema
         if self._own(instance) is None:
@@ -1004,8 +1035,9 @@ class Repository[M]:
                         if fields[name].template is not None
                     )
                 item = self._with_undeclared(stored, item)
-        if standalone and schema.write_ids:  # replaces the id of the write that stored the loaded item
-            item[WRITE_ID_ATTRIBUTE] = new_write_id()
+        if (standalone or write_seed is not None) and schema.write_ids:
+            # Replaces the id of the write that stored the loaded item.
+            item[WRITE_ID_ATTRIBUTE] = new_write_id(write_seed)
         return item, changes, expected
 
     def _refuse_partial(self, instance: M, operation: str) -> None:
@@ -1167,12 +1199,13 @@ class Repository[M]:
         prepared: tuple[dict[str, Any], dict[str, Any], str | None] | None = None,
         standalone: bool = False,
         version_seed: str | None = None,
+        write_seed: str | None = None,
     ) -> _WritePlan:
         """Plans a put; ``prepared`` (a plan's) plans it again with the item as stored now.
 
-        A ``standalone`` put (not part of a transaction) stores a write id: transactions need none
-        (their token makes their retries exact), and the same transaction sent again with the same
-        token must be identical.
+        A ``standalone`` put (not part of a transaction) stores a new write id. A put in a
+        transaction stores the id its ``write_seed`` derives from the transaction's token, so that
+        the same transaction sent again with the same token is identical (ADR 0035).
         """
         schema = self.schema
         hooks = self.client.hooks
@@ -1181,7 +1214,9 @@ class Repository[M]:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
             if hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context(mode))
-            prepared = self._prepare(instance, mode, standalone=standalone, version_seed=version_seed)
+            prepared = self._prepare(
+                instance, mode, standalone=standalone, version_seed=version_seed, write_seed=write_seed
+            )
         item, changes, expected = prepared
         key = schema.key_values(item)
         state = schema.state(instance)
@@ -1241,7 +1276,8 @@ class Repository[M]:
             if hooks.has("after_save", type(instance)):
                 await hooks.run("after_save", instance, self._context(mode))
 
-        write_id = item.get(WRITE_ID_ATTRIBUTE) if standalone and schema.write_ids else None
+        stores_id = (standalone or write_seed is not None) and schema.write_ids
+        write_id = item.get(WRITE_ID_ATTRIBUTE) if stores_id else None
         return _WritePlan(
             self,
             plan,
@@ -1316,8 +1352,11 @@ class Repository[M]:
         standalone: bool = False,
         fresh: bool = False,
         version_seed: str | None = None,
+        write_seed: str | None = None,
     ) -> _WritePlan:
-        """Plans an update; a ``standalone`` one (not part of a transaction) stores a write id.
+        """Plans an update; a ``standalone`` one (not part of a transaction) stores a new write id.
+
+        One in a transaction stores the id its ``write_seed`` derives (see :meth:`_plan_put`).
 
         A ``fresh`` plan is made again, from the item as stored now (its hooks ran already).
         """
@@ -1528,7 +1567,7 @@ class Repository[M]:
             parts.append(user_condition)
         # Guards of the values the instance was loaded with, and no version or caller's condition.
         stale = bool(unique_touched) and loaded is not None and expected is None and user_condition is None
-        write_id = new_write_id() if standalone and schema.write_ids else None
+        write_id = new_write_id(write_seed) if (standalone or write_seed is not None) and schema.write_ids else None
         if write_id is not None:
             actions_list.append(F(WRITE_ID_ATTRIBUTE).set(write_id))
         plan = _Plan()
@@ -1911,6 +1950,7 @@ class Repository[M]:
         old: dict[str, Any] | None = None
         stale = absent = False
         guarded: dict[str, Any] | None = None
+        only_guards = not parts  # no version, nor the caller's condition
         if schema.unique_fields:
             loaded = self._stored(instance) if instance is not None and not fresh else None
             old = loaded if loaded is not None else await self._get_raw(key)
@@ -1954,6 +1994,11 @@ class Repository[M]:
             self, plan, "delete", key, expected, finalize, old=old, stale=stale, absent=absent, guarded=guarded
         )
         write.checks_absence_only = absent and len(parts) == 1
+        # Its conditions require only that the item holds the unique values it read: when another
+        # writer deleted the item first, the delete planned again would succeed too, so an item
+        # that is gone settles an unknown outcome. A version or the caller's condition cannot be
+        # told from the item that is gone: it stays unknown (ADR 0035).
+        write.settles_when_gone = old is not None and only_guards and len(plan.operations) > 1
         return write
 
     async def delete(
@@ -2304,7 +2349,38 @@ class Repository[M]:
             if "ConditionalCheckFailed" in codes and codes <= {"ConditionalCheckFailed", "None"}:
                 return False
             raise
+        except WriteOutcomeUnknownError as error:
+            await self._settle_unique_fix(fix, error)
         return True
+
+    async def _settle_unique_fix(self, fix: MissingGuard | OrphanedGuard, error: WriteOutcomeUnknownError) -> None:
+        """Returns when the guard item is as the fix leaves it; raises ``error`` otherwise.
+
+        A fix writes guard items only, which store no write id. It is idempotent: when the guard
+        is as the fix leaves it (created for, or given to, the item that holds the value, or
+        deleted), what the repair asked for holds, whichever attempt or writer made it so (ADR 0035).
+        """
+        schema = self.schema
+        if isinstance(fix, MissingGuard):
+            key, owner = guard_key(schema, schema.fields[fix.field], fix.stored), fix.key
+        else:
+            key, owner = fix.key, fix.holder
+        try:
+            guard = await self._get_raw(key, consistent=True)
+        except DynamoxyError:
+            raise error from None  # the fix's outcome is what matters; the read changes nothing
+        if owner is None:
+            done = guard is None
+        else:
+            done = guard is not None and stored_identity(guard.get("_owner")) == stored_identity(owner)
+        if not done:
+            error.item = guard
+            raise error
+        self.client.events.emit(
+            EventKind.REQUEST_OUTCOME_SETTLED,
+            f"TransactWriteItems of a unique repair of {self.model_class.__name__} settled: the guard item is fixed",
+            {"operation": "TransactWriteItems", "table": self.table_name, "model": self.model_class.__name__},
+        )
 
     async def batch_put(self, items: Iterable[M]) -> None:
         """Writes many items (managed ``BatchWriteItem``: unconditional, not atomic).

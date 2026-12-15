@@ -25,7 +25,7 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0013](0013-stored-forms-read-back-as-written.md) | Stored numbers and timestamps read back as written: canonical numbers in guards and templates, UTC for formatted datetimes, exact epochs | Accepted |
 | [0014](0014-writes-keep-undeclared-attributes.md) | Writes of loaded instances keep the attributes their model does not declare | Accepted |
 | [0015](0015-stored-values-decode-exactly.md) | Stored values decode exactly to their declared type, or raise `ItemDecodeError` | Accepted |
-| [0016](0016-writes-store-a-write-id.md) | Model writes store a random write id (`_wid`), so a retry recognises its own earlier attempt | Accepted |
+| [0016](0016-writes-store-a-write-id.md) | Model writes store a random write id (`_wid`), so a retry recognises its own earlier attempt | Accepted, amended by 0035 |
 | [0017](0017-models-create-items-with-an-explicit-client.md) | Models create items with an explicit client: `Model.create(client, ...)`, typed like the constructor | Accepted, amended by 0018, 0023 and 0029 |
 | [0018](0018-models-read-items-with-an-explicit-client.md) | Models read items with an explicit client: `Model.get(client, ...)` and `Model.query(client, ...)` | Accepted, amended by 0023 and 0029 |
 | [0019](0019-missing-attributes-read-as-none-or-empty-sets.md) | A missing attribute reads as `None` or an empty set where the field can hold one, not as the field's default | Accepted, amended by 0026 |
@@ -42,3 +42,4 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0030](0030-refused-key-values-raise-validation-error.md) | Key values a field refuses (and keys outside a `SortKeyPrefix`) raise `ValidationError` with `.errors`, as the constructor does; mistakes in how a call is made stay `ValueError` | Accepted |
 | [0031](0031-sealed-cursors.md) | `Client(cursor_secret=...)` seals cursors: encrypted (AES-256-GCM-SIV) and bound to the query's operation, table, index and partition; unsealed cursors are refused while a secret is set | Accepted |
 | [0032](0032-writes-refuse-keys-of-guard-items.md) | Model writes refuse a partition key value that starts with `_unique#` (the guard items' key space) with `ValidationError`, before any request | Accepted |
+| [0035](0035-model-transactions-settle-by-write-id.md) | Model writes that run as transactions (unique guards, `client.transaction()`) settle an unknown outcome by the write id in their item; deletes of unique models without a version or condition by the item being gone | Accepted |

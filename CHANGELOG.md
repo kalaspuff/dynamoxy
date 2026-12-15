@@ -30,6 +30,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changed
 
+- Model writes that run as a transaction settle an unknown outcome by their write id, as single
+  writes do: a `create()`, `put()`, `save()` or `update()` that sets, changes or removes a
+  `unique` value (the item and its guard items in one `TransactWriteItems`) succeeds after a lost
+  response whose retries ran out, when a consistent read finds its id in the item, instead of
+  raising `WriteOutcomeUnknownError`. So does a delete of a model with `unique` fields that checks
+  no version or condition when the item is gone, a `client.transaction()` commit when an item it
+  puts or updates holds its id (such items now store a `_wid` derived from the transaction's
+  token), and a `repair_unique()` fix when its guard item is as the fix leaves it
+  ([ADR 0035](docs/adr/0035-model-transactions-settle-by-write-id.md), #290).
 - [**breaking**] Model writes (`create`, `put`, `save`, `update`, upserts, `delete`, and their
   forms in transactions and batches, and `tx.check()`) refuse a partition key value that starts with `_unique#`,
   the key space of unique values' guard items in the same table, with `ValidationError` before any

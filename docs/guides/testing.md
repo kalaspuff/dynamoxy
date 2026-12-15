@@ -238,23 +238,38 @@ nothing is applied, and every write, increments too, is sent again.
 Faults belong to the store: every client that shares it (`memory_client(store=client.store)`)
 meets them, so a second client to check the results with does too, until the faults are used up
 or `client.store.clear_faults()` drops them. Faults are used in the order they were injected: a
-lost response followed by throttling of every retry leaves the outcome of a transaction, a
-delete or a dict-level write unknown (`WriteOutcomeUnknownError`), as when DynamoDB stays
-unreachable after a dropped connection:
+lost response followed by throttling of every retry leaves the outcome of a delete (of a model
+without `unique` fields), a transaction of deletes or a dict-level write unknown
+(`WriteOutcomeUnknownError`), as when DynamoDB stays unreachable after a dropped connection:
 
 ```python
 testing.inject_fault(client, operation="DeleteItem", lose_response=True)  # applied, response lost
 testing.inject_fault(client, operation="DeleteItem", error="throttling", times=3)  # the retries
 ```
 
-Model `create()`, `save()` and `update()` (and `increment()`) store a write id, so the same faults
-(on `PutItem` or `UpdateItem`) make them find their earlier attempt applied and succeed, which
-tests that path instead. A model write that writes guard items (a `create()`, `put()`,
-`save()` or `update()` that sets, changes or removes a `unique`
-field's value: a new item's `None` writes no guard) is a
-transaction
-(`TransactWriteItems`) and raises `WriteOutcomeUnknownError` like any transaction, and so do
-models declared with `write_ids=False`.
+Model `create()`, `put()`, `save()` and `update()` (and `increment()`) store a write id, so the
+same faults make them find their earlier attempt applied and succeed, which tests that path
+instead: on `PutItem` or `UpdateItem`, or on `TransactWriteItems` for a write that writes guard
+items (one that sets, changes or removes a `unique` field's value) and for a delete of a model
+with `unique` fields. A `client.transaction()` that puts or updates a model item settles too.
+Models declared with `write_ids=False`, deletes of other models, and deletes or transactions
+that check a version or a condition raise `WriteOutcomeUnknownError`:
+
+<!-- example: setup
+client = testing.memory_client(tables=(User,))  # without the faults above
+users = client.model(User)
+-->
+
+```python
+testing.inject_fault(client, operation="TransactWriteItems", lose_response=True)
+testing.inject_fault(client, operation="TransactWriteItems", error="throttling", times=3)
+user = await users.create(User(user_id="u9", email="u9@example.com", name="Una"))  # settled: it succeeds
+```
+
+<!-- example: setup
+assert user.is_loaded
+assert await users.get("u9", consistent=True) is not None
+-->
 
 Concurrent calls (`asyncio.gather(...)`) interleave on the memory backend as they do on
 DynamoDB, so races between requests can be tested; `latency=` widens their window.
