@@ -29,8 +29,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ("The query can return at most one row and cannot be restarted", or the like). An invalid
   cursor, or one longer than 65,536 characters, raises it too (`dynamoxy.query.decode_cursor()`
   included), where it raised `ValueError`: a cursor is input from a client, like a key value.
-  So does a cursor whose key does not hold exactly the key attributes of what the query reads,
-  before the request.
+  So does a cursor whose key does not hold exactly the key attributes of what a model's query
+  reads, before the request.
 - [**breaking**] A key value that its field refuses (`User.get(client, "not valid")`,
   `User.key(...)`, `query(email=...)`, `dynamoxy.Get(...)`, keys of writes) raises
   `ValidationError` with the field's `FieldError` in `.errors`, as the constructor and update

@@ -39,9 +39,11 @@ before decoding.
   `LastEvaluatedKey` (a `dict`) stays accepted: it comes from the application's code.
 * Without a secret, cursors stay ADR 0008's format. Either way, cursors longer than 65,536
   characters, or with characters outside base64url, are refused before decoding (no cursor of a
-  key needs more), and a cursor whose key does not hold exactly the key attributes of what the
-  read targets raises `InvalidCursorError` before the request (DynamoDB answered such a key with a
-  service `ValidationError`).
+  key needs more), and an unsealed cursor whose key does not hold exactly the key attributes of
+  what a model read targets raises `InvalidCursorError` before the request (DynamoDB answered such
+  a key with a service `ValidationError`). Dict-level reads leave that to DynamoDB: their key
+  names take a `DescribeTable` request, which an application allowed to read a table may not be
+  allowed to make.
 * A sort key range set with `where()`, filters and limits are not bound: a cursor continues
   wherever the query's own conditions allow, which the application decides.
 

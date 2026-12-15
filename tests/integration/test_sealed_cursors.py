@@ -162,9 +162,12 @@ async def test_unsealed_cursors_must_hold_the_key_attributes_of_the_read(client_
     assert index_cursor is not None
     by_sender = messages.query(index=Message.by_sender, sender="ada@example.com")
     assert [message.seq for message in await by_sender.after(index_cursor).all()][-1] == 4
+    # Dict-level reads leave it to DynamoDB: their key names would take a DescribeTable request,
+    # which a role allowed to read the table may not be allowed.
     raw = messages.table.query(dynamoxy.F("mailbox") == "ada@example.com")
-    with pytest.raises(dynamoxy.InvalidCursorError, match="key attributes"):
+    with dynamoxy.collect() as collected, pytest.raises(dynamoxy.ValidationError):
         await raw.after(encode_cursor({"mailbox": "ada@example.com"})).page()
+    assert [record.operation for record in collected.records] == ["Query"]
 
 
 @pytest.mark.parametrize(

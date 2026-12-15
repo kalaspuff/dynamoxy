@@ -522,17 +522,20 @@ class _Reader[T]:
         keys = self._client._cursor_keys
         return _seal_cursor(keys, key, self._cursor_context()) if keys else encode_cursor(key)
 
-    async def _first_start(self) -> dict[str, Any] | None:
-        """The start key of the first request, checked when it came from a cursor.
+    def _first_start(self) -> dict[str, Any] | None:
+        """The start key of the first request, checked when it came from an unsealed cursor.
 
         A cursor's key holds the key attributes of what this reads and no others: checked before
-        the request (DynamoDB refuses others too, with a service error).
+        the request where they are known without one (model reads; DynamoDB refuses others too,
+        with a service error). Dict-level reads would need ``DescribeTable``, which a role allowed
+        to read may not be, and leave the check to DynamoDB; sealed cursors hold what this read's
+        pages returned.
         """
         start = self._start
-        if start is None or not self._start_from_cursor:
+        names = self._key_names
+        if start is None or not self._start_from_cursor or self._client._cursor_keys or not isinstance(names, tuple):
             return start
-        names = await self._resolve_key_names()
-        if names is not None and set(start) != set(names):
+        if set(start) != set(names):
             raise _cursor_error(
                 "it does not hold the key attributes of what this query reads; "
                 "give a cursor only to the query whose page returned it"
@@ -773,7 +776,7 @@ class _Reader[T]:
             raise TypeError("page() reads one segment: use .segment(index, total) instead of .segments(n)")
         limit = self._limit
         request = self._page_size if limit is None else min(self._page_size or limit, limit)
-        return await self._fetch(await self._first_start(), request)
+        return await self._fetch(self._first_start(), request)
 
     async def pages(self) -> AsyncGenerator[Page[T]]:
         """Every page, in order (stops early when ``limit`` items were returned).
@@ -783,7 +786,7 @@ class _Reader[T]:
         if self._segments is not None:
             raise TypeError("pages() reads one segment: use .segment(index, total) instead of .segments(n)")
         remaining = self._limit
-        start = await self._first_start()
+        start = self._first_start()
         growth = 1
         ahead = _ReadAhead(self, start, remaining, self._prefetch) if self._prefetch else None
         try:
@@ -966,7 +969,7 @@ class _Reader[T]:
             else ()
         )
         total = 0
-        start = await self._first_start()
+        start = self._first_start()
         while True:
             builder = ExpressionBuilder()
             params = self._params(builder, start, self._page_size)

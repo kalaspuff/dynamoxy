@@ -22,7 +22,7 @@ advisories) on the repository, or by email to hello@carloscar.com.
   PartiQL statements or `dynamoxy.condition()` text.
 - **Cursors** come back from clients. `query.after()` refuses, before any request, cursors that
   do not decode, are longer than any key needs, continue another partition, or do not hold the
-  key attributes of the query. By default a cursor is base64url JSON of the last key read, which
+  key attributes of a model's query. By default a cursor is base64url JSON of the last key read, which
   clients can read and change; `Client(cursor_secret=...)` seals cursors (AES-256-GCM-SIV, bound
   to the query's table, index and partition) so they show no key values and cannot be forged.
   Never derive authorization from a cursor: the partition key of a query must come from trusted
