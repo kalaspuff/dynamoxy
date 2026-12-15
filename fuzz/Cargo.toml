@@ -14,7 +14,7 @@ cargo-fuzz = true
 dynamoxy-core = { path = "../crates/dynamoxy-core" }
 libfuzzer-sys = "0.4"
 # The reference the `number` target checks `Number` against.
-num-bigint = "0.4"
+num-bigint = "0.5"
 
 [workspace]
 members = ["."]
