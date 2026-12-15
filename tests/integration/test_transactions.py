@@ -117,8 +117,60 @@ async def test_canceled_transactions_explain_every_operation(client_with_tables:
     assert reasons[1].item is not None
     assert reasons[1].item["order_id"] == "o1"
     assert reasons[0].failed is False
-    assert [type(specific) for specific in error.errors] == [dynamoxy.ItemAlreadyExistsError]
+    assert [type(specific) for specific in error.errors] == [
+        dynamoxy.ItemAlreadyExistsError,
+        dynamoxy.ConditionalCheckFailedError,
+    ]
     assert await client.model(Order).get(customer_id="c1", order_id="o2") is None, "nothing was written"
+
+
+async def test_failed_checks_and_dict_level_conditions_have_specific_errors(
+    client_with_tables: dynamoxy.Client,
+) -> None:
+    client = client_with_tables
+    await client.model(Order).create(order("o3"))
+    await client.model(Event).put(Event(stream="s", seq=1, kind="a"))
+    with pytest.raises(dynamoxy.TransactionCanceledError) as caught:  # noqa: PT012 - the block commits
+        async with client.transaction() as tx:
+            tx.check(Order, Order.key(customer_id="c1", order_id="o3"), Order.total > 100)
+            tx.check(Order, Order.key(customer_id="c1", order_id="missing"), Order.total > 100)
+            tx.check_item("events", {"stream": "s", "seq": 1}, dynamoxy.F("kind") == "b")
+            tx.put_item("events", {"stream": "s", "seq": 2, "kind": "b"}, condition=dynamoxy.F("stream").exists())
+    error = caught.value
+    reasons = error.cancellation_reasons
+    assert [reason.code for reason in reasons] == ["ConditionalCheckFailed"] * 4
+    assert all(type(reason.error) is dynamoxy.ConditionalCheckFailedError for reason in reasons)
+    stored, missing, raw, put = (reason.error for reason in reasons)
+    assert isinstance(stored, dynamoxy.ConditionalCheckFailedError)
+    assert stored.item is not None
+    assert stored.item["order_id"] == "o3"
+    assert stored.key == Order.key(customer_id="c1", order_id="o3")
+    assert "check Order" in str(stored)
+    assert isinstance(missing, dynamoxy.ConditionalCheckFailedError)
+    assert missing.item is None
+    assert "no item has the key" in str(missing)
+    assert isinstance(raw, dynamoxy.ConditionalCheckFailedError)
+    assert raw.key == {"stream": "s", "seq": 1}
+    assert isinstance(put, dynamoxy.ConditionalCheckFailedError)
+    assert put.key is None, "a put carries an item, not a key"
+    assert error.errors == tuple(reason.error for reason in reasons)
+
+
+async def test_cancellation_reasons_name_the_step_that_planned_them(client_with_tables: dynamoxy.Client) -> None:
+    client = client_with_tables
+    await client.model(User).create(User(user_id="u1", email="ada@example.com", name="Ada"))
+    await client.model(Order).create(order("o3"))
+    with pytest.raises(dynamoxy.TransactionCanceledError) as caught:  # noqa: PT012 - the block commits
+        async with client.transaction() as tx:
+            tx.create(User(user_id="u2", email="bob@example.com", name="Bob"))  # the item and its guard
+            tx.check(Order, Order.key(customer_id="c1", order_id="o3"), Order.total > 100)
+    reasons = caught.value.cancellation_reasons
+    assert [(reason.index, reason.step, reason.operation) for reason in reasons] == [
+        (0, 0, "create User"),
+        (1, 0, "create User"),
+        (2, 1, "check Order"),
+    ]
+    assert [reason.step for reason in reasons if reason.failed] == [1]
 
 
 async def test_unique_and_version_failures_in_transactions(client_with_tables: dynamoxy.Client) -> None:

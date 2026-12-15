@@ -30,6 +30,7 @@ from dynamoxy.errors import (
     DynamoxyError,
     TransactionCanceledError,
     cancellation_reasons,
+    condition_failed,
     item_too_large,
     validation_error,
 )
@@ -295,7 +296,7 @@ class Transaction:
             if isinstance(planned, list):
                 for operation in planned:
                     operations.append(operation)
-                    owners.append((index, None, None))
+                    owners.append((index, None, operation))
                 continue
             # A plan may have no operations (a delete of an item that is not stored, unique
             # guards): it is only finalized.
@@ -340,6 +341,8 @@ class Transaction:
             specific: DynamoxyError | None = None
             if reason.code == "ConditionalCheckFailed" and plan is not None:
                 specific = plan.repository.explain_failure(explain, reason.item, plan, error)
+            elif reason.code == "ConditionalCheckFailed" and explain is not None:
+                specific = self._condition_failed(self._steps[step_index].description, explain, reason.item, error)
             elif reason.code == "ValidationError":
                 specific = item_too_large(reason.message, self._steps[step_index].description, error)
             if specific is not None:
@@ -352,10 +355,21 @@ class Transaction:
                     item=reason.item,
                     error=specific,
                     operation=self._steps[step_index].description,
+                    step=step_index,
                 )
             )
         error._explained_reasons = reasons  # pyrefly: ignore[missing-attribute]  # ty: ignore[missing-attribute]
         error.errors = tuple(errors)
+
+    @staticmethod
+    def _condition_failed(
+        description: str, operation: dict[str, Any], item: dict[str, Any] | None, cause: TransactionCanceledError
+    ) -> DynamoxyError:
+        """The error of a failed check or dict-level condition (``operation`` as sent)."""
+        detail = "see .item" if item is not None else "no item has the key: .item is None"
+        message = f"{description}: the condition failed ({detail})"
+        key = operation.get("key")
+        return condition_failed(message, item, dict(key) if key is not None else None, cause)
 
     async def __aenter__(self) -> Self:
         return self

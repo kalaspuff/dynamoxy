@@ -24,6 +24,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   ("The query can return at most one row and cannot be restarted", or the like). An invalid
   cursor, or one longer than 16,384 characters, raises it too (`dynamoxy.query.decode_cursor()`
   included), where it raised `ValueError`: a cursor is input from a client, like a key value.
+- [**breaking**] A key value that its field refuses (`User.get(client, "not valid")`,
+  `User.key(...)`, `query(email=...)`, `dynamoxy.Get(...)`, keys of writes) raises
+  `ValidationError` with the field's `FieldError` in `.errors`, as the constructor and update
+  actions do, where it raised a plain `ValueError`; so does a key outside a model's
+  `SortKeyPrefix`. Applications needed two handlers for one kind of invalid input, and those
+  catching only `ValidationError` answered such requests with a 500. Code that catches
+  `ValueError` around reads by key catches `dynamoxy.ValidationError` now
+  ([ADR 0030](docs/adr/0030-refused-key-values-raise-validation-error.md)).
 - [**breaking**] The in-memory backend follows three rules of DynamoDB that MiniStack 1.6 models
   too: it allows one change of a table's Time to Live an hour (a second `UpdateTimeToLive` within
   the hour raises `ValidationError`, "Time to live has been modified multiple times within a fixed
@@ -38,6 +46,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- A failed `tx.check()`, and a failed `condition=` of a dict-level transaction operation
+  (`tx.put_item()`, ...), give the cancellation reason a `ConditionalCheckFailedError` (with
+  `.item`, `None` when no item has the key, and `.key`) in `reason.error` and `error.errors`, as
+  the transactions guide said, where they gave `None`. Cancellation reasons also have `.step`, the
+  position of the `tx.*()` call that planned the operation: `.index` counts the guard items of
+  unique values too, so it did not tell which call failed. `TransactionCanceledError`'s docstring
+  points to `.cancellation_reasons` instead of the raw `.reasons`.
 - `table.delete_table()` and `client.delete_tables()` wait until a table being created or updated,
   or an index being created or deleted, is active, and delete it then, where they raised
   `ResourceInUseError` ("Cannot delete table while indexes are being created, updated, or

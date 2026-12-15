@@ -152,8 +152,9 @@ of the table or of an index), `User.key(...)` and `dynamoxy.Get(...)`, the keys 
 that `update()` takes as field values (`{"device_id": device_uuid}`). A validator that
 normalizes (`field(validators=(str.lower,))`) finds what it stored, so
 `query(index=User.by_email, email="Ada@Example.com")` returns the item stored with
-`ada@example.com`, and a value the field refuses (or `None`) raises `ValueError` before any
-request. Conditions (`where()`, `filter()`, `condition=`) compare with the value you give: they
+`ada@example.com`, and a value the field refuses (or `None`) raises `ValidationError` before any
+request, with its `FieldError` in `.errors`, as the constructor does: one handler turns invalid
+input into a 400 or 422 response, whether it arrived as a key or as a field. Conditions (`where()`, `filter()`, `condition=`) compare with the value you give: they
 take prefixes and bounds, which constraints and validators are not made for. Pydantic models
 run the field's pydantic validators on key values (see the [pydantic guide](pydantic.md)).
 
