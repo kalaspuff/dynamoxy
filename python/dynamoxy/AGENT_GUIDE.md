@@ -1254,7 +1254,7 @@ mistakes in the calling code, such as an unknown index):
 
 ```text
 DynamoxyError
-├── ValidationError (ItemTooLargeError, ItemDecodeError)
+├── ValidationError (ItemTooLargeError, ItemDecodeError, InvalidCursorError)
 ├── ItemNotFoundError
 ├── ServiceError
 │   ├── ConditionalCheckFailedError (ItemAlreadyExistsError, VersionConflictError, UniqueConstraintError)
