@@ -45,10 +45,11 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import textwrap
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 #: The documents whose Python blocks are checked.
@@ -62,7 +63,7 @@ DOCUMENTS = (
 GENERATED = ROOT / "build" / "doc_examples"
 
 FENCE = re.compile(r"^(?P<indent> *)(?P<fence>```+|~~~+)(?P<info>[^\n`]*)$")
-MARKER = re.compile(r"<!--\s*example:\s*(?P<kind>[a-z-]+)(?P<rest>.*?)-->", re.S)
+MARKER = re.compile(r"<!--\s*example:\s*(?P<kind>[a-z-]+)(?P<rest>.*?)-->", re.DOTALL)
 KINDS = ("setup", "no-run", "skip", "new-namespace")
 
 
@@ -137,7 +138,9 @@ def parse(document: str, text: str | None = None) -> list[Part]:
                 _add_block(parts, pending, Block(code, index + 2), document)
                 pending = []
             elif pending:
-                raise DocExampleError(f"{document}:{pending[0][2]}: an example marker precedes a block that is not Python")
+                raise DocExampleError(
+                    f"{document}:{pending[0][2]}: an example marker precedes a block that is not Python"
+                )
             index = end + 1
             continue
         if "<!--" in line and "example:" in line:
@@ -151,7 +154,9 @@ def parse(document: str, text: str | None = None) -> list[Part]:
                 raise DocExampleError(f"{document}:{start + 1}: unreadable example marker")
             kind, rest = marker["kind"], marker["rest"]
             if kind not in KINDS:
-                raise DocExampleError(f"{document}:{start + 1}: unknown example marker {kind!r} (one of {', '.join(KINDS)})")
+                raise DocExampleError(
+                    f"{document}:{start + 1}: unknown example marker {kind!r} (one of {', '.join(KINDS)})"
+                )
             if kind == "setup":
                 first = chunk.index("\n") + 1 if "\n" in rest else None
                 if first is None:
@@ -161,7 +166,9 @@ def parse(document: str, text: str | None = None) -> list[Part]:
             else:
                 reason = rest.strip().removeprefix(":").strip()
                 if not reason:
-                    raise DocExampleError(f"{document}:{start + 1}: '{kind}' needs a reason: <!-- example: {kind}: why -->")
+                    raise DocExampleError(
+                        f"{document}:{start + 1}: '{kind}' needs a reason: <!-- example: {kind}: why -->"
+                    )
                 pending.append((kind, reason, start + 1))
         index += 1
     for kind, value, line_number in pending:  # after the last block: only setups, run at the end
@@ -283,7 +290,10 @@ def generate(part: Part) -> Generated:
             first = min(
                 [statement.lineno, *(decorator.lineno for decorator in getattr(statement, "decorator_list", []))]
             )
-            lines = [(source[number - 1], block.line + number - 1) for number in range(first, statement.end_lineno + 1)]
+            lines = [
+                (source[number - 1], block.line + number - 1)
+                for number in range(first, (statement.end_lineno or statement.lineno) + 1)
+            ]
             if groups and groups[-1][0] == to_module:
                 groups[-1][1].extend(lines)
             else:
@@ -360,23 +370,20 @@ def run(document: str, index: int = 0) -> None:
     prefix = os.environ.get("DOC_EXAMPLES_TABLE_PREFIX")
     if prefix:
         _prefix_tables(prefix)
-    directory = ROOT / "build" / "doc_examples_run" / uuid.uuid4().hex
-    directory.mkdir(parents=True)
-    path = directory / f"{part.module}.py"
-    path.write_text(generated.source, encoding="utf-8")
-    try:
+    with tempfile.TemporaryDirectory(prefix="doc-examples-") as directory:
+        path = Path(directory) / f"{part.module}.py"
+        path.write_text(generated.source, encoding="utf-8")
         spec = importlib.util.spec_from_file_location(part.module, path)
-        assert spec is not None and spec.loader is not None
+        if spec is None or spec.loader is None:
+            raise DocExampleError(f"cannot import {path}")
         module = importlib.util.module_from_spec(spec)
         sys.modules[part.module] = module
         try:
             spec.loader.exec_module(module)
             asyncio.run(module._run_document())
-        except Exception:
+        except Exception:  # noqa: BLE001 - any error of the examples: say where it is in the document
             _report(generated, path)
             raise SystemExit(1) from None
-    finally:
-        shutil.rmtree(directory, ignore_errors=True)
 
 
 def _prefix_tables(prefix: str) -> None:
@@ -384,12 +391,12 @@ def _prefix_tables(prefix: str) -> None:
 
     original = dynamoxy.Client.__init__
 
-    def __init__(self: dynamoxy.Client, **options: object) -> None:
+    def prefixed(self: dynamoxy.Client, **options: Any) -> None:
         if options.get("store") is None:
             options.setdefault("table_prefix", prefix)
-        original(self, **options)  # type: ignore[arg-type]
+        original(self, **options)
 
-    dynamoxy.Client.__init__ = __init__  # type: ignore[method-assign]
+    dynamoxy.Client.__init__ = prefixed  # type: ignore[method-assign]
 
 
 def _report(generated: Generated, path: Path) -> None:

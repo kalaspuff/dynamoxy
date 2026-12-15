@@ -17,9 +17,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "scripts"))
 
-import doc_examples  # noqa: E402 - after sys.path setup
+import doc_examples
 
-from tests.conftest import emulator_client, unique_name  # noqa: E402
+from tests.conftest import emulator_client, unique_name
 
 PARTS = [(part, doc_examples.generate(part).needs_endpoint) for part in doc_examples.parts()]
 #: Nothing reaches AWS: a client that is not given an endpoint fails at once on this one.
@@ -27,9 +27,7 @@ UNREACHABLE = "http://127.0.0.1:9"
 
 
 def _environment(endpoint: str, prefix: str | None) -> dict[str, str]:
-    environment = {
-        key: value for key, value in os.environ.items() if not key.startswith(("AWS_", "DYNAMOXY_TEST_"))
-    }
+    environment = {key: value for key, value in os.environ.items() if not key.startswith(("AWS_", "DYNAMOXY_TEST_"))}
     environment.update(
         AWS_ENDPOINT_URL=endpoint,
         AWS_ACCESS_KEY_ID="test",

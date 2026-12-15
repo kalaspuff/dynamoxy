@@ -68,6 +68,11 @@ asyncio.run(main())
 - **An in-memory DynamoDB for tests.** No Docker, no AWS account. It refuses what DynamoDB
   refuses, simulates faults and answers in microseconds:
 
+  <!-- example: setup
+  client = dynamoxy.testing.memory_client(tables=(User,))
+  await User.create(client, user_id="u1", email="ada@example.com", name="Ada")
+  -->
+
   ```python
   dynamoxy.testing.inject_fault(client, operation="GetItem", error="throttling", times=2)
   with dynamoxy.collect() as usage:
