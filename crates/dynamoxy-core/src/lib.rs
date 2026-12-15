@@ -18,6 +18,7 @@ pub mod events;
 pub mod expr;
 pub mod metrics;
 pub mod retry;
+pub mod seal;
 pub mod types;
 pub mod value;
 

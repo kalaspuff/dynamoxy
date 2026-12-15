@@ -1,6 +1,6 @@
 # 0008: Stored formats: codecs, sortable timestamps, entity types, cursors
 
-Status: Accepted, amended by [0013](0013-stored-forms-read-back-as-written.md) and [0019](0019-missing-attributes-read-as-none-or-empty-sets.md)
+Status: Accepted, amended by [0013](0013-stored-forms-read-back-as-written.md), [0019](0019-missing-attributes-read-as-none-or-empty-sets.md) and [0031](0031-sealed-cursors.md)
 
 ## Context
 
@@ -19,7 +19,8 @@ Formats must be stable, interoperable and useful in keys.
 * The entity type attribute is `_type` (configurable) holding the entity name.
 * Unique guard keys follow ADR 0005.
 * Cursors are base64url-encoded JSON of the typed `LastEvaluatedKey`; they are opaque to users and
-  not signed.
+  not signed. ADR 0031 adds sealed cursors, encrypted and bound to their query, for clients with a
+  `cursor_secret`.
 
 ## Consequences
 
