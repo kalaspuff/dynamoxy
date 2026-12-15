@@ -9,6 +9,7 @@ gives up.
 from __future__ import annotations
 
 import enum
+import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated, Any
@@ -247,3 +248,32 @@ def test_decoded_pydantic_instances_are_loaded_and_validated() -> None:
     with pytest.raises(dynamoxy.ItemDecodeError, match="cannot decode PydanticThing") as caught:
         PydanticThing.from_item({"pk": "a", "count": True, "required": "r"})
     assert "True" not in str(caught.value)  # pydantic's message without the input
+
+
+class _Hostile(str):
+    """A str whose repr is code: names are written into the generated decoder's source."""
+
+    def __repr__(self) -> str:
+        return "(__import__('builtins').__dict__.__setitem__('dynamoxy_pwned', True) or 'x')"
+
+    def __str__(self) -> str:
+        return "other"
+
+
+def test_attribute_names_cannot_inject_code_into_the_generated_decoder() -> None:
+    import builtins
+
+    class Odd(dynamoxy.Model, table=f"odd-{uuid.uuid4().hex[:8]}"):
+        odd_id: dynamoxy.Attr[str] = dynamoxy.partition_key()
+        quoted: dynamoxy.Attr[str] = dynamoxy.field(attribute_name=_Hostile("a'b\"c\n#d"), default="")
+
+    assert Odd.from_item({"odd_id": "k", "a'b\"c\n#d": "v"}).quoted == "v"
+    assert not hasattr(builtins, "dynamoxy_pwned")
+    assert type(schema_of(Odd).fields["quoted"].attribute) is str
+
+    class Wrong(dynamoxy.Model, table=f"odd-{uuid.uuid4().hex[:8]}"):
+        odd_id: dynamoxy.Attr[str] = dynamoxy.partition_key()
+        other: dynamoxy.Attr[str] = dynamoxy.field(attribute_name=5, default="")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+    with pytest.raises(TypeError, match="attribute_name must be a str"):
+        schema_of(Wrong)
