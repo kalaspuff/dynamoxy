@@ -212,10 +212,10 @@ async def test_writes_refuse_keys_of_guard_items(client: dynamoxy.Client, users:
                 users.save(make_user(key, "mallory@example.com")),
                 users.delete(key),
                 users.delete(key, condition=User.name == "x"),
-                users.update(key, User.name.set("x")),
-                users.update(key, User.name.set("x"), upsert=True),
+                users.update({"user_id": key}, User.name.set("x")),
+                users.update({"user_id": key}, User.name.set("x"), upsert=True),
                 memberships.delete((org_guard, "_unique")),
-                memberships.update((org_guard, "_unique"), Membership.email.set("x@example.com")),
+                memberships.update({"org_id": org_guard, "user_id": "_unique"}, Membership.email.set("x@example.com")),
                 memberships.put(Membership(org_id=org_guard, user_id="_unique", email="x@example.com")),
             ]
             for attempt in attempts:
@@ -249,7 +249,7 @@ async def test_batches_of_other_models_refuse_keys_of_guard_items(client: dynamo
 
     class Note(Model, table=table, entity="Note"):
         member_id: Attr[str] = partition_key()
-        text: Attr[str] = ""
+        text: Attr[str] = field(default="")
 
     await client.create_tables(Member)
     await client.model(Member).create(Member(member_id="m1", email="bob@example.com"))
