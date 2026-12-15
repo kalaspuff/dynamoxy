@@ -2510,8 +2510,18 @@ def index_argument(schema: ModelSchema, spec: IndexSpec) -> str:
 def key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None = None) -> QueryKeys:
     """The key of what a query of ``schema`` (``spec``: an index, or the table) reads, for its checks.
 
-    ``owner`` names the call in messages (a model's ``query()`` by default).
+    ``owner`` names the call in messages (a model's ``query()`` by default). Built once per
+    target and owner (the schema's indexes do not change).
     """
+    cache: dict[tuple[str | None, str | None], QueryKeys] = schema.__dict__.setdefault("_query_keys_cache", {})
+    cache_key = (spec.name if spec is not None else None, owner)
+    cached = cache.get(cache_key)
+    if cached is None:
+        cached = cache[cache_key] = _key_schema(schema, spec, owner)
+    return cached
+
+
+def _key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None) -> QueryKeys:
     partition = spec.partition_key if spec is not None else schema.partition_key
     sort = spec.sort_key if spec is not None else schema.sort_key
     assert partition is not None
