@@ -203,13 +203,49 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
   skips nothing.
 - `cursor` is `None` when DynamoDB says there is nothing more. A cursor can be set even when the
   next page turns out empty.
-- Cursors are base64url JSON of the last evaluated key: opaque and URL-safe, but not encrypted or
-  signed. Never derive authorization from a cursor: the partition key of the query must come from
-  your own code. If keys contain sensitive data, encrypt or sign cursors before handing them out.
-- A cursor that dynamoxy did not produce, or one of a query of another partition (another
-  tenant's, say), raises `InvalidCursorError` (a `ValidationError`) from `after()`, before any
-  request: answer it as invalid input (400). A cursor of the same partition but another query (another sort key range or
-  entity) is not detected: the query's own conditions still decide what it returns.
+- A cursor that dynamoxy did not produce, one of a query of another partition (another
+  tenant's, say), or, in a model read, one whose key does not hold the key attributes of what
+  the query reads raises `InvalidCursorError` (a `ValidationError`) before any request: answer
+  it as invalid input (400). Dict-level reads leave the key attributes to DynamoDB (their key
+  names would take a `DescribeTable` request). Cursors longer than any key needs (65,536 characters) are refused before they are
+  decoded.
+- By default, cursors are base64url JSON of the last evaluated key: URL-safe, but anyone can read
+  the key values in them and change them. A client can continue another query of the same
+  partition (another sort key range or entity) with one: the query's own conditions still decide
+  what it returns, and the partition key of the query must come from your own code, never from a
+  cursor.
+
+### Sealed cursors
+
+Give the client a `cursor_secret` and it seals every cursor it hands out: encrypted and
+authenticated (AES-256-GCM-SIV), and bound to the query's table, index and partition (and a sort
+key value its key condition fixes). Clients can no longer read the key values in a cursor (an
+email address in a key), forge one, or take one to another query; `after()` refuses anything
+else, unsealed cursors included, with `InvalidCursorError`
+([ADR 0031](../adr/0031-sealed-cursors.md)).
+
+<!-- example: no-run: reads a secret from the environment and connects to AWS -->
+```python
+import os
+
+import dynamoxy
+
+client = dynamoxy.Client(
+    region="eu-west-1",
+    # A random secret of at least 32 bytes: python -c "import secrets; print(secrets.token_urlsafe(32))"
+    cursor_secret=os.environ["CURSOR_SECRET"],
+)
+```
+
+- Keep the secret with your other application secrets, and give every instance of the service
+  the same one: a cursor one instance sealed opens on another.
+- To rotate, pass a list: `cursor_secret=[new, old]`. The first seals new cursors, every one
+  opens them; drop the old secret once the cursors sealed with it no longer matter.
+- Turning sealing on (or changing the only secret) invalidates the cursors clients hold: they get
+  `InvalidCursorError` (400) and start from the first page.
+- Cursors do not expire, and a cursor of staging does not open in production (other table
+  names). A raw `LastEvaluatedKey` passed to `after()` as a `dict` is trusted code's and is not
+  sealed.
 
 ### Reading ahead
 
