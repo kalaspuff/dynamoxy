@@ -372,9 +372,9 @@ def run(document: str, index: int = 0) -> None:
         try:
             spec.loader.exec_module(module)
             asyncio.run(module._run_document())
-        except BaseException:
+        except Exception:
             _report(generated, path)
-            raise
+            raise SystemExit(1) from None
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 
@@ -397,10 +397,14 @@ def _report(generated: Generated, path: Path) -> None:
     import traceback
 
     error = sys.exc_info()[1]
+    traceback.print_exc()
     frames = traceback.extract_tb(error.__traceback__) if error is not None else []
     for frame in reversed(frames):
         if Path(frame.filename) == path and frame.lineno and generated.lines[frame.lineno - 1]:
-            print(f"{generated.part.document}:{generated.lines[frame.lineno - 1]}: {frame.line}", file=sys.stderr)
+            print(
+                f"{generated.part.document}:{generated.lines[frame.lineno - 1]}: {type(error).__name__}: {error}",
+                file=sys.stderr,
+            )
             return
 
 

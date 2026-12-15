@@ -4,6 +4,66 @@
 
 Models read their own items, with the client as the first argument:
 
+<!-- example: setup
+from datetime import UTC, datetime
+from decimal import Decimal
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    visits: Attr[int] = field(default=0)
+
+    by_email = dynamoxy.GlobalIndex(partition_key=email)
+
+
+class Customer(dynamoxy.Model, table="shop", entity="Customer"):
+    pk: Attr[str] = partition_key(template="CUSTOMER#{customer_id}")
+    sk: Attr[str] = sort_key(template="PROFILE")
+    customer_id: Attr[str]
+
+
+class Order(dynamoxy.Model, table="shop", entity="Order"):
+    pk: Attr[str] = partition_key(template="CUSTOMER#{customer_id}")
+    sk: Attr[str] = sort_key(template="ORDER#{order_id}")
+    customer_id: Attr[str]
+    order_id: Attr[str]
+    status: Attr[str] = field(default="new")
+    placed_at: Attr[datetime] = field(default_factory=lambda: datetime.now(UTC))
+
+    by_customer = dynamoxy.GlobalIndex(partition_key="customer_id", sort_key=placed_at)
+    by_status = dynamoxy.GlobalIndex(partition_key=status, projection=dynamoxy.Projection.keys_only())
+
+
+class Entry(dynamoxy.Model, table="entries"):
+    account_id: Attr[str] = partition_key()
+    seq: Attr[int] = sort_key()
+    amount: Attr[Decimal]
+
+
+class Sale(dynamoxy.Model, table="sales"):
+    sale_id: Attr[str] = partition_key()
+    amount: Attr[Decimal]
+    vat: Attr[Decimal]
+
+    @property
+    def gross(self) -> Decimal:
+        return self.amount + self.vat
+
+
+client = dynamoxy.testing.memory_client(tables=(User, Order, Entry, Sale))
+users, orders, entries = client.model(User), client.model(Order), client.model(Entry)
+await User.create(client, user_id="u1", email="ada@example.com", visits=120)
+await User.create(client, user_id="u2", email="bo@example.com")
+await Customer.create(client, customer_id="c1")
+await orders.batch_put(Order(customer_id="c1", order_id=f"o{n}", status="paid") for n in range(1, 4))
+await entries.batch_put(Entry(account_id="a1", seq=seq, amount=Decimal(seq % 7)) for seq in range(90, 260))
+await client.model(Sale).batch_put(Sale(sale_id=f"s{n}", amount=Decimal(n), vat=Decimal(n) / 4) for n in range(10))
+-->
+
 ```python
 user = await User.get(client, "u1")                           # None when missing
 order = await Order.get(client, customer_id="c1", order_id="o1", consistent=True)
@@ -31,8 +91,8 @@ of `get` is the client only when it is a `dynamoxy.Client`; a key value never is
 
 ```python
 user = await users.get("u1")                       # None when missing
-user = await users.get_or_raise("u1")              # ItemNotFoundError
 user = await users.get("u1", consistent=True)      # strongly consistent (2x read cost)
+user = await users.get_or_raise("u1")              # ItemNotFoundError
 order = await orders.get(customer_id="c1", order_id="o1")
 found = await users.batch_get(["u1", "u2"])        # any number of keys, order kept, missing skipped
 await users.refresh(user)                          # reload in place (consistent by default)
@@ -116,6 +176,13 @@ bytewise. `datetime` fields store sortable text, so time ranges work with `betwe
 
 ## Pagination with cursors
 
+<!-- example: setup
+def send_to_client(items: list[Entry], cursor: str | None) -> None: ...
+
+
+cursor_from_client = (await query.page_size(25).page()).cursor
+-->
+
 ```python
 page = await query.page_size(25).page()
 send_to_client(page.items, page.cursor)          # cursor: str | None
@@ -146,10 +213,14 @@ over, so each page costs its round trip plus what happens to it: decoding, hydra
 work your loop does with it. `prefetch(pages=1)` requests up to `pages` pages ahead: the request
 for the next page starts as soon as a page arrives, so its round trip overlaps with that work.
 
+<!-- example: setup
+async def migrate(order: Order) -> None: ...
+-->
+
 ```python
 async for order in orders.query(customer_id="c1").prefetch():  # exports, backfills, migrations
     await migrate(order)
-everything = await orders.query(index="by_status", status="paid").hydrate().prefetch(2).all()
+paid = await orders.query(index="by_status", status="paid").hydrate().prefetch(2).all()
 ```
 
 Pages, cursors, limits and errors are those of a read without it; an error of a request made
@@ -179,7 +250,7 @@ then reads only what it needs and keeps the model's properties and methods:
 
 ```python
 sales = await client.model(Sale).scan().segments(8).project(Sale.amount, Sale.vat, as_model=True).all()
-total = sum(sale.gross for sale in sales)  # a property of Sale
+revenue = sum((sale.gross for sale in sales), Decimal(0))  # a property of Sale
 ```
 
 The fields left out take what a missing attribute reads as (`None`, an empty set, their
@@ -230,6 +301,10 @@ Entries of an index with a `KEYS_ONLY` or `INCLUDE` projection hold only some at
   ([ADR 0021](../adr/0021-index-reads-follow-dynamodbs-refusals.md)).
 
 ## Scans
+
+<!-- example: setup
+worker_index = 0
+-->
 
 ```python
 async for user in users.scan().filter(User.visits > 100):  # or User.scan(client).filter(...)
