@@ -11,6 +11,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+import dynamoxy
 from dynamoxy.query import decode_cursor, encode_cursor
 
 key_values = st.one_of(
@@ -42,14 +43,14 @@ def test_no_key_means_no_cursor() -> None:
 
 @pytest.mark.parametrize("cursor", ["", "%%%", "bm90IGpzb24", "WzFd", "eyJhIjogeyJYIjogMX19"])
 def test_invalid_cursors(cursor: str) -> None:
-    with pytest.raises(ValueError, match="invalid cursor"):
+    with pytest.raises(dynamoxy.ValidationError, match="invalid cursor"):
         decode_cursor(cursor)
 
 
 def test_invalid_cursors_do_not_quote_their_contents() -> None:
     # A cursor holds key values, which may be personal data.
     cursor = base64.urlsafe_b64encode(json.dumps({"pk": {"N": "ada@example.com"}}).encode()).decode()
-    with pytest.raises(ValueError, match="invalid cursor") as caught:
+    with pytest.raises(dynamoxy.ValidationError, match="invalid cursor") as caught:
         decode_cursor(cursor)
     assert "ada@example.com" not in str(caught.value)
 
@@ -60,5 +61,5 @@ def test_crafted_deep_cursors_are_invalid(levels: int) -> None:
     # nested deeper than the JSON parser goes raised RecursionError.
     text = '{"pk": ' + '{"L": [' * levels + '{"S": "x"}' + "]}" * levels + "}"
     cursor = base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
-    with pytest.raises(ValueError, match="invalid cursor"):
+    with pytest.raises(dynamoxy.ValidationError, match="invalid cursor"):
         decode_cursor(cursor)

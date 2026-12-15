@@ -25,8 +25,20 @@ import json
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
 
 from dynamoxy import _core
-from dynamoxy.errors import DynamoxyError
-from dynamoxy.expressions import Condition, ExpressionBuilder, F, Path, and_, as_condition, attribute_roots, path_of
+from dynamoxy.errors import DynamoxyError, validation_error
+from dynamoxy.expressions import (
+    And,
+    Compare,
+    Condition,
+    ExpressionBuilder,
+    F,
+    Path,
+    Value,
+    and_,
+    as_condition,
+    attribute_roots,
+    path_of,
+)
 from dynamoxy.results import ConsumedCapacity, Page
 
 if TYPE_CHECKING:
@@ -50,25 +62,37 @@ def encode_cursor(key: dict[str, Any] | None) -> str | None:
 
 
 def decode_cursor(cursor: str) -> dict[str, Any]:
-    """The ``ExclusiveStartKey`` encoded by :func:`encode_cursor`.
+    """The ``LastEvaluatedKey`` a cursor of :func:`encode_cursor` holds.
 
     Raises:
-        ValueError: The cursor is not one dynamoxy produced.
+        ValidationError: The cursor is not one dynamoxy produced (a cursor is input from a
+            client, like a key value).
     """
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
         wire = json.loads(base64.urlsafe_b64decode(padded.encode()))
     except RecursionError:  # JSON nested too deeply for the parser: no cursor dynamoxy encoded
-        raise ValueError("invalid cursor: it does not hold a key that dynamoxy encoded") from None
+        raise validation_error("invalid cursor: it does not hold a key that dynamoxy encoded") from None
     except ValueError as error:
-        raise ValueError(f"invalid cursor: {error}") from None
+        raise validation_error(f"invalid cursor: {error}") from None
     if not isinstance(wire, dict):
-        raise ValueError("invalid cursor: not an object")
+        raise validation_error("invalid cursor: not an object")
     try:
         return _core.from_wire(wire)
     except (ValueError, TypeError, DynamoxyError):
         # Not the detail: a cursor holds key values, which stay out of messages.
-        raise ValueError("invalid cursor: it does not hold a key that dynamoxy encoded") from None
+        raise validation_error("invalid cursor: it does not hold a key that dynamoxy encoded") from None
+
+
+def _partition_of(condition: Condition | None) -> tuple[str, Any] | None:
+    """The partition key attribute and value of a query's key condition (``pk = value [AND ...]``)."""
+    first = condition.parts[0] if isinstance(condition, And) and condition.parts else condition
+    if not isinstance(first, Compare) or first.operator != "=":
+        return None
+    left, right = first.left, first.right
+    if not isinstance(left, Path) or len(left.elements) != 1 or not isinstance(right, Value):
+        return None
+    return str(left.elements[0]), right.value
 
 
 #: The key attribute names of what a read targets (the table's key, plus the index key for index
@@ -324,8 +348,22 @@ class _Reader[T]:
             )
 
     def after(self, cursor: str | dict[str, Any] | None) -> Self:
-        """Continues after a cursor (``page.cursor``) or a raw ``LastEvaluatedKey``."""
+        """Continues after a cursor (``page.cursor``) or a raw ``LastEvaluatedKey``.
+
+        Raises:
+            ValidationError: The cursor is not one dynamoxy produced, or it continues a query of
+                another partition (checked before any request: the partition comes from the query,
+                never from the cursor).
+        """
         start = decode_cursor(cursor) if isinstance(cursor, str) else cursor
+        partition = _partition_of(self._key_condition)
+        if start is not None and partition is not None:
+            name, value = partition
+            if name not in start or start[name] != value:
+                raise validation_error(
+                    "invalid cursor: it continues a query of another partition (or of another table or index); "
+                    "give a cursor only to the query whose page returned it"
+                )
         return self._replace(start=start)
 
     def _with_projection(self, *paths: Path[Any] | str, as_model: bool = False) -> _Reader[Any]:

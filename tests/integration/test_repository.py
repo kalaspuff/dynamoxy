@@ -419,8 +419,27 @@ async def test_query_order_paging_and_cursors(events: dynamoxy.Repository[Event]
         await query.one()
     with pytest.raises(dynamoxy.ItemNotFoundError):
         await query.where(Event.seq > 100).one()
-    with pytest.raises(ValueError, match="invalid cursor"):
+    with pytest.raises(dynamoxy.ValidationError, match="invalid cursor"):
         await query.after("not-a-cursor").page()
+
+
+async def test_cursors_of_another_partition_are_refused_before_any_request(
+    events: dynamoxy.Repository[Event],
+) -> None:
+    await events.batch_put([Event(stream=stream, seq=seq, kind="k") for stream in ("a", "b") for seq in range(3)])
+    page = await events.query(stream="a").page_size(1).page()
+    assert page.cursor is not None
+    with dynamoxy.collect() as collected:
+        with pytest.raises(dynamoxy.ValidationError, match="invalid cursor: it continues a query of another partition"):
+            events.query(stream="b").after(page.cursor)
+        raw = events.table.query(dynamoxy.F("stream") == "b")
+        with pytest.raises(dynamoxy.ValidationError, match="another partition"):
+            raw.after(page.cursor)
+        with pytest.raises(dynamoxy.ValidationError, match="another partition"):
+            events.query(stream="b").after({"seq": 0})
+    assert collected.calls == 0
+    following = await events.query(stream="a").page_size(1).after(page.cursor).page()
+    assert [event.seq for event in following] == [1]
 
 
 async def test_limits_bound_requests_and_cursors_continue_after_the_last_item(

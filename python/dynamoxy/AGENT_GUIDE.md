@@ -532,7 +532,9 @@ next_page = await entries.query(account_id="a1").page_size(50).after(page.cursor
 
 Cursors are URL-safe but **not signed**: they encode the last key read. Do not trust cursors
 from untrusted clients for authorization decisions; re-check access on every page (the query's
-partition key must come from your own logic, not from the cursor).
+partition key must come from your own logic, not from the cursor). `after()` raises
+`ValidationError` (a 400 in an API) for a cursor dynamoxy did not produce or one of another
+partition, before any request.
 
 `page_size(n)` is DynamoDB's `Limit` (items *evaluated* per request, before filters); `limit(n)`
 caps the items returned in total, and `page()` evaluates at most `limit` items too. A filtered page
