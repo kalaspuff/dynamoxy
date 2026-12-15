@@ -32,6 +32,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- A failed `tx.check()`, and a failed `condition=` of a dict-level transaction operation
+  (`tx.put_item()`, ...), give the cancellation reason a `ConditionalCheckFailedError` (with
+  `.item`, `None` when no item has the key, and `.key`) in `reason.error` and `error.errors`, as
+  the transactions guide said, where they gave `None`. Cancellation reasons also have `.step`, the
+  position of the `tx.*()` call that planned the operation: `.index` counts the guard items of
+  unique values too, so it did not tell which call failed. `TransactionCanceledError`'s docstring
+  points to `.cancellation_reasons` instead of the raw `.reasons`.
 - `table.delete_table()` and `client.delete_tables()` wait until a table being created or updated,
   or an index being created or deleted, is active, and delete it then, where they raised
   `ResourceInUseError` ("Cannot delete table while indexes are being created, updated, or

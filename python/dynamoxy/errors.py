@@ -214,6 +214,21 @@ class ItemNotFoundError(DynamoxyError):
         self.message = message
 
 
+def condition_failed(
+    message: str, item: dict[str, Any] | None, key: dict[str, Any] | None, cause: BaseException | None = None
+) -> ConditionalCheckFailedError:
+    """A :class:`ConditionalCheckFailedError` with the stored ``item`` and the ``key`` written.
+
+    It carries the service fields of ``cause`` (``.request_id``, ``.attempts``, ...).
+    """
+    error = ConditionalCheckFailedError(message)
+    error.item = item
+    error.key = key
+    error.message = message
+    _copy_service_fields(error, cause)
+    return error
+
+
 def _copy_service_fields(target: DynamoxyError, source: BaseException | None) -> None:
     if source is None:
         return
@@ -372,10 +387,16 @@ class CancellationReason:
         message: Details from DynamoDB.
         item: The item as it was, when the operation asked for it on condition failure (left out
             of ``repr()``).
-        error: A specific error for this operation when dynamoxy knows what the condition meant
-            (``ItemAlreadyExistsError``, ``VersionConflictError``, ``UniqueConstraintError``),
-            else ``None``.
+        error: A specific error for this operation when its condition failed:
+            ``ItemAlreadyExistsError``, ``VersionConflictError``, ``UniqueConstraintError`` or
+            ``ItemNotFoundError`` where dynamoxy knows what the condition meant, else
+            ``ConditionalCheckFailedError`` for the condition of the operation (``tx.check()``,
+            ``condition=``), with ``.item`` and ``.key``; ``ItemTooLargeError`` for an item over the
+            limit; ``None`` otherwise.
         operation: A description of the operation (``"put User"``), when known.
+        step: Position of the transaction's operation (``tx.create()``, ``tx.check()``, ...) that
+            planned this one, when known. It differs from ``index`` when dynamoxy adds operations
+            (the guard items of unique values), which share the step of the write that owns them.
     """
 
     index: int
@@ -384,6 +405,7 @@ class CancellationReason:
     item: dict[str, Any] | None = field(default=None, repr=False)
     error: DynamoxyError | None = None
     operation: str | None = None
+    step: int | None = None
 
     @property
     def failed(self) -> bool:

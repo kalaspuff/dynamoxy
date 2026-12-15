@@ -119,10 +119,14 @@ except dynamoxy.TransactionCanceledError as error:
 - `reason.code` is DynamoDB's code: `"None"` (this operation was fine), `"ConditionalCheckFailed"`,
   `"TransactionConflict"`, `"ValidationError"`, `"ThrottlingError"`, `"DuplicateItem"`, ...
 - `reason.operation` names the operation (`"create Order"`, `"check Coupon"`, `"put events"`).
-- `reason.item` is the stored item when a condition failed.
-- `reason.error` is the specific error when dynamoxy knows what the condition meant:
-  `ItemAlreadyExistsError`, `VersionConflictError`, `UniqueConstraintError`,
-  `ItemNotFoundError`, or `ConditionalCheckFailedError` for your own condition.
+- `reason.index` is the position in the request, which holds the guard items of unique values
+  too; `reason.step` is the position of the `tx.*()` call that planned the operation (a guard's
+  is its owner's), so match reasons to your calls by `step`.
+- `reason.item` is the stored item when a condition failed (`None` when no item has the key).
+- `reason.error` is the specific error of every failed condition: `ItemAlreadyExistsError`,
+  `VersionConflictError`, `UniqueConstraintError` or `ItemNotFoundError` where dynamoxy knows
+  what the condition meant, else `ConditionalCheckFailedError` for the condition of a
+  `tx.check()` or a `condition=` (with `.item` and `.key`).
 - `error.errors` lists those specific errors.
 
 Transactions canceled only because of conflicts with other transactions are retried
