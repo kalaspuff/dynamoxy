@@ -11,7 +11,7 @@ mod runtime;
 
 use dynamoxy_core::expr::{ExpressionInput, apply_update, parse_request, reserved, validate_update};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict};
 
 use crate::convert::{
     PyStrMap, PyValues, item_to_py, py_item_to_wire, py_to_item, py_to_wire, wire_item_to_py, wire_value_to_py,
@@ -58,6 +58,30 @@ fn value_to_wire<'py>(value: &Bound<'py, PyAny>, base64_binary: bool) -> PyResul
 #[pyfunction]
 fn value_from_wire<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     wire_value_to_py(value, "value")
+}
+
+/// The 32-byte key of `key`, or a `ValueError`.
+fn seal_key(key: &[u8]) -> PyResult<&[u8; dynamoxy_core::seal::KEY_LEN]> {
+    key.try_into().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "a sealing key has {} bytes, got {}",
+            dynamoxy_core::seal::KEY_LEN,
+            key.len()
+        ))
+    })
+}
+
+/// Encrypts and authenticates `plaintext` with a 32-byte `key`, bound to `aad`
+/// (AES-256-GCM-SIV, a random nonce; sealed cursors).
+#[pyfunction]
+fn seal<'py>(py: Python<'py>, key: &[u8], aad: &[u8], plaintext: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    Ok(PyBytes::new(py, &dynamoxy_core::seal::seal(seal_key(key)?, aad, plaintext)))
+}
+
+/// The plaintext that `seal()` sealed with `key` and `aad`, or `None` for anything else.
+#[pyfunction]
+fn unseal<'py>(py: Python<'py>, key: &[u8], aad: &[u8], sealed: &[u8]) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    Ok(dynamoxy_core::seal::open(seal_key(key)?, aad, sealed).map(|plaintext| PyBytes::new(py, &plaintext)))
 }
 
 /// Whether `name` is a DynamoDB reserved word (it must be written with a `#placeholder`).
@@ -160,6 +184,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(from_wire, m)?)?;
     m.add_function(wrap_pyfunction!(value_to_wire, m)?)?;
     m.add_function(wrap_pyfunction!(value_from_wire, m)?)?;
+    m.add_function(wrap_pyfunction!(seal, m)?)?;
+    m.add_function(wrap_pyfunction!(unseal, m)?)?;
     m.add_function(wrap_pyfunction!(is_reserved_word, m)?)?;
     m.add_function(wrap_pyfunction!(is_item_size_message, m)?)?;
     m.add_function(wrap_pyfunction!(_check_expressions, m)?)?;

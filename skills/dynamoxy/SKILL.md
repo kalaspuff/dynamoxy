@@ -42,7 +42,7 @@ It is authoritative for the installed version; this skill only summarizes it.
    `before_delete`/`after_delete`, `after_load`; writes by key run none.
 6. Every query needs a partition key value; add a `GlobalIndex` per access pattern. No `scan()` on
    request paths. Paginate with `page()` / `cursor` / `after(cursor)`; never trust cursors for
-   authorization. Reads are eventually consistent: pass `consistent=True` (`get`, `query`,
+   authorization, and give a web API's client a `cursor_secret` so its cursors are sealed. Reads are eventually consistent: pass `consistent=True` (`get`, `query`,
    `scan`; not on a `GlobalIndex`) to read your own writes. Reads of a `KEYS_ONLY`/`INCLUDE`
    global index need `.hydrate()` (full items) or `.project(...)` (dicts of what it holds), and
    query filters may only name what an index holds. `where()` takes one sort key condition (use
