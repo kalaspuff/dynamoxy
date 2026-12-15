@@ -58,6 +58,7 @@ DOCUMENTS = (
     *sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "docs" / "guides").glob("*.md")),
     "python/dynamoxy/AGENT_GUIDE.md",
     "skills/dynamoxy/SKILL.md",
+    "examples/README.md",
 )
 #: Where ``generate`` writes the modules (ignored by git).
 GENERATED = ROOT / "build" / "doc_examples"

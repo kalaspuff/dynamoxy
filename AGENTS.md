@@ -165,7 +165,7 @@ behaviour, `docs/architecture.md` for structural changes, a new ADR for decision
 everywhere, and `CHANGELOG.md` notes under `[Unreleased]` when the commit message is not enough.
 The README stays short and links to the docs.
 
-Every ```python block of README.md, `docs/guides/`, AGENT_GUIDE.md and `skills/dynamoxy/SKILL.md`
+Every ```python block of README.md, `docs/guides/`, AGENT_GUIDE.md, `skills/dynamoxy/SKILL.md` and `examples/README.md`
 is code that runs and type-checks: the blocks of a document run in order, in one namespace, as a
 reader follows them (`tests/integration/test_doc_examples.py`), and `scripts/check_typing.py`
 checks them with pyright, mypy, pyrefly and ty. `scripts/doc_examples.py` explains how; mark a

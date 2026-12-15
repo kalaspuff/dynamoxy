@@ -367,7 +367,7 @@ def problems() -> list[Problem]:
     found: list[Problem] = []
     for document in doc_examples.DOCUMENTS:
         for line, span in spans(document):
-            if span.startswith(("pip ", "uv ", "python ", "$", "--", "class ", "def ")) or span in names:
+            if span.startswith(("pip ", "uv ", "python ", "$", "--", "class ", "def ", "async def ")) or span in names:
                 continue
             for chain in CHAIN.finditer(span):
                 if chain[0] in names:

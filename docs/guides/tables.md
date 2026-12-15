@@ -83,7 +83,7 @@ await table.update_settings(stream="NEW_AND_OLD_IMAGES")   # stream=False disabl
 await table.update_settings(deletion_protection=True, table_class="STANDARD_INFREQUENT_ACCESS")
 await table.add_index(dynamoxy.IndexDefinition(name="by_kind", kind="global", partition_key=("kind", "S")))
 await table.delete_index("by_kind")
-await client.table("events-2025").delete_table()  # refused while deletion protection is on
+await client.table("events-2025").delete_table()  # another table: `events` has deletion protection now
 names = await client.list_tables()
 ```
 

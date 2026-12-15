@@ -1,5 +1,6 @@
 {
   "include": [".", "../../examples", "../../build/doc_examples"],
+  "extraPaths": ["../.."],
   "pythonVersion": "3.12",
   "reportUnnecessaryTypeIgnoreComment": "error"
 }

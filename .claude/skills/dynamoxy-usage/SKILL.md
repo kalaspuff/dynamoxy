@@ -20,7 +20,7 @@ description: Write or review code that uses dynamoxy (examples, docs snippets, t
    `examples/README.md` (checked).
 5. Code blocks in `python/dynamoxy/AGENT_GUIDE.md` are formatted by `ruff format` (run it after
    editing the guide; it leaves the setup comments below alone); keep them valid Python.
-6. Every ```python block of README.md, `docs/guides/`, AGENT_GUIDE.md and `skills/dynamoxy/SKILL.md`
+6. Every ```python block of README.md, `docs/guides/`, AGENT_GUIDE.md, `skills/dynamoxy/SKILL.md` and `examples/README.md`
    runs, in order and in one namespace per document, and type-checks with pyright, mypy, pyrefly
    and ty (`scripts/doc_examples.py`; AGENTS.md, "Documentation duties", has the details). Write
    blocks a reader can run one after another: no item used after the block deleted it, no
