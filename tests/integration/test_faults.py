@@ -36,7 +36,11 @@ class Note(Model, table="notes"):
 
 @pytest.fixture
 async def client() -> AsyncIterator[dynamoxy.Client]:
-    async with testing.memory_client(retry=dynamoxy.RetryPolicy(max_attempts=3, base_delay=0, max_delay=0)) as client:
+    async with testing.memory_client(
+        retry=dynamoxy.RetryPolicy(
+            max_attempts=3, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0
+        )
+    ) as client:
         await client.create_tables(User, Event)
         yield client
 
@@ -114,7 +118,10 @@ async def test_faults_target_tables_and_run_out(client: dynamoxy.Client) -> None
 
 async def test_slow_attempts_time_out_and_are_retried() -> None:
     async with testing.memory_client(
-        timeout=0.05, retry=dynamoxy.RetryPolicy(max_attempts=2, base_delay=0, max_delay=0)
+        timeout=0.05,
+        retry=dynamoxy.RetryPolicy(
+            max_attempts=2, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0
+        ),
     ) as client:
         await client.create_tables(Event)
         testing.inject_fault(client, operation="GetItem", latency=0.5)
@@ -129,7 +136,9 @@ async def test_slow_attempts_time_out_and_are_retried() -> None:
 async def test_total_timeout_ends_a_call_across_its_attempts() -> None:
     # Attempts of up to 10 s each, 0.2 s in all: the first attempt is cut at the limit, and the
     # call raises its error as when attempts run out.
-    policy = dynamoxy.RetryPolicy(max_attempts=10, base_delay=0, max_delay=0, total_timeout=0.2)
+    policy = dynamoxy.RetryPolicy(
+        max_attempts=10, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0, total_timeout=0.2
+    )
     async with testing.memory_client(timeout=10, retry=policy) as client:
         await client.create_tables(Event)
         testing.inject_fault(client, operation="GetItem", latency=5, times=10)
@@ -169,7 +178,9 @@ async def test_writes_cut_by_total_timeout_are_settled_by_write_id() -> None:
 
 
 async def test_timeouts_of_writes_can_be_left_to_the_caller() -> None:
-    policy = dynamoxy.RetryPolicy(max_attempts=3, base_delay=0, max_delay=0, retry_timeouts=False)
+    policy = dynamoxy.RetryPolicy(
+        max_attempts=3, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0, retry_timeouts=False
+    )
     async with testing.memory_client(timeout=0.05, retry=policy) as client:
         await client.create_tables(Event)
         testing.inject_fault(client, operation="PutItem", latency=0.5)
@@ -181,7 +192,9 @@ async def test_timeouts_of_writes_can_be_left_to_the_caller() -> None:
 
 
 async def test_without_retries_of_timeouts_lost_writes_are_not_retryable() -> None:
-    policy = dynamoxy.RetryPolicy(max_attempts=3, base_delay=0, max_delay=0, retry_timeouts=False)
+    policy = dynamoxy.RetryPolicy(
+        max_attempts=3, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0, retry_timeouts=False
+    )
     async with testing.memory_client(retry=policy) as client:
         await client.create_tables(Event, Plain)
         table = client.table("plain")
@@ -306,7 +319,9 @@ async def test_writes_that_run_out_of_attempts_after_a_lost_response_are_settled
 
 
 async def test_calls_in_progress_finish_their_retries_after_close() -> None:
-    async with testing.memory_client(timeout=0.05, retry=dynamoxy.RetryPolicy(base_delay=0, max_delay=0)) as client:
+    async with testing.memory_client(
+        timeout=0.05, retry=dynamoxy.RetryPolicy(base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0)
+    ) as client:
         await client.create_tables(Event)
         testing.inject_fault(client, operation="PutItem", latency=0.5)  # the first attempt times out
         put = asyncio.create_task(client.model(Event).create(event(1)))
@@ -625,7 +640,11 @@ async def test_blocks_that_raise_keep_their_writes_queued() -> None:
 
 
 async def test_tables_created_by_an_attempt_whose_response_was_lost_are_created() -> None:
-    async with testing.memory_client(retry=dynamoxy.RetryPolicy(max_attempts=3, base_delay=0, max_delay=0)) as client:
+    async with testing.memory_client(
+        retry=dynamoxy.RetryPolicy(
+            max_attempts=3, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0
+        )
+    ) as client:
         testing.inject_fault(client, operation="CreateTable", lose_response=True)
         assert await client.create_tables(User) == [client.table_name("users")]
         assert client.metrics().operations["CreateTable"].attempts == 2
@@ -692,3 +711,42 @@ async def test_a_table_refused_deletion_is_described_before_it_is_tried_again(
         else:  # nothing more to do: no second DeleteTable
             await table.delete_table(wait=False)
             assert deletes == ["DeleteTable"]
+
+
+async def test_a_spent_retry_budget_stops_retries_across_calls() -> None:
+    # 20 tokens pay for four retries after throttling: the first call spends them, the second
+    # fails at its first attempt, and successes give tokens back.
+    policy = dynamoxy.RetryPolicy(
+        max_attempts=10, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0, budget=20
+    )
+    async with testing.memory_client(retry=policy) as client:
+        await client.create_tables(Event)
+        events = client.model(Event)
+        testing.inject_fault(client, operation="PutItem", error="throttling", times=100)
+        with testing.capture_events(client, "request.gave_up") as gave_up, dynamoxy.collect() as collected:
+            for seq in (1, 2):
+                with pytest.raises(dynamoxy.ThrottlingError):
+                    await events.put(event(seq))
+        assert [record.attempts for record in collected.records] == [5, 1]
+        assert [entry.fields["reason"] for entry in gave_up] == ["retry_budget", "retry_budget"]
+        client.store.clear_faults()  # type: ignore[union-attr]
+        for seq in range(5):
+            await events.put(event(seq))
+        testing.inject_fault(client, operation="PutItem", error="throttling", times=100)
+        with dynamoxy.collect() as collected, pytest.raises(dynamoxy.ThrottlingError):
+            await events.put(event(9))
+        assert [record.attempts for record in collected.records] == [2]
+        client.store.clear_faults()  # type: ignore[union-attr]
+
+
+def test_retry_policies_take_throttle_delays_and_a_budget() -> None:
+    policy = dynamoxy.RetryPolicy()
+    assert (policy.throttle_base_delay, policy.throttle_max_delay, policy.budget) == (1.0, 20.0, 500)
+    core = dynamoxy.RetryPolicy(throttle_base_delay=0.5, throttle_max_delay=30, budget=None).to_core()
+    assert (core["throttle_base_delay"], core["throttle_max_delay"], core["budget"]) == (0.5, 30.0, None)
+    with pytest.raises(ValueError, match="throttle_max_delay"):
+        dynamoxy.RetryPolicy(throttle_base_delay=2, throttle_max_delay=1)
+    with pytest.raises(ValueError, match=r"budget must be at least 1 \(None disables it\)"):
+        dynamoxy.RetryPolicy(budget=0)
+    with pytest.raises(TypeError, match="budget must be an int"):
+        dynamoxy.RetryPolicy(budget=1.5)  # type: ignore[arg-type]

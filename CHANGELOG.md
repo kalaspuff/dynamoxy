@@ -27,8 +27,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `batch.incomplete` have a `reason` field. It replaces the guide's advice to wrap calls in
   `asyncio.timeout()`, which raises `TimeoutError` without settling or recording the call
   ([errors and retries](docs/guides/errors-and-retries.md#timeouts)).
+- A client-wide retry budget, `RetryPolicy(budget=500)`, as in the AWS SDKs' standard retry
+  mode: a retry after throttling takes 5 tokens, any other retry 14, and a success gives them
+  back; when too few are left, calls stop retrying (`request.gave_up` with
+  `reason="retry_budget"`), so an outage is not multiplied by `max_attempts`. `budget=None`
+  disables it ([ADR 0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)).
 
 ### Changed
+
+- [**breaking**] Throttled requests, and rounds of a managed batch's unprocessed items, back off
+  with `RetryPolicy(throttle_base_delay=1.0, throttle_max_delay=20.0)` (the AWS SDKs' values)
+  instead of `base_delay` and `max_delay`: a throttled call now waits up to 7 s with the default
+  four attempts, where it waited up to 0.35 s
+  ([ADR 0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)).
 
 - [**breaking**] `query.after(cursor)` refuses a cursor of a query of another partition (another
   tenant's, say) with `dynamoxy.InvalidCursorError`, a `ValidationError` with a `FieldError` for

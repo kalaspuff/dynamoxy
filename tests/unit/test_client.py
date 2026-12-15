@@ -246,7 +246,9 @@ async def test_middleware_added_during_a_call_applies_to_later_calls() -> None:
 
 async def test_every_event_of_a_call_reaches_hooks_before_it_returns() -> None:
     # Without `async with`, no task delivers events while calls run: only the call itself does.
-    retry = dynamoxy.RetryPolicy(max_attempts=700, base_delay=0, max_delay=0)
+    retry = dynamoxy.RetryPolicy(
+        max_attempts=700, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0, budget=None
+    )
     client = testing.memory_client(retry=retry, event_buffer=4096)
     try:
         await client.create_tables(Event)
@@ -406,7 +408,7 @@ async def test_partiql_writes_count_as_writes() -> None:
 
 
 async def test_retries_count_the_attempts_beyond_the_first_of_each_request() -> None:
-    retry = dynamoxy.RetryPolicy(max_attempts=5, base_delay=0, max_delay=0)
+    retry = dynamoxy.RetryPolicy(max_attempts=5, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0)
     async with testing.memory_client(retry=retry, batch_max_rounds=1) as client:
         await client.create_tables(Event)
         events = client.model(Event)
