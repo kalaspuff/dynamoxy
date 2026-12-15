@@ -126,7 +126,8 @@ except dynamoxy.TransactionCanceledError as error:
 - `reason.error` is the specific error of every failed condition: `ItemAlreadyExistsError`,
   `VersionConflictError`, `UniqueConstraintError` or `ItemNotFoundError` where dynamoxy knows
   what the condition meant, else `ConditionalCheckFailedError` for the condition of a
-  `tx.check()` or a `condition=` (with `.item` and `.key`).
+  `tx.check()` or a `condition=` (with `.item`, and `.key` for checks, updates and deletes; a
+  `tx.put_item()` carries the whole item, not a key).
 - `error.errors` lists those specific errors.
 
 Transactions canceled only because of conflicts with other transactions are retried

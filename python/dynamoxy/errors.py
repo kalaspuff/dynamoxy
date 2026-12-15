@@ -391,7 +391,8 @@ class CancellationReason:
             ``ItemAlreadyExistsError``, ``VersionConflictError``, ``UniqueConstraintError`` or
             ``ItemNotFoundError`` where dynamoxy knows what the condition meant, else
             ``ConditionalCheckFailedError`` for the condition of the operation (``tx.check()``,
-            ``condition=``), with ``.item`` and ``.key``; ``ItemTooLargeError`` for an item over the
+            ``condition=``), with ``.item`` and ``.key`` (``None`` for a ``put_item()``,
+            which writes an item rather than a key); ``ItemTooLargeError`` for an item over the
             limit; ``None`` otherwise.
         operation: A description of the operation (``"put User"``), when known.
         step: Position of the transaction's operation (``tx.create()``, ``tx.check()``, ...) that

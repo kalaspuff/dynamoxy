@@ -152,7 +152,7 @@ async def test_failed_checks_and_dict_level_conditions_have_specific_errors(
     assert isinstance(raw, dynamoxy.ConditionalCheckFailedError)
     assert raw.key == {"stream": "s", "seq": 1}
     assert isinstance(put, dynamoxy.ConditionalCheckFailedError)
-    assert put.key is None
+    assert put.key is None, "a put carries an item, not a key"
     assert error.errors == tuple(reason.error for reason in reasons)
 
 
