@@ -40,6 +40,18 @@ how values are stored and validated, and type checkers understand the constructo
 fields, defaults, automatic fields). On the class, attributes are typed expression paths
 (`User.visits > 3`, `User.visits.add(1)`); on instances they are values.
 
+### Type checkers
+
+dynamoxy supports and is tested with four type checkers: pyright (and VS Code's Pylance, which is
+pyright), mypy, pyrefly and ty (from 1.4). Each of them infers the same types for the public API and
+refuses the same mistakes: wrong or missing constructor arguments, `User.visits > "3"`,
+`increment(User.name)`, a `Wallet` given to a `Repository[User]`. CI checks this on every change
+with a typing suite (`tests/typecheck` in the repository) and the examples. ty 1.4 has no known
+gaps there. One difference to know when you suppress an error: ty ignores
+`# type: ignore[code]` comments that carry other checkers' codes (such as mypy's `arg-type`), and
+only honours a bare `# type: ignore`, `# type: ignore[ty:<rule>]` or its own
+`# ty: ignore[<rule>]` ([ty's suppression comments](https://docs.astral.sh/ty/suppression/)).
+
 ## Connect
 
 ```python

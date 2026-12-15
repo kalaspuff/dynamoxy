@@ -44,7 +44,7 @@ def deprecated_backport(
             warnings.warn(message, category, stacklevel=stacklevel + 1)
             return function(*args, **kwargs)
 
-        function.__deprecated__ = wrapper.__deprecated__ = message  # type: ignore[attr-defined]
+        function.__deprecated__ = wrapper.__deprecated__ = message  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         return wrapper
 
     return decorator

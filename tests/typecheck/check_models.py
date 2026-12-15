@@ -1,14 +1,17 @@
-"""Static typing of the public API, checked by pyright, mypy and pyrefly (``scripts/check_typing.py``).
+"""Static typing of the public API, checked by pyright, mypy, pyrefly and ty (``scripts/check_typing.py``).
 
 Nothing here runs: the module is only type-checked. ``assert_type`` pins what each checker infers,
 and every line that must be refused carries ``# type: ignore[<mypy's code>]``: mypy
 (``warn_unused_ignores``) and pyright (``reportUnnecessaryTypeIgnoreComment``) fail when such a
-line type-checks, and the script fails when pyrefly's errors fall on any other line.
+line type-checks, and the script fails when pyrefly's or ty's errors fall on any other line (ty
+ignores ``# type: ignore[code]`` comments with other checkers' codes). A line where ty differs
+says so with a link to ty's issue (see the script's docstring).
 """
 
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Any, Literal, assert_type
 
 import pydantic
@@ -240,3 +243,53 @@ def json_values() -> None:
     hook = Hook(hook_id="h1", payload={"ratio": 0.5, "rows": [{"x": 1}, None, "s"], "on": True})
     assert_type(hook.payload, dict[str, dynamoxy.JsonValue])
     Hook(hook_id="h2", payload={"at": datetime.now()})  # type: ignore[dict-item]
+
+
+class Address(dynamoxy.Document):
+    street: Attr[str]
+    zip_code: Attr[str | None] = field(default=None)
+
+
+class Account(Model, table="typing-accounts"):
+    account_id: Attr[str] = partition_key()
+    opened: Attr[datetime] = sort_key()
+    balance: Attr[Decimal] = field(default=Decimal(0))
+    address: Attr[Address | None] = field(default=None)
+    labels: Attr[list[str]] = field(default_factory=list)
+    gsi1pk: Attr[str] = field(template="ACCOUNT#{account_id}")
+    created_at: Attr[datetime | None] = dynamoxy.created_at()
+
+
+async def documents_and_instances(client: dynamoxy.Client, account: Account) -> None:
+    assert_type(Account.balance, Attr[Decimal])
+    assert_type(account.balance, Decimal)
+    assert_type(account.address, Address | None)
+    assert_type(account.gsi1pk, str)
+    assert_type(account.created_at, datetime | None)
+    assert_type(Address(street="Main St").street, str)
+    Address(street=1)  # type: ignore[arg-type]
+    Account(account_id="a1", opened=datetime.now(), gsi1pk="ACCOUNT#a1")  # type: ignore[call-arg]
+    assert_type(await account.save(), Account)
+    assert_type(await account.refresh(), Account)
+    assert_type(await account.delete(), Account | None)
+    assert_type(await account.update(Account.balance.set(3)), Account)
+    assert_type(await account.increment(Account.balance, 2), Account)
+    assert_type(Account.key("a1", datetime.now()), dict[str, Any])
+
+
+async def query_builders(client: dynamoxy.Client) -> None:
+    query = Account.query(client, account_id="a1").where(Account.opened > datetime.now()).limit(3).reverse()
+    assert_type(query, dynamoxy.Query[Account])
+    assert_type(await query.page(), dynamoxy.Page[Account])
+    assert_type(await query.count(), int)
+    assert_type(await query.exists(), bool)
+    async for account in query:
+        assert_type(account, Account)
+    async for page in query.pages():
+        assert_type(page.items, list[Account])
+    assert_type(Account.labels.append(["x"]), dynamoxy.UpdateAction)
+    assert_type(Account.opened.between(datetime.now(), datetime.now()), dynamoxy.Condition)
+    assert_type((Account.balance > 3) & Account.account_id.begins_with("a"), dynamoxy.Condition)
+    assert_type(dynamoxy.attr(Wallet.balance).is_in([1, 2]), dynamoxy.Condition)
+    _ = Account.opened > "yesterday"  # type: ignore[operator]
+    Account.query(client, account_id="a1").where(Account.opened > datetime.now()).limit("3")  # type: ignore[arg-type]

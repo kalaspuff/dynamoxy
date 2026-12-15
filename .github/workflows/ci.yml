@@ -42,7 +42,8 @@ jobs:
       - run: uv run ruff format --check python tests examples scripts
       - run: uv run ruff check python tests examples scripts
       - run: uv run pyrefly check
-      - name: Typing suite (pyright, mypy, pyrefly)
+      - run: uv run ty check python/dynamoxy
+      - name: Typing suite (pyright, mypy, pyrefly, ty)
         run: uv run python scripts/check_typing.py
       - run: uv run python scripts/check_consistency.py
       - name: Lint workflows

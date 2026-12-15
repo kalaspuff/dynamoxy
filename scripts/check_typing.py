@@ -1,13 +1,22 @@
-"""Type-checks the typing suite (``tests/typecheck``) and the examples with pyright, mypy and pyrefly.
+"""Type-checks the typing suite (``tests/typecheck``) and the examples with pyright, mypy, pyrefly and ty.
 
     uv run python scripts/check_typing.py
 
-Applications use any of the three checkers (VS Code's Pylance is pyright), and they disagree on
+Applications use any of the four checkers (VS Code's Pylance is pyright), and they disagree on
 details such as which metaclasses apply ``dataclass_transform``. The suite pins what the public API
 promises: ``assert_type`` lines must hold, and each line marked ``# type: ignore[<mypy's code>]``
 must be refused. mypy (``--warn-unused-ignores``) and pyright (``reportUnnecessaryTypeIgnoreComment``
-in ``tests/typecheck/pyrightconfig.json``) check the marks themselves; pyrefly runs with ``# type:
-ignore`` disabled, and its errors must fall on exactly the marked lines.
+in ``tests/typecheck/pyrightconfig.json``) check the marks themselves. pyrefly runs with ``# type:
+ignore`` disabled, and its errors must fall on exactly the marked lines. ty never honours ``# type:
+ignore[code]`` with codes of other checkers (only a bare ``# type: ignore``, which this script turns
+off too), so its diagnostics must fall on exactly the marked lines as well.
+
+Where ty legitimately differs from the other three, the line says so, with a link to ty's issue:
+
+* a marked line that ty accepts adds ``# ty accepts: <link>`` after the mark; the script then
+  requires ty to accept it, so the line is revisited when ty changes;
+* a line that ty refuses and the others accept carries ``# ty: ignore[<rule>]  # <link>``; ty
+  reports the suppression once it no longer applies (``unused-ignore-comment``).
 """
 
 from __future__ import annotations
@@ -24,12 +33,63 @@ SUITE = ROOT / "tests" / "typecheck"
 #: The oldest Python dynamoxy supports, so that newer syntax in the suite or the examples fails.
 PYTHON_VERSION = "3.12"
 IGNORE = re.compile(r"#\s*type:\s*ignore\b")
+#: After a mark: ty accepts the line, a known gap of ty (followed by a link to its issue).
+TY_ACCEPTS = re.compile(r"#\s*ty accepts:\s*https://\S+")
+#: ty checks the examples too; pyrefly checks them in ``pyrefly check`` (the whole project).
+EXAMPLES = ROOT / "examples"
 
 
 def run(name: str, command: list[str]) -> bool:
     print(f"==> {name}: {' '.join(command)}", flush=True)
     result = subprocess.run(command, cwd=ROOT, check=False)
     return result.returncode == 0
+
+
+def marked_lines() -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
+    """The lines of the suite marked as refused, and those of them that ty accepts."""
+    marked: set[tuple[str, int]] = set()
+    ty_accepts: set[tuple[str, int]] = set()
+    for file in sorted(SUITE.glob("*.py")):
+        path = file.relative_to(ROOT).as_posix()
+        with file.open("rb") as source:
+            for token in tokenize.tokenize(source.readline):
+                if token.type == tokenize.COMMENT and IGNORE.match(token.string):
+                    marked.add((path, token.start[0]))
+                    if TY_ACCEPTS.search(token.string):
+                        ty_accepts.add((path, token.start[0]))
+    return marked, ty_accepts
+
+
+def compare(
+    name: str, found: dict[tuple[str, int], list[str]], refused: set[tuple[str, int]], accepted: set[tuple[str, int]]
+) -> bool:
+    """Prints and counts the lines where a checker's errors differ from the expectations.
+
+    ``refused`` lines must have errors; ``accepted`` lines (marked, but a known gap of the checker)
+    must have none.
+    """
+    marked = refused | accepted
+    problems = [
+        f"{path}:{line}: unexpected error: {message}"
+        for (path, line), messages in sorted(found.items())
+        if (path, line) not in marked
+        for message in messages
+    ]
+    problems += [
+        f"{path}:{line}: {name} accepts a line marked as refused" for path, line in sorted(refused - found.keys())
+    ]
+    problems += [
+        f"{path}:{line}: {name} now refuses a line marked 'ty accepts': drop that note"
+        for path, line in sorted(accepted & found.keys())
+    ]
+    for problem in problems:
+        print(problem)
+    print(f"{name}: {len(problems)} problems, {len(refused)} refused and {len(accepted)} accepted lines checked")
+    return not problems
+
+
+def relative(path: str) -> str:
+    return (ROOT / path).resolve().relative_to(ROOT).as_posix()
 
 
 def pyrefly() -> bool:
@@ -52,28 +112,49 @@ def pyrefly() -> bool:
         return False
     found: dict[tuple[str, int], list[str]] = {}
     for error in errors:
-        path = (ROOT / error["path"]).resolve().relative_to(ROOT).as_posix()
-        found.setdefault((path, error["line"]), []).append(f"{error['description']} [{error['name']}]")
-    expected: set[tuple[str, int]] = set()
-    for file in sorted(SUITE.glob("*.py")):
-        path = file.relative_to(ROOT).as_posix()
-        with file.open("rb") as source:
-            for token in tokenize.tokenize(source.readline):
-                if token.type == tokenize.COMMENT and IGNORE.match(token.string):
-                    expected.add((path, token.start[0]))
-    problems = [
-        f"{path}:{line}: unexpected error: {message}"
-        for (path, line), messages in sorted(found.items())
-        if (path, line) not in expected
-        for message in messages
+        found.setdefault((relative(error["path"]), error["line"]), []).append(
+            f"{error['description']} [{error['name']}]"
+        )
+    marked, _ = marked_lines()
+    return compare("pyrefly", found, marked, set())
+
+
+def ty() -> bool:
+    """Runs ty on the suite and the examples and compares the lines of its diagnostics with the marks.
+
+    Every diagnostic counts, warnings too (``unused-ignore-comment`` among them).
+    """
+    command = [
+        sys.executable,
+        "-m",
+        "ty",
+        "check",
+        str(SUITE.relative_to(ROOT)),
+        str(EXAMPLES.relative_to(ROOT)),
+        "--python-version",
+        PYTHON_VERSION,
+        "--config",
+        "analysis.respect-type-ignore-comments=false",
+        "--output-format=gitlab",
+        "--no-progress",
     ]
-    problems += [
-        f"{path}:{line}: pyrefly accepts a line marked as refused" for path, line in sorted(expected - found.keys())
-    ]
-    for problem in problems:
-        print(problem)
-    print(f"pyrefly: {len(problems)} problems, {len(expected)} refused lines checked")
-    return not problems
+    print(f"==> ty: {' '.join(command[2:])}", flush=True)
+    result = subprocess.run(command, cwd=ROOT, check=False, capture_output=True, text=True)
+    try:
+        diagnostics = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        print(result.stdout, result.stderr, sep="\n")
+        return False
+    if result.returncode not in (0, 1):  # 1: diagnostics; anything else: ty itself failed
+        print(result.stderr)
+        return False
+    found: dict[tuple[str, int], list[str]] = {}
+    for diagnostic in diagnostics:
+        location = diagnostic["location"]
+        line = location["positions"]["begin"]["line"]
+        found.setdefault((relative(location["path"]), line), []).append(diagnostic["description"])
+    marked, accepted = marked_lines()
+    return compare("ty", found, marked - accepted, accepted)
 
 
 def main() -> int:
@@ -106,6 +187,7 @@ def main() -> int:
             ],
         ),
         pyrefly(),
+        ty(),
     ]
     return 0 if all(results) else 1
 

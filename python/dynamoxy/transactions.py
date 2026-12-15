@@ -354,7 +354,7 @@ class Transaction:
                     operation=self._steps[step_index].description,
                 )
             )
-        error._explained_reasons = reasons  # pyrefly: ignore[missing-attribute]
+        error._explained_reasons = reasons  # pyrefly: ignore[missing-attribute]  # ty: ignore[missing-attribute]
         error.errors = tuple(errors)
 
     async def __aenter__(self) -> Self:

@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import copy
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, ClassVar, Self, dataclass_transform, overload, override
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, dataclass_transform, overload, override
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, PydanticUndefinedAnnotation
 from pydantic import ValidationError as PydanticValidationError
@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from pydantic.fields import FieldInfo
+    from pydantic_core import CoreSchema
 
     from dynamoxy.codecs import DateTimeFormat
     from dynamoxy.repository import Repository
@@ -398,7 +399,7 @@ def _field_validation(model: type[BaseModel], name: str) -> Any:
         return None
     if definitions:
         schema = {"type": "definitions", "schema": schema, "definitions": definitions}
-    return SchemaValidator(schema, node.get("config")).validate_python
+    return SchemaValidator(cast("CoreSchema", schema), node.get("config")).validate_python
 
 
 def _without_info_validators(node: Any) -> Any:
@@ -539,8 +540,10 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
             clone.__dict__[_STATE] = copy.copy(state)
         return clone
 
+    # pydantic defines __replace__ outside TYPE_CHECKING (checkers synthesize it from 3.13 on), so
+    # ty, which checks against Python 3.12 here, finds nothing to override.
     @override
-    def __replace__(self, **changes: Any) -> Self:
+    def __replace__(self, **changes: Any) -> Self:  # ty: ignore[invalid-explicit-override]
         """``copy.replace(item, **changes)``: a duplicate with some fields changed, validated.
 
         As for native models (``dynamoxy.Model.__replace__``), the duplicate keeps what the

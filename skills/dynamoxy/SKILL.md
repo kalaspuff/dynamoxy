@@ -67,6 +67,9 @@ It is authoritative for the installed version; this skill only summarizes it.
     hand (guard items and other entities come through the stream too), and report
     `StreamRecordError.sequence_number` (or the sequence number of the change whose processing
     failed) in `batchItemFailures`.
+11. Keep the application type-checked: pyright (Pylance), mypy, pyrefly and ty (from 1.4) all
+    infer dynamoxy's types and refuse wrong fields, values and conditions. ty ignores
+    `# type: ignore[code]` with other checkers' codes; silence it with `# ty: ignore[<rule>]`.
 
 ## Skeleton
 

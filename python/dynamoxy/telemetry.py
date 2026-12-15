@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Generator, Mapping
 
     from dynamoxy.results import OperationRecord
 
@@ -134,7 +134,7 @@ _COLLECTORS: ContextVar[tuple[Collector, ...]] = ContextVar("dynamoxy_collectors
 
 
 @contextlib.contextmanager
-def collect() -> Iterator[Collector]:
+def collect() -> Generator[Collector]:
     """Collects every dynamoxy operation made in the block (and in tasks it starts).
 
     Collectors nest: an operation is recorded by every active collector.
@@ -279,7 +279,7 @@ class TelemetryRecorder:
         return attributes
 
     @contextlib.contextmanager
-    def span(self, operation: str, table: str | None, params: Mapping[str, Any]) -> Iterator[Any]:
+    def span(self, operation: str, table: str | None, params: Mapping[str, Any]) -> Generator[Any]:
         """A span around one call (yields ``None`` when tracing is off)."""
         if self._tracer is None:
             yield None
