@@ -1215,8 +1215,9 @@ A failure to connect (refused, DNS, TLS, no file descriptors, and a connect time
 increments too, and it never leaves the outcome unknown.
 Model writes store a random write id (`_wid`) and recognise their own earlier attempt by it, so
 a timed-out `create()`, `save()` or `increment()` that was applied succeeds, applied once.
-Otherwise (another writer wrote in between, deletes, the dict-level API, models declared with
-`write_ids=False`) the call raises `WriteOutcomeUnknownError`, never a conflict error, and so
+Otherwise (another writer wrote in between, deletes, the dict-level API, writes of `unique`
+fields, which are transactions with their guard items, models declared with `write_ids=False`)
+the call raises `WriteOutcomeUnknownError`, never a conflict error, and so
 does a write whose attempts ran out after one that may have been applied (never a retryable
 `ThrottlingError` or `InternalServerError`).
 
@@ -1434,8 +1435,10 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   (`client.store`) meets them; they are used in the order they were injected, and
   `client.store.clear_faults()` drops the rest. A lost response followed by throttling of every
   retry (`times=3`) leaves a transaction's, a delete's or a dict-level write's outcome unknown
-  (`WriteOutcomeUnknownError`); model `create()`, `save()` and `update()` find their write id
-  and succeed instead.
+  (`WriteOutcomeUnknownError`); model `create()`, `save()`, `update()` and `increment()` find
+  their write id and succeed instead, except a write that writes guard items (`create()`,
+  `put()`, or a `save()` or `update()` that sets or changes a `unique` field): that one is a
+  transaction and its outcome stays unknown.
 - Concurrent calls (`asyncio.gather`) interleave on the memory backend as they would on DynamoDB;
   `latency=` widens a race window.
 - `testing.purge_expired(client, at=...)` (synchronous; returns the number deleted): deletes
