@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -267,9 +267,16 @@ async def test_time_to_live(client: dynamoxy.Client) -> None:
     assert await table.enable_time_to_live("expires_at") == ttl, "enabling it again is a no-op"
     with pytest.raises(dynamoxy.ValidationError, match="disable it before"):
         await table.enable_time_to_live("other")
-    assert not (await table.disable_time_to_live()).enabled
-    assert not (await table.time_to_live()).enabled
-    assert not (await table.disable_time_to_live()).enabled
+    # DynamoDB allows one change of a table's Time to Live an hour: creating the table enabled it.
+    with pytest.raises(dynamoxy.ValidationError, match="changed less than an hour ago") as refused:
+        await table.disable_time_to_live()
+    assert refused.value.code == "ValidationException"
+    assert "modified multiple times within a fixed interval" in str(refused.value.__cause__)
+    assert (await table.time_to_live()).enabled
+    plain = client.table("plain")
+    await plain.create(partition_key=("pk", "S"))
+    assert not (await plain.disable_time_to_live()).enabled, "a no-op when disabled"
+    assert (await plain.enable_time_to_live("expires_at")).enabled
 
 
 async def test_tags(client: dynamoxy.Client) -> None:
@@ -324,15 +331,20 @@ async def test_point_in_time_recovery(client: dynamoxy.Client, backend: str, tar
     await client.create_tables(Event)
     table = client.table("events")
     assert not (await table.continuous_backups()).point_in_time_recovery
+    await table.put({"stream": "s", "seq": 1, "kind": "before"})
     state = await table.enable_point_in_time_recovery(recovery_period_days=7)
     assert state.point_in_time_recovery
-    if backend == "memory":  # MiniStack reports neither the period nor the restorable window
-        assert state.recovery_period_days == 7
-        assert state.earliest_restorable is not None
-        assert state.latest_restorable is not None
-    await table.put({"stream": "s", "seq": 1, "kind": "k"})
+    assert state.recovery_period_days == 7
+    assert state.earliest_restorable is not None
+    # The latest restorable time is five minutes behind (and not before the earliest).
+    assert state.latest_restorable == state.earliest_restorable
+    await table.put({"stream": "s", "seq": 2, "kind": "after"})
     await table.restore_to("events-copy")
-    assert len(await client.table("events-copy").scan().all()) == 1
+    restored = await client.table("events-copy").scan().all()
+    assert [item["kind"] for item in restored] == ["before"], "not the writes of the last five minutes"
+    if backend == "memory":  # MiniStack restores to any time up to now
+        with pytest.raises(dynamoxy.BackupError, match="must be within EarliestRestorableDateTime"):
+            await table.restore_to("events-later", at=datetime.now(UTC))
     assert not (await table.disable_point_in_time_recovery()).point_in_time_recovery
 
 
@@ -578,3 +590,23 @@ async def test_sync_with_waits_for_a_table_being_created(client: dynamoxy.Client
     [definition] = dynamoxy.table.definitions_for([Visit])
     assert await table.sync_with(definition)
     assert (await table.time_to_live()).attribute == "expires_at"
+
+
+async def test_a_table_is_deleted_after_the_change_in_progress(
+    client: dynamoxy.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DynamoDB refuses to delete a table while it is being created, or while an index is being
+    # created (MiniStack 1.6 for two seconds, DynamoDB for the minutes of the backfill).
+    table = client.table("visits")
+    await table.create(partition_key=("visit_id", "S"), wait=False)
+    await table.delete_table()
+    assert not await table.exists()
+    await table.create(partition_key=("visit_id", "S"))
+    await table.add_index(dynamoxy.IndexDefinition("by_page", "global", ("page", "S")), wait=False)
+    operations = record_operations(client, monkeypatch)
+    await table.delete_table(wait=False)
+    assert operations[:4] == ["DeleteTable", "DescribeTable", "wait", "DeleteTable"]
+    await table.wait_until_deleted()
+    await client.ensure_tables(Visit, wait=False)  # the last index is not waited for
+    await client.delete_tables(Visit)
+    assert not await client.table("visits").exists()

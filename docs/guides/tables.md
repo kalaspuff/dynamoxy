@@ -76,6 +76,12 @@ measured). `create_tables()` and `ensure_tables()` wait for each step before the
 in-memory backend a new table or index reads `CREATING` in the first `DescribeTable` and `ACTIVE`
 from the next on (as when polling until it is active), so tests catch a missing wait.
 
+DynamoDB also refuses to delete a table it is still creating or updating, or one of whose indexes
+is being created or deleted ("Cannot delete table while indexes are being created, updated, or
+deleted"). `delete_table()` and `client.delete_tables()` then wait until the table and its
+indexes are active and delete it, also with `wait=False` (which skips waiting for the deletion
+only); a backfill can take minutes, and the waiter raises `TransportError` after 300 seconds.
+
 ## Time to Live
 
 ```python
@@ -83,6 +89,12 @@ await table.enable_time_to_live("expires_at")   # no-op when already enabled on 
 ttl = await table.time_to_live()                 # TimeToLive(status, attribute)
 await table.disable_time_to_live()
 ```
+
+DynamoDB allows one change of a table's Time to Live an hour: a second `enable_time_to_live()` or
+`disable_time_to_live()` within the hour (the one `create_tables()` or `ensure_tables()` makes
+counts) raises `ValidationError` ("its TTL was changed less than an hour ago"), and so does the
+in-memory backend; calls that change nothing (enabling it on the attribute it is enabled on,
+disabling it when disabled) send no request and are always accepted.
 
 DynamoDB deletes expired items in the background, typically within days; reads still return them
 until then. Deletions by TTL appear in streams as service deletions (`Change.expired` of
@@ -102,7 +114,13 @@ await table.delete_backup(backup.arn)
 ```
 
 Restores create new tables; indexes and settings come from the backup, but TTL, tags, streams
-and auto scaling must be configured again.
+and auto scaling must be configured again. A point-in-time restore reads the table as it was at
+`at`, between the earliest restorable time (when recovery was enabled, or the start of the
+recovery period) and the latest, which is about five minutes behind the current time: without
+`at` it restores to the latest, so the writes of the last five minutes are not in the copy, and
+an `at` outside the window raises `BackupError` (`InvalidRestoreTimeException`). The in-memory
+backend keeps the history of a table with point-in-time recovery enabled (every write of the
+recovery period, in memory) and restores the same way.
 
 ## Tags
 

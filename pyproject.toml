@@ -61,7 +61,7 @@ test = [
     "opentelemetry-api>=1.25",
     "opentelemetry-sdk>=1.25",
     # End-to-end tests: MiniStack emulates DynamoDB (no Docker); boto3 checks wire interop.
-    "ministack>=1.5",
+    "ministack>=1.6.1",
     "boto3>=1.34",
     # The asyncio bridge under uvloop (tests/unit/test_runtime.py; DYNAMOXY_TEST_EVENT_LOOP=uvloop).
     "uvloop>=0.21; sys_platform != 'win32'",

@@ -8,7 +8,9 @@
 # in docs/parity/. ROUND 2 asks what those answers left open: exact size limits and how DynamoDB
 # counts them, and some messages. ROUND 3 asks where LocalStack and dynamoxy's tests disagree:
 # PartiQL errors for items that exist, PartiQL pages, Time to Live of a table created again, item
-# collection metrics and binary values.
+# collection metrics and binary values. ROUND 4 asks what MiniStack 1.6 began to refuse:
+# DeleteTable while a table or an index is being created, a second UpdateTimeToLive within the
+# hour, and the window of point-in-time restores (about 10 minutes, waiting for an index).
 #
 # It creates a few tables named dynamoxy-probe-<random>-*, writes to them, and deletes them at the
 # end (also when interrupted). It costs cents: on-demand tables (round 1 also has one provisioned
@@ -35,9 +37,9 @@ fi
 P="dynamoxy-probe-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
 ROUND="${1:-1}"
 case "$ROUND" in
-1 | 2 | 3) ;;
+1 | 2 | 3 | 4) ;;
 *)
-    echo "Unknown round $ROUND: give 1, 2 or 3." >&2
+    echo "Unknown round $ROUND: give 1, 2, 3 or 4." >&2
     exit 2
     ;;
 esac
@@ -617,6 +619,54 @@ probe icm-transaction "TransactWriteItems with ReturnItemCollectionMetrics=SIZE"
 log "## Binary values"
 probe binary-300k "PutItem of an item with 300 KB of binary (400 KB as base64)" \
     put-item --table-name "$P-pq" --item "file://$TMP/binary.json"
+}
+
+round4() {
+log "## DeleteTable while the table is CREATING"
+create "$P-del" --billing-mode PAY_PER_REQUEST --attribute-definitions AttributeName=pk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH
+probe del-creating "DeleteTable of a table still CREATING" delete-table --table-name "$P-del"
+log "status: $(status "$P-del")"
+if [ "$(status "$P-del")" = "MISSING" ]; then # deleted (an emulator, whose tables are active at once)
+    probe setup "create $P-del again" create-table --table-name "$P-del" --billing-mode PAY_PER_REQUEST \
+        --attribute-definitions AttributeName=pk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH >/dev/null
+fi
+wait_active "$P-del"
+
+log "## DeleteTable while a global index is CREATING"
+probe setup "add an index" update-table --table-name "$P-del" --attribute-definitions AttributeName=g,AttributeType=S \
+    --global-secondary-index-updates '[{"Create": {"IndexName": "gsi", "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}}}]' >/dev/null
+probe del-index-creating "DeleteTable while the index is CREATING" delete-table --table-name "$P-del"
+log "status: $(status "$P-del")"
+for _ in $(seq 300); do # until the table is ACTIVE again, the index still CREATING (or gone)
+    case "$(status "$P-del")" in "ACTIVE gsi=CREATING"* | MISSING | "ACTIVE gsi=ACTIVE") break ;; esac
+    sleep 2
+done
+log "status: $(status "$P-del")"
+probe del-index-backfilling "DeleteTable while the table is ACTIVE again and the index still CREATING" delete-table --table-name "$P-del"
+
+log "## UpdateTimeToLive twice"
+create "$P-ttl2" --billing-mode PAY_PER_REQUEST --attribute-definitions AttributeName=pk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH
+wait_active "$P-ttl2"
+probe ttl-enable "UpdateTimeToLive: enable" update-time-to-live --table-name "$P-ttl2" --time-to-live-specification Enabled=true,AttributeName=expires
+probe ttl-describe "DescribeTimeToLive right after" describe-time-to-live --table-name "$P-ttl2"
+probe ttl-disable "UpdateTimeToLive: disable at once" update-time-to-live --table-name "$P-ttl2" --time-to-live-specification Enabled=false,AttributeName=expires
+probe ttl-enable-again "UpdateTimeToLive: enable again (already enabled)" update-time-to-live --table-name "$P-ttl2" --time-to-live-specification Enabled=true,AttributeName=expires
+
+log "## Point-in-time restores"
+probe setup "item" put-item --table-name "$P-ttl2" --item '{"pk": {"S": "before"}}' >/dev/null
+probe pitr-enable "UpdateContinuousBackups: enable" update-continuous-backups --table-name "$P-ttl2" \
+    --point-in-time-recovery-specification PointInTimeRecoveryEnabled=true
+probe setup "item" put-item --table-name "$P-ttl2" --item '{"pk": {"S": "after"}}' >/dev/null
+sleep 20
+probe pitr-window "DescribeContinuousBackups 20 s after enabling it" describe-continuous-backups --table-name "$P-ttl2"
+TABLES+=("$P-pitr-latest")
+probe pitr-latest "RestoreTableToPointInTime with UseLatestRestorableTime" restore-table-to-point-in-time \
+    --source-table-name "$P-ttl2" --target-table-name "$P-pitr-latest" --use-latest-restorable-time
+probe pitr-now "RestoreTableToPointInTime at the current time (after the latest restorable time)" restore-table-to-point-in-time \
+    --source-table-name "$P-ttl2" --target-table-name "$P-pitr-now" --restore-date-time "$(date -u +%s)"
+TABLES+=("$P-pitr-now")
+wait_active "$P-pitr-latest" 1800
+probe pitr-latest-items "Scan of the table restored to the latest restorable time" scan --table-name "$P-pitr-latest"
 }
 
 "round$ROUND"

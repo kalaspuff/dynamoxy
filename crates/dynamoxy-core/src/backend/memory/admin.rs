@@ -10,12 +10,16 @@
 //! it (the client's waiter polls the in-memory backend without sleeping). Until then DynamoDB
 //! refuses to change the table (`UpdateTable`, `UpdateTimeToLive`) or to add another index, with
 //! its messages (measured in eu-north-1 on 2026-10-31, docs/parity), and the in-memory backend a
-//! deletion of an index too (as DynamoDB's message says, not measured). Reads and writes of its
-//! items are not refused.
+//! deletion of an index too (as DynamoDB's message says, not measured). `DeleteTable` is refused
+//! while the table or one of its global indexes is being created (MiniStack 1.6's message). Reads
+//! and writes of its items are not refused.
+//!
+//! Time to Live changes once an hour, and point-in-time recovery keeps the history of the
+//! recovery period (`table::Pitr`), as DynamoDB documents them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::table::{Index, KeyInfo, Table};
+use super::table::{Index, KeyInfo, Pitr, TTL_CHANGE_INTERVAL, Table};
 use super::{Backup, State, now, random_hex};
 use crate::error::{Error, Result, ServiceError};
 use crate::types::{
@@ -220,7 +224,8 @@ pub fn create_table(state: &mut State, input: CreateTableInput) -> Result<TableD
         deletion_protection: input.deletion_protection_enabled,
         ttl_attribute: None,
         tags: input.tags,
-        pitr_days: None,
+        ttl_changed_at: None,
+        pitr: None,
         describes_until_active: CREATING_DESCRIBES,
         index_describes_until_active: 0,
     };
@@ -274,6 +279,17 @@ pub fn delete_table(state: &mut State, table_name: &str) -> Result<TableDescript
         return Err(invalid(
             "Resource cannot be deleted as it is currently protected against deletion. Disable deletion protection first.",
         ));
+    }
+    if table.describes_until_active > 0 {
+        return Err(being_created(table));
+    }
+    if table.index_describes_until_active > 0 {
+        // MiniStack 1.6.1's answer, as DynamoDB's documentation describes it (not measured).
+        return Err(ServiceError::new(
+            "ResourceInUseException",
+            "Attempt to change a resource which is still in use: Cannot delete table while indexes are being created, updated, or deleted.",
+        )
+        .into());
     }
     let description = table.describe(TableStatus::Deleting);
     state.tables.remove(table_name);
@@ -524,6 +540,12 @@ pub fn update_time_to_live(state: &mut State, input: &UpdateTimeToLiveInput) -> 
         (None, false) => return Err(invalid("TimeToLive is already disabled")),
         _ => {}
     }
+    let current = now();
+    if table.ttl_changed_at.is_some_and(|changed| current - changed < TTL_CHANGE_INTERVAL) {
+        // DynamoDB allows one change an hour (API reference); its message, as MiniStack 1.6.1 has it.
+        return Err(invalid("Time to live has been modified multiple times within a fixed interval"));
+    }
+    table.ttl_changed_at = Some(current);
     table.ttl_attribute = input.enabled.then(|| input.attribute_name.clone());
     Ok(TimeToLiveDescription {
         status: if input.enabled { TimeToLiveStatus::Enabled } else { TimeToLiveStatus::Disabled },
@@ -588,14 +610,14 @@ fn continuous_backups(table: &Table) -> ContinuousBackupsDescription {
     let current = now();
     ContinuousBackupsDescription {
         continuous_backups_status: ContinuousBackupsStatus::Enabled,
-        point_in_time_recovery_status: if table.pitr_days.is_some() {
+        point_in_time_recovery_status: if table.pitr.is_some() {
             ContinuousBackupsStatus::Enabled
         } else {
             ContinuousBackupsStatus::Disabled
         },
-        recovery_period_in_days: table.pitr_days,
-        earliest_restorable_date_time: table.pitr_days.map(|_| table.created.max(current - 35.0 * 86_400.0)),
-        latest_restorable_date_time: table.pitr_days.map(|_| current),
+        recovery_period_in_days: table.pitr.as_ref().map(|pitr| pitr.days),
+        earliest_restorable_date_time: table.pitr.as_ref().map(|pitr| pitr.earliest(current)),
+        latest_restorable_date_time: table.pitr.as_ref().map(|pitr| pitr.latest(current)),
     }
 }
 
@@ -624,7 +646,13 @@ pub fn update_continuous_backups(
             "1 validation error detected: Value '{days}' at 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy constraint: Member must have value between 1 and 35"
         )));
     }
-    table.pitr_days = enabled.then(|| recovery_period_in_days.unwrap_or(35));
+    let days = recovery_period_in_days.unwrap_or(35);
+    match (&mut table.pitr, enabled) {
+        // Enabled again: a new period, the history kept.
+        (Some(pitr), true) => pitr.days = days,
+        (None, true) => table.pitr = Some(Pitr::new(days, now(), table.items.clone())),
+        (_, false) => table.pitr = None,
+    }
     Ok(continuous_backups(table))
 }
 
@@ -655,7 +683,9 @@ pub fn create_backup(state: &mut State, table_name: &str, backup_name: &str) -> 
         backup_creation_date_time: created,
         backup_expiry_date_time: None,
     };
-    let backup = Backup { details: details.clone(), table: table.clone() };
+    let mut table = table.clone();
+    table.pitr = None; // a backup holds the items, not their history
+    let backup = Backup { details: details.clone(), table };
     state.backups.insert(details.backup_arn.clone(), backup);
     Ok(details)
 }
@@ -734,7 +764,8 @@ fn restore(
     table.created = now();
     table.tags = BTreeMap::new();
     table.ttl_attribute = None;
-    table.pitr_days = None;
+    table.ttl_changed_at = None;
+    table.pitr = None;
     table.stream_specification = None;
     table.stream_label = None;
     table.deletion_protection = false;
@@ -766,8 +797,9 @@ pub fn restore_table_from_backup(state: &mut State, input: RestoreTableFromBacku
     restore(state, source, &input.target_table_name, input.overrides)
 }
 
-/// `RestoreTableToPointInTime`. The in-memory backend keeps no history: it restores the current
-/// contents of the source table (documented limitation).
+/// `RestoreTableToPointInTime`: the items as they were at the requested time, which must lie
+/// between the earliest and the latest restorable time (the latest is five minutes behind the
+/// current time, so writes of the last five minutes are not restored).
 pub fn restore_table_to_point_in_time(
     state: &mut State,
     input: RestoreTableToPointInTimeInput,
@@ -778,16 +810,51 @@ pub fn restore_table_to_point_in_time(
             format!("Table not found: {}", input.source_table_name),
         ))
     })?;
-    if source.pitr_days.is_none() {
+    let Some(pitr) = &source.pitr else {
         return Err(ServiceError::new(
             "PointInTimeRecoveryUnavailableException",
             format!("Point in time recovery is not enabled for table '{}'", input.source_table_name),
         )
         .into());
-    }
+    };
     if !input.use_latest_restorable_time && input.restore_date_time.is_none() {
         return Err(invalid("Either RestoreDateTime or UseLatestRestorableTime must be specified"));
     }
-    let source = source.clone();
+    let current = now();
+    let (earliest, latest) = (pitr.earliest(current), pitr.latest(current));
+    let at = match input.restore_date_time {
+        Some(at) if !input.use_latest_restorable_time => at,
+        _ => latest,
+    };
+    if at < earliest || at > latest {
+        // The rule of DynamoDB's API reference; the message is MiniStack 1.6.1's (not measured).
+        return Err(ServiceError::new(
+            "InvalidRestoreTimeException",
+            format!(
+                "RestoreDateTime '{}' must be within EarliestRestorableDateTime '{}' and LatestRestorableDateTime '{}' for table '{}'",
+                iso(at),
+                iso(earliest),
+                iso(latest),
+                input.source_table_name
+            ),
+        )
+        .into());
+    }
+    let items = pitr.items_at(at);
+    let mut source = source.clone();
+    source.pitr = None;
+    source.items = BTreeMap::new();
+    for index in &mut source.indexes {
+        index.entries.clear();
+    }
+    for (key, item) in items {
+        source.write(&key, Some(item));
+    }
     restore(state, source, &input.target_table_name, input.overrides)
+}
+
+/// `at` (seconds since the Unix epoch) in ISO 8601, as DynamoDB writes times in messages.
+fn iso(at: f64) -> String {
+    use aws_sdk_dynamodb::primitives::{DateTime, DateTimeFormat};
+    DateTime::from_secs_f64(at).fmt(DateTimeFormat::DateTime).unwrap_or_else(|_| at.to_string())
 }
