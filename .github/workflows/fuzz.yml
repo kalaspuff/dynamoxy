@@ -28,12 +28,12 @@ on:
     inputs:
       seconds:
         description: Seconds to fuzz each target
-        default: "600"
-      examples:
-        description: Examples per state machine of the property tests
-        default: "2000"
         type: number
         default: 600
+      examples:
+        description: Examples per state machine of the property tests
+        type: number
+        default: 2000
 
 concurrency:
   group: fuzz-${{ github.ref }}
