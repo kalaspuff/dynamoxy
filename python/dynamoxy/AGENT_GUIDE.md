@@ -443,7 +443,9 @@ Keys are given positionally (partition, then sort), by key field name, or by the
 template uses: `orders.get(customer_id="c1", order_id="o1")`. `User.key("u1")` builds a stored
 key for APIs that take one. `User.get(client, ...)`, `User.query(client, ...)` and
 `User.scan(client)` take the same arguments as the repository's `get`, `query` and `scan`, after
-the client.
+the client. Those four and `create` are the model's only data classmethods: every other read
+(`get_or_raise`, `exists`, `batch_get`, ...) is the repository's, `client.model(User)` (or
+`dynamoxy.current_client().model(User)` with a default client).
 
 ### A default client
 
@@ -924,7 +926,10 @@ class Order(Model, table="app", entity="Order"):
   without the prefix raise `ValueError`) or `entity=dynamoxy.FieldValue("record_type", "plan")`
   (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
   index key, declared `field(template="plan")`). Collections, `from_item()` and
-  `streams.changes()` tell items apart the same way.
+  `streams.changes()` tell items apart the same way. When the old items do not store the values
+  their keys hold (`sk = "EVT#<time>#<id>"` and no `time` attribute), declare the keys as plain
+  fields (`sk: Attr[str] = sort_key()`) and build them in your code: templates need the fields
+  stored. Keep the old service's timestamp format (`datetime_format="iso_z"` for `...Z`).
 - A model without an entity takes the table's other items: those no other model claims by its
   entity name, `FieldValue` or `SortKeyPrefix` (a thread's replies, keyed by ids, next to a
   `SortKeyPrefix("header")` row). Its reads by key find no item where another model claims the
@@ -1047,7 +1052,10 @@ def handler(event, context):
 - One image: `client.model(User).from_item(dynamoxy.from_wire(image))` (bound) or
   `User.from_item(...)` (unbound); both refuse guard items and other models' items
   (`ItemDecodeError`).
-- Lambda delivers records at least once: make effects idempotent (section 12).
+- Lambda delivers records at least once: make effects idempotent (section 12). A counter
+  `add(1)` per record counts a redelivered record twice: write it in a transaction with a
+  marker on the record's item (`tx.update(order, Order.counted_at.set(now),
+  condition=Order.counted_at.not_exists())`), and skip the change when that condition fails.
 
 ## 12. Application patterns
 
@@ -1143,6 +1151,13 @@ async def lifespan(app: FastAPI):
 
 Measure what a request costs with `dynamoxy.collect()` (section 15) and expose it in logs.
 
+Tests of such an application build it with a memory client (a factory parameter of the app, or
+a dependency override) and run its lifespan around the requests: httpx's `ASGITransport` does not
+run lifespans, so wrap it in `async with app.router.lifespan_context(app):`, or use FastAPI's
+`TestClient(app)` as a context manager. Map `ValidationError` to 422, `ItemNotFoundError` to 404,
+`ConditionalCheckFailedError` (its subclasses included) to 409, retryable errors to 503 and
+`WriteOutcomeUnknownError` to 504 (section 14).
+
 ### Idempotent consumers
 
 For queue consumers that may see a message twice, make the write conditional on the message id:
@@ -1225,7 +1240,23 @@ provides credentials wins:
 
 Every error derives from `dynamoxy.DynamoxyError` and has `.retryable`. Service errors carry
 `.code`, `.message`, `.operation`, `.request_id`, `.status_code`, `.attempts`, `.throttles`,
-`.requests` and `.duration`.
+`.requests` and `.duration`. Catch the specific ones first: `ItemAlreadyExistsError`,
+`VersionConflictError` and `UniqueConstraintError` are `ConditionalCheckFailedError`s,
+`ItemDecodeError` and `ItemTooLargeError` are `ValidationError`s, `WriteOutcomeUnknownError` is a
+`TransportError`, and no dynamoxy error is a `ValueError` (the `ValueError`s dynamoxy raises are
+mistakes in the calling code, such as an unknown index):
+
+```text
+DynamoxyError
+├── ValidationError (ItemTooLargeError, ItemDecodeError)
+├── ItemNotFoundError
+├── ServiceError
+│   ├── ConditionalCheckFailedError (ItemAlreadyExistsError, VersionConflictError, UniqueConstraintError)
+│   ├── TransactionCanceledError, ThrottlingError, ResourceNotFoundError, ...
+├── UnprocessedItemsError
+├── TransportError (WriteOutcomeUnknownError)
+└── ConfigurationError, CredentialsError, ShutdownError
+```
 
 | Error | Raised when | What to do |
 | --- | --- | --- |
@@ -1288,6 +1319,8 @@ client = dynamoxy.Client(logging=dynamoxy.LoggingConfig(levels={"operation.*": "
 
 Useful kinds: `request.retry`, `request.throttled`, `request.gave_up`, `request.slow`,
 `batch.unprocessed`, `batch.incomplete`, `operation.failed`, `hook.failed`, `events.dropped`.
+`request.outcome_unknown` comes before `request.outcome_settled` when a repository then finds the
+write applied: alert on the `WriteOutcomeUnknownError`s that reach your code instead.
 
 ### OpenTelemetry
 
@@ -1391,8 +1424,14 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
 - `testing.inject_fault(client, operation="PutItem", error="throttling", times=2)`: throttling,
   server errors, latency (`latency=0.5`), unprocessed batch items (`unprocessed=True`) and
   lost responses of applied writes (`lose_response=True`) and refused connections, which send
-  nothing (`refuse_connection=True`).
-- `testing.purge_expired(client)`: deletes expired TTL items, as DynamoDB eventually does.
+  nothing (`refuse_connection=True`). Faults belong to the store, so every client of it
+  (`client.store`) meets them; they are used in the order they were injected (a lost response,
+  then throttling with `times=` the retry attempts, makes a write's outcome stay unknown), and
+  `client.store.clear_faults()` drops the rest.
+- Concurrent calls (`asyncio.gather`) interleave on the memory backend as they would on DynamoDB;
+  `latency=` widens a race window.
+- `testing.purge_expired(client, at=...)` (synchronous; returns the number deleted): deletes
+  expired TTL items, as DynamoDB eventually does.
 - `testing.capture_events(client, "request.*")`: collects events in a block.
 - Emulators (MiniStack, DynamoDB Local) work with `Client(endpoint_url=..., region="us-east-1",
   credentials=dynamoxy.Credentials("test", "test"))`.

@@ -192,6 +192,9 @@ values, datetimes as ISO text, numbers as text). Numbers are rendered as DynamoD
 formatted in UTC, so an item read back renders the same key. Templated fields:
 
 - are never passed to the constructor and are recomputed on every write;
+- are rendered, never parsed: items must store the fields a template uses. A table that another
+  tool wrote, whose keys hold values no attribute does (`EVT#<time>#<id>`), needs plain key
+  fields that your code builds (see [Entities of an existing layout](#entities-of-an-existing-layout));
 - are recomputed by `update()` when a field they use changes, including `updated_at` and
   `version` (dynamoxy reads the item first if the update does not set every field the template
   needs; an instance that was not loaded counts as a key, since its values need not be the

@@ -58,7 +58,8 @@ It is authoritative for the installed version; this skill only summarizes it.
 8. Catch specific errors: `ItemNotFoundError`, `ItemAlreadyExistsError`, `UniqueConstraintError`,
    `VersionConflictError`, `ConditionalCheckFailedError`, `TransactionCanceledError`
    (`.cancellation_reasons`), `ValidationError` (`.errors`), and `WriteOutcomeUnknownError` for
-   a write that may have been applied (never repeat an increment blindly after it).
+   a write that may have been applied (never repeat an increment blindly after it). The first
+   three are `ConditionalCheckFailedError`s: catch them before it.
 9. Never log item contents; use `dynamoxy.collect()` and events for observability. Error
    messages leave out keys and values (they are in `error.key`, `error.value`,
    `FieldError.value`), so logging `str(error)` is safe.
@@ -66,10 +67,12 @@ It is authoritative for the installed version; this skill only summarizes it.
     `dynamoxy.streams.changes(event, Model, ..., client=client)`, never by decoding images by
     hand (guard items and other entities come through the stream too), and report
     `StreamRecordError.sequence_number` (or the sequence number of the change whose processing
-    failed) in `batchItemFailures`.
+    failed) in `batchItemFailures`. Records come at least once: write a counter in a transaction
+    with a marker whose condition refuses the second delivery.
 11. Keep the application type-checked: pyright (Pylance), mypy, pyrefly and ty (from 1.4) all
     infer dynamoxy's types and refuse wrong fields, values and conditions. ty ignores
     `# type: ignore[code]` with other checkers' codes; silence it with `# ty: ignore[<rule>]`.
+    Leave pydantic's mypy plugin off for modules with dynamoxy models.
 
 ## Skeleton
 
