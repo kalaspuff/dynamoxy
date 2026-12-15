@@ -1,57 +1,51 @@
-"""Stateful property tests of the repository's invariants (issue #176).
+"""Stateful property tests of unique, versioned models (issue #176; tests/invariants.py is the harness).
 
-Hypothesis's rule-based state machines run random sequences of model operations on the in-memory
-backend: creates, puts, saves and updates of fresh, loaded, stale and partial instances, updates
-and upserts by key, conditional deletes, transactions, races (another writer's write between the
-read a write plans with and the write, through a middleware, as tests/integration/test_unique.py
-does by hand) and faults (lost responses, throttling, refused connections, timeouts). After every
-step they compare a raw scan of the table with a reference model of what should be stored:
+Members have two unique fields (one optional), a version, timestamps, a counter and a set, as a
+native and as a pydantic model. The machines create, put, save, update and delete fresh, loaded,
+stale and partial instances (``project(..., as_model=True)``), through repositories and through
+instance methods under ``dynamoxy.use()``; update, upsert and delete by key (on condition);
+commit transactions of two or three such writes; and make the next write meet a race or a fault.
+After every step a raw scan of the table must hold what the reference model holds:
 
-* the items hold exactly the values the operations that succeeded wrote (counters count every
-  increment once, sets every element);
+* the items hold exactly the values the operations that succeeded wrote (the counter counts
+  every increment once, the set holds every element added and not deleted);
 * every unique value of every item has one guard item, which that item owns, and every guard
   belongs to an item that holds its value;
 * every write changes the version, keeps ``created_at`` and moves ``updated_at`` on;
-* a write that raised changed nothing, and left its instances as they were; a
-  ``WriteOutcomeUnknownError`` (only after a fault) is settled by reading the table before the
-  reference model follows;
+* a write that raised changed nothing, and left its instances as they were;
 * an instance after a successful write equals a consistent read of its item.
-
-Each operation predicts its outcome from the reference model: one that succeeds where it should
-fail, or fails where it should succeed (or with another error), is a violation too.
-
-The normal suite runs a few examples of each machine; ``HYPOTHESIS_PROFILE=long`` runs thousands
-(the scheduled fuzzing workflow does).
 """
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
-import os
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Iterable
 from datetime import datetime
 from typing import Annotated, Any, ClassVar
 
-from hypothesis import HealthCheck, event, settings
 from hypothesis import strategies as st
-from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
+from hypothesis.stateful import Bundle, invariant, rule
 
 import dynamoxy
-from dynamoxy import Attr, Model, PydanticModel, field, partition_key, testing
-
-LONG = os.environ.get("HYPOTHESIS_PROFILE") == "long"
-
-
-def machine_settings(examples: int) -> settings:
-    """``examples`` examples in the normal suite; the profile's (thousands) with ``HYPOTHESIS_PROFILE=long``."""
-    return settings(
-        max_examples=settings.default.max_examples if LONG else examples,
-        stateful_step_count=50 if LONG else 25,
-        deadline=None,
-        suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
-    )
-
+from dynamoxy import Attr, Model, PydanticModel, field, partition_key
+from tests.invariants import (
+    FAULTS,
+    GONE,
+    PARTIAL,
+    STALE,
+    Fails,
+    Held,
+    InvariantMachine,
+    Ok,
+    Operation,
+    Outcome,
+    Versions,
+    as_dict,
+    is_partial,
+    loaded_item,
+    machine_settings,
+    with_value,
+)
 
 # ---- the models -----------------------------------------------------------------------------
 
@@ -89,9 +83,6 @@ EMAILS = ("a@x", "b@x", "c@x")
 HANDLES = (None, "h1", "h2")
 NAMES = ("", "ann", "bo")
 TAGS = ("t1", "t2", "t3")
-#: Writes: a read after the first one is no longer one the operation plans with.
-WRITES = frozenset({"PutItem", "UpdateItem", "DeleteItem", "TransactWriteItems", "BatchWriteItem"})
-FAULTS = ("lose_response", "lose_then_throttle", "throttling", "refuse_connection", "timeout", "conflict")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -110,7 +101,6 @@ class Values:
 
 
 type Reference = dict[str, Values]
-type Versions = dict[str, str | None]
 
 
 def values_of(member: Any) -> Values | None:
@@ -118,11 +108,6 @@ def values_of(member: Any) -> Values | None:
     if is_partial(member):
         return None
     return Values(member.email, member.handle, member.name, member.visits, frozenset(member.tags))
-
-
-def is_partial(member: Any) -> bool:
-    state = dynamoxy.schema_of(type(member)).state(member)
-    return state is not None and state.partial is not None
 
 
 def stored_values(item: dict[str, Any]) -> Values:
@@ -143,38 +128,12 @@ def taken(reference: Reference, member_id: str, values: Values) -> bool:
 
 
 def with_values(reference: Reference, member_id: str, values: Values | None) -> Reference:
-    after = dict(reference)
-    if values is None:
-        after.pop(member_id, None)
-    else:
-        after[member_id] = values
-    return after
+    return with_value(reference, member_id, values)  # type: ignore[return-value]
 
 
 # ---- outcomes -------------------------------------------------------------------------------
 
-
-@dataclasses.dataclass(frozen=True)
-class Ok:
-    """The operation succeeds and the reference becomes ``after``."""
-
-    after: Reference
-
-
-@dataclasses.dataclass(frozen=True)
-class Fails:
-    """The operation fails with one of ``errors`` and changes nothing."""
-
-    errors: tuple[type[BaseException], ...]
-    why: str
-
-
-type Outcome = Ok | Fails
-
 UNIQUE_TAKEN = Fails((dynamoxy.UniqueConstraintError,), "a unique value is taken")
-STALE = Fails((dynamoxy.VersionConflictError,), "the instance is stale")
-GONE = Fails((dynamoxy.VersionConflictError, dynamoxy.ItemNotFoundError), "the item was deleted after it was loaded")
-PARTIAL = Fails((ValueError,), "a partial instance cannot write the whole item")
 
 
 # ---- update actions -------------------------------------------------------------------------
@@ -263,21 +222,6 @@ def apply_actions(values: Values, chosen: Iterable[Action]) -> Values:
 
 
 @dataclasses.dataclass
-class Held:
-    """An instance the test holds (loaded, stale, deleted, fresh or partial)."""
-
-    label: str
-    instance: Any
-
-    @property
-    def partial(self) -> bool:
-        return is_partial(self.instance)
-
-    def __repr__(self) -> str:
-        return self.label
-
-
-@dataclasses.dataclass
 class Step:
     """One write of one item, alone or in a transaction, and its expected outcome.
 
@@ -293,6 +237,9 @@ class Step:
     upsert: bool = False
     condition: str | None = None  # delete: on condition that the name is this
     style: str = "repository"  # or "instance": instance methods and Model.create under dynamoxy.use()
+    # The instance as it was when the step was made (predictions are made after it ran too).
+    partial: bool = False
+    loaded: Values | None = None  # the values of the item it was loaded with
 
     def __repr__(self) -> str:
         target = repr(self.held) if self.held is not None else self.member_id
@@ -312,7 +259,7 @@ class Step:
     def predict(self, reference: Reference, versions: Versions) -> Outcome:
         """The outcome of the write alone, from the state it finds."""
         member_id, current = self.member_id, reference.get(self.member_id)
-        partial = self.held is not None and self.held.partial
+        partial = self.partial
         if self.kind in ("create", "put", "save") and partial:
             return PARTIAL
         if self.upsert and partial:
@@ -327,8 +274,10 @@ class Step:
                 assert self.values is not None
                 if current is not None:
                     return Fails((dynamoxy.ItemAlreadyExistsError, dynamoxy.UniqueConstraintError), "the item exists")
-                return UNIQUE_TAKEN if taken(reference, member_id, self.values) else Ok(
-                    with_values(reference, member_id, self.values)
+                return (
+                    UNIQUE_TAKEN
+                    if taken(reference, member_id, self.values)
+                    else Ok(with_values(reference, member_id, self.values))
                 )
             case "put" | "save":
                 assert self.values is not None
@@ -337,8 +286,10 @@ class Step:
                         (dynamoxy.VersionConflictError, dynamoxy.ItemAlreadyExistsError),
                         "a save of an instance without a version creates the item",
                     )
-                return UNIQUE_TAKEN if taken(reference, member_id, self.values) else Ok(
-                    with_values(reference, member_id, self.values)
+                return (
+                    UNIQUE_TAKEN
+                    if taken(reference, member_id, self.values)
+                    else Ok(with_values(reference, member_id, self.values))
                 )
             case "update":
                 if current is None:
@@ -348,8 +299,8 @@ class Step:
                     after = apply_actions(Values(email=email), self.chosen)
                 else:
                     after = apply_actions(current, self.chosen)
-                return UNIQUE_TAKEN if taken(reference, member_id, after) else Ok(
-                    with_values(reference, member_id, after)
+                return (
+                    UNIQUE_TAKEN if taken(reference, member_id, after) else Ok(with_values(reference, member_id, after))
                 )
             case "delete":
                 if self.condition is not None and (current is None or current.name != self.condition):
@@ -360,15 +311,15 @@ class Step:
     def intended_guards(self, reference: Reference) -> set[str]:
         """The guard items the step plans to write or delete, from the state it reads."""
         current = reference.get(self.member_id)
-        if self.held is not None and self.held.partial and self.kind != "delete" and not self.chosen:
+        if self.partial and self.kind != "delete" and not self.chosen:
             return set()
         if self.kind in ("create", "put", "save"):
             after = self.values
-            if self.held is not None and self.held.instance.is_loaded:
-                current = self.loaded_values()
+            if self.loaded is not None:
+                current = self.loaded
         elif self.kind == "update":
-            if self.held is not None and self.held.instance.is_loaded:
-                current = self.loaded_values()
+            if self.loaded is not None:
+                current = self.loaded
             base = current
             if base is None:
                 email = next((action.value for action in self.chosen if action.kind == "set_email"), None)
@@ -381,8 +332,8 @@ class Step:
             new = {guard for guard in after.guards() if guard.split("#")[0] in touched}
             return old ^ new
         else:
-            if self.held is not None and self.held.instance.is_loaded:
-                current = self.loaded_values()
+            if self.loaded is not None:
+                current = self.loaded
             after = None
         if self.kind == "create":
             current = None
@@ -392,9 +343,9 @@ class Step:
 
     def stale_guards(self, reference: Reference) -> bool:
         """Whether the step plans guards from an instance's values as loaded, which the item no longer holds."""
-        if self.held is None or not self.held.instance.is_loaded or self.kind == "create":
+        if self.loaded is None or self.kind == "create":
             return False
-        loaded, current = self.loaded_values(), reference.get(self.member_id)
+        loaded, current = self.loaded, reference.get(self.member_id)
         if loaded is None:
             return False
         if self.kind == "update":
@@ -403,12 +354,9 @@ class Step:
                 return False
         return current is None or (loaded.email, loaded.handle) != (current.email, current.handle)
 
-    def loaded_values(self) -> Values | None:
-        """The values the held instance was loaded with (its item as last read or written)."""
-        assert self.held is not None
-        state = dynamoxy.schema_of(type(self.held.instance)).state(self.held.instance)
-        stored = state.stored if state is not None else None
-        return stored_values(stored) if stored is not None else None
+    @property
+    def key(self) -> str:
+        return self.member_id
 
     def run(self, machine: MemberMachine) -> Awaitable[Any]:
         model, repository = machine.model, machine.repository
@@ -461,116 +409,20 @@ class Step:
 # ---- the machine ----------------------------------------------------------------------------
 
 
-@dataclasses.dataclass
-class Operation:
-    """One call: a write alone, or a transaction of several."""
-
-    steps: list[Step]
-    transaction: bool = False
-
-    def __repr__(self) -> str:
-        return f"transaction{self.steps}" if self.transaction else repr(self.steps[0])
-
-    @property
-    def kind(self) -> str:
-        if self.transaction:
-            return "transaction"
-        step = self.steps[0]
-        kind = "upsert" if step.upsert else step.kind
-        if step.held is not None and step.held.partial:
-            kind += " partial"
-        return kind + (" by key" if step.held is None and step.kind in ("update", "delete") else "")
-
-    @property
-    def instances(self) -> list[Any]:
-        return [step.instance for step in self.steps if step.instance is not None]
-
-    def predict(self, reference: Reference, versions: Versions) -> Outcome:
-        if not self.transaction:
-            return self.steps[0].predict(reference, versions)
-        outcomes = [step.predict(reference, versions) for step in self.steps]
-        for position, step in enumerate(self.steps):
-            if step.stale_guards(reference) and isinstance(outcomes[position], Ok):
-                # A write alone would read the item again and plan once more; a transaction
-                # cannot, and is canceled (its error says to refresh the instance).
-                outcomes[position] = Fails((), "the unique values changed since the instance was loaded")
-        failed = [outcome for outcome in outcomes if isinstance(outcome, Fails)]
-        errors: tuple[type[BaseException], ...] = (dynamoxy.TransactionCanceledError,)
-        # Errors found while planning (before the transaction is sent) are raised as they are.
-        for outcome in failed:
-            errors += tuple(
-                error for error in outcome.errors if not issubclass(error, dynamoxy.ConditionalCheckFailedError)
-            )
-        intended = [step.intended_guards(reference) for step in self.steps]
-        if any(intended[i] & intended[j] for i in range(len(intended)) for j in range(i + 1, len(intended))):
-            # Two of its writes would write one guard item (both take a value, or one frees a
-            # value another takes): DynamoDB allows one operation per item in a transaction, and
-            # dynamoxy refuses it before sending it (unless planning fails first).
-            return Fails((dynamoxy.ValidationError, *errors[1:]), "two writes of one guard item")
-        if failed:
-            return Fails(errors, "; ".join(outcome.why for outcome in failed))
-        after = dict(reference)
-        for step, outcome in zip(self.steps, outcomes, strict=True):
-            assert isinstance(outcome, Ok)
-            if step.member_id in outcome.after:
-                after[step.member_id] = outcome.after[step.member_id]
-            else:
-                after.pop(step.member_id, None)
-        for member_id, values in after.items():
-            if taken(after, member_id, values):
-                return Fails((dynamoxy.TransactionCanceledError,), "the writes take a value twice")
-        return Ok(after)
-
-
-class MemberMachine(RuleBasedStateMachine):
+class MemberMachine(InvariantMachine):
     """Members with unique emails and handles, versions, timestamps, counters and sets."""
 
     model: ClassVar[Any] = Member
-    retries: ClassVar[int] = 3
     held = Bundle("held")
 
     def __init__(self) -> None:
+        self.tables = (self.model,)
         super().__init__()
-        self.runner = asyncio.Runner()
-        self.client = testing.memory_client(
-            tables=(self.model,),
-            timeout=0.05,
-            retry=dynamoxy.RetryPolicy(max_attempts=self.retries, base_delay=0, max_delay=0),
-            logging=dynamoxy.LoggingConfig(enabled=False),
-        )
         self.repository = self.client.model(self.model)
-        self.reference: Reference = {}
-        self.race: Step | None = None
-        self.race_items: dict[str, dict[str, Any]] = {}  # the items after the race
-        self.fault: str | None = None
-        self.counter = 0
 
-    def teardown(self) -> None:
-        try:
-            self.runner.run(self.client.close())
-        finally:
-            self.runner.close()
-
-    def run[T](self, awaitable: Awaitable[T]) -> T:
-        async def wrapped() -> T:
-            return await awaitable
-
-        return self.runner.run(wrapped())
-
-    async def scoped[T](self, awaitable: Awaitable[T]) -> T:
-        """Awaits with the client as the current one (``dynamoxy.use``), for calls that pass none."""
-        with dynamoxy.use(self.client):
-            return await awaitable
-
-    def label(self, what: str) -> str:
-        self.counter += 1
-        return f"{what}#{self.counter}"
-
-    # ---- the stored state ---------------------------------------------------------------------
-
-    async def stored(self) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    async def items(self) -> tuple[dict[Any, dict[str, Any]], dict[str, dict[str, Any]]]:
         """The member items by id, and the guard items by partition key (a raw, consistent scan)."""
-        items: dict[str, dict[str, Any]] = {}
+        items: dict[Any, dict[str, Any]] = {}
         guards: dict[str, dict[str, Any]] = {}
         for item in await self.repository.table.scan(consistent=True).all():
             key = item["member_id"]
@@ -580,12 +432,14 @@ class MemberMachine(RuleBasedStateMachine):
                 items[key] = item
         return items, guards
 
-    async def actual(self) -> Reference:
-        items, _ = await self.stored()
-        return {member_id: stored_values(item) for member_id, item in items.items()}
+    def value_of(self, item: dict[str, Any]) -> Values:
+        return stored_values(item)
 
-    async def check_store(self, reference: Reference) -> None:
-        items, guards = await self.stored()
+    def valid(self, reference: Any) -> bool:
+        return not any(taken(reference, member_id, values) for member_id, values in reference.items())
+
+    async def check_store(self, reference: Any) -> None:
+        items, guards = await self.items()
         actual = {member_id: stored_values(item) for member_id, item in items.items()}
         assert actual == reference, f"stored {actual}, expected {reference}"
         prefix = f"_unique#{self.model.__name__}#"
@@ -597,215 +451,8 @@ class MemberMachine(RuleBasedStateMachine):
         for item in items.values():
             assert item.get("version"), "every item has a version"
 
-    # ---- running operations -------------------------------------------------------------------
-
-    def attempt(self, operation: Operation) -> None:
-        self.run(self._attempt(operation))
-
-    async def _attempt(self, operation: Operation) -> None:
-        before_items, _ = await self.stored()
-        versions = {member_id: item.get("version") for member_id, item in before_items.items()}
-        race, fault = self.race, self.fault
-        self.race = self.fault = None
-        initial = self.reference
-        planned = operation.predict(initial, versions)
-        raced = written = False
-        remove: Callable[[], None] | None = None
-
-        if race is not None:
-
-            async def race_after_read(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-                nonlocal raced, written
-                if request.operation in WRITES:
-                    written = True
-                response = await call_next(request)
-                # After a read the operation plans with, before it writes anything.
-                if request.operation == "GetItem" and not written and not raced:
-                    raced = True
-                    assert remove is not None
-                    remove()
-                    race_operation = Operation([race])
-                    race_before, _ = await self.stored()
-                    expected = race_operation.predict(self.reference, await self.versions())
-                    race_snapshots = [self.snapshot(instance) for instance in race_operation.instances]
-                    try:
-                        await race.run(self)
-                    except Exception as error:  # noqa: BLE001 - compared with the prediction
-                        await self.settle(
-                            race_operation, expected, error, before_items=race_before, snapshots=race_snapshots
-                        )
-                    else:
-                        await self.settle(
-                            race_operation, expected, None, before_items=race_before, snapshots=race_snapshots
-                        )
-                    self.race_items, _ = await self.stored()
-                return response
-
-            remove = self.client.use(race_after_read)
-        if fault is not None:
-            self.inject(fault)
-        snapshots = [self.snapshot(instance) for instance in operation.instances]
-        error: Exception | None = None
-        try:
-            if operation.transaction:
-                transaction = self.client.transaction()
-                for step in operation.steps:
-                    step.add_to(transaction, self)
-                await transaction.commit()
-            else:
-                await operation.steps[0].run(self)
-        except Exception as caught:  # noqa: BLE001 - compared with the prediction
-            error = caught
-        finally:
-            if remove is not None and not raced:
-                remove()
-            store = self.client.store
-            assert store is not None
-            store.clear_faults()
-        if raced:
-            # The operation read before the other writer wrote: it may fail as the state it read
-            # says it should (changing nothing), and otherwise must act on the state after it.
-            before_items = self.race_items
-            versions = {member_id: item.get("version") for member_id, item in before_items.items()}
-            expected = operation.predict(self.reference, versions)
-            also = planned.errors if isinstance(planned, Fails) else ()
-            if error is None and isinstance(planned, Ok) and planned.after == initial:
-                # Nothing to write in the state it read (a delete of a missing item): it may
-                # also have happened before the other writer's write.
-                if await self.actual() == self.reference:
-                    expected = Ok(self.reference)
-            await self.settle(
-                operation, expected, error, raced=True, snapshots=snapshots, also=also, before_items=before_items
-            )
-        else:
-            await self.settle(operation, planned, error, fault=fault, snapshots=snapshots, before_items=before_items)
-
-    async def versions(self) -> Versions:
-        items, _ = await self.stored()
-        return {member_id: item.get("version") for member_id, item in items.items()}
-
-    async def settle(
-        self,
-        operation: Operation,
-        expected: Outcome,
-        error: Exception | None,
-        *,
-        before_items: dict[str, dict[str, Any]],
-        fault: str | None = None,
-        raced: bool = False,
-        snapshots: list[Any] | None = None,
-        also: tuple[type[BaseException], ...] = (),
-    ) -> None:
-        """Checks what ``operation`` did against ``expected``, and moves the reference on."""
-        before = self.reference
-        what = f"{operation!r} (fault={fault}, raced={raced})"
-        event(
-            f"{operation.kind}{' raced' if raced else ''}{' fault' if fault else ''}: "
-            f"{type(error).__name__ if error else 'ok'}"
-        )
-        if error is None:
-            assert isinstance(expected, Ok), f"{what} succeeded, but should fail: {getattr(expected, 'why', '')}"
-            await self.check_store(expected.after)
-            self.reference = expected.after
-            await self.check_written(operation, before_items, snapshots, raced=raced)
-            return
-        if isinstance(error, dynamoxy.WriteOutcomeUnknownError):
-            assert fault is not None, f"{what}: an unknown outcome without a fault: {error!r}"
-            actual = await self.actual()
-            if isinstance(expected, Ok) and actual == expected.after:
-                self.reference = expected.after
-            else:
-                assert actual == before, f"{what}: neither applied nor unchanged after {error!r}: {actual}"
-            await self.check_store(self.reference)
-            self.check_unchanged(operation, snapshots, error)
-            return
-        allowed: tuple[type[BaseException], ...] = (expected.errors if isinstance(expected, Fails) else ()) + also
-        if fault is not None:
-            allowed += (dynamoxy.ThrottlingError, dynamoxy.TransportError, dynamoxy.TransactionConflictError)
-        if raced and (operation.transaction or any(step.upsert and step.held is not None for step in operation.steps)):
-            # A transaction cannot plan again, nor can an upsert of a loaded instance: their
-            # conditions fail, and the caller retries.
-            allowed += (dynamoxy.TransactionCanceledError, dynamoxy.ConditionalCheckFailedError)
-        if not isinstance(error, allowed):
-            why = expected.why if isinstance(expected, Fails) else "it should succeed"
-            raise AssertionError(f"{what} raised {error!r}; expected: {why}") from error
-        await self.check_store(before)
-        self.check_unchanged(operation, snapshots, error)
-
-    def snapshot(self, instance: Any) -> Any:
-        return (self.adapter_dict(instance), instance.is_loaded)
-
-    @staticmethod
-    def adapter_dict(instance: Any) -> dict[str, Any]:
-        if isinstance(instance, PydanticModel):
-            return instance.model_dump()
-        return instance.to_dict()
-
-    def check_unchanged(self, operation: Operation, snapshots: list[Any] | None, error: BaseException) -> None:
-        if snapshots is None:
-            return
-        for instance, snapshot in zip(operation.instances, snapshots, strict=True):
-            assert self.snapshot(instance) == snapshot, (
-                f"{operation!r} raised {error!r} and changed {instance!r}: {snapshot} -> {self.snapshot(instance)}"
-            )
-
-    async def check_written(
-        self,
-        operation: Operation,
-        before_items: dict[str, dict[str, Any]],
-        snapshots: list[Any] | None,
-        *,
-        raced: bool = False,
-    ) -> None:
-        """After a success: instances match their items, versions changed and timestamps moved on."""
-        items, _ = await self.stored()
-        instances = iter(zip(operation.instances, snapshots or [], strict=True))
-        for step in operation.steps:
-            before, after = before_items.get(step.member_id), items.get(step.member_id)
-            if after is not None and step.kind != "delete":
-                # A write takes its timestamp when it is planned, from the writer's clock: another
-                # writer that writes between the planning and the write (a race, or another
-                # process) may store a later one first, as DynamoDB keeps no time of its own.
-                if not raced:
-                    assert after["created_at"] <= after["updated_at"], f"{step!r}: created after it was updated"
-                if before is not None:
-                    assert after["version"] != before["version"], f"{step!r} did not change the version"
-                    if not raced:
-                        assert after["updated_at"] >= before["updated_at"], f"{step!r} moved updated_at back"
-                    if step.kind == "update":
-                        assert after["created_at"] == before["created_at"], f"{step!r} changed created_at"
-            if step.instance is None:
-                continue
-            instance, (snapshot, _) = next(instances)
-            if step.kind == "delete":
-                assert not instance.is_loaded, f"{step!r}: a deleted instance is no longer loaded"
-                continue
-            stored = await self.repository.get(step.member_id, consistent=True)
-            assert stored is not None
-            mine, theirs = self.adapter_dict(instance), self.adapter_dict(stored)
-            assert mine == theirs, f"{step!r}: the instance {mine} differs from its item {theirs}"
-            assert instance.is_loaded
-            if snapshot["created_at"] is not None and step.kind != "create":
-                assert instance.created_at == snapshot["created_at"], f"{step!r} changed created_at"
-
-    def inject(self, fault: str) -> None:
-        client = self.client
-        match fault:
-            case "lose_response":
-                testing.inject_fault(client, lose_response=True)
-            case "lose_then_throttle":
-                # The write is applied and its response lost; every later attempt is throttled,
-                # so that the outcome stays unknown.
-                testing.inject_fault(client, lose_response=True)
-                testing.inject_fault(client, error="throttling", times=self.retries)
-            case "throttling":
-                testing.inject_fault(client, error="throttling", times=self.retries)
-            case "refuse_connection":
-                testing.inject_fault(client, refuse_connection=True, times=2)
-            case "timeout":
-                testing.inject_fault(client, latency=0.2)
-            case "conflict":
-                testing.inject_fault(client, operation="TransactWriteItems", error="conflict", times=self.retries)
+    async def read_back(self, step: Any) -> Any:
+        return await self.repository.get(step.key, consistent=True)
 
     # ---- rules: instances ---------------------------------------------------------------------
 
@@ -879,7 +526,7 @@ class MemberMachine(RuleBasedStateMachine):
         self.run(self.repository.refresh(member))
         assert values_of(member) == self.reference[member.member_id]
         stored = self.run(self.repository.get(member.member_id, consistent=True))
-        assert self.adapter_dict(stored) == self.adapter_dict(member)
+        assert as_dict(stored) == as_dict(member)
 
     @rule(held=held, email=st.sampled_from(EMAILS), handle=st.sampled_from(HANDLES), name=st.sampled_from(NAMES))
     def modify(self, held: Held, email: str, handle: str | None, name: str) -> None:
@@ -892,12 +539,15 @@ class MemberMachine(RuleBasedStateMachine):
 
     def instance_step(self, kind: str, held: Held, **options: Any) -> Step:
         instance = held.instance
+        stored = loaded_item(instance) if instance.is_loaded else None
         return Step(
             kind,
             instance.member_id,
             held=held,
             values=values_of(instance),
             version=instance.version,
+            partial=is_partial(instance),
+            loaded=stored_values(stored) if stored is not None else None,
             **options,
         )
 
@@ -939,7 +589,11 @@ class MemberMachine(RuleBasedStateMachine):
             st.sampled_from(IDS),
             st.builds(Values, st.sampled_from(EMAILS), st.sampled_from(HANDLES), st.sampled_from(NAMES)),
         ),
-        st.builds(lambda member_id, chosen: Step("update", member_id, chosen=tuple(chosen)), st.sampled_from(IDS), action_lists),
+        st.builds(
+            lambda member_id, chosen: Step("update", member_id, chosen=tuple(chosen)),
+            st.sampled_from(IDS),
+            action_lists,
+        ),
         st.builds(
             lambda member_id, chosen: Step("update", member_id, chosen=tuple(chosen), upsert=True),
             st.sampled_from(IDS),
