@@ -825,7 +825,8 @@ async with client.transaction() as tx:  # commits when the block ends without an
 
 Model operations behave exactly like their repository counterparts (validation, hooks, versions,
 timestamps, unique guards, derived keys). Updated instances are refreshed after the commit.
-Limits: 100 operations (guard items count), 4 MB, and one operation per item.
+Limits: 100 operations (guard items count), 4 MB, and one operation per item (guard items
+included: two steps that take or free one unique value raise `ValidationError` before the commit).
 
 ```python
 try:

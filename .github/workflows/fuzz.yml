@@ -5,6 +5,13 @@ name: Fuzz
 # reach, so that the targets keep building. A crash fails the job and uploads the input that
 # caused it: reproduce it with `cargo +nightly fuzz run <target> <file>` in fuzz/, and turn it
 # into a unit test (CONTRIBUTING.md, Fuzzing).
+#
+# The property-tests job runs the state machines of model operations
+# (tests/integration/test_*_invariants.py, issue #176) under the long profile: thousands of
+# examples a machine every week, where the regular suite runs a few dozen, and 200 on pull
+# requests that change the machines. A failure prints the shrunk sequence of steps and a
+# `@reproduce_failure` blob: turn the sequence into a regular regression test, then fix the
+# library (CONTRIBUTING.md, Property tests).
 
 on:
   schedule:
@@ -15,11 +22,16 @@ on:
       - "crates/dynamoxy-core/src/**"
       - "Cargo.lock"
       - ".github/workflows/fuzz.yml"
+      - "tests/invariants.py"
+      - "tests/integration/test_*_invariants.py"
   workflow_dispatch:
     inputs:
       seconds:
         description: Seconds to fuzz each target
         default: "600"
+      examples:
+        description: Examples per state machine of the property tests
+        default: "2000"
 
 concurrency:
   group: fuzz-${{ github.ref }}
@@ -91,3 +103,32 @@ jobs:
           name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore
+
+  property-tests:
+    name: Property tests (${{ matrix.machine }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        machine:
+          - test_model_invariants.py::TestMembers
+          - test_model_invariants.py::TestPydanticMembers
+          - test_single_table_invariants.py::TestSingleTable
+    env:
+      UV_LOCKED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - run: uv sync
+      - name: Run the state machine
+        run: uv run pytest "tests/integration/$MACHINE" -p no:logging --timeout=0 --hypothesis-show-statistics
+        env:
+          MACHINE: ${{ matrix.machine }}
+          HYPOTHESIS_PROFILE: long
+          HYPOTHESIS_MAX_EXAMPLES: ${{ github.event_name == 'pull_request' && '200' || inputs.examples || '2000' }}
