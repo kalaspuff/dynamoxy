@@ -63,6 +63,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   their digits out: a 14-character request value such as `"1e999999999999"` in a unique field or a
   key template took gigabytes of memory, and `int(Decimal("1e1000000"))` half a minute of the
   event loop, before the core refused the number.
+- DynamoDB's messages that quote values (a `between()` whose lower bound is greater than its
+  upper one names both, `AttributeValue: {S:...}`) leave the values out on both backends, also in
+  transactions' cancellation reasons: such messages reach `str()` of the error, logs and span
+  statuses, and the bounds of a range often come from a request.
+- `Client(endpoint_url=...)` refuses a URL with credentials in it (`user:password@`), which the
+  connect event would have logged.
 - `field(attribute_name=...)` must be a `str` (a `TypeError` when the model's schema is built),
   and the generated decoder writes field and attribute names with `str`'s own `repr()`: a `str`
   subclass whose `__repr__` returned code ran it when the schema was built.
