@@ -248,8 +248,13 @@ testing.inject_fault(client, operation="DeleteItem", error="throttling", times=3
 ```
 
 Model `create()`, `save()` and `update()` (and `increment()`) store a write id, so the same faults
-make them find their earlier attempt applied and succeed, which tests that path instead; models
-declared with `write_ids=False` raise `WriteOutcomeUnknownError` too.
+(on `PutItem` or `UpdateItem`) make them find their earlier attempt applied and succeed, which
+tests that path instead. A model write that writes guard items (a `create()`, `put()`,
+`save()` or `update()` that sets, changes or removes a `unique`
+field's value: a new item's `None` writes no guard) is a
+transaction
+(`TransactWriteItems`) and raises `WriteOutcomeUnknownError` like any transaction, and so do
+models declared with `write_ids=False`.
 
 Concurrent calls (`asyncio.gather(...)`) interleave on the memory backend as they do on
 DynamoDB, so races between requests can be tested; `latency=` widens their window.

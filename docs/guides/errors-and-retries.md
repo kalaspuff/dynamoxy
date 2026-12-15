@@ -190,7 +190,10 @@ unknown, the repository looks at the item DynamoDB returned with the failed cond
 it when an update was not sent again. If the item holds this write's id, the write was applied:
 `create()`, `save()`, `update()` and `increment()` succeed, run their hooks once and emit
 `request.outcome_settled`. The outcome stays unknown when another writer wrote in between, for
-deletes, for the dict-level API, and for models declared with `write_ids=False`.
+deletes, for the dict-level API, for models declared with `write_ids=False`, and for writes
+that run as a transaction: those of a model with `unique` fields that write guard items
+(a `create()`, `put()`, `save()` or `update()` that sets, changes or removes a unique field's
+value: a new item's `None` writes no guard).
 
 `WriteOutcomeUnknownError` is a `TransportError` and never a `ConditionalCheckFailedError`, so
 code that handles lost races does not mistake a write that happened for one. It is not
