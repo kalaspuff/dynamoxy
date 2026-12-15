@@ -60,7 +60,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
 | Fuzz the expression, PartiQL and number parsers (nightly, cargo-fuzz) | `make fuzz` (`FUZZ_TARGETS=expr FUZZ_SECONDS=600`) |
 | Measure the README's performance numbers | `uv run --with aiobotocore python scripts/benchmark.py` |
-| Lint GitHub workflows | `uvx --from actionlint-py actionlint` (part of `make lint`) |
+| Lint GitHub workflows | `uvx --from actionlint-py==1.7.12.25 actionlint` (part of `make lint`) |
 
 `uv run ...` rebuilds the native extension automatically when Rust sources change (`[tool.uv]
 cache-keys`). The pytest fixture starts MiniStack (a pip-installed AWS emulator, part of the test
