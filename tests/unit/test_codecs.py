@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import time
 import uuid
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -13,8 +14,10 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+import dynamoxy
 from dynamoxy import codecs
-from dynamoxy.codecs import DateTimeCodec, resolve_codec
+from dynamoxy._utils import number_text
+from dynamoxy.codecs import DateTimeCodec, DecimalCodec, IntCodec, resolve_codec
 
 
 class Color(enum.StrEnum):
@@ -473,3 +476,48 @@ def test_datetime_text_order_matches_time_order(format: codecs.DateTimeFormat, m
     assert codec.encode(moment) < codec.encode(later)
     assert len(codec.encode(moment)) == len(codec.encode(later)), "fixed width"
     assert codec.decode(codec.encode(moment)) == moment
+
+
+@pytest.mark.parametrize("text", ["1e999999999999", "-1e999999999", "1e-999999999", "1E126", "1E-131"])
+def test_numbers_outside_dynamodbs_range_are_refused_before_they_are_expanded(text: str) -> None:
+    # Request values: "1e999999999999" is 14 characters, and writing its digits out (format(),
+    # int()) took gigabytes of memory and seconds of the event loop's time.
+    started = time.perf_counter()
+    with pytest.raises(ValueError, match="outside DynamoDB's number range"):
+        DecimalCodec().validate(text)
+    with pytest.raises(ValueError, match="outside DynamoDB's number range"):
+        DecimalCodec().validate(Decimal(text))
+    if Decimal(text) == Decimal(text).to_integral_value():
+        with pytest.raises(ValueError, match="outside DynamoDB's number range"):
+            IntCodec().validate(Decimal(text))
+        with pytest.raises(ValueError, match="outside DynamoDB's number range"):
+            IntCodec().decode(Decimal(text))
+    with pytest.raises(ValueError, match="outside DynamoDB's number range"):
+        number_text(Decimal(text))
+    assert time.perf_counter() - started < 1
+
+
+def test_numbers_at_the_ends_of_dynamodbs_range_are_kept() -> None:
+    for text in ("9.9999999999999999999999999999999999999E+125", "1E-130", "-1E+125", "0", "0E+999999999"):
+        assert DecimalCodec().validate(text) == Decimal(text)
+    assert IntCodec().validate(Decimal("1E+125")) == 10**125
+    assert number_text(Decimal("0E+999999999")) == "0"
+    assert number_text(Decimal("-0E-999999999")) == "0"
+    assert number_text(Decimal("1E-130")) == "0." + "0" * 129 + "1"
+
+
+def test_models_refuse_numbers_outside_dynamodbs_range_from_requests() -> None:
+    class Price(dynamoxy.Model, table="prices-range"):
+        sku: dynamoxy.Attr[str] = dynamoxy.partition_key()
+        amount: dynamoxy.Attr[Decimal] = dynamoxy.field(unique=True)
+        count: dynamoxy.Attr[int] = dynamoxy.field(default=0)
+
+    started = time.perf_counter()
+    values: list[dict[str, Any]] = [
+        {"amount": "1e999999999999"},
+        {"amount": Decimal(1), "count": Decimal("1e999999999999")},
+    ]
+    for value in values:
+        with pytest.raises(dynamoxy.ValidationError, match="outside DynamoDB's number range"):
+            Price(sku="a", **value)
+    assert time.perf_counter() - started < 1
