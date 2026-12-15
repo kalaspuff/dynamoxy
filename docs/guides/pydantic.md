@@ -169,6 +169,12 @@ when read. Their `datetime` fields use the default format (`+00:00`); annotate t
 A `pydantic.RootModel` field (`class Tags(RootModel[list[str]])`) is stored as its root value
 (here a list) and read back as the root model.
 
+A union of models (a discriminated union such as `list[Paragraph | Image | Code]`) is not stored:
+the first use of the model (a repository, `create_tables`) raises `TypeError`. Give such a field a
+codec of its own, a `dynamoxy.codecs.Codec` that validates and dumps with pydantic's
+`TypeAdapter` (`adapter.dump_python(value, mode="json")` to encode, with fractions as `Decimal`,
+and `adapter.validate_python(stored)` to decode), with `UseCodec(...)`.
+
 Annotations may name classes declared later in the module (`shipping: Address | None` above
 `class Address(BaseModel)`): dynamoxy resolves them, as pydantic's `model_rebuild()` does, when it
 first needs the model's fields (`create_tables`, a repository, a write). A name that is still not
@@ -178,6 +184,10 @@ namespace that has it.
 ## Differences from native models
 
 - Assignments are validated: `PydanticModel` sets `validate_assignment=True` in its `model_config`.
+- Leave pydantic's mypy plugin (`plugins = ["pydantic.mypy"]`) off for modules with dynamoxy
+  models: it drops inherited fields from the constructor of a model that subclasses an existing
+  one (`Unexpected keyword argument`), and refuses index declarations without
+  `ClassVar[dynamoxy.GlobalIndex]`. mypy types the models through `dataclass_transform` without it.
 - Defaults for automatic fields must be `None`; dynamoxy fills them on write.
 - `model_config = ConfigDict(use_enum_values=True)` works: instances hold the members' values,
   which are stored as for enum fields.

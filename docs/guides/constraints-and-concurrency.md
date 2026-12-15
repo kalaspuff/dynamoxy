@@ -25,7 +25,9 @@ by the value (`pk = "_unique#User#email#ada@example.com"`; `sk = "_unique"` when
 sort key). Reads of the model never return guard items: scans leave them out, reads by key find
 no item at a guard's key (`get()` returns `None`, `exists()` `False`), and a query of a guard's
 partition reads nothing, so no read tells whether a value is taken
-([ADR 0027](../adr/0027-reads-by-key-find-the-models-own-items.md)). A write that sets or changes
+([ADR 0027](../adr/0027-reads-by-key-find-the-models-own-items.md)). The guard's key holds the
+value as it is, so exports, backups and streams of the table carry it: keep secrets out of
+unique fields. A write that sets or changes
 a unique value is a transaction:
 
 | Operation | Transaction |
@@ -193,6 +195,22 @@ stale instance, and `await user.refresh()` reloads it before you re-apply the ch
 
 Prefer atomic updates when the change does not depend on the current value:
 `await users.update(User.key(user_id), User.tags.add({tag}))` needs no read and no retry.
+
+A version that a client sent back (an HTTP `If-Match` with the version it read) needs no read
+first: condition the update by key on it.
+
+```python
+async def tag_if_unchanged(users: dynamoxy.Repository[User], user_id: str, tag: str, expected: str) -> User | None:
+    try:
+        return await users.update(User.key(user_id), User.tags.add({tag}), condition=User.version == expected)
+    except dynamoxy.ItemNotFoundError:
+        return None  # 404
+    # ConditionalCheckFailedError: 412, its .item holds what is stored now
+```
+
+Every write gives the item a new version and `updated_at`, an update by key of a counter
+included: a comment counter on an article makes the version every editor holds stale, and moves
+the article in an index sorted by `updated_at`. Keep hot counters in an item of their own.
 
 `save()` of a *new* instance (never loaded) behaves like `create()` for versioned models: it fails
 if the key exists. Use `put()` to overwrite unconditionally.
