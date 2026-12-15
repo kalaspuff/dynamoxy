@@ -117,7 +117,8 @@ The core retries retryable failures with exponential backoff and full jitter:
 
 Conditional failures, validation errors and access errors are never retried. Each retry emits
 `request.retry` (and `request.throttled`); a call that gives up emits `request.gave_up`, whose
-`reason` says why: `max_attempts`, or `total_timeout` (see [Timeouts](#timeouts)).
+`reason` says why: `max_attempts`, `retry_budget` (see below) or `total_timeout` (see
+[Timeouts](#timeouts)).
 
 <!-- example: setup
 assert (await register("u1", "ada@example.com", "Ada")).status == 201
@@ -131,7 +132,23 @@ dynamoxy.Client(retry=dynamoxy.RetryPolicy.none(), timeout=0.5)                 
 ```
 
 The delay before retry *r* (the first retry is 1) is random between 0 and
-`min(max_delay, base_delay * 2^(r-1))`.
+`min(max_delay, base_delay * 2^(r-1))`. After throttling, and between the rounds of a managed
+batch's unprocessed items, `throttle_base_delay` and `throttle_max_delay` take their place (1 s
+and 20 s by default, as in the AWS SDKs): a partition or table at its limit needs time, not
+another request at once. A throttled call with the default four attempts waits up to 7 s in
+all; bound it with `total_timeout` where latency matters.
+
+A client also has a retry budget, shared by all its calls ([ADR
+0033](../adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)): `RetryPolicy(budget=500)`
+tokens, of which a retry after throttling takes 5 and any other retry 14. A call that succeeds
+gives one back (or, after retries, its last retry's). When too few are left, calls stop retrying
+and raise their error at once (`request.gave_up` with `reason="retry_budget"`), so an outage or
+a throttled table does not get every call sent `max_attempts` times. `budget=None` disables it,
+for a batch job that should retry every call however the others fare.
+
+```python
+dynamoxy.Client(retry=dynamoxy.RetryPolicy(budget=None, throttle_max_delay=60))  # a nightly import
+```
 
 ## Timeouts
 

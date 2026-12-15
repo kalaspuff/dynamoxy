@@ -27,6 +27,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `batch.incomplete` have a `reason` field. It replaces the guide's advice to wrap calls in
   `asyncio.timeout()`, which raises `TimeoutError` without settling or recording the call
   ([errors and retries](docs/guides/errors-and-retries.md#timeouts)).
+- A client-wide retry budget, `RetryPolicy(budget=500)`, as in the AWS SDKs' standard retry
+  mode: a retry after throttling takes 5 tokens, any other retry 14, and a success gives them
+  back; when too few are left, calls stop retrying (`request.gave_up` with
+  `reason="retry_budget"`), so an outage is not multiplied by `max_attempts`. `budget=None`
+  disables it ([ADR 0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)).
 
 ### Changed
 
@@ -40,8 +45,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   table (model, logical name, `table_prefix`, region or endpoint) and has `.table`, and a failure
   to connect is one line naming the endpoint and the cause instead of the AWS SDK's error dump.
   A model constructor called with positional arguments says that fields are keyword arguments
-  ([ADR 0033](docs/adr/0033-query-mistakes-raise-dynamodbs-error-before-the-request.md),
+  ([ADR 0034](docs/adr/0034-query-mistakes-raise-dynamodbs-error-before-the-request.md),
   [errors and retries](docs/guides/errors-and-retries.md#mistakes-that-say-what-to-change)).
+- [**breaking**] Throttled requests, and rounds of a managed batch's unprocessed items, back off
+  with `RetryPolicy(throttle_base_delay=1.0, throttle_max_delay=20.0)` (the AWS SDKs' values)
+  instead of `base_delay` and `max_delay`: a throttled call now waits up to 7 s with the default
+  four attempts, where it waited up to 0.35 s
+  ([ADR 0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)).
 - [**breaking**] Model writes (`create`, `put`, `save`, `update`, upserts, `delete`, and their
   forms in transactions and batches, and `tx.check()`) refuse a partition key value that starts with `_unique#`,
   the key space of unique values' guard items in the same table, with `ValidationError` before any

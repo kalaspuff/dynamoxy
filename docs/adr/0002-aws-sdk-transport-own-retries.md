@@ -1,6 +1,6 @@
 # 0002: The AWS SDK for Rust as transport, with dynamoxy's own retries
 
-Status: Accepted
+Status: Accepted, amended by [0033](0033-a-retry-budget-and-longer-backoff-for-throttling.md) (retry budget, throttling backoff)
 
 ## Context
 

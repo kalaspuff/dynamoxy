@@ -240,7 +240,16 @@ class InvariantMachine(RuleBasedStateMachine):
         self.client = testing.memory_client(
             tables=self.tables,
             timeout=0.05,
-            retry=dynamoxy.RetryPolicy(max_attempts=self.retries, base_delay=0, max_delay=0),
+            # No delays, and no retry budget: the faults decide how many attempts fail, and a
+            # budget spent by earlier steps would end later calls' retries early.
+            retry=dynamoxy.RetryPolicy(
+                max_attempts=self.retries,
+                base_delay=0,
+                max_delay=0,
+                throttle_base_delay=0,
+                throttle_max_delay=0,
+                budget=None,
+            ),
             logging=dynamoxy.LoggingConfig(enabled=False),
         )
         self.reference: dict[Any, Any] = {}

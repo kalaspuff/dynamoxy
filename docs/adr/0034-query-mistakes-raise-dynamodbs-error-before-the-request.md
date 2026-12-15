@@ -1,4 +1,4 @@
-# 0033: Query mistakes raise DynamoDB's error before the request, saying what to change
+# 0034: Query mistakes raise DynamoDB's error before the request, saying what to change
 
 Status: Accepted (amends [0030](0030-refused-key-values-raise-validation-error.md))
 
