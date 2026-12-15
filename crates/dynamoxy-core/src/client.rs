@@ -1842,10 +1842,24 @@ impl Client {
         }
     }
 
-    /// Takes the tokens of a retry after `error` from the retry budget; `false` (taking none)
-    /// when too few are left. Always `true` without a budget.
-    fn take_retry_tokens(&self, error: &Error) -> bool {
-        self.inner.budget.as_ref().is_none_or(|budget| budget.take(retry_cost_of(error)))
+    /// Takes the tokens of a retry after `error` from the retry budget: `Some` with the tokens
+    /// taken (0 without a budget), `None` (taking none) when too few are left.
+    fn take_retry_tokens(&self, error: &Error) -> Option<u32> {
+        let Some(budget) = &self.inner.budget else { return Some(0) };
+        let cost = retry_cost_of(error);
+        budget.take(cost).then_some(cost)
+    }
+
+    /// After a managed batch's resend of a failed request succeeded: gives back the tokens the
+    /// resend took (`taken`), as a call that succeeds after a retry does. The request's own call
+    /// gave one back already.
+    fn refund_resend(&self, taken: &mut u32) {
+        if let Some(budget) = &self.inner.budget
+            && *taken > 1
+        {
+            budget.refill(*taken - 1);
+        }
+        *taken = 0;
     }
 
     /// Whether a wait of `delay` from now would end past the deadline of the call (or managed
@@ -1882,6 +1896,8 @@ impl Client {
         let mut error = None;
         let rounds = self.inner.config.batch_max_rounds;
         let mut reason = "batch_max_rounds";
+        // Tokens the resend of a failed request in this round took from the budget.
+        let mut resent = 0;
         let mut done = 0;
         for round in 1..=rounds {
             done = round;
@@ -1895,6 +1911,7 @@ impl Client {
             add_stats(&mut stats, &call.stats);
             match call.result {
                 Ok(output) => {
+                    self.refund_resend(&mut resent);
                     consumed.extend(output.consumed_capacity);
                     chunk = flatten_writes(output.unprocessed_items);
                     error = None;
@@ -1922,11 +1939,14 @@ impl Client {
                 break;
             }
             // Sending a failed request again is a retry: it takes tokens from the budget.
-            if let Some(failed) = &error
-                && !self.take_retry_tokens(failed)
-            {
-                reason = "retry_budget";
-                break;
+            if let Some(failed) = &error {
+                match self.take_retry_tokens(failed) {
+                    Some(taken) => resent = taken,
+                    None => {
+                        reason = "retry_budget";
+                        break;
+                    }
+                }
             }
             let count = chunk.len();
             let failed = error.is_some();
@@ -2025,6 +2045,8 @@ impl Client {
         let rounds = self.inner.config.batch_max_rounds;
         let mut round = 1;
         let mut reason = "batch_max_rounds";
+        // Tokens the resend of a failed request in this round took from the budget.
+        let mut resent = 0;
         loop {
             let input = BatchGetItemInput { request_items: std::mem::take(&mut chunk), return_consumed_capacity };
             let call = self.send_batch_get(&input).await;
@@ -2032,6 +2054,7 @@ impl Client {
             let mut returned = None;
             match call.result {
                 Ok(output) => {
+                    self.refund_resend(&mut resent);
                     consumed.extend(output.consumed_capacity);
                     chunk = output.unprocessed_keys.into_iter().filter(|(_, keys)| !keys.keys.is_empty()).collect();
                     if !chunk.is_empty() {
@@ -2069,11 +2092,14 @@ impl Client {
                 break;
             }
             // Sending a failed request again is a retry: it takes tokens from the budget.
-            if let Some(failed) = &error
-                && !self.take_retry_tokens(failed)
-            {
-                reason = "retry_budget";
-                break;
+            if let Some(failed) = &error {
+                match self.take_retry_tokens(failed) {
+                    Some(taken) => resent = taken,
+                    None => {
+                        reason = "retry_budget";
+                        break;
+                    }
+                }
             }
             let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();
             let failed = error.is_some();

@@ -271,6 +271,32 @@ mod tests {
         let retry = RetryConfig { total_timeout: Some(0.0), ..RetryConfig::default() };
         let config = ClientConfig { retry, ..ClientConfig::default() };
         assert!(config.validate().unwrap_err().to_string().contains("retry.total_timeout must be a positive"));
+        let invalid =
+            |retry: RetryConfig| ClientConfig { retry, ..ClientConfig::default() }.validate().unwrap_err().to_string();
+        assert!(
+            invalid(RetryConfig { budget: Some(13), ..RetryConfig::default() })
+                .contains("retry.budget must be at least 14")
+        );
+        assert_eq!(
+            ClientConfig {
+                retry: RetryConfig { budget: Some(14), ..RetryConfig::default() },
+                ..ClientConfig::default()
+            }
+            .validate(),
+            Ok(())
+        );
+        assert!(
+            invalid(RetryConfig { throttle_base_delay: -1.0, ..RetryConfig::default() })
+                .contains("retry.throttle_base_delay must be a non-negative")
+        );
+        assert!(
+            invalid(RetryConfig { throttle_base_delay: f64::NAN, ..RetryConfig::default() })
+                .contains("retry.throttle_base_delay")
+        );
+        assert!(
+            invalid(RetryConfig { throttle_base_delay: 2.0, throttle_max_delay: 1.0, ..RetryConfig::default() })
+                .contains("retry.throttle_max_delay must be a number of seconds >= retry.throttle_base_delay")
+        );
         let config = ClientConfig { endpoint_url: Some("localhost:4566".into()), ..ClientConfig::default() };
         assert!(config.validate().unwrap_err().to_string().contains("http://"));
         for endpoint in ["https://user:secret@dynamodb.example.com", "user:secret@localhost:4566"] {

@@ -1404,8 +1404,20 @@ async fn a_spent_retry_budget_ends_a_batchs_rounds_of_failed_requests() {
     assert_eq!(gave_up_reasons(&client), ["max_attempts", "max_attempts", "retry_budget"]);
     client.memory_backend().unwrap().clear_faults();
 
+    // A resend that succeeds gives its tokens back, as a call that succeeds after a retry does.
+    client.retry_budget().unwrap().refill(100);
+    client.memory_backend().unwrap().inject_fault(Fault {
+        operation: Some("BatchWriteItem".into()),
+        table: None,
+        kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
+        times: 1,
+    });
+    let call = client.batch_write(puts("items", "r", 3), ReturnConsumedCapacity::None).await;
+    assert!(call.result.unwrap().unprocessed.is_empty());
+    assert_eq!(call.stats.requests, 2);
+    assert_eq!(client.retry_budget().unwrap().available(), 14);
+
     // Unprocessed items are answers, not failures: their rounds take no tokens.
-    client.retry_budget().unwrap().refill(14);
     client.memory_backend().unwrap().inject_fault(Fault {
         operation: Some("BatchWriteItem".into()),
         table: None,
