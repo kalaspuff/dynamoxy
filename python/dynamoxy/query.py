@@ -380,12 +380,14 @@ class _Reader[T]:
                 never from the cursor).
         """
         start = decode_cursor(cursor) if isinstance(cursor, str) else cursor
-        for name, value in _equalities(self._key_condition) if start is not None else ():
-            if name not in start or stored_identity(start[name]) != stored_identity(value):
-                raise _cursor_error(
-                    "it continues a query of another partition (or of another table or index); "
-                    "give a cursor only to the query whose page returned it"
-                )
+        if start is not None and any(
+            name not in start or stored_identity(start[name]) != stored_identity(value)
+            for name, value in _equalities(self._key_condition)
+        ):
+            raise _cursor_error(
+                "it continues a query of another partition (or of another table or index); "
+                "give a cursor only to the query whose page returned it"
+            )
         return self._replace(start=start)
 
     def _with_projection(self, *paths: Path[Any] | str, as_model: bool = False) -> _Reader[Any]:
