@@ -25,7 +25,8 @@ import json
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
 
 from dynamoxy import _core
-from dynamoxy.errors import DynamoxyError, validation_error
+from dynamoxy._utils import stored_identity
+from dynamoxy.errors import DynamoxyError, FieldError, validation_error
 from dynamoxy.expressions import (
     And,
     Compare,
@@ -72,16 +73,21 @@ def decode_cursor(cursor: str) -> dict[str, Any]:
         padded = cursor + "=" * (-len(cursor) % 4)
         wire = json.loads(base64.urlsafe_b64decode(padded.encode()))
     except RecursionError:  # JSON nested too deeply for the parser: no cursor dynamoxy encoded
-        raise validation_error("invalid cursor: it does not hold a key that dynamoxy encoded") from None
+        raise _cursor_error("it does not hold a key that dynamoxy encoded") from None
     except ValueError as error:
-        raise validation_error(f"invalid cursor: {error}") from None
+        raise _cursor_error(str(error)) from None
     if not isinstance(wire, dict):
-        raise validation_error("invalid cursor: not an object")
+        raise _cursor_error("not an object")
     try:
         return _core.from_wire(wire)
     except (ValueError, TypeError, DynamoxyError):
         # Not the detail: a cursor holds key values, which stay out of messages.
-        raise validation_error("invalid cursor: it does not hold a key that dynamoxy encoded") from None
+        raise _cursor_error("it does not hold a key that dynamoxy encoded") from None
+
+
+def _cursor_error(problem: str) -> DynamoxyError:
+    """The ``ValidationError`` of a cursor, with a field error for ``cursor`` (without its value)."""
+    return validation_error(f"invalid cursor: {problem}", [FieldError("cursor", problem)])
 
 
 def _partition_of(condition: Condition | None) -> tuple[str, Any] | None:
@@ -359,9 +365,9 @@ class _Reader[T]:
         partition = _partition_of(self._key_condition)
         if start is not None and partition is not None:
             name, value = partition
-            if name not in start or start[name] != value:
-                raise validation_error(
-                    "invalid cursor: it continues a query of another partition (or of another table or index); "
+            if name not in start or stored_identity(start[name]) != stored_identity(value):
+                raise _cursor_error(
+                    "it continues a query of another partition (or of another table or index); "
                     "give a cursor only to the query whose page returned it"
                 )
         return self._replace(start=start)
