@@ -18,6 +18,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changed
 
+- [**breaking**] `query.after(cursor)` refuses a cursor of a query of another partition (another
+  tenant's, say) with `dynamoxy.InvalidCursorError`, a `ValidationError` with a `FieldError` for
+  `cursor`, before any request, where DynamoDB refused it with an unexplained `ValidationError`
+  ("The query can return at most one row and cannot be restarted", or the like). An invalid
+  cursor, or one longer than 65,536 characters, raises it too (`dynamoxy.query.decode_cursor()`
+  included), where it raised `ValueError`: a cursor is input from a client, like a key value.
 - [**breaking**] A key value that its field refuses (`User.get(client, "not valid")`,
   `User.key(...)`, `query(email=...)`, `dynamoxy.Get(...)`, keys of writes) raises
   `ValidationError` with the field's `FieldError` in `.errors`, as the constructor and update

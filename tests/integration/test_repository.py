@@ -419,8 +419,76 @@ async def test_query_order_paging_and_cursors(events: dynamoxy.Repository[Event]
         await query.one()
     with pytest.raises(dynamoxy.ItemNotFoundError):
         await query.where(Event.seq > 100).one()
-    with pytest.raises(ValueError, match="invalid cursor"):
+    with pytest.raises(dynamoxy.ValidationError, match="invalid cursor"):
         await query.after("not-a-cursor").page()
+
+
+async def test_cursors_of_another_partition_are_refused_before_any_request(
+    events: dynamoxy.Repository[Event],
+) -> None:
+    await events.batch_put([Event(stream=stream, seq=seq, kind="k") for stream in ("a", "b") for seq in range(3)])
+    page = await events.query(stream="a").page_size(1).page()
+    assert page.cursor is not None
+    with dynamoxy.collect() as collected:
+        with pytest.raises(dynamoxy.ValidationError, match="invalid cursor: it continues a query of another partition"):
+            events.query(stream="b").after(page.cursor)
+        raw = events.table.query(dynamoxy.F("stream") == "b")
+        with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
+            raw.after(page.cursor)
+        reordered = events.table.query(dynamoxy.F("seq") >= 0, dynamoxy.F("stream") == "b")
+        with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
+            reordered.after(page.cursor)
+        same_seq = events.table.query(dynamoxy.F("seq") == 0, dynamoxy.F("stream") == "b")
+        with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
+            same_seq.after(page.cursor)
+        with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
+            events.query(stream="b").after({"seq": 0})
+    assert collected.calls == 0
+    following = await events.query(stream="a").page_size(1).after(page.cursor).page()
+    assert [event.seq for event in following] == [1]
+    with pytest.raises(dynamoxy.ValidationError) as caught:
+        events.query(stream="b").after(page.cursor)
+    assert [error.path for error in caught.value.errors] == ["cursor"]
+    assert all(error.value is None for error in caught.value.errors), "a cursor holds key values"
+
+
+async def test_cursors_are_checked_on_index_collection_and_float_partitions(client: dynamoxy.Client) -> None:
+    table = f"cursors-{uuid.uuid4().hex[:8]}"
+
+    class Reading(Model, table=table, entity="Reading"):
+        sensor: Attr[float] = partition_key()
+        seq: Attr[int] = sort_key()
+        site: Attr[str]
+
+        by_site = GlobalIndex(partition_key="site", sort_key="seq")
+
+    class Calibration(Model, table=table, entity="Calibration"):
+        sensor: Attr[float] = partition_key()
+        seq: Attr[int] = sort_key()
+
+    await client.create_tables(Reading, Calibration)
+    readings = client.model(Reading)
+    await readings.batch_put(
+        [Reading(sensor=sensor, seq=seq, site=site) for sensor, site in ((0.1, "x"), (0.2, "y")) for seq in range(3)]
+    )
+    page = await readings.query(sensor=0.1).page_size(1).page()
+    following = await readings.query(sensor=0.1).page_size(1).after(page.cursor).page()
+    assert [reading.seq for reading in following] == [1], "a float partition continues with its own cursor"
+    raw = await readings.table.query(F("sensor") == 0.1).page_size(1).page()
+    assert len(await readings.table.query(F("sensor") == 0.1).after(raw.cursor).all()) == 2
+    collection = client.collection(Reading, Calibration)
+    mixed = await collection.query(sensor=0.1).page_size(1).page()
+    assert len(await collection.query(sensor=0.1).after(mixed.cursor).all()) == 2
+    by_site = await readings.query(index=Reading.by_site, site="x").page_size(1).page()
+    assert len(await readings.query(index=Reading.by_site, site="x").after(by_site.cursor).all()) == 2
+    with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
+        readings.query(sensor=0.2).after(page.cursor)
+    with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
+        collection.query(sensor=0.2).after(mixed.cursor)
+    with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
+        readings.query(index=Reading.by_site, site="y").after(by_site.cursor)
+    with pytest.raises(dynamoxy.InvalidCursorError, match="another table or index"):
+        readings.query(index=Reading.by_site, site="x").after(page.cursor)
 
 
 async def test_limits_bound_requests_and_cursors_continue_after_the_last_item(
