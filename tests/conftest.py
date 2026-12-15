@@ -29,6 +29,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import pytest
+from hypothesis import settings
 
 import dynamoxy
 from dynamoxy import testing
@@ -37,6 +38,12 @@ from dynamoxy import testing
 EMULATOR_COMMAND = ["ministack"]
 EMULATOR_ENV = {"GATEWAY_PORT": "{port}", "LOG_LEVEL": "WARNING"}
 HEALTH_PATH = "/_ministack/health"
+
+# HYPOTHESIS_PROFILE=long runs property tests with thousands of examples (the scheduled fuzzing
+# workflow does); tests that set max_examples themselves keep it, but the state machines of
+# test_model_invariants.py take the profile's.
+settings.register_profile("long", max_examples=int(os.environ.get("HYPOTHESIS_MAX_EXAMPLES", "2000")), deadline=None)
+settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
 
 FAST_RETRIES = dynamoxy.RetryPolicy(max_attempts=4, base_delay=0.001, max_delay=0.01)
 

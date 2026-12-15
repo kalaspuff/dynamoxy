@@ -134,14 +134,15 @@ pickles drop the repository.
 
 Operations are registered without I/O. `commit()` plans each one with the same `_plan_*`
 functions as the repository (so hooks, validation, guards and versions behave identically),
-checks the 100-operation limit, and sends one `TransactWriteItems` with an idempotency token
-(reused by the core's retries). On cancellation, each reason is mapped back to the operation
-that produced it and explained (`cancellation_reasons`, `errors`). On success, updated instances
-are refreshed by evaluating the update on the item as loaded with the core's evaluator
-(`_core._apply_update`), without an extra read. Only when the update does not apply to that item
-(an unversioned item another writer changed since it was read) is the item read as stored now;
-if that read fails or finds nothing, the instance forgets its stored copy. The transaction was
-applied, so none of this makes `commit()` raise.
+refuses two operations on one item (a guard item included) before any request, checks the
+100-operation limit, and sends one `TransactWriteItems` with an idempotency token (reused by the
+core's retries). On cancellation, each reason is mapped back to the operation that produced it and
+explained (`cancellation_reasons`, `errors`). On success, an updated instance whose version the
+commit checked is refreshed by evaluating the update on the item as loaded with the core's
+evaluator (`_core._apply_update`), without an extra read: the item was the one loaded. Any other
+updated instance (unversioned, or never loaded, whose item another writer may have changed since)
+is read as stored now; if that read fails or finds nothing, the instance forgets its stored copy.
+The transaction was applied, so none of this makes `commit()` raise.
 
 ### A query (`repository.query(...)`)
 
