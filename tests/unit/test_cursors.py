@@ -76,5 +76,11 @@ def test_cursors_longer_than_any_key_are_refused_before_decoding() -> None:
     longest = encode_cursor({"pk": "p" * 2048, "sk": "s" * 1024, "gpk": "g" * 2048, "gsk": "h" * 1024})
     assert longest is not None
     assert decode_cursor(longest)["pk"] == "p" * 2048
+    # A 4-byte character is 12 characters of JSON (two escapes): keys at their size limits of them.
+    emoji = {"pk": "\U0001f600" * 512, "sk": "\U0001f600" * 256, "gpk": "\U0001f600" * 512, "gsk": "\U0001f600" * 256}
+    widest = encode_cursor(emoji)
+    assert widest is not None
+    assert len(widest) > 20_000
+    assert decode_cursor(widest) == emoji
     with pytest.raises(dynamoxy.InvalidCursorError, match="longer than"):
-        decode_cursor("A" * 20_000)
+        decode_cursor("A" * 70_000)

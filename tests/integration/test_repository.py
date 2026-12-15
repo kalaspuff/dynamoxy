@@ -435,6 +435,12 @@ async def test_cursors_of_another_partition_are_refused_before_any_request(
         raw = events.table.query(dynamoxy.F("stream") == "b")
         with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
             raw.after(page.cursor)
+        reordered = events.table.query(dynamoxy.F("seq") >= 0, dynamoxy.F("stream") == "b")
+        with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
+            reordered.after(page.cursor)
+        same_seq = events.table.query(dynamoxy.F("seq") == 0, dynamoxy.F("stream") == "b")
+        with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
+            same_seq.after(page.cursor)
         with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
             events.query(stream="b").after({"seq": 0})
     assert collected.calls == 0

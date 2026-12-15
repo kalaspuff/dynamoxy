@@ -62,9 +62,10 @@ def encode_cursor(key: dict[str, Any] | None) -> str | None:
     return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
 
 
-#: The longest cursor decoded: a key of a table and an index holds at most four attributes of up
-#: to 2 KB each, which base64url JSON makes about 11 KB.
-MAX_CURSOR_LENGTH = 16_384
+#: The longest cursor decoded: a key of a table and an index holds at most four attributes, of
+#: 6 KB together; JSON escapes a 4-byte character as 12 characters, and base64url adds a third, so
+#: the longest cursor of a key is about 25,000 characters.
+MAX_CURSOR_LENGTH = 65_536
 
 
 def decode_cursor(cursor: str) -> dict[str, Any]:
@@ -101,15 +102,21 @@ def _cursor_error(problem: str) -> InvalidCursorError:
     return error
 
 
-def _partition_of(condition: Condition | None) -> tuple[str, Any] | None:
-    """The partition key attribute and value of a query's key condition (``pk = value [AND ...]``)."""
-    first = condition.parts[0] if isinstance(condition, And) and condition.parts else condition
-    if not isinstance(first, Compare) or first.operator != "=":
-        return None
-    left, right = first.left, first.right
-    if not isinstance(left, Path) or len(left.elements) != 1 or not isinstance(right, Value):
-        return None
-    return str(left.elements[0]), right.value
+def _equalities(condition: Condition | None) -> list[tuple[str, Any]]:
+    """The ``attribute = value`` parts of a query's key condition, in any order.
+
+    The partition key is one of them (a query needs it), the sort key may be another. Every key a
+    page of the query returns as its cursor satisfies the key condition, so it holds each of them.
+    """
+    parts = condition.parts if isinstance(condition, And) else (condition,) if condition is not None else ()
+    found: list[tuple[str, Any]] = []
+    for part in parts:
+        if not isinstance(part, Compare) or part.operator != "=":
+            continue
+        left, right = part.left, part.right
+        if isinstance(left, Path) and len(left.elements) == 1 and isinstance(right, Value):
+            found.append((str(left.elements[0]), right.value))
+    return found
 
 
 #: The key attribute names of what a read targets (the table's key, plus the index key for index
@@ -373,9 +380,7 @@ class _Reader[T]:
                 never from the cursor).
         """
         start = decode_cursor(cursor) if isinstance(cursor, str) else cursor
-        partition = _partition_of(self._key_condition)
-        if start is not None and partition is not None:
-            name, value = partition
+        for name, value in _equalities(self._key_condition) if start is not None else ():
             if name not in start or stored_identity(start[name]) != stored_identity(value):
                 raise _cursor_error(
                     "it continues a query of another partition (or of another table or index); "
