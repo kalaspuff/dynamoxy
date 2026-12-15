@@ -1226,6 +1226,31 @@ async fn throttled_calls_stop_retrying_at_total_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_backoff_that_ends_past_total_timeout_raises_the_last_error() {
+    // The clock jumps past the deadline while the backoff sleeps (a late wake-up on a loaded
+    // machine): the call ends with the throttling error, not a transport error that sent nothing.
+    let client = client_with_table(ClientConfig {
+        retry: RetryConfig {
+            max_attempts: 10,
+            base_delay: 0.05,
+            max_delay: 0.05,
+            total_timeout: Some(0.2),
+            ..config().retry
+        },
+        ..config()
+    })
+    .await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 1000));
+    let (call, ()) =
+        tokio::join!(client.put_item(put("a")), async { tokio::time::advance(Duration::from_secs(1)).await });
+    assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Throttling));
+    assert_eq!(call.stats.attempts, 1);
+    assert_eq!(gave_up_reasons(&client), ["total_timeout"]);
+    client.memory_backend().unwrap().clear_faults();
+}
+
+#[tokio::test(start_paused = true)]
 async fn managed_batches_end_their_rounds_at_total_timeout() {
     // Rounds wait at least 10 ms each: with 15 ms in all, the second round is the last.
     let client = client_with_table(ClientConfig { batch_max_rounds: 8, ..with_total_timeout(0.015, 4) }).await;
