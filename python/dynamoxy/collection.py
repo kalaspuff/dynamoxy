@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from dynamoxy.errors import ValidationError
 from dynamoxy.expressions import F, or_
 from dynamoxy.query import ItemCheck, Query, Scan
 from dynamoxy.repository import guard_partition, index_key_attributes, projects_attribute, projects_every_field
@@ -168,7 +169,7 @@ class Collection[M]:
             used: set[str] = set()
             try:
                 value = schema._key_value(partition, remaining, [], used)
-            except ValueError as error:
+            except (ValueError, ValidationError) as error:
                 last_error = error
                 continue
             leftover = set(remaining) - used
@@ -187,6 +188,8 @@ class Collection[M]:
                 **self._selection(schema, spec, query=True),
                 **self._completeness(spec),
             )
+        if isinstance(last_error, ValidationError):
+            raise last_error  # a value the models refuse: invalid input, as their own queries raise it
         raise ValueError(f"collection query: cannot build the partition key from {sorted(key_values)}: {last_error}")
 
     def scan(self, *, index: str | None = None, consistent: bool = False) -> Scan[M]:

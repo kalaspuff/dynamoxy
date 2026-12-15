@@ -18,6 +18,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changed
 
+- [**breaking**] A key value that its field refuses (`User.get(client, "not valid")`,
+  `User.key(...)`, `query(email=...)`, `dynamoxy.Get(...)`, keys of writes) raises
+  `ValidationError` with the field's `FieldError` in `.errors`, as the constructor and update
+  actions do, where it raised a plain `ValueError`; so does a key outside a model's
+  `SortKeyPrefix`. Applications needed two handlers for one kind of invalid input, and those
+  catching only `ValidationError` answered such requests with a 500. Code that catches
+  `ValueError` around reads by key catches `dynamoxy.ValidationError` now
+  ([ADR 0030](docs/adr/0030-refused-key-values-raise-validation-error.md)).
 - [**breaking**] The in-memory backend follows three rules of DynamoDB that MiniStack 1.6 models
   too: it allows one change of a table's Time to Live an hour (a second `UpdateTimeToLive` within
   the hour raises `ValidationError`, "Time to live has been modified multiple times within a fixed

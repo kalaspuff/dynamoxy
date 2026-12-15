@@ -107,7 +107,8 @@ item the same way (see [constraints](constraints-and-concurrency.md)).
 Key values are validated like the stored values, so a field's validators apply: with
 `email: Attr[str] = field(validators=(str.lower,))` as an index key,
 `users.query(index=User.by_email, email="Ada@Example.com")` finds the item stored with
-`ada@example.com`. A value the field refuses raises `ValueError` before any request (see
+`ada@example.com`. A value the field refuses raises `ValidationError` before any request, with
+its `FieldError` in `.errors`, as the constructor does (see
 [constraints and validators](modeling.md#constraints-and-validators)).
 
 ## Consistency

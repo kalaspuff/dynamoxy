@@ -1168,18 +1168,20 @@ class ModelSchema:
         """Refuses a key (or an item) whose sort key does not start with ``entity=SortKeyPrefix(...)``'s prefix.
 
         Raises:
-            ValueError: The sort key does not start with the prefix (the message names the
-                prefix, not the value).
+            ValidationError: The sort key does not start with the prefix (the message names the
+                prefix, not the value; ``.errors`` holds the :class:`FieldError`).
         """
         prefix = self.sort_key_prefix
         if prefix is None or self.sort_key is None:
             return
         value = key.get(self.sort_key.attribute)
         if not isinstance(value, str) or not value.startswith(prefix):
-            raise ValueError(
-                f"{self.model.__name__}.{self.sort_key.name}: the sort key of a {self.model.__name__} starts with "
-                f"{prefix!r} (entity=SortKeyPrefix(...)); another one would address another entity's item"
+            name = self.sort_key.name
+            problem = (
+                f"must start with {prefix!r} (entity=SortKeyPrefix(...)): another sort key would address another "
+                "entity's item"
             )
+            raise validation_error(f"{self.model.__name__}.{name}: {problem}", [FieldError(name, problem, value)])
 
     def rest_claims(self) -> EntityClaims | None:
         """What the other models of the table claim of the items of a model without an entity.
@@ -1752,14 +1754,19 @@ class ModelSchema:
         finds the item that a write stored with the normalized value.
 
         Raises:
-            ValueError: The value is ``None`` or invalid (the message names the field).
+            ValidationError: The value is ``None`` or invalid (the message names the field,
+                ``.errors`` holds its :class:`FieldError`), as the constructor raises it.
         """
         if value is None:
-            raise ValueError(f"{self.model.__name__}.{spec.name}: must not be None")
+            raise validation_error(
+                f"{self.model.__name__}.{spec.name}: must not be None", [FieldError(spec.name, "must not be None")]
+            )
         try:
             return self._key_checks[spec.name](value)
         except ValueError as error:
-            raise ValueError(f"{self.model.__name__}.{spec.name}: {error}") from None
+            raise validation_error(
+                f"{self.model.__name__}.{spec.name}: {error}", [FieldError(spec.name, str(error), value)]
+            ) from None
 
     def _key_value(self, spec: FieldSpec, kwargs: dict[str, Any], positional: list[Any], used: set[str]) -> Any:
         if spec.name in kwargs:
