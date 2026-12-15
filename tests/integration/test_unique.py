@@ -380,7 +380,8 @@ async def test_conditional_deletes_of_missing_items_guard_transactions(client: d
     assert await profiles.get("p2") is not None
     with dynamoxy.collect() as collected:
         await client.transaction().delete(Profile.key("p1"), model=Profile).commit()
-    assert collected.by_operation() == {"GetItem": 1}, "nothing to delete, and nothing to check"
+    # Nothing to delete: the transaction still requires that nothing is stored when it commits.
+    assert collected.by_operation() == {"GetItem": 1, "TransactWriteItems": 1}
 
 
 async def test_conditional_deletes_read_again_when_the_item_is_stored_meanwhile(client: dynamoxy.Client) -> None:
@@ -684,3 +685,129 @@ async def test_guards_of_items_that_are_gone_say_how_to_free_the_value(client: d
     await users.table.delete({"user_id": guard["user_id"]})  # the stale guard
     assert await users.delete("u1") is not None
     assert await users.table.scan(consistent=True).all() == []
+
+
+def write_after_the_first_read(client: dynamoxy.Client, write: Any) -> None:
+    """Run another writer's write right after the next GetItem, once."""
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if request.operation == "GetItem":
+            remove()
+            await write()
+        return response
+
+    remove = client.use(middleware)
+
+
+async def test_puts_plan_again_when_the_item_is_written_after_the_read(client: dynamoxy.Client) -> None:
+    await client.create_tables(Profile)
+    profiles = client.model(Profile)
+    # The read finds no item, another writer creates it with a guard, and the put, which only
+    # required that the item was still missing, is planned again: it frees the other value.
+    write_after_the_first_read(client, lambda: profiles.create(Profile(profile_id="p1", handle="one")))
+    await profiles.put(Profile(profile_id="p1", handle="two"))
+    assert (await profiles.get_or_raise("p1")).handle == "two"
+    assert await guards(profiles) == ["_unique#Profile#handle#two"]
+    # The read finds the item, another writer changes its unique value: the guards follow.
+    write_after_the_first_read(client, lambda: profiles.update(Profile.key("p1"), Profile.handle.set("three")))
+    await profiles.put(Profile(profile_id="p1", handle="four"))
+    assert (await profiles.get_or_raise("p1")).handle == "four"
+    assert await guards(profiles) == ["_unique#Profile#handle#four"]
+
+
+async def test_writes_by_key_plan_again_when_unique_values_change_after_the_read(client: dynamoxy.Client) -> None:
+    await client.create_tables(Profile)
+    profiles = client.model(Profile)
+    await profiles.create(Profile(profile_id="p1", handle="one"))
+    write_after_the_first_read(client, lambda: profiles.update(Profile.key("p1"), Profile.handle.set("two")))
+    await profiles.update(Profile.key("p1"), Profile.handle.set("three"))
+    assert (await profiles.get_or_raise("p1")).handle == "three"
+    assert await guards(profiles) == ["_unique#Profile#handle#three"]
+    write_after_the_first_read(client, lambda: profiles.update(Profile.key("p1"), Profile.seat.set(Decimal(1))))
+    deleted = await profiles.delete("p1")
+    assert deleted is not None
+    assert (deleted.handle, deleted.seat) == ("three", Decimal(1))
+    assert await profiles.table.scan(consistent=True).all() == [], "the item went with all its guards"
+
+
+async def test_transactions_refuse_two_operations_on_one_item(client: dynamoxy.Client) -> None:
+    await client.create_tables(Profile)
+    profiles = client.model(Profile)
+    await profiles.create(Profile(profile_id="p1", handle="one"))
+    with dynamoxy.collect() as collected:
+        guard_twice = r"guard item of a value of Profile\.handle twice \(step 1 \(create Profile\) and step 2 \(create"
+        with pytest.raises(dynamoxy.ValidationError, match=guard_twice):
+            await (
+                client.transaction()
+                .create(Profile(profile_id="p2", handle="two"))
+                .create(Profile(profile_id="p3", handle="two"))
+                .commit()
+            )
+        with pytest.raises(dynamoxy.ValidationError, match=r"one Profile item twice"):
+            await (
+                client.transaction()
+                .update(Profile.key("p1"), Profile.seat.set(Decimal(1)))
+                .delete(Profile.key("p1"), model=Profile)
+                .commit()
+            )
+        # Freeing a value and taking it in the same transaction writes its guard item twice too.
+        with pytest.raises(dynamoxy.ValidationError, match=r"guard item of a value of Profile\.handle twice"):
+            await (
+                client.transaction()
+                .update(Profile.key("p1"), Profile.handle.set("three"))
+                .create(Profile(profile_id="p2", handle="one"))
+                .commit()
+            )
+    assert "TransactWriteItems" not in collected.by_operation(), "refused before the commit"
+    assert await guards(profiles) == ["_unique#Profile#handle#one"]
+
+
+async def test_transaction_deletes_of_missing_items_fail_when_the_item_is_created_meanwhile(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(Profile)
+    profiles = client.model(Profile)
+    # The read finds no item: the transaction still requires that there is none when it commits,
+    # so it cannot commit after another writer created the item.
+    write_after_the_first_read(client, lambda: profiles.create(Profile(profile_id="p1", handle="one")))
+    with pytest.raises(dynamoxy.TransactionCanceledError):  # noqa: PT012 - the block commits
+        async with client.transaction() as tx:
+            tx.delete(Profile.key("p1"), model=Profile)
+            tx.create(Profile(profile_id="p2", handle="two"))
+    assert (await profiles.get_or_raise("p1")).handle == "one"
+    assert await profiles.get("p2") is None, "the rest of the transaction was not applied"
+    assert await guards(profiles) == ["_unique#Profile#handle#one"]
+
+
+async def test_transactions_delete_missing_items_and_create_them(client: dynamoxy.Client) -> None:
+    await client.create_tables(Profile)
+    profiles = client.model(Profile)
+    # The delete finds no item: the create, which requires that none is stored, checks it alone.
+    async with client.transaction() as tx:
+        tx.delete(Profile.key("p1"), model=Profile)
+        tx.create(Profile(profile_id="p1", handle="one"))
+    assert (await profiles.get_or_raise("p1")).handle == "one"
+    assert await guards(profiles) == ["_unique#Profile#handle#one"]
+    # Two deletes of a missing key: one check that it is still missing.
+    with dynamoxy.collect() as collected:
+        await (
+            client.transaction()
+            .delete(Profile.key("p2"), model=Profile)
+            .delete(Profile.key("p2"), model=Profile)
+            .commit()
+        )
+    assert collected.by_operation()["TransactWriteItems"] == 1
+
+
+async def test_transactions_explain_unique_values_changed_after_the_read(client: dynamoxy.Client) -> None:
+    await client.create_tables(Profile)
+    profiles = client.model(Profile)
+    await profiles.create(Profile(profile_id="p1", handle="one"))
+    write_after_the_first_read(client, lambda: profiles.update(Profile.key("p1"), Profile.handle.set("two")))
+    with pytest.raises(dynamoxy.TransactionCanceledError) as caught:
+        await client.transaction().update(Profile.key("p1"), Profile.handle.set("three")).commit()
+    error = next(error for error in caught.value.errors if error is not None)
+    assert type(error) is dynamoxy.ConditionalCheckFailedError
+    assert "another writer changed the item's unique values after it was read: retry" in str(error)
+    assert (await profiles.get_or_raise("p1")).handle == "two"

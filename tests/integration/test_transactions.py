@@ -349,3 +349,28 @@ async def test_commits_whose_refresh_read_fails_do_not_fail(client: dynamoxy.Cli
     remove()
     assert not loaded.is_loaded, "the item could not be read: the instance forgets the stored copy"
     assert (await carts.get_or_raise("c1")).items == [1, 2]
+
+
+async def test_commits_refresh_instances_whose_version_was_not_checked(client_with_tables: dynamoxy.Client) -> None:
+    users = client_with_tables.model(User)
+    await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
+    await users.update(User.key("u1"), User.visits.increment(5))  # another writer
+    # Never loaded: the update applies to the item as stored, so the instance is read after the
+    # commit rather than evaluated from its own values, and has the stored version.
+    instance = User(user_id="u1", email="a@example.com", name="Ada")
+    async with client_with_tables.transaction() as tx:
+        tx.update(instance, User.name.set("Bo"))
+    stored = await users.get_or_raise("u1")
+    assert instance == stored
+    assert (instance.name, instance.visits) == ("Bo", 5)
+    instance.age = 36
+    await users.save(instance)  # the version checked is the one stored: nothing is lost
+    assert (await users.get_or_raise("u1")).visits == 5
+    # Unversioned and loaded: the commit does not check that the item is unchanged either.
+    events = client_with_tables.model(Event)
+    loaded = await events.create(Event(stream="s1", seq=1, kind="created"))
+    await events.update(Event.key("s1", 1), Event.payload.set({"by": "other"}))
+    async with client_with_tables.transaction() as tx:
+        tx.update(loaded, Event.kind.set("changed"))
+    assert loaded == await events.get_or_raise("s1", 1)
+    assert loaded.payload == {"by": "other"}

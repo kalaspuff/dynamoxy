@@ -156,6 +156,10 @@ protocol issue), fix, keep the test.
 * `DYNAMOXY_TEST_EVENT_LOOP=uvloop uv run pytest ...` runs every async test on uvloop's event loop
   (CI does for `tests/unit/test_runtime.py` and `tests/integration` on Linux, Python 3.15);
   `tests/unit/test_runtime.py` also runs its loop scenarios on both loops by itself.
+* `tests/integration/test_*_invariants.py` are hypothesis state machines of model operations
+  (harness in `tests/invariants.py`) that check the table against a reference model after every
+  step. A new repository or model behaviour belongs in them too; `HYPOTHESIS_PROFILE=long` runs
+  thousands of examples (CONTRIBUTING.md, Property tests; weekly in the Fuzz workflow).
 * Input dynamoxy parses but does not control (expressions, PartiQL, numbers, cursors) is fuzzed:
   `make fuzz` (nightly and cargo-fuzz, `fuzz/`), weekly in `.github/workflows/fuzz.yml`, and
   `tests/unit/test_untrusted_input.py` with hypothesis. A crash becomes a regular unit test;
