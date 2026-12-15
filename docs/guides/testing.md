@@ -249,8 +249,9 @@ testing.inject_fault(client, operation="DeleteItem", error="throttling", times=3
 
 Model `create()`, `save()` and `update()` (and `increment()`) store a write id, so the same faults
 (on `PutItem` or `UpdateItem`) make them find their earlier attempt applied and succeed, which
-tests that path instead. A model write that writes guard items (`create()`, or a `put()`,
-`save()` or `update()` that sets or changes a `unique` field) is a transaction
+tests that path instead. A model write that writes guard items (a `create()`, `put()`,
+`save()` or `update()` that sets or changes a `unique` field's value; `None` has no guard) is a
+transaction
 (`TransactWriteItems`) and raises `WriteOutcomeUnknownError` like any transaction, and so do
 models declared with `write_ids=False`.
 
