@@ -34,7 +34,7 @@ skills/dynamoxy/SKILL.md         Skill for agents of applications using dynamoxy
 .claude/skills/                  Skills for agents developing dynamoxy (this repository)
 scripts/                         check_consistency.py, check_typing.py, doc_examples.py, doc_api_names.py, generate_reference.py, release.py, release_notes.py, smoke_test.py, benchmark.py, fuzz_seeds.py,
                                  probe_dynamodb.sh and probe_backends.py (DynamoDB's answers, docs/parity)
-.github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml, fuzz.yml
+.github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml, fuzz.yml, audit.yml
 ```
 
 ## Setup and commands

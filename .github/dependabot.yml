@@ -5,6 +5,9 @@ updates:
     directories: ["/", "/fuzz"]
     schedule:
       interval: weekly
+    # A release waits a week before it is proposed: compromised releases are usually pulled by then.
+    cooldown:
+      default-days: 7
     groups:
       rust:
         patterns: ["*"]
@@ -14,6 +17,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # A release waits a week before it is proposed: compromised releases are usually pulled by then.
+    cooldown:
+      default-days: 7
     groups:
       python:
         patterns: ["*"]
@@ -23,6 +29,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # A release waits a week before it is proposed: compromised releases are usually pulled by then.
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
