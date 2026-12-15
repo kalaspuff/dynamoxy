@@ -413,10 +413,10 @@ class MemberMachine(InvariantMachine):
     """Members with unique emails and handles, versions, timestamps, counters and sets."""
 
     model: ClassVar[Any] = Member
+    tables = (Member,)
     held = Bundle("held")
 
     def __init__(self) -> None:
-        self.tables = (self.model,)
         super().__init__()
         self.repository = self.client.model(self.model)
 
@@ -651,6 +651,7 @@ class PydanticMemberMachine(MemberMachine):
     """The same operations on a pydantic model."""
 
     model = PydanticMember
+    tables = (PydanticMember,)
 
 
 TestMembers = MemberMachine.TestCase

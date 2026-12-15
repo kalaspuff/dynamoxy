@@ -46,6 +46,28 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- Writes of models with unique attributes that read the item first (`put()` of an instance that
+  was not loaded, `update()` and `delete()` by key) are planned again when another writer
+  created the item, or changed its unique values, between the read and the write, as `update()`
+  and `delete()` of loaded instances were; they raised `ConditionalCheckFailedError` for a write
+  that had no condition. Found by the new stateful property tests (#176).
+- A transaction's delete by key of a model with unique attributes, when the read found no item,
+  requires that there is still none when it commits: the transaction could commit while another
+  writer created the item, which then stayed, with its guards, though the transaction deleted it.
+- `commit()` refuses a transaction with two operations on one item, a guard item included (two
+  creates that take one unique value, or an update that frees a value a create takes), with a
+  `ValidationError` naming the steps, before any request, where DynamoDB refused it with an
+  unexplained `ValidationError` ("Transaction request cannot include multiple operations on one
+  item").
+- After a transaction's commit, an updated instance whose version the commit did not check (an
+  unversioned model, or an instance that was never loaded) is read as stored, where it was
+  evaluated from its own values: another writer's changes were missing from it, and a versioned
+  instance took the new version with them, so its next `save()` passed the version check and
+  overwrote those changes.
+- An upsert (`update(instance, ..., upsert=True)`) that creates the item renders derived
+  attributes (templates such as `rank = "SCORE#{score:08d}"`) from the values it stores, where it
+  rendered them from the instance's: an increment of a never-written instance's `score` of 5
+  stored `score` 1 with the rank of 6.
 - A failed `tx.check()`, and a failed `condition=` of a dict-level transaction operation
   (`tx.put_item()`, ...), give the cancellation reason a `ConditionalCheckFailedError` (with
   `.item`, `None` when no item has the key, and `.key`) in `reason.error` and `error.errors`, as

@@ -49,7 +49,7 @@ FAULTS = ("lose_response", "lose_then_throttle", "throttling", "refuse_connectio
 def machine_settings(examples: int) -> settings:
     """``examples`` examples in the normal suite; the profile's (thousands) with ``HYPOTHESIS_PROFILE=long``."""
     return settings(
-        max_examples=settings.default.max_examples if LONG else examples,
+        max_examples=settings().max_examples if LONG else examples,
         stateful_step_count=50 if LONG else 25,
         deadline=None,
         suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
@@ -58,7 +58,7 @@ def machine_settings(examples: int) -> settings:
 
 # ---- outcomes -------------------------------------------------------------------------------
 
-type Reference = Mapping[Hashable, Any]
+type Reference = Mapping[Any, Any]
 type Versions = dict[Hashable, str | None]
 
 
@@ -84,7 +84,7 @@ GONE = Fails((dynamoxy.VersionConflictError, dynamoxy.ItemNotFoundError), "the i
 PARTIAL = Fails((ValueError,), "a partial instance cannot write the whole item")
 
 
-def with_value(reference: Reference, key: Hashable, value: Any) -> dict[Hashable, Any]:
+def with_value(reference: Reference, key: Hashable, value: Any) -> dict[Any, Any]:
     """``reference`` with ``key`` set to ``value`` (``None``: removed)."""
     after = dict(reference)
     if value is None:
@@ -243,9 +243,9 @@ class InvariantMachine(RuleBasedStateMachine):
             retry=dynamoxy.RetryPolicy(max_attempts=self.retries, base_delay=0, max_delay=0),
             logging=dynamoxy.LoggingConfig(enabled=False),
         )
-        self.reference: dict[Hashable, Any] = {}
+        self.reference: dict[Any, Any] = {}
         self.race: Any = None
-        self.race_items: dict[Hashable, dict[str, Any]] = {}  # the items after the race
+        self.race_items: dict[Any, dict[str, Any]] = {}  # the items after the race
         self.fault: str | None = None
         self.counter = 0
 
@@ -272,7 +272,7 @@ class InvariantMachine(RuleBasedStateMachine):
 
     # ---- what subclasses describe -------------------------------------------------------------
 
-    async def items(self) -> tuple[dict[Hashable, dict[str, Any]], dict[str, dict[str, Any]]]:
+    async def items(self) -> tuple[dict[Any, dict[str, Any]], dict[str, dict[str, Any]]]:
         raise NotImplementedError
 
     def value_of(self, item: dict[str, Any]) -> Any:
@@ -290,12 +290,12 @@ class InvariantMachine(RuleBasedStateMachine):
 
     # ---- the stored state ---------------------------------------------------------------------
 
-    async def actual(self) -> dict[Hashable, Any]:
+    async def actual(self) -> dict[Any, Any]:
         items, _ = await self.items()
         return {key: self.value_of(item) for key, item in items.items()}
 
     @staticmethod
-    def versions_of(items: Mapping[Hashable, dict[str, Any]]) -> Versions:
+    def versions_of(items: Mapping[Any, dict[str, Any]]) -> Versions:
         return {key: item.get("version") for key, item in items.items()}
 
     # ---- running operations -------------------------------------------------------------------
@@ -386,7 +386,7 @@ class InvariantMachine(RuleBasedStateMachine):
         expected: Outcome,
         error: Exception | None,
         *,
-        before_items: dict[Hashable, dict[str, Any]],
+        before_items: dict[Any, dict[str, Any]],
         fault: str | None = None,
         raced: bool = False,
         snapshots: list[Any] | None = None,
@@ -446,7 +446,7 @@ class InvariantMachine(RuleBasedStateMachine):
     async def check_written(
         self,
         operation: Operation,
-        before_items: dict[Hashable, dict[str, Any]],
+        before_items: dict[Any, dict[str, Any]],
         snapshots: list[Any] | None,
         *,
         raced: bool = False,

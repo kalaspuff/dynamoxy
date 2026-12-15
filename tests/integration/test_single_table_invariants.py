@@ -17,7 +17,7 @@ attributes rendered from the values stored, and the models' reads must see their
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Awaitable, Hashable
+from collections.abc import Awaitable
 from datetime import datetime
 from typing import Any
 
@@ -372,7 +372,7 @@ class SingleTableMachine(InvariantMachine):
     versioned = False  # only shoppers are: their versions are checked by the reference
     held = Bundle("held")
 
-    async def items(self) -> tuple[dict[Hashable, dict[str, Any]], dict[str, dict[str, Any]]]:
+    async def items(self) -> tuple[dict[Any, dict[str, Any]], dict[str, dict[str, Any]]]:
         items = await self.client.table(TABLE).scan(consistent=True).all()
         return {(item["pk"], item["sk"]): item for item in items}, {}
 
