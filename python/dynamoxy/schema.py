@@ -1805,7 +1805,9 @@ class ModelSchema:
         validator that normalizes (``str.lower``) gives the key that writes stored.
 
         Raises:
-            ValueError: Arguments are missing, unexpected or invalid.
+            ValueError: Arguments are missing or unexpected.
+            ValidationError: A value its field refuses, or ``None`` (``.errors`` holds the field's
+                error), or a key outside the model's ``SortKeyPrefix``.
         """
         if not self.is_table:
             raise TypeError(f"{self.model.__name__} is not stored in a table")
