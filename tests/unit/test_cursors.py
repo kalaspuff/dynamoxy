@@ -11,6 +11,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+import dynamoxy
 from dynamoxy.query import decode_cursor, encode_cursor
 
 key_values = st.one_of(
@@ -42,14 +43,14 @@ def test_no_key_means_no_cursor() -> None:
 
 @pytest.mark.parametrize("cursor", ["", "%%%", "bm90IGpzb24", "WzFd", "eyJhIjogeyJYIjogMX19"])
 def test_invalid_cursors(cursor: str) -> None:
-    with pytest.raises(ValueError, match="invalid cursor"):
+    with pytest.raises(dynamoxy.ValidationError, match="invalid cursor"):
         decode_cursor(cursor)
 
 
 def test_invalid_cursors_do_not_quote_their_contents() -> None:
     # A cursor holds key values, which may be personal data.
     cursor = base64.urlsafe_b64encode(json.dumps({"pk": {"N": "ada@example.com"}}).encode()).decode()
-    with pytest.raises(ValueError, match="invalid cursor") as caught:
+    with pytest.raises(dynamoxy.ValidationError, match="invalid cursor") as caught:
         decode_cursor(cursor)
     assert "ada@example.com" not in str(caught.value)
 
@@ -60,5 +61,26 @@ def test_crafted_deep_cursors_are_invalid(levels: int) -> None:
     # nested deeper than the JSON parser goes raised RecursionError.
     text = '{"pk": ' + '{"L": [' * levels + '{"S": "x"}' + "]}" * levels + "}"
     cursor = base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
-    with pytest.raises(ValueError, match="invalid cursor"):
+    with pytest.raises(dynamoxy.ValidationError, match="invalid cursor"):
         decode_cursor(cursor)
+
+
+def test_cursors_errors_are_invalid_cursor_errors_with_a_field_error() -> None:
+    with pytest.raises(dynamoxy.InvalidCursorError) as caught:
+        decode_cursor("not-a-cursor")
+    assert isinstance(caught.value, dynamoxy.ValidationError)
+    assert [(error.path, error.value) for error in caught.value.errors] == [("cursor", None)]
+
+
+def test_cursors_longer_than_any_key_are_refused_before_decoding() -> None:
+    longest = encode_cursor({"pk": "p" * 2048, "sk": "s" * 1024, "gpk": "g" * 2048, "gsk": "h" * 1024})
+    assert longest is not None
+    assert decode_cursor(longest)["pk"] == "p" * 2048
+    # A 4-byte character is 12 characters of JSON (two escapes): keys at their size limits of them.
+    emoji = {"pk": "\U0001f600" * 512, "sk": "\U0001f600" * 256, "gpk": "\U0001f600" * 512, "gsk": "\U0001f600" * 256}
+    widest = encode_cursor(emoji)
+    assert widest is not None
+    assert len(widest) > 20_000
+    assert decode_cursor(widest) == emoji
+    with pytest.raises(dynamoxy.InvalidCursorError, match="longer than"):
+        decode_cursor("A" * 70_000)
