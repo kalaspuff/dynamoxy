@@ -53,6 +53,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- `Decimal` fields refuse numbers outside DynamoDB's range (magnitudes from 1E-130 to below
+  1E+126) when they are validated, and `int` fields refuse such `Decimal`s, before anything writes
+  their digits out: a 14-character request value such as `"1e999999999999"` in a unique field or a
+  key template took gigabytes of memory, and `int(Decimal("1e1000000"))` half a minute of the
+  event loop, before the core refused the number.
 - A failed `tx.check()`, and a failed `condition=` of a dict-level transaction operation
   (`tx.put_item()`, ...), give the cancellation reason a `ConditionalCheckFailedError` (with
   `.item`, `None` when no item has the key, and `.key`) in `reason.error` and `error.errors`, as
