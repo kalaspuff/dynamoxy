@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -40,6 +41,16 @@ def test_reserved(capsys: pytest.CaptureFixture[str]) -> None:
 def test_guide_and_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert run(capsys, "guide").startswith("# dynamoxy")
     assert "guide" in run(capsys)
+
+
+def test_guide_leaves_out_the_markers_of_its_examples(capsys: pytest.CaptureFixture[str]) -> None:
+    source = (Path(dynamoxy.__file__).parent / "AGENT_GUIDE.md").read_text(encoding="utf-8")
+    assert "<!-- example: setup" in source
+    guide = run(capsys, "guide")
+    assert "<!-- example" not in guide
+    assert "audit_log = AuditLog()" not in guide  # a setup's code
+    assert "-->\n" not in guide
+    assert guide.count("```python") == source.count("```python")
 
 
 def test_module_entry_point() -> None:

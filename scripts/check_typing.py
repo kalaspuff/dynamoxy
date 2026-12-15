@@ -1,4 +1,4 @@
-"""Type-checks the typing suite (``tests/typecheck``) and the examples with pyright, mypy, pyrefly and ty.
+"""Type-checks the typing suite, the examples and the docs' examples with pyright, mypy, pyrefly and ty.
 
     uv run python scripts/check_typing.py
 
@@ -10,6 +10,10 @@ in ``tests/typecheck/pyrightconfig.json``) check the marks themselves. pyrefly r
 ignore`` disabled, and its errors must fall on exactly the marked lines. ty never honours ``# type:
 ignore[code]`` with codes of other checkers (only a bare ``# type: ignore``, which this script turns
 off too), so its diagnostics must fall on exactly the marked lines as well.
+
+The Python blocks of the documentation (``scripts/doc_examples.py`` turns each document into a
+module in ``build/doc_examples``) must type-check without any error; errors there name the
+document line too.
 
 Where ty legitimately differs from the other three, the line says so, with a link to ty's issue:
 
@@ -29,6 +33,10 @@ import tokenize
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import doc_examples  # noqa: E402 - after sys.path setup
+
 SUITE = ROOT / "tests" / "typecheck"
 #: The oldest Python dynamoxy supports, so that newer syntax in the suite or the examples fails.
 PYTHON_VERSION = "3.12"
@@ -37,11 +45,15 @@ IGNORE = re.compile(r"#\s*type:\s*ignore\b")
 TY_ACCEPTS = re.compile(r"#\s*ty accepts:\s*https://\S+")
 #: ty checks the examples too; pyrefly checks them in ``pyrefly check`` (the whole project).
 EXAMPLES = ROOT / "examples"
+#: The modules made of the documentation's Python blocks (written by ``main()``).
+DOCS = doc_examples.GENERATED
+LINES: dict[str, tuple[str, list[int]]] = {}
 
 
 def run(name: str, command: list[str]) -> bool:
     print(f"==> {name}: {' '.join(command)}", flush=True)
-    result = subprocess.run(command, cwd=ROOT, check=False)
+    result = subprocess.run(command, cwd=ROOT, check=False, capture_output=True, text=True)
+    print(doc_examples.locate(result.stdout + result.stderr, LINES), end="", flush=True)
     return result.returncode == 0
 
 
@@ -70,7 +82,7 @@ def compare(
     """
     marked = refused | accepted
     problems = [
-        f"{path}:{line}: unexpected error: {message}"
+        doc_examples.locate(f"{path}:{line}: unexpected error: {message}", LINES)
         for (path, line), messages in sorted(found.items())
         if (path, line) not in marked
         for message in messages
@@ -100,6 +112,7 @@ def pyrefly() -> bool:
         "pyrefly",
         "check",
         str(SUITE.relative_to(ROOT)),
+        str(DOCS.relative_to(ROOT)),
         "--enabled-ignores=pyrefly",
         "--output-format=json",
     ]
@@ -131,6 +144,7 @@ def ty() -> bool:
         "check",
         str(SUITE.relative_to(ROOT)),
         str(EXAMPLES.relative_to(ROOT)),
+        str(DOCS.relative_to(ROOT)),
         "--python-version",
         PYTHON_VERSION,
         "--config",
@@ -158,7 +172,8 @@ def ty() -> bool:
 
 
 def main() -> int:
-    targets = [str(SUITE.relative_to(ROOT)), "examples"]
+    LINES.update(doc_examples.write(DOCS))
+    targets = [str(SUITE.relative_to(ROOT)), "examples", str(DOCS.relative_to(ROOT))]
     results = [
         run(
             "pyright",

@@ -58,6 +58,14 @@ A pydantic model that is already used elsewhere, such as an API schema, can stay
 Subclass it together with `dynamoxy.PydanticModel` and re-declare only the fields that need a
 marker. The other fields, their defaults and the validators are inherited:
 
+<!-- example: setup
+client = dynamoxy.testing.memory_client()
+-->
+
+<!-- example: setup
+client = dynamoxy.testing.memory_client(tables=(Customer,))
+-->
+
 ```python
 class Contact(BaseModel):  # unchanged
     contact_id: str
@@ -70,7 +78,9 @@ class ContactRecord(Contact, dynamoxy.PydanticModel, table="contacts"):
     email: Annotated[str, dynamoxy.Unique()]
 
 
+await client.ensure_tables(ContactRecord)
 contacts = client.model(ContactRecord)
+contact = Contact(contact_id="c1", email="ada@example.com", name="Ada")  # from an API, say
 await contacts.create(ContactRecord.model_validate(contact.model_dump()))  # from a Contact
 record = await contacts.get("c1")  # a ContactRecord, and therefore a Contact
 ```
@@ -129,6 +139,11 @@ datetimes as `2026-10-13T08:48:47.966937Z`; see
 
 At runtime, class attributes are expression paths (`Customer.credit > 10`). Type checkers see
 pydantic's field types instead, so wrap them for static typing:
+
+<!-- example: setup
+customers = client.model(Customer)
+customer = await customers.create(Customer(customer_id="c1", email="ada@example.com", name="Ada Lovelace"))
+-->
 
 ```python
 rich = await Customer.scan(client).filter(dynamoxy.attr(Customer.credit) > 10).all()

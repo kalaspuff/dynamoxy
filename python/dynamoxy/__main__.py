@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from importlib import resources
 
 from dynamoxy import __version__
 from dynamoxy._core import event_kinds, is_reserved_word, operation_names
 from dynamoxy.events import PYTHON_EVENT_KINDS
+
+#: The markers of the guide's examples (hidden setups the documentation's checks run), which
+#: rendered Markdown does not show either.
+_EXAMPLE_MARKER = re.compile(r"^ *<!-- example:.*?-->\n(?:\n(?=\S))?", re.MULTILINE | re.DOTALL)
+
+
+def guide() -> str:
+    """The usage guide as it reads rendered: without the markers of its examples."""
+    text = resources.files("dynamoxy").joinpath("AGENT_GUIDE.md").read_text(encoding="utf-8")
+    return _EXAMPLE_MARKER.sub("", text)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     reserved.add_argument("words", nargs="+")
     args = parser.parse_args(argv)
     if args.command == "guide":
-        sys.stdout.write(resources.files("dynamoxy").joinpath("AGENT_GUIDE.md").read_text(encoding="utf-8"))
+        sys.stdout.write(guide())
     elif args.command == "version":
         print(__version__)
     elif args.command == "events":

@@ -10,6 +10,10 @@ Every event has a kind (`category.action`), a message, structured fields and a l
 to the `dynamoxy.<category>` loggers and to hooks. The full list is in the
 [events reference](../reference/events.md) (`dynamoxy events` prints it).
 
+<!-- example: setup
+import dynamoxy
+-->
+
 ```python
 import logging
 
@@ -41,6 +45,22 @@ JSON formatters can emit structured logs.
 | `hook`, `events` | `hook.failed`, `events.dropped` | problems in your hooks or an overloaded event buffer |
 
 ## Hooks
+
+<!-- example: setup
+from collections.abc import Mapping
+from typing import Any
+
+
+class StatsD:
+    def increment(self, name: str) -> None: ...
+
+
+class Pager:
+    async def notify(self, message: str, fields: Mapping[str, Any]) -> None: ...
+
+
+statsd, pager = StatsD(), Pager()
+-->
 
 ```python
 unsubscribe = client.on("request.throttled", lambda event: statsd.increment("dynamodb.throttled"))
@@ -92,12 +112,28 @@ managed batch that leaves items unprocessed (`UnprocessedItemsError`) is a
 failed operation: its span has status `ERROR`, its metrics carry `error.type`, and it emits
 `operation.failed`.
 
+<!-- example: setup
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.trace import TracerProvider
+
+provider, meters = TracerProvider(), MeterProvider()
+-->
+
 ```python
 client = dynamoxy.Client(telemetry=dynamoxy.Telemetry(tracer_provider=provider, meter_provider=meters))
 client = dynamoxy.Client(telemetry=None)  # off
 ```
 
 ## Cost accounting per request
+
+<!-- example: setup
+logger = logging.getLogger("app")
+request = {"path": "/users"}
+
+
+async def handle(request: dict[str, str]) -> list[str]:
+    return await client.list_tables()
+-->
 
 ```python
 with dynamoxy.collect() as usage:
@@ -131,6 +167,10 @@ restarts them), including latency buckets (`snapshot.latency_buckets_ms`).
 Middleware sees every call (`Request`: operation, table, params, model, context) and its
 `Response` (output, stats). Use it for auditing, access control, tenant isolation, caching or
 fault injection in staging:
+
+<!-- example: setup
+audit_log = logging.getLogger("audit")
+-->
 
 ```python
 async def audit(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:

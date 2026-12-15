@@ -25,7 +25,9 @@ from dynamoxy.events import PYTHON_EVENT_KINDS, EventKind
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-import generate_reference  # noqa: E402 - after sys.path setup
+import doc_api_names  # noqa: E402 - after sys.path setup
+import doc_examples  # noqa: E402
+import generate_reference  # noqa: E402
 
 Check = Callable[[], Iterator[str]]
 CHECKS: list[Check] = []
@@ -308,6 +310,23 @@ def skills_have_frontmatter() -> Iterator[str]:
             yield f"{relative}: name {match.group(1)!r} must match its directory {path.parent.name!r}"
         elif "Use when" not in match.group(2):
             yield f"{relative}: the description must say when to use the skill ('Use when ...')"
+
+
+@check
+def doc_examples_parse() -> Iterator[str]:
+    """Every marker of the documents' Python blocks is known and every block is Python (scripts/doc_examples.py)."""
+    try:
+        for part in doc_examples.parts():
+            doc_examples.generate(part)
+    except doc_examples.DocExampleError as error:
+        yield str(error)
+
+
+@check
+def doc_api_names_exist() -> Iterator[str]:
+    """The API that the documents' prose names in inline code exists (scripts/doc_api_names.py)."""
+    for problem in doc_api_names.problems():
+        yield str(problem)
 
 
 def main() -> int:

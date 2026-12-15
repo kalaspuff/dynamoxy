@@ -30,6 +30,14 @@
   `dynamoxy.set_default_client(client)`: `await User.get("u1")`
   ([getting started](getting-started.md#without-passing-the-client)).
 
+<!-- example: setup
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+-->
+
 ```python
 class Timestamped(dynamoxy.Model, abstract=True):
     created_at: Attr[datetime] = dynamoxy.created_at()
@@ -156,6 +164,22 @@ stored with `key=`, and `batch_get()`, `update()`, `delete()`, `batch_delete()` 
 `update()`, `delete()` and `check()` of transactions take one too, so they reach an item whose
 key predates a constraint or validator that key values would refuse or normalize:
 
+<!-- example: setup
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key(validators=(str.lower,))
+
+
+class Account(dynamoxy.Model, table="accounts"):
+    account_id: Attr[str] = partition_key()
+    email: Attr[str] = field(validators=(str.lower,))
+
+    by_email = dynamoxy.GlobalIndex(partition_key=email)
+
+
+client = dynamoxy.testing.memory_client(tables=(User, Account))
+users, accounts = client.model(User), client.model(Account)
+-->
+
 ```python
 await users.get({"user_id": "Ada"})  # stored before user_id was lower-cased
 await accounts.query(index=Account.by_email, key={"email": "Ada@Example.com"}).all()
@@ -254,7 +278,7 @@ class Order(dynamoxy.Model, table="orders"):
     status: Attr[str] = field(default="new")
     placed_at: Attr[datetime]
 
-    by_customer = dynamoxy.GlobalIndex(partition_key=customer_id, sort_key=placed_at)
+    by_customer = dynamoxy.GlobalIndex(partition_key="customer_id", sort_key="placed_at")
     by_status = dynamoxy.GlobalIndex(partition_key=status, projection=dynamoxy.Projection.keys_only())
 ```
 
@@ -275,6 +299,15 @@ class Order(dynamoxy.Model, table="orders"):
 ## Lifecycle hooks
 
 Decorated model methods run around persistence, sync or async (`after_load` hooks are sync):
+
+<!-- example: setup
+class Outbox:
+    async def publish(self, topic: str, key: str) -> None: ...
+
+
+outbox = Outbox()
+cache: dict[str, object] = {}
+-->
 
 ```python
 class Customer(dynamoxy.Model, table="customers"):

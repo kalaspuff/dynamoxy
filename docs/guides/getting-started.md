@@ -75,6 +75,9 @@ The client connects on first use. Create one per process and share it.
 
 ## Create tables
 
+<!-- example: setup
+client = dynamoxy.testing.memory_client()  # the client of the blocks above is closed
+-->
 ```python
 await client.ensure_tables(User)
 ```

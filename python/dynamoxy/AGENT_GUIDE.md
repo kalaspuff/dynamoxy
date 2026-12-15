@@ -290,6 +290,17 @@ transactions alike; writes by key run none. `before_update` hooks can abort, but
 writes its actions, so changes they make to the instance are not stored. Client hooks apply to
 any model and receive a `HookContext` (operation, model, client):
 
+<!-- example: setup
+client = dynamoxy.testing.memory_client()
+
+
+class AuditLog:
+    async def write(self, operation: str, user_id: str) -> None: ...
+
+
+audit_log = AuditLog()
+-->
+
 ```python
 @client.hook("after_save", User)
 async def audit(user: User, context: dynamoxy.HookContext) -> None:
@@ -361,14 +372,48 @@ inherited, and loaded records are instances of the original model.
 
 ## 4. Reading
 
+<!-- example: setup
+from datetime import UTC
+
+from dynamoxy import Model
+
+
+class Customer(Model, table="app", entity="Customer"):  # section 9 shows them
+    pk: Attr[str] = partition_key(template="CUSTOMER#{customer_id}")
+    sk: Attr[str] = sort_key(template="PROFILE")
+    customer_id: Attr[str]
+    name: Attr[str]
+
+
+class Order(Model, table="app", entity="Order"):
+    pk: Attr[str] = partition_key(template="CUSTOMER#{customer_id}")
+    sk: Attr[str] = sort_key(template="ORDER#{order_id}")
+    customer_id: Attr[str]
+    order_id: Attr[str]
+    placed_at: Attr[datetime] = field(default_factory=lambda: datetime.now(UTC))
+    total: Attr[Decimal] = field(default=Decimal(0))
+
+
+class PageStats(Model, table="page-stats"):
+    page: Attr[str] = partition_key()
+    views: Attr[int] = field(default=0)
+
+
+await client.create_tables(User, Account, Entry, Event, Customer, Order, PageStats)
+await User.create(client, user_id="u1", email="ada@example.com", name="Ada", visits=5)
+await Customer.create(client, customer_id="c1", name="Ada")
+await Order.create(client, customer_id="c1", order_id="o1", total=Decimal(20))
+order = Order(customer_id="c1", order_id="o2", total=Decimal(30))
+-->
+
 ```python
 user = await User.get(client, "u1")  # None when missing; User | None for type checkers
 orders = await Order.query(client, customer_id="c1").descending().limit(10).all()
 
 users = client.model(User)  # the same repository on every call: every read of the model
 user = await users.get("u1")  # what User.get(client, "u1") calls
-user = await users.get_or_raise("u1")  # ItemNotFoundError when missing
 user = await users.get("u1", consistent=True)  # strongly consistent read
+user = await users.get_or_raise("u1")  # ItemNotFoundError when missing
 present = await users.exists("u1")
 await users.refresh(user)  # reload in place
 many = await users.batch_get(["u1", "u2", "u3"])  # any number of keys; missing ones are skipped
@@ -390,9 +435,9 @@ client passed explicitly always wins.
 ```python
 with dynamoxy.use(client):  # this block and the tasks created in it; blocks nest
     user = await User.get("u1")  # User | None, as User.get(client, "u1")
-    recent = await Order.query(customer_id="c1").limit(10).all()
-    await User.create(user_id="u2", email="bo@example.com", name="Bo")
-    await User(user_id="u3", email="cy@example.com", name="Cy").save()  # unbound: current client
+    orders = await Order.query(customer_id="c1").limit(10).all()
+    await User.create(user_id="u3", email="bo@example.com", name="Bo")
+    await User(user_id="u4", email="cy@example.com", name="Cy").save()  # unbound: current client
     async with dynamoxy.current_client().transaction() as tx:  # for what is not a model call
         tx.create(order)
 
@@ -430,6 +475,10 @@ takes one has only its type checked).
 
 A query reads one partition of the table or of an index:
 
+<!-- example: setup
+await client.model(Entry).batch_put(Entry(account_id="a1", seq=seq, amount=Decimal(seq % 3)) for seq in range(80, 200))
+-->
+
 ```python
 entries = client.model(Entry)
 
@@ -444,7 +493,7 @@ async for entry in recent:
     ...
 
 first = await recent.first()  # or .one(), .all(), .count(), .exists()
-by_kind = await client.model(Event).query(index=Event.by_kind, kind="signup").all()
+by_kind = await client.model(Event).query(index=Event.by_kind, kind="signup").hydrate().all()  # KEYS_ONLY
 latest = await entries.query(account_id="a1", consistent=True).all()  # strongly consistent read
 ```
 
@@ -525,6 +574,10 @@ hatch for hand-written expressions.
 
 ## 5. Writing
 
+<!-- example: setup
+stats = client.model(PageStats)
+-->
+
 ```python
 user = await User.create(client, user_id="u2", email="bob@example.com", name="Bob")  # new key only
 # or, with an instance: user = User(user_id="u2", ...); await user.create(client)
@@ -533,12 +586,12 @@ user.name = "Robert"
 await users.save(user)  # replace, but only if nobody changed it since it was loaded
 
 await users.update(user, User.visits.add(1), User.tags.add({"vip"}))  # atomic, no read
-await users.update(User.key("u2"), User.name.set("Bob"))  # by key, without an instance
+await users.update(User.key("u1"), User.name.set("Ada"))  # by key, without an instance
 await users.update(user, User.visits.set(User.visits + 10), condition=User.visits < 100)
 await stats.update(PageStats.key("home"), PageStats.views.add(1), upsert=True)  # creates it when missing
 
 deleted = await users.delete(user)  # returns the deleted item, or None
-await users.delete("u2", condition=User.visits == 0)  # the condition fails for a missing item too
+await users.delete("u3", condition=User.visits == 0)  # the condition fails for a missing item too
 ```
 
 Update actions: `set(value or path or arithmetic)`, `set_if_not_exists(value)`, `add(n or set)`,
@@ -601,6 +654,11 @@ without one. Instance
 updates check the version of versioned models; update hot counters by key instead.
 
 ### Batches
+
+<!-- example: setup
+new_entries = [Entry(account_id="a1", seq=seq, amount=Decimal(1)) for seq in range(1, 60)]
+events_to_store = [Event(stream="s", seq=seq, kind="signup", at=datetime.now(UTC)) for seq in range(1, 150)]
+-->
 
 ```python
 await entries.batch_put(new_entries)  # any number; chunked, sent concurrently, unprocessed items retried
@@ -687,6 +745,24 @@ loaded before the item was replaced or deleted and created again never matches t
 
 ## 8. Transactions
 
+<!-- example: setup
+class Inventory(Model, table="inventory"):
+    sku: Attr[str] = partition_key()
+    stock: Attr[int]
+
+
+class Cart(Model, table="carts"):
+    cart_id: Attr[str] = partition_key()
+
+
+await client.create_tables(Inventory, Cart)
+await client.table("audit").create(partition_key=("pk", "S"), sort_key=("sk", "S"))
+account = await Account.create(client, account_id="a1", owner="Ada", balance=Decimal(100))
+await Inventory.create(client, sku="sku-1", stock=3)
+cart = await Cart.create(client, cart_id="cart-1")
+order = Order(customer_id="c1", order_id="o3", total=Decimal(30))
+-->
+
 ```python
 async with client.transaction() as tx:  # commits when the block ends without an exception
     tx.create(order)
@@ -725,7 +801,7 @@ with `tx.create()` of an item keyed by the operation id.
 Consistent multi-item reads:
 
 ```python
-customer, order = await client.transact_get(  # a tuple: Customer | None, Order | None
+customer, placed = await client.transact_get(  # a tuple: Customer | None, Order | None
     dynamoxy.Get(Customer, customer_id="c1"),
     dynamoxy.Get(Order, customer_id="c1", order_id="o1"),
 )
@@ -735,6 +811,38 @@ customer, order = await client.transact_get(  # a tuple: Customer | None, Order 
 
 Several models can share a table. Give each an `entity=` (stored in the `_type` attribute) and
 key templates:
+
+<!-- example: new-namespace: section 4 declared these models already, in a setup -->
+
+<!-- example: setup
+from datetime import UTC, datetime
+from decimal import Decimal
+
+import dynamoxy
+from dynamoxy import Attr, GlobalIndex, Model, field, partition_key, sort_key
+
+
+class User(Model, table="users"):  # as in section 2
+    user_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+    visits: Attr[int] = field(default=0)
+
+    by_email = GlobalIndex(partition_key=email)
+
+
+class Event(Model, table="events"):  # as in section 3
+    stream: Attr[str] = partition_key()
+    seq: Attr[int] = sort_key()
+
+
+class Account(Model, table="accounts"):  # as in section 3
+    account_id: Attr[str] = partition_key()
+    balance: Attr[Decimal] = field(default=Decimal(0), ge=0)
+
+
+client = dynamoxy.testing.memory_client()
+-->
 
 ```python
 class Customer(Model, table="app", entity="Customer"):
@@ -753,6 +861,7 @@ class Order(Model, table="app", entity="Order"):
     placed_at: Attr[datetime]
     gsi1pk: Attr[str] = field(template="STATUS#{status}")
     gsi1sk: Attr[str] = field(template="{placed_at}")
+    total: Attr[Decimal] = field(default=Decimal(0))
 
     by_status = GlobalIndex("gsi1", partition_key=gsi1pk, sort_key=gsi1sk)
 ```
@@ -796,12 +905,16 @@ class Order(Model, table="app", entity="Order"):
 
 ## 10. Tables
 
+<!-- example: setup
+some_datetime = datetime.now(UTC)
+-->
+
 ```python
 await client.create_tables(User, Event)  # ResourceInUseError if one exists (exist_ok=True skips)
 await client.ensure_tables(User, Event)  # creates what is missing: tables, global indexes, TTL
 await client.delete_tables(Event)
 
-table = client.table("events")  # logical name; table_prefix/table_names apply
+table = client.table("users")  # logical name; table_prefix/table_names apply
 await table.describe()  # TableDescription: keys, indexes, billing, stream, ...
 await table.update_settings(billing=dynamoxy.Billing.provisioned(5, 5), stream="NEW_AND_OLD_IMAGES")
 await table.update_settings(deletion_protection=True)
@@ -809,8 +922,8 @@ await table.enable_time_to_live("expires_at")
 await table.tag({"team": "payments"})
 await table.enable_point_in_time_recovery()
 backup = await table.create_backup("before-migration")
-await client.table("events-restored").restore_backup(backup.arn)
-await table.restore_to("events-yesterday", at=some_datetime)
+await client.table("users-restored").restore_backup(backup.arn)
+await table.restore_to("users-yesterday", at=some_datetime)
 ```
 
 `ensure_tables()` never deletes or changes keys; it raises `TypeError` when a table's key, the key
@@ -831,6 +944,12 @@ individual logical names, used as given without the prefix.
 ## 11. The dict-level API and PartiQL
 
 For data without a model (migrations, admin tools, other teams' tables):
+
+<!-- example: setup
+await client.table("legacy").create(partition_key=("pk", "S"), sort_key=("sk", "N"))
+items = [{"pk": "c", "sk": n} for n in range(30)]
+keys = [{"pk": "a", "sk": 1}]
+-->
 
 ```python
 from dynamoxy import F
@@ -856,6 +975,15 @@ Values are plain Python values (`str`, `int`, `Decimal`, `bytes`, `bool`, `None`
 Turn DynamoDB Streams records (a Lambda event) into changes of models with `dynamoxy.streams`;
 never decode stream images by hand: guard items of unique values and other entities of the table
 come through the stream too.
+
+<!-- example: no-run: a Lambda handler, which AWS invokes with a DynamoDB Streams event (docs/guides/streams.md runs one) -->
+
+<!-- example: setup
+import asyncio
+
+
+async def project(order: Order | None) -> None: ...
+-->
 
 ```python
 from dynamoxy import streams
@@ -900,6 +1028,11 @@ def handler(event, context):
 
 Subclass `Repository` for each aggregate and give it intention-revealing methods. Services
 depend on repositories, never on raw DynamoDB calls:
+
+<!-- example: setup
+class EmailTakenError(Exception):
+    pass
+-->
 
 ```python
 class UserRepository(dynamoxy.Repository[User]):
@@ -959,6 +1092,16 @@ app = FastAPI(lifespan=lifespan)
 
 For model calls without a client in handlers, set the process-wide default in the lifespan (a
 `dynamoxy.use()` block there does not reach requests, which run in other tasks):
+
+<!-- example: new-namespace: another version of the lifespan above -->
+
+<!-- example: setup
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+import dynamoxy
+-->
 
 ```python
 @asynccontextmanager
@@ -1086,6 +1229,24 @@ Events are structured and logged to `dynamoxy.<category>` loggers (`dynamoxy.req
 `dynamoxy.batch`, `dynamoxy.table`, `dynamoxy.client`, `dynamoxy.operation`, ...). Every log
 record carries the event as `record.dynamoxy`. Run `dynamoxy events` to list every kind.
 
+<!-- example: setup
+from collections.abc import Mapping
+from typing import Any
+
+client = dynamoxy.testing.memory_client()
+
+
+class Metrics:
+    def increment(self, name: str) -> None: ...
+
+
+class Alerts:
+    async def send(self, message: str, fields: Mapping[str, Any]) -> None: ...
+
+
+metrics, alerts = Metrics(), Alerts()
+-->
+
 ```python
 client.on("request.throttled", lambda event: metrics.increment("dynamodb.throttled"))
 
@@ -1113,6 +1274,16 @@ conventions (`db.system.name=aws.dynamodb`, `db.operation.name`, `db.collection.
 
 ### On demand
 
+<!-- example: setup
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+async def handle_request() -> None:
+    await client.list_tables()
+-->
+
 ```python
 with dynamoxy.collect() as usage:  # everything in the block, including tasks it starts
     await handle_request()
@@ -1125,6 +1296,11 @@ client.metrics()  # counters per operation since the client started: calls, erro
 
 Middleware wraps every call and may inspect or change the request:
 
+<!-- example: setup
+def current_tenant() -> str:
+    return "tenant-1-"
+-->
+
 ```python
 async def tenant_guard(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
     if request.table is not None and not request.table.startswith(current_tenant()):
@@ -1136,6 +1312,19 @@ client.use(tenant_guard)  # returns a function that removes it
 ```
 
 ## 16. Testing
+
+<!-- example: new-namespace: a test module, whose fixture is named client -->
+
+<!-- example: setup
+import dynamoxy
+from dynamoxy import Attr, field, partition_key
+
+
+class User(dynamoxy.Model, table="users"):  # as in section 2
+    user_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+-->
 
 ```python
 import pytest
@@ -1157,6 +1346,11 @@ async def test_signup(client: dynamoxy.Client) -> None:
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await users.create(User(user_id="u2", email="a@example.com", name="Bob"))
 ```
+
+<!-- example: setup
+async with testing.memory_client(tables=(User,)) as memory:  # what pytest does with the fixture
+    await test_signup(memory)
+-->
 
 - Code under test that calls models without a client: wrap each test in
   `with dynamoxy.use(client):` inside the fixture (`with dynamoxy.use(client): yield client`);

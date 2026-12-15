@@ -4,6 +4,19 @@ Single-table design stores several entity types in one table, so that related it
 partition and one query returns them together. dynamoxy supports it with entities, key
 templates, derived index keys and collections.
 
+<!-- example: setup
+from datetime import UTC, datetime
+from enum import StrEnum
+
+import dynamoxy
+from dynamoxy import Attr, GlobalIndex, Model, field, partition_key, sort_key
+
+
+class OrderStatus(StrEnum):
+    NEW = "new"
+    PAID = "paid"
+-->
+
 ```python
 class Customer(Model, table="app", entity="Customer"):
     pk: Attr[str] = partition_key(template="CUSTOMER#{customer_id}")
@@ -82,6 +95,20 @@ key prefix claims it), `get()` returns `None`, `exists()` returns `False`, `batc
 `ItemNotFoundError`, whose message names the other model. So a table that holds many rows of one
 entity and a settings row under a well-known id reads ids from user input without a special case:
 
+<!-- example: setup
+class Run(Model, table="runs", entity="Run"):
+    run_id: Attr[str] = partition_key()
+
+
+class Settings(Model, table="runs", entity="Settings"):
+    run_id: Attr[str] = partition_key(default="settings")
+
+
+client = dynamoxy.testing.memory_client(tables=(Customer, Order, Round, Plan, Run, Settings))
+await Settings.create(client)
+run_id = "settings"
+-->
+
 ```python
 await client.model(Run).get(run_id)  # None where run_id is "settings", the Settings row's id
 ```
@@ -103,6 +130,14 @@ Declare entities for the prefixed rows and none for the rest: a model without an
 its own the items that no other model of its table claims, by an entity name, a `FieldValue` or a
 `SortKeyPrefix`
 ([ADR 0028](../adr/0028-models-without-an-entity-read-the-items-no-other-model-claims.md)).
+
+<!-- example: setup
+threads = client.table("threads")
+await threads.create(partition_key=("thread", "S"), sort_key=("sk", "S"))
+await threads.put({"thread": "t", "sk": "header", "title": "Welcome"})
+await threads.put({"thread": "t", "sk": "tag#news", "tag": "news"})
+await threads.put({"thread": "t", "sk": "01JF3X", "body": "Hello"})
+-->
 
 ```python
 class Header(dynamoxy.Model, table="threads", entity=dynamoxy.SortKeyPrefix("header")):
@@ -126,6 +161,10 @@ class Reply(dynamoxy.Model, table="threads"):  # no entity: the table's other ro
 await client.model(Reply).get("t", "header")  # None: that item is a Header
 replies = await client.model(Reply).query(thread="t").all()  # the replies, not the header or tags
 ```
+
+<!-- example: setup
+assert [reply.body for reply in replies] == ["Hello"]
+-->
 
 - Reads by key find no item where another model claims the item, as for models with an entity
   (above), and `from_item()` of such an item raises `ItemDecodeError` naming the model.
@@ -182,6 +221,12 @@ they come from users.
 Overloaded index keys (`gsi1pk`, `gsi1sk`) let one index serve several access patterns. Declare
 them as templated fields and the index on them; query by the template's fields:
 
+<!-- example: setup
+orders = client.model(Order)
+await Customer.create(client, customer_id="c1", name="Ada")
+await Order.create(client, customer_id="c1", order_id="o1", status=OrderStatus.PAID, placed_at=datetime.now(UTC))
+-->
+
 ```python
 paid = await orders.query(index=Order.by_status, status=OrderStatus.PAID).all()
 ```
@@ -209,6 +254,10 @@ for item in items:
         case Order():
             ...
 ```
+
+<!-- example: setup
+assert len(paid) == 1 and len(items) == 2
+-->
 
 A collection reads a partition (or scans the table) once and decodes each item by its entity.
 Items of entities not in the collection are skipped.

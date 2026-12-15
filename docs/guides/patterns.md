@@ -5,6 +5,50 @@
 A repository owns persistence for one aggregate. Subclass `Repository` and give it methods named
 after your domain; services call those methods and never build queries themselves.
 
+<!-- example: setup
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Self
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+
+
+class OrderStatus(StrEnum):
+    NEW = "new"
+    PAID = "paid"
+
+
+class Line(dynamoxy.Document):
+    sku: Attr[str]
+    quantity: Attr[int]
+
+
+class Cart(dynamoxy.Model, table="carts"):
+    cart_id: Attr[str] = partition_key()
+    customer_id: Attr[str]
+    lines: Attr[list[Line]] = field(default_factory=list)
+
+
+class Order(dynamoxy.Model, table="orders"):
+    customer_id: Attr[str] = partition_key()
+    order_id: Attr[str] = sort_key()
+    status: Attr[OrderStatus] = field(default=OrderStatus.NEW)
+    lines: Attr[list[Line]] = field(default_factory=list)
+    reminders: Attr[int] = field(default=0)
+
+    @classmethod
+    def from_cart(cls, cart: Cart, payment_id: str) -> Self:
+        return cls(customer_id=cart.customer_id, order_id=payment_id, lines=list(cart.lines))
+
+
+class Stock(dynamoxy.Model, table="stock"):
+    sku: Attr[str] = partition_key()
+    available: Attr[int] = field(ge=0)
+-->
+
 ```python
 class OrderRepository(dynamoxy.Repository[Order]):
     async def recent_for(self, customer_id: str, limit: int = 20) -> list[Order]:
@@ -32,6 +76,11 @@ operations that encode business rules (`mark_paid` above) as repository methods.
 Services implement use cases. When a use case changes several items, use one transaction as the
 unit of work so that either everything or nothing happens:
 
+<!-- example: setup
+class CartRepository(dynamoxy.Repository[Cart]):
+    pass
+-->
+
 ```python
 class CheckoutService:
     def __init__(self, client: dynamoxy.Client) -> None:
@@ -50,6 +99,15 @@ class CheckoutService:
         return order
 ```
 
+<!-- example: setup
+client = dynamoxy.testing.memory_client(tables=(Cart, Order, Stock))
+await Stock.create(client, sku="sku-1", available=5)
+cart = await Cart.create(client, cart_id="cart-1", customer_id="c1", lines=[Line(sku="sku-1", quantity=2)])
+order = await CheckoutService(client).checkout(cart, "3f1c2b9e-5a7d-4e8f-9b0a-1c2d3e4f5a6b")
+assert (await OrderRepository(client).mark_paid(order)).status == OrderStatus.PAID
+assert (await Stock.get(client, "sku-1")) == Stock(sku="sku-1", available=3)
+-->
+
 Keep transactions small (they are limited to 100 operations and conflict with concurrent writers)
 and free of slow work: compute everything first, then commit.
 
@@ -57,12 +115,27 @@ and free of slow work: compute everything first, then commit.
 
 Create the client in the application's lifespan, share it, and close it at shutdown:
 
+<!-- example: setup
+from fastapi import Depends, FastAPI, Request
+
+
+@dataclass
+class Settings:
+    table_prefix: str = "dev-"
+
+
+settings = Settings()
+-->
+
 ```python
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with dynamoxy.Client(table_prefix=settings.table_prefix) as client:
         app.state.orders = OrderRepository(client)
         yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 def orders(request: Request) -> OrderRepository:
@@ -81,6 +154,27 @@ not reach them: ASGI servers such as Uvicorn run the lifespan in a task of its o
 in other tasks, which never see the lifespan's context. Set the process-wide default there
 instead, and clear it before the client closes:
 
+<!-- example: new-namespace: another version of the lifespan above -->
+
+<!-- example: setup
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from decimal import Decimal
+
+from fastapi import FastAPI
+
+import dynamoxy
+from dynamoxy import Attr, partition_key
+
+
+@dataclass
+class Settings:
+    table_prefix: str = "dev-"
+
+
+settings = Settings()
+-->
+
 ```python
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -93,6 +187,10 @@ async def lifespan(app: FastAPI):
 ```
 
 Or wrap each request in `use()` with a middleware, for example to pick a client per request:
+
+<!-- example: setup
+from starlette.types import ASGIApp, Receive, Scope, Send
+-->
 
 ```python
 class DefaultClient:
@@ -112,12 +210,43 @@ Map errors to responses in one exception handler (`ItemNotFoundError` → 404,
 
 Consumers usually get at-least-once delivery. Make handlers idempotent:
 
+<!-- example: setup
+@dataclass
+class Message:
+    id: str
+    account: str
+    amount: Decimal
+
+
+class Processed(dynamoxy.Model, table="processed"):
+    message_id: Attr[str] = partition_key()
+
+
+class Balance(dynamoxy.Model, table="balances"):
+    account: Attr[str] = partition_key()
+    amount: Attr[Decimal]
+
+
+client = dynamoxy.testing.memory_client(tables=(Processed, Balance))
+await Balance.create(client, account="a1", amount=Decimal(0))
+-->
+
 ```python
 async def handle(message: Message) -> None:
     async with client.transaction() as tx:
         tx.create(Processed(message_id=message.id))   # a second delivery cancels the transaction
         tx.update(Balance.key(message.account), Balance.amount.add(message.amount), model=Balance)
 ```
+
+<!-- example: setup
+message = Message(id="m1", account="a1", amount=Decimal(5))
+await handle(message)
+try:
+    await handle(message)  # delivered again
+except dynamoxy.TransactionCanceledError as error:
+    assert isinstance(error.errors[0], dynamoxy.ItemAlreadyExistsError)
+assert (await Balance.get(client, "a1")) == Balance(account="a1", amount=Decimal(5))
+-->
 
 Catch `TransactionCanceledError` and check whether the `Processed` create failed with
 `ItemAlreadyExistsError` (duplicate: acknowledge) or something else (retry).
