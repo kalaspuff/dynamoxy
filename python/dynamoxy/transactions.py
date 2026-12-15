@@ -181,8 +181,10 @@ class Transaction:
         """Updates an item: an instance, or a stored key.
 
         For a key, give ``model=`` or use model attributes in the actions. Instances are refreshed
-        after the commit: dynamoxy applies the update to the item as it was loaded, like DynamoDB
-        does (exact for versioned models; reload other models if concurrent writers matter).
+        after the commit: an instance whose version the update checked applies the update to the
+        item as it was loaded, like DynamoDB does; others (models without a version, instances that
+        were never loaded) read their item after the commit (one consistent ``GetItem``), since
+        another writer may have changed it since it was read.
         """
         resolved = model or _model_of(target, actions)
         repository, seed = self._repository(resolved, target), self._version_seed()

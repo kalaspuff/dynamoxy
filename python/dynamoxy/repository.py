@@ -1459,12 +1459,10 @@ class Repository[M]:
             if any(computed.intersection(spec.template.fields) for spec in derived_specs):  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
                 # The new values of such fields are what the update makes of the item as last read,
                 # evaluated like DynamoDB does (exact for versioned models, whose version is checked).
-                if stored_old is not None:
-                    base = stored_old
-                elif instance is not None:
-                    base = schema.encode(instance)
-                else:
-                    base = {}  # an upsert that creates the item
+                # When the read found no item, the upsert creates it: the actions apply to no item
+                # (an increment starts from nothing), also for an instance, whose untouched values
+                # the completion actions write, not the values of the fields the actions change.
+                base = stored_old if stored_old is not None else {}
                 known.update(schema.decode_values(self._evaluate(base, actions_list)))
             elif stored_old is not None:
                 known.update(schema.decode_values(stored_old))
@@ -1553,11 +1551,12 @@ class Repository[M]:
             if instance is None:
                 return
             if attributes is None:  # in a transaction, which returns nothing
-                # The update evaluated on the item as last read is the item now when its version
-                # was checked (or the model has none). A versioned instance whose version was not
-                # checked (never loaded) must not take the new version with values the stored
-                # item may not hold: a save() of it would pass the version check and replace them.
-                exact = schema.version_field is None or expected is not None
+                # The update evaluated on the item as last read is the item now only when its
+                # version was checked. Otherwise another writer may have changed the item since it
+                # was read (or the instance was never loaded): the instance would hold values the
+                # item does not, and a versioned one would take the new version with them, so that
+                # a save() of it would pass the version check and replace the other writer's values.
+                exact = expected is not None
                 attributes = await self._refreshed_after_commit(
                     stored_old, instance, actions_list, key, rendered_update, exact=exact
                 )

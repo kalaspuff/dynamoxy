@@ -416,6 +416,10 @@ class InvariantMachine(RuleBasedStateMachine):
             self.check_unchanged(operation, snapshots, error)
             return
         allowed: tuple[type[BaseException], ...] = (expected.errors if isinstance(expected, Fails) else ()) + also
+        for step in operation.steps:
+            tolerated = getattr(step, "tolerated", None)
+            if tolerated is not None:
+                allowed += tolerated(before)
         if fault is not None:
             allowed += (dynamoxy.ThrottlingError, dynamoxy.TransportError, dynamoxy.TransactionConflictError)
         if raced and (operation.transaction or any(step.upsert and step.held is not None for step in operation.steps)):
