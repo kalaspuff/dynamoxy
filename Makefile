@@ -16,7 +16,7 @@ lint:  ## Format check and lint (Rust + Python + workflows)
 	cargo clippy --workspace --all-targets -- -D warnings
 	uv run ruff format --check python tests examples scripts
 	uv run ruff check python tests examples scripts
-	uvx --from actionlint-py actionlint
+	uvx --from actionlint-py==1.7.12.25 actionlint
 
 fmt:  ## Format and auto-fix
 	cargo fmt --all

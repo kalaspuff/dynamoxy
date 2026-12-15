@@ -37,6 +37,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `base_delay` | `0.05` | Seconds before the first retry; doubles with every attempt, with full jitter (a `timedelta` is stored as float seconds) |
 | `max_delay` | `5.0` | Longest delay between attempts, in seconds |
 | `retry_timeouts` | `True` | Retry requests that timed out or lost their connection. Such a write may have been applied: writes that would apply twice are not sent again, and an answer the earlier attempt may have caused raises `WriteOutcomeUnknownError` (see [writes with unknown outcome](../guides/errors-and-retries.md#writes-with-unknown-outcome)). When `False`, nothing is sent again after a timeout: writes raise `WriteOutcomeUnknownError`, reads a retryable `TransportError`, and managed batches report the chunk's items in `UnprocessedItemsError` (`.error`) instead of sending them in a later round |
+| `total_timeout` | `None` | Time limit of a call across its attempts and delays, in seconds: no retry starts when its delay would end past it, and the last attempt's timeout is cut to the time left; the call raises its last error, or `WriteOutcomeUnknownError` for a write that may have been applied. A managed batch is one call. `None`: only `max_attempts` and `timeout` bound a call (see [timeouts](../guides/errors-and-retries.md#timeouts)) |
 
 ## `Credentials(...)`
 

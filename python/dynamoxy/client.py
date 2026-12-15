@@ -103,12 +103,21 @@ class RetryPolicy:
             ``WriteOutcomeUnknownError``. When ``False``, nothing is sent again after a
             timeout or a lost connection: writes raise ``WriteOutcomeUnknownError``, reads,
             batch writes and table operations a retryable ``TransportError``.
+        total_timeout: Time limit of a call across all its attempts and delays, in seconds (or a
+            ``timedelta``); ``None`` (the default) leaves only ``max_attempts`` and each
+            attempt's ``timeout`` to bound it. No retry starts when its delay would end past the
+            limit, and the last attempt's timeout is cut to the time left: the call raises its
+            last attempt's error, or ``WriteOutcomeUnknownError`` for a write that may have been
+            applied, as when the attempts run out. A managed batch (``batch_write``,
+            ``batch_get``) is one call: its rounds end at the limit and leave what is left
+            unprocessed.
     """
 
     max_attempts: int = 4
     base_delay: float | timedelta = 0.05
     max_delay: float | timedelta = 5.0
     retry_timeouts: bool = True
+    total_timeout: float | timedelta | None = None
 
     def __post_init__(self) -> None:
         count(self.max_attempts, "max_attempts", hint=" (1 disables retries)")
@@ -117,6 +126,7 @@ class RetryPolicy:
         max_delay = seconds(self.max_delay, "max_delay", allow_zero=True)
         object.__setattr__(self, "base_delay", base_delay)
         object.__setattr__(self, "max_delay", max_delay)
+        object.__setattr__(self, "total_timeout", seconds(self.total_timeout, "total_timeout"))
         if max_delay < base_delay:
             raise ValueError(f"max_delay ({max_delay}) must be >= base_delay ({base_delay})")
 
@@ -132,6 +142,7 @@ class RetryPolicy:
             "base_delay": self.base_delay,
             "max_delay": self.max_delay,
             "retry_timeouts": self.retry_timeouts,
+            "total_timeout": self.total_timeout,
         }
 
 

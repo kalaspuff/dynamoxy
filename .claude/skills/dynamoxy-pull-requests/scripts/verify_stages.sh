@@ -103,7 +103,7 @@ for commit in $COMMITS; do
   check "$stage" "ruff check" in_venv "$LAST_PYTHON" ruff check python tests examples scripts
   check "$stage" "pyrefly" in_venv "$LAST_PYTHON" pyrefly check
   check "$stage" "consistency" in_venv "$LAST_PYTHON" python scripts/check_consistency.py
-  check "$stage" "actionlint" uvx --from actionlint-py actionlint
+  check "$stage" "actionlint" uvx --from actionlint-py==1.7.12.25 actionlint
   results=""
   for version in $PYTHONS; do
     if [ "$QUICK" -eq 1 ]; then

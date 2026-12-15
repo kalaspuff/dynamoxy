@@ -34,7 +34,7 @@ skills/dynamoxy/SKILL.md         Skill for agents of applications using dynamoxy
 .claude/skills/                  Skills for agents developing dynamoxy (this repository)
 scripts/                         check_consistency.py, check_typing.py, doc_examples.py, doc_api_names.py, generate_reference.py, release.py, release_notes.py, smoke_test.py, benchmark.py, fuzz_seeds.py,
                                  probe_dynamodb.sh and probe_backends.py (DynamoDB's answers, docs/parity)
-.github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml, fuzz.yml
+.github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml, fuzz.yml, audit.yml
 ```
 
 ## Setup and commands
@@ -60,7 +60,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
 | Fuzz the expression, PartiQL and number parsers (nightly, cargo-fuzz) | `make fuzz` (`FUZZ_TARGETS=expr FUZZ_SECONDS=600`) |
 | Measure the README's performance numbers | `uv run --with aiobotocore python scripts/benchmark.py` |
-| Lint GitHub workflows | `uvx --from actionlint-py actionlint` (part of `make lint`) |
+| Lint GitHub workflows | `uvx --from actionlint-py==1.7.12.25 actionlint` (part of `make lint`) |
 
 `uv run ...` rebuilds the native extension automatically when Rust sources change (`[tool.uv]
 cache-keys`). The pytest fixture starts MiniStack (a pip-installed AWS emulator, part of the test

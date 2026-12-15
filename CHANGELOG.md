@@ -20,6 +20,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   clients can neither read the key values in a cursor nor forge one or take it to another query;
   `after()` refuses any other cursor with `InvalidCursorError`. A list of secrets rotates them
   ([ADR 0031](docs/adr/0031-sealed-cursors.md), [reading data](docs/guides/reading-data.md#sealed-cursors)).
+- `RetryPolicy(total_timeout=...)` bounds a call's total time across its attempts and delays: no
+  retry starts past it, the last attempt's timeout is cut to the time left, and the call ends as
+  when its attempts run out (its last error, or `WriteOutcomeUnknownError` for a write that may
+  have been applied, which model writes settle by write id). `request.gave_up` and
+  `batch.incomplete` have a `reason` field. It replaces the guide's advice to wrap calls in
+  `asyncio.timeout()`, which raises `TimeoutError` without settling or recording the call
+  ([errors and retries](docs/guides/errors-and-retries.md#timeouts)).
 
 ### Changed
 
