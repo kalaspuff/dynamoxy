@@ -206,6 +206,10 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
 - Cursors are base64url JSON of the last evaluated key: opaque and URL-safe, but not encrypted or
   signed. Never derive authorization from a cursor: the partition key of the query must come from
   your own code. If keys contain sensitive data, encrypt or sign cursors before handing them out.
+- A cursor that dynamoxy did not produce, or one of a query of another partition (another
+  tenant's, say), raises `InvalidCursorError` (a `ValidationError`) from `after()`, before any
+  request: answer it as invalid input (400). A cursor of the same partition but another query (another sort key range or
+  entity) is not detected: the query's own conditions still decide what it returns.
 
 ### Reading ahead
 
