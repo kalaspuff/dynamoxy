@@ -11,7 +11,7 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | ADR | Decision | Status |
 | --- | --- | --- |
 | [0001](0001-rust-core-python-api.md) | Rust core for protocol, timing and I/O; Python for models and application objects | Accepted |
-| [0002](0002-aws-sdk-transport-own-retries.md) | The AWS SDK for Rust as transport, with dynamoxy's own retries | Accepted |
+| [0002](0002-aws-sdk-transport-own-retries.md) | The AWS SDK for Rust as transport, with dynamoxy's own retries | Accepted, amended by 0033 |
 | [0003](0003-in-memory-dynamodb.md) | An in-memory DynamoDB in the core, held to parity with the emulator | Accepted |
 | [0004](0004-expressions-built-in-python.md) | Expressions are built in Python and parsed, validated and evaluated in Rust | Accepted |
 | [0005](0005-unique-constraints-guard-items.md) | Unique attributes with guard items written in transactions | Accepted, amended by 0013 |
@@ -42,3 +42,4 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0030](0030-refused-key-values-raise-validation-error.md) | Key values a field refuses (and keys outside a `SortKeyPrefix`) raise `ValidationError` with `.errors`, as the constructor does; mistakes in how a call is made stay `ValueError` | Accepted |
 | [0031](0031-sealed-cursors.md) | `Client(cursor_secret=...)` seals cursors: encrypted (AES-256-GCM-SIV) and bound to the query's operation, table, index and partition; unsealed cursors are refused while a secret is set | Accepted |
 | [0032](0032-writes-refuse-keys-of-guard-items.md) | Model writes refuse a partition key value that starts with `_unique#` (the guard items' key space) with `ValidationError`, before any request | Accepted |
+| [0033](0033-a-retry-budget-and-longer-backoff-for-throttling.md) | A client-wide retry budget (`RetryPolicy(budget=500)`: 5 tokens a retry after throttling, 14 any other) and a longer backoff after throttling and between rounds of unprocessed items (`throttle_base_delay=1.0`, `throttle_max_delay=20.0`) | Accepted |
