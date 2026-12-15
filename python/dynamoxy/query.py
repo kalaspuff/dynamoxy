@@ -25,8 +25,21 @@ import json
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
 
 from dynamoxy import _core
-from dynamoxy.errors import DynamoxyError
-from dynamoxy.expressions import Condition, ExpressionBuilder, F, Path, and_, as_condition, attribute_roots, path_of
+from dynamoxy._utils import stored_identity
+from dynamoxy.errors import DynamoxyError, FieldError, InvalidCursorError
+from dynamoxy.expressions import (
+    And,
+    Compare,
+    Condition,
+    ExpressionBuilder,
+    F,
+    Path,
+    Value,
+    and_,
+    as_condition,
+    attribute_roots,
+    path_of,
+)
 from dynamoxy.results import ConsumedCapacity, Page
 
 if TYPE_CHECKING:
@@ -49,26 +62,61 @@ def encode_cursor(key: dict[str, Any] | None) -> str | None:
     return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
 
 
+#: The longest cursor decoded: a key of a table and an index holds at most four attributes, of
+#: 6 KB together; JSON escapes a 4-byte character as 12 characters, and base64url adds a third, so
+#: the longest cursor of a key is about 25,000 characters.
+MAX_CURSOR_LENGTH = 65_536
+
+
 def decode_cursor(cursor: str) -> dict[str, Any]:
-    """The ``ExclusiveStartKey`` encoded by :func:`encode_cursor`.
+    """The ``LastEvaluatedKey`` a cursor of :func:`encode_cursor` holds.
 
     Raises:
-        ValueError: The cursor is not one dynamoxy produced.
+        InvalidCursorError: The cursor is not one dynamoxy produced (a cursor is input from a
+            client, like a key value), or longer than any cursor of a key.
     """
+    if len(cursor) > MAX_CURSOR_LENGTH:
+        raise _cursor_error(f"longer than {MAX_CURSOR_LENGTH} characters, which no key needs")
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
         wire = json.loads(base64.urlsafe_b64decode(padded.encode()))
     except RecursionError:  # JSON nested too deeply for the parser: no cursor dynamoxy encoded
-        raise ValueError("invalid cursor: it does not hold a key that dynamoxy encoded") from None
+        raise _cursor_error("it does not hold a key that dynamoxy encoded") from None
     except ValueError as error:
-        raise ValueError(f"invalid cursor: {error}") from None
+        raise _cursor_error(str(error)) from None
     if not isinstance(wire, dict):
-        raise ValueError("invalid cursor: not an object")
+        raise _cursor_error("not an object")
     try:
         return _core.from_wire(wire)
     except (ValueError, TypeError, DynamoxyError):
         # Not the detail: a cursor holds key values, which stay out of messages.
-        raise ValueError("invalid cursor: it does not hold a key that dynamoxy encoded") from None
+        raise _cursor_error("it does not hold a key that dynamoxy encoded") from None
+
+
+def _cursor_error(problem: str) -> InvalidCursorError:
+    """The error of a cursor, with a field error for ``cursor`` (without its value)."""
+    message = f"invalid cursor: {problem}"
+    error = InvalidCursorError(message)
+    error.errors = (FieldError("cursor", problem),)
+    error.message = message
+    return error
+
+
+def _equalities(condition: Condition | None) -> list[tuple[str, Any]]:
+    """The ``attribute = value`` parts of a query's key condition, in any order.
+
+    The partition key is one of them (a query needs it), the sort key may be another. Every key a
+    page of the query returns as its cursor satisfies the key condition, so it holds each of them.
+    """
+    parts = condition.parts if isinstance(condition, And) else (condition,) if condition is not None else ()
+    found: list[tuple[str, Any]] = []
+    for part in parts:
+        if not isinstance(part, Compare) or part.operator != "=":
+            continue
+        left, right = part.left, part.right
+        if isinstance(left, Path) and len(left.elements) == 1 and isinstance(right, Value):
+            found.append((str(left.elements[0]), right.value))
+    return found
 
 
 #: The key attribute names of what a read targets (the table's key, plus the index key for index
@@ -324,8 +372,22 @@ class _Reader[T]:
             )
 
     def after(self, cursor: str | dict[str, Any] | None) -> Self:
-        """Continues after a cursor (``page.cursor``) or a raw ``LastEvaluatedKey``."""
+        """Continues after a cursor (``page.cursor``) or a raw ``LastEvaluatedKey``.
+
+        Raises:
+            InvalidCursorError: The cursor is not one dynamoxy produced, or it continues a query of
+                another partition (checked before any request: the partition comes from the query,
+                never from the cursor).
+        """
         start = decode_cursor(cursor) if isinstance(cursor, str) else cursor
+        if start is not None and any(
+            name not in start or stored_identity(start[name]) != stored_identity(value)
+            for name, value in _equalities(self._key_condition)
+        ):
+            raise _cursor_error(
+                "it continues a query of another partition (or of another table or index); "
+                "give a cursor only to the query whose page returned it"
+            )
         return self._replace(start=start)
 
     def _with_projection(self, *paths: Path[Any] | str, as_model: bool = False) -> _Reader[Any]:
