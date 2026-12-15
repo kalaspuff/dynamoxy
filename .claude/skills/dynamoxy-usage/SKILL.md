@@ -18,5 +18,27 @@ description: Write or review code that uses dynamoxy (examples, docs snippets, t
 4. Examples (`examples/*.py`) expose `async def main(client=None)`, run on the memory backend by
    default, return something `tests/integration/test_examples.py` can assert on, and are listed in
    `examples/README.md` (checked).
-5. Code blocks in `python/dynamoxy/AGENT_GUIDE.md` are formatted by `ruff format`; keep them valid
-   Python.
+5. Code blocks in `python/dynamoxy/AGENT_GUIDE.md` are formatted by `ruff format` (run it after
+   editing the guide; it leaves the setup comments below alone); keep them valid Python.
+6. Every ```python block of README.md, `docs/guides/`, AGENT_GUIDE.md and `skills/dynamoxy/SKILL.md`
+   runs, in order and in one namespace per document, and type-checks with pyright, mypy, pyrefly
+   and ty (`scripts/doc_examples.py`; AGENTS.md, "Documentation duties", has the details). Write
+   blocks a reader can run one after another: no item used after the block deleted it, no
+   instance saved after a write by key made it stale, no `...` standing for arguments, results
+   in comments that are what the code returns. Give what a block uses but does not show in a
+   hidden setup right before it, and mark blocks only when they cannot run:
+
+   ```markdown
+   <!-- example: setup
+   client = dynamoxy.testing.memory_client(tables=(User,))
+   await User.create(client, user_id="u1", email="ada@example.com", name="Ada")
+   -->
+
+   <!-- example: no-run: a Lambda handler, which AWS invokes -->
+   <!-- example: new-namespace: a second version of the fixture above -->
+   <!-- example: skip: wrong on purpose -->
+   ```
+
+   Check a change with `uv run python scripts/doc_examples.py run <document>` (add `--part N` for
+   a document's later namespaces), `uv run python scripts/check_typing.py` and
+   `uv run python scripts/check_consistency.py`, which also resolves the API named in inline code.

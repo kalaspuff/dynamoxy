@@ -37,6 +37,7 @@ def _environment(endpoint: str, prefix: str | None) -> dict[str, str]:
         AWS_CONFIG_FILE=os.devnull,
         AWS_SHARED_CREDENTIALS_FILE=os.devnull,
         PYTHONDONTWRITEBYTECODE="1",
+        PYTHONIOENCODING="utf-8",
     )
     if prefix is not None:
         environment["DOC_EXAMPLES_TABLE_PREFIX"] = prefix
@@ -46,7 +47,14 @@ def _environment(endpoint: str, prefix: str | None) -> dict[str, str]:
 def _run(part: doc_examples.Part, environment: dict[str, str]) -> None:
     command = [sys.executable, str(Path(doc_examples.__file__)), "run", part.document, "--part", str(part.index)]
     result = subprocess.run(
-        command, env=environment, cwd=doc_examples.ROOT, capture_output=True, text=True, timeout=120, check=False
+        command,
+        env=environment,
+        cwd=doc_examples.ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+        check=False,
     )
     assert result.returncode == 0, f"{part.name} failed:\n{result.stdout}\n{result.stderr}"
 
