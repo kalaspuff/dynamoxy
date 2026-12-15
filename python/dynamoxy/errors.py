@@ -168,7 +168,13 @@ class MissingTable:
 
 
 def name_missing_table(
-    error: ResourceNotFoundError, tables: Sequence[MissingTable], *, location: str, table_prefix: str, check: str
+    error: ResourceNotFoundError,
+    tables: Sequence[MissingTable],
+    *,
+    location: str,
+    table_prefix: str,
+    check: str,
+    create: bool = True,
 ) -> None:
     """Rewrites the message of a ``ResourceNotFoundException`` to name the table and what to check.
 
@@ -177,7 +183,8 @@ def name_missing_table(
     name that gave it), where it was looked for, and the usual fixes. ``.table`` holds the
     physical name when the call names one table; the code, request id and retry classification
     stay as they were, and so does ``.message`` (DynamoDB's). ``location`` says where the table
-    was looked for, ``check`` which settings of the client choose it.
+    was looked for, ``check`` which settings of the client choose it, and ``create`` whether to
+    suggest creating it (not for calls that describe or delete a table).
     """
     if not tables:
         return
@@ -199,18 +206,19 @@ def name_missing_table(
 
     models = [table.model.__name__ for table in tables if table.model is not None]
     if models:
-        create = f"await client.ensure_tables({', '.join(dict.fromkeys(models))})"
+        creation = f"await client.ensure_tables({', '.join(dict.fromkeys(models))})"
     elif len(tables) == 1:
-        create = f"await client.table({(tables[0].logical or tables[0].physical)!r}).create(...)"
+        creation = f"await client.table({(tables[0].logical or tables[0].physical)!r}).create(...)"
     else:
-        create = "client.ensure_tables() of their models"
+        creation = "client.ensure_tables() of their models"
     if len(tables) == 1:
         subject = f"table {describe(tables[0])} does not exist"
         error.table = tables[0].physical
     else:
         subject = f"a table of the request does not exist, one of {', '.join(describe(table) for table in tables)}"
     prefix = f"{operation} failed: " if operation else ""
-    error.args = (f"{prefix}{subject} {location}: create it ({create}), or check {check} ({service})",)
+    advice = f"create it ({creation}), or check {check}" if create else f"check the table name and {check}"
+    error.args = (f"{prefix}{subject} {location}: {advice} ({service})",)
 
 
 class ItemDecodeError(ValidationError):

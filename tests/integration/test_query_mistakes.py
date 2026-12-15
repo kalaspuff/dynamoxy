@@ -278,3 +278,27 @@ def test_positional_arguments_to_a_model() -> None:
     assert str(caught.value) == (
         "User() takes its fields as keyword arguments (user_id=..., email=..., name=...), not 1 positional argument"
     )
+
+
+async def test_managed_batches_name_a_missing_table(client: dynamoxy.Client) -> None:
+    events = client.model(Event)  # its table was never created
+    physical = events.table_name
+    with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
+        await events.batch_put([Event(stream="s", seq=1, kind="k")])
+    assert isinstance(caught.value.error, dynamoxy.ResourceNotFoundError)
+    assert caught.value.error.table == physical
+    assert f"table {physical!r} (Event" in str(caught.value)
+    assert "create it (await client.ensure_tables(Event))" in str(caught.value)
+    with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
+        await events.batch_get([("s", 1)])
+    assert isinstance(caught.value.error, dynamoxy.ResourceNotFoundError)
+    assert caught.value.error.table == physical
+
+
+async def test_deleting_a_missing_table_does_not_suggest_creating_it(client: dynamoxy.Client) -> None:
+    with pytest.raises(dynamoxy.ResourceNotFoundError) as caught:
+        await client.table("never-created").delete_table()
+    message = str(caught.value)
+    assert message.startswith(f"DeleteTable failed: table {client.table_name('never-created')!r}")
+    assert "create it" not in message
+    assert "check the table name and the client's" in message

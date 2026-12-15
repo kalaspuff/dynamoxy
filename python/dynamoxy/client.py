@@ -225,6 +225,10 @@ _TABLE_OPERATIONS = frozenset(
 )
 
 
+#: Table operations whose missing table is no table to create: the advice is to check its name.
+_TABLE_ADMIN_OPERATIONS = frozenset({"DescribeTable", "DeleteTable", "DescribeTimeToLive"})
+
+
 def _tables_of(params: Mapping[str, Any]) -> list[str]:
     """The tables a batch or transaction names, in order (``table_name`` of one-table calls)."""
     names: list[str] = []
@@ -648,6 +652,7 @@ class Client:
                 self._name_missing_table(error, operation, table, model, params)
             self._failed(core, operation, table, model, started, error)
             raise
+        self._name_batch_error(output, operation, table, model, params)
         incomplete = _incomplete(method, output, stats)
         if incomplete is not None:
             self._finish(core, _success_record(operation, table, model, params, output, stats, incomplete), incomplete)
@@ -676,11 +681,20 @@ class Client:
                 self._recorder.finish_span(span, None, entry, error)
                 self._finish(core, entry, error)
                 raise
+            self._name_batch_error(output, operation, table, model, params)
             incomplete = _incomplete(method, output, stats)
             entry = _success_record(operation, table, model, params, output, stats, incomplete)
             self._recorder.finish_span(span, output, entry, incomplete)
         self._finish(core, entry, incomplete, returns_rows=_returns_rows(operation, params))
         return output, stats
+
+    def _name_batch_error(
+        self, output: Any, operation: str, table: str | None, model: type | None, params: Any
+    ) -> None:
+        """Names the missing table in the error a managed batch returns with what it left (``output["error"]``)."""
+        error = output.get("error") if isinstance(output, dict) else None
+        if isinstance(error, ResourceNotFoundError):
+            self._name_missing_table(error, operation, table, model, params)
 
     def _name_missing_table(
         self, error: ResourceNotFoundError, operation: str, table: str | None, model: type | None, params: Any
@@ -698,7 +712,14 @@ class Client:
         else:
             region = self.region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
             location = f"in region {region}" if region else "in the client's region"
-        name_missing_table(error, tables, location=location, table_prefix=self.table_prefix, check=check)
+        name_missing_table(
+            error,
+            tables,
+            location=location,
+            table_prefix=self.table_prefix,
+            check=check,
+            create=operation not in _TABLE_ADMIN_OPERATIONS,
+        )
 
     def _logical_name(self, physical: str) -> str | None:
         """The logical name that gives a physical table name (``table_names``, else ``table_prefix``)."""
