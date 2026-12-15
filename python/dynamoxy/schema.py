@@ -1203,16 +1203,33 @@ class ModelSchema:
         return cached[1]
 
     def check_claims(self, item: Mapping[str, Any]) -> None:
-        """Refuses a key (or an item) of a model without an entity that another model's entity claims.
+        """Refuses the key (or the item) of a write that would address another model's item or a guard item.
 
-        Stored, it would be the other model's item, which reads of this model leave out. A key
-        tells the claims of sort key prefixes (and of a type attribute that is a key attribute);
-        an item, those of the type attributes it holds too.
+        A partition key value that starts with the guard items' prefix (``_unique#``) addresses
+        the guard item of a unique value, which dynamoxy keeps in the same table: no model's write
+        may replace, update or delete one (key values come from requests). A key of a model
+        without an entity that another model's entity claims, stored, would be the other model's
+        item, which reads of this model leave out. A key tells the claims of sort key prefixes
+        (and of a type attribute that is a key attribute); an item, those of the type attributes
+        it holds too.
 
         Raises:
+            ValidationError: The partition key value starts with the guard items' prefix (the
+                message names the field and the prefix, not the value; ``.errors`` holds the
+                :class:`FieldError`).
             ValueError: Another model of the table claims the key or item (the message names it and
                 how, not the value).
         """
+        partition = self.partition_key
+        if partition is not None:
+            value = item.get(partition.attribute)
+            if isinstance(value, str) and value.startswith(GUARD_PREFIX):
+                name = partition.name
+                problem = (
+                    f"must not start with {GUARD_PREFIX!r}: such keys address the guard items of unique values, "
+                    "which dynamoxy keeps in the same table"
+                )
+                raise validation_error(f"{self.model.__name__}.{name}: {problem}", [FieldError(name, problem, value)])
         claims = self.rest_claims()
         if claims is None:
             return
