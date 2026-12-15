@@ -20,8 +20,8 @@ state machines: they run random sequences of model operations (writes by instanc
 upserts, transactions, batches, partial instances, the default client), with another writer racing
 a step and faults injected into the in-memory backend, and check after every step that the table
 holds what a reference model says (items, unique guards, versions, timestamps). The regular suite
-runs a few dozen examples each; the scheduled `Property tests` workflow runs thousands every week,
-and you can run as many locally, one machine at a time:
+runs a few dozen examples each; the [Fuzz workflow](.github/workflows/fuzz.yml) runs thousands
+every week, and you can run as many locally, one machine at a time:
 
 ```sh
 HYPOTHESIS_PROFILE=long HYPOTHESIS_MAX_EXAMPLES=2000 uv run pytest \
@@ -31,3 +31,34 @@ HYPOTHESIS_PROFILE=long HYPOTHESIS_MAX_EXAMPLES=2000 uv run pytest \
 A failure prints the shrunk sequence of steps. Write it as a regular test first (it fails), then
 fix the library; when the failure is DynamoDB's own behaviour, adjust the invariant in
 `tests/invariants.py` or the machine, with a comment that says why.
+
+## Fuzzing
+
+Input that dynamoxy parses but does not control, such as cursors web clients send back,
+expressions and PartiQL statements in the in-memory backend, and numbers, is fuzzed with
+[cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html) (libFuzzer) in `fuzz/`, a crate
+outside the workspace that needs a nightly toolchain:
+
+```bash
+rustup toolchain install nightly --profile minimal
+cargo install cargo-fuzz --locked
+make fuzz                                  # each target for FUZZ_SECONDS (default 300)
+make fuzz FUZZ_TARGETS=expr FUZZ_SECONDS=1200
+```
+
+The targets are `expr` (the expression language: parsing, evaluation, key conditions, updates,
+projections), `partiql` (statements on seeded in-memory tables) and `number` (`Number` against a
+reference implementation of DynamoDB's numbers, and item sizes). Their inputs are text, and each
+target's header comment describes its format. They start from `fuzz/seeds/`, which
+`make fuzz-seeds` regenerates from the tests' expressions, statements and numbers, and grow
+`fuzz/corpus/` (not committed). The checks are: no panic, no stack overflow (each input runs on a
+2 MiB stack, the size of the runtime's threads), at most 2 seconds an input, refusals that are
+validation errors with a message, and answers equal to the reference's. The Python side of the
+same input (`query.decode_cursor`, `dynamoxy.from_wire`) has property tests in
+`tests/unit/test_untrusted_input.py`.
+
+The [Fuzz workflow](.github/workflows/fuzz.yml) runs every target for ten minutes each week, and
+for 30 seconds on pull requests that change `crates/dynamoxy-core`. A crash saves its input in
+`fuzz/artifacts/<target>/` (the workflow uploads it): reproduce it with
+`cargo +nightly fuzz run <target> <file>` in `fuzz/`, then fix it like any bug, starting with a
+regular unit test that reproduces it.

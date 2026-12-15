@@ -1,0 +1,4 @@
+M t
+S DELETE FROM items WHERE sk = 1.0 AND pk = ?
+? S user#1
+S DELETE FROM items.by_status WHERE pk = 'a' AND sk = 1

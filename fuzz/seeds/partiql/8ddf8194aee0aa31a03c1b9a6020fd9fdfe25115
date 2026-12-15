@@ -1,0 +1,2 @@
+S INSERT INTO "items" VALUE {'pk': ?, 'sk': 1, 'name': 'Ada', 'tags': <<'a', 'b'>>}
+? S user#1

@@ -1,0 +1,1 @@
+F An item of exactly `total` bytes by DynamoDB's count (names and string values in UTF-8).

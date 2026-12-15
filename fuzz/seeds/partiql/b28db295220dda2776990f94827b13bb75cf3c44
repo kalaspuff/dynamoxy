@@ -1,0 +1,6 @@
+M t
+S INSERT INTO "items" VALUE {'pk': ?, 'sk': 1, 'name': 'Ada', 'tags': <<'a', 'b'>>}
+? S user#1
+S INSERT INTO "{table}" VALUE {{'pk': ?, 'sk': ?, 'n': 1}}
+? S user#1
+? N 1

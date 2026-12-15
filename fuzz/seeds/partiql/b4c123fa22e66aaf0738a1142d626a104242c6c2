@@ -1,0 +1,3 @@
+M b
+S INSERT INTO items VALUE {{'pk': 'a', 'sk': 1, 'v': {}1{}}}
+S INSERT INTO items VALUE {{'pk': '{key}'}}

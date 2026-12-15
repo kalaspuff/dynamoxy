@@ -1,7 +1,7 @@
 # Development tasks. All Python commands run through uv, which rebuilds the native
 # extension when Rust sources change.
 
-.PHONY: help sync check lint fmt typecheck test test-fast test-rust e2e-rust docs-check doc-examples reference wheels sdist clean
+.PHONY: help sync check lint fmt typecheck test test-fast test-rust e2e-rust docs-check doc-examples reference fuzz fuzz-seeds wheels sdist clean
 
 help:  ## List targets
 	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -48,6 +48,21 @@ doc-examples:  ## Run the Python blocks of the docs (part of `test`; type-checke
 
 reference:  ## Regenerate generated reference docs
 	uv run python scripts/generate_reference.py
+
+FUZZ_TARGETS ?= expr partiql number
+FUZZ_SECONDS ?= 300
+
+fuzz:  ## Fuzz each target for FUZZ_SECONDS (fuzz/, needs a nightly toolchain and cargo-fuzz)
+	@for target in $(FUZZ_TARGETS); do \
+		mkdir -p fuzz/corpus/$$target; \
+		echo "==> $$target ($(FUZZ_SECONDS) s)"; \
+		(cd fuzz && cargo +nightly fuzz run --debug-assertions $$target corpus/$$target seeds/$$target -- \
+			-max_total_time=$(FUZZ_SECONDS) -timeout=2 -rss_limit_mb=2048 -dict=dict/$$target.dict \
+			-print_final_stats=1) || exit 1; \
+	done
+
+fuzz-seeds:  ## Regenerate the fuzz targets' seed corpora from the tests
+	uv run python scripts/fuzz_seeds.py
 
 WHEEL_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 

@@ -1,0 +1,3 @@
+M t
+S SELECT * FROM items."by_rank" WHERE pk = 'a' ORDER BY rank
+S SELECT * FROM items."by_rank" WHERE pk = 'a' ORDER BY sk

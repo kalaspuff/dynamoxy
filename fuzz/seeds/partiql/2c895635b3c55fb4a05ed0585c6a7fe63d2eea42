@@ -1,0 +1,3 @@
+M t
+S INSERT INTO items VALUE {'pk': 'x', 'sk': 2}
+S INSERT INTO items VALUE {'pk': 'y', 'sk': 1}

@@ -1,0 +1,1 @@
+S SELECT * FROM items WHERE pk IN ['a', 'b'] ORDER BY pk DESC, sk DESC

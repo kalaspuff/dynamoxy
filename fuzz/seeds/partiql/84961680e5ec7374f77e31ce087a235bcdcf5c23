@@ -1,0 +1,1 @@
+S SELECT * FROM items WHERE x = 1 ORDER BY x

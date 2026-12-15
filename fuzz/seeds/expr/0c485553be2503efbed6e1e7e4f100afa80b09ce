@@ -1,0 +1,1 @@
+C size(secret) > :n AND m.x = :n AND sk = :n

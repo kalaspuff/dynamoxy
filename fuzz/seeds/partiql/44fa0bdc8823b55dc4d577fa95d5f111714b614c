@@ -1,0 +1,1 @@
+S SELECT * FROM items WHERE pk BETWEEN 'a' AND 'b' ORDER BY pk

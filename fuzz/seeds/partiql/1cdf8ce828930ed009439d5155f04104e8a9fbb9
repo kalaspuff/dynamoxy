@@ -1,0 +1,3 @@
+M b
+S UPDATE "items" SET n = set_add(n, 5) WHERE pk = 'a' AND sk = 1
+S UPDATE "items" SET t = set_add(tags, <<'y'>>) WHERE pk = 'a' AND sk = 1

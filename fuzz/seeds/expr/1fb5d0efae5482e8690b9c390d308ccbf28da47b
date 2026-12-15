@@ -1,0 +1,1 @@
+C (attribute_exists(#a0)) AND (NOT (attribute_type(#a0, :v0)))

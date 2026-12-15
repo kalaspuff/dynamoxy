@@ -1,0 +1,3 @@
+M b
+S SELECT * FROM items."by_rank" WHERE pk = 'p' OR name = 'item 1'
+S SELECT * FROM items."by_status" WHERE secret = 'not projected'
