@@ -713,6 +713,15 @@ async def test_transactions_delete_missing_items_and_create_them(client: dynamox
         tx.create(Profile(profile_id="p1", handle="one"))
     assert (await profiles.get_or_raise("p1")).handle == "one"
     assert await guards(profiles) == ["_unique#Profile#handle#one"]
+    # Two deletes of a missing key: one check that it is still missing.
+    with dynamoxy.collect() as collected:
+        await (
+            client.transaction()
+            .delete(Profile.key("p2"), model=Profile)
+            .delete(Profile.key("p2"), model=Profile)
+            .commit()
+        )
+    assert collected.by_operation()["TransactWriteItems"] == 1
 
 
 async def test_transactions_explain_unique_values_changed_after_the_read(client: dynamoxy.Client) -> None:

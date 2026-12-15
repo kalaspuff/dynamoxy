@@ -380,21 +380,24 @@ class Transaction:
         """Drops the absence checks of deletes of missing items whose key another step writes.
 
         A delete of an item its read did not find only checks that none is stored at the commit;
-        another step's write of that key (a create after the delete) has its own condition, and
-        DynamoDB allows one operation per item.
+        another step's write of that key (a create after the delete) has its own condition, a
+        second delete of the key needs one check of the two, and DynamoDB allows one operation
+        per item.
         """
         written = {
             self._item_identity(operation, plan)
             for operation, (_, plan, _) in zip(operations, owners, strict=True)
             if plan is None or not plan.checks_absence_only
         }
-        kept = [
-            (operation, owner)
-            for operation, owner in zip(operations, owners, strict=True)
-            if owner[1] is None
-            or not owner[1].checks_absence_only
-            or self._item_identity(operation, owner[1]) not in written
-        ]
+        kept: list[tuple[dict[str, Any], tuple[int, _WritePlan | None, Any]]] = []
+        for operation, owner in zip(operations, owners, strict=True):
+            plan = owner[1]
+            if plan is not None and plan.checks_absence_only:
+                identity = self._item_identity(operation, plan)
+                if identity in written:
+                    continue  # another step writes the key, or checks its absence already
+                written.add(identity)
+            kept.append((operation, owner))
         operations[:] = [operation for operation, _ in kept]
         owners[:] = [owner for _, owner in kept]
 
