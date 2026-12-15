@@ -25,6 +25,7 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self
 
+from dynamoxy._utils import stored_identity
 from dynamoxy.errors import (
     CancellationReason,
     DynamoxyError,
@@ -180,8 +181,10 @@ class Transaction:
         """Updates an item: an instance, or a stored key.
 
         For a key, give ``model=`` or use model attributes in the actions. Instances are refreshed
-        after the commit: dynamoxy applies the update to the item as it was loaded, like DynamoDB
-        does (exact for versioned models; reload other models if concurrent writers matter).
+        after the commit: an instance whose version the update checked applies the update to the
+        item as it was loaded, like DynamoDB does; others (models without a version, instances that
+        were never loaded) read their item after the commit (one consistent ``GetItem``), since
+        another writer may have changed it since it was read.
         """
         resolved = model or _model_of(target, actions)
         repository, seed = self._repository(resolved, target), self._version_seed()
@@ -218,7 +221,7 @@ class Transaction:
                 {
                     "kind": "condition_check",
                     "table_name": repository.table_name,
-                    "key": repository._target_key(key),
+                    "key": repository._write_key(key),  # not a guard item's, nor another model's
                     "condition_expression": builder.condition(checked),
                     "return_values_on_condition_check_failure": "ALL_OLD",
                     **builder.arguments(),
@@ -304,6 +307,8 @@ class Transaction:
             for operation, explain in zip(planned.plan.operations, planned.plan.explain, strict=True):
                 operations.append(operation)
                 owners.append((index, planned, explain))
+        self._drop_absence_checks(operations, owners)
+        self._check_items_once(operations, owners)
         if len(operations) > MAX_OPERATIONS:
             raise validation_error(
                 f"the transaction has {len(operations)} operations (guard items of unique attributes included); "
@@ -329,6 +334,81 @@ class Transaction:
                 errors.append(error)
         if errors:
             raise errors[0]
+
+    def _check_items_once(
+        self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]
+    ) -> None:
+        """Refuses, before any request, a transaction with two operations on one item.
+
+        DynamoDB refuses them with a ``ValidationException`` that names no operation. Guard items
+        of unique values count: two steps that take the same value, or one that frees a value and
+        another that takes it (moving it between items), write the same guard item.
+
+        Raises:
+            ValidationError: Two operations address the same item.
+        """
+        seen: dict[Any, int] = {}
+        for position, (operation, (step, plan, explain)) in enumerate(zip(operations, owners, strict=True)):
+            identity = self._item_identity(operation, plan)
+            if identity is None:
+                continue  # a dict-level put: its key attributes are not known here
+            first = seen.setdefault(identity, position)
+            if first == position:
+                continue
+            what = self._item_described(owners[first]) or self._item_described((step, plan, explain)) or "one item"
+            positions = sorted({owners[first][0], step})
+            named = " and ".join(f"step {index + 1} ({self._steps[index].description})" for index in positions)
+            raise validation_error(
+                f"the transaction writes {what} twice ({named if len(positions) > 1 else f'{named}, twice'}), "
+                "and DynamoDB allows one operation per item in a transaction: write them in separate transactions"
+            )
+
+    @staticmethod
+    def _item_identity(operation: dict[str, Any], plan: _WritePlan | None) -> Any:
+        """The table and key of the item an operation writes, ``None`` when not known."""
+        key = operation.get("key")
+        if key is None and plan is not None:
+            item = operation.get("item") or {}
+            key = {name: item.get(name) for name in plan.repository.schema._key_attributes}
+        if key is None:
+            return None
+        return (operation["table_name"], frozenset((name, stored_identity(value)) for name, value in key.items()))
+
+    def _drop_absence_checks(
+        self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]
+    ) -> None:
+        """Drops the absence checks of deletes of missing items whose key another step writes.
+
+        A delete of an item its read did not find only checks that none is stored at the commit;
+        another step's write of that key (a create after the delete) has its own condition, a
+        second delete of the key needs one check of the two, and DynamoDB allows one operation
+        per item.
+        """
+        written = {
+            self._item_identity(operation, plan)
+            for operation, (_, plan, _) in zip(operations, owners, strict=True)
+            if plan is None or not plan.checks_absence_only
+        }
+        kept: list[tuple[dict[str, Any], tuple[int, _WritePlan | None, Any]]] = []
+        for operation, owner in zip(operations, owners, strict=True):
+            plan = owner[1]
+            if plan is not None and plan.checks_absence_only:
+                identity = self._item_identity(operation, plan)
+                if identity in written:
+                    continue  # another step writes the key, or checks its absence already
+                written.add(identity)
+            kept.append((operation, owner))
+        operations[:] = [operation for operation, _ in kept]
+        owners[:] = [owner for _, owner in kept]
+
+    @staticmethod
+    def _item_described(owner: tuple[int, _WritePlan | None, Any]) -> str | None:
+        _, plan, explain = owner
+        if plan is not None and isinstance(explain, tuple) and explain and explain[0] in ("guard", "owned guard"):
+            return f"the guard item of a value of {plan.repository.model_class.__name__}.{explain[1].name}"
+        if plan is not None:
+            return f"one {plan.repository.model_class.__name__} item"
+        return None
 
     def _explain(self, error: TransactionCanceledError, owners: list[tuple[int, _WritePlan | None, Any]]) -> None:
         reasons: list[CancellationReason] = []

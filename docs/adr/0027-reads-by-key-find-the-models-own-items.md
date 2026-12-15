@@ -1,6 +1,6 @@
 # 0027: Reads by key find only the model's own items
 
-Status: Accepted, amended by [0028](0028-models-without-an-entity-read-the-items-no-other-model-claims.md)
+Status: Accepted, amended by [0028](0028-models-without-an-entity-read-the-items-no-other-model-claims.md) and [0032](0032-writes-refuse-keys-of-guard-items.md)
 
 ## Context
 
@@ -56,7 +56,8 @@ reads told whether a unique value (an email address) is taken.
 * Items that no model of the table claims (entity names that no model declares, such as an
   entity renamed since) are still read as the model's.
 * Partition keys that start with `_unique#` belong to guard items: an item of a model stored
-  under one (writes do not refuse it) is not read by key or by query, as `from_item()` and
+  under one (writes refuse it since [ADR 0032](0032-writes-refuse-keys-of-guard-items.md)) is not
+  read by key or by query, as `from_item()` and
   `streams.changes()` already refused and skipped it.
 * A key holds one item, whichever model's: `create()` of a key that holds another model's item
   fails with `ItemAlreadyExistsError`, although `get()` found no item of the model there.
