@@ -1377,3 +1377,41 @@ async fn throttling_backs_off_longer_than_other_errors() {
     assert!(result.unprocessed.is_empty());
     assert!(started.elapsed() > Duration::from_millis(500), "{:?}", started.elapsed());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_spent_retry_budget_ends_a_batchs_rounds_of_failed_requests() {
+    // One attempt per request, 14 tokens: the failed request is sent again once (a retry that
+    // takes the tokens), then the batch stops and reports the writes unprocessed.
+    let client = client_with_table(ClientConfig {
+        batch_max_rounds: 8,
+        ..retry(RetryConfig { max_attempts: 1, budget: Some(14), ..config().retry })
+    })
+    .await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(Fault {
+        operation: Some("BatchWriteItem".into()),
+        table: None,
+        kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
+        times: 100,
+    });
+    let call = client.batch_write(puts("items", "f", 3), ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!(result.unprocessed.len(), 3);
+    assert!(result.error.is_some());
+    assert_eq!(call.stats.requests, 2);
+    assert_eq!(client.retry_budget().unwrap().available(), 0);
+    // Each request gives up after its one attempt; then the batch for want of tokens.
+    assert_eq!(gave_up_reasons(&client), ["max_attempts", "max_attempts", "retry_budget"]);
+    client.memory_backend().unwrap().clear_faults();
+
+    // Unprocessed items are answers, not failures: their rounds take no tokens.
+    client.retry_budget().unwrap().refill(14);
+    client.memory_backend().unwrap().inject_fault(Fault {
+        operation: Some("BatchWriteItem".into()),
+        table: None,
+        kind: FaultKind::Unprocessed,
+        times: 3,
+    });
+    let result = client.batch_write(puts("items", "u", 3), ReturnConsumedCapacity::None).await.result.unwrap();
+    assert!(result.unprocessed.is_empty());
+}

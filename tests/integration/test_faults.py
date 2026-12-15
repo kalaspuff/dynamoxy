@@ -746,7 +746,7 @@ def test_retry_policies_take_throttle_delays_and_a_budget() -> None:
     assert (core["throttle_base_delay"], core["throttle_max_delay"], core["budget"]) == (0.5, 30.0, None)
     with pytest.raises(ValueError, match="throttle_max_delay"):
         dynamoxy.RetryPolicy(throttle_base_delay=2, throttle_max_delay=1)
-    with pytest.raises(ValueError, match=r"budget must be at least 1 \(None disables it\)"):
-        dynamoxy.RetryPolicy(budget=0)
+    with pytest.raises(ValueError, match=r"budget must be at least 14 \(the tokens of one retry"):
+        dynamoxy.RetryPolicy(budget=13)
     with pytest.raises(TypeError, match="budget must be an int"):
         dynamoxy.RetryPolicy(budget=1.5)  # type: ignore[arg-type]

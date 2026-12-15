@@ -189,8 +189,14 @@ impl ClientConfig {
                 self.retry.throttle_max_delay
             )));
         }
-        if self.retry.budget == Some(0) {
-            return Err(Error::Config("retry.budget must be at least 1 (None disables it)".into()));
+        if let Some(budget) = self.retry.budget
+            && budget < crate::retry::RETRY_COST
+        {
+            return Err(Error::Config(format!(
+                "retry.budget must be at least {} (the tokens of one retry after an error other than throttling; None \
+                 disables the budget), got {budget}",
+                crate::retry::RETRY_COST
+            )));
         }
         if let Some(total_timeout) = self.retry.total_timeout {
             positive("retry.total_timeout", total_timeout)?;
