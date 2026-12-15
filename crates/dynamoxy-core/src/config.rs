@@ -21,11 +21,23 @@ pub struct RetryConfig {
     /// Retry requests that timed out or lost their connection. Such a write may already have
     /// been applied: writes that would apply twice are not sent again (see [`crate::client`]).
     pub retry_timeouts: bool,
+    /// Time limit of a call across all its attempts and backoff, in seconds (`None`: only
+    /// `max_attempts` and the attempts' timeouts bound it). No retry starts when its backoff
+    /// would end past it, and the last attempt's timeout is capped at the time left. A managed
+    /// batch (all its chunks and rounds) is one call.
+    pub total_timeout: Option<f64>,
 }
 
 impl Default for RetryConfig {
     fn default() -> Self {
-        Self { max_attempts: 4, base_delay: 0.05, max_delay: 5.0, retry_timeouts: true }
+        Self { max_attempts: 4, base_delay: 0.05, max_delay: 5.0, retry_timeouts: true, total_timeout: None }
+    }
+}
+
+impl RetryConfig {
+    /// [`Self::total_timeout`] as a duration (capped at [`MAX_DURATION`]).
+    pub fn total_timeout(&self) -> Option<Duration> {
+        self.total_timeout.map(duration)
     }
 }
 
@@ -143,6 +155,9 @@ impl ClientConfig {
                 self.retry.max_delay
             )));
         }
+        if let Some(total_timeout) = self.retry.total_timeout {
+            positive("retry.total_timeout", total_timeout)?;
+        }
         if self.batch_max_rounds == 0 {
             return Err(Error::Config("batch_max_rounds must be at least 1".into()));
         }
@@ -210,6 +225,9 @@ mod tests {
         assert!(config.validate().unwrap_err().to_string().contains("timeout must be a positive"));
         let config = ClientConfig { access_key_id: Some("a".into()), ..ClientConfig::default() };
         assert!(config.validate().unwrap_err().to_string().contains("given together"));
+        let retry = RetryConfig { total_timeout: Some(0.0), ..RetryConfig::default() };
+        let config = ClientConfig { retry, ..ClientConfig::default() };
+        assert!(config.validate().unwrap_err().to_string().contains("retry.total_timeout must be a positive"));
         let config = ClientConfig { endpoint_url: Some("localhost:4566".into()), ..ClientConfig::default() };
         assert!(config.validate().unwrap_err().to_string().contains("http://"));
         for endpoint in ["https://user:secret@dynamodb.example.com", "user:secret@localhost:4566"] {

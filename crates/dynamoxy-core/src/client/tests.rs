@@ -16,7 +16,7 @@ use crate::value::{AttributeValue, item};
 
 fn config() -> ClientConfig {
     ClientConfig {
-        retry: RetryConfig { max_attempts: 3, base_delay: 0.01, max_delay: 0.1, retry_timeouts: true },
+        retry: RetryConfig { max_attempts: 3, base_delay: 0.01, max_delay: 0.1, ..RetryConfig::default() },
         timeout: 1.0,
         ..ClientConfig::default()
     }
@@ -1119,4 +1119,154 @@ async fn table_operations_in_progress_settle_after_close() {
     assert!(call.result.is_ok(), "{:?}", call.result);
     assert_eq!(call.stats.attempts, 3);
     assert_eq!(client.describe_table("things").await.result.unwrap_err(), Error::Shutdown);
+}
+
+fn latency(operation: &str, seconds: u64, times: u32) -> Fault {
+    Fault {
+        operation: Some(operation.into()),
+        table: None,
+        kind: FaultKind::Latency(Duration::from_secs(seconds)),
+        times,
+    }
+}
+
+fn with_total_timeout(total_timeout: f64, max_attempts: u32) -> ClientConfig {
+    ClientConfig {
+        retry: RetryConfig { max_attempts, total_timeout: Some(total_timeout), ..config().retry },
+        ..config()
+    }
+}
+
+fn gave_up_reasons(client: &Client) -> Vec<String> {
+    client
+        .events()
+        .drain(1000)
+        .into_iter()
+        .filter(|event| matches!(event.kind, EventKind::RequestGaveUp | EventKind::BatchIncomplete))
+        .filter_map(|event| event.fields.iter().find(|(name, _)| *name == "reason").map(|(_, value)| value.clone()))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn total_timeout_caps_the_last_attempt_and_ends_the_retries() {
+    // Attempts of 1 second each, 2.5 seconds in all: two whole attempts, a third cut at what is
+    // left, and no fourth, though max_attempts allows ten.
+    let client = client_with_table(with_total_timeout(2.5, 10)).await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(latency("GetItem", 5, 10));
+    let started = Instant::now();
+    let input =
+        GetItemInput { table_name: "items".into(), key: item([("pk", AttributeValue::s("a"))]), ..Default::default() };
+    let call = client.get_item(input).await;
+    assert_eq!(started.elapsed(), Duration::from_millis(2500));
+    assert_eq!(call.stats.attempts, 3);
+    let error = call.result.unwrap_err();
+    assert!(matches!(error, Error::Transport { retryable: true, .. }), "{error:?}");
+    assert!(error.to_string().contains("left of total_timeout (2.5 seconds)"), "{error}");
+    assert_eq!(gave_up_reasons(&client), ["total_timeout"]);
+    client.memory_backend().unwrap().clear_faults();
+
+    // Without it, the attempts run out first.
+    let client = client_with_table(config()).await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 10));
+    assert_eq!(client.put_item(put("a")).await.stats.attempts, 3);
+    assert_eq!(gave_up_reasons(&client), ["max_attempts"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_cut_by_total_timeout_has_an_unknown_outcome() {
+    // The attempt that total_timeout ends may have been applied: an increment is not sent again
+    // and its outcome is unknown, whatever attempts are left.
+    let client = client_with_table(with_total_timeout(0.5, 10)).await;
+    client.put_item(put("a")).await.result.unwrap();
+    client.memory_backend().unwrap().inject_fault(latency("UpdateItem", 5, 1));
+    let started = Instant::now();
+    let call = client.update_item(update("a", "ADD n :v", AttributeValue::n(1))).await;
+    assert_eq!(started.elapsed(), Duration::from_millis(500));
+    assert!(matches!(&call.result, Err(Error::OutcomeUnknown { message, .. }) if message.contains("total_timeout")));
+    assert_eq!(call.stats.attempts, 1);
+
+    // A transaction, sent again with its token, ends the same way when no time is left.
+    client.memory_backend().unwrap().inject_fault(latency("TransactWriteItems", 5, 10));
+    let input = TransactWriteItemsInput {
+        transact_items: vec![TransactWriteItem::Put {
+            target: TransactTarget { table_name: "items".into(), ..Default::default() },
+            item: item([("pk", AttributeValue::s("t"))]),
+        }],
+        ..Default::default()
+    };
+    let call = client.transact_write_items(input).await;
+    assert!(matches!(call.result, Err(Error::OutcomeUnknown { .. })), "{:?}", call.result);
+    assert_eq!(call.stats.attempts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttled_calls_stop_retrying_at_total_timeout() {
+    let client = client_with_table(ClientConfig {
+        retry: RetryConfig {
+            max_attempts: 100,
+            base_delay: 0.05,
+            max_delay: 0.05,
+            total_timeout: Some(0.2),
+            ..config().retry
+        },
+        ..config()
+    })
+    .await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 1000));
+    let started = Instant::now();
+    let call = client.put_item(put("a")).await;
+    assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+    assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Throttling));
+    assert!(call.stats.attempts < 100);
+    assert_eq!(gave_up_reasons(&client), ["total_timeout"]);
+    client.memory_backend().unwrap().clear_faults();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backoff_that_ends_past_total_timeout_raises_the_last_error() {
+    // The clock jumps past the deadline while the backoff sleeps (a late wake-up on a loaded
+    // machine): the call ends with the throttling error, not a transport error that sent nothing.
+    let client = client_with_table(ClientConfig {
+        retry: RetryConfig {
+            max_attempts: 10,
+            base_delay: 0.05,
+            max_delay: 0.05,
+            total_timeout: Some(0.2),
+            ..config().retry
+        },
+        ..config()
+    })
+    .await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 1000));
+    let (call, ()) =
+        tokio::join!(client.put_item(put("a")), async { tokio::time::advance(Duration::from_secs(1)).await });
+    assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Throttling));
+    assert_eq!(call.stats.attempts, 1);
+    assert_eq!(gave_up_reasons(&client), ["total_timeout"]);
+    client.memory_backend().unwrap().clear_faults();
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_batches_end_their_rounds_at_total_timeout() {
+    // Rounds wait at least 10 ms each: with 15 ms in all, the second round is the last.
+    let client = client_with_table(ClientConfig { batch_max_rounds: 8, ..with_total_timeout(0.015, 4) }).await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(Fault {
+        operation: Some("BatchWriteItem".into()),
+        table: None,
+        kind: FaultKind::Unprocessed,
+        times: 100,
+    });
+    let started = Instant::now();
+    let call = client.batch_write(puts("items", "k", 30), ReturnConsumedCapacity::None).await;
+    assert!(started.elapsed() <= Duration::from_millis(15), "{:?}", started.elapsed());
+    let result = call.result.unwrap();
+    assert_eq!(result.unprocessed.len(), 30);
+    assert!(call.stats.requests < 8 * 2, "{:?}", call.stats);
+    assert_eq!(gave_up_reasons(&client), ["total_timeout", "total_timeout"]);
+    client.memory_backend().unwrap().clear_faults();
 }

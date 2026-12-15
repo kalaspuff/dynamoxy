@@ -126,6 +126,48 @@ async def test_slow_attempts_time_out_and_are_retried() -> None:
         assert caught.value.retryable
 
 
+async def test_total_timeout_ends_a_call_across_its_attempts() -> None:
+    # Attempts of up to 10 s each, 0.2 s in all: the first attempt is cut at the limit, and the
+    # call raises its error as when attempts run out.
+    policy = dynamoxy.RetryPolicy(max_attempts=10, base_delay=0, max_delay=0, total_timeout=0.2)
+    async with testing.memory_client(timeout=10, retry=policy) as client:
+        await client.create_tables(Event)
+        testing.inject_fault(client, operation="GetItem", latency=5, times=10)
+        started = asyncio.get_running_loop().time()
+        with (
+            testing.capture_events(client, "request.gave_up") as gave_up,
+            pytest.raises(dynamoxy.TransportError, match=r"left of total_timeout \(0\.2 seconds\)") as caught,
+        ):
+            await client.model(Event).get("s", 1)
+        assert asyncio.get_running_loop().time() - started < 2
+        assert caught.value.retryable
+        assert [entry.fields["reason"] for entry in gave_up] == ["total_timeout"]
+        # A write that the limit cut may have been applied: its outcome is unknown, not a timeout.
+        testing.inject_fault(client, operation="PutItem", latency=5)
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match="total_timeout"):
+            await client.table("events").put(event(1).to_item())
+        client.store.clear_faults()  # type: ignore[union-attr]
+
+
+async def test_writes_cut_by_total_timeout_are_settled_by_write_id() -> None:
+    # The first attempt creates the item and its response is lost; the others are throttled until
+    # the limit. The model write settles the outcome by its write id, as after the last attempt.
+    policy = dynamoxy.RetryPolicy(max_attempts=100, base_delay=0.02, max_delay=0.02, total_timeout=0.2)
+    async with testing.memory_client(retry=policy) as client:
+        await client.create_tables(Event)
+        testing.inject_fault(client, operation="PutItem", lose_response=True)
+        testing.inject_fault(client, operation="PutItem", error="throttling", times=1000)
+        with testing.capture_events(client, "request.outcome_*") as outcomes:
+            created = await client.model(Event).create(event(3))
+        assert created.is_loaded
+        assert [entry.kind for entry in outcomes] == [
+            dynamoxy.EventKind.REQUEST_OUTCOME_UNKNOWN,
+            dynamoxy.EventKind.REQUEST_OUTCOME_SETTLED,
+        ]
+        assert client.metrics().operations["PutItem"].attempts < 100
+        client.store.clear_faults()  # type: ignore[union-attr]
+
+
 async def test_timeouts_of_writes_can_be_left_to_the_caller() -> None:
     policy = dynamoxy.RetryPolicy(max_attempts=3, base_delay=0, max_delay=0, retry_timeouts=False)
     async with testing.memory_client(timeout=0.05, retry=policy) as client:

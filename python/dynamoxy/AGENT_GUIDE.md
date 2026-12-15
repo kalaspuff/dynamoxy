@@ -1212,6 +1212,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `timeout` | `10.0` | Time limit of one attempt (seconds) |
 | `connect_timeout` | `3.1` | Connection establishment |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths; more attempts for batch jobs |
+| `RetryPolicy(total_timeout=...)` | `None` | A request budget: the time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
 | `table_prefix`, `table_names` | none | Environments sharing an account |
 | `consumed_capacity` | `"TOTAL"` | `"INDEXES"` for per-index costs, `"NONE"` to skip reporting |
 | `batch_concurrency`, `batch_max_rounds` | `4`, `8` | Large batch jobs |

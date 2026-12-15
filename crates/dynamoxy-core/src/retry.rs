@@ -24,7 +24,13 @@ mod tests {
 
     #[test]
     fn delays_grow_and_are_capped() {
-        let config = RetryConfig { max_attempts: 10, base_delay: 0.1, max_delay: 1.0, retry_timeouts: true };
+        let config = RetryConfig {
+            max_attempts: 10,
+            base_delay: 0.1,
+            max_delay: 1.0,
+            retry_timeouts: true,
+            total_timeout: None,
+        };
         for retry in 1..=20 {
             let delay = backoff(&config, retry).as_secs_f64();
             let ceiling = (0.1 * 2f64.powi(retry as i32 - 1)).min(1.0);
