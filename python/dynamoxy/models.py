@@ -801,7 +801,8 @@ class _Persistence:
                 user = await User.get("u1")
 
         Raises:
-            ValueError: The key arguments are incomplete or invalid, before any I/O.
+            ValueError: The key arguments are incomplete or unexpected, before any I/O.
+            ValidationError: A key value its field refuses, or ``None``, before any I/O.
             TypeError: No client is passed or set, or the model is not stored in a table, before
                 any I/O.
         """
@@ -864,6 +865,7 @@ class _Persistence:
 
         Raises:
             ValueError: The index or the key arguments are unknown or incomplete.
+            ValidationError: A key value its field refuses, or ``None``.
             TypeError: ``client`` is not a ``dynamoxy.Client``, no client is passed or set, or
                 the model is not stored in a table.
         """
@@ -1366,7 +1368,8 @@ class Model(Document, _Persistence):
         """A stored primary key from values: ``User.key("u1")``, ``Order.key(customer_id="c", order_id="o")``.
 
         Raises:
-            ValueError: Arguments are missing or invalid.
+            ValueError: Arguments are missing or unexpected.
+            ValidationError: A value its field refuses, or ``None``.
         """
         return schema_of(cls).key_from(args, kwargs)
 

@@ -482,7 +482,7 @@ dynamoxy.set_default_client(None)  # clears it
 Key values (of `get`, `query` and index queries, `User.key(...)`, writes by key) are validated
 like stored values: a normalizing validator applies (`field(validators=(str.lower,))` makes
 `email="Ada@Example.com"` find `ada@example.com`), and a value the field refuses raises
-`ValueError` before any request; conditions (`where()`, `filter()`) compare the value as given.
+`ValidationError` before any request, as the constructor does; conditions (`where()`, `filter()`) compare the value as given.
 Stored keys (`{"user_id": "u1"}`, `User.key(...)`) are used as they are by the calls that take
 one: `get`, `get_or_raise` and `exists` (in place of the key values), `query(key={...})` (the
 partition and sort key of the table or an index, by attribute name), `batch_get`, `update`,
@@ -819,8 +819,11 @@ except dynamoxy.TransactionCanceledError as error:
             print(reason.operation, reason.code, reason.error)  # e.g. "create Order", ItemAlreadyExistsError
 ```
 
-`error.errors` holds the specific errors (`ItemAlreadyExistsError`, `VersionConflictError`,
-`UniqueConstraintError`).
+`error.errors` holds the specific error of each failed condition (`ItemAlreadyExistsError`,
+`VersionConflictError`, `UniqueConstraintError`, `ItemNotFoundError`, else
+`ConditionalCheckFailedError` with `.item`, `None` for a missing item). Match reasons to your
+`tx.*()` calls by `reason.step`, their position: `reason.index` counts the guard items of unique
+values too.
 
 dynamoxy's own retries of a commit reuse its idempotency token, so a retried commit is applied
 once. To make *your* retries idempotent (after a timeout, say), pass
@@ -923,7 +926,7 @@ class Order(Model, table="app", entity="Order"):
 - `client.create_tables(Customer, Order)` creates the shared table once, with every index.
 - Existing layouts without `_type`: `entity=dynamoxy.SortKeyPrefix("round#")` (the model's items
   are those whose sort key starts with it: queries add `begins_with`, scans filter, writes and keys
-  without the prefix raise `ValueError`) or `entity=dynamoxy.FieldValue("record_type", "plan")`
+  without the prefix, `get()`'s too, raise `ValidationError`) or `entity=dynamoxy.FieldValue("record_type", "plan")`
   (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
   index key, declared `field(template="plan")`). Collections, `from_item()` and
   `streams.changes()` tell items apart the same way. When the old items do not store the values
@@ -1260,7 +1263,7 @@ DynamoxyError
 
 | Error | Raised when | What to do |
 | --- | --- | --- |
-| `ValidationError` | A value or request is invalid (before any I/O for models); `.errors` lists fields | Fix the input |
+| `ValidationError` | A value or request is invalid (before any I/O for models: constructor, assignment, update actions, key values); `.errors` lists fields. Not a `ValueError` | Fix the input (400/422) |
 | `ItemTooLargeError` | A `ValidationError`: an item is over DynamoDB's 400 KB limit (with its local index entries); in transactions, in `CancellationReason.error` | Store large values elsewhere (S3) and keep a reference |
 | `ItemNotFoundError` | `get_or_raise()`, `one()`, or `update()` of a missing item | 404 or create it |
 | `ItemAlreadyExistsError` | `create()` of an existing key | Conflict; choose another key |

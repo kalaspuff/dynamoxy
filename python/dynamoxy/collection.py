@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from dynamoxy.errors import ValidationError
 from dynamoxy.expressions import F, or_
 from dynamoxy.query import ItemCheck, Query, Scan
 from dynamoxy.repository import guard_partition, index_key_attributes, projects_attribute, projects_every_field
@@ -157,6 +158,7 @@ class Collection[M]:
         ``consistent=True`` reads with strong consistency (not on global secondary indexes).
         """
         last_error: Exception | None = None
+        refused: ValidationError | None = None
         for repository in (*self._repositories.values(), *self._prefixes.values()):
             schema = repository.schema
             spec = schema.indexes.get(index) if index is not None else None
@@ -168,6 +170,9 @@ class Collection[M]:
             used: set[str] = set()
             try:
                 value = schema._key_value(partition, remaining, [], used)
+            except ValidationError as error:
+                refused = refused or error  # a value a model refuses: the error to raise if none fits
+                continue
             except ValueError as error:
                 last_error = error
                 continue
@@ -187,6 +192,8 @@ class Collection[M]:
                 **self._selection(schema, spec, query=True),
                 **self._completeness(spec),
             )
+        if refused is not None:
+            raise refused  # invalid input, as the models' own queries raise it, whatever their order
         raise ValueError(f"collection query: cannot build the partition key from {sorted(key_values)}: {last_error}")
 
     def scan(self, *, index: str | None = None, consistent: bool = False) -> Scan[M]:

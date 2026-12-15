@@ -7,7 +7,7 @@
 //! │   └── ItemTooLargeError            an item over DynamoDB's 400 KB limit
 //! ├── ServiceError                     any other error returned by DynamoDB
 //! │   ├── ConditionalCheckFailedError  .item (the old item when requested)
-//! │   ├── TransactionCanceledError     .reasons [(code, message, item), ...]
+//! │   ├── TransactionCanceledError     .reasons [(code, message, item), ...] (explained: .cancellation_reasons)
 //! │   ├── TransactionConflictError
 //! │   ├── TransactionInProgressError
 //! │   ├── IdempotentParameterMismatchError
@@ -66,7 +66,7 @@ create_exception!(
     dynamoxy.errors,
     TransactionCanceledError,
     ServiceError,
-    "DynamoDB canceled a transaction; see `.reasons`."
+    "DynamoDB canceled a transaction; see `.cancellation_reasons` and `.errors`."
 );
 create_exception!(dynamoxy.errors, TransactionConflictError, ServiceError, "Another transaction is updating the item.");
 create_exception!(

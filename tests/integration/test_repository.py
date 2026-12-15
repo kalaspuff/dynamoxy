@@ -1698,11 +1698,11 @@ async def test_reads_validate_key_values_like_writes(client: dynamoxy.Client) ->
     assert await posts.get("ADA", "INTRO") == intro
     assert await posts.query(author="ada", slug="intro ").all() == [intro], "table sort key"
     with dynamoxy.collect() as collected:
-        with pytest.raises(ValueError, match=r"Member\.handle: must have at least 2 characters/elements, has 1"):
+        with pytest.raises(dynamoxy.ValidationError, match=r"Member\.handle: must have at least 2"):
             await members.get("A")
-        with pytest.raises(ValueError, match=r"Member\.team: must be one word"):
+        with pytest.raises(dynamoxy.ValidationError, match=r"Member\.team: must be one word"):
             members.query(index=Member.by_team, team="two words")
-        with pytest.raises(ValueError, match=r"Post\.slug: must be one word"):
+        with pytest.raises(dynamoxy.ValidationError, match=r"Post\.slug: must be one word"):
             await posts.get("ada", "two words")
     assert collected.calls == 0, "refused before any request"
 
