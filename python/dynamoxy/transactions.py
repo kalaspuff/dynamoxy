@@ -221,7 +221,7 @@ class Transaction:
                 {
                     "kind": "condition_check",
                     "table_name": repository.table_name,
-                    "key": repository._target_key(key),
+                    "key": repository._write_key(key),  # not a guard item's, nor another model's
                     "condition_expression": builder.condition(checked),
                     "return_values_on_condition_check_failure": "ALL_OLD",
                     **builder.arguments(),

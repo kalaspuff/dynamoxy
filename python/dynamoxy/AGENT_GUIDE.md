@@ -754,7 +754,8 @@ keep the guards consistent; a taken value raises `UniqueConstraintError` (`.fiel
 - Guard items are hidden from repository reads: at a guard's key, `get()` returns `None`,
   `exists()` `False` and `get_or_raise()` raises `ItemNotFoundError`, and queries of its partition
   read nothing (without a request), so no read tells whether a value is taken. Scans and counts
-  leave guards out; dict-level reads (`repo.table`) see them.
+  leave guards out; dict-level reads (`repo.table`) see them. Model writes refuse a partition key
+  value that starts with `_unique#` (`ValidationError`, before any request).
 - Writing such items with other tools bypasses the guards: route writes through dynamoxy.
   Items stored before a field became `unique=True` have no guards either. A guard is only
   deleted by a write of the item that owns it: when two items hold one value, writes that would

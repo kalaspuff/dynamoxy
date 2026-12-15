@@ -40,7 +40,7 @@ pub fn cancellation_reasons(error: &sdk::error::TransactionCanceledException) ->
             .iter()
             .map(|reason| CancellationReason {
                 code: reason_code(reason.code()),
-                message: reason.message().map(str::to_owned),
+                message: reason.message().map(|message| crate::error::without_values(message.to_owned())),
                 item: optional_item(reason.item().cloned()).ok().flatten(),
             })
             .collect(),
@@ -140,6 +140,17 @@ impl HttpStatus for aws_sdk_dynamodb::config::http::HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_reasons_leave_out_quoted_values() {
+        let reason = sdk::CancellationReason::builder()
+            .code("ValidationError")
+            .message("lower bound operand: AttributeValue: {S:ada@example.com}")
+            .build();
+        let error = sdk::error::TransactionCanceledException::builder().cancellation_reasons(reason).build();
+        let Extra::Reasons(reasons) = cancellation_reasons(&error) else { panic!("reasons") };
+        assert_eq!(reasons[0].message.as_deref(), Some("lower bound operand: (values left out)"));
+    }
 
     #[test]
     fn credential_messages_are_recognized() {
