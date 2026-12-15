@@ -613,7 +613,9 @@ or `User.tags == set()`, not `User.tags.size() == 0`. `None` is no attribute for
 `User.age == None` matches items without `age`, or with a `NULL` (which reads as `None` too).
 `dynamoxy.F("raw", "path")` builds untyped paths for dict-level code.
 `dynamoxy.condition("#s = :s", names={"#s": "status"}, values={":s": "x"})` is the escape
-hatch for hand-written expressions.
+hatch for hand-written expressions: its text is code (a constant), and request data goes in
+`values=`. Attribute names from a request (a sort or filter field) go through an allowlist of
+model attributes, never `F(name)` (see docs/guides/security.md).
 
 ## 5. Writing
 
@@ -1175,7 +1177,9 @@ async def lifespan(app: FastAPI):
             dynamoxy.set_default_client(None)
 ```
 
-Give an API's client a `cursor_secret` (see Pagination) so the cursors it hands out are sealed,
+docs/guides/security.md lists what an API must do itself (access from the session, never from a
+key or cursor; bounded input; allowlisted attribute names; least-privilege IAM). Give an API's
+client a `cursor_secret` (see Pagination) so the cursors it hands out are sealed,
 and treat `InvalidCursorError` like any other invalid input. Measure what a request costs with
 `dynamoxy.collect()` (section 15) and expose it in logs.
 
