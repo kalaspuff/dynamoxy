@@ -70,8 +70,9 @@ class Plan(dynamoxy.Model, table="plans", entity=dynamoxy.FieldValue("record_typ
 
 - `SortKeyPrefix(prefix)`: queries of the model add `begins_with` on the sort key to the key
   condition (a check on the client once `where()` replaces it), scans and other indexes filter on
-  it, and writes, keys and sort key values of queries that do not start with the prefix raise
-  `ValueError` before any request, since they would address another entity's item. The sort key
+  it, and writes, keys (also of `get()`) and sort key values of queries that do not start with the
+  prefix raise `ValidationError` before any request, since they would address another entity's
+  item. The sort key
   must be text.
 - `FieldValue(attribute, value)` works like `type_attribute=attribute, entity=value`: reads filter
   on it and every write stores it. Unlike a type attribute, it may be a field, so that an index can

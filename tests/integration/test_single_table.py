@@ -141,6 +141,29 @@ async def test_collections_validate_key_values(client: dynamoxy.Client) -> None:
     assert sorted(type(item).__name__ for item in items) == ["Note", "Profile"]
 
 
+async def test_collections_raise_validation_errors_for_refused_values_whatever_the_model_order(
+    client: dynamoxy.Client,
+) -> None:
+    table = f"refused-{uuid.uuid4().hex[:8]}"
+
+    class Tenant(Model, table=table, entity="Tenant"):
+        pk: Attr[str] = partition_key(template="T#{tenant}")
+        sk: Attr[str] = sort_key(template="PROFILE")
+        tenant: Attr[str] = field(pattern=r"[a-z]+")
+
+    class Org(Model, table=table, entity="Org"):
+        pk: Attr[str] = partition_key(template="O#{org}")
+        sk: Attr[str] = sort_key(template="PROFILE")
+        org: Attr[str]
+
+    for models in ((Tenant, Org), (Org, Tenant)):
+        with pytest.raises(dynamoxy.ValidationError, match=r"Tenant\.tenant: must match") as caught:
+            client.collection(*models).query(tenant="Not Valid")
+        assert [error.path for error in caught.value.errors] == ["tenant"]
+    with pytest.raises(ValueError, match="cannot build the partition key"):
+        client.collection(Tenant, Org).query(team="x")
+
+
 async def test_collections_read_consistently(app: dynamoxy.Client) -> None:
     await app.model(Customer).create(Customer(customer_id="c1", name="Ada"))
     await app.model(Order).create(order("o1", 1))
@@ -628,9 +651,9 @@ async def test_entities_of_existing_layouts_by_sort_key_prefix_or_field_value(cl
     assert await Plan.get(client, "p1", "round#0001") is None
     assert not await client.model(Plan).exists("p1", "round#0001")
     # Writes and keys keep to the prefix; a field value is stored by every write.
-    with pytest.raises(ValueError, match=r"the sort key of a Round starts with 'round#'"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"Round\.sk: must start with 'round#'"):
         await Round.create(client, plan_id="p1", sk="plan#0002")
-    with pytest.raises(ValueError, match=r"the sort key of a Round starts with 'round#'"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"Round\.sk: must start with 'round#'"):
         await client.model(Round).update(Round.key("p1", "header"), Round.number.set(3))
     created = await Plan.create(client, plan_id="p3", sk="plan#0001", title="Third")
     stored = await raw.get({"plan_id": "p3", "sk": "plan#0001"})
@@ -639,9 +662,9 @@ async def test_entities_of_existing_layouts_by_sort_key_prefix_or_field_value(cl
     await client.model(Round).update(Round.key("p1", "round#0002"), Round.number.set(20))
     assert (await Round.get(client, "p1", "round#0002")).number == 20  # type: ignore[union-attr]
     # A sort key value of a query, as values or as stored, keeps to the prefix too.
-    with pytest.raises(ValueError, match=r"the sort key of a Round starts with 'round#'"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"Round\.sk: must start with 'round#'"):
         Round.query(client, plan_id="p1", sk="plan#0001")
-    with pytest.raises(ValueError, match=r"the sort key of a Round starts with 'round#'"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"Round\.sk: must start with 'round#'"):
         Round.query(client, key={"plan_id": "p1", "sk": "plan#0001"})
     # Upserts write a field value once, as the field.
     upserted = await client.model(Plan).update(Plan.key("p4", "plan#0001"), Plan.title.set("Fourth"), upsert=True)

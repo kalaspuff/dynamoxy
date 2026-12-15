@@ -206,22 +206,22 @@ def test_keys_from_values_and_instances() -> None:
         Order.key(customer_id="c1")
     with pytest.raises(ValueError, match="unexpected key arguments"):
         User.key("u1", extra=1)
-    with pytest.raises(ValueError, match="expected int"):
+    with pytest.raises(dynamoxy.ValidationError, match="expected int"):
         Event.key("s", "three")
-    with pytest.raises(ValueError, match=r"Order\.customer_id: expected str, got int"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"Order\.customer_id: expected str, got int"):
         Order.key(customer_id=1, order_id="o1")
     assert make_user().primary_key() == {"user_id": "u1"}
 
 
 def test_keys_from_values_refuse_none() -> None:
     # Templated keys accept None as their stored value (`pk` is derived), which a key never is.
-    with pytest.raises(ValueError, match=r"Order\.pk: must not be None"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"Order\.pk: must not be None"):
         Order.key(None, "ORDER#o1")
-    with pytest.raises(ValueError, match=r"Order\.pk: must not be None"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"Order\.pk: must not be None"):
         Order.key(pk=None, sk="ORDER#o1")
-    with pytest.raises(ValueError, match=r"Order\.customer_id: must not be None"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"Order\.customer_id: must not be None"):
         Order.key(customer_id=None, order_id="o1")
-    with pytest.raises(ValueError, match=r"User\.user_id: must not be None"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"User\.user_id: must not be None"):
         User.key(None)
 
 
@@ -244,10 +244,13 @@ def test_keys_from_values_are_validated_like_stored_values() -> None:
     assert Handle.key("ADA", "intro ") == stored, "positional values"
     assert Handle.key(handle="Ada", slug=" INTRO") == stored, "field names"
     assert Handle.key(handle="aDA", sk="Intro") == stored, "attribute names"
-    with pytest.raises(ValueError, match=r"Handle\.handle: must have at least 2 characters/elements, has 1"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"Handle\.handle: must have at least 2"):
         Handle.key("a", "intro")
-    with pytest.raises(ValueError, match=r"Handle\.slug: must be one word"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"Handle\.slug: must be one word") as caught:
         Handle.key(handle="ada", slug="two words")
+    assert [(error.path, error.message, error.value) for error in caught.value.errors] == [
+        ("slug", "must be one word", "two words")
+    ]
 
 
 def test_schema_describes_the_model() -> None:

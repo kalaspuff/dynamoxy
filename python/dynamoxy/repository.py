@@ -449,6 +449,10 @@ class Repository[M]:
         """The stored primary key from values.
 
         Give positional partition/sort values, key field names, or the fields their templates use.
+
+        Raises:
+            ValueError: Arguments are missing or unexpected.
+            ValidationError: A value its field refuses, or ``None``.
         """
         return self.schema.key_from(key, key_values)
 
@@ -565,7 +569,8 @@ class Repository[M]:
             await orders.get(customer_id="c1", order_id="o1")
 
         Raises:
-            ValueError: The key arguments are incomplete or invalid.
+            ValueError: The key arguments are incomplete or unexpected.
+            ValidationError: A key value its field refuses, or ``None``, before any I/O.
         """
         return self._found(await self._get_raw(self._read_key(key, key_values), consistent=consistent))
 
