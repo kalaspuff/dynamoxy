@@ -88,14 +88,16 @@ count toward the 100-operation limit, which dynamoxy checks before sending.
 ## After the commit
 
 Instances you wrote are updated: created and saved instances get their automatic fields, and
-updated instances are refreshed by applying the update to the item as it was loaded (with the
-same evaluator the in-memory DynamoDB uses), so `account.balance` is the new balance without
-another read. This is exact for versioned models; for others, writes made by other clients
-between your read and the commit are not reflected (call `refresh()` if that matters). When the
-update does not apply to the item as loaded (another client stored the list that an
-`append()` extends since your read), dynamoxy reads the item as stored now instead. The commit
-succeeded either way, so `commit()` does not raise for this: if that read fails or the item is
-gone, the instance forgets its stored copy, as if it had not been loaded.
+updated instances are refreshed. An instance whose version the update checked (a loaded
+instance of a versioned model) applies the update to the item as it was loaded (with the same
+evaluator the in-memory DynamoDB uses), so `account.balance` is the new balance without another
+read: the version proves that nobody wrote the item in between. Other updated instances (of
+models without a version, or never loaded) read their item after the commit, one consistent
+`GetItem` each, since other clients may have written it between your read and the commit: the
+instance then holds what is stored, and a later `save()` of a versioned one cannot replace
+values it never saw. The commit succeeded either way, so `commit()` does not raise for this: if
+that read fails or the item is gone, the instance forgets its stored copy, as if it had not been
+loaded.
 
 A transaction writes each instance through the repository it is bound to (when it uses the
 transaction's client), so instances stay bound to the repository that read them:
@@ -149,7 +151,9 @@ as creating an item keyed by the operation id in the same transaction (see
 
 - 100 operations, 4 MB in total (`ValidationError`: "Transaction payload size cannot exceed 4MB"; a
   transactional read of more than 4 MB: "Payload in response is too large."), and each item at
-  most once per transaction.
+  most once per transaction. Guard items count: two steps that take one unique value, or free a
+  value another step takes, write its guard item twice. `commit()` refuses such a transaction
+  before any request, with a `ValidationError` naming the steps and the item; split it in two.
 - Every operation costs twice the table's capacity of the same non-transactional write; the
   index entries it writes cost what they cost outside a transaction (a put of an item with one
   global index: 2 units on the table and 1 on the index).

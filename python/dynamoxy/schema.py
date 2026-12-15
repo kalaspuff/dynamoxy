@@ -1203,16 +1203,33 @@ class ModelSchema:
         return cached[1]
 
     def check_claims(self, item: Mapping[str, Any]) -> None:
-        """Refuses a key (or an item) of a model without an entity that another model's entity claims.
+        """Refuses the key (or the item) of a write that would address another model's item or a guard item.
 
-        Stored, it would be the other model's item, which reads of this model leave out. A key
-        tells the claims of sort key prefixes (and of a type attribute that is a key attribute);
-        an item, those of the type attributes it holds too.
+        A partition key value that starts with the guard items' prefix (``_unique#``) addresses
+        the guard item of a unique value, which dynamoxy keeps in the same table: no model's write
+        may replace, update or delete one (key values come from requests). A key of a model
+        without an entity that another model's entity claims, stored, would be the other model's
+        item, which reads of this model leave out. A key tells the claims of sort key prefixes
+        (and of a type attribute that is a key attribute); an item, those of the type attributes
+        it holds too.
 
         Raises:
+            ValidationError: The partition key value starts with the guard items' prefix (the
+                message names the field and the prefix, not the value; ``.errors`` holds the
+                :class:`FieldError`).
             ValueError: Another model of the table claims the key or item (the message names it and
                 how, not the value).
         """
+        partition = self.partition_key
+        if partition is not None:
+            value = item.get(partition.attribute)
+            if isinstance(value, str) and value.startswith(GUARD_PREFIX):
+                name = partition.name
+                problem = (
+                    f"must not start with {GUARD_PREFIX!r}: such keys address the guard items of unique values, "
+                    "which dynamoxy keeps in the same table"
+                )
+                raise validation_error(f"{self.model.__name__}.{name}: {problem}", [FieldError(name, problem, value)])
         claims = self.rest_claims()
         if claims is None:
             return
@@ -1934,7 +1951,8 @@ def _compile_decoder(
     lines = ["def values_of(item):", "    values = template.copy()", "    try:"]
     for position, spec in enumerate(fields):
         decode, unchanged = _decoding(spec.codec)
-        name, attribute = repr(spec.name), repr(spec.attribute)
+        # str's own repr: a str subclass's __repr__ never reaches the source.
+        name, attribute = str.__repr__(spec.name), str.__repr__(spec.attribute)
         lines.append(f"        if {attribute} in item:")
         if decode is None:
             lines.append(f"            values[{name}] = item[{attribute}]")
@@ -2104,9 +2122,13 @@ def make_field(
         _check_version_codec(codec, where)
     if auto in _SET_ON_WRITES or template is not None:
         codec = _optional(codec)
+    attribute = options.get("attribute_name") or name
+    if not isinstance(attribute, str):
+        raise TypeError(f"{where}: attribute_name must be a str, got {type(attribute).__name__}")
     return FieldSpec(
         name=name,
-        attribute=options.get("attribute_name") or name,
+        # The plain text of a str subclass: the generated decoder writes names into its source.
+        attribute=str.__str__(attribute),
         codec=codec,
         annotation=annotation,
         default=options.get("default", MISSING),

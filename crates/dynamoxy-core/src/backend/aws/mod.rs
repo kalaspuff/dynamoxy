@@ -659,7 +659,7 @@ impl Backend for AwsBackend {
                             .map(|error| {
                                 Ok::<_, Error>(BatchStatementError {
                                     code: error.code.map(|code| code.as_str().to_owned()).unwrap_or_default(),
-                                    message: error.message,
+                                    message: error.message.map(crate::error::without_values),
                                     item: convert::optional_item(error.item)?,
                                 })
                             })

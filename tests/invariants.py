@@ -1,0 +1,511 @@
+"""The harness of the stateful property tests (``tests/integration/test_*_invariants.py``, issue #176).
+
+A state machine (:class:`InvariantMachine`) keeps a reference model of what its table should store,
+runs one write (a :class:`Step`) or a transaction of several (an :class:`Operation`) per rule, and
+compares the outcome with the step's prediction from the reference: an operation that succeeds
+where it should fail, fails where it should succeed (or with another error), or leaves the table
+different from the reference is a violation. A failed write must leave the table and its instances
+as they were.
+
+Each machine runs on the in-memory backend with an event loop of its own (an ``asyncio.Runner``),
+and can make the next operation meet
+
+* a race: another writer's write right after the first read the operation plans with (a
+  middleware, as tests/integration/test_unique.py does by hand). The operation may then fail as
+  the state it read says it should, changing nothing, or must act on the state after the race;
+  transactions and upserts of loaded instances, which cannot plan again, may fail with their
+  condition;
+* a fault (``dynamoxy.testing.inject_fault``, which the store consumes in order across calls): a
+  lost response, a lost response and then throttling until the attempts run out (an outcome that
+  stays unknown), throttling, refused connections, a timeout or transaction conflicts. A
+  ``WriteOutcomeUnknownError`` is settled by reading the table: the write was applied, or nothing
+  changed.
+
+The normal suite runs a few examples of each machine; ``HYPOTHESIS_PROFILE=long`` (registered in
+tests/conftest.py, with ``HYPOTHESIS_MAX_EXAMPLES`` examples, 2000 by default) runs thousands.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import os
+from collections.abc import Awaitable, Callable, Hashable, Mapping
+from typing import Any, ClassVar, Protocol
+
+from hypothesis import HealthCheck, event, settings
+from hypothesis.stateful import RuleBasedStateMachine
+
+import dynamoxy
+from dynamoxy import PydanticModel, testing
+
+LONG = os.environ.get("HYPOTHESIS_PROFILE") == "long"
+
+#: Writes: a read after the first one is no longer one the operation plans with.
+WRITES = frozenset({"PutItem", "UpdateItem", "DeleteItem", "TransactWriteItems", "BatchWriteItem"})
+FAULTS = ("lose_response", "lose_then_throttle", "throttling", "refuse_connection", "timeout", "conflict")
+
+
+def machine_settings(examples: int) -> settings:
+    """``examples`` examples in the normal suite; the profile's (thousands) with ``HYPOTHESIS_PROFILE=long``."""
+    return settings(
+        max_examples=settings().max_examples if LONG else examples,
+        stateful_step_count=50 if LONG else 25,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
+    )
+
+
+# ---- outcomes -------------------------------------------------------------------------------
+
+type Reference = Mapping[Any, Any]
+type Versions = dict[Hashable, str | None]
+
+
+@dataclasses.dataclass(frozen=True)
+class Ok:
+    """The operation succeeds and the reference becomes ``after``."""
+
+    after: Reference
+
+
+@dataclasses.dataclass(frozen=True)
+class Fails:
+    """The operation fails with one of ``errors`` and changes nothing."""
+
+    errors: tuple[type[BaseException], ...]
+    why: str
+
+
+type Outcome = Ok | Fails
+
+STALE = Fails((dynamoxy.VersionConflictError,), "the instance is stale")
+GONE = Fails((dynamoxy.VersionConflictError, dynamoxy.ItemNotFoundError), "the item was deleted after it was loaded")
+PARTIAL = Fails((ValueError,), "a partial instance cannot write the whole item")
+
+
+def with_value(reference: Reference, key: Hashable, value: Any) -> dict[Any, Any]:
+    """``reference`` with ``key`` set to ``value`` (``None``: removed)."""
+    after = dict(reference)
+    if value is None:
+        after.pop(key, None)
+    else:
+        after[key] = value
+    return after
+
+
+# ---- instances and steps --------------------------------------------------------------------
+
+
+def is_partial(instance: Any) -> bool:
+    """Whether ``instance`` holds only the fields a projection read (``project(..., as_model=True)``)."""
+    state = dynamoxy.schema_of(type(instance)).state(instance)
+    return state is not None and state.partial is not None
+
+
+def loaded_item(instance: Any) -> dict[str, Any] | None:
+    """The item ``instance`` was loaded with (as last read or written)."""
+    state = dynamoxy.schema_of(type(instance)).state(instance)
+    return state.stored if state is not None else None
+
+
+def as_dict(instance: Any) -> dict[str, Any]:
+    if isinstance(instance, PydanticModel):
+        return instance.model_dump()
+    return instance.to_dict()
+
+
+@dataclasses.dataclass
+class Held:
+    """An instance the test holds (loaded, stale, deleted, fresh or partial)."""
+
+    label: str
+    instance: Any
+
+    @property
+    def partial(self) -> bool:
+        return is_partial(self.instance)
+
+    def __repr__(self) -> str:
+        return self.label
+
+
+class Step(Protocol):
+    """One write of one item, alone or in a transaction."""
+
+    kind: str  # create, put, save, update, delete
+    held: Held | None
+    upsert: bool
+
+    @property
+    def key(self) -> Hashable: ...
+
+    @property
+    def instance(self) -> Any: ...
+
+    def predict(self, reference: Reference, versions: Versions) -> Outcome: ...
+
+    def run(self, machine: Any) -> Awaitable[Any]: ...
+
+    def add_to(self, transaction: dynamoxy.Transaction, machine: Any) -> None: ...
+
+    def stale_guards(self, reference: Reference) -> bool: ...
+
+    def intended_guards(self, reference: Reference) -> set[str]: ...
+
+
+@dataclasses.dataclass
+class Operation:
+    """One call: a write alone, or a transaction of several."""
+
+    steps: list[Any]
+    transaction: bool = False
+
+    def __repr__(self) -> str:
+        return f"transaction{self.steps}" if self.transaction else repr(self.steps[0])
+
+    @property
+    def kind(self) -> str:
+        if self.transaction:
+            return "transaction"
+        step = self.steps[0]
+        kind = "upsert" if step.upsert else step.kind
+        if getattr(step, "partial", False):
+            kind += " partial"
+        return kind + (" by key" if step.held is None and step.kind in ("update", "delete") else "")
+
+    @property
+    def instances(self) -> list[Any]:
+        return [step.instance for step in self.steps if step.instance is not None]
+
+    def predict(
+        self, reference: Reference, versions: Versions, valid: Callable[[Reference], bool] = lambda after: True
+    ) -> Outcome:
+        """The outcome of the write, or of the transaction (``valid``: whether a final state is allowed)."""
+        if not self.transaction:
+            return self.steps[0].predict(reference, versions)
+        outcomes = [step.predict(reference, versions) for step in self.steps]
+        for position, step in enumerate(self.steps):
+            if step.stale_guards(reference) and isinstance(outcomes[position], Ok):
+                # A write alone would read the item again and plan once more; a transaction
+                # cannot, and is canceled (its error says to refresh the instance).
+                outcomes[position] = Fails((), "the unique values changed since the instance was loaded")
+        failed = [outcome for outcome in outcomes if isinstance(outcome, Fails)]
+        errors: tuple[type[BaseException], ...] = (dynamoxy.TransactionCanceledError,)
+        # Errors found while planning (before the transaction is sent) are raised as they are.
+        for outcome in failed:
+            errors += tuple(
+                error for error in outcome.errors if not issubclass(error, dynamoxy.ConditionalCheckFailedError)
+            )
+        intended = [step.intended_guards(reference) for step in self.steps]
+        if any(intended[i] & intended[j] for i in range(len(intended)) for j in range(i + 1, len(intended))):
+            # Two of its writes would write one guard item (both take a value, or one frees a
+            # value another takes): DynamoDB allows one operation per item in a transaction, and
+            # dynamoxy refuses it before sending it (unless planning fails first).
+            return Fails((dynamoxy.ValidationError, *errors[1:]), "two writes of one guard item")
+        if failed:
+            return Fails(errors, "; ".join(outcome.why for outcome in failed))
+        after = dict(reference)
+        for step, outcome in zip(self.steps, outcomes, strict=True):
+            assert isinstance(outcome, Ok)
+            if step.key in outcome.after:
+                after[step.key] = outcome.after[step.key]
+            else:
+                after.pop(step.key, None)
+        if not valid(after):
+            return Fails((dynamoxy.TransactionCanceledError,), "the writes take a value twice")
+        return Ok(after)
+
+
+# ---- the machine ----------------------------------------------------------------------------
+
+
+class InvariantMachine(RuleBasedStateMachine):
+    """Runs operations against a reference model; subclasses describe the table and the steps.
+
+    Subclasses set ``tables`` and implement :meth:`items` (the model items of the table by
+    reference key, and its guard items), :meth:`value_of` (an item as the reference holds it),
+    :meth:`check_store` (the table against the reference: values, guards, derived attributes),
+    and :meth:`read_back` (a consistent read of a step's item through its model).
+    """
+
+    tables: ClassVar[tuple[type, ...]] = ()
+    retries: ClassVar[int] = 3
+    #: Whether the models have a version, created_at and updated_at to check.
+    versioned: ClassVar[bool] = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.runner = asyncio.Runner()
+        self.client = testing.memory_client(
+            tables=self.tables,
+            timeout=0.05,
+            # No delays, and no retry budget: the faults decide how many attempts fail, and a
+            # budget spent by earlier steps would end later calls' retries early.
+            retry=dynamoxy.RetryPolicy(
+                max_attempts=self.retries,
+                base_delay=0,
+                max_delay=0,
+                throttle_base_delay=0,
+                throttle_max_delay=0,
+                budget=None,
+            ),
+            logging=dynamoxy.LoggingConfig(enabled=False),
+        )
+        self.reference: dict[Any, Any] = {}
+        self.race: Any = None
+        self.race_items: dict[Any, dict[str, Any]] = {}  # the items after the race
+        self.fault: str | None = None
+        self.counter = 0
+
+    def teardown(self) -> None:
+        try:
+            self.runner.run(self.client.close())
+        finally:
+            self.runner.close()
+
+    def run[T](self, awaitable: Awaitable[T]) -> T:
+        async def wrapped() -> T:
+            return await awaitable
+
+        return self.runner.run(wrapped())
+
+    async def scoped[T](self, awaitable: Awaitable[T]) -> T:
+        """Awaits with the client as the current one (``dynamoxy.use``), for calls that pass none."""
+        with dynamoxy.use(self.client):
+            return await awaitable
+
+    def label(self, what: str) -> str:
+        self.counter += 1
+        return f"{what}#{self.counter}"
+
+    # ---- what subclasses describe -------------------------------------------------------------
+
+    async def items(self) -> tuple[dict[Any, dict[str, Any]], dict[str, dict[str, Any]]]:
+        raise NotImplementedError
+
+    def value_of(self, item: dict[str, Any]) -> Any:
+        raise NotImplementedError
+
+    async def check_store(self, reference: Reference) -> None:
+        raise NotImplementedError
+
+    async def read_back(self, step: Any) -> Any:
+        raise NotImplementedError
+
+    def valid(self, reference: Reference) -> bool:
+        """Whether a state is allowed (unique values held once)."""
+        return True
+
+    # ---- the stored state ---------------------------------------------------------------------
+
+    async def actual(self) -> dict[Any, Any]:
+        items, _ = await self.items()
+        return {key: self.value_of(item) for key, item in items.items()}
+
+    @staticmethod
+    def versions_of(items: Mapping[Any, dict[str, Any]]) -> Versions:
+        return {key: item.get("version") for key, item in items.items()}
+
+    # ---- running operations -------------------------------------------------------------------
+
+    def attempt(self, operation: Operation) -> None:
+        self.run(self._attempt(operation))
+
+    def predict(self, operation: Operation, reference: Reference, versions: Versions) -> Outcome:
+        return operation.predict(reference, versions, self.valid)
+
+    async def _attempt(self, operation: Operation) -> None:
+        before_items, _ = await self.items()
+        race, fault = self.race, self.fault
+        self.race = self.fault = None
+        initial = self.reference
+        planned = self.predict(operation, initial, self.versions_of(before_items))
+        raced = written = False
+        remove: Callable[[], None] | None = None
+
+        if race is not None:
+
+            async def race_after_read(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+                nonlocal raced, written
+                if request.operation in WRITES:
+                    written = True
+                response = await call_next(request)
+                # After a read the operation plans with, before it writes anything.
+                if request.operation == "GetItem" and not written and not raced:
+                    raced = True
+                    assert remove is not None
+                    remove()
+                    race_operation = Operation([race])
+                    race_before, _ = await self.items()
+                    expected = self.predict(race_operation, self.reference, self.versions_of(race_before))
+                    race_snapshots = [self.snapshot(instance) for instance in race_operation.instances]
+                    race_error: Exception | None = None
+                    try:
+                        await race.run(self)
+                    except Exception as caught:
+                        race_error = caught
+                    await self.settle(
+                        race_operation, expected, race_error, before_items=race_before, snapshots=race_snapshots
+                    )
+                    self.race_items, _ = await self.items()
+                return response
+
+            remove = self.client.use(race_after_read)
+        if fault is not None:
+            self.inject(fault)
+        snapshots = [self.snapshot(instance) for instance in operation.instances]
+        error: Exception | None = None
+        try:
+            if operation.transaction:
+                transaction = self.client.transaction()
+                for step in operation.steps:
+                    step.add_to(transaction, self)
+                await transaction.commit()
+            else:
+                await operation.steps[0].run(self)
+        except Exception as caught:
+            error = caught
+        finally:
+            if remove is not None and not raced:
+                remove()
+            store = self.client.store
+            assert store is not None
+            store.clear_faults()
+        if raced:
+            # The operation read before the other writer wrote: it may fail as the state it read
+            # says it should (changing nothing), and otherwise must act on the state after it.
+            before_items = self.race_items
+            expected = self.predict(operation, self.reference, self.versions_of(before_items))
+            also = planned.errors if isinstance(planned, Fails) else ()
+            # Nothing to write in the state it read (a delete of a missing item): it may also
+            # have happened before the other writer's write.
+            nothing = error is None and isinstance(planned, Ok) and planned.after == initial
+            if nothing and await self.actual() == self.reference:
+                expected = Ok(self.reference)
+            await self.settle(
+                operation, expected, error, raced=True, snapshots=snapshots, also=also, before_items=before_items
+            )
+        else:
+            await self.settle(operation, planned, error, fault=fault, snapshots=snapshots, before_items=before_items)
+
+    async def settle(
+        self,
+        operation: Operation,
+        expected: Outcome,
+        error: Exception | None,
+        *,
+        before_items: dict[Any, dict[str, Any]],
+        fault: str | None = None,
+        raced: bool = False,
+        snapshots: list[Any] | None = None,
+        also: tuple[type[BaseException], ...] = (),
+    ) -> None:
+        """Checks what ``operation`` did against ``expected``, and moves the reference on."""
+        before = self.reference
+        what = f"{operation!r} (fault={fault}, raced={raced})"
+        event(
+            f"{operation.kind}{' raced' if raced else ''}{' fault' if fault else ''}: "
+            f"{type(error).__name__ if error else 'ok'}"
+        )
+        if error is None:
+            assert isinstance(expected, Ok), f"{what} succeeded, but should fail: {getattr(expected, 'why', '')}"
+            await self.check_store(expected.after)
+            self.reference = dict(expected.after)
+            await self.check_written(operation, before_items, snapshots, raced=raced)
+            return
+        if isinstance(error, dynamoxy.WriteOutcomeUnknownError):
+            assert fault is not None, f"{what}: an unknown outcome without a fault: {error!r}"
+            actual = await self.actual()
+            if isinstance(expected, Ok) and actual == expected.after:
+                self.reference = dict(expected.after)
+            else:
+                assert actual == before, f"{what}: neither applied nor unchanged after {error!r}: {actual}"
+            await self.check_store(self.reference)
+            self.check_unchanged(operation, snapshots, error)
+            return
+        allowed: tuple[type[BaseException], ...] = (expected.errors if isinstance(expected, Fails) else ()) + also
+        for step in operation.steps:
+            tolerated = getattr(step, "tolerated", None)
+            if tolerated is not None:
+                allowed += tolerated(before)
+        if fault is not None:
+            allowed += (dynamoxy.ThrottlingError, dynamoxy.TransportError, dynamoxy.TransactionConflictError)
+        if raced and (operation.transaction or any(step.upsert and step.held is not None for step in operation.steps)):
+            # A transaction cannot plan again, nor can an upsert of a loaded instance: their
+            # conditions fail, and the caller retries.
+            allowed += (dynamoxy.TransactionCanceledError, dynamoxy.ConditionalCheckFailedError)
+        if not isinstance(error, allowed):
+            why = expected.why if isinstance(expected, Fails) else "it should succeed"
+            raise AssertionError(f"{what} raised {error!r}; expected: {why}") from error
+        await self.check_store(before)
+        self.check_unchanged(operation, snapshots, error)
+
+    def snapshot(self, instance: Any) -> Any:
+        return (as_dict(instance), instance.is_loaded)
+
+    def check_unchanged(self, operation: Operation, snapshots: list[Any] | None, error: BaseException) -> None:
+        if snapshots is None:
+            return
+        for instance, snapshot in zip(operation.instances, snapshots, strict=True):
+            assert self.snapshot(instance) == snapshot, (
+                f"{operation!r} raised {error!r} and changed {instance!r}: {snapshot} -> {self.snapshot(instance)}"
+            )
+
+    async def check_written(
+        self,
+        operation: Operation,
+        before_items: dict[Any, dict[str, Any]],
+        snapshots: list[Any] | None,
+        *,
+        raced: bool = False,
+    ) -> None:
+        """After a success: instances match their items, versions changed and timestamps moved on."""
+        items, _ = await self.items()
+        instances = iter(zip(operation.instances, snapshots or [], strict=True))
+        for step in operation.steps:
+            before, after = before_items.get(step.key), items.get(step.key)
+            if self.versioned and after is not None and step.kind != "delete":
+                # A write takes its timestamp when it is planned, from the writer's clock: another
+                # writer that writes between the planning and the write (a race, or another
+                # process) may store a later one first, as DynamoDB keeps no time of its own.
+                if not raced:
+                    assert after["created_at"] <= after["updated_at"], f"{step!r}: created after it was updated"
+                if before is not None:
+                    assert after["version"] != before["version"], f"{step!r} did not change the version"
+                    if not raced:
+                        assert after["updated_at"] >= before["updated_at"], f"{step!r} moved updated_at back"
+                    if step.kind == "update":
+                        assert after["created_at"] == before["created_at"], f"{step!r} changed created_at"
+            if step.instance is None:
+                continue
+            instance, (snapshot, _) = next(instances)
+            if step.kind == "delete":
+                assert not instance.is_loaded, f"{step!r}: a deleted instance is no longer loaded"
+                continue
+            stored = await self.read_back(step)
+            assert stored is not None
+            mine, theirs = as_dict(instance), as_dict(stored)
+            assert mine == theirs, f"{step!r}: the instance {mine} differs from its item {theirs}"
+            assert instance.is_loaded
+            if self.versioned and snapshot["created_at"] is not None and step.kind != "create":
+                assert instance.created_at == snapshot["created_at"], f"{step!r} changed created_at"
+
+    def inject(self, fault: str) -> None:
+        client = self.client
+        match fault:
+            case "lose_response":
+                testing.inject_fault(client, lose_response=True)
+            case "lose_then_throttle":
+                # The write is applied and its response lost; every later attempt is throttled,
+                # so that the outcome stays unknown.
+                testing.inject_fault(client, lose_response=True)
+                testing.inject_fault(client, error="throttling", times=self.retries)
+            case "throttling":
+                testing.inject_fault(client, error="throttling", times=self.retries)
+            case "refuse_connection":
+                testing.inject_fault(client, refuse_connection=True, times=2)
+            case "timeout":
+                testing.inject_fault(client, latency=0.2)
+            case "conflict":
+                testing.inject_fault(client, operation="TransactWriteItems", error="conflict", times=self.retries)

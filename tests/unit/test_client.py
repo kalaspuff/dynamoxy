@@ -20,6 +20,8 @@ from tests.models import Customer, Event, LineItem, Order, User
     ("options", "message"),
     [
         ({"endpoint_url": "localhost:8000"}, "must start with http"),
+        ({"endpoint_url": "https://user:secret@dynamodb.example.com"}, "must not hold credentials"),
+        ({"endpoint_url": "user:secret@localhost:8000"}, "must not hold credentials"),
         ({"consumed_capacity": "ALL"}, "consumed_capacity"),
         ({"batch_concurrency": 0}, "batch_concurrency"),
         ({"batch_max_rounds": 0}, "batch_max_rounds"),

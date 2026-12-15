@@ -244,6 +244,19 @@ async def test_update_actions(users: dynamoxy.Repository[User]) -> None:
     assert by_key.version not in (None, user.version)
 
 
+async def test_upserts_that_create_render_derived_attributes_from_the_new_item(client: dynamoxy.Client) -> None:
+    await client.create_tables(Player)
+    players = client.model(Player)
+    # Never written: the increment applies to no item, so the rank is rendered from the score
+    # stored (1), not from the instance's (5 + 1).
+    player = Player(player_id="p1", name="Ada", score=5)
+    await players.update(player, Player.name.set("Ada"), Player.score.increment(1), upsert=True)
+    item = await players.table.get({"player_id": "p1"}, consistent=True)
+    assert item is not None
+    assert (item["score"], item["rank"]) == (1, "SCORE#00000001")
+    assert (player.score, player.rank) == (1, "SCORE#00000001")
+
+
 async def test_update_requires_the_item_unless_upsert(events: dynamoxy.Repository[Event]) -> None:
     with pytest.raises(dynamoxy.ItemNotFoundError):
         await events.update(Event.key("s", 1), Event.kind.set("x"))

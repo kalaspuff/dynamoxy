@@ -11,7 +11,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `region` | `None` | AWS region; default from the environment or profile (`AWS_REGION`, `~/.aws/config`) |
-| `endpoint_url` | `None` | A DynamoDB-compatible endpoint (DynamoDB Local, MiniStack, VPC endpoint); must start with `http://` or `https://` |
+| `endpoint_url` | `None` | A DynamoDB-compatible endpoint (DynamoDB Local, MiniStack, VPC endpoint); must start with `http://` or `https://`, without credentials (`user:password@`) |
 | `profile` | `None` | Named AWS profile |
 | `credentials` | `None` | Static `Credentials`; default: the AWS credential chain (environment, profiles, SSO, web identity, container and instance roles) |
 | `timeout` | `10.0` | Time limit of one attempt of a request |
