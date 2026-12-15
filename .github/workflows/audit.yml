@@ -1,0 +1,48 @@
+name: Audit
+
+# Known vulnerabilities in the locked dependencies: the Rust crates the wheels ship (Cargo.lock),
+# the fuzz workspace's, and the Python tools of development and CI (uv.lock; the package itself
+# has no required dependencies). Daily, since advisories appear without changes here, and on
+# pull requests that change what is locked.
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  pull_request:
+    paths:
+      - "**/Cargo.lock"
+      - "**/Cargo.toml"
+      - "uv.lock"
+      - "pyproject.toml"
+      - ".github/workflows/audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-deny@0.22.3
+      # --locked: an out-of-date lock file fails instead of being rewritten and audited as rewritten.
+      - run: cargo deny --locked --manifest-path Cargo.toml check advisories
+      - run: cargo deny --locked --manifest-path fuzz/Cargo.toml check advisories
+
+  python:
+    name: Python advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+          version: "0.13.4" # `uv audit` is a preview feature: a newer uv may change it
+      - run: uv audit --frozen --preview-features audit-command

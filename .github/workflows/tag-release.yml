@@ -6,28 +6,35 @@ on:
   push:
     branches: [main]
 
-permissions:
-  contents: write
-  actions: write
+permissions: {}
 
 jobs:
   tag:
-    # Squash merges use the PR title; merge commits contain it in the message body.
-    if: "contains(github.event.head_commit.message, 'chore(release): v')"
+    # A squash merge of a release PR starts with its title; a description that mentions one
+    # does not count.
+    if: "startsWith(github.event.head_commit.message, 'chore(release): v')"
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # the tag is created through the API
       - name: Create the tag and dispatch the release workflow
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
           tag="v$version"
+          subject=$(git log -1 --format=%s "$GITHUB_SHA")
+          if [[ "$subject" != "chore(release): $tag"* ]]; then
+            echo "::error::the release commit ($subject) is not the release of Cargo.toml's version $version"; exit 1
+          fi
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
             echo "::error::tag $tag already exists - bump the version in a new release PR"; exit 1
           fi
-          git tag "$tag" "$GITHUB_SHA"
-          git push origin "$tag"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null
           # Tags pushed with the workflow token do not trigger workflows; a dispatch does.
           gh workflow run release.yml --ref "$tag" -f tag="$tag"
           echo "Tagged $tag and started the release workflow." >> "$GITHUB_STEP_SUMMARY"

@@ -1214,15 +1214,20 @@ async fn throttled_calls_stop_retrying_at_total_timeout() {
         ..config()
     })
     .await;
-    kinds(&client);
-    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 1000));
-    let started = Instant::now();
-    let call = client.put_item(put("a")).await;
-    assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
-    assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Throttling));
-    assert!(call.stats.attempts < 100);
-    assert_eq!(gave_up_reasons(&client), ["total_timeout"]);
-    client.memory_backend().unwrap().clear_faults();
+    // Backoff delays are random: many calls cover many draws. Tokio's timer rounds a sleep up to
+    // the next millisecond, so a backoff that ends just before the deadline can wake exactly at
+    // it; the call then ends there with its last error, and never later.
+    for _ in 0..300 {
+        kinds(&client);
+        client.memory_backend().unwrap().inject_fault(throttle("PutItem", 1000));
+        let started = Instant::now();
+        let call = client.put_item(put("a")).await;
+        assert!(started.elapsed() <= Duration::from_millis(200), "{:?}", started.elapsed());
+        assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Throttling));
+        assert!(call.stats.attempts < 100);
+        assert_eq!(gave_up_reasons(&client), ["total_timeout"]);
+        client.memory_backend().unwrap().clear_faults();
+    }
 }
 
 #[tokio::test(start_paused = true)]

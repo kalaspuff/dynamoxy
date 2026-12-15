@@ -10,24 +10,28 @@ on:
         required: true
         default: minor
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.4.2
+          persist-credentials: false # create-pull-request pushes with its own token
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false # this job holds a write token: nothing other runs cached
       - id: release
         env:
           VERSION: ${{ inputs.version }}
         run: uv run --no-project scripts/release.py "$VERSION" --github-output "$GITHUB_OUTPUT"
-      - uses: peter-evans/create-pull-request@v8
+      - uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           # PRs opened with the workflow token do not trigger CI. Add a RELEASE_TOKEN secret
           # (fine-grained PAT or GitHub App token: contents + pull requests write) to get checks.
