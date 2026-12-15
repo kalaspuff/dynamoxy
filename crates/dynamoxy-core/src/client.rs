@@ -2,7 +2,9 @@
 //!
 //! Every operation returns a [`Call`]: the result plus [`OperationStats`] (attempts, throttles,
 //! duration), so callers can trace failed calls too. Retries follow [`crate::config::RetryConfig`]
-//! with exponential backoff and full jitter; every attempt has its own timeout.
+//! with exponential backoff and full jitter; every attempt has its own timeout, and
+//! `total_timeout` bounds them all: no retry starts past it, and the last attempt's timeout is
+//! cut to the time left (a managed batch shares one deadline across its requests and rounds).
 //!
 //! Managed batches ([`Client::batch_write`], [`Client::batch_get`]) split any number of requests
 //! into DynamoDB-sized chunks, send them with bounded concurrency and resend unprocessed items
@@ -61,6 +63,21 @@ use crate::types::{
     TransactWriteItemsOutput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput, WriteItemOutput, WriteRequest,
 };
 use crate::value::{BATCH_GET_RESPONSE_LIMIT, Item, MAX_ITEM_SIZE, item_size};
+
+tokio::task_local! {
+    /// The deadline of the managed batch (`total_timeout` from its start) whose request runs in
+    /// this task: its requests, their retries and its rounds all end by it.
+    static BATCH_DEADLINE: Option<Instant>;
+}
+
+/// The message of `batch.incomplete`.
+fn incomplete(count: usize, what: &str, rounds: u32, late: bool) -> String {
+    if late {
+        format!("{count} {what} still unprocessed after {rounds} rounds: the next would start past total_timeout")
+    } else {
+        format!("{count} {what} still unprocessed after {rounds} rounds")
+    }
+}
 
 /// What one call cost.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -697,6 +714,17 @@ impl Client {
         self.inner.events.emit(kind, build);
     }
 
+    /// The deadline of a call that started at `started`: its `total_timeout`, or the deadline of
+    /// the managed batch it is a request of ([`BATCH_DEADLINE`]), whichever comes first.
+    fn deadline(&self, started: Instant) -> Option<Instant> {
+        let own = self.inner.config.retry.total_timeout().and_then(|limit| started.checked_add(limit));
+        let batch = BATCH_DEADLINE.try_with(|deadline| *deadline).ok().flatten();
+        match (own, batch) {
+            (Some(own), Some(batch)) => Some(own.min(batch)),
+            (own, batch) => own.or(batch),
+        }
+    }
+
     /// Runs `attempt` with retries, timeouts, events and metrics; `safety` says what to do after
     /// an attempt that may have been applied.
     async fn run<T, F, Fut>(&self, operation: Operation, table: Option<&str>, safety: Safety<T>, attempt: F) -> Call<T>
@@ -736,14 +764,37 @@ impl Client {
         // What the last attempt that may have been applied failed with, and whether it was the
         // last attempt of the call.
         let mut uncertain: Option<(String, u32)> = None;
+        let deadline = self.deadline(started);
+        let total_timeout = config.retry.total_timeout.unwrap_or_default();
         let result = loop {
             // Calls in progress finish their retries after `close()`; new calls are refused.
             if attempts == 0 && !safety.lookup && self.is_closed() {
                 break Err(Error::Shutdown);
             }
+            // The time left before the deadline caps the attempt's timeout. None is left only
+            // before a managed batch's later requests: they are not sent.
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            if left == Some(Duration::ZERO) {
+                break Err(Error::Transport {
+                    operation: operation.as_str(),
+                    message: format!("not sent: total_timeout of {total_timeout} seconds passed"),
+                    retryable: true,
+                    sent: false,
+                });
+            }
+            let timeout = left.map_or(config.timeout(), |left| left.min(config.timeout()));
             attempts += 1;
-            let result = match tokio::time::timeout(config.timeout(), attempt()).await {
+            let result = match tokio::time::timeout(timeout, attempt()).await {
                 Ok(result) => result,
+                Err(_) if timeout < config.timeout() => Err(Error::Transport {
+                    operation: operation.as_str(),
+                    message: format!(
+                        "no response within the {:.3} seconds left of total_timeout ({total_timeout} seconds)",
+                        timeout.as_secs_f64()
+                    ),
+                    retryable: true,
+                    sent: true,
+                }),
                 Err(_) => Err(Error::Transport {
                     operation: operation.as_str(),
                     message: format!("no response within {} seconds (timeout)", config.timeout),
@@ -798,10 +849,31 @@ impl Client {
                     .field("operation", operation.as_str())
                     .field("table", table)
                     .field("attempts", attempts)
+                    .field("reason", "max_attempts")
                 });
                 break Err(error);
             }
             let delay = backoff(&config.retry, attempts);
+            // No retry that would start past the deadline: the call ends with this attempt's error.
+            if let Some(deadline) = deadline
+                && Instant::now().checked_add(delay).is_none_or(|start| start >= deadline)
+            {
+                self.emit(EventKind::RequestGaveUp, || {
+                    Event::new(
+                        EventKind::RequestGaveUp,
+                        format!(
+                            "{} failed after {attempts} attempts, the next would start past total_timeout \
+                             ({total_timeout} seconds): {error}",
+                            operation.as_str()
+                        ),
+                    )
+                    .field("operation", operation.as_str())
+                    .field("table", table)
+                    .field("attempts", attempts)
+                    .field("reason", "total_timeout")
+                });
+                break Err(error);
+            }
             self.emit(EventKind::RequestRetry, || {
                 Event::new(EventKind::RequestRetry, format!("retrying {} after: {error}", operation.as_str()))
                     .field("operation", operation.as_str())
@@ -1617,6 +1689,7 @@ impl Client {
         let sent = self
             .run_chunks(
                 "BatchWriteItem",
+                self.deadline(started),
                 chunks,
                 move |client, chunk| async move { client.write_chunk(chunk, return_consumed_capacity).await },
                 |(done, chunk_stats): ChunkOutcome<Vec<(String, WriteRequest)>>| {
@@ -1655,6 +1728,7 @@ impl Client {
     async fn run_chunks<C, T, F, Fut>(
         &self,
         operation: &'static str,
+        deadline: Option<Instant>,
         chunks: Vec<C>,
         send: F,
         mut merge: impl FnMut(ChunkOutcome<T>) -> bool,
@@ -1668,7 +1742,7 @@ impl Client {
         let mut pending = chunks.into_iter();
         if self.sequential_chunks(pending.len()) {
             for chunk in pending.by_ref() {
-                if merge(send(self.clone(), chunk).await) {
+                if merge(BATCH_DEADLINE.scope(deadline, send(self.clone(), chunk)).await) {
                     break;
                 }
             }
@@ -1683,7 +1757,7 @@ impl Client {
                 && tasks.len() < concurrency
                 && let Some(chunk) = pending.next()
             {
-                tasks.spawn(send(self.clone(), chunk));
+                tasks.spawn(BATCH_DEADLINE.scope(deadline, send(self.clone(), chunk)));
             }
             let Some(joined) = tasks.join_next().await else { break };
             match joined {
@@ -1703,6 +1777,16 @@ impl Client {
             Some(error) => Err(error),
             None => Ok(pending.collect()),
         }
+    }
+
+    /// Whether a wait of `delay` from now would end past the deadline of the call (or managed
+    /// batch) this task runs.
+    fn past_deadline(&self, delay: Duration) -> bool {
+        BATCH_DEADLINE
+            .try_with(|deadline| *deadline)
+            .ok()
+            .flatten()
+            .is_some_and(|deadline| Instant::now().checked_add(delay).is_none_or(|end| end >= deadline))
     }
 
     /// Whether a managed batch sends a chunk again in its next round after its request failed
@@ -1728,7 +1812,10 @@ impl Client {
         let mut consumed = Vec::new();
         let mut error = None;
         let rounds = self.inner.config.batch_max_rounds;
+        let mut late = false;
+        let mut done = 0;
         for round in 1..=rounds {
+            done = round;
             let mut request_items: BTreeMap<String, Vec<WriteRequest>> = BTreeMap::new();
             for (table, request) in chunk.drain(..) {
                 request_items.entry(table).or_default().push(request);
@@ -1760,6 +1847,11 @@ impl Client {
             if round == rounds {
                 break;
             }
+            let delay = backoff_at_least(&self.inner.config.retry, round, Duration::from_millis(10));
+            if self.past_deadline(delay) {
+                late = true;
+                break;
+            }
             let count = chunk.len();
             let failed = error.is_some();
             self.emit(EventKind::BatchUnprocessed, || {
@@ -1773,13 +1865,14 @@ impl Client {
                     .field("count", count)
                     .field("round", round)
             });
-            tokio::time::sleep(backoff_at_least(&self.inner.config.retry, round, Duration::from_millis(10))).await;
+            tokio::time::sleep(delay).await;
         }
         let count = chunk.len();
         self.emit(EventKind::BatchIncomplete, || {
-            Event::new(EventKind::BatchIncomplete, format!("{count} writes still unprocessed after {rounds} rounds"))
+            Event::new(EventKind::BatchIncomplete, incomplete(count, "writes", done, late))
                 .field("operation", "BatchWriteItem")
                 .field("count", count)
+                .field("reason", if late { "total_timeout" } else { "batch_max_rounds" })
         });
         (ChunkDone { left: chunk, consumed, error }, stats)
     }
@@ -1809,6 +1902,7 @@ impl Client {
         let sent = self
             .run_chunks(
                 "BatchGetItem",
+                self.deadline(started),
                 chunks,
                 move |client, chunk| async move { client.get_chunk(chunk, return_consumed_capacity).await },
                 |(done, chunk_stats): ChunkOutcome<GotChunk>| {
@@ -1854,6 +1948,7 @@ impl Client {
         let mut error;
         let rounds = self.inner.config.batch_max_rounds;
         let mut round = 1;
+        let mut late = false;
         loop {
             let input = BatchGetItemInput { request_items: std::mem::take(&mut chunk), return_consumed_capacity };
             let call = self.send_batch_get(&input).await;
@@ -1892,6 +1987,11 @@ impl Client {
             if round == rounds {
                 break;
             }
+            let delay = backoff_at_least(&self.inner.config.retry, round, Duration::from_millis(10));
+            if self.past_deadline(delay) {
+                late = true;
+                break;
+            }
             let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();
             let failed = error.is_some();
             self.emit(EventKind::BatchUnprocessed, || {
@@ -1905,14 +2005,15 @@ impl Client {
                     .field("count", count)
                     .field("round", round)
             });
-            tokio::time::sleep(backoff_at_least(&self.inner.config.retry, round, Duration::from_millis(10))).await;
+            tokio::time::sleep(delay).await;
             round += 1;
         }
         let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();
         self.emit(EventKind::BatchIncomplete, || {
-            Event::new(EventKind::BatchIncomplete, format!("{count} keys still unprocessed after {rounds} rounds"))
+            Event::new(EventKind::BatchIncomplete, incomplete(count, "keys", round, late))
                 .field("operation", "BatchGetItem")
                 .field("count", count)
+                .field("reason", if late { "total_timeout" } else { "batch_max_rounds" })
         });
         (ChunkDone { left: (items, chunk), consumed, error }, stats)
     }

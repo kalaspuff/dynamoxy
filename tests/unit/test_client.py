@@ -39,6 +39,9 @@ def test_invalid_options_fail_early(options: dict[str, Any], message: str) -> No
         ({"max_attempts": 0}, "max_attempts"),
         ({"base_delay": -1}, "base_delay"),
         ({"base_delay": 2, "max_delay": 1}, "max_delay"),
+        ({"total_timeout": 0}, "total_timeout must be a positive number of seconds"),
+        ({"total_timeout": -1}, "total_timeout must be a positive number of seconds"),
+        ({"total_timeout": float("inf")}, "total_timeout must be a finite number of seconds"),
     ],
 )
 def test_invalid_retry_policies(options: dict[str, Any], message: str) -> None:
@@ -73,6 +76,9 @@ def test_retry_policies_validate_counts_and_convert_durations() -> None:
     assert (policy.base_delay, policy.max_delay) == (0.01, 2.0)
     assert policy.to_core()["base_delay"] == 0.01
     assert dynamoxy.RetryPolicy(base_delay=timedelta(milliseconds=10)).max_delay == 5.0
+    assert dynamoxy.RetryPolicy().to_core()["total_timeout"] is None
+    policy = dynamoxy.RetryPolicy(total_timeout=timedelta(seconds=2))
+    assert (policy.total_timeout, policy.to_core()["total_timeout"]) == (2.0, 2.0)
     with pytest.raises(ValueError, match="max_delay"):
         dynamoxy.RetryPolicy(base_delay=timedelta(seconds=10), max_delay=timedelta(seconds=1))
 

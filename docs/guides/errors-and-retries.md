@@ -98,7 +98,8 @@ The core retries retryable failures with exponential backoff and full jitter:
 - timeouts and connection failures (unless `RetryPolicy(retry_timeouts=False)`).
 
 Conditional failures, validation errors and access errors are never retried. Each retry emits
-`request.retry` (and `request.throttled`); exhaustion emits `request.gave_up`.
+`request.retry` (and `request.throttled`); a call that gives up emits `request.gave_up`, whose
+`reason` says why: `max_attempts`, or `total_timeout` (see [Timeouts](#timeouts)).
 
 <!-- example: setup
 assert (await register("u1", "ada@example.com", "Ada")).status == 201
@@ -117,9 +118,24 @@ The delay before retry *r* (the first retry is 1) is random between 0 and
 ## Timeouts
 
 `timeout` limits each attempt (default 10 s), `connect_timeout` the connection (default 3.1 s).
-The total time of a call is at most about `max_attempts * timeout` plus delays. For an overall
-deadline, wrap the call: `async with asyncio.timeout(2): ...`. Cancelling a call cancels its
-remaining attempts; a write already sent may still be applied by DynamoDB.
+Without a limit of its own, a call's total time is at most about `max_attempts * timeout` plus
+delays (about 40 s by default). `RetryPolicy(total_timeout=...)` bounds it: no retry starts when
+its delay would end past the limit, and the last attempt's timeout is cut to the time that is
+left. The call then ends as when its attempts run out: it raises the last attempt's error, or
+`WriteOutcomeUnknownError` for a write that may have been applied (and a model write settles
+that by its write id, in reads of their own), and `request.gave_up` says why
+(`reason="total_timeout"`). A managed batch is one call: its rounds stop at the limit, and what
+is left is reported unprocessed (`batch.incomplete`).
+
+```python
+dynamoxy.Client(timeout=1, retry=dynamoxy.RetryPolicy(total_timeout=2.5))  # an API with a 3 s budget
+```
+
+Prefer it to `asyncio.timeout()` around a call. Cancelling a call cancels its remaining attempts
+at once, but a write already sent may still be applied by DynamoDB, and the caller only gets
+`TimeoutError` (or `asyncio.CancelledError`): no `WriteOutcomeUnknownError`, no settlement by write id,
+no `request.gave_up`, and no failed call in `dynamoxy.collect()`, metrics or spans. Keep
+`asyncio.timeout()` for a deadline around several calls, with a `total_timeout` within it.
 
 ## Writes with unknown outcome
 
