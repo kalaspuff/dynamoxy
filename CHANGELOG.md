@@ -63,6 +63,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   their digits out: a 14-character request value such as `"1e999999999999"` in a unique field or a
   key template took gigabytes of memory, and `int(Decimal("1e1000000"))` half a minute of the
   event loop, before the core refused the number.
+- DynamoDB's messages that quote values (a `between()` whose lower bound is greater than its
+  upper one names both, `AttributeValue: {S:...}`) leave the values out on both backends, also in
+  transactions' cancellation reasons: such messages reach `str()` of the error, logs and span
+  statuses, and the bounds of a range often come from a request.
+- `Client(endpoint_url=...)` refuses a URL with credentials in it (`user:password@`), which the
+  connect event would have logged.
 - A failed `tx.check()`, and a failed `condition=` of a dict-level transaction operation
   (`tx.put_item()`, ...), give the cancellation reason a `ConditionalCheckFailedError` (with
   `.item`, `None` when no item has the key, and `.key`) in `reason.error` and `error.errors`, as
