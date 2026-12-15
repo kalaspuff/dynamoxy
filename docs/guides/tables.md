@@ -115,7 +115,11 @@ only); a backfill can take minutes, and the waiter raises `TransportError` after
 ```python
 await table.enable_time_to_live("expires_at")   # no-op when already enabled on it
 ttl = await table.time_to_live()                 # TimeToLive(status, attribute)
-await table.disable_time_to_live()
+```
+
+<!-- example: no-run: DynamoDB allows one TTL change of a table an hour, and the block above made one -->
+```python
+await table.disable_time_to_live()               # an hour after the last change at the earliest
 ```
 
 DynamoDB allows one change of a table's Time to Live an hour: a second `enable_time_to_live()` or
