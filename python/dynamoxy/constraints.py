@@ -321,9 +321,13 @@ def audit(schema: ModelSchema, scanned: Iterable[dict[str, Any]]) -> UniqueRepor
             attribute = spec.attribute if spec is not None else pk[len(prefix) :].partition("#")[0]
         assert isinstance(attribute, str)
         owner_item = items.get(stored_identity(owner)) if owner is not None else None
-        owner_state = {"owner_found": owner_item is not None, "owner_value": (owner_item or {}).get(attribute)}
+        owner_found, owner_value = owner_item is not None, (owner_item or {}).get(attribute)
         if spec is None:
-            orphaned.append(OrphanedGuard(key, attribute, None, "not unique", owner, **owner_state))
+            orphaned.append(
+                OrphanedGuard(
+                    key, attribute, None, "not unique", owner, owner_found=owner_found, owner_value=owner_value
+                )
+            )
             continue
         if guard_identity in claimed:
             holder = claimed[guard_identity]
@@ -339,7 +343,19 @@ def audit(schema: ModelSchema, scanned: Iterable[dict[str, Any]]) -> UniqueRepor
             reason = "owner missing"
         else:
             reason = "owner changed"
-        orphaned.append(OrphanedGuard(key, attribute, spec.name, reason, owner, holder, stored, **owner_state))
+        orphaned.append(
+            OrphanedGuard(
+                key,
+                attribute,
+                spec.name,
+                reason,
+                owner,
+                holder,
+                stored,
+                owner_found=owner_found,
+                owner_value=owner_value,
+            )
+        )
     return UniqueReport(
         model=schema.model,
         items=len(items),

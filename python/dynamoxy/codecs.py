@@ -401,7 +401,7 @@ class DateTimeCodec(Codec[datetime]):
         self.format: DateTimeFormat = _check_datetime_format(format, "DateTimeCodec format")
 
     @property
-    def dynamo_type(self) -> str:  # type: ignore[override]
+    def dynamo_type(self) -> str:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         """``S`` for ISO text, ``N`` for epoch formats."""
         return "N" if self.format in ("epoch", "epoch_ms") else "S"
 
@@ -548,7 +548,7 @@ class EnumCodec[E: enum.Enum](Codec[E]):
             self._dynamo_type = None
 
     @property
-    def dynamo_type(self) -> str | None:  # type: ignore[override]
+    def dynamo_type(self) -> str | None:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         """``S`` or ``N`` depending on the values."""
         return self._dynamo_type
 
@@ -625,7 +625,7 @@ class LiteralCodec(Codec[Any]):
             self._dynamo_type = None
 
     @property
-    def dynamo_type(self) -> str | None:  # type: ignore[override]
+    def dynamo_type(self) -> str | None:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         """``S`` or ``N`` depending on the values."""
         return self._dynamo_type
 
@@ -923,7 +923,7 @@ class OptionalCodec[T](Codec[T | None]):
         self.inner = inner
 
     @property
-    def dynamo_type(self) -> str | None:  # type: ignore[override]
+    def dynamo_type(self) -> str | None:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         """The inner codec's type."""
         return self.inner.dynamo_type
 
@@ -1019,7 +1019,7 @@ class SetCodec[T](Codec[set[T]]):
         self._elements = _element_decoding(inner)
 
     @property
-    def dynamo_type(self) -> str | None:  # type: ignore[override]
+    def dynamo_type(self) -> str | None:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         """``SS``, ``NS`` or ``BS`` depending on the elements."""
         return {"S": "SS", "N": "NS", "B": "BS"}[self.inner.key_type() or "S"]
 
@@ -1231,12 +1231,12 @@ class DocumentCodec(Codec[Any]):
 class RootModelCodec(Codec[Any]):
     """A pydantic ``RootModel`` as its root value (``class Tags(RootModel[list[str]])`` as ``L``)."""
 
-    def __init__(self, model: type, inner: Codec[Any]) -> None:
+    def __init__(self, model: type[Any], inner: Codec[Any]) -> None:
         self.model = model
         self.inner = inner
 
     @property
-    def dynamo_type(self) -> str | None:  # type: ignore[override]
+    def dynamo_type(self) -> str | None:  # type: ignore[override]  # ty: ignore[incompatible-property-override]
         """The type of the root value."""
         return self.inner.dynamo_type
 
@@ -1246,7 +1246,7 @@ class RootModelCodec(Codec[Any]):
         from dynamoxy._pydantic import _without_inputs
 
         try:
-            return self.model.model_validate(value)  # pyrefly: ignore[missing-attribute]
+            return self.model.model_validate(value)
         except PydanticValidationError as error:
             raise _without_inputs(error) from None
 

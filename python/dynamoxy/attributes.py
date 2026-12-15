@@ -305,6 +305,50 @@ def field(
         description: Documentation of the field.
         repr: Show the field in ``repr()``.
     """
+    return _field(
+        default=default,
+        default_factory=default_factory,
+        template=template,
+        init=init,
+        attribute_name=attribute_name,
+        codec=codec,
+        unique=unique,
+        min_length=min_length,
+        max_length=max_length,
+        pattern=pattern,
+        ge=ge,
+        gt=gt,
+        le=le,
+        lt=lt,
+        validators=validators,
+        immutable=immutable,
+        description=description,
+        repr=repr,
+    )
+
+
+def _field(
+    *,
+    default: Any = MISSING,
+    default_factory: Callable[[], Any] | Callable[[dict[str, Any]], Any] | None = None,
+    template: str | None = None,
+    init: bool = True,
+    attribute_name: str | None = None,
+    codec: Codec[Any] | None = None,
+    unique: bool = False,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    pattern: str | None = None,
+    ge: Any = None,
+    gt: Any = None,
+    le: Any = None,
+    lt: Any = None,
+    validators: tuple[Callable[[Any], Any], ...] = (),
+    immutable: bool = False,
+    description: str | None = None,
+    repr: bool = True,
+) -> Any:
+    """:func:`field` without its overloads, for the key specifiers that pass ``template`` and ``init``."""
     del init
     if template is not None and (default is not MISSING or default_factory is not None):
         raise TypeError("a templated field cannot have a default; its value comes from the template")
@@ -375,11 +419,11 @@ def partition_key(
         user_id: Attr[str] = partition_key()
         pk: Attr[str] = partition_key(template="USER#{user_id}")
     """
-    attribute = field(
+    attribute = _field(
         default=default,
         default_factory=default_factory,
-        template=template,  # pyrefly: ignore[unexpected-keyword]
-        init=init,  # pyrefly: ignore[unexpected-keyword]
+        template=template,
+        init=init,
         attribute_name=attribute_name,
         codec=codec,
         min_length=min_length,
@@ -435,11 +479,11 @@ def sort_key(
 
         sk: Attr[str] = sort_key(template="ORDER#{created_at}#{order_id}")
     """
-    attribute = field(
+    attribute = _field(
         default=default,
         default_factory=default_factory,
-        template=template,  # pyrefly: ignore[unexpected-keyword]
-        init=init,  # pyrefly: ignore[unexpected-keyword]
+        template=template,
+        init=init,
         attribute_name=attribute_name,
         codec=codec,
         min_length=min_length,

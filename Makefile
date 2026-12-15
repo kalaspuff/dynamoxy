@@ -23,8 +23,9 @@ fmt:  ## Format and auto-fix
 	uv run ruff format python tests examples scripts
 	uv run ruff check --fix python tests examples scripts
 
-typecheck:  ## Python type checking (pyrefly; the typing suite and examples with pyright and mypy too)
+typecheck:  ## Python type checking (pyrefly and ty; the typing suite and examples with pyright, mypy, pyrefly and ty)
 	uv run pyrefly check
+	uv run ty check python/dynamoxy
 	uv run python scripts/check_typing.py
 
 test:  ## Python tests (unit, integration on every backend, e2e), one worker per CPU

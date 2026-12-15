@@ -347,7 +347,7 @@ class _Reader[T]:
             reader._decode = self._decode_partial(requested)
             return reader
         reader = self._replace(projection=projected, decode_page=None, as_model=False)
-        reader._decode = _projection_decoder(self._model, requested)  # type: ignore[assignment]
+        reader._decode = _projection_decoder(self._model, requested)  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
         return reader
 
     def hydrate(self) -> Self:
@@ -925,7 +925,7 @@ class Query[T](_Reader[T]):
             ValueError: ``as_model=True`` with a path into an attribute (``Order.lines[0]``).
             TypeError: ``as_model=True`` on a read that is not of a model (``client.table(...)``).
         """
-        return self._with_projection(*paths, as_model=as_model)  # type: ignore[return-value]
+        return self._with_projection(*paths, as_model=as_model)  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
 
     def _params(
         self,
@@ -971,7 +971,7 @@ class Scan[T](_Reader[T]):
             ValueError: ``as_model=True`` with a path into an attribute.
             TypeError: ``as_model=True`` on a read that is not of a model.
         """
-        return self._with_projection(*paths, as_model=as_model)  # type: ignore[return-value]
+        return self._with_projection(*paths, as_model=as_model)  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
 
 
 def _projection_decoder(model: type | None, requested: frozenset[str]) -> Callable[[dict[str, Any]], dict[str, Any]]:
