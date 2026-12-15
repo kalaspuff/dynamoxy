@@ -240,6 +240,10 @@ class _WritePlan:
         if self.unique_values_changed(item):
             return True
         rendered_from = self.rendered_from
+        if rendered_from is not None and item is None and self.upsert:
+            # Another writer deleted the item the derived attributes were rendered from: the
+            # upsert planned again creates it.
+            return True
         return (
             rendered_from is not None
             and item is not None
