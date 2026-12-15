@@ -202,8 +202,9 @@ deletes expired items within days, and reads return them until then: filter on t
 count, such as an idempotency record.
 
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
-(equal, but its JSON differs). Quantize on read (a validator, or pydantic's `AfterValidator`)
-where the exponent matters, such as prices in an API.
+(equal, but its JSON differs). Where the exponent matters, such as prices in an API, quantize in
+a property or the API's response model; `field(validators=...)` runs on construction and
+assignment, not on reads (a `PydanticModel`'s `AfterValidator` does run on reads).
 
 Timestamp formats: `"iso"` (default, `2026-10-13T08:48:47.966937+00:00`), `"iso_z"`
 (`2026-10-13T08:48:47.966937Z`, the RFC 3339 style with a `Z` suffix), `"epoch"` and
@@ -1428,9 +1429,11 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   server errors, latency (`latency=0.5`), unprocessed batch items (`unprocessed=True`) and
   lost responses of applied writes (`lose_response=True`) and refused connections, which send
   nothing (`refuse_connection=True`). Faults belong to the store, so every client of it
-  (`client.store`) meets them; they are used in the order they were injected (a lost response,
-  then throttling with `times=` the retry attempts, makes a write's outcome stay unknown), and
-  `client.store.clear_faults()` drops the rest.
+  (`client.store`) meets them; they are used in the order they were injected, and
+  `client.store.clear_faults()` drops the rest. A lost response followed by throttling of every
+  retry (`times=3`) leaves a transaction's, a delete's or a dict-level write's outcome unknown
+  (`WriteOutcomeUnknownError`); model `create()`, `save()` and `update()` find their write id
+  and succeed instead.
 - Concurrent calls (`asyncio.gather`) interleave on the memory backend as they would on DynamoDB;
   `latency=` widens a race window.
 - `testing.purge_expired(client, at=...)` (synchronous; returns the number deleted): deletes

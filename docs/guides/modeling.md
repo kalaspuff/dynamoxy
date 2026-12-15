@@ -115,8 +115,10 @@ taking what the one before returned: a validator that normalizes (`str.strip`) r
 `pattern`, so check the format of the normalized value in the validator itself.
 
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
-and `Decimal("2.000")` as `Decimal("2")`, equal values but not the same text. Quantize them where
-the exponent matters (prices in an API's JSON), in a validator or a property.
+and `Decimal("2.000")` as `Decimal("2")`, equal values but not the same text. Where the exponent
+matters (prices in an API's JSON), quantize in a property or the API's response model: validators
+run on construction and assignment, not when an item is read (a `PydanticModel`'s pydantic
+validators, such as an `AfterValidator`, do run on reads).
 
 Defaults apply to new instances and to stored items without the attribute (written before the
 field existed), except where a missing attribute is how a value is stored: `X | None` fields read
