@@ -242,7 +242,8 @@ not refused (DynamoDB's answer to them was not measured).
   `DuplicateItemError`), and gives a duplicate `INSERT` in `ExecuteTransaction` the reason
   `ValidationError` where DynamoDB gives `DuplicateItem` (round 3).
 - **MiniStack 1.6** (since dynamoxy's tests moved to it) applies `Limit` to PartiQL pages but
-  returns no `LastEvaluatedKey` with them, and refuses some of what DynamoDB refuses and 1.5
+  returns no `LastEvaluatedKey` with them (and 1.6.2's `NextToken` counts the rows read, so rows
+  deleted between pages make it skip as many), and refuses some of what DynamoDB refuses and 1.5
   accepted: `DeleteTable` while a global index is being created, a second `UpdateTimeToLive`
   within an hour, and point-in-time restores to the latest restorable time, five minutes behind.
   The in-memory backend models those three with MiniStack's messages; round 4 of

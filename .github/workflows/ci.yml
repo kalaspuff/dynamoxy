@@ -19,7 +19,7 @@ env:
   # Build tools, pinned to the versions used locally (update together).
   MATURIN_VERSION: "1.15.0"
   ZIG_VERSION: "0.17.0"
-  MINISTACK_VERSION: "1.5.26"
+  MINISTACK_VERSION: "1.6.2"
   # The AWS SDK's TLS stack (aws-lc-rs) uses prebuilt assembly instead of needing NASM on Windows.
   AWS_LC_SYS_PREBUILT_NASM: "1"
 
