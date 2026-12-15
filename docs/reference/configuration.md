@@ -27,6 +27,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `logging` | `None` | `LoggingConfig`; default: every event to the `dynamoxy.*` loggers at its default level |
 | `event_buffer` | `10000` | Core events buffered for hooks before new ones are dropped (`events.dropped`) |
 | `store` | `None` | A `MemoryStore`: use the in-memory DynamoDB instead of AWS (see `dynamoxy.testing`) |
+| `cursor_secret` | `None` | Seal `page.cursor` (encrypted with AES-256-GCM-SIV, bound to the query's table, index and partition; `after()` refuses other cursors): a random secret of at least 32 bytes, or a list whose first item seals and all open ([ADR 0031](../adr/0031-sealed-cursors.md)) |
 
 ## `RetryPolicy(...)`
 
