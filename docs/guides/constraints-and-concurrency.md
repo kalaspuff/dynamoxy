@@ -25,7 +25,10 @@ by the value (`pk = "_unique#User#email#ada@example.com"`; `sk = "_unique"` when
 sort key). Reads of the model never return guard items: scans leave them out, reads by key find
 no item at a guard's key (`get()` returns `None`, `exists()` `False`), and a query of a guard's
 partition reads nothing, so no read tells whether a value is taken
-([ADR 0027](../adr/0027-reads-by-key-find-the-models-own-items.md)). The guard's key holds the
+([ADR 0027](../adr/0027-reads-by-key-find-the-models-own-items.md)), and every model write
+refuses a partition key value that starts with `_unique#` with `ValidationError`, before any
+request, so a key value from a request cannot address a guard
+([ADR 0032](../adr/0032-writes-refuse-keys-of-guard-items.md)). The guard's key holds the
 value as it is, so exports, backups and streams of the table carry it: keep secrets out of
 unique fields. A write that sets or changes
 a unique value is a transaction:
