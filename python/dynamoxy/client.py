@@ -16,6 +16,7 @@ from dynamoxy._utils import LoopLocal, count, seconds
 from dynamoxy.errors import DynamoxyError, ResourceInUseError, UnprocessedItemsError, unprocessed_items_error
 from dynamoxy.events import EventDispatcher, EventHook, EventKind, LoggingConfig
 from dynamoxy.middleware import HookContext, HookRegistry, Middleware, Request, Response
+from dynamoxy.query import cursor_keys
 from dynamoxy.results import CallStats, ConsumedCapacity, MetricsSnapshot, OperationRecord, capacity_split
 from dynamoxy.telemetry import Collector, Telemetry, TelemetryRecorder, active_collectors, collect
 
@@ -237,6 +238,13 @@ class Client:
         logging: How events are logged (default: every event to ``dynamoxy.*`` loggers).
         event_buffer: Core events buffered for hooks before new ones are dropped.
         store: Use this in-memory DynamoDB instead of AWS (see ``dynamoxy.testing``).
+        cursor_secret: Seal the cursors of pages (``page.cursor``): encrypted and authenticated
+            (AES-256-GCM-SIV under a key derived from the secret), bound to the query's table,
+            index and partition, so that clients can neither read the key values in them nor
+            forge or reuse them for another query; ``query.after()`` then refuses any other
+            cursor with ``InvalidCursorError``. A random secret of at least 32 bytes
+            (``secrets.token_urlsafe(32)``), or several: the first seals, all open (rotation).
+            Default: unsealed cursors, base64url JSON of the key.
     """
 
     def __init__(
@@ -259,6 +267,7 @@ class Client:
         logging: LoggingConfig | None = None,
         event_buffer: int = 10_000,
         store: MemoryStore | None = None,
+        cursor_secret: str | bytes | Sequence[str | bytes] | None = None,
     ) -> None:
         if endpoint_url is not None and not endpoint_url.startswith(("http://", "https://")):
             raise ValueError(f"endpoint_url must start with http:// or https://, got {endpoint_url!r}")
@@ -288,6 +297,8 @@ class Client:
         self.telemetry = telemetry
         self.event_buffer = event_buffer
         self.store = store
+        # Derived keys only: the secret itself is not kept (and no repr shows the keys).
+        self._cursor_keys = cursor_keys(cursor_secret) if cursor_secret is not None else ()
         self.events = EventDispatcher(logging)
         self.events.on_change(self._update_event_filter)
         self.hooks = HookRegistry()

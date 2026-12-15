@@ -21,12 +21,15 @@ import asyncio
 import base64
 import contextlib
 import copy
+import hashlib
+import hmac
 import json
 import re
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
 
 from dynamoxy import _core
-from dynamoxy._utils import stored_identity
+from dynamoxy._utils import number_text, stored_identity
 from dynamoxy.errors import DynamoxyError, FieldError, InvalidCursorError
 from dynamoxy.expressions import (
     And,
@@ -48,19 +51,93 @@ if TYPE_CHECKING:
 
     from dynamoxy.client import Client
 
-__all__ = ["Query", "Scan", "decode_cursor", "encode_cursor"]
+__all__ = ["Query", "Scan", "cursor_keys", "decode_cursor", "encode_cursor"]
 
 
 def encode_cursor(key: dict[str, Any] | None) -> str | None:
-    """An opaque, URL-safe cursor for a ``LastEvaluatedKey`` (``None`` stays ``None``).
+    """An unsealed, URL-safe cursor for a ``LastEvaluatedKey`` (``None`` stays ``None``).
 
-    Cursors are not signed: do not use them for authorization decisions.
+    It is base64url JSON of the key: anyone can read and change it. Queries of a client with a
+    ``cursor_secret`` seal their cursors instead (see :func:`cursor_keys`).
     """
     if key is None:
         return None
+    return _b64encode(_key_json(key))
+
+
+def _key_json(key: dict[str, Any]) -> bytes:
     wire = _core.to_wire(key, base64_binary=True)
-    text = json.dumps(wire, separators=(",", ":"), sort_keys=True)
-    return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+    return json.dumps(wire, separators=(",", ":"), sort_keys=True).encode()
+
+
+def _b64encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+#: The shortest cursor secret, in bytes (UTF-8 for text): 256 bits, if the secret is random.
+MIN_CURSOR_SECRET_BYTES = 32
+
+#: HKDF's ``info`` of the key that seals cursors: other uses of the same secret get other keys.
+_CURSOR_KEY_INFO = b"dynamoxy cursor key v1"
+
+
+def cursor_keys(secret: str | bytes | Sequence[str | bytes]) -> tuple[bytes, ...]:
+    """The keys that seal and open cursors, derived from ``Client(cursor_secret=...)``.
+
+    Each secret gives a 32-byte key with HKDF-SHA256. The first key seals new cursors; every key
+    opens them, so that a new secret can come first while cursors sealed with the old one, which
+    clients still hold, keep working until it is removed.
+
+    Raises:
+        TypeError: A secret is not ``str`` or ``bytes``.
+        ValueError: No secret, or one shorter than 32 bytes.
+    """
+    secrets = [secret] if isinstance(secret, (str, bytes)) else list(secret)
+    if not secrets:
+        raise ValueError("cursor_secret needs at least one secret")
+    keys: list[bytes] = []
+    for position, item in enumerate(secrets):
+        if not isinstance(item, (str, bytes)):
+            raise TypeError(f"cursor_secret takes str or bytes secrets, got {type(item).__name__} at {position}")
+        material = item.encode() if isinstance(item, str) else item
+        if len(material) < MIN_CURSOR_SECRET_BYTES:
+            # The length only: the secret stays out of messages.
+            raise ValueError(
+                f"cursor_secret {position} has {len(material)} bytes; use a random secret of at least "
+                f"{MIN_CURSOR_SECRET_BYTES} bytes, such as secrets.token_urlsafe(32)"
+            )
+        keys.append(_hkdf_sha256(material, _CURSOR_KEY_INFO))
+    return tuple(keys)
+
+
+def _hkdf_sha256(material: bytes, info: bytes) -> bytes:
+    """32 bytes of HKDF-SHA256 (RFC 5869) without a salt: extract, then one block of expand."""
+    prk = hmac.new(b"\0" * 32, material, hashlib.sha256).digest()
+    return hmac.new(prk, info + b"\x01", hashlib.sha256).digest()
+
+
+def _context_part(data: bytes) -> bytes:
+    return len(data).to_bytes(4, "big") + data
+
+
+def _seal_cursor(keys: tuple[bytes, ...], key: dict[str, Any] | None, context: bytes) -> str | None:
+    """A sealed cursor of ``key``: encrypted and authenticated, bound to ``context``."""
+    if key is None:
+        return None
+    return _b64encode(_core.seal(keys[0], context, _key_json(key)))
+
+
+def _open_cursor(keys: tuple[bytes, ...], cursor: str, context: bytes) -> dict[str, Any]:
+    """The key of a cursor :func:`_seal_cursor` sealed with one of ``keys`` for ``context``."""
+    sealed = _cursor_bytes(cursor)
+    for key in keys:
+        text = _core.unseal(key, context, sealed)
+        if text is not None:
+            return _key_of(text)
+    raise _cursor_error(
+        "it is not a cursor this query returned (cursors are sealed with the client's cursor_secret, "
+        "and continue only the query, table, index and partition whose page returned them)"
+    )
 
 
 #: The longest cursor decoded: a key of a table and an index holds at most four attributes, of
@@ -80,14 +157,28 @@ def decode_cursor(cursor: str) -> dict[str, Any]:
         InvalidCursorError: The cursor is not one dynamoxy produced (a cursor is input from a
             client, like a key value), or longer than any cursor of a key.
     """
+    return _key_of(_cursor_bytes(cursor))
+
+
+def _cursor_bytes(cursor: str) -> bytes:
+    """The bytes of a cursor's base64url text, refusing text no cursor has before decoding."""
+    if not isinstance(cursor, str):
+        raise _cursor_error(f"a cursor is a str, got {type(cursor).__name__}")
     if len(cursor) > MAX_CURSOR_LENGTH:
         raise _cursor_error(f"longer than {MAX_CURSOR_LENGTH} characters, which no key needs")
     if _CURSOR_TEXT.fullmatch(cursor) is None:
         raise _cursor_error("not URL-safe base64")
+    unpadded = cursor.rstrip("=")
     try:
-        unpadded = cursor.rstrip("=")
-        padded = unpadded + "=" * (-len(unpadded) % 4)
-        wire = json.loads(base64.urlsafe_b64decode(padded.encode()))
+        return base64.urlsafe_b64decode((unpadded + "=" * (-len(unpadded) % 4)).encode())
+    except ValueError as error:
+        raise _cursor_error(str(error)) from None
+
+
+def _key_of(text: bytes) -> dict[str, Any]:
+    """The key in a cursor's JSON."""
+    try:
+        wire = json.loads(text)
     except RecursionError:  # JSON nested too deeply for the parser: no cursor dynamoxy encoded
         raise _cursor_error("it does not hold a key that dynamoxy encoded") from None
     except ValueError as error:
@@ -99,6 +190,17 @@ def decode_cursor(cursor: str) -> dict[str, Any]:
     except (ValueError, TypeError, DynamoxyError):
         # Not the detail: a cursor holds key values, which stay out of messages.
         raise _cursor_error("it does not hold a key that dynamoxy encoded") from None
+
+
+def _identity_bytes(value: Any) -> bytes:
+    """A key value as DynamoDB compares it, as bytes (``5`` and ``5.0`` give the same)."""
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        return b"N" + number_text(value).encode()
+    if isinstance(value, str):
+        return b"S" + value.encode()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return b"B" + bytes(value)
+    return b"?" + json.dumps(_core.value_to_wire(value, base64_binary=True), sort_keys=True).encode()
 
 
 def _cursor_error(problem: str) -> InvalidCursorError:
@@ -217,6 +319,7 @@ class _Reader[T]:
         self._check_consistent(consistent)
         self._consistent = consistent
         self._start: dict[str, Any] | None = None
+        self._start_from_cursor = False  # the start key came from a cursor: client input
         self._segment: tuple[int, int] | None = None
         self._segments: int | None = None
         self._hydrator = hydrate
@@ -387,7 +490,11 @@ class _Reader[T]:
                 another partition (checked before any request: the partition comes from the query,
                 never from the cursor).
         """
-        start = decode_cursor(cursor) if isinstance(cursor, str) else cursor
+        keys = self._client._cursor_keys
+        if isinstance(cursor, str):
+            start = _open_cursor(keys, cursor, self._cursor_context()) if keys else decode_cursor(cursor)
+        else:
+            start = cursor
         if start is not None and any(
             name not in start or stored_identity(start[name]) != stored_identity(value)
             for name, value in _equalities(self._key_condition)
@@ -396,7 +503,41 @@ class _Reader[T]:
                 "it continues a query of another partition (or of another table or index); "
                 "give a cursor only to the query whose page returned it"
             )
-        return self._replace(start=start)
+        return self._replace(start=start, start_from_cursor=isinstance(cursor, str))
+
+    def _cursor_context(self) -> bytes:
+        """What a sealed cursor of this read is bound to.
+
+        The operation, the table (its name in DynamoDB), the index and the equalities of the key
+        condition (the partition key, and a sort key value), which no builder changes.
+        """
+        parts = [b"dynamoxy cursor v1", self._operation.encode(), self._table.encode(), (self._index or "").encode()]
+        for name, value in sorted(_equalities(self._key_condition), key=lambda pair: pair[0]):
+            parts.append(name.encode())
+            parts.append(_identity_bytes(value))
+        return b"".join(_context_part(part) for part in parts)
+
+    def _encode_cursor(self, key: dict[str, Any] | None) -> str | None:
+        """The cursor of a page: sealed when the client has a ``cursor_secret``."""
+        keys = self._client._cursor_keys
+        return _seal_cursor(keys, key, self._cursor_context()) if keys else encode_cursor(key)
+
+    async def _first_start(self) -> dict[str, Any] | None:
+        """The start key of the first request, checked when it came from a cursor.
+
+        A cursor's key holds the key attributes of what this reads and no others: checked before
+        the request (DynamoDB refuses others too, with a service error).
+        """
+        start = self._start
+        if start is None or not self._start_from_cursor:
+            return start
+        names = await self._resolve_key_names()
+        if names is not None and set(start) != set(names):
+            raise _cursor_error(
+                "it does not hold the key attributes of what this query reads; "
+                "give a cursor only to the query whose page returned it"
+            )
+        return start
 
     def _with_projection(self, *paths: Path[Any] | str, as_model: bool = False) -> _Reader[Any]:
         if not paths:
@@ -576,7 +717,7 @@ class _Reader[T]:
         capacity = output["consumed_capacity"]
         return Page(
             items=self._decoded(items),
-            cursor=encode_cursor(last),
+            cursor=self._encode_cursor(last),
             count=output["count"],
             scanned_count=output["scanned_count"],
             consumed_capacity=ConsumedCapacity.from_core(capacity) if capacity else None,
@@ -632,7 +773,7 @@ class _Reader[T]:
             raise TypeError("page() reads one segment: use .segment(index, total) instead of .segments(n)")
         limit = self._limit
         request = self._page_size if limit is None else min(self._page_size or limit, limit)
-        return await self._fetch(self._start, request)
+        return await self._fetch(await self._first_start(), request)
 
     async def pages(self) -> AsyncGenerator[Page[T]]:
         """Every page, in order (stops early when ``limit`` items were returned).
@@ -642,7 +783,7 @@ class _Reader[T]:
         if self._segments is not None:
             raise TypeError("pages() reads one segment: use .segment(index, total) instead of .segments(n)")
         remaining = self._limit
-        start = self._start
+        start = await self._first_start()
         growth = 1
         ahead = _ReadAhead(self, start, remaining, self._prefetch) if self._prefetch else None
         try:
@@ -825,7 +966,7 @@ class _Reader[T]:
             else ()
         )
         total = 0
-        start = self._start
+        start = await self._first_start()
         while True:
             builder = ExpressionBuilder()
             params = self._params(builder, start, self._page_size)

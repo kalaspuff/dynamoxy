@@ -13,7 +13,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import dynamoxy
-from dynamoxy.query import decode_cursor, encode_cursor
+from dynamoxy.query import _hkdf_sha256, _open_cursor, _seal_cursor, cursor_keys, decode_cursor, encode_cursor
 
 key_values = st.one_of(
     st.text(max_size=20),
@@ -105,3 +105,29 @@ def test_cursors_longer_than_any_key_are_refused_before_decoding() -> None:
     assert decode_cursor(widest) == emoji
     with pytest.raises(dynamoxy.InvalidCursorError, match="longer than"):
         decode_cursor("A" * 70_000)
+
+
+def test_cursor_keys_are_hkdf_sha256_of_the_secrets() -> None:
+    # RFC 5869, test case 3 (no salt, no info): the first 32 bytes of its output.
+    expected = "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d"
+    assert _hkdf_sha256(b"\x0b" * 22, b"").hex() == expected
+    first, second = cursor_keys(["a" * 32, b"b" * 40])
+    assert first == _hkdf_sha256(b"a" * 32, b"dynamoxy cursor key v1")
+    assert second == _hkdf_sha256(b"b" * 40, b"dynamoxy cursor key v1")
+    assert cursor_keys("a" * 32) == (first,)
+    # The length of UTF-8: 16 characters of two bytes each are enough.
+    assert len(cursor_keys("é" * 16)[0]) == 32
+
+
+def test_sealed_cursors_open_only_with_their_key_and_context() -> None:
+    keys = cursor_keys("k" * 32)
+    cursor = _seal_cursor(keys, {"pk": "ada@example.com", "sk": 5}, b"context")
+    assert cursor is not None
+    assert _seal_cursor(keys, None, b"context") is None
+    assert _open_cursor(keys, cursor, b"context") == {"pk": "ada@example.com", "sk": 5}
+    assert _open_cursor((*cursor_keys("x" * 32), *keys), cursor, b"context")["sk"] == 5
+    for other_keys, context in [(cursor_keys("x" * 32), b"context"), (keys, b"other")]:
+        with pytest.raises(dynamoxy.InvalidCursorError, match="not a cursor this query returned"):
+            _open_cursor(other_keys, cursor, context)
+    with pytest.raises(dynamoxy.InvalidCursorError, match="longer than"):
+        _open_cursor(keys, "A" * 70_000, b"context")
