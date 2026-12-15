@@ -280,6 +280,12 @@ class Client:
         store: MemoryStore | None = None,
         cursor_secret: str | bytes | Sequence[str | bytes] | None = None,
     ) -> None:
+        if endpoint_url is not None and "@" in endpoint_url.split("://", 1)[-1].split("/", 1)[0]:
+            # Not the URL: it would show the credentials in the message, as the connect event would.
+            raise ValueError(
+                "endpoint_url must not hold credentials (user:password@): DynamoDB requests are signed with the "
+                "client's AWS credentials, and the URL is logged"
+            )
         if endpoint_url is not None and not endpoint_url.startswith(("http://", "https://")):
             raise ValueError(f"endpoint_url must start with http:// or https://, got {endpoint_url!r}")
         if consumed_capacity not in ("NONE", "TOTAL", "INDEXES"):

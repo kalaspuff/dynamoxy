@@ -1,0 +1,660 @@
+"""Stateful property tests of unique, versioned models (issue #176; tests/invariants.py is the harness).
+
+Members have two unique fields (one optional), a version, timestamps, a counter and a set, as a
+native and as a pydantic model. The machines create, put, save, update and delete fresh, loaded,
+stale and partial instances (``project(..., as_model=True)``), through repositories and through
+instance methods under ``dynamoxy.use()``; update, upsert and delete by key (on condition);
+commit transactions of two or three such writes; and make the next write meet a race or a fault.
+After every step a raw scan of the table must hold what the reference model holds:
+
+* the items hold exactly the values the operations that succeeded wrote (the counter counts
+  every increment once, the set holds every element added and not deleted);
+* every unique value of every item has one guard item, which that item owns, and every guard
+  belongs to an item that holds its value;
+* every write changes the version, keeps ``created_at`` and moves ``updated_at`` on;
+* a write that raised changed nothing, and left its instances as they were;
+* an instance after a successful write equals a consistent read of its item.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Awaitable, Iterable
+from datetime import datetime
+from typing import Annotated, Any, ClassVar
+
+from hypothesis import strategies as st
+from hypothesis.stateful import Bundle, invariant, rule
+
+import dynamoxy
+from dynamoxy import Attr, Model, PydanticModel, field, partition_key
+from tests.invariants import (
+    FAULTS,
+    GONE,
+    PARTIAL,
+    STALE,
+    Fails,
+    Held,
+    InvariantMachine,
+    Ok,
+    Operation,
+    Outcome,
+    Versions,
+    as_dict,
+    is_partial,
+    loaded_item,
+    machine_settings,
+    with_value,
+)
+
+# ---- the models -----------------------------------------------------------------------------
+
+
+class Member(Model, table="invariants-members"):
+    """A versioned model with two unique fields (one optional), timestamps, a counter and a set."""
+
+    member_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    handle: Attr[str | None] = field(default=None, unique=True)
+    name: Attr[str] = field(default="")
+    visits: Attr[int] = field(default=0)
+    tags: Attr[set[str]] = field(default_factory=set)
+    created_at: Attr[datetime] = dynamoxy.created_at()
+    updated_at: Attr[datetime] = dynamoxy.updated_at()
+    version: Attr[str] = dynamoxy.version()
+
+
+class PydanticMember(PydanticModel, table="invariants-pydantic-members"):
+    """The same, as a pydantic model."""
+
+    member_id: Annotated[str, dynamoxy.PartitionKey()]
+    email: Annotated[str, dynamoxy.Unique()]
+    handle: Annotated[str | None, dynamoxy.Unique()] = None
+    name: str = ""
+    visits: int = 0
+    tags: set[str] = set()  # noqa: RUF012 - pydantic copies defaults
+    created_at: Annotated[datetime | None, dynamoxy.CreatedAt()] = None
+    updated_at: Annotated[datetime | None, dynamoxy.UpdatedAt()] = None
+    version: Annotated[str | None, dynamoxy.Version()] = None
+
+
+IDS = ("m1", "m2", "m3", "m4")
+EMAILS = ("a@x", "b@x", "c@x")
+HANDLES = (None, "h1", "h2")
+NAMES = ("", "ann", "bo")
+TAGS = ("t1", "t2", "t3")
+
+
+@dataclasses.dataclass(frozen=True)
+class Values:
+    """What a member item stores, as the reference model knows it."""
+
+    email: str
+    handle: str | None = None
+    name: str = ""
+    visits: int = 0
+    tags: frozenset[str] = frozenset()
+
+    def guards(self) -> set[str]:
+        """The guard keys of the unique values (without the model's name)."""
+        return {f"email#{self.email}", *([f"handle#{self.handle}"] if self.handle is not None else [])}
+
+
+type Reference = dict[str, Values]
+
+
+def values_of(member: Any) -> Values | None:
+    """The values of an instance (``None`` for a partial one, which does not hold them all)."""
+    if is_partial(member):
+        return None
+    return Values(member.email, member.handle, member.name, member.visits, frozenset(member.tags))
+
+
+def stored_values(item: dict[str, Any]) -> Values:
+    tags = item.get("tags")
+    return Values(
+        email=item["email"],
+        handle=item.get("handle"),
+        name=item.get("name", ""),
+        visits=int(item.get("visits", 0)),
+        tags=frozenset(tags) if tags else frozenset(),
+    )
+
+
+def taken(reference: Reference, member_id: str, values: Values) -> bool:
+    """Whether another item holds a unique value of ``values``."""
+    mine = values.guards()
+    return any(mine & other.guards() for other_id, other in reference.items() if other_id != member_id)
+
+
+def with_values(reference: Reference, member_id: str, values: Values | None) -> Reference:
+    return with_value(reference, member_id, values)  # type: ignore[return-value]
+
+
+# ---- outcomes -------------------------------------------------------------------------------
+
+UNIQUE_TAKEN = Fails((dynamoxy.UniqueConstraintError,), "a unique value is taken")
+
+
+# ---- update actions -------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class Action:
+    """An update action, and what it does to the stored values."""
+
+    kind: str  # set_email, set_handle, remove_handle, set_name, increment, add_tags, delete_tags
+    value: Any = None
+
+    @property
+    def attribute(self) -> str:
+        return {"set_email": "email", "set_name": "name", "increment": "visits"}.get(
+            self.kind, "handle" if "handle" in self.kind else "tags"
+        )
+
+    def build(self, model: Any) -> dynamoxy.UpdateAction:
+        match self.kind:
+            case "set_email":
+                return model.email.set(self.value)
+            case "set_handle":
+                return model.handle.set(self.value)
+            case "remove_handle":
+                return model.handle.remove()
+            case "set_name":
+                return model.name.set(self.value)
+            case "increment":
+                return model.visits.increment(self.value)
+            case "add_tags":
+                return model.tags.add(set(self.value))
+            case "delete_tags":
+                return model.tags.delete(set(self.value))
+        raise AssertionError(self.kind)
+
+    def apply(self, values: Values) -> Values:
+        match self.kind:
+            case "set_email":
+                return dataclasses.replace(values, email=self.value)
+            case "set_handle":
+                return dataclasses.replace(values, handle=self.value)
+            case "remove_handle":
+                return dataclasses.replace(values, handle=None)
+            case "set_name":
+                return dataclasses.replace(values, name=self.value)
+            case "increment":
+                return dataclasses.replace(values, visits=values.visits + self.value)
+            case "add_tags":
+                return dataclasses.replace(values, tags=values.tags | self.value)
+            case "delete_tags":
+                return dataclasses.replace(values, tags=values.tags - self.value)
+        raise AssertionError(self.kind)
+
+    def __repr__(self) -> str:
+        return f"{self.kind}({self.value!r})" if self.value is not None else self.kind
+
+
+tag_sets = st.frozensets(st.sampled_from(TAGS), min_size=1, max_size=2)
+actions = st.one_of(
+    st.builds(Action, st.just("set_email"), st.sampled_from(EMAILS)),
+    st.builds(Action, st.just("set_handle"), st.sampled_from(HANDLES[1:])),
+    st.just(Action("remove_handle")),
+    st.builds(Action, st.just("set_name"), st.sampled_from(NAMES)),
+    st.builds(Action, st.just("increment"), st.integers(-2, 3)),
+    st.builds(Action, st.just("add_tags"), tag_sets),
+    st.builds(Action, st.just("delete_tags"), tag_sets),
+)
+# DynamoDB refuses two actions on one attribute (and so does dynamoxy).
+action_lists = st.lists(actions, min_size=1, max_size=3, unique_by=lambda action: action.attribute)
+# Upserts must set the required email, in case they create the item.
+upsert_lists = st.builds(
+    lambda email, rest: [Action("set_email", email), *(action for action in rest if action.attribute != "email")],
+    st.sampled_from(EMAILS),
+    st.lists(actions, max_size=2, unique_by=lambda action: action.attribute),
+)
+
+
+def apply_actions(values: Values, chosen: Iterable[Action]) -> Values:
+    for action in chosen:
+        values = action.apply(values)
+    return values
+
+
+# ---- steps ----------------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Step:
+    """One write of one item, alone or in a transaction, and its expected outcome.
+
+    ``held`` writes an instance; otherwise the write is by key.
+    """
+
+    kind: str  # create, put, save, update, delete
+    member_id: str
+    held: Held | None = None
+    values: Values | None = None  # what create/put/save write (the instance's values when it is planned)
+    version: str | None = None  # the instance's version when it is planned
+    chosen: tuple[Action, ...] = ()
+    upsert: bool = False
+    condition: str | None = None  # delete: on condition that the name is this
+    style: str = "repository"  # or "instance": instance methods and Model.create under dynamoxy.use()
+    # The instance as it was when the step was made (predictions are made after it ran too).
+    partial: bool = False
+    loaded: Values | None = None  # the values of the item it was loaded with
+
+    def __repr__(self) -> str:
+        target = repr(self.held) if self.held is not None else self.member_id
+        extras = [repr(list(self.chosen))] if self.chosen else []
+        if self.upsert:
+            extras.append("upsert=True")
+        if self.condition is not None:
+            extras.append(f"name == {self.condition!r}")
+        if self.style != "repository":
+            extras.append(f"style={self.style}")
+        return f"{self.kind}({', '.join([target, *extras])})"
+
+    @property
+    def instance(self) -> Any:
+        return self.held.instance if self.held is not None else None
+
+    def predict(self, reference: Reference, versions: Versions) -> Outcome:
+        """The outcome of the write alone, from the state it finds."""
+        member_id, current = self.member_id, reference.get(self.member_id)
+        partial = self.partial
+        if self.kind in ("create", "put", "save") and partial:
+            return PARTIAL
+        if self.upsert and partial:
+            return Fails((ValueError,), "an upsert of a partial instance could create the item from made-up values")
+        if self.kind in ("save", "update", "delete") and self.held is not None and self.version is not None:
+            if current is None:
+                return GONE
+            if versions.get(member_id) != self.version:
+                return STALE
+        match self.kind:
+            case "create":
+                assert self.values is not None
+                if current is not None:
+                    return Fails((dynamoxy.ItemAlreadyExistsError, dynamoxy.UniqueConstraintError), "the item exists")
+                return (
+                    UNIQUE_TAKEN
+                    if taken(reference, member_id, self.values)
+                    else Ok(with_values(reference, member_id, self.values))
+                )
+            case "put" | "save":
+                assert self.values is not None
+                if self.kind == "save" and self.version is None and current is not None:
+                    return Fails(
+                        (dynamoxy.VersionConflictError, dynamoxy.ItemAlreadyExistsError),
+                        "a save of an instance without a version creates the item",
+                    )
+                return (
+                    UNIQUE_TAKEN
+                    if taken(reference, member_id, self.values)
+                    else Ok(with_values(reference, member_id, self.values))
+                )
+            case "update":
+                if current is None:
+                    if not self.upsert:
+                        return Fails((dynamoxy.ItemNotFoundError,), "the item does not exist")
+                    email = next(action.value for action in self.chosen if action.kind == "set_email")
+                    after = apply_actions(Values(email=email), self.chosen)
+                else:
+                    after = apply_actions(current, self.chosen)
+                return (
+                    UNIQUE_TAKEN if taken(reference, member_id, after) else Ok(with_values(reference, member_id, after))
+                )
+            case "delete":
+                if self.condition is not None and (current is None or current.name != self.condition):
+                    return Fails((dynamoxy.ConditionalCheckFailedError,), "the condition does not hold")
+                return Ok(with_values(reference, member_id, None))
+        raise AssertionError(self.kind)
+
+    def intended_guards(self, reference: Reference) -> set[str]:
+        """The guard items the step plans to write or delete, from the state it reads."""
+        current = reference.get(self.member_id)
+        if self.partial and self.kind != "delete" and not self.chosen:
+            return set()
+        if self.kind in ("create", "put", "save"):
+            after = self.values
+            if self.loaded is not None:
+                current = self.loaded
+        elif self.kind == "update":
+            if self.loaded is not None:
+                current = self.loaded
+            base = current
+            if base is None:
+                email = next((action.value for action in self.chosen if action.kind == "set_email"), None)
+                if email is None:
+                    return set()
+                base = Values(email=email)
+            after = apply_actions(base, self.chosen)
+            touched = {action.attribute for action in self.chosen}
+            old = {guard for guard in current.guards() if guard.split("#")[0] in touched} if current else set()
+            new = {guard for guard in after.guards() if guard.split("#")[0] in touched}
+            return old ^ new
+        else:
+            if self.loaded is not None:
+                current = self.loaded
+            after = None
+        if self.kind == "create":
+            current = None
+        old = current.guards() if current is not None else set()
+        new = after.guards() if after is not None else set()
+        return old ^ new
+
+    def stale_guards(self, reference: Reference) -> bool:
+        """Whether the step plans guards from an instance's values as loaded, which the item no longer holds."""
+        if self.loaded is None or self.kind == "create":
+            return False
+        loaded, current = self.loaded, reference.get(self.member_id)
+        if loaded is None:
+            return False
+        if self.kind == "update":
+            touched = {action.attribute for action in self.chosen}
+            if not touched & {"email", "handle"}:
+                return False
+        return current is None or (loaded.email, loaded.handle) != (current.email, current.handle)
+
+    @property
+    def key(self) -> str:
+        return self.member_id
+
+    def run(self, machine: MemberMachine) -> Awaitable[Any]:
+        model, repository = machine.model, machine.repository
+        instance = self.instance
+        actions_built = [action.build(model) for action in self.chosen]
+        condition = model.name == self.condition if self.condition is not None else None
+        target = instance if instance is not None else model.key(self.member_id)
+        if self.style == "instance":
+            scoped = machine.scoped
+            match self.kind:
+                case "create":
+                    return scoped(instance.create())
+                case "save":
+                    return scoped(instance.save())
+                case "update":
+                    return scoped(instance.update(*actions_built, upsert=self.upsert))
+                case "delete":
+                    return scoped(instance.delete(condition=condition))
+        match self.kind:
+            case "create":
+                return repository.create(instance)
+            case "put":
+                return repository.put(instance)
+            case "save":
+                return repository.save(instance)
+            case "update":
+                return repository.update(target, *actions_built, upsert=self.upsert)
+            case "delete":
+                return repository.delete(target, condition=condition)
+        raise AssertionError(self.kind)
+
+    def add_to(self, transaction: dynamoxy.Transaction, machine: MemberMachine) -> None:
+        model = machine.model
+        instance = self.instance
+        target = instance if instance is not None else model.key(self.member_id)
+        match self.kind:
+            case "create":
+                transaction.create(instance)
+            case "put":
+                transaction.put(instance)
+            case "save":
+                transaction.save(instance)
+            case "update":
+                transaction.update(target, *(action.build(model) for action in self.chosen), upsert=self.upsert)
+            case "delete":
+                condition = model.name == self.condition if self.condition is not None else None
+                transaction.delete(target, condition=condition, model=model)
+
+
+# ---- the machine ----------------------------------------------------------------------------
+
+
+class MemberMachine(InvariantMachine):
+    """Members with unique emails and handles, versions, timestamps, counters and sets."""
+
+    model: ClassVar[Any] = Member
+    tables = (Member,)
+    held = Bundle("held")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.repository = self.client.model(self.model)
+
+    async def items(self) -> tuple[dict[Any, dict[str, Any]], dict[str, dict[str, Any]]]:
+        """The member items by id, and the guard items by partition key (a raw, consistent scan)."""
+        items: dict[Any, dict[str, Any]] = {}
+        guards: dict[str, dict[str, Any]] = {}
+        for item in await self.repository.table.scan(consistent=True).all():
+            key = item["member_id"]
+            if key.startswith("_unique#"):
+                guards[key] = item
+            else:
+                items[key] = item
+        return items, guards
+
+    def value_of(self, item: dict[str, Any]) -> Values:
+        return stored_values(item)
+
+    def valid(self, reference: Any) -> bool:
+        return not any(taken(reference, member_id, values) for member_id, values in reference.items())
+
+    async def check_store(self, reference: Any) -> None:
+        items, guards = await self.items()
+        actual = {member_id: stored_values(item) for member_id, item in items.items()}
+        assert actual == reference, f"stored {actual}, expected {reference}"
+        prefix = f"_unique#{self.model.__name__}#"
+        expected_guards = {
+            prefix + guard: member_id for member_id, values in reference.items() for guard in values.guards()
+        }
+        owners = {key: guard["_owner"].get("member_id") for key, guard in guards.items()}
+        assert owners == expected_guards, f"guards {owners}, expected {expected_guards}"
+        for item in items.values():
+            assert item.get("version"), "every item has a version"
+
+    async def read_back(self, step: Any) -> Any:
+        return await self.repository.get(step.key, consistent=True)
+
+    # ---- rules: instances ---------------------------------------------------------------------
+
+    def new(self, member_id: str, values: Values) -> Any:
+        return self.model(
+            member_id=member_id,
+            email=values.email,
+            handle=values.handle,
+            name=values.name,
+            visits=values.visits,
+            tags=set(values.tags),
+        )
+
+    @rule(
+        target=held,
+        member_id=st.sampled_from(IDS),
+        email=st.sampled_from(EMAILS),
+        handle=st.sampled_from(HANDLES),
+        name=st.sampled_from(NAMES),
+        tags=st.frozensets(st.sampled_from(TAGS), max_size=2),
+    )
+    def fresh(self, member_id: str, email: str, handle: str | None, name: str, tags: frozenset[str]) -> Held:
+        """An instance that was never written."""
+        return Held(self.label(f"fresh {member_id}"), self.new(member_id, Values(email, handle, name, 0, tags)))
+
+    @rule(target=held, member_id=st.sampled_from(IDS), scoped=st.booleans())
+    def load(self, member_id: str, scoped: bool) -> Held:
+        """A read by key (``None`` when nothing is stored: then a fresh instance)."""
+        read = (
+            self.scoped(self.model.get(member_id, consistent=True))
+            if scoped
+            else self.repository.get(member_id, consistent=True)
+        )
+        member = self.run(read)
+        if member is None:
+            assert member_id not in self.reference
+            return Held(self.label(f"fresh {member_id}"), self.new(member_id, Values(EMAILS[0])))
+        assert values_of(member) == self.reference[member_id]
+        assert member.is_loaded
+        return Held(self.label(f"loaded {member_id}"), member)
+
+    @rule(
+        target=held,
+        member_id=st.sampled_from(IDS),
+        fields=st.sets(st.sampled_from(("email", "handle", "name", "visits", "version")), min_size=1),
+    )
+    def project(self, member_id: str, fields: set[str]) -> Held:
+        """A partial instance: ``project(..., as_model=True)`` of some fields."""
+        query = self.repository.query(member_id=member_id).project(
+            *(getattr(self.model, name) for name in sorted(fields)), as_model=True
+        )
+        member = self.run(query.first())
+        if member is None:
+            assert member_id not in self.reference
+            return Held(self.label(f"fresh {member_id}"), self.new(member_id, Values(EMAILS[0])))
+        expected = self.reference[member_id]
+        for name in fields - {"version"}:
+            assert getattr(member, name) == getattr(expected, name), name
+        assert is_partial(member)
+        return Held(self.label(f"partial {member_id} {sorted(fields)}"), member)
+
+    @rule(held=held)
+    def refresh(self, held: Held) -> None:
+        member = held.instance
+        if member.member_id not in self.reference:
+            try:
+                self.run(self.repository.refresh(member))
+            except dynamoxy.ItemNotFoundError:
+                return
+            raise AssertionError("refresh() of a missing item should raise ItemNotFoundError")
+        self.run(self.repository.refresh(member))
+        assert values_of(member) == self.reference[member.member_id]
+        stored = self.run(self.repository.get(member.member_id, consistent=True))
+        assert as_dict(stored) == as_dict(member)
+
+    @rule(held=held, email=st.sampled_from(EMAILS), handle=st.sampled_from(HANDLES), name=st.sampled_from(NAMES))
+    def modify(self, held: Held, email: str, handle: str | None, name: str) -> None:
+        """Changes an instance in memory, without writing it."""
+        held.instance.email = email
+        held.instance.handle = handle
+        held.instance.name = name
+
+    # ---- rules: writes ------------------------------------------------------------------------
+
+    def instance_step(self, kind: str, held: Held, **options: Any) -> Step:
+        instance = held.instance
+        stored = loaded_item(instance) if instance.is_loaded else None
+        return Step(
+            kind,
+            instance.member_id,
+            held=held,
+            values=values_of(instance),
+            version=instance.version,
+            partial=is_partial(instance),
+            loaded=stored_values(stored) if stored is not None else None,
+            **options,
+        )
+
+    @rule(held=held, style=st.sampled_from(("repository", "instance")))
+    def create(self, held: Held, style: str) -> None:
+        self.attempt(Operation([self.instance_step("create", held, style=style)]))
+
+    @rule(held=held)
+    def put(self, held: Held) -> None:
+        self.attempt(Operation([self.instance_step("put", held)]))
+
+    @rule(held=held, style=st.sampled_from(("repository", "instance")))
+    def save(self, held: Held, style: str) -> None:
+        self.attempt(Operation([self.instance_step("save", held, style=style)]))
+
+    @rule(held=held, chosen=action_lists, style=st.sampled_from(("repository", "instance")))
+    def update(self, held: Held, chosen: list[Action], style: str) -> None:
+        self.attempt(Operation([self.instance_step("update", held, chosen=tuple(chosen), style=style)]))
+
+    @rule(member_id=st.sampled_from(IDS), chosen=action_lists)
+    def update_by_key(self, member_id: str, chosen: list[Action]) -> None:
+        self.attempt(Operation([Step("update", member_id, chosen=tuple(chosen))]))
+
+    @rule(member_id=st.sampled_from(IDS), chosen=upsert_lists)
+    def upsert_by_key(self, member_id: str, chosen: list[Action]) -> None:
+        self.attempt(Operation([Step("update", member_id, chosen=tuple(chosen), upsert=True)]))
+
+    @rule(held=held, style=st.sampled_from(("repository", "instance")))
+    def delete(self, held: Held, style: str) -> None:
+        self.attempt(Operation([self.instance_step("delete", held, style=style)]))
+
+    @rule(member_id=st.sampled_from(IDS), name=st.none() | st.sampled_from(NAMES))
+    def delete_by_key(self, member_id: str, name: str | None) -> None:
+        self.attempt(Operation([Step("delete", member_id, condition=name)]))
+
+    by_key_steps = st.one_of(
+        st.builds(
+            lambda member_id, values: Step("create", member_id, values=values),
+            st.sampled_from(IDS),
+            st.builds(Values, st.sampled_from(EMAILS), st.sampled_from(HANDLES), st.sampled_from(NAMES)),
+        ),
+        st.builds(
+            lambda member_id, chosen: Step("update", member_id, chosen=tuple(chosen)),
+            st.sampled_from(IDS),
+            action_lists,
+        ),
+        st.builds(
+            lambda member_id, chosen: Step("update", member_id, chosen=tuple(chosen), upsert=True),
+            st.sampled_from(IDS),
+            upsert_lists,
+        ),
+        st.builds(
+            lambda member_id, name: Step("delete", member_id, condition=name),
+            st.sampled_from(IDS),
+            st.none() | st.sampled_from(NAMES),
+        ),
+    )
+
+    @rule(
+        steps=st.lists(by_key_steps, min_size=1, max_size=3, unique_by=lambda step: step.member_id),
+        held=st.none() | held,
+        kind=st.sampled_from(("save", "update", "delete", "put", "create")),
+        chosen=action_lists,
+    )
+    def transaction(self, steps: list[Step], held: Held | None, kind: str, chosen: list[Action]) -> None:
+        """Two or three writes in one transaction (one of them, maybe, of an instance)."""
+        if held is not None:
+            steps = [step for step in steps if step.member_id != held.instance.member_id]
+            steps.append(self.instance_step(kind, held, chosen=tuple(chosen) if kind == "update" else ()))
+        for step in steps:
+            if step.kind == "create" and step.instance is None:
+                assert step.values is not None
+                step.held = Held(self.label(f"fresh {step.member_id}"), self.new(step.member_id, step.values))
+        if len(steps) < 2:
+            return
+        self.attempt(Operation(steps, transaction=True))
+
+    # ---- rules: interleavings and faults ------------------------------------------------------
+
+    @rule(step=by_key_steps)
+    def race_next(self, step: Step) -> None:
+        """Another writer writes after the read the next operation plans with."""
+        if step.kind == "create":
+            assert step.values is not None
+            step.held = Held(self.label(f"fresh {step.member_id}"), self.new(step.member_id, step.values))
+        self.race = step
+        self.fault = None
+
+    @rule(fault=st.sampled_from(FAULTS))
+    def fault_next(self, fault: str) -> None:
+        """The next operation meets a fault."""
+        self.fault = fault
+        self.race = None
+
+    @invariant()
+    def consistent(self) -> None:
+        self.run(self.check_store(self.reference))
+
+
+class PydanticMemberMachine(MemberMachine):
+    """The same operations on a pydantic model."""
+
+    model = PydanticMember
+    tables = (PydanticMember,)
+
+
+TestMembers = MemberMachine.TestCase
+TestMembers.settings = machine_settings(25)
+TestPydanticMembers = PydanticMemberMachine.TestCase
+TestPydanticMembers.settings = machine_settings(15)

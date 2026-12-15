@@ -180,6 +180,22 @@ impl ClientConfig {
             return Err(Error::Config("session_token requires access_key_id and secret_access_key".into()));
         }
         if let Some(endpoint) = &self.endpoint_url
+            && endpoint
+                .split_once("://")
+                .map_or(endpoint.as_str(), |(_, rest)| rest)
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .contains('@')
+        {
+            // Not the URL: it would show the credentials.
+            return Err(Error::Config(
+                "endpoint_url must not hold credentials (user:password@): requests are signed with the client's AWS \
+                 credentials, and the URL is logged"
+                    .into(),
+            ));
+        }
+        if let Some(endpoint) = &self.endpoint_url
             && !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
         {
             return Err(Error::Config(format!("endpoint_url must start with http:// or https://, got {endpoint:?}")));
@@ -214,6 +230,14 @@ mod tests {
         assert!(config.validate().unwrap_err().to_string().contains("retry.total_timeout must be a positive"));
         let config = ClientConfig { endpoint_url: Some("localhost:4566".into()), ..ClientConfig::default() };
         assert!(config.validate().unwrap_err().to_string().contains("http://"));
+        for endpoint in ["https://user:secret@dynamodb.example.com", "user:secret@localhost:4566"] {
+            let config = ClientConfig { endpoint_url: Some(endpoint.into()), ..ClientConfig::default() };
+            let message = config.validate().unwrap_err().to_string();
+            assert!(message.contains("must not hold credentials"), "{message}");
+            assert!(!message.contains("secret"), "{message}");
+        }
+        let config = ClientConfig { endpoint_url: Some("http://localhost:4566/a@b".into()), ..ClientConfig::default() };
+        assert_eq!(config.validate(), Ok(()), "an @ in the path is not in the authority");
     }
 
     #[test]

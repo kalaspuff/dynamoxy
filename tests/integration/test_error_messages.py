@@ -12,7 +12,7 @@ import pytest
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key
-from tests.models import User
+from tests.models import Event, User
 
 # A key and a unique value that look like personal data.
 PERSON = "ada.lovelace@example.com"
@@ -112,3 +112,20 @@ async def test_stored_items_that_do_not_decode(client: dynamoxy.Client, users: d
     assert_private(caught.value, PERSON, "secret-balance")
     assert caught.value.key == {"owner": PERSON}
     assert [(problem.path, problem.value) for problem in caught.value.errors] == [("balance", "secret-balance")]
+
+
+async def test_refused_ranges_leave_out_their_bounds(client: dynamoxy.Client) -> None:
+    # An API's ?from=...&to=... reaches between(); DynamoDB quotes both bounds when the lower one
+    # is greater, and the message ends up in logs and span statuses.
+    await client.create_tables(Event)
+    events = client.model(Event)
+    await events.create(Event(stream="s", seq=1, kind="k"))
+    query = events.query(stream="s")
+    for read in (
+        query.where(Event.seq.between(99_999_001, 99_999_000)),
+        query.filter(Event.kind.between(EMAIL, PERSON)),
+        events.scan().filter(Event.kind.between(EMAIL, PERSON)),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match="BETWEEN") as caught:
+            await read.all()
+        assert_private(caught.value, PERSON, EMAIL, "99999001", "99999000")

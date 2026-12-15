@@ -13,6 +13,25 @@ Thank you for helping! In short:
 Bug reports are most useful with a failing test or a small script using
 `dynamoxy.testing.memory_client()`.
 
+## Property tests
+
+`tests/integration/test_model_invariants.py` and `test_single_table_invariants.py` are hypothesis
+state machines: they run random sequences of model operations (writes by instance and by key,
+upserts, transactions, batches, partial instances, the default client), with another writer racing
+a step and faults injected into the in-memory backend, and check after every step that the table
+holds what a reference model says (items, unique guards, versions, timestamps). The regular suite
+runs a few dozen examples each; the [Fuzz workflow](.github/workflows/fuzz.yml) runs thousands
+every week, and you can run as many locally, one machine at a time:
+
+```sh
+HYPOTHESIS_PROFILE=long HYPOTHESIS_MAX_EXAMPLES=2000 uv run pytest \
+  tests/integration/test_model_invariants.py::TestMembers -p no:logging --timeout=0 --hypothesis-show-statistics
+```
+
+A failure prints the shrunk sequence of steps. Write it as a regular test first (it fails), then
+fix the library; when the failure is DynamoDB's own behaviour, adjust the invariant in
+`tests/invariants.py` or the machine, with a comment that says why.
+
 ## Fuzzing
 
 Input that dynamoxy parses but does not control, such as cursors web clients send back,
