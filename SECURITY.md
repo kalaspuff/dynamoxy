@@ -20,10 +20,13 @@ advisories) on the repository, or by email to hello@carloscar.com.
 - **No injection.** All values in expressions are expression attribute values and all attribute
   names are placeholders; PartiQL helpers take `?` parameters. Never format user input into
   PartiQL statements or `dynamoxy.condition()` text.
-- **Cursors are not signed.** `page.cursor` is base64url JSON of the last evaluated key. It can
-  be decoded and forged by clients. Never derive authorization from a cursor; the partition key of
-  a query must come from trusted code. Encrypt or sign cursors yourself if key values are
-  sensitive.
+- **Cursors** come back from clients. `query.after()` refuses, before any request, cursors that
+  do not decode, are longer than any key needs, continue another partition, or do not hold the
+  key attributes of a model's query. By default a cursor is base64url JSON of the last key read, which
+  clients can read and change; `Client(cursor_secret=...)` seals cursors (AES-256-GCM-SIV, bound
+  to the query's table, index and partition) so they show no key values and cannot be forged.
+  Never derive authorization from a cursor: the partition key of a query must come from trusted
+  code.
 - **Unique constraints** rely on guard items that only dynamoxy maintains; other writers must not
   bypass them.
 - **Endpoints**: `endpoint_url` must be `http://` or `https://`. Use `http://` only for local

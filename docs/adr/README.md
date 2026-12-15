@@ -17,7 +17,7 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0005](0005-unique-constraints-guard-items.md) | Unique attributes with guard items written in transactions | Accepted, amended by 0013 |
 | [0006](0006-attr-descriptors-dataclass-transform.md) | Fields are `Attr[T]` descriptors declared with `dataclass_transform` | Accepted |
 | [0007](0007-repositories-over-active-record.md) | Repositories (data mapper) instead of active record | Accepted, amended by 0011 |
-| [0008](0008-stored-formats.md) | Stored formats: codecs, sortable timestamps, entity types, cursors | Accepted, amended by 0013, 0019 and 0025 |
+| [0008](0008-stored-formats.md) | Stored formats: codecs, sortable timestamps, entity types, cursors | Accepted, amended by 0013, 0019, 0025 and 0031 |
 | [0009](0009-timestamp-formats.md) | Timestamps with a `Z` suffix (`"iso_z"`), chosen per model with `datetime_format` | Accepted |
 | [0010](0010-asyncio-bridge.md) | An own asyncio bridge: results delivered through per-loop ports, in-memory calls polled inline | Accepted |
 | [0011](0011-instances-remember-their-repository.md) | Model instances remember the repository that read or wrote them and persist themselves through it | Accepted, amended by 0017, 0024 and 0029 |
@@ -40,4 +40,5 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0028](0028-models-without-an-entity-read-the-items-no-other-model-claims.md) | A model without an entity reads the items no other model of its table claims (by entity name, `FieldValue` or `SortKeyPrefix`), and refuses writes at the keys of other models' sort key prefixes | Accepted |
 | [0029](0029-a-default-client-for-model-calls.md) | A default client for model calls: `dynamoxy.use(client)` (a scope of the current context) and `dynamoxy.set_default_client(client)` (process-wide); a client passed explicitly wins | Accepted |
 | [0030](0030-refused-key-values-raise-validation-error.md) | Key values a field refuses (and keys outside a `SortKeyPrefix`) raise `ValidationError` with `.errors`, as the constructor does; mistakes in how a call is made stay `ValueError` | Accepted |
+| [0031](0031-sealed-cursors.md) | `Client(cursor_secret=...)` seals cursors: encrypted (AES-256-GCM-SIV) and bound to the query's operation, table, index and partition; unsealed cursors are refused while a secret is set | Accepted |
 | [0032](0032-writes-refuse-keys-of-guard-items.md) | Model writes refuse a partition key value that starts with `_unique#` (the guard items' key space) with `ValidationError`, before any request | Accepted |
