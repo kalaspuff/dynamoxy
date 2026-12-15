@@ -54,6 +54,8 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
 
+from dynamoxy._utils import number_out_of_range
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -165,13 +167,21 @@ def _decode_str(value: Any) -> str:
     raise _type_error("text", value)
 
 
+def _int_of(value: Decimal) -> int:
+    """The ``int`` of a whole, finite ``Decimal``, refused before it is expanded when DynamoDB cannot store it."""
+    problem = number_out_of_range(value)
+    if problem is not None:
+        raise ValueError(problem)
+    return int(value)
+
+
 def _decode_int(value: Any) -> int:
     if type(value) is int:
         return value
     if isinstance(value, int) and not isinstance(value, bool):
         return operator.index(value)  # a plain int from an int subclass (an IntEnum member)
     if isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value():
-        return int(value)
+        return _int_of(value)
     if isinstance(value, float) and value.is_integer():
         return int(value)
     if _is_number(value):
@@ -236,7 +246,7 @@ class IntCodec(Codec[int]):
         if isinstance(value, bool) or not isinstance(value, int):
             # `is_finite()` first: infinity is integral, and comparing a signaling NaN raises.
             if isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value():
-                return int(value)
+                return _int_of(value)
             raise _type_error("int", value)
         # A subclass (a member of an `(int, Enum)`, ...) as its number, as for `str`.
         return value if value.__class__ is int else int.__int__(value)
@@ -297,6 +307,9 @@ class DecimalCodec(Codec[Decimal]):
             raise _type_error("Decimal", value)
         if not result.is_finite():
             raise ValueError(f"DynamoDB cannot store {result}")
+        problem = number_out_of_range(result)
+        if problem is not None:
+            raise ValueError(problem)
         return result
 
     @override
