@@ -22,6 +22,7 @@ import base64
 import contextlib
 import copy
 import json
+import re
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
 
 from dynamoxy import _core
@@ -67,6 +68,10 @@ def encode_cursor(key: dict[str, Any] | None) -> str | None:
 #: the longest cursor of a key is about 25,000 characters.
 MAX_CURSOR_LENGTH = 65_536
 
+#: What a cursor may hold: URL-safe base64, with or without its padding. ``urlsafe_b64decode``
+#: would skip other characters (and warn about ``+`` and ``/`` from Python 3.15 on).
+_CURSOR_TEXT = re.compile(r"[A-Za-z0-9_-]*={0,2}")
+
 
 def decode_cursor(cursor: str) -> dict[str, Any]:
     """The ``LastEvaluatedKey`` a cursor of :func:`encode_cursor` holds.
@@ -77,8 +82,11 @@ def decode_cursor(cursor: str) -> dict[str, Any]:
     """
     if len(cursor) > MAX_CURSOR_LENGTH:
         raise _cursor_error(f"longer than {MAX_CURSOR_LENGTH} characters, which no key needs")
+    if _CURSOR_TEXT.fullmatch(cursor) is None:
+        raise _cursor_error("not URL-safe base64")
     try:
-        padded = cursor + "=" * (-len(cursor) % 4)
+        unpadded = cursor.rstrip("=")
+        padded = unpadded + "=" * (-len(unpadded) % 4)
         wire = json.loads(base64.urlsafe_b64decode(padded.encode()))
     except RecursionError:  # JSON nested too deeply for the parser: no cursor dynamoxy encoded
         raise _cursor_error("it does not hold a key that dynamoxy encoded") from None
