@@ -666,6 +666,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-credential-types",
+ "aws-lc-rs",
  "aws-sdk-dynamodb",
  "fastrand",
  "hyper-util",

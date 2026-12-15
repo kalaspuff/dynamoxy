@@ -42,7 +42,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `total_timeout` | `None` | Time limit of a call across its attempts and delays, in seconds: no retry starts when its delay would end past it, and the last attempt's timeout is cut to the time left; the call raises its last error, or `WriteOutcomeUnknownError` for a write that may have been applied. A managed batch is one call. `None`: only `max_attempts` and `timeout` bound a call (see [timeouts](../guides/errors-and-retries.md#timeouts)) |
 | `throttle_base_delay` | `1.0` | Seconds before the first retry after throttling, and before the second round of a managed batch's unprocessed items; doubles each time, with full jitter ([ADR 0033](../adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)) |
 | `throttle_max_delay` | `20.0` | Longest delay after throttling and between rounds of unprocessed items, in seconds |
-| `budget` | `500` | Tokens of the client's retry budget, shared by all its calls: a retry after throttling takes 5, any other retry 14; a call that succeeds gives one back (or its last retry's). With too few left, calls stop retrying (`request.gave_up` with `reason="retry_budget"`). `None` disables it |
+| `budget` | `500` | Tokens of the client's retry budget, shared by all its calls: a retry after throttling takes 5, any other retry 14; a call that succeeds gives one back (or its last retry's). A managed batch sending a failed request again in a new round takes them too. With too few left, calls stop retrying (`request.gave_up` with `reason="retry_budget"`, `batch.incomplete` for batches). At least `14`; `None` disables it |
 
 ## `Credentials(...)`
 

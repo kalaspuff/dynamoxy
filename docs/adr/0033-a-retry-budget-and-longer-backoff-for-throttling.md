@@ -25,9 +25,12 @@ the SDK's standard retry mode were lost with it (issue #173):
   (the SDK's values, which are not configurable). A call that succeeds at once gives back one
   token, and one that succeeds after retries gives back its last retry's tokens. A call that
   finds too few tokens left gives up with the error it has: `request.gave_up` with
-  `reason="retry_budget"`. `budget=None` turns the budget off. Managed batches resend
-  unprocessed items in new rounds without taking tokens, because DynamoDB answered those
-  requests; failed requests within a round retry like any call.
+  `reason="retry_budget"`. `budget=None` turns the budget off; a budget must hold at least
+  14 tokens, one retry of any kind. Managed batches resend unprocessed items in new rounds
+  without taking tokens, because DynamoDB answered those requests. A request that failed with a
+  retryable error is a retry when a new round sends it again: it takes tokens like one, and a
+  spent budget ends the batch's rounds (`batch.incomplete` with `reason="retry_budget"`), the
+  requests left reported unprocessed.
 * `RetryPolicy(throttle_base_delay=1.0, throttle_max_delay=20.0)`: the backoff after
   throttling, and between the rounds of a managed batch's unprocessed items (which are
   throttling that DynamoDB reports item by item), is the SDK's. Other errors keep `base_delay`

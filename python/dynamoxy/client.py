@@ -118,7 +118,8 @@ class RetryPolicy:
         throttle_max_delay: Longest delay after throttling and between rounds of unprocessed
             items, in seconds (or a ``timedelta``).
         budget: Tokens of the client's retry budget, shared by all its calls (``None`` disables
-            it). A retry after throttling takes 5 tokens, any other retry 14; a call that
+            it; at least 14). A retry after throttling takes 5 tokens, any other retry 14 (a
+            managed batch sending a failed request again in a new round too); a call that
             succeeds at once gives one back, one that succeeds after retries the tokens of its
             last retry. When too few are left, calls stop retrying and raise their error
             (``request.gave_up`` with ``reason="retry_budget"``), so that an outage or heavy
@@ -151,7 +152,12 @@ class RetryPolicy:
                 f"throttle_max_delay ({throttle_max_delay}) must be >= throttle_base_delay ({throttle_base_delay})"
             )
         if self.budget is not None:
-            count(self.budget, "budget", hint=" (None disables it)")
+            count(
+                self.budget,
+                "budget",
+                minimum=14,
+                hint=" (the tokens of one retry after an error other than throttling; None disables the budget)",
+            )
         if max_delay < base_delay:
             raise ValueError(f"max_delay ({max_delay}) must be >= base_delay ({base_delay})")
 
