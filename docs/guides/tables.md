@@ -10,6 +10,29 @@ sharing an account.
 
 ## Creating and evolving
 
+<!-- example: setup
+from datetime import UTC, datetime
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    email: Attr[str] = field()
+
+    by_email = dynamoxy.GlobalIndex(partition_key=email)
+
+
+class Order(dynamoxy.Model, table="orders"):
+    customer_id: Attr[str] = partition_key()
+    order_id: Attr[str] = sort_key()
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(default=None)
+
+
+client = dynamoxy.testing.memory_client()
+-->
+
 ```python
 await client.create_tables(User, Order, billing=dynamoxy.Billing.on_demand(), tags={"team": "core"})
 await client.ensure_tables(User, Order)
@@ -45,6 +68,11 @@ for definition in dynamoxy.table.definitions_for([User, Order]):
 
 ## Table operations
 
+<!-- example: setup
+await client.table("events").create(partition_key=("stream", "S"), sort_key=("seq", "N"))
+await client.table("events-2025").create(partition_key=("stream", "S"), sort_key=("seq", "N"))
+-->
+
 ```python
 table = client.table("events")
 
@@ -55,7 +83,7 @@ await table.update_settings(stream="NEW_AND_OLD_IMAGES")   # stream=False disabl
 await table.update_settings(deletion_protection=True, table_class="STANDARD_INFREQUENT_ACCESS")
 await table.add_index(dynamoxy.IndexDefinition(name="by_kind", kind="global", partition_key=("kind", "S")))
 await table.delete_index("by_kind")
-await table.delete_table()
+await client.table("events-2025").delete_table()  # refused while deletion protection is on
 names = await client.list_tables()
 ```
 
@@ -93,7 +121,7 @@ until then. Deletions by TTL appear in streams as service deletions (`Change.exp
 ```python
 await table.enable_point_in_time_recovery(recovery_period_days=35)
 state = await table.continuous_backups()           # earliest/latest restorable times
-await table.restore_to("events-restored", at=datetime(2026, 5, 1, tzinfo=UTC))
+await table.restore_to("events-restored", at=state.earliest_restorable)  # at=None: the latest
 
 backup = await table.create_backup("before-migration")
 await table.backups()

@@ -8,12 +8,58 @@ changes of models, with no dependency of its own.
 
 ## Changes of models
 
+<!-- example: setup
+from datetime import UTC, datetime
+from typing import Any
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+
+
+class Customer(dynamoxy.Model, table="app", entity="Customer"):
+    pk: Attr[str] = partition_key(template="CUSTOMER#{customer_id}")
+    sk: Attr[str] = sort_key(template="PROFILE")
+    customer_id: Attr[str]
+    orders: Attr[int] = field(default=0)
+
+
+class Order(dynamoxy.Model, table="app", entity="Order"):
+    pk: Attr[str] = partition_key(template="CUSTOMER#{customer_id}")
+    sk: Attr[str] = sort_key(template="ORDER#{order_id}")
+    customer_id: Attr[str]
+    order_id: Attr[str]
+
+
+def stream_event(table: str, item: dict[str, Any]) -> dict[str, Any]:  # as Lambda gets it
+    return {
+        "Records": [
+            {
+                "eventID": "1",
+                "eventName": "INSERT",
+                "eventSource": "aws:dynamodb",
+                "eventSourceARN": f"arn:aws:dynamodb:eu-west-1:123456789012:table/{table}/stream/2026-12-01T00:00:00.000",
+                "dynamodb": {
+                    "Keys": dynamoxy.to_wire({"pk": item["pk"], "sk": item["sk"]}),
+                    "NewImage": dynamoxy.to_wire(item),
+                    "SequenceNumber": "100",
+                    "StreamViewType": "NEW_AND_OLD_IMAGES",
+                    "ApproximateCreationDateTime": datetime.now(UTC).timestamp(),
+                },
+            }
+        ]
+    }
+
+
+event = stream_event("app", Order(customer_id="c1", order_id="o1").to_item())
+-->
+
 ```python
 from dynamoxy import streams
 
 for change in streams.changes(event, Customer, Order):   # Iterator[Change[Customer | Order]]
     change.event_name       # "INSERT", "MODIFY" or "REMOVE"
-    change.new, change.old  # instances, or None (see view types below)
+    change.new              # the instance after the change, or None (see view types below)
+    change.old              # the instance before it, or None
     change.model            # Customer or Order
     change.key              # the stored primary key: {"pk": "CUSTOMER#c1", "sk": "ORDER#o1"}
     change.expired          # removed by Time to Live
@@ -70,7 +116,7 @@ async def handle(event):
     try:
         for change in streams.changes(event, Order, client=client):
             current = change.sequence_number
-            if change.event_name == "INSERT":
+            if change.event_name == "INSERT" and change.new is not None:
                 await client.model(Customer).update(
                     {"customer_id": change.new.customer_id}, Customer.orders.add(1)
                 )
@@ -84,6 +130,15 @@ async def handle(event):
 def handler(event, context):
     return asyncio.run(handle(event))
 ```
+
+<!-- example: setup
+await client.ensure_tables(Customer, Order)  # what AWS invokes the handler with:
+await Customer.create(client, customer_id="c1")
+assert await handle(stream_event(client.table_name("app"), Order(customer_id="c1", order_id="o1").to_item())) == {
+    "batchItemFailures": []
+}
+assert (await client.model(Customer).get_or_raise(customer_id="c1")).orders == 1
+-->
 
 [examples/stream_handler.py](../../examples/stream_handler.py) runs such a handler on records
 built from the in-memory DynamoDB. Lambda delivers a record at least once: make effects that must
@@ -116,6 +171,14 @@ fits several models.
 ## One item at a time
 
 To decode one image yourself:
+
+<!-- example: setup
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+
+
+record = stream_event("users", {"pk": "u1", "sk": "-", "user_id": "u1"})["Records"][0]
+-->
 
 ```python
 item = dynamoxy.from_wire(record["dynamodb"]["NewImage"])
