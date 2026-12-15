@@ -229,6 +229,10 @@ async def test_writes_refuse_keys_of_guard_items(client: dynamoxy.Client, users:
             with pytest.raises(dynamoxy.ValidationError, match="guard items"):
                 async with client.transaction() as tx:
                     tx.put(make_user(key, "mallory@example.com"))
+            # A condition check would tell whether the value is taken (and return the guard).
+            with pytest.raises(dynamoxy.ValidationError, match="guard items"):
+                async with client.transaction() as tx:
+                    tx.check(User, {"user_id": key}, User.name == "x")
     assert collected.calls == 0
     assert await guards(users) + await guards(memberships) == before
     await users.delete(bob)

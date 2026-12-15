@@ -19,7 +19,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 ### Changed
 
 - [**breaking**] Model writes (`create`, `put`, `save`, `update`, upserts, `delete`, and their
-  forms in transactions and batches) refuse a partition key value that starts with `_unique#`,
+  forms in transactions and batches, and `tx.check()`) refuse a partition key value that starts with `_unique#`,
   the key space of unique values' guard items in the same table, with `ValidationError` before any
   request; such writes replaced, changed or deleted guard items, which let a key value from a
   request free or take a unique value ([ADR 0032](docs/adr/0032-writes-refuse-keys-of-guard-items.md)).

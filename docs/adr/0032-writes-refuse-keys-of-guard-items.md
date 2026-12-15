@@ -16,7 +16,8 @@ a unique value its owner holds, and a `create()` there took a value before its o
 
 * Every model write (`create`, `put`, `save`, `update`, upserts, `delete`, their forms in
   transactions and batches, and writers of models without unique attributes that share the
-  table) refuses a key or item whose partition key value starts with `_unique#`, with a
+  table), and a transaction's `tx.check()`, whose failure would return the guard item and tell
+  whether its value is taken, refuse a key or item whose partition key value starts with `_unique#`, with a
   `ValidationError` whose `FieldError` names the partition key field, before any request. The
   message names the prefix, not the value. It is a key
   value the model refuses, as ADR 0030 decided for other refused key values.
