@@ -91,6 +91,12 @@ pub struct ClientConfig {
     pub slow_operation_threshold: f64,
     /// Events buffered for the Python layer before new ones are dropped.
     pub event_capacity: usize,
+    /// Requests the client has in flight at once (`None`: no limit). Each attempt takes a slot
+    /// before its timer starts and gives it back when it ends; since an HTTP connection carries
+    /// one request at a time, this also bounds the client's connections.
+    pub max_connections: Option<usize>,
+    /// Seconds an idle HTTP connection stays in the pool before it is closed.
+    pub connection_idle_timeout: f64,
 }
 
 impl Default for ClientConfig {
@@ -109,6 +115,8 @@ impl Default for ClientConfig {
             batch_concurrency: 4,
             slow_operation_threshold: 0.0,
             event_capacity: 10_000,
+            max_connections: Some(128),
+            connection_idle_timeout: 30.0,
         }
     }
 }
@@ -130,6 +138,8 @@ impl fmt::Debug for ClientConfig {
             .field("batch_concurrency", &self.batch_concurrency)
             .field("slow_operation_threshold", &self.slow_operation_threshold)
             .field("event_capacity", &self.event_capacity)
+            .field("max_connections", &self.max_connections)
+            .field("connection_idle_timeout", &self.connection_idle_timeout)
             .finish()
     }
 }
@@ -207,6 +217,10 @@ impl ClientConfig {
                 self.slow_operation_threshold
             )));
         }
+        if self.max_connections == Some(0) {
+            return Err(Error::Config("max_connections must be at least 1 (None removes the limit)".into()));
+        }
+        positive("connection_idle_timeout", self.connection_idle_timeout)?;
         if self.event_capacity == 0 {
             return Err(Error::Config("event_capacity must be at least 1".into()));
         }
@@ -229,6 +243,11 @@ impl ClientConfig {
         duration(self.timeout)
     }
 
+    /// [`Self::connection_idle_timeout`] as a duration (capped at [`MAX_DURATION`]).
+    pub fn connection_idle_timeout(&self) -> Duration {
+        duration(self.connection_idle_timeout)
+    }
+
     /// [`Self::connect_timeout`] as a duration (capped at [`MAX_DURATION`]).
     pub fn connect_timeout(&self) -> Duration {
         duration(self.connect_timeout)
@@ -249,6 +268,10 @@ mod tests {
         let retry = RetryConfig { total_timeout: Some(0.0), ..RetryConfig::default() };
         let config = ClientConfig { retry, ..ClientConfig::default() };
         assert!(config.validate().unwrap_err().to_string().contains("retry.total_timeout must be a positive"));
+        let config = ClientConfig { max_connections: Some(0), ..ClientConfig::default() };
+        assert!(config.validate().unwrap_err().to_string().contains("max_connections must be at least 1"));
+        let config = ClientConfig { connection_idle_timeout: 0.0, ..ClientConfig::default() };
+        assert!(config.validate().unwrap_err().to_string().contains("connection_idle_timeout must be a positive"));
         let config = ClientConfig { endpoint_url: Some("localhost:4566".into()), ..ClientConfig::default() };
         assert!(config.validate().unwrap_err().to_string().contains("http://"));
     }

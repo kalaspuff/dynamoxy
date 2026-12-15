@@ -16,6 +16,8 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `credentials` | `None` | Static `Credentials`; default: the AWS credential chain (environment, profiles, SSO, web identity, container and instance roles) |
 | `timeout` | `10.0` | Time limit of one attempt of a request |
 | `connect_timeout` | `3.1` | Time limit to establish a connection |
+| `max_connections` | `128` | Requests the client has in flight at once, and so its HTTP connections; an attempt waits for a slot before its `timeout` starts (the wait counts in the call's duration and `total_timeout`, and one of 100 ms or longer emits `request.queued`). `None`: no limit ([ADR 0034](../adr/0034-bounded-connections.md)) |
+| `connection_idle_timeout` | `30.0` | Seconds an idle HTTP connection stays open for the next request before it is closed |
 | `retry` | `RetryPolicy()` | How throttling, server errors, transaction conflicts and timeouts are retried |
 | `table_prefix` | `""` | Prefix added to every logical table name (`"prod-"`) |
 | `table_names` | `None` | Explicit physical names for logical table names (overrides the prefix) |

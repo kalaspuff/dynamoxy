@@ -79,6 +79,7 @@ event_kinds! {
     RequestGaveUp => ("request.gave_up", Error, "A request still failed with a retryable error and gives up: after its last attempt, or when the next would start past total_timeout (field reason: max_attempts or total_timeout)."),
     RequestOutcomeUnknown => ("request.outcome_unknown", Warning, "A write may have been applied (an attempt timed out, lost its connection or got a 5xx), and no answer settled whether it was: it was not sent again, or the next attempt's answer may be the earlier attempt's doing."),
     RequestSlow => ("request.slow", Warning, "A request took longer than slow_operation_threshold."),
+    RequestQueued => ("request.queued", Warning, "An attempt waited 100 ms or longer for one of the client's max_connections slots: the client has more requests to send at once than it allows (field wait_ms)."),
     BatchUnprocessed => ("batch.unprocessed", Info, "A batch request returned unprocessed items or keys, or failed after its attempts; they are sent again."),
     BatchIncomplete => ("batch.incomplete", Error, "Unprocessed batch items or keys remained after batch_max_rounds rounds, or when the next round would start past total_timeout (field reason)."),
     TableCreated => ("table.created", Info, "A table was created."),

@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_config::retry::RetryConfig;
 use aws_config::timeout::TimeoutConfig;
+use aws_sdk_dynamodb::config::SharedHttpClient;
 use aws_sdk_dynamodb::operation::{
     delete_item::DeleteItemError, execute_statement::ExecuteStatementError,
     execute_transaction::ExecuteTransactionError, put_item::PutItemError, transact_get_items::TransactGetItemsError,
@@ -20,6 +21,9 @@ use aws_sdk_dynamodb::operation::{
 };
 use aws_sdk_dynamodb::primitives::DateTime;
 use aws_sdk_dynamodb::types as sdk;
+use aws_smithy_http_client::ConnectorBuilder;
+use aws_smithy_http_client::proxy::ProxyConfig;
+use aws_smithy_http_client::tls::{self, rustls_provider::CryptoMode};
 
 use self::convert::{build_error, protocol_error};
 use self::errors::{Extra, cancellation_reasons, condition_item, map_error};
@@ -75,6 +79,7 @@ impl AwsBackend {
         }
         let shared = loader.load().await;
         let mut builder = aws_sdk_dynamodb::config::Builder::from(&shared)
+            .http_client(http_client(config))
             .retry_config(RetryConfig::disabled())
             .timeout_config(TimeoutConfig::builder().connect_timeout(config.connect_timeout()).build());
         if shared.region().is_none() {
@@ -89,6 +94,32 @@ impl AwsBackend {
         }
         Ok(Self { client: aws_sdk_dynamodb::Client::from_conf(builder.build()) })
     }
+}
+
+/// The SDK's default HTTPS client (hyper 1.x, rustls with aws-lc, proxies from the environment),
+/// with the pool's idle timeout set from `connection_idle_timeout` and at most `max_connections`
+/// idle connections kept. The number of connections is bounded by `max_connections` in
+/// [`crate::Client`], which lets that many requests be in flight at once: hyper opens a
+/// connection only when no idle one is free.
+fn http_client(config: &ClientConfig) -> SharedHttpClient {
+    let idle_timeout = config.connection_idle_timeout();
+    let max_idle = config.max_connections;
+    // The pool settings go to the connector: the hyper client it builds (one per connector
+    // settings) has the pool, and `Builder`'s own pool settings do not reach it here.
+    aws_smithy_http_client::Builder::new().build_with_connector_fn(move |settings, components| {
+        let mut connector = ConnectorBuilder::default()
+            .tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc))
+            .pool_idle_timeout(idle_timeout);
+        if let Some(max_idle) = max_idle {
+            connector = connector.pool_max_idle_per_host(max_idle);
+        }
+        connector.set_connector_settings(settings.cloned());
+        if let Some(components) = components {
+            connector.set_sleep_impl(components.sleep_impl());
+        }
+        connector.set_proxy_config(Some(ProxyConfig::from_env()));
+        connector.build()
+    })
 }
 
 fn keys_and_attributes_to_sdk(request: KeysAndAttributes) -> Result<sdk::KeysAndAttributes> {

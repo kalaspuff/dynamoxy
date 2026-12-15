@@ -32,6 +32,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   back; when too few are left, calls stop retrying (`request.gave_up` with
   `reason="retry_budget"`), so an outage is not multiplied by `max_attempts`. `budget=None`
   disables it ([ADR 0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)).
+- `Client(max_connections=128)` bounds the requests a client has in flight, and so its HTTP
+  connections: an attempt waits for a slot before its timer starts, and a wait of 100 ms or
+  longer emits the new `request.queued` event. `Client(connection_idle_timeout=30.0)` closes idle
+  connections (hyper's default kept them for 90 s). Before, a burst of 500 calls opened 500
+  connections ([ADR 0034](docs/adr/0034-bounded-connections.md),
+  [deployment](docs/guides/deployment.md#connections-and-concurrency)).
 
 ### Changed
 
