@@ -99,3 +99,9 @@ async def main() -> None:
         user.name = "Ada Lovelace"
         await user.save()  # through UserRepository, with the version check
 ```
+
+<!-- example: setup
+async with dynamoxy.Client() as client:  # the table main() expects
+    await client.ensure_tables(User)
+await main()
+-->

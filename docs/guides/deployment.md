@@ -36,6 +36,12 @@ CLI and the other AWS SDKs use. The first source that provides credentials wins:
 
 AWS Lambda provides the function role's credentials through the environment variables of step 1.
 
+<!-- example: setup
+import dynamoxy
+
+access_key_id, secret_access_key = "AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+-->
+
 ```python
 dynamoxy.Client(region="eu-west-1")  # the default chain
 dynamoxy.Client(profile="dev")       # the "dev" profile in step 2
@@ -65,6 +71,18 @@ MiniStack ignore.
 Several environments (developers, QA, staging) can share one AWS account and region with
 `table_prefix=`: models keep their logical names (`table="users"`) and the client adds the
 prefix, so `Client(table_prefix="qa-1-")` uses `qa-1-users`. Read the prefix from your settings:
+
+<!-- example: setup
+from dataclasses import dataclass
+
+
+@dataclass
+class Settings:
+    table_prefix: str = "dev-alice-"
+
+
+settings = Settings()
+-->
 
 ```python
 dynamoxy.Client(table_prefix=settings.table_prefix)  # e.g. APP_TABLE_PREFIX="dev-alice-"

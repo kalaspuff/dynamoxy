@@ -5,6 +5,8 @@ DynamoDB by default (`uv run python examples/<name>.py`), and the test suite run
 in-memory backend and on the emulator (`tests/integration/test_examples.py`). To run one against
 an emulator or AWS, pass your own client:
 
+<!-- example: no-run: needs an emulator at localhost:4566; tests/integration/test_examples.py runs every example on the in-memory backend and MiniStack -->
+
 ```python
 import asyncio
 

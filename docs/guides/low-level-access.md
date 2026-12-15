@@ -5,6 +5,19 @@ other services, or data whose shape varies.
 
 ## The dict-level table API
 
+<!-- example: setup
+from decimal import Decimal
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+
+client = dynamoxy.testing.memory_client()
+await client.table("legacy").create(partition_key=("pk", "S"), sort_key=("sk", "N"))
+new_items = [{"pk": "b", "sk": n} for n in range(30)]
+old_keys = [{"pk": "c", "sk": 1}]
+keys = [{"pk": "b", "sk": 1}, {"pk": "b", "sk": 2}]
+-->
+
 ```python
 from dynamoxy import F
 
@@ -32,11 +45,19 @@ index (`ValidationError`).
 
 ## PartiQL
 
+<!-- example: setup
+await client.table("prod-users").create(partition_key=("user_id", "S"))
+await client.table("prod-users").batch_write(puts=[{"user_id": "u1", "visits": 0}, {"user_id": "u2", "visits": 0}])
+-->
+
 ```python
 rows = await client.execute('SELECT * FROM "prod-users" WHERE user_id = ?', "u1")
 await client.execute('UPDATE "prod-users" SET visits = visits + ? WHERE user_id = ?', 1, "u1")
-responses = await client.execute_transaction([(statement, [param, ...]), ...])
-results = await client.batch_execute([(statement, [param, ...]), ...])
+responses = await client.execute_transaction([  # (statement, parameters) pairs
+    ('UPDATE "prod-users" SET visits = visits + ? WHERE user_id = ?', [1, "u1"]),
+    ('UPDATE "prod-users" SET visits = visits + ? WHERE user_id = ?', [1, "u2"]),
+])
+results = await client.batch_execute([('SELECT * FROM "prod-users" WHERE user_id = ?', ["u1"])])
 ```
 
 Statements use physical table names (`client.table_name("users")`) and `?` parameters (never
@@ -56,6 +77,10 @@ index and matches nothing on attributes it does not hold. The in-memory backend 
 once (`ValidationError` otherwise); `batch_execute()` reports an error per statement.
 
 ## DynamoDB's typed JSON
+
+<!-- example: setup
+record = {"dynamodb": {"NewImage": {"pk": {"S": "a"}, "blob": {"B": "aGk="}}}}
+-->
 
 ```python
 wire = dynamoxy.to_wire({"n": Decimal("1.5"), "tags": {"a"}})   # {"n": {"N": "1.5"}, "tags": {"SS": ["a"]}}
@@ -80,6 +105,18 @@ escape hatch. Parameters the typed APIs leave out are here, for example
 `return_item_collection_metrics=True` of writes to tables with local indexes: `put_item`,
 `update_item` and `delete_item` return the metrics of the item's collection, and
 `batch_write_item` and `transact_write_items` a list of them per table.
+
+<!-- example: setup
+class Event(dynamoxy.Model, table="events"):
+    stream: Attr[str] = partition_key()
+    seq: Attr[int] = sort_key()
+    at: Attr[str | None] = field(default=None)
+
+    by_at = dynamoxy.LocalIndex(sort_key="at")
+
+
+await client.create_tables(Event)
+-->
 
 ```python
 output = await client.call(

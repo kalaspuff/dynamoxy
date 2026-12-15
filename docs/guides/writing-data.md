@@ -29,6 +29,45 @@ with:
 `Model.create(client, ...)` builds an instance from field values and writes it as a new item,
 in one call:
 
+<!-- example: setup
+import dynamoxy
+from dynamoxy import Attr, F, field, partition_key, sort_key
+
+
+class Address(dynamoxy.Document):
+    city: Attr[str]
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    email: Attr[str]
+    name: Attr[str]
+    status: Attr[str] = field(default="active")
+    nickname: Attr[str | None] = field(default=None)
+    visits: Attr[int] = field(default=0)
+    credits: Attr[int] = field(default=100)
+    score: Attr[int] = field(default=0)
+    tags: Attr[set[str]] = field(default_factory=set)
+    history: Attr[list[str]] = field(default_factory=list)
+    stats: Attr[dict[str, int]] = field(default_factory=dict)
+    address: Attr[Address] = field(default_factory=lambda: Address(city="Malmö"))
+
+
+class PageStats(dynamoxy.Model, table="page-stats"):
+    page: Attr[str] = partition_key()
+    title: Attr[str]
+    views: Attr[int] = field(default=0)
+
+
+class Event(dynamoxy.Model, table="events"):
+    stream: Attr[str] = partition_key()
+    seq: Attr[int] = sort_key()
+
+
+client = dynamoxy.testing.memory_client(tables=(User, PageStats, Event))
+users, stats, events = client.model(User), client.model(PageStats), client.model(Event)
+-->
+
 ```python
 ada = await User.create(client, user_id="u1", email="ada@example.com", name="Ada")
 # the same as: ada = await client.model(User).create(User(user_id="u1", ...))
@@ -110,6 +149,10 @@ await user.delete()                                   # users.delete(user)
 
 ## Update actions
 
+<!-- example: setup
+user = await users.create(User(user_id="u1", email="ada@example.com", name="Ada"))
+-->
+
 ```python
 await users.update(
     user,
@@ -181,8 +224,8 @@ as field values: `devices.update({"device_id": device_uuid}, ...)`.
 
 ```python
 await users.put(user, condition=User.email.not_exists() | (User.email == user.email))
-await users.delete("u1", condition=User.visits == 0)
 await users.update(User.key("u1"), User.credits.add(-10), condition=User.credits >= 10)
+await users.delete("u2", condition=User.visits == 0)
 ```
 
 When a condition fails, `ConditionalCheckFailedError.item` holds the stored item (DynamoDB returns
@@ -225,6 +268,11 @@ Unique attributes must be set by the actions of an upsert that may create the it
 item is written), unless the target is a loaded instance.
 
 ## Batches
+
+<!-- example: setup
+items = [Event(stream="s1", seq=seq) for seq in range(60)]
+keys = [("s1", seq) for seq in range(60)]
+-->
 
 ```python
 await events.batch_put(items)        # BatchWriteItem in chunks of 25, in parallel

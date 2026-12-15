@@ -1,7 +1,7 @@
 # Development tasks. All Python commands run through uv, which rebuilds the native
 # extension when Rust sources change.
 
-.PHONY: help sync check lint fmt typecheck test test-fast test-rust e2e-rust docs-check reference wheels sdist clean
+.PHONY: help sync check lint fmt typecheck test test-fast test-rust e2e-rust docs-check doc-examples reference wheels sdist clean
 
 help:  ## List targets
 	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -23,7 +23,7 @@ fmt:  ## Format and auto-fix
 	uv run ruff format python tests examples scripts
 	uv run ruff check --fix python tests examples scripts
 
-typecheck:  ## Python type checking (pyrefly and ty; the typing suite and examples with pyright, mypy, pyrefly and ty)
+typecheck:  ## Python type checking (pyrefly and ty; the typing suite, examples and docs' examples with pyright, mypy, pyrefly and ty)
 	uv run pyrefly check
 	uv run ty check python/dynamoxy
 	uv run python scripts/check_typing.py
@@ -40,8 +40,11 @@ test-rust:  ## Rust unit tests (and parity scenarios on the in-memory backend)
 e2e-rust:  ## Rust parity tests against the emulator (needs DYNAMOXY_TEST_ENDPOINT_URL)
 	cargo test -p dynamoxy-core --test emulator
 
-docs-check:  ## Code/docs consistency checks
+docs-check:  ## Code/docs consistency checks (also the API that the docs' prose names)
 	uv run python scripts/check_consistency.py
+
+doc-examples:  ## Run the Python blocks of the docs (part of `test`; type-checked by `typecheck`)
+	uv run pytest -n auto --dist worksteal tests/integration/test_doc_examples.py
 
 reference:  ## Regenerate generated reference docs
 	uv run python scripts/generate_reference.py

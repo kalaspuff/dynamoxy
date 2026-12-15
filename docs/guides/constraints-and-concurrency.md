@@ -5,6 +5,14 @@ on the item's current state. dynamoxy builds the common invariants of applicatio
 
 ## Unique values
 
+<!-- example: setup
+import asyncio
+from decimal import Decimal
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key
+-->
+
 ```python
 class User(dynamoxy.Model, table="users"):
     user_id: Attr[str] = partition_key()
@@ -42,6 +50,11 @@ guard is stale: `repair_unique()` deletes it (see below), and the write succeeds
 **Verifying and repairing guards.** `verify_unique()` compares a model's items with its guard
 items in one consistent scan of the table, and `repair_unique()` fixes what it can:
 
+<!-- example: setup
+client = dynamoxy.testing.memory_client(tables=(User,))
+await User.create(client, user_id="u1", email="ada@example.com")
+-->
+
 ```python
 users = client.model(User)
 report = await users.verify_unique(segments=4)  # parallel scan
@@ -50,7 +63,10 @@ report.orphaned    # guards their value's item does not own (.reason, .owner, .h
 report.duplicates  # values several items hold (.keys, .owner): change the data
 report.invalid     # values that cannot be unique (collections in Any fields)
 repair = await users.repair_unique(report)  # or repair_unique() to scan again
-repair.created, repair.deleted, repair.reassigned, repair.skipped
+repair.created     # the missing guards it created
+repair.deleted     # orphaned guards it deleted, and those it gave to their value's item:
+repair.reassigned
+repair.skipped     # fixes whose data changed since the scan: verify again
 ```
 
 Each fix is a small transaction that holds only while the data is as the scan saw it. A missing
@@ -143,6 +159,22 @@ instance that was not loaded, or deleted and created again: a counter would star
 and a stale instance would match it again
 ([ADR 0022](../adr/0022-versions-are-random-tokens.md)).
 
+<!-- example: new-namespace: the User of this section has a version and tags -->
+
+<!-- example: setup
+import asyncio
+from decimal import Decimal
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    tags: Attr[set[str]] = field(default_factory=set)
+    version: Attr[str] = dynamoxy.version()
+-->
+
 ```python
 async def add_tag(users: dynamoxy.Repository[User], user_id: str, tag: str) -> User:
     for attempt in range(5):
@@ -177,6 +209,31 @@ transaction planned again sends the same request (see [Transactions](transaction
 ## Conditions as business rules
 
 Any write takes `condition=`. Typical rules:
+
+<!-- example: setup
+class Account(dynamoxy.Model, table="accounts"):
+    account_id: Attr[str] = partition_key()
+    balance: Attr[Decimal]
+
+
+class Order(dynamoxy.Model, table="orders"):
+    order_id: Attr[str] = partition_key()
+    status: Attr[str]
+
+
+class Counter(dynamoxy.Model, table="counters"):
+    counter_id: Attr[str] = partition_key()
+    hits: Attr[int] = field(default=0)
+
+
+client = dynamoxy.testing.memory_client(tables=(User, Account, Order, Counter))
+await User.create(client, user_id="u1")
+await add_tag(client.model(User), "u1", "vip")
+accounts, orders, counters = client.model(Account), client.model(Order), client.model(Counter)
+account_id, amount, user_id, window = "a1", Decimal(30), "u1", "2026-12-15T10:00"
+await Account.create(client, account_id=account_id, balance=Decimal(100))
+order = await Order.create(client, order_id="o1", status="paid")
+-->
 
 ```python
 # Never overdraw.

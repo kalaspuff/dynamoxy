@@ -31,7 +31,7 @@ examples/                        Runnable examples (executed by tests/integratio
 docs/                            Guides, reference (configuration/errors checked, events generated), ADRs
 skills/dynamoxy/SKILL.md         Skill for agents of applications using dynamoxy (copy into a project)
 .claude/skills/                  Skills for agents developing dynamoxy (this repository)
-scripts/                         check_consistency.py, check_typing.py, generate_reference.py, release.py, release_notes.py, smoke_test.py, benchmark.py,
+scripts/                         check_consistency.py, check_typing.py, doc_examples.py, doc_api_names.py, generate_reference.py, release.py, release_notes.py, smoke_test.py, benchmark.py,
                                  probe_dynamodb.sh and probe_backends.py (DynamoDB's answers, docs/parity)
 .github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml
 ```
@@ -53,6 +53,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Typing suite and examples with pyright, mypy, pyrefly and ty | `uv run python scripts/check_typing.py` |
 | Lint/format Rust | `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings` |
 | Docs drift checks | `uv run python scripts/check_consistency.py` |
+| Run the documentation's Python blocks (memory backend, and MiniStack where a block builds a `Client`) | `uv run pytest -n auto tests/integration/test_doc_examples.py` (`make doc-examples`); `uv run python scripts/doc_examples.py run docs/guides/x.md` runs one document |
 | Regenerate generated reference docs | `uv run python scripts/generate_reference.py` |
 | Release wheels for all Linux targets | `make wheels` |
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
@@ -163,6 +164,28 @@ the script), `python/dynamoxy/AGENT_GUIDE.md` and `skills/dynamoxy/SKILL.md` for
 behaviour, `docs/architecture.md` for structural changes, a new ADR for decisions, docstrings
 everywhere, and `CHANGELOG.md` notes under `[Unreleased]` when the commit message is not enough.
 The README stays short and links to the docs.
+
+Every ```python block of README.md, `docs/guides/`, AGENT_GUIDE.md, `skills/dynamoxy/SKILL.md` and `examples/README.md`
+is code that runs and type-checks: the blocks of a document run in order, in one namespace, as a
+reader follows them (`tests/integration/test_doc_examples.py`), and `scripts/check_typing.py`
+checks them with pyright, mypy, pyrefly and ty. `scripts/doc_examples.py` explains how; mark a
+block with an HTML comment right before it, which rendered documents do not show (nor does
+`dynamoxy guide`):
+
+- `<!-- example: setup` + code + `-->`: hidden code that runs before the next block: the
+  imports, models, client and data it uses without defining them. After a document's last block,
+  a setup runs after it (check a result there with `assert`).
+- `<!-- example: no-run: <reason> -->`: type-checked, not run (a Lambda handler, code that needs
+  AWS); `<!-- example: skip: <reason> -->`: neither, only for code that is wrong on purpose.
+- `<!-- example: new-namespace: <reason> -->`: the next block starts a new namespace, for a
+  document that declares the same name twice (a second version of a fixture or lifespan).
+
+Fix an example that fails rather than marking it: a block that cannot run in order (a deleted
+item used again, a stale instance saved) teaches readers the wrong thing. Keep setups short, and
+use the in-memory client there (`dynamoxy.testing.memory_client(tables=(...))`); a block that
+builds a `dynamoxy.Client` runs against MiniStack. The prose's inline code is checked too:
+`scripts/check_consistency.py` resolves `dynamoxy.X`, error names, methods of `client`, `users`,
+`tx`, models and their parameters against the package (`scripts/doc_api_names.py`).
 
 ## Commits, PRs and releases
 
