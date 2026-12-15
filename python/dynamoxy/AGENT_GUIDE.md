@@ -908,10 +908,6 @@ class Order(Model, table="app", entity="Order"):
 
 ## 10. Tables
 
-<!-- example: setup
-some_datetime = datetime.now(UTC)
--->
-
 ```python
 await client.create_tables(User, Event)  # ResourceInUseError if one exists (exist_ok=True skips)
 await client.ensure_tables(User, Event)  # creates what is missing: tables, global indexes, TTL
@@ -923,10 +919,10 @@ await table.update_settings(billing=dynamoxy.Billing.provisioned(5, 5), stream="
 await table.update_settings(deletion_protection=True)
 await table.enable_time_to_live("expires_at")
 await table.tag({"team": "payments"})
-await table.enable_point_in_time_recovery()
+recovery = await table.enable_point_in_time_recovery()
 backup = await table.create_backup("before-migration")
 await client.table("users-restored").restore_backup(backup.arn)
-await table.restore_to("users-yesterday", at=some_datetime)
+await table.restore_to("users-earliest", at=recovery.earliest_restorable)  # at=None: the latest
 ```
 
 `ensure_tables()` never deletes or changes keys; it raises `TypeError` when a table's key, the key
