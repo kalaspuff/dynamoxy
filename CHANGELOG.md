@@ -23,6 +23,18 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changed
 
+- [**breaking**] Common query mistakes fail before the request with a `ValidationError` that
+  names the field and says what to write instead, where DynamoDB answered with messages that named
+  the wrong attribute or none: a `where()` on a field that is not the sort key (with the `index=`
+  whose sort key it is), `is_in()`, `!=`, `|`, `~` or `&` in `where()`, `begins_with()` on a number
+  sort key, `between()` with reversed bounds, and a query `filter()` on a key attribute. Two sort
+  key conditions raise `ValidationError` too, where they raised `ValueError`. `query(email=...)`
+  without `index=` says which index to query. A missing table's `ResourceNotFoundError` names the
+  table (model, logical name, `table_prefix`, region or endpoint) and has `.table`, and a failure
+  to connect is one line naming the endpoint and the cause instead of the AWS SDK's error dump.
+  A model constructor called with positional arguments says that fields are keyword arguments
+  ([ADR 0033](docs/adr/0033-query-mistakes-raise-dynamodbs-error-before-the-request.md),
+  [errors and retries](docs/guides/errors-and-retries.md#mistakes-that-say-what-to-change)).
 - [**breaking**] Model writes (`create`, `put`, `save`, `update`, upserts, `delete`, and their
   forms in transactions and batches, and `tx.check()`) refuse a partition key value that starts with `_unique#`,
   the key space of unique values' guard items in the same table, with `ValidationError` before any

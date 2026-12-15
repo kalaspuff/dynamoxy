@@ -110,6 +110,8 @@ __all__ = [
 # ConditionalCheckFailedError the key of the item when raised by a model write.
 ValidationError.errors = ()
 ConditionalCheckFailedError.key = None
+# The physical name of the table a ResourceNotFoundError of an item, query or table call names.
+ResourceNotFoundError.table = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +156,61 @@ def validation_error(message: str, errors: Sequence[FieldError] = ()) -> Validat
     error.errors = tuple(errors)
     error.message = message
     return error
+
+
+@dataclass(frozen=True, slots=True)
+class MissingTable:
+    """A table a call names, as :func:`name_missing_table` describes it."""
+
+    physical: str
+    logical: str | None = None
+    model: type | None = None
+
+
+def name_missing_table(
+    error: ResourceNotFoundError, tables: Sequence[MissingTable], *, location: str, table_prefix: str, check: str
+) -> None:
+    """Rewrites the message of a ``ResourceNotFoundException`` to name the table and what to check.
+
+    DynamoDB answers a call of a table that does not exist with "Requested resource not found",
+    without the table's name: the message names it (its physical name, and the model and logical
+    name that gave it), where it was looked for, and the usual fixes. ``.table`` holds the
+    physical name when the call names one table; the code, request id and retry classification
+    stay as they were, and so does ``.message`` (DynamoDB's). ``location`` says where the table
+    was looked for, ``check`` which settings of the client choose it.
+    """
+    if not tables:
+        return
+    original = str(error)
+    operation = getattr(error, "operation", None)
+    service = f"{error.code}: {error.message}" if getattr(error, "code", None) else original
+
+    def describe(table: MissingTable) -> str:
+        text = repr(table.physical)
+        origin: list[str] = []
+        if table.model is not None:
+            origin.append(table.model.__name__)
+        if table.logical is not None and table.logical != table.physical:
+            if table.physical == f"{table_prefix}{table.logical}" and table_prefix:
+                origin.append(f"table {table.logical!r} with table_prefix {table_prefix!r}")
+            else:
+                origin.append(f"table {table.logical!r} in table_names")
+        return f"{text} ({', '.join(origin)})" if origin else text
+
+    models = [table.model.__name__ for table in tables if table.model is not None]
+    if models:
+        create = f"await client.ensure_tables({', '.join(dict.fromkeys(models))})"
+    elif len(tables) == 1:
+        create = f"await client.table({(tables[0].logical or tables[0].physical)!r}).create(...)"
+    else:
+        create = "client.ensure_tables() of their models"
+    if len(tables) == 1:
+        subject = f"table {describe(tables[0])} does not exist"
+        error.table = tables[0].physical
+    else:
+        subject = f"a table of the request does not exist, one of {', '.join(describe(table) for table in tables)}"
+    prefix = f"{operation} failed: " if operation else ""
+    error.args = (f"{prefix}{subject} {location}: create it ({create}), or check {check} ({service})",)
 
 
 class ItemDecodeError(ValidationError):

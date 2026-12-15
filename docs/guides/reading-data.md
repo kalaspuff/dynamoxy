@@ -161,8 +161,18 @@ Queries are immutable: every builder method returns a new query.
 
 `where()` takes the one sort key condition DynamoDB allows per query: combine bounds with
 `between()` (two `where()` calls, or a sort key value given to `query()` and a `where()`, raise
-`ValueError`). For a templated sort key with a constant prefix (`"ORDER#{order_id}"`), the
+`ValidationError`). For a templated sort key with a constant prefix (`"ORDER#{order_id}"`), the
 `where()` condition replaces the `begins_with` dynamoxy adds otherwise.
+
+What DynamoDB refuses in a query is refused before the request, with a `ValidationError` that
+names the field and says what to write instead: a `where()` on another attribute than the sort
+key of what the query reads (a field that is the sort key of a local or global index with the
+same partition key gets the `index=` to query it with), `is_in()`, `!=`, `|`, `~` or conditions
+joined with `&` in `where()`, `begins_with()` on a number sort key, `between()` with its lower
+bound above its upper bound, and a `filter()` on the partition or sort key of what the query
+reads (scans filter on any attribute, and an index query on the table's keys). A query by an
+index's partition key without `index=` (`users.query(email=...)`) raises `ValueError` saying
+which `index=` to add.
 
 ### Filters cost reads
 
