@@ -150,6 +150,22 @@ async def maybe_await[T](value: T | Awaitable[T]) -> T:
     return value
 
 
+#: The exponents of DynamoDB's numbers (``Decimal.adjusted()``): magnitudes from 1E-130 to below
+#: 1E+126 (and zero).
+NUMBER_EXPONENTS = range(-130, 126)
+
+
+def number_out_of_range(value: Decimal) -> str | None:
+    """Why DynamoDB cannot store a finite ``Decimal``, or ``None`` when it can by its magnitude.
+
+    Checked before anything expands the number: ``Decimal("1e999999999")`` is 11 characters, and
+    its digits written out (``format(value, "f")``, ``int(value)``) take a gigabyte and seconds.
+    """
+    if value.is_zero() or value.adjusted() in NUMBER_EXPONENTS:
+        return None
+    return "outside DynamoDB's number range (magnitudes from 1E-130 to 9.9999999999999999999999999999999999999E+125)"
+
+
 def number_text(value: float | Decimal) -> str:
     """The text DynamoDB stores a number as: no exponent, no trailing fractional zeros, ``0`` for zero.
 
@@ -163,6 +179,11 @@ def number_text(value: float | Decimal) -> str:
         from dynamoxy import _core
 
         return _core.value_to_wire(value)["N"]
+    if value.is_zero():
+        return "0"  # whatever its exponent: 0E+999999999 written out is a billion zeros
+    problem = number_out_of_range(value) if value.is_finite() else "not a finite number"
+    if problem is not None:
+        raise ValueError(f"DynamoDB cannot store this number: {problem}")
     text = format(value, "f")
     if "." in text:
         text = text.rstrip("0").rstrip(".")
