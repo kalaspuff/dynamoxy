@@ -49,7 +49,9 @@ optimistic locking · transactions · single-table design · tables · the dict-
 9. **Never put secrets or personal data in key names or events.** Keys appear in logs, metrics
    and traces as table names and counts only; dynamoxy never logs item contents, and its error
    messages leave out keys and values (`error.key`, `error.value` and `FieldError.value` hold
-   them: log them only when they are not personal data).
+   them: log them only when they are not personal data). The guard item of a `unique=True`
+   value has the value in its key (`_unique#User#email#ada@example.com`), which exports, backups
+   and streams carry.
 10. **Test with `dynamoxy.testing.memory_client()`.** It is an in-memory DynamoDB with the same
     semantics (expressions, conditions, indexes, transactions, limits), so tests need no AWS
     account, Docker or emulator.
@@ -172,8 +174,11 @@ class Entry(Model, table="ledger"):
 ```
 
 `field()` options: `default`, `default_factory`, `unique`, `min_length`, `max_length`,
-`pattern` (full match), `ge`, `gt`, `le`, `lt`, `validators` (callables `value -> value`),
-`immutable`, `attribute_name`, `codec`, `template`, `description`, `repr`. A `default_factory`
+`pattern` (full match, unlike pydantic's and FastAPI's search: anchor a pattern you share with
+them), `ge`, `gt`, `le`, `lt`, `validators` (callables `value -> value`), `immutable`,
+`attribute_name`, `codec`, `template`, `description`, `repr`. The constraints check the value as
+given, then the validators run in order: a validator that normalizes (`str.strip`) runs after
+`pattern`, so check the format of the normalized value in the validator. A `default_factory`
 of one parameter gets the values of the fields declared before it, as in pydantic
 (`ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))`): it runs for new
 instances without the value and for stored items without the attribute.
@@ -191,7 +196,14 @@ Automatic fields are set by dynamoxy and are not constructor arguments:
 annotation decides whether it can be `None`, which is no expiry (no attribute):
 `expires_at: Attr[datetime | None] = ttl(default=None)` for items that may never expire, or
 `expires_at: Attr[datetime] = ttl(default_factory=lambda values: ...)` when every item must:
-`None` is then refused, and a stored item without the attribute reads the default.
+`None` is then refused, and a stored item without the attribute reads the default. DynamoDB
+deletes expired items within days, and reads return them until then: filter on the attribute
+(`.filter(Session.expires_at > now)`, or check it after `get()`) where an expired item must not
+count, such as an idempotency record.
+
+Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
+(equal, but its JSON differs). Quantize on read (a validator, or pydantic's `AfterValidator`)
+where the exponent matters, such as prices in an API.
 
 Timestamp formats: `"iso"` (default, `2026-10-13T08:48:47.966937+00:00`), `"iso_z"`
 (`2026-10-13T08:48:47.966937Z`, the RFC 3339 style with a `Z` suffix), `"epoch"` and
@@ -334,7 +346,9 @@ Key templates build keys from other fields (`partition_key(template="CUSTOMER#{c
 `field(template="STATUS#{status}")`). Templated fields are derived, never passed to the
 constructor, and are recomputed on every write, including `update()` of the fields they use.
 A template whose field is `None`, or a value its codec stores as no attribute, stores no
-attribute at all (the item stays out of sparse indexes keyed on it). See section 9.
+attribute at all (the item stays out of sparse indexes keyed on it). See section 9. Templates are
+rendered, never parsed: an item must store the fields a template uses, so a table written by
+another tool, whose keys hold values no attribute does, needs plain key fields (section 9).
 
 ### Pydantic models
 
@@ -363,6 +377,12 @@ attributes are expression paths at runtime; wrap them in `dynamoxy.attr()` for s
 Aliases (`Field(alias=...)`, `alias_generator`) rename fields in pydantic's input and output
 only: items store field names (or `AttributeName`), and read back with or without
 `populate_by_name`; only an `AliasPath` validation alias needs `populate_by_name=True`.
+A union of pydantic models (a discriminated union such as `list[Paragraph | Image]`) is not
+stored: the first use of the model raises `TypeError`; give the field a codec of its own
+(`UseCodec`, a `dynamoxy.codecs.Codec` around pydantic's `TypeAdapter`). Leave pydantic's mypy
+plugin (`pydantic.mypy`) off for modules with dynamoxy models: it drops inherited fields from
+the constructor of a model that subclasses an existing one, and refuses index declarations
+without `ClassVar[...]`; mypy reads dynamoxy's models without it.
 
 To store an existing pydantic model without changing it, subclass it together with
 `dynamoxy.PydanticModel` and re-declare only the fields that need a marker
@@ -675,11 +695,16 @@ in one request: `batch_put()`, `batch_delete()` and the batch writer keep the la
 refused for models with unique attributes (guard items need transactions). If items stay
 unprocessed after every retry round, or their request failed (a retryable error in every round,
 or one that is not retried, which stops the batch), `UnprocessedItemsError.unprocessed` lists
-them and `.error` holds the request's error; only the writes that were made update their
+them, as `("put", item)` or `("delete", key)` pairs of stored dicts (match them to your data by
+key), and `.error` holds the request's error; only the writes that were made update their
 instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
 validation raised) keeps the other writes queued; what its `UnprocessedItemsError` reports is no
 longer queued. A block that raises writes nothing more; `await batch.flush()` writes what is still
 queued.
+
+A put (`put()`, batch puts) replaces the whole item, attributes that other writers set by
+`update()` included (a "processed" flag, a counter): send it only for new items, or with a
+condition.
 
 A write of a loaded instance (`save()`, `put()`, batch puts) keeps the stored attributes that no
 field declares (written by a newer version of the application during a rolling deploy, or by
@@ -740,7 +765,13 @@ async def rename(user_id: str, name: str) -> User:
 ```
 
 `update()` of an instance checks the version too; `update()` of a key does not (the atomic
-actions are safe without it). Versions are random tokens (`Attr[str]`), not counters: an instance
+actions are safe without it). A version a client sent (an HTTP `If-Match`) needs no read:
+`users.update(User.key(user_id), User.name.set(name), condition=User.version == expected)`
+raises `ConditionalCheckFailedError` (`.item` is the stored item; `ItemNotFoundError` when it is
+missing). Every write, `update()` by key included, gives the item a new version and
+`updated_at`: a counter on a versioned item (comments, views) makes every editor's version
+stale and moves it in indexes sorted by `updated_at`; keep such counters in an item of their
+own. Versions are random tokens (`Attr[str]`), not counters: an instance
 loaded before the item was replaced or deleted and created again never matches them.
 
 ## 8. Transactions
