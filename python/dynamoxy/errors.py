@@ -13,6 +13,7 @@ DynamoDB also carry ``.code`` (e.g. ``"ConditionalCheckFailedException"``), ``.m
     DynamoxyError
     ├── ConfigurationError
     ├── ValidationError                  (.errors: field errors for model validation)
+    │   ├── InvalidCursorError           a cursor query.after() cannot continue
     │   ├── ItemTooLargeError            an item over DynamoDB's 400 KB limit
     │   └── ItemDecodeError              a stored item does not match its model
     ├── ItemNotFoundError                get_or_raise() found nothing
@@ -81,6 +82,7 @@ __all__ = [
     "FieldError",
     "IdempotentParameterMismatchError",
     "InternalServerError",
+    "InvalidCursorError",
     "ItemAlreadyExistsError",
     "ItemCollectionSizeLimitExceededError",
     "ItemDecodeError",
@@ -168,6 +170,16 @@ class ItemDecodeError(ValidationError):
         self.key = key
         self.message = message
         self.errors: tuple[FieldError, ...] = ()
+
+
+class InvalidCursorError(ValidationError):
+    """A cursor that ``query.after()`` cannot continue.
+
+    It is not one dynamoxy produced, or it continues a query of another partition (or table or
+    index). Raised before any request. A cursor comes from a client, so answer it as invalid input (400).
+    ``.errors`` holds one :class:`FieldError` for ``cursor``, without its value (a cursor holds
+    key values).
+    """
 
 
 class StreamRecordError(ItemDecodeError):

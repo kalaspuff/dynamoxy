@@ -433,9 +433,9 @@ async def test_cursors_of_another_partition_are_refused_before_any_request(
         with pytest.raises(dynamoxy.ValidationError, match="invalid cursor: it continues a query of another partition"):
             events.query(stream="b").after(page.cursor)
         raw = events.table.query(dynamoxy.F("stream") == "b")
-        with pytest.raises(dynamoxy.ValidationError, match="another partition"):
+        with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
             raw.after(page.cursor)
-        with pytest.raises(dynamoxy.ValidationError, match="another partition"):
+        with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
             events.query(stream="b").after({"seq": 0})
     assert collected.calls == 0
     following = await events.query(stream="a").page_size(1).after(page.cursor).page()
@@ -475,13 +475,13 @@ async def test_cursors_are_checked_on_index_collection_and_float_partitions(clie
     assert len(await collection.query(sensor=0.1).after(mixed.cursor).all()) == 2
     by_site = await readings.query(index=Reading.by_site, site="x").page_size(1).page()
     assert len(await readings.query(index=Reading.by_site, site="x").after(by_site.cursor).all()) == 2
-    with pytest.raises(dynamoxy.ValidationError, match="another partition"):
+    with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
         readings.query(sensor=0.2).after(page.cursor)
-    with pytest.raises(dynamoxy.ValidationError, match="another partition"):
+    with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
         collection.query(sensor=0.2).after(mixed.cursor)
-    with pytest.raises(dynamoxy.ValidationError, match="another partition"):
+    with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
         readings.query(index=Reading.by_site, site="y").after(by_site.cursor)
-    with pytest.raises(dynamoxy.ValidationError, match="another table or index"):
+    with pytest.raises(dynamoxy.InvalidCursorError, match="another table or index"):
         readings.query(index=Reading.by_site, site="x").after(page.cursor)
 
 

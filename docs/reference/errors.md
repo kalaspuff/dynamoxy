@@ -22,6 +22,7 @@ bounds are in the wrong order.
 DynamoxyError
 ├── ConfigurationError
 ├── ValidationError                         .errors: tuple[FieldError, ...]
+│   ├── InvalidCursorError
 │   ├── ItemTooLargeError
 │   └── ItemDecodeError
 │       └── StreamRecordError               .sequence_number, .event_id
@@ -56,6 +57,7 @@ DynamoxyError
 | --- | --- | --- |
 | `ConfigurationError` | no | The client configuration is invalid (the native layer refused it) |
 | `ValidationError` | no | A value, key, expression or request is invalid: model validation (before any I/O; `.errors` lists every `FieldError`), local checks (limits, sizes, names) or DynamoDB's `ValidationException` |
+| `InvalidCursorError` | no | `query.after(cursor)` got a cursor that dynamoxy did not produce (or one longer than any key needs), or one that continues a query of another partition, table or index; raised before any request, with a `FieldError` for `cursor` (without its value) in `.errors`. A `ValidationError`: answer it as invalid input (400) |
 | `ItemTooLargeError` | no | DynamoDB refused an item over its 400 KB limit, which counts the item's entries in the table's local indexes too (`Item size has exceeded the maximum allowed size`, or `... to update ...` for `UpdateItem`); a `ValidationError`. A transaction that DynamoDB canceled for it carries one in the operation's `CancellationReason.error` and in `.errors`, and a batch in `UnprocessedItemsError.error`. Store large values elsewhere (S3) and keep a reference |
 | `FieldError` | — | Not an exception: one problem of a `ValidationError` (`.path`, `.message`, `.value`; `str()` and `repr()` leave the value out) |
 | `ItemDecodeError` | no | A stored item does not match its model (missing required attributes, wrong types); `.model`, `.key`, and `.errors` with each stored value in `FieldError.value` |

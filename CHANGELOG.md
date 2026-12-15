@@ -19,11 +19,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 ### Changed
 
 - [**breaking**] `query.after(cursor)` refuses a cursor of a query of another partition (another
-  tenant's, say) with `ValidationError` before any request, where DynamoDB refused it with an
-  unexplained `ValidationError` ("The query can return at most one row and cannot be
-  restarted", or the like). An invalid cursor raises `ValidationError` too
-  (`dynamoxy.query.decode_cursor()` included), where it raised `ValueError`: a cursor is input from a
-  client, like a key value.
+  tenant's, say) with `dynamoxy.InvalidCursorError`, a `ValidationError` with a `FieldError` for
+  `cursor`, before any request, where DynamoDB refused it with an unexplained `ValidationError`
+  ("The query can return at most one row and cannot be restarted", or the like). An invalid
+  cursor, or one longer than 16,384 characters, raises it too (`dynamoxy.query.decode_cursor()`
+  included), where it raised `ValueError`: a cursor is input from a client, like a key value.
 - [**breaking**] The in-memory backend follows three rules of DynamoDB that MiniStack 1.6 models
   too: it allows one change of a table's Time to Live an hour (a second `UpdateTimeToLive` within
   the hour raises `ValidationError`, "Time to live has been modified multiple times within a fixed

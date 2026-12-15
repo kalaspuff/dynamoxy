@@ -63,3 +63,18 @@ def test_crafted_deep_cursors_are_invalid(levels: int) -> None:
     cursor = base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
     with pytest.raises(dynamoxy.ValidationError, match="invalid cursor"):
         decode_cursor(cursor)
+
+
+def test_cursors_errors_are_invalid_cursor_errors_with_a_field_error() -> None:
+    with pytest.raises(dynamoxy.InvalidCursorError) as caught:
+        decode_cursor("not-a-cursor")
+    assert isinstance(caught.value, dynamoxy.ValidationError)
+    assert [(error.path, error.value) for error in caught.value.errors] == [("cursor", None)]
+
+
+def test_cursors_longer_than_any_key_are_refused_before_decoding() -> None:
+    longest = encode_cursor({"pk": "p" * 2048, "sk": "s" * 1024, "gpk": "g" * 2048, "gsk": "h" * 1024})
+    assert longest is not None
+    assert decode_cursor(longest)["pk"] == "p" * 2048
+    with pytest.raises(dynamoxy.InvalidCursorError, match="longer than"):
+        decode_cursor("A" * 20_000)

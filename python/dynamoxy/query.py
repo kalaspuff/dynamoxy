@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
 
 from dynamoxy import _core
 from dynamoxy._utils import stored_identity
-from dynamoxy.errors import DynamoxyError, FieldError, validation_error
+from dynamoxy.errors import DynamoxyError, FieldError, InvalidCursorError
 from dynamoxy.expressions import (
     And,
     Compare,
@@ -62,13 +62,20 @@ def encode_cursor(key: dict[str, Any] | None) -> str | None:
     return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
 
 
+#: The longest cursor decoded: a key of a table and an index holds at most four attributes of up
+#: to 2 KB each, which base64url JSON makes about 11 KB.
+MAX_CURSOR_LENGTH = 16_384
+
+
 def decode_cursor(cursor: str) -> dict[str, Any]:
     """The ``LastEvaluatedKey`` a cursor of :func:`encode_cursor` holds.
 
     Raises:
-        ValidationError: The cursor is not one dynamoxy produced (a cursor is input from a
-            client, like a key value).
+        InvalidCursorError: The cursor is not one dynamoxy produced (a cursor is input from a
+            client, like a key value), or longer than any cursor of a key.
     """
+    if len(cursor) > MAX_CURSOR_LENGTH:
+        raise _cursor_error(f"longer than {MAX_CURSOR_LENGTH} characters, which no key needs")
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
         wire = json.loads(base64.urlsafe_b64decode(padded.encode()))
@@ -85,9 +92,13 @@ def decode_cursor(cursor: str) -> dict[str, Any]:
         raise _cursor_error("it does not hold a key that dynamoxy encoded") from None
 
 
-def _cursor_error(problem: str) -> DynamoxyError:
-    """The ``ValidationError`` of a cursor, with a field error for ``cursor`` (without its value)."""
-    return validation_error(f"invalid cursor: {problem}", [FieldError("cursor", problem)])
+def _cursor_error(problem: str) -> InvalidCursorError:
+    """The error of a cursor, with a field error for ``cursor`` (without its value)."""
+    message = f"invalid cursor: {problem}"
+    error = InvalidCursorError(message)
+    error.errors = (FieldError("cursor", problem),)
+    error.message = message
+    return error
 
 
 def _partition_of(condition: Condition | None) -> tuple[str, Any] | None:
@@ -357,7 +368,7 @@ class _Reader[T]:
         """Continues after a cursor (``page.cursor``) or a raw ``LastEvaluatedKey``.
 
         Raises:
-            ValidationError: The cursor is not one dynamoxy produced, or it continues a query of
+            InvalidCursorError: The cursor is not one dynamoxy produced, or it continues a query of
                 another partition (checked before any request: the partition comes from the query,
                 never from the cursor).
         """
