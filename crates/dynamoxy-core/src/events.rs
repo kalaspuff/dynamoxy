@@ -76,11 +76,11 @@ macro_rules! event_kinds {
 event_kinds! {
     RequestRetry => ("request.retry", Info, "A request failed with a retryable error and will be retried after a delay."),
     RequestThrottled => ("request.throttled", Warning, "DynamoDB throttled a request (ProvisionedThroughputExceeded, ThrottlingException, RequestLimitExceeded)."),
-    RequestGaveUp => ("request.gave_up", Error, "A request still failed with a retryable error after the last attempt."),
+    RequestGaveUp => ("request.gave_up", Error, "A request still failed with a retryable error and gives up: after its last attempt, or when the next would start past total_timeout (field reason: max_attempts or total_timeout)."),
     RequestOutcomeUnknown => ("request.outcome_unknown", Warning, "A write may have been applied (an attempt timed out, lost its connection or got a 5xx), and no answer settled whether it was: it was not sent again, or the next attempt's answer may be the earlier attempt's doing."),
     RequestSlow => ("request.slow", Warning, "A request took longer than slow_operation_threshold."),
     BatchUnprocessed => ("batch.unprocessed", Info, "A batch request returned unprocessed items or keys, or failed after its attempts; they are sent again."),
-    BatchIncomplete => ("batch.incomplete", Error, "Unprocessed batch items or keys remained after batch_max_rounds rounds."),
+    BatchIncomplete => ("batch.incomplete", Error, "Unprocessed batch items or keys remained after batch_max_rounds rounds, or when the next round would start past total_timeout (field reason)."),
     TableCreated => ("table.created", Info, "A table was created."),
     TableUpdated => ("table.updated", Info, "A table's settings or indexes were updated."),
     TableDeleted => ("table.deleted", Info, "A table was deleted."),

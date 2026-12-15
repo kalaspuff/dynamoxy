@@ -20,6 +20,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   clients can neither read the key values in a cursor nor forge one or take it to another query;
   `after()` refuses any other cursor with `InvalidCursorError`. A list of secrets rotates them
   ([ADR 0031](docs/adr/0031-sealed-cursors.md), [reading data](docs/guides/reading-data.md#sealed-cursors)).
+- `RetryPolicy(total_timeout=...)` bounds a call's total time across its attempts and delays: no
+  retry starts past it, the last attempt's timeout is cut to the time left, and the call ends as
+  when its attempts run out (its last error, or `WriteOutcomeUnknownError` for a write that may
+  have been applied, which model writes settle by write id). `request.gave_up` and
+  `batch.incomplete` have a `reason` field. It replaces the guide's advice to wrap calls in
+  `asyncio.timeout()`, which raises `TimeoutError` without settling or recording the call
+  ([errors and retries](docs/guides/errors-and-retries.md#timeouts)).
 
 ### Changed
 
@@ -103,6 +110,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   statuses, and the bounds of a range often come from a request.
 - `Client(endpoint_url=...)` refuses a URL with credentials in it (`user:password@`), which the
   connect event would have logged.
+- `field(attribute_name=...)` must be a `str` (a `TypeError` when the model's schema is built),
+  and the generated decoder writes field and attribute names with `str`'s own `repr()`: a `str`
+  subclass whose `__repr__` returned code ran it when the schema was built.
 - A failed `tx.check()`, and a failed `condition=` of a dict-level transaction operation
   (`tx.put_item()`, ...), give the cancellation reason a `ConditionalCheckFailedError` (with
   `.item`, `None` when no item has the key, and `.key`) in `reason.error` and `error.errors`, as

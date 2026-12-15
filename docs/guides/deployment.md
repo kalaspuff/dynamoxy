@@ -141,7 +141,9 @@ note that unique guard items live under `_unique#...` partition keys.
 - [ ] Tables managed by infrastructure as code (or `ensure_tables()` in a deploy step), with
       point-in-time recovery and deletion protection enabled.
 - [ ] One client per process, created after fork, closed at shutdown.
-- [ ] Retry policy and timeouts fit your latency budget.
+- [ ] Retry policy and timeouts fit your latency budget: `RetryPolicy(total_timeout=...)` bounds
+      a call's attempts and delays together (see
+      [timeouts](errors-and-retries.md#timeouts)), rather than `asyncio.timeout()` around it.
 - [ ] Logging of `dynamoxy.*` at `INFO` (or `WARNING`) with structured output; alerts on
       `request.gave_up` and `operation.failed`.
 - [ ] OpenTelemetry configured, if you use tracing.
