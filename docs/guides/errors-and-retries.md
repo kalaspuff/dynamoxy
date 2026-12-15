@@ -5,6 +5,44 @@
 Most code needs only a few errors; the [errors reference](../reference/errors.md) lists them
 all.
 
+<!-- example: setup
+import uuid
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, sort_key
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    name: Attr[str] = field(min_length=1)
+
+
+@dataclass
+class Response:  # what a web framework would return
+    status: int
+    body: Any
+
+
+def conflict(message: str) -> Response:
+    return Response(409, message)
+
+
+def bad_request(errors: dict[str, str]) -> Response:
+    return Response(400, errors)
+
+
+def created(user: User) -> Response:
+    return Response(201, user.to_dict())
+
+
+client = dynamoxy.testing.memory_client(tables=(User,))
+users = client.model(User)
+-->
+
 ```python
 async def register(user_id: str, email: str, name: str) -> Response:
     try:
@@ -61,6 +99,12 @@ The core retries retryable failures with exponential backoff and full jitter:
 
 Conditional failures, validation errors and access errors are never retried. Each retry emits
 `request.retry` (and `request.throttled`); exhaustion emits `request.gave_up`.
+
+<!-- example: setup
+assert (await register("u1", "ada@example.com", "Ada")).status == 201
+assert (await register("u2", "ada@example.com", "Bo")).status == 409
+assert (await register("u3", "cy@example.com", "")).status == 400
+-->
 
 ```python
 dynamoxy.Client(retry=dynamoxy.RetryPolicy(max_attempts=8, base_delay=0.1, max_delay=10))  # batch jobs
@@ -158,6 +202,17 @@ A write that must apply exactly once even when the application repeats it (a pay
 count) can go alone into a transaction with a token of your own, such as the idempotency key of
 the request that asked for it. Within 10 minutes, DynamoDB applies the same token once:
 
+<!-- example: setup
+class Account(dynamoxy.Model, table="accounts"):
+    account_id: Attr[str] = partition_key()
+    balance: Attr[Decimal]
+
+
+await client.create_tables(Account)
+account = await Account.create(client, account_id="a1", balance=Decimal(100))
+request_id, amount = str(uuid.uuid4()), Decimal(10)
+-->
+
 ```python
 async with client.transaction(token=request_id) as tx:
     tx.update(account, Account.balance.add(-amount))
@@ -190,6 +245,16 @@ else was), and `.error` (also `__cause__`) holds the request's error, `None` whe
 returned the items unprocessed. `.retryable` follows that error. Nothing is silently dropped,
 and since batch writes are unconditional, writing `.unprocessed` again is safe.
 
+<!-- example: setup
+class Event(dynamoxy.Model, table="events"):
+    stream: Attr[str] = partition_key()
+    seq: Attr[int] = sort_key()
+
+
+events = client.model(Event)  # its table is missing
+items = [Event(stream="s1", seq=seq) for seq in range(30)]
+-->
+
 ```python
 try:
     await events.batch_put(items)
@@ -198,3 +263,7 @@ except dynamoxy.UnprocessedItemsError as error:
         ...  # the table is missing: nothing of .unprocessed was written
     left = [item for kind, item in error.unprocessed]
 ```
+
+<!-- example: setup
+assert len(left) == 30
+-->
