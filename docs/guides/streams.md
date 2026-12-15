@@ -134,8 +134,8 @@ async def count(order: Order) -> None:
             tx.update(order, Order.counted_at.set(datetime.now(UTC)), condition=Order.counted_at.not_exists())
             tx.update({"customer_id": order.customer_id}, Customer.orders.add(1), model=Customer)
     except dynamoxy.TransactionCanceledError as error:
-        if not error.cancellation_reasons[0].failed:  # the marker's condition: counted already
-            raise
+        if not any(reason.failed and reason.step == 0 for reason in error.cancellation_reasons):
+            raise  # another failure: the marker's own means the order was counted already
 
 
 def handler(event, context):

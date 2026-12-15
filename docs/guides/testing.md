@@ -251,10 +251,10 @@ DynamoDB, so races between requests can be tested; `latency=` widens their windo
 
 ## Time to Live
 
-`testing.purge_expired(client, at=datetime)` (synchronous, returns how many it deleted) deletes items whose TTL is at or before `at` (now by
-default), as DynamoDB's background process would. Like DynamoDB, it leaves items whose TTL is
-more than five years in the past, such as `0` or a date decades ago: they are never considered
-for expiry.
+`testing.purge_expired(client, at=datetime)` (synchronous, returns how many it deleted) deletes
+items whose TTL is at or before `at` (now by default), as DynamoDB's background process would.
+Like DynamoDB, it leaves items whose TTL is more than five years in the past, such as `0` or a
+date decades ago: they are never considered for expiry.
 
 ## Events
 
