@@ -79,6 +79,10 @@ def test_retry_policies_validate_counts_and_convert_durations() -> None:
     assert policy.to_core()["base_delay"] == 0.01
     assert dynamoxy.RetryPolicy(base_delay=timedelta(milliseconds=10)).max_delay == 5.0
     assert dynamoxy.RetryPolicy().to_core()["total_timeout"] is None
+    policy = dynamoxy.RetryPolicy(total_timeout=timedelta(seconds=2))
+    assert (policy.total_timeout, policy.to_core()["total_timeout"]) == (2.0, 2.0)
+    with pytest.raises(ValueError, match="max_delay"):
+        dynamoxy.RetryPolicy(base_delay=timedelta(seconds=10), max_delay=timedelta(seconds=1))
 
 
 def test_connection_options_reach_the_core() -> None:
@@ -94,10 +98,6 @@ def test_connection_options_reach_the_core() -> None:
         dynamoxy.Client(max_connections=1.5)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="connection_idle_timeout must be a positive"):
         dynamoxy.Client(connection_idle_timeout=0)
-    policy = dynamoxy.RetryPolicy(total_timeout=timedelta(seconds=2))
-    assert (policy.total_timeout, policy.to_core()["total_timeout"]) == (2.0, 2.0)
-    with pytest.raises(ValueError, match="max_delay"):
-        dynamoxy.RetryPolicy(base_delay=timedelta(seconds=10), max_delay=timedelta(seconds=1))
 
 
 async def test_huge_durations_mean_no_limit() -> None:
