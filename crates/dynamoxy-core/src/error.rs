@@ -223,14 +223,30 @@ pub struct ServiceError {
     pub cancellation_reasons: Vec<CancellationReason>,
 }
 
+/// A service message without the values DynamoDB quotes in it.
+///
+/// DynamoDB names some refused operands with their values (`The BETWEEN operator requires upper
+/// bound to be greater than or equal to lower bound; lower bound operand: AttributeValue:
+/// {S:...}, ...`): such values come from items and requests (key values, personal data), and
+/// messages end up in logs, traces and exception texts. Everything from the first
+/// `AttributeValue:` on is left out, as a value may hold any character.
+#[must_use]
+pub fn without_values(message: String) -> String {
+    match message.find("AttributeValue:") {
+        Some(at) => format!("{}(values left out)", &message[..at]),
+        None => message,
+    }
+}
+
 impl ServiceError {
-    /// A service error with `code` (classified with [`ErrorKind::from_code`]).
+    /// A service error with `code` (classified with [`ErrorKind::from_code`]); values quoted in
+    /// `message` are left out (see [`without_values`]).
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         let code = code.into();
         Self {
             kind: ErrorKind::from_code(&code),
             code,
-            message: message.into(),
+            message: without_values(message.into()),
             operation: "",
             request_id: None,
             status: Some(400),
@@ -406,6 +422,18 @@ mod tests {
         );
         assert!(!ServiceError::validation("One or more parameter values were invalid").is_item_too_large());
         assert!(!ServiceError::new("InternalServerError", ITEM_SIZE_MESSAGES[0]).is_item_too_large(), "not a refusal");
+    }
+
+    #[test]
+    fn service_messages_leave_out_quoted_values() {
+        let error = ServiceError::validation(
+            "Invalid KeyConditionExpression: The BETWEEN operator requires upper bound to be greater than or equal to \
+             lower bound; lower bound operand: AttributeValue: {S:ada@example.com}, upper bound operand: \
+             AttributeValue: {S:a}",
+        );
+        assert!(!error.message.contains("ada@example.com"));
+        assert!(error.message.ends_with("lower bound operand: (values left out)"), "{}", error.message);
+        assert_eq!(ServiceError::validation("no values here").message, "no values here");
     }
 
     #[test]
