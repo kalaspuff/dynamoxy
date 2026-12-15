@@ -42,6 +42,9 @@ use crate::types::{
 #[derive(Clone, Debug)]
 pub struct AwsBackend {
     client: aws_sdk_dynamodb::Client,
+    /// Where requests go, for the messages of failures to connect: the `endpoint_url`, or
+    /// DynamoDB's endpoint of the region.
+    endpoint: std::sync::Arc<str>,
 }
 
 fn no_extra<E>(_: &E) -> Extra {
@@ -87,7 +90,13 @@ impl AwsBackend {
                 ));
             }
         }
-        Ok(Self { client: aws_sdk_dynamodb::Client::from_conf(builder.build()) })
+        let sdk_config = builder.build();
+        let endpoint = match (&config.endpoint_url, sdk_config.region()) {
+            (Some(endpoint), _) => endpoint.clone(),
+            (None, Some(region)) => format!("DynamoDB's endpoint in {region}"),
+            (None, None) => "DynamoDB".to_owned(),
+        };
+        Ok(Self { client: aws_sdk_dynamodb::Client::from_conf(sdk_config), endpoint: endpoint.into() })
     }
 }
 
@@ -252,7 +261,7 @@ impl Backend for AwsBackend {
             .set_return_consumed_capacity(convert::return_consumed_capacity(input.return_consumed_capacity))
             .send()
             .await
-            .map_err(|error| map_error("GetItem", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "GetItem", error, no_extra))?;
         Ok(GetItemOutput {
             item: convert::optional_item(output.item)?,
             consumed_capacity: output.consumed_capacity.as_ref().map(convert::consumed_capacity),
@@ -279,7 +288,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| {
-                map_error("PutItem", error, |error| match error {
+                map_error(&self.endpoint, "PutItem", error, |error| match error {
                     PutItemError::ConditionalCheckFailedException(failure) => condition_item(failure),
                     _ => Extra::None,
                 })
@@ -315,7 +324,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| {
-                map_error("UpdateItem", error, |error| match error {
+                map_error(&self.endpoint, "UpdateItem", error, |error| match error {
                     UpdateItemError::ConditionalCheckFailedException(failure) => condition_item(failure),
                     _ => Extra::None,
                 })
@@ -350,7 +359,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| {
-                map_error("DeleteItem", error, |error| match error {
+                map_error(&self.endpoint, "DeleteItem", error, |error| match error {
                     DeleteItemError::ConditionalCheckFailedException(failure) => condition_item(failure),
                     _ => Extra::None,
                 })
@@ -384,7 +393,7 @@ impl Backend for AwsBackend {
             .set_return_consumed_capacity(convert::return_consumed_capacity(input.return_consumed_capacity))
             .send()
             .await
-            .map_err(|error| map_error("Query", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "Query", error, no_extra))?;
         Ok(QueryOutput {
             items: output.items.unwrap_or_default().into_iter().map(convert::item_from_sdk).collect::<Result<_>>()?,
             count: output.count.max(0) as u32,
@@ -413,7 +422,7 @@ impl Backend for AwsBackend {
             .set_return_consumed_capacity(convert::return_consumed_capacity(input.return_consumed_capacity))
             .send()
             .await
-            .map_err(|error| map_error("Scan", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "Scan", error, no_extra))?;
         Ok(QueryOutput {
             items: output.items.unwrap_or_default().into_iter().map(convert::item_from_sdk).collect::<Result<_>>()?,
             count: output.count.max(0) as u32,
@@ -436,7 +445,7 @@ impl Backend for AwsBackend {
             .set_return_consumed_capacity(convert::return_consumed_capacity(input.return_consumed_capacity))
             .send()
             .await
-            .map_err(|error| map_error("BatchGetItem", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "BatchGetItem", error, no_extra))?;
         Ok(BatchGetItemOutput {
             consumed_capacity: convert::consumed_capacities(output.consumed_capacity.as_deref()),
             responses: output
@@ -474,7 +483,7 @@ impl Backend for AwsBackend {
             ))
             .send()
             .await
-            .map_err(|error| map_error("BatchWriteItem", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "BatchWriteItem", error, no_extra))?;
         Ok(BatchWriteItemOutput {
             consumed_capacity: convert::consumed_capacities(output.consumed_capacity.as_deref()),
             item_collection_metrics: convert::item_collection_metrics_map(output.item_collection_metrics)?,
@@ -515,7 +524,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| {
-                map_error("TransactGetItems", error, |error| match error {
+                map_error(&self.endpoint, "TransactGetItems", error, |error| match error {
                     TransactGetItemsError::TransactionCanceledException(canceled) => cancellation_reasons(canceled),
                     _ => Extra::None,
                 })
@@ -545,7 +554,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| {
-                map_error("TransactWriteItems", error, |error| match error {
+                map_error(&self.endpoint, "TransactWriteItems", error, |error| match error {
                     TransactWriteItemsError::TransactionCanceledException(canceled) => cancellation_reasons(canceled),
                     _ => Extra::None,
                 })
@@ -575,7 +584,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| {
-                map_error("ExecuteStatement", error, |error| match error {
+                map_error(&self.endpoint, "ExecuteStatement", error, |error| match error {
                     ExecuteStatementError::ConditionalCheckFailedException(failure) => condition_item(failure),
                     _ => Extra::None,
                 })
@@ -614,7 +623,7 @@ impl Backend for AwsBackend {
             .set_return_consumed_capacity(convert::return_consumed_capacity(input.return_consumed_capacity))
             .send()
             .await
-            .map_err(|error| map_error("BatchExecuteStatement", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "BatchExecuteStatement", error, no_extra))?;
         Ok(BatchExecuteStatementOutput {
             consumed_capacity: convert::consumed_capacities(output.consumed_capacity.as_deref()),
             responses: output
@@ -652,7 +661,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| {
-                map_error("ExecuteTransaction", error, |error| match error {
+                map_error(&self.endpoint, "ExecuteTransaction", error, |error| match error {
                     ExecuteTransactionError::TransactionCanceledException(canceled) => cancellation_reasons(canceled),
                     _ => Extra::None,
                 })
@@ -722,7 +731,7 @@ impl Backend for AwsBackend {
             .deletion_protection_enabled(input.deletion_protection_enabled)
             .send()
             .await
-            .map_err(|error| map_error("CreateTable", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "CreateTable", error, no_extra))?;
         output
             .table_description
             .map(convert::table_description)
@@ -736,7 +745,7 @@ impl Backend for AwsBackend {
             .table_name(table_name)
             .send()
             .await
-            .map_err(|error| map_error("DeleteTable", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "DeleteTable", error, no_extra))?;
         output
             .table_description
             .map(convert::table_description)
@@ -750,7 +759,7 @@ impl Backend for AwsBackend {
             .table_name(table_name)
             .send()
             .await
-            .map_err(|error| map_error("DescribeTable", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "DescribeTable", error, no_extra))?;
         output.table.map(convert::table_description).ok_or_else(|| protocol_error("DescribeTable without a table"))
     }
 
@@ -829,7 +838,7 @@ impl Backend for AwsBackend {
             .set_deletion_protection_enabled(input.deletion_protection_enabled)
             .send()
             .await
-            .map_err(|error| map_error("UpdateTable", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "UpdateTable", error, no_extra))?;
         output
             .table_description
             .map(convert::table_description)
@@ -844,7 +853,7 @@ impl Backend for AwsBackend {
             .set_limit(input.limit.map(|limit| limit as i32))
             .send()
             .await
-            .map_err(|error| map_error("ListTables", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "ListTables", error, no_extra))?;
         Ok(ListTablesOutput {
             table_names: output.table_names.unwrap_or_default(),
             last_evaluated_table_name: output.last_evaluated_table_name,
@@ -864,7 +873,7 @@ impl Backend for AwsBackend {
             .time_to_live_specification(specification)
             .send()
             .await
-            .map_err(|error| map_error("UpdateTimeToLive", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "UpdateTimeToLive", error, no_extra))?;
         let enabled =
             output.time_to_live_specification.as_ref().map_or(input.enabled, |specification| specification.enabled());
         Ok(TimeToLiveDescription {
@@ -880,7 +889,7 @@ impl Backend for AwsBackend {
             .table_name(table_name)
             .send()
             .await
-            .map_err(|error| map_error("DescribeTimeToLive", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "DescribeTimeToLive", error, no_extra))?;
         let description = output.time_to_live_description;
         Ok(ttl_description(
             description.as_ref().and_then(|description| description.time_to_live_status()),
@@ -899,7 +908,7 @@ impl Backend for AwsBackend {
             .set_tags(Some(tags))
             .send()
             .await
-            .map_err(|error| map_error("TagResource", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "TagResource", error, no_extra))?;
         Ok(())
     }
 
@@ -910,7 +919,7 @@ impl Backend for AwsBackend {
             .set_tag_keys(Some(tag_keys))
             .send()
             .await
-            .map_err(|error| map_error("UntagResource", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "UntagResource", error, no_extra))?;
         Ok(())
     }
 
@@ -922,7 +931,7 @@ impl Backend for AwsBackend {
             .set_next_token(next_token)
             .send()
             .await
-            .map_err(|error| map_error("ListTagsOfResource", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "ListTagsOfResource", error, no_extra))?;
         Ok(ListTagsOutput {
             tags: output.tags.unwrap_or_default().into_iter().map(|tag| (tag.key, tag.value)).collect(),
             next_token: output.next_token,
@@ -936,7 +945,7 @@ impl Backend for AwsBackend {
             .table_name(table_name)
             .send()
             .await
-            .map_err(|error| map_error("DescribeContinuousBackups", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "DescribeContinuousBackups", error, no_extra))?;
         output
             .continuous_backups_description
             .as_ref()
@@ -962,7 +971,7 @@ impl Backend for AwsBackend {
             .point_in_time_recovery_specification(specification)
             .send()
             .await
-            .map_err(|error| map_error("UpdateContinuousBackups", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "UpdateContinuousBackups", error, no_extra))?;
         output
             .continuous_backups_description
             .as_ref()
@@ -978,7 +987,7 @@ impl Backend for AwsBackend {
             .backup_name(backup_name)
             .send()
             .await
-            .map_err(|error| map_error("CreateBackup", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "CreateBackup", error, no_extra))?;
         output
             .backup_details
             .as_ref()
@@ -993,7 +1002,7 @@ impl Backend for AwsBackend {
             .backup_arn(backup_arn)
             .send()
             .await
-            .map_err(|error| map_error("DescribeBackup", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "DescribeBackup", error, no_extra))?;
         convert::backup_description(
             output.backup_description.as_ref().ok_or_else(|| protocol_error("DescribeBackup without a description"))?,
         )
@@ -1006,7 +1015,7 @@ impl Backend for AwsBackend {
             .backup_arn(backup_arn)
             .send()
             .await
-            .map_err(|error| map_error("DeleteBackup", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "DeleteBackup", error, no_extra))?;
         convert::backup_description(
             output.backup_description.as_ref().ok_or_else(|| protocol_error("DeleteBackup without a description"))?,
         )
@@ -1024,7 +1033,7 @@ impl Backend for AwsBackend {
             .set_time_range_upper_bound(input.time_range_upper_bound.map(DateTime::from_secs_f64))
             .send()
             .await
-            .map_err(|error| map_error("ListBackups", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "ListBackups", error, no_extra))?;
         Ok(ListBackupsOutput {
             backups: output.backup_summaries.unwrap_or_default().iter().map(convert::backup_summary).collect(),
             last_evaluated_backup_arn: output.last_evaluated_backup_arn,
@@ -1043,7 +1052,7 @@ impl Backend for AwsBackend {
             .set_sse_specification_override(sse)
             .send()
             .await
-            .map_err(|error| map_error("RestoreTableFromBackup", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "RestoreTableFromBackup", error, no_extra))?;
         output
             .table_description
             .map(convert::table_description)
@@ -1064,7 +1073,7 @@ impl Backend for AwsBackend {
             .set_sse_specification_override(sse)
             .send()
             .await
-            .map_err(|error| map_error("RestoreTableToPointInTime", error, no_extra))?;
+            .map_err(|error| map_error(&self.endpoint, "RestoreTableToPointInTime", error, no_extra))?;
         output
             .table_description
             .map(convert::table_description)

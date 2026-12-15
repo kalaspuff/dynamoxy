@@ -11,7 +11,7 @@ from decimal import Decimal
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, Model, field, partition_key
+from dynamoxy import Attr, F, Model, field, partition_key
 from tests.models import Event, User
 
 # A key and a unique value that look like personal data.
@@ -116,16 +116,21 @@ async def test_stored_items_that_do_not_decode(client: dynamoxy.Client, users: d
 
 async def test_refused_ranges_leave_out_their_bounds(client: dynamoxy.Client) -> None:
     # An API's ?from=...&to=... reaches between(); DynamoDB quotes both bounds when the lower one
-    # is greater, and the message ends up in logs and span statuses.
+    # is greater, and the message ends up in logs and span statuses. Model queries and filters
+    # refuse such bounds before the request, without them.
     await client.create_tables(Event)
     events = client.model(Event)
     await events.create(Event(stream="s", seq=1, kind="k"))
     query = events.query(stream="s")
-    for read in (
-        query.where(Event.seq.between(99_999_001, 99_999_000)),
-        query.filter(Event.kind.between(EMAIL, PERSON)),
-        events.scan().filter(Event.kind.between(EMAIL, PERSON)),
+    for build in (
+        lambda: query.where(Event.seq.between(99_999_001, 99_999_000)),
+        lambda: query.filter(Event.kind.between(EMAIL, PERSON)),
+        lambda: events.scan().filter(Event.kind.between(EMAIL, PERSON)),
     ):
-        with pytest.raises(dynamoxy.ValidationError, match="BETWEEN") as caught:
-            await read.all()
+        with pytest.raises(dynamoxy.ValidationError, match="lower bound greater than its upper bound") as caught:
+            build()
         assert_private(caught.value, PERSON, EMAIL, "99999001", "99999000")
+    # A key condition written out for a table reaches DynamoDB, whose message dynamoxy cleans.
+    with pytest.raises(dynamoxy.ValidationError, match="BETWEEN") as caught:
+        await events.table.query(F("stream") == "s", F("seq").between(99_999_001, 99_999_000)).all()
+    assert_private(caught.value, "99999001", "99999000")

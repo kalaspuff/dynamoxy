@@ -13,7 +13,15 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload
 from dynamoxy import _core
 from dynamoxy._core import CoreClient, MemoryStore
 from dynamoxy._utils import LoopLocal, count, seconds
-from dynamoxy.errors import DynamoxyError, ResourceInUseError, UnprocessedItemsError, unprocessed_items_error
+from dynamoxy.errors import (
+    DynamoxyError,
+    MissingTable,
+    ResourceInUseError,
+    ResourceNotFoundError,
+    UnprocessedItemsError,
+    name_missing_table,
+    unprocessed_items_error,
+)
 from dynamoxy.events import EventDispatcher, EventHook, EventKind, LoggingConfig
 from dynamoxy.middleware import HookContext, HookRegistry, Middleware, Request, Response
 from dynamoxy.query import cursor_keys
@@ -228,6 +236,46 @@ def _statement_writes(operation: str, params: Mapping[str, Any]) -> bool | None:
     else:
         texts = [statement.get("statement", "") for statement in params.get("statements", ())]
     return any(not str(text).lstrip()[:6].upper().startswith("SELECT") for text in texts)
+
+
+#: Operations whose ``ResourceNotFoundException`` means that a table they name does not exist
+#: (others may be about an index, a backup or an ARN).
+_TABLE_OPERATIONS = frozenset(
+    {
+        "GetItem",
+        "PutItem",
+        "UpdateItem",
+        "DeleteItem",
+        "Query",
+        "Scan",
+        "BatchGetItem",
+        "BatchWriteItem",
+        "TransactGetItems",
+        "TransactWriteItems",
+        "DescribeTable",
+        "DeleteTable",
+        "DescribeTimeToLive",
+    }
+)
+
+
+#: Table operations whose missing table is no table to create: the advice is to check its name.
+_TABLE_ADMIN_OPERATIONS = frozenset({"DescribeTable", "DeleteTable", "DescribeTimeToLive"})
+
+
+def _tables_of(params: Mapping[str, Any]) -> list[str]:
+    """The tables a batch or transaction names, in order (``table_name`` of one-table calls)."""
+    names: list[str] = []
+    if isinstance(params.get("table_name"), str):
+        names.append(params["table_name"])
+    names.extend(params.get("request_items", {}))
+    names.extend(request[0] for request in params.get("requests", ()))
+    names.extend(
+        item["table_name"]
+        for item in params.get("transact_items", ())
+        if isinstance(item, dict) and isinstance(item.get("table_name"), str)
+    )
+    return list(dict.fromkeys(names))
 
 
 def _unprocessed(method: str, output: Any) -> list[tuple[str, dict[str, Any]]]:
@@ -634,8 +682,11 @@ class Client:
         try:
             output, stats = await getattr(core, method)(**params)
         except DynamoxyError as error:
+            if isinstance(error, ResourceNotFoundError):
+                self._name_missing_table(error, operation, table, model, params)
             self._failed(core, operation, table, model, started, error)
             raise
+        self._name_batch_error(output, operation, table, model, params)
         incomplete = _incomplete(method, output, stats)
         if incomplete is not None:
             self._finish(core, _success_record(operation, table, model, params, output, stats, incomplete), incomplete)
@@ -658,15 +709,59 @@ class Client:
             try:
                 output, stats = await native(**params)
             except DynamoxyError as error:
+                if isinstance(error, ResourceNotFoundError):
+                    self._name_missing_table(error, operation, table, model, params)
                 entry = _failure_record(operation, table, model, started, error)
                 self._recorder.finish_span(span, None, entry, error)
                 self._finish(core, entry, error)
                 raise
+            self._name_batch_error(output, operation, table, model, params)
             incomplete = _incomplete(method, output, stats)
             entry = _success_record(operation, table, model, params, output, stats, incomplete)
             self._recorder.finish_span(span, output, entry, incomplete)
         self._finish(core, entry, incomplete, returns_rows=_returns_rows(operation, params))
         return output, stats
+
+    def _name_batch_error(
+        self, output: Any, operation: str, table: str | None, model: type | None, params: Any
+    ) -> None:
+        """Names the missing table in the error a managed batch returns with what it left (``output["error"]``)."""
+        error = output.get("error") if isinstance(output, dict) else None
+        if isinstance(error, ResourceNotFoundError):
+            self._name_missing_table(error, operation, table, model, params)
+
+    def _name_missing_table(
+        self, error: ResourceNotFoundError, operation: str, table: str | None, model: type | None, params: Any
+    ) -> None:
+        """Names the table that does not exist in the error of an item, query or table call (see ``errors``)."""
+        if operation not in _TABLE_OPERATIONS or getattr(error, "table", None) is not None:
+            return
+        names = [table] if table is not None else _tables_of(params)
+        tables = [MissingTable(name, self._logical_name(name), model if len(names) == 1 else None) for name in names]
+        check = "the client's region, endpoint_url and table_prefix"
+        if self.store is not None:
+            location, check = "in the client's in-memory store", "the client's table_prefix"
+        elif self.endpoint_url is not None:
+            location = f"at {self.endpoint_url}"
+        else:
+            region = self.region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+            location = f"in region {region}" if region else "in the client's region"
+        name_missing_table(
+            error,
+            tables,
+            location=location,
+            table_prefix=self.table_prefix,
+            check=check,
+            create=operation not in _TABLE_ADMIN_OPERATIONS,
+        )
+
+    def _logical_name(self, physical: str) -> str | None:
+        """The logical name that gives a physical table name (``table_names``, else ``table_prefix``)."""
+        for logical, mapped in self.table_names.items():
+            if mapped == physical:
+                return logical
+        prefix = self.table_prefix
+        return physical.removeprefix(prefix) if prefix and physical.startswith(prefix) else None
 
     def _succeeded(
         self,

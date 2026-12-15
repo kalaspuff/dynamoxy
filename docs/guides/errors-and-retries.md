@@ -87,6 +87,24 @@ exist (see .key)`, `User.email: the value is already used by another item (see .
 `error.key` yourself only when your keys are not personal data. `FieldError.value` holds the value
 that failed validation or decoding (`str()` and `repr()` leave it out).
 
+## Mistakes that say what to change
+
+Common mistakes fail with a message that names the field, the table or the endpoint and says what
+to write instead, before any request where dynamoxy can tell:
+
+| Mistake | What it raises |
+| --- | --- |
+| `where()` on an attribute that is not the sort key, `is_in()`, `!=`, `\|`, `~` or several conditions in it, `begins_with()` on a number | `ValidationError`, before the request: `Entry.query().where(): amount is not the sort key of the table (seq), and DynamoDB's key conditions take the sort key only: filter on amount with .filter()` |
+| `filter()` of a query on a key attribute of what it reads | `ValidationError`, before the request: `... seq is the sort key of the table: put its condition in .where()` |
+| `between()` with its lower bound above its upper bound (in `where()` or `filter()`) | `ValidationError`, before the request, without the bounds |
+| `users.query(email=...)` without `index=` | `ValueError`: `User: the key needs user_id=...; email= gives the partition key of index 'by_email': query it with index=User.by_email` |
+| a table that does not exist (no `ensure_tables()`, another `table_prefix`, region or endpoint) | `ResourceNotFoundError` naming the table: `GetItem failed: table 'prod-users' (User, table 'users' with table_prefix 'prod-') does not exist in region eu-west-1: create it (await client.ensure_tables(User)), or check the client's region, endpoint_url and table_prefix (...)`; `.table` is `"prod-users"` |
+| a wrong `endpoint_url` or a server that is not running | `TransportError`, after the retries: `GetItem failed: cannot connect to http://localhost:8000: Connection refused (os error 111)` |
+
+The query mistakes raise the `ValidationError` DynamoDB would answer them with (it raised it before
+too, with a message that named the wrong attribute or none), so code that catches
+`ValidationError` around queries keeps working; `.errors` holds a `FieldError` for the field.
+
 ## Automatic retries
 
 The core retries retryable failures with exponential backoff and full jitter:

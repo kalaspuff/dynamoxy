@@ -56,7 +56,7 @@ DynamoxyError
 | Error | Retryable | Raised when |
 | --- | --- | --- |
 | `ConfigurationError` | no | The client configuration is invalid (the native layer refused it) |
-| `ValidationError` | no | A value, key, expression or request is invalid: model validation (before any I/O; `.errors` lists every `FieldError`), local checks (limits, sizes, names) or DynamoDB's `ValidationException` |
+| `ValidationError` | no | A value, key, expression or request is invalid: model validation (before any I/O; `.errors` lists every `FieldError`), local checks (limits, sizes, names; query mistakes such as a `where()` on another attribute than the sort key, `is_in()` in it, or a query filter on a key attribute, with a `FieldError` for the field and a message that says what to write instead) or DynamoDB's `ValidationException` |
 | `InvalidCursorError` | no | `query.after(cursor)` got a cursor that dynamoxy did not produce (or one longer than any key needs), or one that continues a query of another partition, table or index; raised before any request, with a `FieldError` for `cursor` (without its value) in `.errors`. A `ValidationError`: answer it as invalid input (400) |
 | `ItemTooLargeError` | no | DynamoDB refused an item over its 400 KB limit, which counts the item's entries in the table's local indexes too (`Item size has exceeded the maximum allowed size`, or `... to update ...` for `UpdateItem`); a `ValidationError`. A transaction that DynamoDB canceled for it carries one in the operation's `CancellationReason.error` and in `.errors`, and a batch in `UnprocessedItemsError.error`. Store large values elsewhere (S3) and keep a reference |
 | `FieldError` | — | Not an exception: one problem of a `ValidationError` (`.path`, `.message`, `.value`; `str()` and `repr()` leave the value out) |
@@ -85,7 +85,7 @@ DynamoxyError
 | --- | --- | --- |
 | `ThrottlingError` | yes | DynamoDB throttled the request (`ProvisionedThroughputExceededException`, `ThrottlingException`, `RequestLimitExceeded`) on every attempt |
 | `UnprocessedItemsError` | yes, unless `.error` is not | A managed batch still had unprocessed items after `batch_max_rounds` rounds, or a request of it failed (`.error`: a retryable error in every round, or one that is not retried, which stops the batch); `.unprocessed` lists the `(kind, item_or_key)` pairs that were not done |
-| `ResourceNotFoundError` | no | The table, index or backup does not exist |
+| `ResourceNotFoundError` | no | The table, index or backup does not exist. For item, query, batch, transaction and `DescribeTable`/`DeleteTable` calls the message names the table (its physical name, the model and logical name with the `table_prefix` that gave it), where it was looked for (region, endpoint or the in-memory store) and what to do (create it; for `DescribeTable`, `DeleteTable` and `DescribeTimeToLive`, check its name); `.table` is the physical name when the call names one table, and `.message` stays DynamoDB's. A managed batch (`batch_put()`, `batch_get()`, `batch_writer()`) of a missing table raises `UnprocessedItemsError` with such an error in `.error` |
 | `ResourceInUseError` | no | The table exists already or is being created, updated or deleted |
 | `LimitExceededError` | no | Too many tables or concurrent control-plane operations; wait for other table changes to finish |
 | `ItemCollectionSizeLimitExceededError` | no | An item collection of a table with local indexes exceeds 10 GB |
@@ -98,6 +98,6 @@ DynamoxyError
 | `AccessDeniedError` | no | The credentials are not allowed to perform the request (IAM) |
 | `CredentialsError` | no | AWS credentials are missing or could not be loaded |
 | `InternalServerError` | yes | DynamoDB failed internally (HTTP 5xx) on every attempt |
-| `TransportError` | yes | A network failure or a timeout (`timeout`, `connect_timeout`) on every attempt |
+| `TransportError` | yes | A network failure or a timeout (`timeout`, `connect_timeout`) on every attempt. A failure to connect says so in one line with the endpoint and the cause (`GetItem failed: cannot connect to http://localhost:8000: Connection refused (os error 111)`, `DNS lookup failed: ...`, a TLS failure), not the AWS SDK's chain of errors |
 | `WriteOutcomeUnknownError` | no | A write may have been applied, and no answer said whether it was: an attempt timed out, lost its connection or got a 5xx, and the write was not sent again (it would apply twice: `ADD` of a number, `list_append`), or the next attempt failed its condition, or returned old values, which the earlier attempt may have caused, or the attempts ran out without an answer (throttled, or the last one timed out or got a 5xx). `.item` is the item DynamoDB returned to that next attempt. A `TransportError`, not a `ConditionalCheckFailedError` |
 | `ShutdownError` | no | The client was closed, or the interpreter is exiting; create a new client |

@@ -607,11 +607,11 @@ async def test_parallel_scans_of_tables_by_name_need_no_key_names(client: dynamo
 
 async def test_queries_take_one_sort_key_condition(events: dynamoxy.Repository[Event]) -> None:
     query = events.query(stream="q")
-    with pytest.raises(ValueError, match="one sort key condition"):
+    with pytest.raises(dynamoxy.ValidationError, match="one sort key condition"):
         query.where(Event.seq >= 1).where(Event.seq <= 5)
-    with pytest.raises(ValueError, match="one sort key condition"):
+    with pytest.raises(dynamoxy.ValidationError, match="one sort key condition"):
         query.where(Event.seq >= 1, Event.seq <= 5)
-    with pytest.raises(ValueError, match="one sort key condition"):
+    with pytest.raises(dynamoxy.ValidationError, match="one sort key condition"):
         events.query(stream="q", seq=1).where(Event.seq >= 1)
     assert await query.where(Event.seq.between(1, 5)).all() == []
 
