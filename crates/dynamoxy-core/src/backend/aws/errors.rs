@@ -142,6 +142,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancellation_reasons_leave_out_quoted_values() {
+        let reason = sdk::CancellationReason::builder()
+            .code("ValidationError")
+            .message("lower bound operand: AttributeValue: {S:ada@example.com}")
+            .build();
+        let error = sdk::error::TransactionCanceledException::builder().cancellation_reasons(reason).build();
+        let Extra::Reasons(reasons) = cancellation_reasons(&error) else { panic!("reasons") };
+        assert_eq!(reasons[0].message.as_deref(), Some("lower bound operand: (values left out)"));
+    }
+
+    #[test]
     fn credential_messages_are_recognized() {
         assert!(mentions_credentials("failed to load credentials from the environment"));
         assert!(mentions_credentials("no identity resolver was configured"));
