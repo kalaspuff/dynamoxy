@@ -42,6 +42,10 @@ pub enum NumberError {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Number(String);
 
+/// The largest exponent magnitude [`Decimal::parse`] keeps: no text has this many digits, so a
+/// larger exponent is out of range whatever the digits are.
+const MAX_EXPONENT: i64 = 1 << 50;
+
 /// A decimal as sign, digits (no leading or trailing zeros; empty for zero) and exponent:
 /// `value = digits × 10^exponent`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,8 +109,10 @@ impl Decimal {
             if body.is_empty() || !body.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
             }
-            // Exponents this large are outside DynamoDB's range anyway; clamping avoids overflow.
-            let magnitude: i64 = body.parse::<i64>().unwrap_or(1_000_000).min(1_000_000);
+            // Clamped far beyond any text's length, so that the digits cannot bring a clamped
+            // exponent back into DynamoDB's range (`0.<a million zeros>1e1000010` is 1E+8), and
+            // `adjusted_exponent()` cannot overflow.
+            let magnitude: i64 = body.parse::<i64>().unwrap_or(MAX_EXPONENT).min(MAX_EXPONENT);
             exponent = exponent.saturating_add(sign * magnitude);
         }
         Some(Self::normalized(negative, digits, exponent))
@@ -519,6 +525,19 @@ mod tests {
         assert_eq!(Number::parse("123456789012345678901234567890123456789"), Err(NumberError::TooPrecise));
         // Trailing zeros are not significant.
         assert!(Number::parse("1234567890123456789012345678901234567800000").is_ok());
+    }
+
+    #[test]
+    fn exponents_beyond_a_million_keep_their_value() {
+        // Found by the `number` fuzz target's reference: exponents were clamped to a million, so
+        // a text with a million zeros after the point read as another number (0.01 here).
+        let zeros = "0".repeat(1_000_001);
+        assert_eq!(n(&format!("0.{zeros}1e1000010")).as_str(), "100000000");
+        assert_eq!(n(&format!("1{zeros}e-1000010")).as_str(), "0.000000001");
+        assert_eq!(Number::parse(&format!("0.{zeros}1e+1000200")), Err(NumberError::Overflow));
+        assert_eq!(Number::parse("1e99999999999999999999999"), Err(NumberError::Overflow));
+        assert_eq!(Number::parse("1e-99999999999999999999999"), Err(NumberError::Underflow));
+        assert_eq!(n("0e99999999999999999999999").as_str(), "0");
     }
 
     #[test]
