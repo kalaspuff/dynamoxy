@@ -108,6 +108,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   statuses, and the bounds of a range often come from a request.
 - `Client(endpoint_url=...)` refuses a URL with credentials in it (`user:password@`), which the
   connect event would have logged.
+- `field(attribute_name=...)` must be a `str` (a `TypeError` when the model's schema is built),
+  and the generated decoder writes field and attribute names with `str`'s own `repr()`: a `str`
+  subclass whose `__repr__` returned code ran it when the schema was built.
 - A failed `tx.check()`, and a failed `condition=` of a dict-level transaction operation
   (`tx.put_item()`, ...), give the cancellation reason a `ConditionalCheckFailedError` (with
   `.item`, `None` when no item has the key, and `.key`) in `reason.error` and `error.errors`, as
