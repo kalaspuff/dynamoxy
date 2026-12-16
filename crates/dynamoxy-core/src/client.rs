@@ -2035,11 +2035,16 @@ impl Client {
     }
 
     /// Whether a managed batch sends a chunk again in its next round after its request failed
-    /// with `error`: a retryable error that does not end the batch (not clock skew, see
-    /// [`ends_batch`]), but no timeout or lost connection with `retry_timeouts`
-    /// off (nothing is sent again after one; the chunk is reported with the error, and the other
-    /// chunks go on).
-    fn resends_chunk(&self, error: &Error) -> bool {
+    /// with `error` after `attempts` attempts: a retryable error, but no timeout or lost
+    /// connection with `retry_timeouts` off (nothing is sent again after one; the chunk is
+    /// reported with the error, and the other chunks go on). A clock skew error is sent again
+    /// once (`skew_resent`), and only when the request's own call did not retry it already
+    /// (`max_attempts=1`): the SDK corrected its clock from the refusal, and a second refusal
+    /// ends the batch ([`ends_batch`]).
+    fn resends_chunk(&self, error: &Error, attempts: u32, skew_resent: &mut bool) -> bool {
+        if error.kind() == Some(ErrorKind::ClockSkew) {
+            return attempts <= 1 && !std::mem::replace(skew_resent, true);
+        }
         !ends_batch(error) && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }))
     }
 
@@ -2061,6 +2066,8 @@ impl Client {
         let mut reason = "batch_max_rounds";
         // Tokens the resend of a failed request in this round took from the budget.
         let mut resent = 0;
+        // Whether a clock skew error the request's call did not retry was sent again.
+        let mut skew_resent = false;
         let mut done = 0;
         for round in 1..=rounds {
             done = round;
@@ -2083,7 +2090,7 @@ impl Client {
                     // Nothing of a request DynamoDB rejected was applied; a request that timed
                     // out may have been, and writing its items again is harmless.
                     chunk = flatten_writes(input.request_items);
-                    let resend = self.resends_chunk(&failed);
+                    let resend = self.resends_chunk(&failed, call.stats.attempts, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
                         return (ChunkDone { left: chunk, consumed, error }, stats);
@@ -2210,6 +2217,8 @@ impl Client {
         let mut reason = "batch_max_rounds";
         // Tokens the resend of a failed request in this round took from the budget.
         let mut resent = 0;
+        // Whether a clock skew error the request's call did not retry was sent again.
+        let mut skew_resent = false;
         loop {
             let input = BatchGetItemInput { request_items: std::mem::take(&mut chunk), return_consumed_capacity };
             let call = self.send_batch_get(&input).await;
@@ -2230,7 +2239,7 @@ impl Client {
                 }
                 Err(failed) => {
                     chunk = input.request_items.into_iter().filter(|(_, keys)| !keys.keys.is_empty()).collect();
-                    let resend = self.resends_chunk(&failed);
+                    let resend = self.resends_chunk(&failed, call.stats.attempts, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
                         return (ChunkDone { left: (items, chunk), consumed, error }, stats);

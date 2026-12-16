@@ -1646,6 +1646,31 @@ async fn a_clock_skew_error_ends_a_managed_batch() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_clock_skew_error_its_call_did_not_retry_is_sent_again_once_in_a_batch() {
+    // max_attempts=1: the request's call does not retry, so the next round does, once.
+    let client = client_with_table(ClientConfig {
+        batch_max_rounds: 8,
+        ..retry(RetryConfig { max_attempts: 1, budget: None, ..config().retry })
+    })
+    .await;
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1));
+    let call = client.batch_write(puts("items", "o", 3), ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert!(result.unprocessed.is_empty() && result.error.is_none(), "{result:?}");
+    assert_eq!(call.stats.requests, 2);
+
+    // Refused again: the clock is still off, and the batch ends.
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
+    let call = client.batch_write(puts("items", "t", 3), ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!(result.unprocessed.len(), 3);
+    assert_eq!(result.error.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
+    assert_eq!(call.stats.requests, 2);
+    backend.clear_faults();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_clock_skew_error_is_retried_once_at_once() {
     let client = client_with_table(retry(RetryConfig { max_attempts: 5, budget: Some(100), ..config().retry })).await;
     kinds(&client);
