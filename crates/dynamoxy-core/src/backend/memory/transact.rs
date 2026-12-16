@@ -8,7 +8,7 @@ use super::items::{
     Failure, Prepared, apply, prepare_check, prepare_delete, prepare_put, prepare_update, validate_update_for,
 };
 use super::table::{CapacityMeter, read_units};
-use super::{State, TokenRecord, now};
+use super::{State, TokenRecord};
 use crate::error::{CancellationReason, Error, Result, ServiceError};
 use crate::expr::{ExpressionInput, UpdateExpression, parse_request, project};
 use crate::types::{
@@ -149,7 +149,7 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
         token => token.clone(),
     };
     let request_fingerprint = fingerprint(&input);
-    let current = now();
+    let current = state.clock.now();
     if let Some(token) = &token
         && let Some(record) = state.tokens.get(token, current)
     {

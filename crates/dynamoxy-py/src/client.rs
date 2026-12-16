@@ -495,6 +495,40 @@ impl PyMemoryStore {
         self.backend.clear_faults();
     }
 
+    /// Sets the store's clock to `at` (seconds since the epoch), where it stands until it is set
+    /// again or moved; `None` returns it to the system clock. Time to Live purges, idempotency
+    /// tokens, point-in-time recovery and creation times read it.
+    #[pyo3(signature = (at))]
+    fn set_time(&self, at: Option<f64>) -> PyResult<()> {
+        if at.is_some_and(|at| !at.is_finite() || at < 0.0) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "set_time takes seconds since the epoch (a finite number, 0 or more), or None",
+            ));
+        }
+        self.backend.set_time(at);
+        Ok(())
+    }
+
+    /// Moves the store's clock `seconds` forward (backward when negative).
+    fn advance_time(&self, seconds: f64) -> PyResult<()> {
+        if !seconds.is_finite() {
+            return Err(pyo3::exceptions::PyValueError::new_err("advance_time takes a finite number of seconds"));
+        }
+        self.backend.advance_time(seconds);
+        Ok(())
+    }
+
+    /// The store's current time (seconds since the epoch).
+    fn time(&self) -> f64 {
+        self.backend.time()
+    }
+
+    /// Whether the store's clock was set or moved (else it is the system clock).
+    #[getter]
+    fn time_controlled(&self) -> bool {
+        self.backend.time_controlled()
+    }
+
     /// Deletes items whose TTL attribute is at or before `at` (seconds since the epoch; default
     /// now) in tables with TTL enabled. Returns how many were deleted.
     #[pyo3(signature = (at = None))]

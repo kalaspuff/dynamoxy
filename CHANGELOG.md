@@ -10,6 +10,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Added
 
+- One clock for tests of the in-memory backend: `testing.set_time(client, at)` and
+  `testing.advance_time(client, seconds)` set and move the store's clock, which Time to Live
+  purges, transaction token lifetimes, point-in-time recovery and creation times read and, while
+  it is set, models' `created_at()`/`updated_at()` timestamps too; `testing.store_time()` reads it.
+  `testing.purge_expired()` without `at=` purges by Python's `time.time()` unless the store's clock
+  is set, so it follows time-machine and freezegun
+  ([ADR 0041](docs/adr/0041-one-clock-for-tests-of-the-memory-backend.md),
+  [testing](docs/guides/testing.md#controlling-time), #192).
 - dynamoxy is tested with ty (Astral's type checker, from 1.4) as well as pyright, mypy and
   pyrefly: the typing suite (`scripts/check_typing.py`) and the examples run under all four in
   CI, and ty checks the library's sources too. ty infers the same types for the public API as the

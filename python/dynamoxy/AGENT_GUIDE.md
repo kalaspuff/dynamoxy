@@ -1496,7 +1496,12 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
 - Concurrent calls (`asyncio.gather`) interleave on the memory backend as they would on DynamoDB;
   `latency=` widens a race window.
 - `testing.purge_expired(client, at=...)` (synchronous; returns the number deleted): deletes
-  expired TTL items, as DynamoDB eventually does.
+  expired TTL items, as DynamoDB eventually does; without `at`, by the store's clock when a test
+  set it, else by Python's `time.time()` (time-machine and freezegun patch it).
+- `testing.set_time(client, datetime(...))` and `testing.advance_time(client, timedelta(...))`
+  control the in-memory store's clock: TTL purges, transaction token lifetimes (10 minutes),
+  point-in-time recovery and, while it is set, models' `created_at()`/`updated_at()` read it.
+  `testing.set_time(client, None)` returns to the system clock.
 - `testing.capture_events(client, "request.*")`: collects events in a block.
 - Emulators (MiniStack, DynamoDB Local) work with `Client(endpoint_url=..., region="us-east-1",
   credentials=dynamoxy.Credentials("test", "test"))`.

@@ -278,9 +278,49 @@ DynamoDB, so races between requests can be tested; `latency=` widens their windo
 ## Time to Live
 
 `testing.purge_expired(client, at=datetime)` (synchronous, returns how many it deleted) deletes
-items whose TTL is at or before `at` (now by default), as DynamoDB's background process would.
-Like DynamoDB, it leaves items whose TTL is more than five years in the past, such as `0` or a
-date decades ago: they are never considered for expiry.
+items whose TTL is at or before `at`, as DynamoDB's background process would. Like DynamoDB, it
+leaves items whose TTL is more than five years in the past, such as `0` or a date decades ago:
+they are never considered for expiry. Without `at` it purges by the store's clock when the test
+set it (below), else by Python's `time.time()`, so it follows time-machine and freezegun.
+
+## Controlling time
+
+The in-memory store has a clock of its own: `testing.set_time(client, at)` stops it at `at`, and
+`testing.advance_time(client, timedelta(...))` moves it. Every time the backend keeps reads it
+(Time to Live purges, the ten minutes a transaction's idempotency token lasts, point-in-time
+recovery, the hourly limit of Time to Live changes, creation times), and while it is set, the
+models of the store's clients take their `created_at()` and `updated_at()` timestamps from it,
+so one clock rules the test without waiting and without a third-party library:
+
+<!-- example: setup
+from datetime import UTC, datetime, timedelta
+
+from dynamoxy import created_at, ttl
+
+
+class Session(dynamoxy.Model, table="sessions"):
+    session_id: Attr[str] = partition_key()
+    created: Attr[datetime] = created_at()
+    expires_at: Attr[datetime | None] = ttl(default=None)
+
+
+client = testing.memory_client(tables=(Session,))
+sessions = client.model(Session)
+-->
+
+```python
+testing.set_time(client, datetime(2030, 1, 1, tzinfo=UTC))
+session = await sessions.create(Session(session_id="s1", expires_at=datetime(2030, 1, 2, tzinfo=UTC)))
+assert session.created == datetime(2030, 1, 1, tzinfo=UTC)
+testing.advance_time(client, timedelta(days=1))
+assert testing.purge_expired(client) == 1  # expired by the store's clock
+testing.set_time(client, None)  # back to the system clock
+```
+
+time-machine and freezegun patch Python's clock only: with them, model timestamps and
+`purge_expired()` follow the patched time, but token lifetimes and point-in-time recovery follow
+the store's clock, which `testing.set_time()` controls
+([ADR 0041](../adr/0041-one-clock-for-tests-of-the-memory-backend.md)).
 
 ## Events
 

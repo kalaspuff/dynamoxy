@@ -26,7 +26,7 @@ use std::collections::BTreeSet;
 
 use super::items::{Failure, Prepared, apply, prepare_delete, prepare_put, prepare_update};
 use super::table::{CapacityMeter, Index, KeyInfo, PageRead, StoredKey, Table, read_units};
-use super::{State, TokenRecord, now};
+use super::{State, TokenRecord};
 use crate::error::{CancellationReason, Error, Result, ServiceError};
 use crate::expr::{
     Comparator, Condition, Operand, Path, PathElement, SetValue, UpdateExpression, UpdateOperand, condition_paths,
@@ -1577,7 +1577,7 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
             format!("{:?}", input.transact_statements).hash(&mut hasher);
             hasher.finish()
         };
-        let current = now();
+        let current = state.clock.now();
         if let Some(record) = state.tokens.get(token, current) {
             if record.fingerprint != fingerprint {
                 return Err(ServiceError::new(
