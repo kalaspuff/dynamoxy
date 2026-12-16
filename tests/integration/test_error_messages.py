@@ -190,6 +190,9 @@ async def test_messages_name_map_members_by_position_not_by_key(client: dynamoxy
         await stored.increment(Scores.points[PERSON], "x")  # type: ignore[arg-type]
     assert_private(caught.value, PERSON)
     assert caught.value.errors[0].path == "points.<key>"
+    with pytest.raises(ValueError, match=r"overlapping paths: points and points\.<key>;") as overlapping:
+        await stored.update(Scores.points.set({}), Scores.points[PERSON].increment(1))
+    assert PERSON not in str(overlapping.value)
 
 
 async def test_pydantic_messages_leave_map_keys_out(client: dynamoxy.Client) -> None:

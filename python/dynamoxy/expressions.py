@@ -123,7 +123,8 @@ class ExpressionBuilder:
             for other in seen:
                 if path.overlaps(other):
                     raise ValueError(
-                        f"two update actions write overlapping paths: {other} and {path}; combine them into one action"
+                        f"two update actions write overlapping paths: {other.shown()} and {path.shown()}; "
+                        "combine them into one action"
                     )
             seen.append(path)
         sections: dict[str, list[str]] = {"SET": [], "REMOVE": [], "ADD": [], "DELETE": []}
@@ -340,6 +341,15 @@ class Path[T](Operand):
             text += f"[{element}]" if isinstance(element, int) else (f".{element}" if text else element)
         return text
 
+    def shown(self) -> str:
+        """The path as error messages show it: the attribute name, and ``<key>`` for each member inside.
+
+        Keys of maps are often data (user ids, email addresses), which messages leave out as they
+        leave out values; indexes of lists stay.
+        """
+        root, *rest = self._elements
+        return str(root) + "".join(f"[{element}]" if isinstance(element, int) else ".<key>" for element in rest)
+
     def __repr__(self) -> str:
         return f"Path({str(self)!r})"
 
@@ -500,7 +510,7 @@ class Path[T](Operand):
         operand = self._value(value)
         if self._stores_nothing(operand):
             what = "None" if value is None else "an empty set"
-            raise ValueError(f"{self}.set_if_not_exists() of {what} would store nothing: give a value")
+            raise ValueError(f"{self.shown()}.set_if_not_exists() of {what} would store nothing: give a value")
         return UpdateAction("SET", self, IfNotExists(self, operand))
 
     @overload
