@@ -1581,6 +1581,9 @@ class Repository[M]:
             if schema._derived
             else []
         )
+        # Unique derived attributes the update renders again: their guards move with them.
+        unique_derived = [spec for spec in derived_specs if spec.unique]
+        unique_touched.extend(unique_derived)
         needs_read = bool(unique_touched) and stored_old is None
         # Derived attributes are rendered from the stored item: an instance that was not loaded
         # holds values that are not necessarily the stored ones.
@@ -1618,6 +1621,8 @@ class Repository[M]:
             for spec in derived_specs:
                 assert spec.template is not None
                 rendered = spec.template.render(known, schema.codecs)
+                if spec.unique:
+                    literals[spec.name] = rendered  # a template renders text, which its field holds as is
                 path = schema._path(spec.attribute)
                 actions_list.append(
                     UpdateAction("SET", path, Value(rendered)) if rendered is not None else path.remove()

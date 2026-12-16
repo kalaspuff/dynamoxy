@@ -394,6 +394,8 @@ class Client:
             raise ValueError(f"endpoint_url must start with http:// or https://, got {endpoint_url!r}")
         if consumed_capacity not in ("NONE", "TOTAL", "INDEXES"):
             raise ValueError(f"consumed_capacity must be 'NONE', 'TOTAL' or 'INDEXES', got {consumed_capacity!r}")
+        if not isinstance(table_prefix, str):
+            raise TypeError(f'table_prefix must be a str ("" for none), got {type(table_prefix).__name__}')
         if retry is not None and not isinstance(retry, RetryPolicy):
             raise TypeError(f"retry must be a RetryPolicy, got {type(retry).__name__}")
         count(batch_concurrency, "batch_concurrency")

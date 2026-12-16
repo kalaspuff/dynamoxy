@@ -133,7 +133,10 @@ except dynamoxy.TransactionCanceledError as error:
 - `reason.index` is the position in the request, which holds the guard items of unique values
   too; `reason.step` is the position of the `tx.*()` call that planned the operation (a guard's
   is its owner's), so match reasons to your calls by `step`.
-- `reason.item` is the stored item when a condition failed (`None` when no item has the key).
+- `reason.item` is the stored item when a condition failed (`None` when no item has the key):
+  a dict as DynamoDB holds it (attribute names, numbers as `int` or `Decimal`, timestamps as
+  stored text, dynamoxy's own attributes such as `_wid` included), not an instance. Decode it
+  with the model's repository: `client.model(Account).from_item(reason.item)`.
 - `reason.error` is the specific error of every failed condition: `ItemAlreadyExistsError`,
   `VersionConflictError`, `UniqueConstraintError` or `ItemNotFoundError` where dynamoxy knows
   what the condition meant, else `ConditionalCheckFailedError` for the condition of a
@@ -148,8 +151,10 @@ the throttling backoff.
 When a commit's attempts run out after one whose answer was lost, the outcome is unknown. If the
 transaction puts or updates a model item, `commit()` reads those items (consistently) and succeeds
 when one holds the write id the transaction stored in it: a transaction is applied whole or not
-at all. Otherwise (only deletes and checks, models with `write_ids=False`, or another writer
-wrote the items since) it raises `WriteOutcomeUnknownError`
+at all. Otherwise (only deletes and checks, models with `write_ids=False`, another writer
+wrote the items since, or simply the transaction was not applied: an item without the write id
+cannot tell a commit that was not applied from one another writer overwrote) it raises
+`WriteOutcomeUnknownError`
 ([ADR 0036](../adr/0036-model-transactions-settle-by-write-id.md),
 [errors and retries](errors-and-retries.md#writes-with-unknown-outcome)).
 
@@ -163,8 +168,8 @@ it succeeds without being applied again. A *different* transaction with a used t
 (`_wid`) of the items it puts or updates derive from the token, so the same transaction planned
 again is the same request; timestamps (`updated_at`) differ
 between attempts, though, so application-level retries are best protected by conditions too, such
-as creating an item keyed by the operation id in the same transaction (see
-`examples/transactions.py`). Don't use a token again after the 10 minutes: DynamoDB applies the
+as creating an item keyed by the operation id in the same transaction (`tx.create(Transfer(transfer_id=...))`:
+a repeat fails with `ItemAlreadyExistsError` in `error.errors`, whenever it comes). Don't use a token again after the 10 minutes: DynamoDB applies the
 transaction again, and since the write ids are the same, an unknown outcome of the second commit
 can be settled by the items the first one wrote, although the second was not applied.
 

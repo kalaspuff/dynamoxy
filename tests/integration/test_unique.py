@@ -811,3 +811,38 @@ async def test_transactions_explain_unique_values_changed_after_the_read(client:
     assert type(error) is dynamoxy.ConditionalCheckFailedError
     assert "another writer changed the item's unique values after it was read: retry" in str(error)
     assert (await profiles.get_or_raise("p1")).handle == "two"
+
+
+class TenantUser(Model, table="tenant_users"):
+    """A value unique per tenant: a templated (derived) field marked unique."""
+
+    tenant_id: Attr[str] = partition_key()
+    user_id: Attr[str] = sort_key()
+    email: Attr[str]
+    email_key: Attr[str] = field(template="EMAIL#{tenant_id}#{email}", unique=True)
+
+
+async def test_updates_of_fields_a_unique_template_reads_move_its_guard(client: dynamoxy.Client) -> None:
+    await client.create_tables(TenantUser)
+    users = client.model(TenantUser)
+    ada = await users.create(TenantUser(tenant_id="t1", user_id="u1", email="ada@example.com"))
+    await users.create(TenantUser(tenant_id="t2", user_id="u1", email="ada@example.com"))  # another tenant
+    await users.update(ada, TenantUser.email.set("ada@lovelace.org"))
+    assert ada.email_key == "EMAIL#t1#ada@lovelace.org"
+    assert (await users.verify_unique()).ok
+    # The old value is free, the new one taken: by instance, by key and in transactions.
+    await users.create(TenantUser(tenant_id="t1", user_id="u2", email="ada@example.com"))
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await users.create(TenantUser(tenant_id="t1", user_id="u3", email="ada@lovelace.org"))
+    await users.update(TenantUser.key("t1", "u1"), TenantUser.email.set("countess@example.com"))
+    assert (await users.verify_unique()).ok
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await users.update(TenantUser.key("t1", "u2"), TenantUser.email.set("countess@example.com"))
+    async with client.transaction() as tx:
+        tx.update(TenantUser.key("t1", "u1"), TenantUser.email.set("ada@lovelace.org"), model=TenantUser)
+    assert (await users.verify_unique()).ok
+    await users.create(TenantUser(tenant_id="t1", user_id="u4", email="countess@example.com"))
+    await users.delete(TenantUser.key("t1", "u1"))
+    assert (await users.verify_unique()).ok
+    await users.create(TenantUser(tenant_id="t1", user_id="u5", email="ada@lovelace.org"))
+    assert (await users.verify_unique()).ok
