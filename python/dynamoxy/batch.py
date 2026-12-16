@@ -55,13 +55,13 @@ class BatchWriter:
         self.flush_size = flush_size
         self._pending: dict[tuple[str, Any], tuple[str, str, dict[str, Any], Any]] = {}
         self._anonymous = itertools.count()
-        self._repositories: dict[type, Repository[Any]] = {}
+        self._repositories: dict[type[Any], Repository[Any]] = {}
         self.written: int = 0
 
     def __len__(self) -> int:
         return len(self._pending)
 
-    def _repository(self, model: type, target: Any = None) -> Repository[Any]:
+    def _repository(self, model: type[Any], target: Any = None) -> Repository[Any]:
         """The repository that writes ``target``: the one it is bound to, if it uses this client.
 
         Raises:
@@ -92,7 +92,7 @@ class BatchWriter:
         repository.schema.validate(item)
         await self._queue(repository.table_name, "put", {}, self._identity(repository._write_key(item)), item)
 
-    async def delete(self, target: Any, *, model: type | None = None) -> None:
+    async def delete(self, target: Any, *, model: type[Any] | None = None) -> None:
         """Queues a delete by instance, or by stored key with ``model=``."""
         resolved = model or type(target)
         repository = self._repository(resolved, target)
