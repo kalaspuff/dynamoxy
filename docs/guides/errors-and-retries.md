@@ -259,8 +259,9 @@ cancelled call leaves depends on when it was cut:
 
 - **Before a write was sent** (a `before_*` hook, the read a write of a unique attribute plans
   with, a wait for a connection slot, a retry's delay before the first attempt): nothing was
-  written, and the instance is as it was. Doing it again is safe, also `commit()` of the same
-  transaction.
+  written, and the instance is as it was. Doing it again is safe. A transaction cancelled while
+  it plans (its `before_*` hooks and reads) can be committed again; once its commit started the
+  request, commit a new transaction (with the same `token=` to make it the same request).
 - **After a write was sent**: DynamoDB may have applied it, and nothing tells which. The table
   is consistent either way: an item and its unique guards are written in one transaction, so a
   guard never stays without its item, nor an item without its guards. But the instance still

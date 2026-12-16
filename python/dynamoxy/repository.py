@@ -2007,19 +2007,27 @@ class Repository[M]:
             write = await self._plan_update(target, actions, condition, upsert, standalone=True, fresh=True)
             attributes = await write.execute()
         if attributes is None:  # executed as a transaction (unique attributes), which was applied
-            if isinstance(target, self.model_class):
-                # Like an update in client.transaction(): evaluated locally when its version was
-                # checked, else read back by a read whose failure does not fail the update.
+            instance_target = isinstance(target, self.model_class)
+            if instance_target and write.expected is not None:
+                # Its version was checked: evaluated locally, as in client.transaction().
                 await write.finalize(None)
                 return target
-            # A key target returns the item: read it back. The update was applied, so a failed
-            # read does not fail it: the update evaluated on the item the plan read stands in.
+            # Read the item back. The update was applied, so a failed read does not fail it: the
+            # update evaluated on the item the plan read stands in (also when another writer
+            # deleted the item since, or the read is cancelled, which is raised after).
+            cancelled: asyncio.CancelledError | None = None
             try:
                 attributes = await self._get_raw(write.key)
+            except asyncio.CancelledError as error:
+                cancelled, attributes = error, None
             except Exception:  # noqa: BLE001 - the transaction was applied
                 attributes = None
-            if attributes is None and write.evaluated is not None:  # also deleted since by another writer
+            if attributes is None and write.evaluated is not None:
                 attributes = write.evaluated()
+            if cancelled is not None:
+                if attributes is not None and instance_target:
+                    await write.apply(attributes)  # no read: it returns at once
+                raise cancelled
             if attributes is None:
                 raise ItemNotFoundError(
                     f"{self.model_class.__name__} does not exist (see .key)", model=self.model_class, key=write.key
