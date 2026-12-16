@@ -624,8 +624,7 @@ def _unwrap_attr(annotation: Any) -> Any:
         base, *metadata = typing.get_args(annotation)
         return typing.Annotated[_unwrap_attr(base), *metadata]  # pyrefly: ignore[invalid-annotation]
     if isinstance(origin, type) and issubclass(origin, FieldPath):
-        (inner,) = typing.get_args(annotation)
-        return inner
+        return typing.get_args(annotation)[0]  # Attr[T, Owner]: the owner is for type checkers
     if typing.get_origin(annotation) is typing.ClassVar:
         return annotation
     return annotation
@@ -639,9 +638,12 @@ def _class_values(cls: type[Any]) -> list[Any]:
 
 
 #: Paths of sets and lists of ``E`` (for the overloads of ``add``).
-type _SetPath[E] = Path[set[E]] | Path[frozenset[E]] | Path[set[E] | None] | Path[frozenset[E] | None]
-type _ListPath[E] = Path[list[E]] | Path[tuple[E, ...]] | Path[list[E] | None] | Path[tuple[E, ...] | None]
-type _Condition = Condition | None
+#: ``O`` is the model the path belongs to (``Self`` in the methods of instances).
+type _SetPath[E, O] = Path[set[E], O] | Path[frozenset[E], O] | Path[set[E] | None, O] | Path[frozenset[E] | None, O]
+type _ListPath[E, O] = (
+    Path[list[E], O] | Path[tuple[E, ...], O] | Path[list[E] | None, O] | Path[tuple[E, ...] | None, O]
+)
+type _Condition[O] = Condition[O] | None
 
 
 async def _create_from_values(model: Any, /, *args: Any, **kwargs: Any) -> Any:
@@ -1011,7 +1013,7 @@ class _Persistence:
         """
         return _model_on(cls, client, "scan").scan(index=index, consistent=consistent)
 
-    async def save(self, *, condition: Condition | None = None) -> Self:
+    async def save(self, *, condition: Condition[Self] | None = None) -> Self:
         """Writes the instance: creates the item, or replaces the stored one (``repository.save``).
 
         For models with a ``version()`` field, the write only succeeds if the stored item is
@@ -1032,7 +1034,7 @@ class _Persistence:
         """
         return await _repository_of(self, "save", "save").save(self, condition=condition)
 
-    async def delete(self, *, condition: Condition | None = None) -> Self | None:
+    async def delete(self, *, condition: Condition[Self] | None = None) -> Self | None:
         """Deletes the item (``repository.delete``).
 
         The instance is no longer loaded afterwards, but stays bound to the repository.
@@ -1048,7 +1050,9 @@ class _Persistence:
         """
         return await _repository_of(self, "delete", "delete").delete(self, condition=condition)
 
-    async def update(self, *actions: UpdateAction, condition: Condition | None = None, upsert: bool = False) -> Self:
+    async def update(
+        self, *actions: UpdateAction[Self], condition: Condition[Self] | None = None, upsert: bool = False
+    ) -> Self:
         """Applies update actions atomically and refreshes the instance (``repository.update``).
 
         Example::
@@ -1070,22 +1074,34 @@ class _Persistence:
     # lists, numbers of the attribute's type otherwise. Nested paths (``Path[Any]``) accept any.
 
     @overload
-    async def add[E](self, path: _SetPath[E], value: E | AbstractSet[E], *, condition: _Condition = None) -> Self: ...
+    async def add[E](
+        self, path: _SetPath[E, Self], value: E | AbstractSet[E], *, condition: _Condition[Self] = None
+    ) -> Self: ...
     @overload
-    async def add[E](self, path: _ListPath[E], value: E, *, condition: _Condition = None) -> Self: ...
-    @overload
-    async def add(self, path: Path[int] | Path[int | None], value: int, *, condition: _Condition = None) -> Self: ...
+    async def add[E](self, path: _ListPath[E, Self], value: E, *, condition: _Condition[Self] = None) -> Self: ...
     @overload
     async def add(
-        self, path: Path[float] | Path[float | None], value: float, *, condition: _Condition = None
+        self, path: Path[int, Self] | Path[int | None, Self], value: int, *, condition: _Condition[Self] = None
     ) -> Self: ...
     @overload
     async def add(
-        self, path: Path[Decimal] | Path[Decimal | None], value: Decimal | int, *, condition: _Condition = None
+        self, path: Path[float, Self] | Path[float | None, Self], value: float, *, condition: _Condition[Self] = None
     ) -> Self: ...
     @overload
     async def add(
-        self, path: Path[timedelta] | Path[timedelta | None], value: timedelta, *, condition: _Condition = None
+        self,
+        path: Path[Decimal, Self] | Path[Decimal | None, Self],
+        value: Decimal | int,
+        *,
+        condition: _Condition[Self] = None,
+    ) -> Self: ...
+    @overload
+    async def add(
+        self,
+        path: Path[timedelta, Self] | Path[timedelta | None, Self],
+        value: timedelta,
+        *,
+        condition: _Condition[Self] = None,
     ) -> Self: ...
     async def add(self, path: Path[Any], value: Any, *, condition: Condition | None = None) -> Self:
         """Adds ``value`` atomically: to a number, as an element of a set, or at the end of a list.
@@ -1114,19 +1130,31 @@ class _Persistence:
 
     @overload
     async def increment(
-        self, path: Path[int] | Path[int | None], amount: int = 1, *, condition: _Condition = None
+        self, path: Path[int, Self] | Path[int | None, Self], amount: int = 1, *, condition: _Condition[Self] = None
     ) -> Self: ...
     @overload
     async def increment(
-        self, path: Path[float] | Path[float | None], amount: float = 1, *, condition: _Condition = None
+        self,
+        path: Path[float, Self] | Path[float | None, Self],
+        amount: float = 1,
+        *,
+        condition: _Condition[Self] = None,
     ) -> Self: ...
     @overload
     async def increment(
-        self, path: Path[Decimal] | Path[Decimal | None], amount: Decimal | int = 1, *, condition: _Condition = None
+        self,
+        path: Path[Decimal, Self] | Path[Decimal | None, Self],
+        amount: Decimal | int = 1,
+        *,
+        condition: _Condition[Self] = None,
     ) -> Self: ...
     @overload
     async def increment(
-        self, path: Path[timedelta] | Path[timedelta | None], amount: timedelta, *, condition: _Condition = None
+        self,
+        path: Path[timedelta, Self] | Path[timedelta | None, Self],
+        amount: timedelta,
+        *,
+        condition: _Condition[Self] = None,
     ) -> Self: ...
     async def increment(
         self, path: Path[Any], amount: float | Decimal | timedelta = 1, *, condition: Condition | None = None
@@ -1154,19 +1182,31 @@ class _Persistence:
 
     @overload
     async def decrement(
-        self, path: Path[int] | Path[int | None], amount: int = 1, *, condition: _Condition = None
+        self, path: Path[int, Self] | Path[int | None, Self], amount: int = 1, *, condition: _Condition[Self] = None
     ) -> Self: ...
     @overload
     async def decrement(
-        self, path: Path[float] | Path[float | None], amount: float = 1, *, condition: _Condition = None
+        self,
+        path: Path[float, Self] | Path[float | None, Self],
+        amount: float = 1,
+        *,
+        condition: _Condition[Self] = None,
     ) -> Self: ...
     @overload
     async def decrement(
-        self, path: Path[Decimal] | Path[Decimal | None], amount: Decimal | int = 1, *, condition: _Condition = None
+        self,
+        path: Path[Decimal, Self] | Path[Decimal | None, Self],
+        amount: Decimal | int = 1,
+        *,
+        condition: _Condition[Self] = None,
     ) -> Self: ...
     @overload
     async def decrement(
-        self, path: Path[timedelta] | Path[timedelta | None], amount: timedelta, *, condition: _Condition = None
+        self,
+        path: Path[timedelta, Self] | Path[timedelta | None, Self],
+        amount: timedelta,
+        *,
+        condition: _Condition[Self] = None,
     ) -> Self: ...
     async def decrement(
         self, path: Path[Any], amount: float | Decimal | timedelta = 1, *, condition: Condition | None = None

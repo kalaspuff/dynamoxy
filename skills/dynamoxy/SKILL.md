@@ -57,7 +57,8 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
     `dynamoxy.testing.inject_fault()` for throttling, server errors, latency and lost responses.
 12. **Types** (3): pyright, mypy, pyrefly and ty all check dynamoxy code, in strict mode too
     (no `Any` of dynamoxy's leaks); compare fields with values of their type (enum members, not
-    strings), or the comparison is a `bool` that `filter()` refuses; with pydantic's mypy
+    strings), or the comparison is a `bool` that `filter()` refuses; conditions and update
+    actions are typed by model (`Condition[User]`), and another model's are refused; with pydantic's mypy
     plugin, declare pydantic models' indexes `ClassVar[dynamoxy.GlobalIndex]` and set
     `init_typed` and `init_forbid_extra`.
 

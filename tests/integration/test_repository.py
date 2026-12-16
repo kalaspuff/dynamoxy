@@ -1760,7 +1760,7 @@ async def test_numbers_of_other_types(client: dynamoxy.Client) -> None:
     await ticket.update(Ticket.spent.set(Ticket.spent - timedelta(seconds=30)))
     assert ticket.spent == timedelta(seconds=60)
     with pytest.raises(dynamoxy.ValidationError, match="expected int"):
-        await tickets.update(ticket, User.visits.increment(0.5))
+        await tickets.update(ticket, User.visits.increment(0.5))  # pyrefly: ignore[bad-argument-type]
 
 
 async def test_keys_given_as_field_values(client: dynamoxy.Client) -> None:

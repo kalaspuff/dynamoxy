@@ -48,10 +48,33 @@ infer, but in their default modes, and nothing checked the API as a whole:
 * Kinds that a public attribute holds are `Literal`s (`UnprocessedItemsError.unprocessed`), and
   `dir(dynamoxy)` (a module `__dir__`) lists the public names and submodules, not the package's
   own imports, so that editors and REPLs complete only the API.
+* `Path`, `Condition` and `UpdateAction` have a type parameter for the model they belong to
+  (`Path[T, Owner]`, `Condition[Owner]`, `UpdateAction[Owner]`), contravariant (an action of a
+  model is one of its subclasses too) and defaulting to `Any`, so that a bare `Condition` or
+  `Path[int]` in an annotation is any model's. `Attr.__get__` binds it from the class the attribute
+  is read from (`User.visits` is an `Attr[int, User]`), and a model's writes (`update()`, `save()`,
+  `delete()`, `increment()`, `add()`, the repository's, the transaction's), `filter()`, `where()`
+  and `tx.check()` take only their model's: `await user.update(Order.total.set(1))` and
+  `User.scan().filter(Order.total > 1)` are refused by all four checkers. Untyped paths
+  (`F("x")`) and pydantic models' (`attr(Wallet.balance)`, typed from the value's type, which
+  holds no model) keep the default and are taken anywhere. Conditions of two unrelated models
+  combine (`&`, `|`, `and_()`, `or_()`) to a `Condition[Never]`, of no model, which only reads of
+  several models take: a collection's `query()` and `scan()` return `CollectionQuery` and
+  `CollectionScan`, whose `filter()` and `where()` take any model's conditions. A transaction's `update()` of a key
+  without `model=` takes the key as `Model.key()` returns it (a mapping), a tuple or a plain value,
+  so that an instance of another model never falls to that overload. The default is
+  `typing_extensions.TypeVar(default=Any)` for type checkers (PEP 696 is Python 3.13 syntax; the
+  checkers ship typing_extensions' stubs, the runtime needs none), so these three classes use
+  `Generic[...]` instead of PEP 695 parameters, and `Path.__class_getitem__` fills the owner with
+  `Any` at runtime (`Attr[int]` in a model's annotations). Two gaps remain: mypy reads a subclass's
+  field as its base's where the context asks for it (`user.increment(Admin.level)`, since
+  `type[Admin]` fits `owner: type[M]` with `M = User`), and pyrefly combines conditions of two
+  models with `&` or `and_()` as `Condition[Order | User]`, which a read of `User` takes; the
+  suite records both.
 * Decorators return what they decorate (`client.hook()`, `client.on()`), model classes are
   `type[Any]`, and keyword options that are passed on are a `TypedDict` (`testing.ClientOptions`).
 * Where a checker misses a mistake the others refuse, the suite marks the line with
-  `# ty accepts: <description>`: what the checker misses, in a few words, with a link to the
+  `# ty accepts: <description>` (or `# pyrefly accepts: <description>`): what the checker misses, in a few words, with a link to the
   checker's issue only where one already exists. The project files nothing on other repositories
   without the maintainer's say, so a gap without an upstream issue is recorded by its description
   (or in a dynamoxy issue).

@@ -23,12 +23,27 @@ need escaping. :class:`ExpressionBuilder` compiles everything for one request.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Literal, Protocol, overload, override
+from typing import TYPE_CHECKING, Any, Generic, Literal, Never, Protocol, TypeVar, overload, override
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
     from datetime import timedelta
     from decimal import Decimal
+
+    from typing_extensions import TypeVar as DefaultTypeVar
+
+_T = TypeVar("_T")
+# The model a path, condition or update action belongs to (``User.visits`` is a ``Path[int, User]``):
+# a model's writes and reads take only its own (ADR 0045). It defaults to ``Any``, so that
+# ``Condition``, ``UpdateAction`` and ``Path[int]`` written without it (in annotations of
+# applications too) mean any model's. Type parameter defaults (PEP 696) are Python 3.13 syntax and
+# typing.TypeVar takes ``default=`` only from 3.13: type checkers read typing_extensions' TypeVar,
+# which they all ship stubs of, and the runtime needs none. Contravariant: an action or condition
+# of a model is one of its subclasses too.
+if TYPE_CHECKING:
+    _O = DefaultTypeVar("_O", contravariant=True, default=Any)
+else:
+    _O = TypeVar("_O", contravariant=True)
 
 __all__ = [
     "Condition",
@@ -210,7 +225,7 @@ class Value(Operand):
         return f"Value({self.value!r})"
 
 
-class Size(Operand):
+class Size(Operand, Generic[_O]):  # noqa: UP046 - _O has a default (see there)
     """``size(path)``."""
 
     __slots__ = ("path",)
@@ -224,29 +239,29 @@ class Size(Operand):
     def _compare(self, operator: str, other: Any) -> Condition:
         return Compare(self, operator, _operand(other, None))
 
-    def __eq__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
+    def __eq__(self, other: object) -> Condition[_O]:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         return self._compare("=", other)
 
-    def __ne__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
+    def __ne__(self, other: object) -> Condition[_O]:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         return self._compare("<>", other)
 
-    def __lt__(self, other: int) -> Condition:
+    def __lt__(self, other: int) -> Condition[_O]:
         return self._compare("<", other)
 
-    def __le__(self, other: int) -> Condition:
+    def __le__(self, other: int) -> Condition[_O]:
         return self._compare("<=", other)
 
-    def __gt__(self, other: int) -> Condition:
+    def __gt__(self, other: int) -> Condition[_O]:
         return self._compare(">", other)
 
-    def __ge__(self, other: int) -> Condition:
+    def __ge__(self, other: int) -> Condition[_O]:
         return self._compare(">=", other)
 
     @override
     def __hash__(self) -> int:
         return object.__hash__(self)
 
-    def between(self, low: int, high: int) -> Condition:
+    def between(self, low: int, high: int) -> Condition[_O]:
         """``size(path) BETWEEN low AND high``."""
         return Between(self, Value(low), Value(high))
 
@@ -299,7 +314,7 @@ def _operand(value: Any, encoder: ValueEncoder | None) -> Operand:
     return Value(encoder.encode(value) if encoder is not None else value)
 
 
-class Path[T](Operand):
+class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see there)
     """A document path: a top-level attribute, a map member or a list element.
 
     ``T`` is the Python type of the value at the path: model attributes (``User.age`` is a
@@ -313,6 +328,14 @@ class Path[T](Operand):
     """
 
     __slots__ = ("_elements", "_encoder", "_hidden")
+
+    if not TYPE_CHECKING:
+        # ``Attr[int]`` in an annotation that runs (models' annotations are read at runtime) gives
+        # the owner its default, which typing.TypeVar has no ``default=`` for before Python 3.13.
+        def __class_getitem__(cls, params: Any) -> Any:
+            if not isinstance(params, tuple):
+                params = (params, Any)
+            return super().__class_getitem__(params)
 
     def __init__(
         self, *elements: str | int, encoder: ValueEncoder | None = None, hidden: tuple[int, ...] | None = None
@@ -352,7 +375,7 @@ class Path[T](Operand):
         shorter = min(len(mine), len(theirs))
         return mine[:shorter] == theirs[:shorter]
 
-    def __getitem__(self, key: str | int) -> Path[Any]:
+    def __getitem__(self, key: str | int) -> Path[Any, _O]:
         """A map member (``path["key"]``) or a list element (``path[0]``)."""
         encoder = None
         if self._encoder is not None:
@@ -429,10 +452,10 @@ class Path[T](Operand):
 
     @overload
     def __eq__(  # type: ignore[override]
-        self: Path[Decimal] | Path[Decimal | None], other: Decimal | int | Operand | None
-    ) -> Condition: ...
+        self: Path[Decimal, _O] | Path[Decimal | None, _O], other: Decimal | int | Operand | None
+    ) -> Condition[_O]: ...
     @overload
-    def __eq__(self, other: T | Operand) -> Condition: ...
+    def __eq__(self, other: _T | Operand) -> Condition[_O]: ...
     def __eq__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         operand = self._value(other)
         if self._stores_nothing(operand):
@@ -442,10 +465,10 @@ class Path[T](Operand):
 
     @overload
     def __ne__(  # type: ignore[override]
-        self: Path[Decimal] | Path[Decimal | None], other: Decimal | int | Operand | None
-    ) -> Condition: ...
+        self: Path[Decimal, _O] | Path[Decimal | None, _O], other: Decimal | int | Operand | None
+    ) -> Condition[_O]: ...
     @overload
-    def __ne__(self, other: T | Operand) -> Condition: ...
+    def __ne__(self, other: _T | Operand) -> Condition[_O]: ...
     def __ne__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         operand = self._value(other)
         if self._stores_nothing(operand):
@@ -453,42 +476,44 @@ class Path[T](Operand):
         return Compare(self, "<>", operand)
 
     @overload
-    def __lt__(self: Path[Decimal] | Path[Decimal | None], other: Decimal | int | Operand) -> Condition: ...
+    def __lt__(self: Path[Decimal, _O] | Path[Decimal | None, _O], other: Decimal | int | Operand) -> Condition[_O]: ...
     @overload
-    def __lt__(self, other: T | Operand) -> Condition: ...
+    def __lt__(self, other: _T | Operand) -> Condition[_O]: ...
     def __lt__(self, other: Any) -> Condition:
         return Compare(self, "<", self._value(other))
 
     @overload
-    def __le__(self: Path[Decimal] | Path[Decimal | None], other: Decimal | int | Operand) -> Condition: ...
+    def __le__(self: Path[Decimal, _O] | Path[Decimal | None, _O], other: Decimal | int | Operand) -> Condition[_O]: ...
     @overload
-    def __le__(self, other: T | Operand) -> Condition: ...
+    def __le__(self, other: _T | Operand) -> Condition[_O]: ...
     def __le__(self, other: Any) -> Condition:
         return Compare(self, "<=", self._value(other))
 
     @overload
-    def __gt__(self: Path[Decimal] | Path[Decimal | None], other: Decimal | int | Operand) -> Condition: ...
+    def __gt__(self: Path[Decimal, _O] | Path[Decimal | None, _O], other: Decimal | int | Operand) -> Condition[_O]: ...
     @overload
-    def __gt__(self, other: T | Operand) -> Condition: ...
+    def __gt__(self, other: _T | Operand) -> Condition[_O]: ...
     def __gt__(self, other: Any) -> Condition:
         return Compare(self, ">", self._value(other))
 
     @overload
-    def __ge__(self: Path[Decimal] | Path[Decimal | None], other: Decimal | int | Operand) -> Condition: ...
+    def __ge__(self: Path[Decimal, _O] | Path[Decimal | None, _O], other: Decimal | int | Operand) -> Condition[_O]: ...
     @overload
-    def __ge__(self, other: T | Operand) -> Condition: ...
+    def __ge__(self, other: _T | Operand) -> Condition[_O]: ...
     def __ge__(self, other: Any) -> Condition:
         return Compare(self, ">=", self._value(other))
 
     @overload
-    def between(self: Path[Decimal] | Path[Decimal | None], low: Decimal | int, high: Decimal | int) -> Condition: ...
+    def between(
+        self: Path[Decimal, _O] | Path[Decimal | None, _O], low: Decimal | int, high: Decimal | int
+    ) -> Condition[_O]: ...
     @overload
-    def between(self, low: T, high: T) -> Condition: ...
+    def between(self, low: _T, high: _T) -> Condition[_O]: ...
     def between(self, low: Any, high: Any) -> Condition:
         """``path BETWEEN low AND high`` (inclusive)."""
         return Between(self, self._value(low), self._value(high))
 
-    def is_in(self, values: Iterable[T]) -> Condition:
+    def is_in(self, values: Iterable[_T]) -> Condition[_O]:
         """``path IN (...)`` (at most 100 values).
 
         Raises:
@@ -499,38 +524,38 @@ class Path[T](Operand):
             raise ValueError(f"is_in() takes 1 to 100 values, got {len(operands)}")
         return In(self, operands)
 
-    def begins_with(self, prefix: str | bytes) -> Condition:
+    def begins_with(self, prefix: str | bytes) -> Condition[_O]:
         """``begins_with(path, prefix)`` (strings and binaries)."""
         return Function("begins_with", self, Value(prefix))
 
-    def contains(self, value: Any) -> Condition:
+    def contains(self, value: Any) -> Condition[_O]:
         """``contains(path, value)``: substring, set member or list element."""
         encoder = self._encoder.element() if self._encoder is not None else None
         operand = value if isinstance(value, Operand) else Value(encoder.encode(value) if encoder else value)
         return Function("contains", self, operand)
 
-    def exists(self) -> Condition:
+    def exists(self) -> Condition[_O]:
         """``attribute_exists(path)``."""
         return Function("attribute_exists", self, None)
 
-    def not_exists(self) -> Condition:
+    def not_exists(self) -> Condition[_O]:
         """``attribute_not_exists(path)``."""
         return Function("attribute_not_exists", self, None)
 
-    def is_type(self, type_name: Literal["S", "SS", "N", "NS", "B", "BS", "BOOL", "NULL", "L", "M"]) -> Condition:
+    def is_type(self, type_name: Literal["S", "SS", "N", "NS", "B", "BS", "BOOL", "NULL", "L", "M"]) -> Condition[_O]:
         """``attribute_type(path, type)`` with a DynamoDB type descriptor."""
         return Function("attribute_type", self, Value(type_name))
 
-    def size(self) -> Size:
+    def size(self) -> Size[_O]:
         """``size(path)``, comparable with numbers (``User.tags.size() > 3``)."""
         return Size(self)
 
     # ---- update actions -------------------------------------------------------------------
 
     @overload
-    def set(self: Path[Decimal] | Path[Decimal | None], value: Decimal | int | Operand) -> UpdateAction: ...
+    def set(self: Path[Decimal, _O] | Path[Decimal | None, _O], value: Decimal | int | Operand) -> UpdateAction[_O]: ...
     @overload
-    def set(self, value: T | Operand) -> UpdateAction: ...
+    def set(self, value: _T | Operand) -> UpdateAction[_O]: ...
     def set(self, value: Any) -> UpdateAction:
         """``SET path = value`` (a value, another path or arithmetic such as ``path + 1``).
 
@@ -544,9 +569,11 @@ class Path[T](Operand):
         return UpdateAction("SET", self, operand)
 
     @overload
-    def set_if_not_exists(self: Path[Decimal] | Path[Decimal | None], value: Decimal | int) -> UpdateAction: ...
+    def set_if_not_exists(
+        self: Path[Decimal, _O] | Path[Decimal | None, _O], value: Decimal | int
+    ) -> UpdateAction[_O]: ...
     @overload
-    def set_if_not_exists(self, value: T) -> UpdateAction: ...
+    def set_if_not_exists(self, value: _T) -> UpdateAction[_O]: ...
     def set_if_not_exists(self, value: Any) -> UpdateAction:
         """``SET path = if_not_exists(path, value)``: set only when missing."""
         operand = self._value(value)
@@ -556,25 +583,25 @@ class Path[T](Operand):
         return UpdateAction("SET", self, IfNotExists(self, operand))
 
     @overload
-    def if_not_exists(self: Path[Decimal] | Path[Decimal | None], default: Decimal | int) -> Operand: ...
+    def if_not_exists(self: Path[Decimal, _O] | Path[Decimal | None, _O], default: Decimal | int) -> Operand: ...
     @overload
-    def if_not_exists(self, default: T) -> Operand: ...
+    def if_not_exists(self, default: _T) -> Operand: ...
     def if_not_exists(self, default: Any) -> Operand:
         """``if_not_exists(path, default)`` as a value (``User.n.set(User.n.if_not_exists(0) + 1)``)."""
         return IfNotExists(self, self._value(default))
 
     @overload
-    def add(self: Path[Decimal] | Path[Decimal | None], value: Decimal | int) -> UpdateAction: ...
+    def add(self: Path[Decimal, _O] | Path[Decimal | None, _O], value: Decimal | int) -> UpdateAction[_O]: ...
     @overload
-    def add(self, value: T) -> UpdateAction: ...
+    def add(self, value: _T) -> UpdateAction[_O]: ...
     def add(self, value: Any) -> UpdateAction:
         """``ADD path value``: adds to a number (missing counts as 0) or a set."""
         return UpdateAction("ADD", self, self._value(value))
 
     @overload
-    def increment(self: Path[timedelta] | Path[timedelta | None], amount: timedelta) -> UpdateAction: ...
+    def increment(self: Path[timedelta, _O] | Path[timedelta | None, _O], amount: timedelta) -> UpdateAction[_O]: ...
     @overload
-    def increment(self, amount: float | Decimal = 1) -> UpdateAction: ...
+    def increment(self, amount: float | Decimal = 1) -> UpdateAction[_O]: ...
     def increment(self, amount: Any = 1) -> UpdateAction:
         """Adds ``amount`` to a number attribute (missing counts as 0).
 
@@ -584,34 +611,34 @@ class Path[T](Operand):
         return UpdateAction("ADD", self, self._amount(amount, negate=False))
 
     @overload
-    def decrement(self: Path[timedelta] | Path[timedelta | None], amount: timedelta) -> UpdateAction: ...
+    def decrement(self: Path[timedelta, _O] | Path[timedelta | None, _O], amount: timedelta) -> UpdateAction[_O]: ...
     @overload
-    def decrement(self, amount: float | Decimal = 1) -> UpdateAction: ...
+    def decrement(self, amount: float | Decimal = 1) -> UpdateAction[_O]: ...
     def decrement(self, amount: Any = 1) -> UpdateAction:
         """Subtracts ``amount`` from a number attribute (missing counts as 0)."""
         return UpdateAction("ADD", self, self._amount(amount, negate=True))
 
-    def delete(self, values: T) -> UpdateAction:
+    def delete(self, values: _T) -> UpdateAction[_O]:
         """``DELETE path values``: removes elements from a set."""
         return UpdateAction("DELETE", self, self._value(values))
 
-    def discard(self, values: T) -> UpdateAction:
+    def discard(self, values: _T) -> UpdateAction[_O]:
         """Alias of :meth:`delete` (set semantics: missing elements are ignored)."""
         return self.delete(values)
 
-    def remove(self) -> UpdateAction:
+    def remove(self) -> UpdateAction[_O]:
         """``REMOVE path``."""
         return UpdateAction("REMOVE", self, None)
 
-    def append(self, values: T) -> UpdateAction:
+    def append(self, values: _T) -> UpdateAction[_O]:
         """``SET path = list_append(path, values)`` (the list must exist)."""
         return UpdateAction("SET", self, ListAppend(self, self._value(values)))
 
-    def append_or_create(self, values: T) -> UpdateAction:
+    def append_or_create(self, values: _T) -> UpdateAction[_O]:
         """Appends to the list, creating it when missing."""
         return UpdateAction("SET", self, ListAppend(IfNotExists(self, Value([])), self._value(values)))
 
-    def prepend(self, values: T) -> UpdateAction:
+    def prepend(self, values: _T) -> UpdateAction[_O]:
         """``SET path = list_append(values, path)`` (the list must exist)."""
         return UpdateAction("SET", self, ListAppend(self._value(values), self))
 
@@ -625,7 +652,7 @@ def F(name: str, *elements: str | int) -> Path[Any]:  # noqa: N802 - mirrors com
     return Path(name, *elements)
 
 
-class Condition:
+class Condition(Generic[_O]):  # noqa: UP046 - _O has a default (see there)
     """A condition: combine with ``&``, ``|`` and ``~``.
 
     Raises:
@@ -638,19 +665,34 @@ class Condition:
         """Renders the condition."""
         raise NotImplementedError
 
-    def __and__(self, other: Condition) -> Condition:
+    # Conditions of one model combine (with those of its subclasses and of untyped paths): the
+    # result belongs to the most specific of them. Conditions of two unrelated models combine to a
+    # ``Condition[Never]``, of no model, which only reads of several (collections) take: that
+    # overload is the reflected operator's, which checkers try once ``&``/``|`` of the left operand
+    # fails (pyright and mypy bind the left operand's model first, and would give a base model's
+    # condition ``&`` a subclass's ``Never`` too). ``self``'s own type parameter is not used in the
+    # other operand, which its variance forbids.
+    def __and__[X](self: Condition[X], other: Condition[X]) -> Condition[X]:
         return And((self, _as_condition(other)))
 
-    def __rand__(self, other: Condition) -> Condition:
+    @overload
+    def __rand__[X](self: Condition[X], other: Condition[X]) -> Condition[X]: ...
+    @overload
+    def __rand__(self, other: Condition[Any]) -> Condition[Never]: ...
+    def __rand__(self, other: Condition[Any]) -> Condition[Any]:
         return And((_as_condition(other), self))
 
-    def __or__(self, other: Condition) -> Condition:
+    def __or__[X](self: Condition[X], other: Condition[X]) -> Condition[X]:
         return Or((self, _as_condition(other)))
 
-    def __ror__(self, other: Condition) -> Condition:
+    @overload
+    def __ror__[X](self: Condition[X], other: Condition[X]) -> Condition[X]: ...
+    @overload
+    def __ror__(self, other: Condition[Any]) -> Condition[Never]: ...
+    def __ror__(self, other: Condition[Any]) -> Condition[Any]:
         return Or((_as_condition(other), self))
 
-    def __invert__(self) -> Condition:
+    def __invert__(self) -> Condition[_O]:
         return Not(self)
 
     def __bool__(self) -> bool:
@@ -833,7 +875,11 @@ def condition(
     return RawCondition(text, names or {}, values or {})
 
 
-def and_(*conditions: Condition) -> Condition:
+@overload
+def and_[X](*conditions: Condition[X]) -> Condition[X]: ...
+@overload
+def and_(*conditions: Condition[Any]) -> Condition[Never]: ...
+def and_(*conditions: Condition[Any]) -> Condition[Any]:
     """All conditions hold.
 
     Raises:
@@ -845,7 +891,11 @@ def and_(*conditions: Condition) -> Condition:
     return parts[0] if len(parts) == 1 else And(parts)
 
 
-def or_(*conditions: Condition) -> Condition:
+@overload
+def or_[X](*conditions: Condition[X]) -> Condition[X]: ...
+@overload
+def or_(*conditions: Condition[Any]) -> Condition[Never]: ...
+def or_(*conditions: Condition[Any]) -> Condition[Any]:
     """Some condition holds.
 
     Raises:
@@ -857,12 +907,12 @@ def or_(*conditions: Condition) -> Condition:
     return parts[0] if len(parts) == 1 else Or(parts)
 
 
-def not_(inner: Condition) -> Condition:
+def not_[X](inner: Condition[X]) -> Condition[X]:
     """The condition does not hold."""
     return Not(_as_condition(inner))
 
 
-class UpdateAction:
+class UpdateAction(Generic[_O]):  # noqa: UP046 - _O has a default (see there)
     """One action of an update expression (``SET``, ``REMOVE``, ``ADD`` or ``DELETE``)."""
 
     __slots__ = ("kind", "operand", "path")
