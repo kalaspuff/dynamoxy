@@ -18,6 +18,7 @@ import functools
 import operator
 import re
 import string
+import threading
 import typing
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
@@ -865,6 +866,9 @@ _REGISTRY: dict[tuple[str, str], type[Any]] = {}
 #: The type attribute of each model of ``_REGISTRY``, by the same key: ``_type``, another
 #: ``type_attribute=``, or the attribute of ``entity=FieldValue(...)``.
 _TYPE_ATTRIBUTES: dict[tuple[str, str], str] = {}
+#: Guards _REGISTRY, _TYPE_ATTRIBUTES, _PREFIXES and _registrations: models may be declared in one
+#: thread while another reads (free-threaded Python runs them at once). Readers iterate snapshots.
+_REGISTRY_LOCK = threading.Lock()
 #: Counts the registrations of models: what depends on the other models of a table (what they
 #: claim of the items of a model without an entity, see :meth:`ModelSchema.rest_claims`) is
 #: computed again once another model registers.
@@ -878,7 +882,9 @@ def registry_generation() -> int:
 
 def models_for_table(table: str) -> dict[str, type[Any]]:
     """Models registered for a (logical) table, by entity name."""
-    return {entity: model for (name, entity), model in _REGISTRY.items() if name == table}
+    with _REGISTRY_LOCK:
+        registered = tuple(_REGISTRY.items())
+    return {entity: model for (name, entity), model in registered if name == table}
 
 
 def register_entity(table: str | None, entity: str | None, model: type[Any], type_attribute: str = "_type") -> None:
@@ -886,9 +892,10 @@ def register_entity(table: str | None, entity: str | None, model: type[Any], typ
     global _registrations
     if table is None or entity is None:
         return
-    _REGISTRY[(table, entity)] = model
-    _TYPE_ATTRIBUTES[(table, entity)] = type_attribute
-    _registrations += 1
+    with _REGISTRY_LOCK:
+        _REGISTRY[(table, entity)] = model
+        _TYPE_ATTRIBUTES[(table, entity)] = type_attribute
+        _registrations += 1
 
 
 def resolve_options(
@@ -951,13 +958,16 @@ def register_prefix(table: str | None, prefix: str | None, model: type[Any]) -> 
     global _registrations
     if table is None or prefix is None:
         return
-    _PREFIXES[(table, prefix)] = model
-    _registrations += 1
+    with _REGISTRY_LOCK:
+        _PREFIXES[(table, prefix)] = model
+        _registrations += 1
 
 
 def prefixed_models(table: str) -> dict[str, type[Any]]:
     """Models of ``entity=SortKeyPrefix(...)`` registered for a (logical) table, by prefix."""
-    return {prefix: model for (name, prefix), model in _PREFIXES.items() if name == table}
+    with _REGISTRY_LOCK:
+        registered = tuple(_PREFIXES.items())
+    return {prefix: model for (name, prefix), model in registered if name == table}
 
 
 def model_of_prefix(prefixes: Mapping[str, type[Any]], value: Any) -> type[Any] | None:
@@ -1015,11 +1025,14 @@ def table_claims(table: str, model: type[Any]) -> EntityClaims | None:
 
     See :class:`EntityClaims`.
     """
+    with _REGISTRY_LOCK:
+        registered = tuple((key, other, _TYPE_ATTRIBUTES[key]) for key, other in _REGISTRY.items())
+        prefixed = tuple(_PREFIXES.items())
     typed: dict[str, dict[str, type[Any]]] = {}
-    for key, other in _REGISTRY.items():
+    for key, other, type_attribute in registered:
         if key[0] == table and other is not model:
-            typed.setdefault(_TYPE_ATTRIBUTES[key], {})[key[1]] = other
-    prefixes = {prefix: other for (name, prefix), other in _PREFIXES.items() if name == table and other is not model}
+            typed.setdefault(type_attribute, {})[key[1]] = other
+    prefixes = {prefix: other for (name, prefix), other in prefixed if name == table and other is not model}
     return EntityClaims(typed, prefixes) if typed or prefixes else None
 
 
@@ -1285,11 +1298,12 @@ class ModelSchema:
             stored in a table.
         """
         cached = self._claims
-        if cached[0] != _registrations:
+        generation = _registrations  # before computing: a model registered meanwhile computes again
+        if cached[0] != generation:
             table = self.table
             entityless = self.type_attribute is None and self.sort_key_prefix is None and self.is_table
             claims = table_claims(table, self.model) if entityless and table is not None else None
-            cached = self._claims = (_registrations, claims)
+            cached = self._claims = (generation, claims)
         return cached[1]
 
     def check_claims(self, item: Mapping[str, Any]) -> None:

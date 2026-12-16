@@ -215,6 +215,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- A hook added (or a model declared) in one thread while another thread routed an event or
+  matched lifecycle hooks could be left out of the cached route for good, and a model without an
+  entity in a table of more than 100 entity models failed every read with `ValueError` (DynamoDB's
+  `IN` takes at most 100 values); its filter now excludes them 100 at a time.
 - A value DynamoDB cannot store (a NaN, a number out of range) in a transaction, a batch, a
   batch writer, a PartiQL statement or a cursor raised `TypeError` or `ValueError` where the same
   value in a `put()` raised `ValidationError`; all raise `ValidationError` now (#304).
