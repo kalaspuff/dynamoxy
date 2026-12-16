@@ -215,6 +215,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- A cursor of another query of the same partition (a members listing's cursor given to the
+  projects listing of one tenant, or to a query of another sort key range) was sent, and
+  DynamoDB refused it with a `ValidationError` that APIs answered as a server error. A cursor
+  whose key is outside the query's sort key condition raises `InvalidCursorError` before any
+  request, sealed or not (#356).
 - `update()` (and `tx.update()`) that changed a field a unique templated attribute reads
   (`email_key = field(template="EMAIL#{tenant_id}#{email}", unique=True)`) rendered the attribute
   again but left its guard item behind: the new value was not reserved and the old one stayed

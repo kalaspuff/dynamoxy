@@ -252,6 +252,59 @@ def _identity_bytes(value: Any) -> bytes:
     return b"?" + json.dumps(_core.value_to_wire(value, base64_binary=True), sort_keys=True).encode()
 
 
+def _sort_order(value: Any) -> tuple[str, Any] | None:
+    """A key value as DynamoDB orders it (numbers by value, text by UTF-8 bytes, binary by bytes)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, Decimal)):
+        return ("N", Decimal(number_text(value)))
+    if isinstance(value, str):
+        return ("S", value.encode())
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return ("B", bytes(value))
+    return None
+
+
+def _outside_sort_condition(condition: Condition, start: dict[str, Any]) -> bool:
+    """Whether a start key's sort key value fails a query's key condition on the sort key.
+
+    Only conditions of the shapes key conditions take (comparisons, ``between()``,
+    ``begins_with()`` of a path and a value); anything else is left to DynamoDB.
+    """
+    if isinstance(condition, Compare) and isinstance(condition.left, Path) and isinstance(condition.right, Value):
+        path, operator, bounds = condition.left, condition.operator, (condition.right.value,)
+    elif isinstance(condition, Between) and isinstance(condition.operand, Path):
+        if not isinstance(condition.low, Value) or not isinstance(condition.high, Value):
+            return False
+        path, operator, bounds = condition.operand, "between", (condition.low.value, condition.high.value)
+    elif isinstance(condition, Function) and condition.name == "begins_with" and isinstance(condition.argument, Value):
+        path, operator, bounds = condition.path, "begins_with", (condition.argument.value,)
+    else:
+        return False
+    if len(path.elements) != 1 or str(path.elements[0]) not in start:
+        return False
+    value = _sort_order(start[str(path.elements[0])])
+    orders = [_sort_order(bound) for bound in bounds]
+    if value is None or any(order is None for order in orders):
+        return False
+    if any(order[0] != value[0] for order in orders if order is not None):
+        return True  # another type than the condition's: not a key of this query
+    current = value[1]
+    limits = [order[1] for order in orders if order is not None]
+    if operator == "begins_with":
+        return value[0] == "N" or not current.startswith(limits[0])
+    if operator == "between":
+        return not (limits[0] <= current <= limits[1])
+    checks = {
+        "=": current == limits[0],
+        "<": current < limits[0],
+        "<=": current <= limits[0],
+        ">": current > limits[0],
+        ">=": current >= limits[0],
+    }
+    return operator in checks and not checks[operator]
+
+
 def _cursor_error(problem: str) -> InvalidCursorError:
     """The error of a cursor, with a field error for ``cursor`` (without its value)."""
     message = f"invalid cursor: {problem}"
@@ -861,8 +914,18 @@ class _Reader[T]:
         pages returned.
         """
         start = self._start
+        if start is None or not self._start_from_cursor:
+            return start
+        sort = self._where if self._where is not None else self._auto_sort
+        if self._operation == "Query" and sort is not None and _outside_sort_condition(sort, start):
+            # A cursor of another query of the partition (another entity's listing, another
+            # range): DynamoDB refuses it with a ValidationException that no API maps to a cursor.
+            raise _cursor_error(
+                "its key is outside this query's sort key condition, so another query returned it; "
+                "give a cursor only to the query whose page returned it"
+            )
         names = self._key_names
-        if start is None or not self._start_from_cursor or self._client._cursor_keys or not isinstance(names, tuple):
+        if self._client._cursor_keys or not isinstance(names, tuple):
             return start
         if set(start) != set(names):
             raise _cursor_error(
