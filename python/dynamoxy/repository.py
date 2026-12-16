@@ -157,7 +157,7 @@ def new_write_id(seed: str | None = None) -> str:
     return hashlib.sha256(f"wid#{seed}".encode()).hexdigest()[:16]
 
 
-def _model_of_class(cls: type) -> type[Any] | None:
+def _model_of_class(cls: type[Any]) -> type[Any] | None:
     """The model of a repository class, inherited too.
 
     It is the class's ``model``, or ``Model`` of a ``Repository[Model]`` base (also of a generic
@@ -1274,7 +1274,7 @@ class Repository[M]:
         self,
         instance: M,
         mode: WriteMode,
-        condition: Condition | bool | None,
+        condition: Condition | None,
         *,
         prepared: tuple[dict[str, Any], dict[str, Any], str | None] | None = None,
         standalone: bool = False,
@@ -1376,7 +1376,7 @@ class Repository[M]:
             guarded=guarded,
         )
 
-    async def _write(self, instance: M, mode: WriteMode, condition: Condition | bool | None) -> M:
+    async def _write(self, instance: M, mode: WriteMode, condition: Condition | None) -> M:
         write = await self._plan_put(instance, mode, condition, standalone=True)
         try:
             await write.execute()
@@ -1388,7 +1388,7 @@ class Repository[M]:
             await (await self._plan_put(instance, mode, condition, prepared=write.prepared, standalone=True)).execute()
         return instance
 
-    async def create(self, item: M, *, condition: Condition | bool | None = None) -> M:
+    async def create(self, item: M, *, condition: Condition | None = None) -> M:
         """Writes a new item.
 
         Raises:
@@ -1400,7 +1400,7 @@ class Repository[M]:
         """
         return await self._write(item, "create", condition)
 
-    async def put(self, item: M, *, condition: Condition | bool | None = None) -> M:
+    async def put(self, item: M, *, condition: Condition | None = None) -> M:
         """Writes an item, replacing any stored item with the same key.
 
         Raises:
@@ -1412,7 +1412,7 @@ class Repository[M]:
         """
         return await self._write(item, "put", condition)
 
-    async def save(self, item: M, *, condition: Condition | bool | None = None) -> M:
+    async def save(self, item: M, *, condition: Condition | None = None) -> M:
         """Writes an item with optimistic locking (models with a ``version()`` field).
 
         Raises:
@@ -1429,7 +1429,7 @@ class Repository[M]:
         self,
         target: Any,
         actions: Sequence[UpdateAction],
-        condition: Condition | bool | None,
+        condition: Condition | None,
         upsert: bool,
         *,
         standalone: bool = False,
@@ -1954,7 +1954,7 @@ class Repository[M]:
         target: M | Mapping[str, Any],
         /,
         *actions: UpdateAction,
-        condition: Condition | bool | None = None,
+        condition: Condition | None = None,
         upsert: bool = False,
     ) -> M:
         """Changes attributes in place and returns the new state.
@@ -2007,19 +2007,27 @@ class Repository[M]:
             write = await self._plan_update(target, actions, condition, upsert, standalone=True, fresh=True)
             attributes = await write.execute()
         if attributes is None:  # executed as a transaction (unique attributes), which was applied
-            if isinstance(target, self.model_class):
-                # Like an update in client.transaction(): evaluated locally when its version was
-                # checked, else read back by a read whose failure does not fail the update.
+            instance_target = isinstance(target, self.model_class)
+            if instance_target and write.expected is not None:
+                # Its version was checked: evaluated locally, as in client.transaction().
                 await write.finalize(None)
                 return target
-            # A key target returns the item: read it back. The update was applied, so a failed
-            # read does not fail it: the update evaluated on the item the plan read stands in.
+            # Read the item back. The update was applied, so a failed read does not fail it: the
+            # update evaluated on the item the plan read stands in (also when another writer
+            # deleted the item since, or the read is cancelled, which is raised after).
+            cancelled: asyncio.CancelledError | None = None
             try:
                 attributes = await self._get_raw(write.key)
+            except asyncio.CancelledError as error:
+                cancelled, attributes = error, None
             except Exception:  # noqa: BLE001 - the transaction was applied
                 attributes = None
-            if attributes is None and write.evaluated is not None:  # also deleted since by another writer
+            if attributes is None and write.evaluated is not None:
                 attributes = write.evaluated()
+            if cancelled is not None:
+                if attributes is not None and instance_target:
+                    await write.apply(attributes)  # no read: it returns at once
+                raise cancelled
             if attributes is None:
                 raise ItemNotFoundError(
                     f"{self.model_class.__name__} does not exist (see .key)", model=self.model_class, key=write.key
@@ -2030,7 +2038,7 @@ class Repository[M]:
         return self._load_written(attributes, "update")
 
     async def _plan_delete(
-        self, target: Any, condition: Condition | bool | None, *, fresh: bool = False, standalone: bool = False
+        self, target: Any, condition: Condition | None, *, fresh: bool = False, standalone: bool = False
     ) -> _WritePlan:
         """Plans a delete; a ``fresh`` plan is made again, from the item as stored now (its hooks ran already).
 
@@ -2113,9 +2121,7 @@ class Repository[M]:
         write.settles_when_gone = old is not None and only_guards and len(plan.operations) > 1
         return write
 
-    async def delete(
-        self, target: M | Mapping[str, Any] | Any, /, *, condition: Condition | bool | None = None
-    ) -> M | None:
+    async def delete(self, target: M | Mapping[str, Any] | Any, /, *, condition: Condition | None = None) -> M | None:
         """Deletes an item and returns it (``None`` when nothing was stored under the key).
 
         ``target`` is an instance (its version is checked for versioned models), a stored key,

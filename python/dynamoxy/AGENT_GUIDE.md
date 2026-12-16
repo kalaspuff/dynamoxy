@@ -98,9 +98,14 @@ point it at an emulator with `dynamoxy.Client(endpoint_url="http://localhost:456
 
 dynamoxy is tested with pyright (Pylance), mypy, pyrefly and ty (from 1.4): all four infer the
 same types for models, repositories, queries, transactions and streams, and refuse the same
-mistakes, so run the application's checker over code that uses dynamoxy. ty 1.4 has no known gaps
-there, but it ignores `# type: ignore[code]` with other checkers' codes (mypy's `arg-type`): use a
-bare `# type: ignore` or `# ty: ignore[<rule>]` where ty must be silenced too.
+mistakes, so run the application's checker over code that uses dynamoxy, in strict mode too
+(pyright's `strict`, `mypy --strict`): no `Any` or unknown type of dynamoxy's reaches it. A
+comparison with a value of another type than the field's (`User.visits == "3"`) is a `bool` for
+checkers, which `filter()`, `where()`, `condition=` and `&`/`|` refuse; compare enum fields with
+members (`Order.status == OrderStatus.PAID`). `field(default=...)` and `default_factory=` must fit
+the field's type. ty 1.4 misses a misspelled option of `testing.memory_client()` (other checkers
+refuse it), and it ignores `# type: ignore[code]` with other checkers' codes (mypy's `arg-type`):
+use a bare `# type: ignore` or `# ty: ignore[<rule>]` where ty must be silenced too.
 
 ### Fields
 

@@ -82,7 +82,7 @@ def test_conditions_refuse_to_be_booleans() -> None:
     with pytest.raises(TypeError, match="cannot be used as a boolean"):
         bool(F("a") == 1)
     with pytest.raises(TypeError, match="expected a dynamoxy condition"):
-        as_condition(True)
+        as_condition(True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="at least one"):
         dynamoxy.and_()
     assert isinstance(dynamoxy.or_(F("a") == 1), Condition)

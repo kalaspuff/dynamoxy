@@ -163,11 +163,14 @@ async def test_a_failed_read_back_does_not_fail_an_applied_update_of_a_unique_va
     testing.inject_fault(client, operation="GetItem", error="throttling", times=None)
     await users.update(user, User.email.set("new@example.com"))
     assert user.email == "new@example.com"
+    # An instance without a version to evaluate it by takes the update evaluated on the item read.
+    await handles.update(h, Handle.handle.set("between"), Handle.note.set("n"))
+    assert (h.handle, h.note) == ("between", "n")
     # A key target returns the update evaluated on the item its plan read.
     testing.clear_faults(client)
     testing.inject_fault(client, operation="GetItem", error="throttling", times=None, after=1)
     updated = await handles.update(Handle.key("h1"), Handle.handle.set("second"))
-    assert (updated.handle, updated.note) == ("second", h.note)
+    assert (updated.handle, updated.note) == ("second", "n")
     testing.clear_faults(client)
     stored = await users.get_or_raise("u1", consistent=True)
     assert (stored.email, stored.version) == ("new@example.com", user.version)
