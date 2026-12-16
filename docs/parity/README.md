@@ -252,4 +252,5 @@ not refused (DynamoDB's answer to them was not measured).
   `ExclusiveStartKey` another segment returned (issue #328), which DynamoDB's documentation only
   says a caller must not send; dynamoxy refuses such cursors before the request
   ([ADR 0043](../adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
-  Its answers are not in yet.
+  MiniStack 1.6.2 takes it and returns items after the key of other segments
+  ([its log](ministack-1.6.2-round5.log)); DynamoDB's answers are not in yet.
