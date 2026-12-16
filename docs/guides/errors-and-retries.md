@@ -131,8 +131,8 @@ Conditional failures, validation errors and access errors are never retried, nor
 online index at a time, which takes minutes (`ensure_tables()` waits for each index before the
 next), and quotas (tables per account, tags, throughput decreases a day) need a change. Each retry emits
 `request.retry` (and `request.throttled`); a call that gives up emits `request.gave_up`, whose
-`reason` says why: `max_attempts`, `retry_budget` (see below) or `total_timeout` (see
-[Timeouts](#timeouts)).
+`reason` says why: `max_attempts`, `retry_budget` (see below), `total_timeout` or
+`max_connections` (no slot was free for the retry within `timeout`; see [Timeouts](#timeouts)).
 
 <!-- example: setup
 assert (await register("u1", "ada@example.com", "Ada")).status == 201
@@ -211,7 +211,9 @@ assert hot_keys and hot_keys[0].reason == "TableReadKeyRangeThroughputExceeded"
 
 `timeout` limits each attempt (default 10 s), `connect_timeout` the connection (default 3.1 s),
 and an attempt waits for one of the client's `max_connections` slots for at most `timeout` too
-(a retryable `TransportError` that sent nothing when none is free by then). Without
+(when none is free by then, a first attempt raises a retryable `TransportError` that sent
+nothing, and a retry ends the call with the error it retried, `request.gave_up` with
+`reason="max_connections"`). Without
 `total_timeout`, the defaults bound a call as follows ([ADR
 0040](../adr/0040-how-long-a-call-takes-with-the-defaults.md)):
 

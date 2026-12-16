@@ -1449,6 +1449,31 @@ async fn a_wait_for_a_slot_ends_after_the_attempts_timeout_without_total_timeout
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_retry_that_gets_no_slot_within_its_timeout_ends_with_the_error_it_retried() {
+    // One slot, a timeout of 3 s. The put fails at once and backs off; meanwhile two gets of
+    // 2 s each take the slot in turn, so the put's retry waits from about 0 s to 3 s and gives
+    // up with the error it retried.
+    let client = client_with_table(ClientConfig {
+        max_connections: Some(1),
+        timeout: 3.0,
+        ..retry(RetryConfig { max_attempts: 3, base_delay: 0.01, max_delay: 0.01, ..config().retry })
+    })
+    .await;
+    kinds(&client);
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(fail_with("PutItem", "InternalServerError", "internal", 1));
+    backend.inject_fault(latency("GetItem", 2, 2));
+    let (put, first, second) =
+        tokio::join!(client.put_item(put("p")), client.get_item(get("a")), client.get_item(get("b")));
+    assert!(first.result.is_ok() && second.result.is_ok(), "{:?} {:?}", first.result, second.result);
+    let error = put.result.unwrap_err();
+    assert!(error.to_string().contains("InternalServerError"), "{error}");
+    assert_eq!(put.stats.attempts, 1);
+    assert_eq!(gave_up_reasons(&client), ["max_connections"]);
+    assert!(stored(&client, "p").await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_wait_for_a_slot_ends_at_total_timeout() {
     let client =
         client_with_table(ClientConfig { max_connections: Some(1), timeout: 10.0, ..with_total_timeout(1.0, 3) }).await;
