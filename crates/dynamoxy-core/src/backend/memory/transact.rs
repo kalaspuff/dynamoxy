@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::items::{
-    Failure, Prepared, apply, prepare_check, prepare_delete, prepare_put, prepare_update, validate_update_for,
+    Failure, Prepared, apply, check_key_paths, prepare_check, prepare_delete, prepare_put, prepare_update,
+    validate_update_for,
 };
 use super::table::{CapacityMeter, read_units};
 use super::{State, TokenRecord};
@@ -49,13 +50,13 @@ pub fn transact_get_items(state: &State, input: &TransactGetItemsInput) -> Resul
         if !seen.insert((get.table_name.clone(), key.clone())) {
             return Err(invalid("Transaction request cannot include multiple operations on one item"));
         }
-        let projection = parse_request(
+        let expressions = parse_request(
             ExpressionInput { projection: get.projection_expression.as_deref(), ..Default::default() },
             &get.expression_attribute_names,
             &Default::default(),
-        )?
-        .projection;
-        parsed.push((table, key, projection));
+        )?;
+        check_key_paths(table, &expressions)?;
+        parsed.push((table, key, expressions.projection));
     }
     let mut meter = CapacityMeter::default();
     let mut responses = Vec::with_capacity(parsed.len());
@@ -206,6 +207,9 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
         if let Some(update) = &expressions.update {
             validate_update_for(table, update)?;
         }
+        // No check_key_paths here: DynamoDB Local (LocalStack 2026.3.0) evaluates a condition
+        // check of `gk.x` (a key attribute's path) to false rather than refusing it; round 6 of
+        // scripts/probe_dynamodb.sh asks DynamoDB.
         // DynamoDB's payload size, from the request alone (measured, docs/parity): a put's item;
         // an update's key, its request charge and 8 bytes; a delete's and a check's key; and each
         // one's condition. Table names and placeholder names count nothing.
