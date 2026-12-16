@@ -259,7 +259,9 @@ These are relied upon across layers; tests cover each of them.
   and every batch of the in-memory backend (which applies one request at a time anyway), sends its
   chunks from the calling task.
 - **The in-memory backend** keeps tables behind a lock; each operation (including a whole
-  transaction) is applied atomically.
+  transaction) is applied atomically: it reads ranges of keys (a partition, a scan segment,
+  the rest of a PartiQL page) and keeps table and index sizes as items change, so describing a table, a
+  page of a PartiQL `SELECT` and item collection metrics cost the same whatever the table's size.
 - **Python**: no threads. Each `Client` has a per-event-loop connect lock (`LoopLocal`), so it
   can be used from several loops (tests) in one process. Async hooks run as tasks; `close()`
   drains them.
