@@ -26,7 +26,7 @@ from __future__ import annotations
 import itertools
 from typing import TYPE_CHECKING, Any, Self
 
-from dynamoxy._utils import stored_identity
+from dynamoxy._utils import request_identity, stored_identity
 from dynamoxy.errors import unprocessed_items_error
 from dynamoxy.schema import bound_repository
 
@@ -83,7 +83,7 @@ class BatchWriter:
 
     @staticmethod
     def _identity(key: Mapping[str, Any]) -> Any:
-        return stored_identity(dict(key))
+        return request_identity(dict(key))
 
     async def put(self, item: Any) -> None:
         """Queues a model instance (validated now; hooks run at flush)."""
