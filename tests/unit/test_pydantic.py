@@ -7,7 +7,7 @@ import sys
 import textwrap
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 import pydantic
 import pytest
@@ -269,7 +269,22 @@ def test_existing_models_are_stored_through_a_subclass() -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["key", "to_item", "is_loaded", "create", "get", "query", "scan", "save", "update", "delete"]
+    "name",
+    [
+        "key",
+        "to_item",
+        "is_loaded",
+        "create",
+        "get",
+        "get_or_raise",
+        "exists",
+        "batch_get",
+        "query",
+        "scan",
+        "save",
+        "update",
+        "delete",
+    ],
 )
 def test_fields_cannot_take_the_names_of_the_model_api(name: str) -> None:
     # As in native models: a field's path would replace the method (pydantic only warns).
@@ -583,5 +598,27 @@ def test_pydantic_errors_of_values_outside_instances_say_where() -> None:
         shelf_id: Annotated[str, dynamoxy.PartitionKey()]
         sizes: list[Annotated[int, pydantic.Field(ge=0)]] = []  # noqa: RUF012 - a field: pydantic copies its default
 
-    with pytest.raises(ValueError, match=r"^1: Input should be greater than or equal to 0$"):
+    with pytest.raises(ValueError, match=r"^\[1\]: Input should be greater than or equal to 0$"):
         schema_of(Shelf).fields["sizes"].validate([1, -1])
+
+
+def test_indexes_annotated_as_class_variables() -> None:
+    # The form pydantic's mypy plugin accepts: pydantic keeps ClassVar values as class attributes.
+    class Api(pydantic.BaseModel):
+        title: str
+        author: str
+
+    class Post(Api, dynamoxy.PydanticModel, table="posts-classvar"):
+        post_id: Annotated[str, dynamoxy.PartitionKey()]
+
+        by_author: ClassVar[dynamoxy.GlobalIndex] = dynamoxy.GlobalIndex(partition_key="author")
+        by_title = dynamoxy.GlobalIndex(partition_key="title")
+
+    class Draft(Post, table="posts-classvar"):
+        reviewer: str | None = None
+
+    for model in (Post, Draft):
+        assert sorted(schema_of(model).indexes) == ["by_author", "by_title"]
+        assert "by_author" not in model.model_fields
+    assert Post.by_author.name == "by_author"
+    assert Draft(post_id="p1", title="T", author="ada").title == "T"

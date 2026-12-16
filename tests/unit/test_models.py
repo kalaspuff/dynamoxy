@@ -470,7 +470,23 @@ def test_fields_must_not_shadow_the_model_api() -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["create", "get", "query", "scan", "save", "delete", "update", "add", "increment", "decrement", "refresh"]
+    "name",
+    [
+        "create",
+        "get",
+        "get_or_raise",
+        "exists",
+        "batch_get",
+        "query",
+        "scan",
+        "save",
+        "delete",
+        "update",
+        "add",
+        "increment",
+        "decrement",
+        "refresh",
+    ],
 )
 def test_persistence_methods_are_part_of_the_model_api(name: str) -> None:
     namespace = {"__annotations__": {"pk": Attr[str], name: Attr[int]}, "pk": partition_key()}
@@ -832,7 +848,7 @@ def test_key_templates_render_nothing_from_inputs_stored_as_no_attribute() -> No
     ]
     # A key of the table that would render nothing: no item can even be written with such values.
     with pytest.raises(
-        ValueError,
+        dynamoxy.ValidationError,
         match=r"Shelving\.sk: no item has this key \(cat stored as no attribute\): a key attribute needs a value, so "
         "no item can be written",
     ):

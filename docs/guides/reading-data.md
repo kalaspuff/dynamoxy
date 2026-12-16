@@ -70,18 +70,24 @@ order = await Order.get(client, customer_id="c1", order_id="o1", consistent=True
 recent = await Order.query(client, customer_id="c1").descending().limit(10).all()
 ada = await User.query(client, index=User.by_email, email="ada@example.com").first()
 busy = await User.scan(client).filter(User.visits > 100).all()  # reads the whole table
+ada = await User.get_or_raise(client, "u1")                   # ItemNotFoundError when missing
+known = await User.exists(client, "u1")
+many = await User.batch_get(client, ["u1", "u2"])             # missing keys are skipped
 ```
 
 `User.get(client, ...)` is `client.model(User).get(...)`, `User.query(client, ...)` is
 `client.model(User).query(...)` and `User.scan(client)` is `client.model(User).scan()`: the
 same arguments, the same results, and instances bound to `client.model(User)`, so their
 `save()`, `update()` and `delete()` work. Type checkers know the results: `User | None`,
-`Query[User]` and `Scan[User]`. Everything else on this page (`get_or_raise`, `batch_get`,
-`count`, ...) is a method of the repository, `users = client.model(User)`,
-or of your own repository subclass. `client.model(User)` returns the same repository every time,
+`Query[User]` and `Scan[User]`. `User.get_or_raise(client, ...)`, `User.exists(client, ...)` and
+`User.batch_get(client, keys)` are the repository's methods of those names in the same way
+(`User`, `bool` and `list[User]`). Everything else on this page (`count`, projections, parallel
+scans, ...) is a method of the repository, `users = client.model(User)`, of its queries and
+scans, or of your own repository subclass. `client.model(User)` returns the same repository every time,
 so calling it where you need it costs a dictionary lookup.
 
-The client is optional: `User.get("u1")`, `User.query(customer_id="c1")` and `User.scan()` use
+The client is optional: `User.get("u1")`, `User.get_or_raise("u1")`, `User.exists("u1")`,
+`User.batch_get(["u1"])`, `User.query(customer_id="c1")` and `User.scan()` use
 the client of the current `dynamoxy.use(client)` block, else the one
 `dynamoxy.set_default_client(client)` set, with the same results and types
 ([getting started](getting-started.md#without-passing-the-client)). A first positional argument
@@ -111,6 +117,14 @@ Key values are validated like the stored values, so a field's validators apply: 
 its `FieldError` in `.errors`, as the constructor does (see
 [constraints and validators](modeling.md#constraints-and-validators)).
 
+A positional key value, or one given by the key field's name, is the key as stored. For a key
+built by a template it must have the template's form: `orders.get("CUSTOMER#c1", "ORDER#o1")`,
+or better the template's fields, `orders.get(customer_id="c1", order_id="o1")`. A value that the
+template cannot have rendered (`orders.get("c1", "o1")`) raises `ValidationError` before any
+request, naming the fields to pass, rather than reading nothing; and text values of the
+template's fields must not contain its separators (`#`), which would address another item (see
+[single-table design](single-table-design.md#separators-in-values)).
+
 ## Consistency
 
 Reads are eventually consistent by default: a read right after a write may (rarely) miss it.
@@ -126,7 +140,7 @@ total = await orders.count(customer_id="c1", consistent=True)
 ```
 
 Global secondary indexes are only eventually consistent: `consistent=True` on one raises
-`ValueError` before any request. The table and local secondary indexes support it, and
+`ValidationError` before any request, as DynamoDB would. The table and local secondary indexes support it, and
 `.hydrate()` reads the full items consistently when its query is consistent.
 
 ## Queries
@@ -161,8 +175,18 @@ Queries are immutable: every builder method returns a new query.
 
 `where()` takes the one sort key condition DynamoDB allows per query: combine bounds with
 `between()` (two `where()` calls, or a sort key value given to `query()` and a `where()`, raise
-`ValueError`). For a templated sort key with a constant prefix (`"ORDER#{order_id}"`), the
+`ValidationError`). For a templated sort key with a constant prefix (`"ORDER#{order_id}"`), the
 `where()` condition replaces the `begins_with` dynamoxy adds otherwise.
+
+What DynamoDB refuses in a query is refused before the request, with a `ValidationError` that
+names the field and says what to write instead: a `where()` on another attribute than the sort
+key of what the query reads (a field that is the sort key of a local or global index with the
+same partition key gets the `index=` to query it with), `is_in()`, `!=`, `|`, `~` or conditions
+joined with `&` in `where()`, `begins_with()` on a number sort key, `between()` with its lower
+bound above its upper bound, and a `filter()` on the partition or sort key of what the query
+reads (scans filter on any attribute, and an index query on the table's keys). A query by an
+index's partition key without `index=` (`users.query(email=...)`) raises `ValueError` saying
+which `index=` to add.
 
 ### Filters cost reads
 
@@ -218,8 +242,8 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
 ### Sealed cursors
 
 Give the client a `cursor_secret` and it seals every cursor it hands out: encrypted and
-authenticated (AES-256-GCM-SIV), and bound to the query's table, index and partition (and a sort
-key value its key condition fixes). Clients can no longer read the key values in a cursor (an
+authenticated (AES-256-GCM-SIV), and bound to the operation (query or scan), the query's table,
+index and partition (and a sort key value its key condition fixes). Clients can no longer read the key values in a cursor (an
 email address in a key), forge one, or take one to another query; `after()` refuses anything
 else, unsealed cursors included, with `InvalidCursorError`
 ([ADR 0031](../adr/0031-sealed-cursors.md)).
@@ -325,11 +349,11 @@ Entries of an index with a `KEYS_ONLY` or `INCLUDE` projection hold only some at
   from the table, at the cost of a read of each item besides the index entries (a 1 MB page
   holds fewer items too).
 - `.project(...)` of a *global* index that names an attribute the index does not hold raises
-  `ValueError`, since DynamoDB refuses it, unless the query adds `.hydrate()`: then the index is
+  `ValidationError`, since DynamoDB refuses it, unless the query adds `.hydrate()`: then the index is
   read for the keys and the attributes come from the full items.
-- A filter on an attribute an index does not hold raises `ValueError` in a query, global or local
-  (DynamoDB refuses it, also when the query reads the items from the table), and in a scan of a
-  global index (it filters the entries and would never match). A scan of a local index that
+- A filter on an attribute an index does not hold raises `ValidationError` in a query, global or
+  local (DynamoDB refuses it, also when the query reads the items from the table), and
+  `ValueError` in a scan of a global index (it filters the entries and would never match). A scan of a local index that
   returns the items it reads from the table filters them; one that counts, hydrates or projects
   only what the index holds filters the entries, and raises `ValueError` too. Otherwise filter the
   hydrated items in Python, or project the attribute into the index.
@@ -357,8 +381,12 @@ mine = await users.scan().segment(worker_index, 8).all() # one segment per worke
 
 Scans read the whole table (or index) and cost accordingly. Use them for maintenance jobs,
 exports and migrations, not request paths. Repository scans only return the model's items (entity
-filter in shared tables, guard items excluded). `segments(n)` reads every segment from its start:
-continue a scan with one segment's cursor, `.segment(index, total).after(cursor)`.
+filter in shared tables, guard items excluded). `segments(n)` splits the scan into `n` segments
+and reads 16 of them at once, each to its end before the next one starts, so `n` sets how the
+table is split and `concurrency=` how many Scan requests are in flight:
+`users.scan().segments(1000, concurrency=32)`. Choose both in code or configuration, never from a
+request. `segments(n)` reads every segment from its start: continue a scan with one segment's
+cursor, `.segment(index, total).after(cursor)`.
 
 ## Counting
 

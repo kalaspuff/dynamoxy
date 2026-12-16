@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, ClassVar
 
 from pydantic import BaseModel, Field
 
@@ -30,7 +30,7 @@ class Customer(dynamoxy.PydanticModel, table="crm-customers"):
     created_at: Annotated[datetime | None, dynamoxy.CreatedAt()] = None
     version: Annotated[str | None, dynamoxy.Version()] = None
 
-    by_email = dynamoxy.GlobalIndex(partition_key="email")
+    by_email: ClassVar[dynamoxy.GlobalIndex] = dynamoxy.GlobalIndex(partition_key="email")
 
 
 async def main(client: dynamoxy.Client | None = None) -> Customer:

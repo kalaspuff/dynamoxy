@@ -23,7 +23,10 @@ DynamoDB also carry ``.code`` (e.g. ``"ConditionalCheckFailedException"``), ``.m
     │   │   ├── VersionConflictError     optimistic locking: the item changed meanwhile
     │   │   └── UniqueConstraintError    a unique value is taken (.field, .value)
     │   ├── TransactionCanceledError     (.cancellation_reasons, .errors)
-    │   ├── ThrottlingError, ResourceNotFoundError, ResourceInUseError, ...
+    │   ├── ThrottlingError              (.reasons: ThrottlingReason, which table or index limit)
+    │   ├── ReplicatedWriteConflictError a global table's write met one in another Region
+    │   ├── ClockSkewError               the host's clock is more than 5 minutes off
+    │   ├── ResourceNotFoundError, ResourceInUseError, LimitExceededError, AccessDeniedError, ...
     ├── UnprocessedItemsError            a managed batch could not finish (.unprocessed, .error)
     ├── TransportError
     │   └── WriteOutcomeUnknownError     a write may have been applied (.item)
@@ -44,6 +47,7 @@ from dynamoxy import _core
 from dynamoxy._core import (
     AccessDeniedError,
     BackupError,
+    ClockSkewError,
     ConditionalCheckFailedError,
     ConfigurationError,
     CredentialsError,
@@ -54,6 +58,7 @@ from dynamoxy._core import (
     ItemCollectionSizeLimitExceededError,
     ItemTooLargeError,
     LimitExceededError,
+    ReplicatedWriteConflictError,
     ResourceInUseError,
     ResourceNotFoundError,
     ServiceError,
@@ -74,6 +79,7 @@ __all__ = [
     "AccessDeniedError",
     "BackupError",
     "CancellationReason",
+    "ClockSkewError",
     "ConditionalCheckFailedError",
     "ConfigurationError",
     "CredentialsError",
@@ -89,12 +95,14 @@ __all__ = [
     "ItemNotFoundError",
     "ItemTooLargeError",
     "LimitExceededError",
+    "ReplicatedWriteConflictError",
     "ResourceInUseError",
     "ResourceNotFoundError",
     "ServiceError",
     "ShutdownError",
     "StreamRecordError",
     "ThrottlingError",
+    "ThrottlingReason",
     "TransactionCanceledError",
     "TransactionConflictError",
     "TransactionInProgressError",
@@ -110,6 +118,8 @@ __all__ = [
 # ConditionalCheckFailedError the key of the item when raised by a model write.
 ValidationError.errors = ()
 ConditionalCheckFailedError.key = None
+# The physical name of the table a ResourceNotFoundError of an item, query or table call names.
+ResourceNotFoundError.table = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +164,69 @@ def validation_error(message: str, errors: Sequence[FieldError] = ()) -> Validat
     error.errors = tuple(errors)
     error.message = message
     return error
+
+
+@dataclass(frozen=True, slots=True)
+class MissingTable:
+    """A table a call names, as :func:`name_missing_table` describes it."""
+
+    physical: str
+    logical: str | None = None
+    model: type | None = None
+
+
+def name_missing_table(
+    error: ResourceNotFoundError,
+    tables: Sequence[MissingTable],
+    *,
+    location: str,
+    table_prefix: str,
+    check: str,
+    create: bool = True,
+) -> None:
+    """Rewrites the message of a ``ResourceNotFoundException`` to name the table and what to check.
+
+    DynamoDB answers a call of a table that does not exist with "Requested resource not found",
+    without the table's name: the message names it (its physical name, and the model and logical
+    name that gave it), where it was looked for, and the usual fixes. ``.table`` holds the
+    physical name when the call names one table; the code, request id and retry classification
+    stay as they were, and so does ``.message`` (DynamoDB's). ``location`` says where the table
+    was looked for, ``check`` which settings of the client choose it, and ``create`` whether to
+    suggest creating it (not for calls that describe or delete a table).
+    """
+    if not tables:
+        return
+    original = str(error)
+    operation = getattr(error, "operation", None)
+    service = f"{error.code}: {error.message}" if getattr(error, "code", None) else original
+
+    def describe(table: MissingTable) -> str:
+        text = repr(table.physical)
+        origin: list[str] = []
+        if table.model is not None:
+            origin.append(table.model.__name__)
+        if table.logical is not None and table.logical != table.physical:
+            if table.physical == f"{table_prefix}{table.logical}" and table_prefix:
+                origin.append(f"table {table.logical!r} with table_prefix {table_prefix!r}")
+            else:
+                origin.append(f"table {table.logical!r} in table_names")
+        return f"{text} ({', '.join(origin)})" if origin else text
+
+    models = [table.model.__name__ for table in tables if table.model is not None]
+    if models:
+        creation = f"await client.ensure_tables({', '.join(dict.fromkeys(models))})"
+    elif len(tables) == 1:
+        creation = f"await client.table({(tables[0].logical or tables[0].physical)!r}).create(...)"
+    else:
+        creation = "client.ensure_tables() of their models"
+    if len(tables) == 1:
+        subject = f"table {describe(tables[0])} does not exist"
+        error.table = tables[0].physical
+    else:
+        subject = f"a table of the request does not exist, one of {', '.join(describe(table) for table in tables)}"
+    prefix = f"{operation} failed: " if operation else ""
+    advice = f"create it ({creation}), or check {check}" if create else f"check the table name and {check}"
+    error.args = (f"{prefix}{subject} {location}: {advice} ({service})",)
 
 
 class ItemDecodeError(ValidationError):
@@ -347,7 +420,8 @@ class UnprocessedItemsError(DynamoxyError):
     Items are left when DynamoDB still returned them unprocessed after every retry round
     (sustained throttling), when a request failed with a retryable error (throttling, 5xx, a
     lost connection) after its attempts in every round, or when a request failed with an error
-    that is not retried (validation, access denied, a missing table), which stops the batch: the
+    that is not retried (validation, access denied, a missing table) or a clock skew error the
+    request's own retry did not fix, which stops the batch: the
     requests in flight finish and no other is sent. Nothing is lost silently: ``.unprocessed``
     lists what was not done. Batch writes are unconditional, so sending them again is safe (a
     write whose request timed out may already have been made).
@@ -386,6 +460,24 @@ def unprocessed_items_error(
     return UnprocessedItemsError(
         f"{len(unprocessed)} {what} stayed unprocessed ({reason})", unprocessed=unprocessed, error=error
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ThrottlingReason:
+    """Why DynamoDB throttled a request: one of :attr:`ThrottlingError.reasons`.
+
+    Attributes:
+        reason: ``<Table|Index><Read|Write><Limit>``, the limit being
+            ``ProvisionedThroughputExceeded`` (the provisioned capacity),
+            ``AccountLimitExceeded`` (the account's per-table quota in on-demand mode),
+            ``KeyRangeThroughputExceeded`` (one partition: a hot key) or
+            ``MaxOnDemandThroughputExceeded`` (the table's or index's configured maximum):
+            ``"TableWriteKeyRangeThroughputExceeded"``, ``"IndexReadProvisionedThroughputExceeded"``, ...
+        resource: The ARN of the throttled table or index, when DynamoDB names it.
+    """
+
+    reason: str
+    resource: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

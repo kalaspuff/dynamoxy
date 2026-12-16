@@ -17,7 +17,27 @@
   uvicorn picks when it is installed): dynamoxy's test suite runs on both, against the in-memory
   backend and an emulator.
 - AWS Lambda: create the client at module level and reuse it across invocations; dynamoxy
-  connects lazily on first use.
+  connects lazily on first use. Connections idle for longer than `connection_idle_timeout`
+  (30 s) are closed rather than reused, so the first call after a long-frozen environment opens
+  a new connection instead of failing on one the network dropped.
+
+## Connections and concurrency
+
+A client has at most `max_connections` requests in flight (128 by default), and so at most that
+many HTTP connections: hyper opens a connection only when no idle one is free, and each carries
+one request at a time. More calls at once wait for a slot, in the order they came, for at most
+the attempt's `timeout` (then a retryable `TransportError` that sent nothing, or the error a
+retry was for) and never past `RetryPolicy(total_timeout=...)`; the wait counts in the call's
+duration, and a wait of 100 ms or longer emits `request.queued` (`wait_ms`). Measured against an emulator, 500 concurrent calls
+opened 500 sockets without a limit, and 128 with the default.
+
+- Frequent `request.queued` events mean the process sends more at once than its limit: raise
+  `max_connections`, or spread the load over more processes. Each connection to AWS costs a TLS
+  handshake and a file descriptor.
+- Several processes on one host each have their own limit: size it so that their sum stays
+  within the host's file descriptors (`ulimit -n`).
+- `max_connections=None` removes the limit, as before; a burst then opens as many
+  connections as it has calls.
 
 ## Credentials
 
@@ -102,11 +122,14 @@ Grant the actions you use on the table ARNs and `arn:...:table/<name>/index/*`:
 | Feature | Actions |
 | --- | --- |
 | Reads | `dynamodb:GetItem`, `Query`, `Scan`, `BatchGetItem`, `ConditionCheckItem` |
-| Writes | `dynamodb:PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem` |
+| Writes | `dynamodb:PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`, and `GetItem`: model writes and `client.transaction()` commits read the item to settle an unknown outcome |
 | Transactions and unique attributes | `dynamodb:TransactWriteItems` is not a separate IAM action: grant the item actions above (and `ConditionCheckItem`) |
 | PartiQL | `dynamodb:PartiQLSelect`, `PartiQLInsert`, `PartiQLUpdate`, `PartiQLDelete` |
 | `ensure_tables()` and admin | `dynamodb:DescribeTable`, `CreateTable`, `UpdateTable`, `UpdateTimeToLive`, `DescribeTimeToLive`, `ListTables`, `TagResource` |
 | Backups | `dynamodb:CreateBackup`, `ListBackups`, `DeleteBackup`, `RestoreTableFromBackup`, `UpdateContinuousBackups`, `DescribeContinuousBackups`, `RestoreTableToPointInTime` |
+
+Grant them on the service's own tables and indexes only, and keep the admin actions for deploy
+roles ([Security](security.md) lists what else an application must do).
 
 Fine-grained access control (`dynamodb:LeadingKeys`) works with dynamoxy's key templates:
 note that unique guard items live under `_unique#...` partition keys.
@@ -125,6 +148,25 @@ note that unique guard items live under `_unique#...` partition keys.
 | Expressions | 4 KB per expression, 300 operators/functions |
 | Local index item collection | 10 GB per partition key value |
 | Partition throughput | about 3000 RCU and 1000 WCU per second |
+
+## Global tables
+
+dynamoxy's guarantees hold within one Region. A [global table](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GlobalTables.html)
+replicates between Regions in one of two modes, and each changes what holds:
+
+- **Multi-Region eventual consistency (MREC)**, the default: transactions are atomic only in the
+  Region where they run, and concurrent writes in two Regions resolve as last writer wins. Unique
+  values and versions are checked per Region: two Regions can each accept the same email, or each
+  a `save()` of the same version, and one write silently wins once they replicate. Route the
+  writes of a key (an account, a tenant) to one home Region, and read the others' data as
+  eventually consistent.
+- **Multi-Region strong consistency (MRSC)**: no transactions, no Time to Live and no local
+  secondary indexes. Writes of models with `unique=True` fields (transactions with their guard
+  items), `client.transaction()`, `ensure_tables()` of models with `ttl()` fields and models with
+  local indexes fail there with DynamoDB's error. A write that meets a write of the
+  same item in another Region fails with `ReplicatedWriteConflictException`, which applied
+  nothing: dynamoxy retries it like a transaction conflict, every write included, and raises
+  `ReplicatedWriteConflictError` when its attempts run out.
 
 ## Costs
 

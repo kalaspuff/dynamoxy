@@ -19,7 +19,9 @@ and can make the next operation meet
   lost response, a lost response and then throttling until the attempts run out (an outcome that
   stays unknown), throttling, refused connections, a timeout or transaction conflicts. A
   ``WriteOutcomeUnknownError`` is settled by reading the table: the write was applied, or nothing
-  changed.
+  changed. A transaction (a write with guard items, or one the test commits) that was applied must
+  not leave it unknown, unless no write id can settle it (ADR 0036): it deletes items only, with a
+  version or a condition.
 
 The normal suite runs a few examples of each machine; ``HYPOTHESIS_PROFILE=long`` (registered in
 tests/conftest.py, with ``HYPOTHESIS_MAX_EXAMPLES`` examples, 2000 by default) runs thousands.
@@ -178,6 +180,19 @@ class Operation:
     def instances(self) -> list[Any]:
         return [step.instance for step in self.steps if step.instance is not None]
 
+    @property
+    def settles(self) -> bool:
+        """Whether an applied ``TransactWriteItems`` of the operation settles its unknown outcome (ADR 0036).
+
+        A transaction the test commits settles by the write id of an item it puts or updates; a
+        write alone by the write id of its item, and a delete by its item being gone when the
+        delete has no version or condition to check.
+        """
+        if self.transaction:
+            return any(step.kind != "delete" for step in self.steps)
+        step = self.steps[0]
+        return step.kind != "delete" or (step.version is None and getattr(step, "condition", None) is None)
+
     def predict(
         self, reference: Reference, versions: Versions, valid: Callable[[Reference], bool] = lambda after: True
     ) -> Outcome:
@@ -240,7 +255,16 @@ class InvariantMachine(RuleBasedStateMachine):
         self.client = testing.memory_client(
             tables=self.tables,
             timeout=0.05,
-            retry=dynamoxy.RetryPolicy(max_attempts=self.retries, base_delay=0, max_delay=0),
+            # No delays, and no retry budget: the faults decide how many attempts fail, and a
+            # budget spent by earlier steps would end later calls' retries early.
+            retry=dynamoxy.RetryPolicy(
+                max_attempts=self.retries,
+                base_delay=0,
+                max_delay=0,
+                throttle_base_delay=0,
+                throttle_max_delay=0,
+                budget=None,
+            ),
             logging=dynamoxy.LoggingConfig(enabled=False),
         )
         self.reference: dict[Any, Any] = {}
@@ -409,6 +433,8 @@ class InvariantMachine(RuleBasedStateMachine):
             assert fault is not None, f"{what}: an unknown outcome without a fault: {error!r}"
             actual = await self.actual()
             if isinstance(expected, Ok) and actual == expected.after:
+                if actual != before and error.operation == "TransactWriteItems":
+                    assert not operation.settles, f"{what}: applied, and its write id should settle {error!r}"
                 self.reference = dict(expected.after)
             else:
                 assert actual == before, f"{what}: neither applied nor unchanged after {error!r}: {actual}"

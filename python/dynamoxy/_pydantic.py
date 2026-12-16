@@ -2,7 +2,7 @@
 
 ::
 
-    from typing import Annotated
+    from typing import Annotated, ClassVar
 
     import dynamoxy
 
@@ -13,7 +13,7 @@
         name: str
         age: int | None = None
 
-        by_email = dynamoxy.GlobalIndex(partition_key="email")
+        by_email: ClassVar[dynamoxy.GlobalIndex] = dynamoxy.GlobalIndex(partition_key="email")
 
 Pydantic validates the data; dynamoxy adds the table mapping. Field options are ``Annotated``
 markers: :class:`dynamoxy.PartitionKey`, :class:`dynamoxy.SortKey`, :class:`dynamoxy.Unique`,
@@ -28,10 +28,13 @@ Plain ``pydantic.BaseModel`` classes can be nested in any model; they are stored
 from __future__ import annotations
 
 import copy
+import types
+import typing
+from collections.abc import Mapping
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, dataclass_transform, overload, override
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload, override
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, PydanticUndefinedAnnotation
+from pydantic import AliasChoices, BaseModel, ConfigDict, PydanticUndefinedAnnotation, RootModel
 from pydantic import ValidationError as PydanticValidationError
 from pydantic._internal._model_construction import ModelMetaclass
 from pydantic_core import PydanticUndefined, SchemaValidator
@@ -67,8 +70,6 @@ from dynamoxy.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from pydantic.fields import FieldInfo
     from pydantic_core import CoreSchema
 
@@ -113,7 +114,7 @@ class PydanticAdapter:
         try:
             return self.model.model_validate(values)
         except PydanticValidationError as error:
-            raise _without_inputs(error) from None
+            raise _without_inputs(error, self.model) from None
 
     def _inputs(self, values: dict[str, Any]) -> dict[str, Any]:
         """Decoded ``values`` (by field name) under the keys pydantic reads them from."""
@@ -127,7 +128,7 @@ class PydanticAdapter:
         try:
             return self.model.model_validate(self._inputs(values))
         except PydanticValidationError as error:
-            raise _without_inputs(error) from None
+            raise _without_inputs(error, self.model) from None
 
     def load_stored(self, values: dict[str, Any], stored: dict[str, Any], repository: Repository[Any] | None) -> Any:
         """``load``, recording ``stored`` as the instance's stored item read by ``repository``.
@@ -141,7 +142,7 @@ class PydanticAdapter:
         try:
             instance = self.model.__pydantic_validator__.validate_python(self._inputs(values))
         except PydanticValidationError as error:
-            raise _without_inputs(error) from None
+            raise _without_inputs(error, self.model) from None
         if self._tracks_state:
             instance.__dict__[_STATE] = ModelState(stored, repository)
         return instance
@@ -204,27 +205,115 @@ def _input_keys(model: type[BaseModel]) -> dict[str, str]:
     return keys
 
 
-def _without_inputs(error: PydanticValidationError) -> ValueError:
+def _without_inputs(error: PydanticValidationError, model: type[BaseModel]) -> ValueError:
     """``error`` as a ``ValueError`` whose message leaves out the input values.
 
     Pydantic quotes the input in its messages; dynamoxy's messages never include values, which
     may be personal data and end up in logs.
     """
+    root: Any = model
+    if issubclass(model, RootModel):  # its errors are located in the root value
+        root = model.model_fields["root"].annotation
     problems = "; ".join(
-        f"{'.'.join(str(part) for part in problem['loc']) or '__model__'}: {problem['msg']}"
+        f"{_location(root, problem['loc']) or '__model__'}: {problem['msg']}"
         for problem in error.errors(include_url=False)
     )
     return ValueError(f"{error.title}: {problems}")
+
+
+def _location(annotation: Any, loc: tuple[int | str, ...]) -> str:
+    """Pydantic's location of a problem (``loc``), with the keys of maps left out.
+
+    ``("scores", "ada@example.com")`` of a ``dict[str, int]`` field reads ``scores.<key>``: map
+    keys are often data (user ids, email addresses), which dynamoxy's messages leave out as they
+    leave out values. The parts are followed through the annotations from ``annotation`` (a model
+    or a field's type): field names and aliases of models, indexes of sequences and tuples, and
+    the tags pydantic gives the members of unions it tried (a model's name, a discriminator's
+    value, a type) are shown; map keys, and anything after a part the annotations do not explain,
+    are ``<key>``.
+    """
+    text = ""
+    for part in loc:
+        annotation = _unwrapped(annotation)
+        if isinstance(part, int):
+            text += f"[{part}]"
+            arguments = typing.get_args(annotation)
+            if typing.get_origin(annotation) is tuple and Ellipsis not in arguments:
+                annotation = arguments[part] if part < len(arguments) else None
+            else:
+                annotation = arguments[0] if len(arguments) == 1 or Ellipsis in arguments else None
+            continue
+        if _is_union(annotation):
+            # The member pydantic tried: a tag of the schema (a class name, a discriminator's value).
+            text += f".{part}" if text else part
+            annotation = _union_member(annotation, part)
+            continue
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            fields = annotation.model_fields
+            name = part if part in fields else next((key for key, info in fields.items() if part in _names(info)), None)
+            if name is not None:
+                text += f".{part}" if text else part
+                annotation = fields[name].annotation
+                continue
+        origin = typing.get_origin(annotation)
+        arguments = typing.get_args(annotation)
+        text += ".<key>"
+        annotation = (
+            arguments[1] if isinstance(origin, type) and issubclass(origin, Mapping) and len(arguments) == 2 else None
+        )
+    return text
+
+
+def _is_union(annotation: Any) -> bool:
+    origin = typing.get_origin(annotation)
+    return origin is typing.Union or origin is types.UnionType
+
+
+def _union_member(annotation: Any, tag: str) -> Any:
+    """The member of a union that pydantic's ``tag`` names: by class name, or by a discriminator's value."""
+    members = [_unwrapped(member) for member in typing.get_args(annotation)]
+    for member in members:
+        if getattr(member, "__name__", None) == tag:
+            return member
+    for member in members:
+        if isinstance(member, type) and issubclass(member, BaseModel):
+            for info in member.model_fields.values():
+                literal = _unwrapped(info.annotation)
+                if typing.get_origin(literal) is typing.Literal and tag in typing.get_args(literal):
+                    return member
+    return None
+
+
+def _names(info: FieldInfo) -> set[str]:
+    """The names under which pydantic may locate a field's problems: its alias and validation aliases."""
+    names = {info.alias} if isinstance(info.alias, str) else set()
+    alias = info.validation_alias
+    if isinstance(alias, str):
+        names.add(alias)
+    elif isinstance(alias, AliasChoices):
+        names.update(choice for choice in alias.choices if isinstance(choice, str))
+    return names
+
+
+def _unwrapped(annotation: Any) -> Any:
+    """``annotation`` without ``Annotated`` and ``| None``."""
+    while True:
+        if typing.get_origin(annotation) is typing.Annotated:
+            annotation = typing.get_args(annotation)[0]
+            continue
+        origin = typing.get_origin(annotation)
+        if origin is typing.Union or origin is types.UnionType:
+            members = [member for member in typing.get_args(annotation) if member is not type(None)]
+            if len(members) == 1:
+                annotation = members[0]
+                continue
+        return annotation
 
 
 #: Whether pydantic is building a ``PydanticModel`` class in this context (see ``_ModelMetaclass``).
 _BUILDING: ContextVar[bool] = ContextVar("dynamoxy_pydantic_building", default=False)
 
 
-# Type checkers apply a metaclass's ``dataclass_transform`` only to classes built by that very
-# metaclass, not by a subclass of it: without repeating pydantic's, pyright and mypy would type the
-# constructor (and ``create()``) of every ``PydanticModel`` as ``(**data: Any)``.
-@dataclass_transform(kw_only_default=True, field_specifiers=(Field, PrivateAttr))
 class _ModelMetaclass(ModelMetaclass):
     """Pydantic's metaclass, with the field paths of base classes hidden while it builds a class.
 
@@ -243,6 +332,16 @@ class _ModelMetaclass(ModelMetaclass):
             return super().__new__(mcs, *args, **kwargs)
         finally:
             _BUILDING.reset(token)
+
+
+if TYPE_CHECKING:
+    # Type checkers see pydantic's own metaclass: they apply its ``dataclass_transform`` (which
+    # they apply only to classes of that very metaclass, not of a subclass), and pydantic's mypy
+    # plugin, which replaces that transform for classes of that metaclass alone, reads
+    # ``PydanticModel`` classes as the pydantic models they are (inherited fields included).
+    _Metaclass = ModelMetaclass
+else:
+    _Metaclass = _ModelMetaclass
 
 
 class _PydanticFieldPath[T](FieldPath[T]):
@@ -353,11 +452,11 @@ class _FieldValidator:
             return validate(value)
         except PydanticValidationError as error:
             # Without the input, which pydantic's messages quote (values may be personal data).
+            # Map keys left out too (see _location).
+            annotation = self.model.model_fields[self.name].annotation
             raise ValueError(
                 "; ".join(
-                    f"{'.'.join(str(part) for part in problem['loc'])}: {problem['msg']}"
-                    if problem["loc"]
-                    else problem["msg"]
+                    f"{_location(annotation, problem['loc'])}: {problem['msg']}" if problem["loc"] else problem["msg"]
                     for problem in error.errors(include_url=False)
                 )
             ) from None
@@ -464,13 +563,17 @@ def build_plain_schema(model: type[BaseModel]) -> ModelSchema:
     return _build(model, ModelOptions(abstract=True))
 
 
-class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
+class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
     """A pydantic model stored in DynamoDB. Class keywords are the same as :class:`dynamoxy.Model`'s.
 
-    Indexes are class attributes (``by_email = dynamoxy.GlobalIndex(partition_key="email")``).
+    Indexes are class attributes, annotated ``ClassVar`` as pydantic expects of class attributes
+    that are not fields (``by_email: ClassVar[dynamoxy.GlobalIndex] = dynamoxy.GlobalIndex(...)``;
+    pydantic's mypy plugin refuses them unannotated).
     Instances compare like any pydantic model: an instance read from DynamoDB equals a new one
     with the same values. Like native models, ``Model.create(client, ...)``,
-    ``Model.get(client, ...)`` and ``Model.query(client, ...)`` create and read items, and
+    ``Model.get(client, ...)``, ``Model.get_or_raise(client, ...)``, ``Model.exists(client, ...)``,
+    ``Model.batch_get(client, keys)``, ``Model.query(client, ...)`` and ``Model.scan(client)``
+    create and read items, and
     instances that a repository read or wrote can persist themselves: ``save()``,
     ``delete()``, ``update(...)``, ``add(...)``, ``increment(...)``, ``decrement(...)`` and
     ``refresh()`` (paths as ``dynamoxy.attr(Model.field)`` for static typing). The client is

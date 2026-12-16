@@ -37,7 +37,7 @@ JSON formatters can emit structured logs.
 
 | Category | Kinds | Why you care |
 | --- | --- | --- |
-| `request` | `retry`, `throttled`, `gave_up`, `slow` | capacity problems, latency |
+| `request` | `retry`, `throttled`, `gave_up`, `slow`, `queued` | capacity problems (`throttled` names DynamoDB's throttling reasons in `reasons`: a hot key, an index or the table's capacity), latency, a client at its `max_connections` |
 | `batch` | `unprocessed`, `incomplete` | throttled batch jobs |
 | `table` | `created`, `updated`, `deleted` | schema changes made by the application |
 | `operation` | `succeeded` (debug), `failed` | every call, with duration, attempts and capacity |
@@ -93,6 +93,7 @@ current span:
 | `aws.dynamodb.count`, `scanned_count`, `consumed_capacity` | response |
 | `dynamoxy.attempts`, `dynamoxy.throttles`, `dynamoxy.model` | dynamoxy |
 | `error.type`, `aws.request_id` | failures (status `ERROR`, exception event) |
+| `dynamoxy.throttling_reasons` | a call that failed with `ThrottlingError`: DynamoDB's reasons (`TableWriteKeyRangeThroughputExceeded`), when it gave them |
 | `db.query.text` | expressions with placeholders, with `Telemetry(record_expressions=True)` |
 
 Metrics:

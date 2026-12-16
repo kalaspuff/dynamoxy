@@ -59,10 +59,12 @@ The instance methods (`user.save()`, `user.update(...)`, `user.add(...)`, `user.
 instances" below); `add`/`increment`/`decrement` only build the update action.
 `User.create(client, ...)` constructs the instance and calls `client.model(User).create(...)`
 ([ADR 0017](adr/0017-models-create-items-with-an-explicit-client.md)), and `user.create(client)`
-calls it with an instance built already; `User.get(client, ...)`, `User.query(client, ...)` and
-`User.scan(client)` call `client.model(User).get(...)`, `.query(...)` and `.scan(...)`
+calls it with an instance built already; `User.get(client, ...)`, `User.get_or_raise(...)`,
+`User.exists(...)`, `User.batch_get(...)`, `User.query(client, ...)` and `User.scan(client)` call
+the repository's methods of those names
 ([ADR 0018](adr/0018-models-read-items-with-an-explicit-client.md),
-[ADR 0023](adr/0023-models-scan-and-instances-create-themselves.md)). The client builds one
+[ADR 0023](adr/0023-models-scan-and-instances-create-themselves.md),
+[ADR 0039](adr/0039-model-classmethods-for-every-read-by-key.md)). The client builds one
 plain repository per model, on first use, and returns it afterwards. Called without a client,
 they take the innermost `dynamoxy.use(client)` scope (a `ContextVar` in `client.py`), else the
 process-wide `dynamoxy.set_default_client(client)` (one module-level reference, the only global
@@ -92,9 +94,11 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
 5. **Binding**: convert parameters to core types, run the future on the Tokio runtime (in-memory
    clients poll it once on the calling thread first); the result is converted to Python on the
    event loop's thread (see the concurrency model).
-6. **Core, `client.rs`**: validate, send through the backend with a per-attempt timeout; retry
-   retryable errors (throttling, 5xx, transaction conflicts, timeouts) with exponential backoff
-   and full jitter; emit events; record metrics; return the output with `OperationStats`. After
+6. **Core, `client.rs`**: validate, send through the backend with a per-attempt timeout; wait for a
+   `max_connections` slot; retry retryable errors (throttling, 5xx, transaction and replicated
+   write conflicts, concurrent-operation limits, timeouts; a clock skew error once, at once) with
+   exponential backoff and full jitter (longer after throttling), while the client's retry budget
+   and `total_timeout` allow; emit events; record metrics; return the output with `OperationStats`. After
    an attempt that may have been applied (a timeout, a lost connection, a 5xx; not a failure to
    connect, which sent nothing: `Error::Transport { sent: false }`), only writes that
    apply once even when sent twice are sent again, and an answer that attempt may have caused
@@ -190,8 +194,9 @@ These are relied upon across layers; tests cover each of them.
 2. **No hidden I/O on import or construction.** Importing does nothing; a `Client` connects on
    first use or in `async with`. `pydantic` and `opentelemetry` are imported only when used.
 3. **Everything is bounded.** The event buffer (`event_buffer`), batch concurrency
-   (`batch_concurrency`), unprocessed-item rounds (`batch_max_rounds`) and retries
-   (`RetryPolicy`) have limits. Overflow and exhaustion are reported (`events.dropped`,
+   (`batch_concurrency`), unprocessed-item rounds (`batch_max_rounds`), retries
+   (`RetryPolicy`: attempts, `total_timeout`, the retry `budget`) and requests in flight and
+   HTTP connections (`max_connections`) have limits. Overflow and exhaustion are reported (`events.dropped`,
    `batch.incomplete`, `request.gave_up`, `UnprocessedItemsError`), never silent.
 4. **Nothing is silently dropped.** Every batch item ends written or reported in
    `UnprocessedItemsError.unprocessed`, also when a chunk's request fails (a batch never fails
@@ -250,13 +255,15 @@ These are relied upon across layers; tests cover each of them.
   unprocessed items again for up to `batch_max_rounds` rounds with backoff (keys `BatchGetItem`
   left for its 16 MB response limit at once). A request that fails with a retryable error after
   its attempts leaves its chunk unprocessed for the next round; one that fails with an error that
-  is not retried stops the batch: no other chunk is sent, the chunks in flight are awaited (never
+  is not retried, or with a clock skew error its own retry did not fix, stops the batch: no other chunk is sent, the chunks in flight are awaited (never
   aborted, so their outcome is known), and the result reports what is left with the error
   (`BatchWriteResult::error`). A batch of one chunk,
   and every batch of the in-memory backend (which applies one request at a time anyway), sends its
   chunks from the calling task.
 - **The in-memory backend** keeps tables behind a lock; each operation (including a whole
-  transaction) is applied atomically.
+  transaction) is applied atomically: it reads ranges of keys (a partition, a scan segment,
+  the rest of a PartiQL page) and keeps table and index sizes as items change, so describing a table, a
+  page of a PartiQL `SELECT` and item collection metrics cost the same whatever the table's size.
 - **Python**: no threads. Each `Client` has a per-event-loop connect lock (`LoopLocal`), so it
   can be used from several loops (tests) in one process. Async hooks run as tasks; `close()`
   drains them.

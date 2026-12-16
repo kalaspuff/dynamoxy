@@ -1,0 +1,304 @@
+"""Common mistakes fail with messages that say what to change, before any request where they can (issue #175).
+
+Each query mistake is refused before its request with a ``ValidationError`` that names the field
+and what to write instead; the same request, sent as written (``client.table(...)``), is
+refused by DynamoDB too (the memory backend and MiniStack here), so the checks refuse nothing
+DynamoDB would run. A missing table names itself, and a refused connection is one short line.
+"""
+
+from __future__ import annotations
+
+import socket
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+import dynamoxy
+from dynamoxy import Attr, F, LocalIndex, Model, field, partition_key, sort_key
+from tests.models import Event, User
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+class Entry(Model, table="mistake-entries"):
+    """A ledger entry: partition key account_id, number sort key seq."""
+
+    account_id: Attr[str] = partition_key()
+    seq: Attr[int] = sort_key()
+    amount: Attr[int] = field(default=0)
+    label: Attr[str] = field(default="")
+
+    by_label = LocalIndex(sort_key=label)
+
+
+@pytest.fixture
+async def entries(client: dynamoxy.Client) -> dynamoxy.Repository[Entry]:
+    await client.create_tables(Entry)
+    repository = client.model(Entry)
+    await repository.create(Entry(account_id="a", seq=1, amount=5, label="x"))
+    return repository
+
+
+def refused(build: Callable[[], object]) -> dynamoxy.ValidationError:
+    """The ValidationError ``build`` raises (before any request: it only builds the query)."""
+    with pytest.raises(dynamoxy.ValidationError) as caught:
+        build()
+    return caught.value
+
+
+# ---- the rows of issue #175 -------------------------------------------------------------------
+
+
+async def test_a_sort_key_condition_on_another_attribute(entries: dynamoxy.Repository[Entry]) -> None:
+    error = refused(lambda: entries.query(account_id="a").where(Entry.amount > 1))
+    assert str(error) == (
+        "Entry.query().where(): amount is not the sort key of the table (seq), and DynamoDB's key conditions take "
+        "the sort key only: filter on amount with .filter()"
+    )
+    assert [problem.path for problem in error.errors] == ["amount"]
+    # The attribute the sort key of a local index: the message says to query it.
+    error = refused(lambda: entries.query(account_id="a").where(Entry.label == "x"))
+    assert "or query with index=Entry.by_label, whose sort key it is" in str(error)
+    assert await entries.query(account_id="a", index=Entry.by_label).where(Entry.label == "x").count() == 1
+    assert await entries.query(account_id="a").filter(Entry.amount > 1).count() == 1
+
+
+async def test_is_in_in_a_key_condition(entries: dynamoxy.Repository[Entry]) -> None:
+    error = refused(lambda: entries.query(account_id="a").where(Entry.seq.is_in([1, 2])))
+    assert str(error) == (
+        "Entry.query().where(): DynamoDB's key conditions take =, <, <=, >, >=, between() or begins_with() on the "
+        "sort key seq, not IN (is_in()): use .filter() for it, or a query for each value"
+    )
+
+
+async def test_a_second_condition_on_the_partition_key(entries: dynamoxy.Repository[Entry]) -> None:
+    error = refused(lambda: entries.query(account_id="a").where(Entry.account_id == "a"))
+    assert str(error) == (
+        "Entry.query().where(): account_id is the partition key of the table, which the query() arguments select "
+        "already: where() takes one condition on the sort key seq"
+    )
+
+
+async def test_a_filter_on_a_key_attribute(entries: dynamoxy.Repository[Entry]) -> None:
+    error = refused(lambda: entries.query(account_id="a").filter(Entry.seq > 1))
+    assert str(error) == (
+        "Entry.query().filter(): seq is the sort key of the table: put its condition in .where() (DynamoDB's "
+        "query filters take attributes other than the key)"
+    )
+    error = refused(lambda: entries.query(account_id="a").filter(Entry.account_id == "a"))
+    assert "account_id is the partition key of the table" in str(error)
+    # Scans filter on any attribute.
+    assert await entries.scan().filter(Entry.seq > 0).count() == 1
+
+
+async def test_a_query_by_an_index_key_without_index(client: dynamoxy.Client) -> None:
+    users = client.model(User)
+    with pytest.raises(ValueError, match="the key needs user_id=") as caught:
+        users.query(email="a@example.com")
+    assert str(caught.value) == (
+        "User: the key needs user_id=...; email= gives the partition key of index 'by_email': query it with "
+        "index=User.by_email"
+    )
+    with pytest.raises(ValueError, match="the key needs email=") as caught:
+        users.query(index=User.by_email, user_id="u1")
+    assert str(caught.value).endswith("; user_id= gives the table's partition key: query the table, without index=")
+
+
+async def test_a_table_that_does_not_exist(client: dynamoxy.Client) -> None:
+    users = client.model(User)  # its table was never created
+    with pytest.raises(dynamoxy.ResourceNotFoundError) as caught:
+        await users.get("u1")
+    error = caught.value
+    physical = users.table_name
+    assert error.table == physical
+    assert error.code == "ResourceNotFoundException"
+    assert error.operation == "GetItem"
+    assert error.retryable is False
+    message = str(error)
+    assert message.startswith(f"GetItem failed: table {physical!r} (User")
+    assert "create it (await client.ensure_tables(User))" in message
+    if client.table_prefix:  # emulator clients get a prefix of their own
+        assert f"table 'users' with table_prefix {client.table_prefix!r}" in message
+        assert f"does not exist at {client.endpoint_url}" in message
+        assert "check the client's region, endpoint_url and table_prefix" in message
+        assert error.request_id is not None
+    else:
+        assert "does not exist in the client's in-memory store" in message
+    # Queries, writes and dict-level calls name it too.
+    with pytest.raises(dynamoxy.ResourceNotFoundError, match=f"^Query failed: table {physical!r}"):
+        await users.query(user_id="u1").all()
+    with pytest.raises(dynamoxy.ResourceNotFoundError) as caught:
+        await client.table("users").get({"user_id": "u1"})
+    assert str(caught.value).startswith(f"GetItem failed: table {physical!r}")
+    assert "create it (await client.table('users').create(...))" in str(caught.value)
+
+
+async def test_a_transaction_names_its_tables(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    with pytest.raises(dynamoxy.ResourceNotFoundError) as caught:
+        await client.call(
+            "transact_get_items",
+            "TransactGetItems",
+            transact_items=[
+                {"table_name": client.table_name("events"), "key": {"stream": "s", "seq": 1}},
+                {"table_name": client.table_name("missing"), "key": {"pk": "a"}},
+            ],
+        )
+    message = str(caught.value)
+    assert "a table of the request does not exist, one of" in message
+    assert repr(client.table_name("missing")) in message
+    assert caught.value.table is None
+
+
+async def test_a_refused_connection_is_one_short_line() -> None:
+    with socket.socket() as probe:  # a port nothing listens on: bound, then released
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    endpoint = f"http://127.0.0.1:{port}"
+    async with dynamoxy.Client(
+        endpoint_url=endpoint,
+        region="us-east-1",
+        credentials=dynamoxy.Credentials("key", "secret"),
+        retry=dynamoxy.RetryPolicy.none(),
+    ) as client:
+        with pytest.raises(dynamoxy.TransportError) as caught:
+            await client.table("t").get({"pk": "a"})
+    message = str(caught.value)
+    assert message.startswith(f"GetItem failed: cannot connect to {endpoint}: "), message
+    assert "refused" in message.lower()
+    assert "DispatchFailure" not in message
+    assert "ConnectorError" not in message
+    # One line: the OS wording varies (Windows: "No connection could be made because the target machine
+    # actively refused it. (os error 10061)"), the SDK's dump was about 390 characters.
+    assert len(message) < 200
+    assert caught.value.retryable is True
+
+
+# ---- more mistakes of the same kind -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("build", "expected"),
+    [
+        (
+            lambda query: query.where(Entry.seq.begins_with("1")),
+            "begins_with() takes a string or binary sort key, and seq is a number",
+        ),
+        (
+            lambda query: query.where(Entry.seq.between(5, 1)),
+            "between() of seq has a lower bound greater than its upper bound",
+        ),
+        (lambda query: query.where(Entry.seq != 1), "not <> (!=): use .filter() for it"),
+        (lambda query: query.where((Entry.seq > 1) & (Entry.seq < 5)), "not several joined with &"),
+        (lambda query: query.where((Entry.seq < 1) | (Entry.seq > 5)), "not alternatives joined with |"),
+        (lambda query: query.where(~(Entry.seq == 1)), "not a negation (~)"),
+        (lambda query: query.where(Entry.seq.exists()), "not attribute_exists()"),
+        (lambda query: query.where(Entry.seq > Entry.amount), "with values, not with attributes"),
+        (lambda query: query.where(Entry.seq >= 1).where(Entry.seq <= 5), "one sort key condition"),
+        (lambda query: query.filter(Entry.amount.between(5, 1)), "lower bound greater than its upper bound"),
+    ],
+)
+async def test_key_conditions_dynamodb_refuses(
+    entries: dynamoxy.Repository[Entry], build: Callable[[Any], object], expected: str
+) -> None:
+    error = refused(lambda: build(entries.query(account_id="a")))
+    assert expected in str(error)
+
+
+async def test_index_queries_check_the_index_key(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    events = client.model(Event)
+    await events.create(Event(stream="s", seq=1, kind="k"))
+    by_kind = events.query(index=Event.by_kind, kind="k")
+    error = refused(lambda: by_kind.where(Event.stream == "s"))
+    assert str(error).startswith(
+        "Event.query(index=Event.by_kind).where(): stream is not the sort key of index 'by_kind' (seq)"
+    )
+    error = refused(lambda: by_kind.filter(Event.seq > 0))
+    assert "seq is the sort key of index 'by_kind': put its condition in .where()" in str(error)
+    # The table's keys are no keys of the index: its queries filter on them.
+    assert await by_kind.filter(Event.stream == "s").count() == 1
+    assert await by_kind.where(Event.seq.between(1, 1)).count() == 1
+
+
+async def test_dict_level_queries_check_the_shape_of_where(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    table = client.model(Event).table
+    query = table.query(F("stream") == "s")
+    error = refused(lambda: query.where(F("seq").is_in([1, 2])))
+    assert str(error).startswith("query.where(): DynamoDB's key conditions take")
+    error = refused(lambda: query.where(F("stream") == "t"))
+    assert "the key condition has a condition on stream already" in str(error)
+    assert await query.where(F("seq") >= 1).all() == []
+
+
+# ---- DynamoDB refuses the same requests -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("conditions", "ministack_runs_it"),
+    [
+        ((F("account_id") == "a", F("amount") > 1), False),
+        ((F("account_id") == "a", F("seq").is_in([1, 2])), False),
+        ((F("account_id") == "a", F("account_id") == "a"), False),
+        # DynamoDB's key conditions take =, <, <=, >, >=, BETWEEN and begins_with only (Query,
+        # KeyConditionExpression); the memory backend refuses <> as DynamoDB does.
+        ((F("account_id") == "a", F("seq") != 1), True),
+        ((F("account_id") == "a", F("seq").begins_with("1")), False),
+        ((F("account_id") == "a", F("seq").between(5, 1)), False),
+    ],
+    ids=["other attribute", "in", "partition twice", "not equal", "begins_with number", "reversed between"],
+)
+async def test_dynamodb_refuses_the_key_conditions_too(
+    entries: dynamoxy.Repository[Entry],
+    conditions: tuple[dynamoxy.Condition, ...],
+    ministack_runs_it: bool,
+    backend: str,
+) -> None:
+    if ministack_runs_it and backend != "memory":
+        pytest.skip("MiniStack runs this key condition, which DynamoDB refuses")
+    with pytest.raises(dynamoxy.ValidationError):
+        await entries.table.query(*conditions).all()
+
+
+async def test_dynamodb_refuses_query_filters_on_the_key_too(entries: dynamoxy.Repository[Entry], backend: str) -> None:
+    if backend != "memory":
+        # "A filter expression cannot contain partition key or sort key attributes" (Query,
+        # FilterExpression); the memory backend refuses them with DynamoDB's message.
+        pytest.skip("MiniStack runs query filters on key attributes, which DynamoDB refuses")
+    for condition in (F("seq") > 1, F("account_id") == "a"):
+        with pytest.raises(dynamoxy.ValidationError, match="non-primary key attributes"):
+            await entries.table.query(F("account_id") == "a").filter(condition).all()
+
+
+def test_positional_arguments_to_a_model() -> None:
+    with pytest.raises(TypeError) as caught:
+        User("u1", email="ada@example.com", name="Ada")  # type: ignore[misc]  # ty: ignore[too-many-positional-arguments]
+    assert str(caught.value) == (
+        "User() takes its fields as keyword arguments (user_id=..., email=..., name=...), not 1 positional argument"
+    )
+
+
+async def test_managed_batches_name_a_missing_table(client: dynamoxy.Client) -> None:
+    events = client.model(Event)  # its table was never created
+    physical = events.table_name
+    with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
+        await events.batch_put([Event(stream="s", seq=1, kind="k")])
+    assert isinstance(caught.value.error, dynamoxy.ResourceNotFoundError)
+    assert caught.value.error.table == physical
+    assert f"table {physical!r} (Event" in str(caught.value)
+    assert "create it (await client.ensure_tables(Event))" in str(caught.value)
+    with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
+        await events.batch_get([("s", 1)])
+    assert isinstance(caught.value.error, dynamoxy.ResourceNotFoundError)
+    assert caught.value.error.table == physical
+
+
+async def test_deleting_a_missing_table_does_not_suggest_creating_it(client: dynamoxy.Client) -> None:
+    with pytest.raises(dynamoxy.ResourceNotFoundError) as caught:
+        await client.table("never-created").delete_table()
+    message = str(caught.value)
+    assert message.startswith(f"DeleteTable failed: table {client.table_name('never-created')!r}")
+    assert "create it" not in message
+    assert "check the table name and the client's" in message

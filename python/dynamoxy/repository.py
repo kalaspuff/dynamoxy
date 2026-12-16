@@ -80,8 +80,18 @@ from dynamoxy.errors import (
     validation_error,
 )
 from dynamoxy.events import EventKind
-from dynamoxy.expressions import Condition, ExpressionBuilder, F, UpdateAction, Value, and_, as_condition, or_
-from dynamoxy.query import ItemCheck, Query, Scan
+from dynamoxy.expressions import (
+    Condition,
+    ExpressionBuilder,
+    F,
+    IfNotExists,
+    UpdateAction,
+    Value,
+    and_,
+    as_condition,
+    or_,
+)
+from dynamoxy.query import ItemCheck, Query, QueryKeys, Scan
 from dynamoxy.schema import (
     WRITE_ID_ATTRIBUTE,
     EntityClaims,
@@ -133,13 +143,17 @@ def new_version(seed: str | None = None) -> str:
     return hashlib.sha256(seed.encode()).hexdigest()[:16]
 
 
-def new_write_id() -> str:
-    """A random id for one write (64 bits as hex text), stored in the item's ``_wid``.
+def new_write_id(seed: str | None = None) -> str:
+    """An id for one write (64 bits as hex text), stored in the item's ``_wid``.
 
     From the operating system's random source: ids of different processes never follow one
-    seeded sequence (an application may seed ``random``).
+    seeded sequence (an application may seed ``random``). Unless a ``seed`` derives it: the
+    operations of a transaction derive theirs from its client request token, so that the
+    transaction planned again with an idempotency token sends the same request (ADR 0036).
     """
-    return os.urandom(8).hex()
+    if seed is None:
+        return os.urandom(8).hex()
+    return hashlib.sha256(f"wid#{seed}".encode()).hexdigest()[:16]
 
 
 def _model_of_class(cls: type) -> type[Any] | None:
@@ -218,6 +232,10 @@ class _WritePlan:
         self.checks_absence_only = False
         # The id this write stores in the item (None: the model stores none, or a delete).
         self.write_id = write_id
+        # A delete of a unique model's item and its guards (a transaction) whose only conditions
+        # are that the item still holds the unique values it read: when its outcome is unknown,
+        # an item that is gone settles it (ADR 0036).
+        self.settles_when_gone = False
         # Whether the instance was loaded (a save of one without a version expects no version).
         self.loaded = loaded
         # The stored values (attribute -> value, MISSING: no attribute) that the update rendered
@@ -240,6 +258,10 @@ class _WritePlan:
         if self.unique_values_changed(item):
             return True
         rendered_from = self.rendered_from
+        if rendered_from is not None and item is None and self.upsert:
+            # Another writer deleted the item the derived attributes were rendered from: the
+            # upsert planned again creates it.
+            return True
         return (
             rendered_from is not None
             and item is not None
@@ -299,6 +321,13 @@ class _WritePlan:
             )
         except TransactionCanceledError as error:
             raise repository._cancellation(self, error) from error
+        except WriteOutcomeUnknownError as error:
+            # The item and its guards are written together: the item holding this write's id
+            # proves that the guard items were written (or deleted) too.
+            attributes = await self._settle(error, "TransactWriteItems")
+            if attributes is not None:  # an update: the item as the consistent read found it
+                await self.finalize(attributes)
+                return attributes
         if self.mode != "update":
             await self.finalize(None)
         return None
@@ -309,12 +338,14 @@ class _WritePlan:
         An attempt that may have been applied was followed by no answer that settled it (see
         ``WriteOutcomeUnknownError``). The item DynamoDB returned to the next attempt, or a
         consistent read when it returned none, holds this write's id only if the write was applied
-        (ids are random): then the write succeeded, and an update returns that item. Otherwise
-        ``error`` is raised with the item as stored now (another writer may have written after
-        this write, or the write may still be in flight).
+        (ids are random): then the write succeeded, and an update returns that item. A write that
+        runs as a transaction with guard items settles the same way, by its item (ADR 0036). A
+        delete of a unique model's item (``settles_when_gone``) succeeded when the item is gone.
+        Otherwise ``error`` is raised with the item as stored now (another writer may have written
+        after this write, or the write may still be in flight).
         """
         repository = self.repository
-        if self.write_id is None:
+        if self.write_id is None and not self.settles_when_gone:
             raise error
         item = error.item
         if item is None:
@@ -322,13 +353,20 @@ class _WritePlan:
                 item = await repository._get_raw(self.key, consistent=True)
             except DynamoxyError:
                 raise error from None  # the write's outcome is what matters; the read changes nothing
-        if item is None or item.get(WRITE_ID_ATTRIBUTE) != self.write_id:
+        if self.write_id is None:
+            applied = item is None  # settles_when_gone
+        else:
+            applied = item is not None and item.get(WRITE_ID_ATTRIBUTE) == self.write_id
+        if not applied:
             error.item = item
             raise error
+        model = repository.model_class.__name__
         repository.client.events.emit(
             EventKind.REQUEST_OUTCOME_SETTLED,
-            f"{operation} of {repository.model_class.__name__} was applied by an earlier attempt",
-            {"operation": operation, "table": repository.table_name, "model": repository.model_class.__name__},
+            f"{operation} of {model} was applied by an earlier attempt"
+            if self.write_id is not None
+            else f"{operation} of {model} settled: the item and its guards are deleted",
+            {"operation": operation, "table": repository.table_name, "model": model},
         )
         return item if self.mode == "update" else None
 
@@ -505,6 +543,7 @@ class Repository[M]:
             if target.keys() == schema._key_attribute_set and all(
                 _is_stored_key_value(spec, target[spec.attribute]) for spec in schema._key_specs
             ):
+                schema.check_templates(target)
                 schema.check_prefix(target)
                 return dict(target)
             # Field values (a UUID, a datetime, ... where the attribute has the field's name).
@@ -520,7 +559,7 @@ class Repository[M]:
         refused once the write returns it (:meth:`_load_written`), as for models with an entity.
 
         Raises:
-            ValueError: The model has no entity, and another model's sort key prefix claims the
+            ValidationError: The model has no entity, and another model's sort key prefix claims the
                 key: an item written there would be that model's (see
                 :meth:`ModelSchema.check_claims`).
         """
@@ -709,9 +748,10 @@ class Repository[M]:
             orders.query(customer_id="c1", consistent=True)  # reflects every write that succeeded
 
         Raises:
-            ValueError: The index or the key arguments are unknown or incomplete, ``key`` holds
-                a value that is not a stored key value, or ``consistent=True`` targets a global
-                secondary index.
+            ValueError: The index or the key arguments are unknown or incomplete, or ``key`` holds
+                a value that is not a stored key value.
+            ValidationError: A key value is refused, or ``consistent=True`` targets a global
+                secondary index (DynamoDB's answer, before the request).
         """
         spec = self._index(index)
         partition_spec = spec.partition_key if spec is not None else self.schema.partition_key
@@ -730,10 +770,14 @@ class Repository[M]:
             key_values = self._stored_query_key(spec, partition_spec, sort_spec, key)
             partition_value = key_values.pop(partition_spec.attribute)
             remaining: dict[str, Any] = dict(key_values)
-        elif spec is None:
-            partition_value, remaining = self._partition_value(partition_spec, key_values)
         else:
-            partition_value, remaining = self.schema.index_key(spec, key_values)
+            try:
+                if spec is None:
+                    partition_value, remaining = self._partition_value(partition_spec, key_values)
+                else:
+                    partition_value, remaining = self.schema.index_key(spec, key_values)
+            except ValueError as error:
+                raise ValueError(f"{error}{self._target_hint(spec, key_values)}") from None
         condition: Condition = F(partition_spec.attribute) == partition_value
         automatic: Condition | None = None
         explicit = False
@@ -791,6 +835,32 @@ class Repository[M]:
             **options,
         )
 
+    def _target_hint(self, spec: IndexSpec | None, key_values: Mapping[str, Any]) -> str:
+        """For key arguments that miss the partition key of what a query reads: the target they fit.
+
+        ``users.query(email=...)`` gives the partition key of the index ``by_email``, not the
+        table's: the hint says to add ``index=User.by_email`` (or to leave ``index=`` out).
+        """
+        schema = self.schema
+        targets: list[tuple[IndexSpec | None, FieldSpec | None]] = [
+            (None, schema.partition_key),
+            *((index, index.partition_key) for index in schema.indexes.values()),
+        ]
+        for target, partition in targets:
+            if target is spec or partition is None:
+                continue
+            fields = partition.template.fields if partition.template is not None else ()
+            if not ({partition.name, partition.attribute} & key_values.keys()) and not (
+                fields and all(name in key_values for name in fields)
+            ):
+                continue
+            given = ", ".join(f"{name}=" for name in (fields or (partition.name,)))
+            if target is None:
+                return f"; {given} gives the table's partition key: query the table, without index="
+            argument = index_argument(schema, target)
+            return f"; {given} gives the partition key of index {target.name!r}: query it with {argument}"
+        return ""
+
     def _stored_query_key(
         self, spec: IndexSpec | None, partition: FieldSpec, sort: FieldSpec | None, key: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -818,6 +888,7 @@ class Repository[M]:
                     f"{model}.query(key=...): {name!r} must hold its stored value ({field.codec.key_type()}), not "
                     f"{type(value).__name__}: give field values as keyword arguments instead"
                 )
+            self.schema._check_template(field, value)
         table_sort = self.schema.sort_key
         if table_sort is not None and table_sort.attribute in key:
             self.schema.check_prefix(key)  # another entity's item otherwise
@@ -887,8 +958,8 @@ class Repository[M]:
         ``consistent=True`` reads with strong consistency (not on global secondary indexes).
 
         Raises:
-            ValueError: The index is unknown, or ``consistent=True`` targets a global secondary
-                index.
+            ValueError: The index is unknown.
+            ValidationError: ``consistent=True`` targets a global secondary index.
         """
         spec = self._index(index)
         return Scan(
@@ -954,12 +1025,19 @@ class Repository[M]:
     # Transactions (`client.transaction()`) execute the plans of several writes together.
 
     def _prepare(
-        self, instance: M, mode: str, *, standalone: bool = False, version_seed: str | None = None
+        self,
+        instance: M,
+        mode: str,
+        *,
+        standalone: bool = False,
+        version_seed: str | None = None,
+        write_seed: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
         """Validates and computes the stored item. Returns (item, changes to apply, expected version).
 
         Except for creates, the item keeps the attributes of the loaded item that no field declares.
-        A ``standalone`` write (not part of a transaction or batch) stores a new write id.
+        A ``standalone`` write (not part of a transaction or batch) stores a new write id; one of a
+        transaction stores the id its ``write_seed`` derives.
         """
         schema = self.schema
         if self._own(instance) is None:
@@ -1000,9 +1078,32 @@ class Repository[M]:
                         if fields[name].template is not None
                     )
                 item = self._with_undeclared(stored, item)
-        if standalone and schema.write_ids:  # replaces the id of the write that stored the loaded item
-            item[WRITE_ID_ATTRIBUTE] = new_write_id()
+        if (standalone or write_seed is not None) and schema.write_ids:
+            # Replaces the id of the write that stored the loaded item.
+            item[WRITE_ID_ATTRIBUTE] = new_write_id(write_seed)
         return item, changes, expected
+
+    def _check_default(self, spec: FieldSpec, action: UpdateAction) -> None:
+        """Checks the value ``set_if_not_exists()`` would store as a value set outright is checked.
+
+        Raises:
+            ValidationError: The field refuses the value (a separator of a key template it feeds,
+                a constraint).
+        """
+        operand = action.operand
+        if not (action.kind == "SET" and isinstance(operand, IfNotExists) and isinstance(operand.default, Value)):
+            return
+        value = operand.default.value
+        if value is None:
+            return
+        decoded = spec.codec.decode(value)
+        try:
+            spec.validate(decoded)
+        except ValueError as error:
+            model = self.model_class.__name__
+            raise validation_error(
+                f"{model}.{spec.name}: {error}", [FieldError(spec.name, str(error), decoded)]
+            ) from None
 
     def _refuse_partial(self, instance: M, operation: str) -> None:
         """Refuses a write of the whole item from an instance that holds only the fields a projection read.
@@ -1163,12 +1264,13 @@ class Repository[M]:
         prepared: tuple[dict[str, Any], dict[str, Any], str | None] | None = None,
         standalone: bool = False,
         version_seed: str | None = None,
+        write_seed: str | None = None,
     ) -> _WritePlan:
         """Plans a put; ``prepared`` (a plan's) plans it again with the item as stored now.
 
-        A ``standalone`` put (not part of a transaction) stores a write id: transactions need none
-        (their token makes their retries exact), and the same transaction sent again with the same
-        token must be identical.
+        A ``standalone`` put (not part of a transaction) stores a new write id. A put in a
+        transaction stores the id its ``write_seed`` derives from the transaction's token, so that
+        the same transaction sent again with the same token is identical (ADR 0036).
         """
         schema = self.schema
         hooks = self.client.hooks
@@ -1177,7 +1279,9 @@ class Repository[M]:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
             if hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context(mode))
-            prepared = self._prepare(instance, mode, standalone=standalone, version_seed=version_seed)
+            prepared = self._prepare(
+                instance, mode, standalone=standalone, version_seed=version_seed, write_seed=write_seed
+            )
         item, changes, expected = prepared
         key = schema.key_values(item)
         state = schema.state(instance)
@@ -1237,7 +1341,8 @@ class Repository[M]:
             if hooks.has("after_save", type(instance)):
                 await hooks.run("after_save", instance, self._context(mode))
 
-        write_id = item.get(WRITE_ID_ATTRIBUTE) if standalone and schema.write_ids else None
+        stores_id = (standalone or write_seed is not None) and schema.write_ids
+        write_id = item.get(WRITE_ID_ATTRIBUTE) if stores_id else None
         return _WritePlan(
             self,
             plan,
@@ -1312,8 +1417,11 @@ class Repository[M]:
         standalone: bool = False,
         fresh: bool = False,
         version_seed: str | None = None,
+        write_seed: str | None = None,
     ) -> _WritePlan:
-        """Plans an update; a ``standalone`` one (not part of a transaction) stores a write id.
+        """Plans an update; a ``standalone`` one (not part of a transaction) stores a new write id.
+
+        One in a transaction stores the id its ``write_seed`` derives (see :meth:`_plan_put`).
 
         A ``fresh`` plan is made again, from the item as stored now (its hooks ran already).
         """
@@ -1363,6 +1471,7 @@ class Repository[M]:
                     literals[spec.name] = self._after_removal(spec)
                     removed.add(spec.name)
                 else:
+                    self._check_default(spec, action)
                     continue
                 # Values set outright must satisfy the field like a constructor argument would
                 # (arithmetic such as add() cannot be checked locally: guard it with a condition);
@@ -1524,7 +1633,7 @@ class Repository[M]:
             parts.append(user_condition)
         # Guards of the values the instance was loaded with, and no version or caller's condition.
         stale = bool(unique_touched) and loaded is not None and expected is None and user_condition is None
-        write_id = new_write_id() if standalone and schema.write_ids else None
+        write_id = new_write_id(write_seed) if (standalone or write_seed is not None) and schema.write_ids else None
         if write_id is not None:
             actions_list.append(F(WRITE_ID_ATTRIBUTE).set(write_id))
         plan = _Plan()
@@ -1907,6 +2016,7 @@ class Repository[M]:
         old: dict[str, Any] | None = None
         stale = absent = False
         guarded: dict[str, Any] | None = None
+        only_guards = not parts  # no version, nor the caller's condition
         if schema.unique_fields:
             loaded = self._stored(instance) if instance is not None and not fresh else None
             old = loaded if loaded is not None else await self._get_raw(key)
@@ -1950,6 +2060,11 @@ class Repository[M]:
             self, plan, "delete", key, expected, finalize, old=old, stale=stale, absent=absent, guarded=guarded
         )
         write.checks_absence_only = absent and len(parts) == 1
+        # Its conditions require only that the item holds the unique values it read: when another
+        # writer deleted the item first, the delete planned again would succeed too, so an item
+        # that is gone settles an unknown outcome. A version or the caller's condition cannot be
+        # told from the item that is gone: it stays unknown (ADR 0036).
+        write.settles_when_gone = old is not None and only_guards and len(plan.operations) > 1
         return write
 
     async def delete(
@@ -2300,7 +2415,38 @@ class Repository[M]:
             if "ConditionalCheckFailed" in codes and codes <= {"ConditionalCheckFailed", "None"}:
                 return False
             raise
+        except WriteOutcomeUnknownError as error:
+            await self._settle_unique_fix(fix, error)
         return True
+
+    async def _settle_unique_fix(self, fix: MissingGuard | OrphanedGuard, error: WriteOutcomeUnknownError) -> None:
+        """Returns when the guard item is as the fix leaves it; raises ``error`` otherwise.
+
+        A fix writes guard items only, which store no write id. It is idempotent: when the guard
+        is as the fix leaves it (created for, or given to, the item that holds the value, or
+        deleted), what the repair asked for holds, whichever attempt or writer made it so (ADR 0036).
+        """
+        schema = self.schema
+        if isinstance(fix, MissingGuard):
+            key, owner = guard_key(schema, schema.fields[fix.field], fix.stored), fix.key
+        else:
+            key, owner = fix.key, fix.holder
+        try:
+            guard = await self._get_raw(key, consistent=True)
+        except DynamoxyError:
+            raise error from None  # the fix's outcome is what matters; the read changes nothing
+        if owner is None:
+            done = guard is None
+        else:
+            done = guard is not None and stored_identity(guard.get("_owner")) == stored_identity(owner)
+        if not done:
+            error.item = guard
+            raise error
+        self.client.events.emit(
+            EventKind.REQUEST_OUTCOME_SETTLED,
+            f"TransactWriteItems of a unique repair of {self.model_class.__name__} settled: the guard item is fixed",
+            {"operation": "TransactWriteItems", "table": self.table_name, "model": self.model_class.__name__},
+        )
 
     async def batch_put(self, items: Iterable[M]) -> None:
         """Writes many items (managed ``BatchWriteItem``: unconditional, not atomic).
@@ -2466,6 +2612,64 @@ def guard_partition(schema: ModelSchema, attribute: str, value: Any) -> bool:
     )
 
 
+def index_argument(schema: ModelSchema, spec: IndexSpec) -> str:
+    """How a query names an index: ``index=User.by_email`` (its class attribute), else ``index='name'``."""
+    from dynamoxy.schema import GlobalIndex, LocalIndex
+
+    for klass in schema.model.__mro__:
+        for attribute, value in vars(klass).items():
+            if isinstance(value, (GlobalIndex, LocalIndex)) and value.name == spec.name:
+                return f"index={schema.model.__name__}.{attribute}"
+    return f"index={spec.name!r}"
+
+
+def key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None = None) -> QueryKeys:
+    """The key of what a query of ``schema`` (``spec``: an index, or the table) reads, for its checks.
+
+    ``owner`` names the call in messages (a model's ``query()`` by default). Built once per
+    target and owner (the schema's indexes do not change).
+    """
+    cache: dict[tuple[str | None, str | None], QueryKeys] = schema.__dict__.setdefault("_query_keys_cache", {})
+    cache_key = (spec.name if spec is not None else None, owner)
+    cached = cache.get(cache_key)
+    if cached is None:
+        cached = cache[cache_key] = _key_schema(schema, spec, owner)
+    return cached
+
+
+def _key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None) -> QueryKeys:
+    partition = spec.partition_key if spec is not None else schema.partition_key
+    sort = spec.sort_key if spec is not None else schema.sort_key
+    assert partition is not None
+    model = schema.model.__name__
+    if owner is None:
+        owner = f"{model}.query({index_argument(schema, spec) if spec is not None else ''})"
+    # Targets with the same partition key whose sort key is another attribute: where() on that
+    # attribute is a query of one of them.
+    alternatives: dict[str, str] = {}
+    targets: list[tuple[IndexSpec | None, FieldSpec | None, FieldSpec | None]] = [
+        (None, schema.partition_key, schema.sort_key),
+        *((index, index.partition_key, index.sort_key) for index in schema.indexes.values()),
+    ]
+    for target, target_partition, target_sort in targets:
+        if target is spec or target_sort is None or target_partition is None:
+            continue
+        if target_partition.attribute != partition.attribute or target_sort.attribute in alternatives:
+            continue
+        alternatives[target_sort.attribute] = (
+            f"with {index_argument(schema, target)}" if target is not None else "the table (without index=)"
+        )
+    return QueryKeys(
+        owner=owner,
+        target=f"index {spec.name!r}" if spec is not None else "the table",
+        partition=partition.attribute,
+        sort=sort.attribute if sort is not None else None,
+        sort_type=sort.codec.key_type() if sort is not None else None,
+        names={spec_.attribute: spec_.name for spec_ in schema.fields.values()},
+        alternatives=alternatives,
+    )
+
+
 def index_key_attributes(schema: ModelSchema, spec: IndexSpec | None) -> tuple[str, ...]:
     """The key attributes of an index entry (table key, then index key), or of a table item."""
     names = list(schema._key_attributes)
@@ -2507,6 +2711,8 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
     """
     names = index_key_attributes(schema, spec)
     options: dict[str, Any] = {"key_names": names}
+    if query:
+        options["keys"] = key_schema(schema, spec)
     if spec is not None and not projects_every_field(schema, spec):
         # Entries of such an index are not complete items: instances decoded from them would hold
         # defaults instead of the stored values (and writing them would store the defaults).

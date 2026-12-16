@@ -26,11 +26,31 @@ pub struct RetryConfig {
     /// would end past it, and the last attempt's timeout is capped at the time left. A managed
     /// batch (all its chunks and rounds) is one call.
     pub total_timeout: Option<f64>,
+    /// Delay before the first retry after throttling, and before the second round of a managed
+    /// batch's unprocessed items, in seconds (doubles each time, with full jitter).
+    pub throttle_base_delay: f64,
+    /// Longest delay after throttling and between rounds of unprocessed items, in seconds.
+    pub throttle_max_delay: f64,
+    /// Tokens of the client's retry budget (`None`: no budget). A retry after throttling takes
+    /// [`crate::retry::THROTTLING_RETRY_COST`] tokens, any other retry
+    /// [`crate::retry::RETRY_COST`]; a call that succeeds at once gives one back, one that
+    /// succeeds after retries the cost of its last retry. When too few are left, calls stop
+    /// retrying.
+    pub budget: Option<u32>,
 }
 
 impl Default for RetryConfig {
     fn default() -> Self {
-        Self { max_attempts: 4, base_delay: 0.05, max_delay: 5.0, retry_timeouts: true, total_timeout: None }
+        Self {
+            max_attempts: 4,
+            base_delay: 0.05,
+            max_delay: 5.0,
+            retry_timeouts: true,
+            total_timeout: None,
+            throttle_base_delay: 1.0,
+            throttle_max_delay: 20.0,
+            budget: Some(500),
+        }
     }
 }
 
@@ -71,6 +91,13 @@ pub struct ClientConfig {
     pub slow_operation_threshold: f64,
     /// Events buffered for the Python layer before new ones are dropped.
     pub event_capacity: usize,
+    /// Requests the client has in flight at once (`None`: no limit). Each attempt takes a slot
+    /// before its timer starts (waiting for one for at most `timeout`) and gives it back when it
+    /// ends; since an HTTP connection carries one request at a time, this also bounds the
+    /// client's connections.
+    pub max_connections: Option<usize>,
+    /// Seconds an idle HTTP connection stays in the pool before it is closed.
+    pub connection_idle_timeout: f64,
 }
 
 impl Default for ClientConfig {
@@ -89,6 +116,8 @@ impl Default for ClientConfig {
             batch_concurrency: 4,
             slow_operation_threshold: 0.0,
             event_capacity: 10_000,
+            max_connections: Some(128),
+            connection_idle_timeout: 30.0,
         }
     }
 }
@@ -110,6 +139,8 @@ impl fmt::Debug for ClientConfig {
             .field("batch_concurrency", &self.batch_concurrency)
             .field("slow_operation_threshold", &self.slow_operation_threshold)
             .field("event_capacity", &self.event_capacity)
+            .field("max_connections", &self.max_connections)
+            .field("connection_idle_timeout", &self.connection_idle_timeout)
             .finish()
     }
 }
@@ -155,6 +186,29 @@ impl ClientConfig {
                 self.retry.max_delay
             )));
         }
+        if !(self.retry.throttle_base_delay.is_finite() && self.retry.throttle_base_delay >= 0.0) {
+            return Err(Error::Config(format!(
+                "retry.throttle_base_delay must be a non-negative number of seconds, got {}",
+                self.retry.throttle_base_delay
+            )));
+        }
+        if !(self.retry.throttle_max_delay.is_finite()
+            && self.retry.throttle_max_delay >= self.retry.throttle_base_delay)
+        {
+            return Err(Error::Config(format!(
+                "retry.throttle_max_delay must be a number of seconds >= retry.throttle_base_delay, got {}",
+                self.retry.throttle_max_delay
+            )));
+        }
+        if let Some(budget) = self.retry.budget
+            && budget < crate::retry::RETRY_COST
+        {
+            return Err(Error::Config(format!(
+                "retry.budget must be at least {} (the tokens of one retry after an error other than throttling; None \
+                 disables the budget), got {budget}",
+                crate::retry::RETRY_COST
+            )));
+        }
         if let Some(total_timeout) = self.retry.total_timeout {
             positive("retry.total_timeout", total_timeout)?;
         }
@@ -170,6 +224,10 @@ impl ClientConfig {
                 self.slow_operation_threshold
             )));
         }
+        if self.max_connections == Some(0) {
+            return Err(Error::Config("max_connections must be at least 1 (None removes the limit)".into()));
+        }
+        positive("connection_idle_timeout", self.connection_idle_timeout)?;
         if self.event_capacity == 0 {
             return Err(Error::Config("event_capacity must be at least 1".into()));
         }
@@ -208,6 +266,11 @@ impl ClientConfig {
         duration(self.timeout)
     }
 
+    /// [`Self::connection_idle_timeout`] as a duration (capped at [`MAX_DURATION`]).
+    pub fn connection_idle_timeout(&self) -> Duration {
+        duration(self.connection_idle_timeout)
+    }
+
     /// [`Self::connect_timeout`] as a duration (capped at [`MAX_DURATION`]).
     pub fn connect_timeout(&self) -> Duration {
         duration(self.connect_timeout)
@@ -228,6 +291,36 @@ mod tests {
         let retry = RetryConfig { total_timeout: Some(0.0), ..RetryConfig::default() };
         let config = ClientConfig { retry, ..ClientConfig::default() };
         assert!(config.validate().unwrap_err().to_string().contains("retry.total_timeout must be a positive"));
+        let config = ClientConfig { max_connections: Some(0), ..ClientConfig::default() };
+        assert!(config.validate().unwrap_err().to_string().contains("max_connections must be at least 1"));
+        let config = ClientConfig { connection_idle_timeout: 0.0, ..ClientConfig::default() };
+        assert!(config.validate().unwrap_err().to_string().contains("connection_idle_timeout must be a positive"));
+        let invalid =
+            |retry: RetryConfig| ClientConfig { retry, ..ClientConfig::default() }.validate().unwrap_err().to_string();
+        assert!(
+            invalid(RetryConfig { budget: Some(13), ..RetryConfig::default() })
+                .contains("retry.budget must be at least 14")
+        );
+        assert_eq!(
+            ClientConfig {
+                retry: RetryConfig { budget: Some(14), ..RetryConfig::default() },
+                ..ClientConfig::default()
+            }
+            .validate(),
+            Ok(())
+        );
+        assert!(
+            invalid(RetryConfig { throttle_base_delay: -1.0, ..RetryConfig::default() })
+                .contains("retry.throttle_base_delay must be a non-negative")
+        );
+        assert!(
+            invalid(RetryConfig { throttle_base_delay: f64::NAN, ..RetryConfig::default() })
+                .contains("retry.throttle_base_delay")
+        );
+        assert!(
+            invalid(RetryConfig { throttle_base_delay: 2.0, throttle_max_delay: 1.0, ..RetryConfig::default() })
+                .contains("retry.throttle_max_delay must be a number of seconds >= retry.throttle_base_delay")
+        );
         let config = ClientConfig { endpoint_url: Some("localhost:4566".into()), ..ClientConfig::default() };
         assert!(config.validate().unwrap_err().to_string().contains("http://"));
         for endpoint in ["https://user:secret@dynamodb.example.com", "user:secret@localhost:4566"] {

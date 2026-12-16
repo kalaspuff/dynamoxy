@@ -283,7 +283,8 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
 - Not atomic and unconditional: each item succeeds or is retried on its own.
 - Unprocessed items (throttling), and the items of a request that failed with a retryable error,
   are sent again with backoff for `batch_max_rounds` rounds; a request that fails with an error
-  that is not retried (validation, access denied, a missing table) stops the batch, once the
+  that is not retried (validation, access denied, a missing table), or with a clock skew error
+  its own retry did not fix, stops the batch, once the
   requests in flight finished. What remains raises `UnprocessedItemsError` with `.unprocessed`
   and the request's error in `.error`. Only the writes that were made update their instances
   and run `after_save`/`after_delete` hooks.

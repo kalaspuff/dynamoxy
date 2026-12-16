@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -50,7 +51,7 @@ use crate::error::{Error, ErrorKind, Result, ServiceError};
 use crate::events::{Event, EventBus, EventKind};
 use crate::expr::{Placeholders, is_idempotent, parse_update};
 use crate::metrics::{Metrics, Operation};
-use crate::retry::{backoff, backoff_at_least};
+use crate::retry::{RETRY_COST, RetryBudget, THROTTLING_RETRY_COST, backoff, backoff_at_least, throttle_backoff};
 use crate::types::{
     BackupDescription, BackupDetails, BackupStatus, BatchExecuteStatementInput, BatchExecuteStatementOutput,
     BatchGetItemInput, BatchGetItemOutput, BatchWriteItemInput, BatchWriteItemOutput, BillingMode, ConsumedCapacity,
@@ -70,12 +71,46 @@ tokio::task_local! {
     static BATCH_DEADLINE: Option<Instant>;
 }
 
+/// Whether a request of a managed batch that failed with `error` ends the batch: an error that is
+/// not retried, or a clock skew error, which the request's own call already retried once (the
+/// host's clock is still off, and every other request would fail the same way).
+fn ends_batch(error: &Error) -> bool {
+    !error.is_retryable() || error.kind() == Some(ErrorKind::ClockSkew)
+}
+
+/// The tokens a retry after `error` takes from the retry budget.
+fn retry_cost_of(error: &Error) -> u32 {
+    if error.backs_off_as_throttling() { THROTTLING_RETRY_COST } else { RETRY_COST }
+}
+
+/// The `reasons` field of a `request.throttled` event: DynamoDB's throttling reasons, with the
+/// table or index each names (`TableWriteKeyRangeThroughputExceeded
+/// arn:aws:dynamodb:...:table/users`), comma-separated; empty (no field) when DynamoDB gave none.
+fn throttling_reasons_field(error: &Error) -> String {
+    error.as_service().map_or_else(String::new, |service| {
+        service
+            .throttling_reasons
+            .iter()
+            .map(|reason| match &reason.resource {
+                Some(resource) => format!("{} {resource}", reason.reason),
+                None => reason.reason.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
+}
+
 /// The message of `batch.incomplete`.
-fn incomplete(count: usize, what: &str, rounds: u32, late: bool) -> String {
-    if late {
-        format!("{count} {what} still unprocessed after {rounds} rounds: the next would start past total_timeout")
-    } else {
-        format!("{count} {what} still unprocessed after {rounds} rounds")
+fn incomplete(count: usize, what: &str, rounds: u32, reason: &str) -> String {
+    match reason {
+        "total_timeout" => {
+            format!("{count} {what} still unprocessed after {rounds} rounds: the next would start past total_timeout")
+        }
+        "retry_budget" => format!(
+            "{count} {what} still unprocessed after {rounds} rounds: the client's retry budget has no tokens left \
+             to send a failed request again"
+        ),
+        _ => format!("{count} {what} still unprocessed after {rounds} rounds"),
     }
 }
 
@@ -182,7 +217,7 @@ no_capacity!(
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BatchWriteResult {
     /// Writes not made (normally empty): still unprocessed after `batch_max_rounds` rounds, those
-    /// of a request that failed, and, after an error that is not retried, those never sent.
+    /// of a request that failed, and, after an error that ends the batch, those never sent.
     /// Batch writes are unconditional, so sending them again is safe.
     pub unprocessed: Vec<(String, WriteRequest)>,
     /// Consumed capacity, summed per table.
@@ -197,12 +232,12 @@ pub struct BatchGetResult {
     /// Items found, per table (in no particular order).
     pub items: BTreeMap<String, Vec<Item>>,
     /// Keys not read (normally empty): still unprocessed after `batch_max_rounds` rounds, those of
-    /// a request that failed, and, after an error that is not retried, those never sent.
+    /// a request that failed, and, after an error that ends the batch, those never sent.
     pub unprocessed: BTreeMap<String, KeysAndAttributes>,
     /// Consumed capacity, summed per table.
     pub consumed_capacity: Vec<ConsumedCapacity>,
-    /// Why keys are left, when a request failed: an error that is not retried (validation, access
-    /// denied, a missing table), which stopped the batch (requests in flight finished, no other was
+    /// Why keys are left, when a request failed: an error that ends the batch (one not retried:
+    /// validation, access denied, a missing table; or clock skew), which stopped it (requests in flight finished, no other was
     /// sent), else the last retryable error (throttling, 5xx, transport) of a request that failed
     /// after its attempts in the last round. `None` when DynamoDB returned the requests
     /// unprocessed.
@@ -223,7 +258,23 @@ struct Inner {
     events: EventBus,
     metrics: Metrics,
     closed: AtomicBool,
+    /// The retry budget (`retry.budget`), shared by every call of the client.
+    budget: Option<RetryBudget>,
+    /// Slots for requests in flight (`max_connections`); an attempt holds one while it runs.
+    slots: Option<Arc<Semaphore>>,
 }
+
+/// What ended a wait for a slot of `max_connections` before one was free.
+#[derive(Debug, Clone, Copy)]
+enum NoSlot {
+    /// The attempt's `timeout` passed.
+    Timeout,
+    /// The call's deadline (`total_timeout`, or its managed batch's) passed.
+    Deadline,
+}
+
+/// How long an attempt may wait for a slot before `request.queued` reports the wait.
+const QUEUED_AFTER: Duration = Duration::from_millis(100);
 
 /// What one chunk of a managed batch did.
 struct ChunkDone<T> {
@@ -232,18 +283,19 @@ struct ChunkDone<T> {
     /// Consumed capacity of the chunk's requests.
     consumed: Vec<ConsumedCapacity>,
     /// The error of the chunk's last request, when it failed: the requests it carried are part of
-    /// `left`. After an error that is not retried, the chunk stopped there.
+    /// `left`. After an error that ends the batch (not retried, or clock skew), the chunk stopped
+    /// there.
     error: Option<Error>,
 }
 
 /// What one chunk of a managed batch did, with the chunk's stats.
 type ChunkOutcome<T> = (ChunkDone<T>, OperationStats);
 
-/// Keeps the error a managed batch reports: the first one that is not retried (which ends the
-/// batch), else the last retryable one.
+/// Keeps the error a managed batch reports: the first one that ends the batch ([`ends_batch`]),
+/// else the last retryable one.
 fn keep_error(kept: &mut Option<Error>, error: Option<Error>) {
     let Some(error) = error else { return };
-    if kept.as_ref().is_none_or(Error::is_retryable) {
+    if kept.as_ref().is_none_or(|kept| !ends_batch(kept)) {
         *kept = Some(error);
     }
 }
@@ -654,10 +706,12 @@ impl Client {
             inner: Arc::new(Inner {
                 backend,
                 memory,
-                config,
                 events,
                 metrics: Metrics::default(),
                 closed: AtomicBool::new(false),
+                budget: config.retry.budget.map(RetryBudget::new),
+                slots: config.max_connections.map(|slots| Arc::new(Semaphore::new(slots.min(Semaphore::MAX_PERMITS)))),
+                config,
             }),
         })
     }
@@ -705,6 +759,11 @@ impl Client {
         self.inner.closed.store(true, Ordering::Release);
     }
 
+    /// The client's retry budget (`None` when `retry.budget` is `None`).
+    pub fn retry_budget(&self) -> Option<&RetryBudget> {
+        self.inner.budget.as_ref()
+    }
+
     /// Whether [`Self::close`] was called.
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::Acquire)
@@ -723,6 +782,59 @@ impl Client {
             (Some(own), Some(batch)) => Some(own.min(batch)),
             (own, batch) => own.or(batch),
         }
+    }
+
+    /// Waits for a slot of `max_connections` (none to wait for without a limit), for at most the
+    /// attempt's `timeout` and until `deadline`; `Err` says which ended the wait first. A wait of
+    /// [`QUEUED_AFTER`] or longer emits `request.queued`.
+    async fn slot(
+        &self,
+        deadline: Option<Instant>,
+        operation: Operation,
+        table: &str,
+    ) -> std::result::Result<Option<OwnedSemaphorePermit>, NoSlot> {
+        let Some(slots) = &self.inner.slots else { return Ok(None) };
+        if let Ok(permit) = Arc::clone(slots).try_acquire_owned() {
+            return Ok(Some(permit));
+        }
+        let started = Instant::now();
+        // A saturated client (every slot held by attempts that hang) must not hold a call
+        // forever: the wait ends after the attempt's own `timeout`, or at the deadline.
+        let limit = started.checked_add(self.inner.config.timeout());
+        let end = match (deadline, limit) {
+            (Some(deadline), Some(limit)) if limit < deadline => Some((limit, NoSlot::Timeout)),
+            (Some(deadline), _) => Some((deadline, NoSlot::Deadline)),
+            (None, limit) => limit.map(|limit| (limit, NoSlot::Timeout)),
+        };
+        let acquire = Arc::clone(slots).acquire_owned();
+        let permit = match end {
+            Some((end, ended)) => tokio::time::timeout_at(end, acquire).await.map_err(|_| ended)?,
+            None => acquire.await,
+        };
+        // The semaphore is never closed.
+        let permit = permit.map_err(|_| NoSlot::Timeout)?;
+        // `timeout_at` returns a permit that was ready even when the task ran again past the
+        // deadline: no attempt starts then.
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(NoSlot::Deadline);
+        }
+        let waited = started.elapsed();
+        if waited >= QUEUED_AFTER {
+            self.emit(EventKind::RequestQueued, || {
+                Event::new(
+                    EventKind::RequestQueued,
+                    format!(
+                        "{} waited {:.0} ms for one of the client's max_connections slots",
+                        operation.as_str(),
+                        waited.as_secs_f64() * 1000.0
+                    ),
+                )
+                .field("operation", operation.as_str())
+                .field("table", table)
+                .field("wait_ms", waited.as_millis())
+            });
+        }
+        Ok(Some(permit))
     }
 
     /// Emits `request.gave_up` for a call that `total_timeout` ended after `attempts` attempts.
@@ -784,8 +896,12 @@ impl Client {
         // last attempt of the call.
         let mut uncertain: Option<(String, u32)> = None;
         let deadline = self.deadline(started);
+        // Tokens the last retry took from the budget (0: no retry).
+        let mut retry_cost = 0;
         // The error of the attempt before the backoff that just ended.
         let mut previous: Option<Error> = None;
+        // Whether an attempt was retried after a clock skew error (only one is).
+        let mut skew_retried = false;
         let total_timeout = config.retry.total_timeout.unwrap_or_default();
         let result = loop {
             // Calls in progress finish their retries after `close()`; new calls are refused.
@@ -809,9 +925,62 @@ impl Client {
                     sent: false,
                 });
             }
+            // A slot for the attempt, before its timer starts; waiting for one counts in the
+            // call's duration and ends at the deadline like a backoff.
+            let slot = match self.slot(deadline, operation, table).await {
+                Ok(slot) => slot,
+                Err(NoSlot::Timeout) => {
+                    let max_connections = config.max_connections.unwrap_or_default();
+                    if let Some(error) = last {
+                        self.emit(EventKind::RequestGaveUp, || {
+                            Event::new(
+                                EventKind::RequestGaveUp,
+                                format!(
+                                    "{} failed after {attempts} attempts, no slot of the client's max_connections \
+                                     ({max_connections}) was free within timeout for the next: {error}",
+                                    operation.as_str()
+                                ),
+                            )
+                            .field("operation", operation.as_str())
+                            .field("table", table)
+                            .field("attempts", attempts)
+                            .field("reason", "max_connections")
+                        });
+                        break Err(error);
+                    }
+                    break Err(Error::Transport {
+                        operation: operation.as_str(),
+                        message: format!(
+                            "not sent: none of the client's max_connections slots ({max_connections}) was free within \
+                             timeout ({} seconds): every slot is held by a request in flight",
+                            config.timeout
+                        ),
+                        retryable: true,
+                        sent: false,
+                    });
+                }
+                Err(NoSlot::Deadline) => {
+                    if let Some(error) = last {
+                        self.gave_up_at_deadline(operation, table, attempts, &error);
+                        break Err(error);
+                    }
+                    break Err(Error::Transport {
+                        operation: operation.as_str(),
+                        message: format!(
+                            "not sent: total_timeout of {total_timeout} seconds passed while waiting for one of the \
+                             client's max_connections slots"
+                        ),
+                        retryable: true,
+                        sent: false,
+                    });
+                }
+            };
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
             let timeout = left.map_or(config.timeout(), |left| left.min(config.timeout()));
             attempts += 1;
-            let result = match tokio::time::timeout(timeout, attempt()).await {
+            let result = tokio::time::timeout(timeout, attempt()).await;
+            drop(slot);
+            let result = match result {
                 Ok(result) => result,
                 Err(_) if timeout < config.timeout() => Err(Error::Transport {
                     operation: operation.as_str(),
@@ -836,14 +1005,23 @@ impl Client {
             if error.kind() == Some(ErrorKind::Throttling) {
                 throttles += 1;
                 self.emit(EventKind::RequestThrottled, || {
-                    Event::new(EventKind::RequestThrottled, format!("{} was throttled", operation.as_str()))
-                        .field("operation", operation.as_str())
-                        .field("table", table)
-                        .field("code", error.as_service().map_or("", |service| service.code.as_str()))
-                        .field("attempt", attempts)
+                    let event =
+                        Event::new(EventKind::RequestThrottled, format!("{} was throttled", operation.as_str()))
+                            .field("operation", operation.as_str())
+                            .field("table", table)
+                            .field("code", error.as_service().map_or("", |service| service.code.as_str()))
+                            .field("attempt", attempts);
+                    let reasons = throttling_reasons_field(&error);
+                    if reasons.is_empty() { event } else { event.field("reasons", reasons) }
                 });
             }
             if !error.is_retryable() {
+                break Err(error);
+            }
+            // The SDK corrected its clock from the response: one retry, at once, fixes a clock
+            // skew error. Another one means the clock is still off.
+            let skewed = error.kind() == Some(ErrorKind::ClockSkew);
+            if skewed && std::mem::replace(&mut skew_retried, true) {
                 break Err(error);
             }
             // Also on the last attempt: one that may have been applied leaves the outcome unknown
@@ -880,7 +1058,13 @@ impl Client {
                 });
                 break Err(error);
             }
-            let delay = backoff(&config.retry, attempts);
+            let delay = if skewed {
+                Duration::ZERO
+            } else if error.backs_off_as_throttling() {
+                throttle_backoff(&config.retry, attempts)
+            } else {
+                backoff(&config.retry, attempts)
+            };
             // No retry that would start past the deadline: the call ends with this attempt's error.
             if let Some(deadline) = deadline
                 && Instant::now().checked_add(delay).is_none_or(|start| start >= deadline)
@@ -888,6 +1072,28 @@ impl Client {
                 self.gave_up_at_deadline(operation, table, attempts, &error);
                 break Err(error);
             }
+            // Nor one the retry budget has no tokens left for: the dependency is failing for
+            // other calls too.
+            let cost = retry_cost_of(&error);
+            if let Some(budget) = &self.inner.budget
+                && !budget.take(cost)
+            {
+                self.emit(EventKind::RequestGaveUp, || {
+                    Event::new(
+                        EventKind::RequestGaveUp,
+                        format!(
+                            "{} failed after {attempts} attempts, the client's retry budget is spent: {error}",
+                            operation.as_str()
+                        ),
+                    )
+                    .field("operation", operation.as_str())
+                    .field("table", table)
+                    .field("attempts", attempts)
+                    .field("reason", "retry_budget")
+                });
+                break Err(error);
+            }
+            retry_cost = cost;
             self.emit(EventKind::RequestRetry, || {
                 Event::new(EventKind::RequestRetry, format!("retrying {} after: {error}", operation.as_str()))
                     .field("operation", operation.as_str())
@@ -898,6 +1104,10 @@ impl Client {
             tokio::time::sleep(delay).await;
             previous = Some(error);
         };
+        // A success gives the budget one token, or the last retry's tokens back.
+        if let (Some(budget), Ok(_)) = (&self.inner.budget, &result) {
+            budget.refill(retry_cost.max(1));
+        }
         let result = match &uncertain {
             Some((earlier, _)) => settle(result, earlier.clone()).await,
             None => result,
@@ -1677,7 +1887,7 @@ impl Client {
     ///
     /// Not atomic. Every write ends made or in [`BatchWriteResult::unprocessed`]: a request that
     /// fails with a retryable error after its attempts leaves its writes unprocessed for the next
-    /// round, and one that fails with an error that is not retried stops the batch (requests in
+    /// round, and one that fails with an error that is not retried, or with a clock skew error, stops it (requests in
     /// flight finish, no other is sent) with [`BatchWriteResult::error`] set. The call itself only
     /// fails when a chunk's task did not finish. Requests must not contain the same key twice
     /// (DynamoDB rejects such a chunk).
@@ -1712,7 +1922,7 @@ impl Client {
                     result.unprocessed.extend(done.left);
                     merge_capacity(&mut capacity, done.consumed);
                     keep_error(&mut result.error, done.error);
-                    result.error.as_ref().is_some_and(|error| !error.is_retryable())
+                    result.error.as_ref().is_some_and(ends_batch)
                 },
             )
             .await;
@@ -1736,7 +1946,7 @@ impl Client {
 
     /// Sends the chunks of a managed batch with `send`, `batch_concurrency` at a time (or one
     /// after the other, see [`Self::sequential_chunks`]), and passes each one's outcome to
-    /// `merge`. Once `merge` says stop (an error that is not retried), no other chunk is sent:
+    /// `merge`. Once `merge` says stop (an error that ends the batch), no other chunk is sent:
     /// the chunks in flight are awaited, so their outcome is known, and the chunks never sent are
     /// returned. Fails only when a chunk's task did not finish (it panicked or was cancelled),
     /// after the others did.
@@ -1794,6 +2004,26 @@ impl Client {
         }
     }
 
+    /// Takes the tokens of a retry after `error` from the retry budget: `Some` with the tokens
+    /// taken (0 without a budget), `None` (taking none) when too few are left.
+    fn take_retry_tokens(&self, error: &Error) -> Option<u32> {
+        let Some(budget) = &self.inner.budget else { return Some(0) };
+        let cost = retry_cost_of(error);
+        budget.take(cost).then_some(cost)
+    }
+
+    /// After a managed batch's resend of a failed request succeeded: gives back the tokens the
+    /// resend took (`taken`), as a call that succeeds after a retry does. The request's own call
+    /// gave one back already.
+    fn refund_resend(&self, taken: &mut u32) {
+        if let Some(budget) = &self.inner.budget
+            && *taken > 1
+        {
+            budget.refill(*taken - 1);
+        }
+        *taken = 0;
+    }
+
     /// Whether a wait of `delay` from now would end past the deadline of the call (or managed
     /// batch) this task runs.
     fn past_deadline(&self, delay: Duration) -> bool {
@@ -1805,11 +2035,17 @@ impl Client {
     }
 
     /// Whether a managed batch sends a chunk again in its next round after its request failed
-    /// with `error`: a retryable error, but no timeout or lost connection with `retry_timeouts`
-    /// off (nothing is sent again after one; the chunk is reported with the error, and the other
-    /// chunks go on).
-    fn resends_chunk(&self, error: &Error) -> bool {
-        error.is_retryable() && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }))
+    /// with `error` after `attempts` attempts: a retryable error, but no timeout or lost
+    /// connection with `retry_timeouts` off (nothing is sent again after one; the chunk is
+    /// reported with the error, and the other chunks go on). A clock skew error is sent again
+    /// once (`skew_resent`), and only when the request's own call did not retry it already
+    /// (`max_attempts=1`): the SDK corrected its clock from the refusal, and a second refusal
+    /// ends the batch ([`ends_batch`]).
+    fn resends_chunk(&self, error: &Error, attempts: u32, skew_resent: &mut bool) -> bool {
+        if error.kind() == Some(ErrorKind::ClockSkew) {
+            return attempts <= 1 && !std::mem::replace(skew_resent, true);
+        }
+        !ends_batch(error) && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }))
     }
 
     async fn write_chunk(
@@ -1827,7 +2063,11 @@ impl Client {
         let mut consumed = Vec::new();
         let mut error = None;
         let rounds = self.inner.config.batch_max_rounds;
-        let mut late = false;
+        let mut reason = "batch_max_rounds";
+        // Tokens the resend of a failed request in this round took from the budget.
+        let mut resent = 0;
+        // Whether a clock skew error the request's call did not retry was sent again.
+        let mut skew_resent = false;
         let mut done = 0;
         for round in 1..=rounds {
             done = round;
@@ -1841,6 +2081,7 @@ impl Client {
             add_stats(&mut stats, &call.stats);
             match call.result {
                 Ok(output) => {
+                    self.refund_resend(&mut resent);
                     consumed.extend(output.consumed_capacity);
                     chunk = flatten_writes(output.unprocessed_items);
                     error = None;
@@ -1849,7 +2090,7 @@ impl Client {
                     // Nothing of a request DynamoDB rejected was applied; a request that timed
                     // out may have been, and writing its items again is harmless.
                     chunk = flatten_writes(input.request_items);
-                    let resend = self.resends_chunk(&failed);
+                    let resend = self.resends_chunk(&failed, call.stats.attempts, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
                         return (ChunkDone { left: chunk, consumed, error }, stats);
@@ -1862,10 +2103,20 @@ impl Client {
             if round == rounds {
                 break;
             }
-            let delay = backoff_at_least(&self.inner.config.retry, round, Duration::from_millis(10));
+            let delay = throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10));
             if self.past_deadline(delay) {
-                late = true;
+                reason = "total_timeout";
                 break;
+            }
+            // Sending a failed request again is a retry: it takes tokens from the budget.
+            if let Some(failed) = &error {
+                match self.take_retry_tokens(failed) {
+                    Some(taken) => resent = taken,
+                    None => {
+                        reason = "retry_budget";
+                        break;
+                    }
+                }
             }
             let count = chunk.len();
             let failed = error.is_some();
@@ -1884,10 +2135,10 @@ impl Client {
         }
         let count = chunk.len();
         self.emit(EventKind::BatchIncomplete, || {
-            Event::new(EventKind::BatchIncomplete, incomplete(count, "writes", done, late))
+            Event::new(EventKind::BatchIncomplete, incomplete(count, "writes", done, reason))
                 .field("operation", "BatchWriteItem")
                 .field("count", count)
-                .field("reason", if late { "total_timeout" } else { "batch_max_rounds" })
+                .field("reason", reason)
         });
         (ChunkDone { left: chunk, consumed, error }, stats)
     }
@@ -1929,7 +2180,7 @@ impl Client {
                     merge_keys(&mut result.unprocessed, unprocessed);
                     merge_capacity(&mut capacity, done.consumed);
                     keep_error(&mut result.error, done.error);
-                    result.error.as_ref().is_some_and(|error| !error.is_retryable())
+                    result.error.as_ref().is_some_and(ends_batch)
                 },
             )
             .await;
@@ -1963,7 +2214,11 @@ impl Client {
         let mut error;
         let rounds = self.inner.config.batch_max_rounds;
         let mut round = 1;
-        let mut late = false;
+        let mut reason = "batch_max_rounds";
+        // Tokens the resend of a failed request in this round took from the budget.
+        let mut resent = 0;
+        // Whether a clock skew error the request's call did not retry was sent again.
+        let mut skew_resent = false;
         loop {
             let input = BatchGetItemInput { request_items: std::mem::take(&mut chunk), return_consumed_capacity };
             let call = self.send_batch_get(&input).await;
@@ -1971,6 +2226,7 @@ impl Client {
             let mut returned = None;
             match call.result {
                 Ok(output) => {
+                    self.refund_resend(&mut resent);
                     consumed.extend(output.consumed_capacity);
                     chunk = output.unprocessed_keys.into_iter().filter(|(_, keys)| !keys.keys.is_empty()).collect();
                     if !chunk.is_empty() {
@@ -1983,7 +2239,7 @@ impl Client {
                 }
                 Err(failed) => {
                     chunk = input.request_items.into_iter().filter(|(_, keys)| !keys.keys.is_empty()).collect();
-                    let resend = self.resends_chunk(&failed);
+                    let resend = self.resends_chunk(&failed, call.stats.attempts, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
                         return (ChunkDone { left: (items, chunk), consumed, error }, stats);
@@ -2002,10 +2258,20 @@ impl Client {
             if round == rounds {
                 break;
             }
-            let delay = backoff_at_least(&self.inner.config.retry, round, Duration::from_millis(10));
+            let delay = throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10));
             if self.past_deadline(delay) {
-                late = true;
+                reason = "total_timeout";
                 break;
+            }
+            // Sending a failed request again is a retry: it takes tokens from the budget.
+            if let Some(failed) = &error {
+                match self.take_retry_tokens(failed) {
+                    Some(taken) => resent = taken,
+                    None => {
+                        reason = "retry_budget";
+                        break;
+                    }
+                }
             }
             let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();
             let failed = error.is_some();
@@ -2025,10 +2291,10 @@ impl Client {
         }
         let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();
         self.emit(EventKind::BatchIncomplete, || {
-            Event::new(EventKind::BatchIncomplete, incomplete(count, "keys", round, late))
+            Event::new(EventKind::BatchIncomplete, incomplete(count, "keys", round, reason))
                 .field("operation", "BatchGetItem")
                 .field("count", count)
-                .field("reason", if late { "total_timeout" } else { "batch_max_rounds" })
+                .field("reason", reason)
         });
         (ChunkDone { left: (items, chunk), consumed, error }, stats)
     }

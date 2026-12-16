@@ -10,9 +10,17 @@ use aws_sdk_dynamodb::error::{DisplayErrorContext, ProvideErrorMetadata, SdkErro
 use aws_sdk_dynamodb::operation::RequestId;
 use aws_sdk_dynamodb::types as sdk;
 
+use std::time::{Duration, SystemTime};
+
 use super::convert::optional_item;
-use crate::error::{CancellationReason, Error, ErrorKind, ServiceError};
+use crate::error::{CLOCK_SKEW_CODES, CancellationReason, Error, ErrorKind, ServiceError, ThrottlingReason};
 use crate::value::Item;
+
+/// A signature error whose response's `Date` is further than this from the local clock is a
+/// clock skew error: SigV4 accepts 5 minutes, so a refusal within them is not the clock's doing.
+/// (The SDK's threshold is 4 minutes, which would take a wrong secret key on a host 4 to 5 minutes
+/// off for skew.)
+const SKEW_THRESHOLD: Duration = Duration::from_secs(5 * 60);
 
 /// Details some error codes carry.
 pub enum Extra {
@@ -47,6 +55,44 @@ pub fn cancellation_reasons(error: &sdk::error::TransactionCanceledException) ->
     )
 }
 
+/// The `ThrottlingReasons` of a throttling error (`ProvisionedThroughputExceededException`,
+/// `ThrottlingException`, `RequestLimitExceeded`), found as the source of the operation's error.
+fn throttling_reasons(error: &(dyn std::error::Error + 'static)) -> Vec<ThrottlingReason> {
+    let Some(source) = error.source() else { return Vec::new() };
+    let reasons = if let Some(error) = source.downcast_ref::<sdk::error::ProvisionedThroughputExceededException>() {
+        error.throttling_reasons()
+    } else if let Some(error) = source.downcast_ref::<sdk::error::ThrottlingException>() {
+        error.throttling_reasons()
+    } else if let Some(error) = source.downcast_ref::<sdk::error::RequestLimitExceeded>() {
+        error.throttling_reasons()
+    } else {
+        return Vec::new();
+    };
+    reasons
+        .iter()
+        .filter_map(|reason| {
+            Some(ThrottlingReason {
+                reason: reason.reason()?.to_owned(),
+                resource: reason.resource().map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
+/// Whether the clock of the service that sent a response with this `Date` header differs from
+/// the local clock by more than [`SKEW_THRESHOLD`] (`now`: the local clock).
+fn skewed(date: Option<&str>, now: SystemTime) -> bool {
+    use aws_sdk_dynamodb::primitives::{DateTime, DateTimeFormat};
+    let Some(server) = date
+        .and_then(|date| DateTime::from_str(date, DateTimeFormat::HttpDate).ok())
+        .and_then(|date| SystemTime::try_from(date).ok())
+    else {
+        return false;
+    };
+    let skew = server.duration_since(now).unwrap_or_else(|error| error.duration());
+    skew > SKEW_THRESHOLD
+}
+
 fn reason_code(code: Option<&str>) -> String {
     let code = code.unwrap_or("None");
     code.strip_suffix("Exception").filter(|stripped| !stripped.is_empty()).unwrap_or(code).to_owned()
@@ -69,14 +115,46 @@ fn mentions_credentials(message: &str) -> bool {
     lower.contains("credential") || lower.contains("no identity") || lower.contains("identity resolver")
 }
 
-/// Converts an SDK error. `extra` extracts code-specific details from the modeled error.
-pub fn map_error<E, R>(operation: &'static str, error: SdkError<E, R>, extra: impl FnOnce(&E) -> Extra) -> Error
+/// What went wrong in a transport failure, in a few words: the innermost error of the chain,
+/// which names the cause (`Connection refused (os error 111)`, `failed to lookup address
+/// information: ...`, `invalid peer certificate: ...`), with what it was doing when the SDK says
+/// so (`dns error`, `tcp connect error`). The SDK's `Debug` dump of the whole chain stays out.
+fn cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let chain: Vec<&(dyn std::error::Error + 'static)> =
+        std::iter::successors(Some(error), |error| error.source()).collect();
+    let innermost = chain.last().map(ToString::to_string).unwrap_or_default();
+    let mut stage = None;
+    for error in &chain {
+        let text = error.to_string();
+        if text == "dns error" {
+            stage = Some("DNS lookup failed");
+        } else if text.contains("tls") || text.contains("TLS") || text.contains("certificate") {
+            stage = stage.or(Some("TLS handshake failed"));
+        }
+    }
+    match stage {
+        Some(stage) if !innermost.is_empty() => format!("{stage}: {innermost}"),
+        Some(stage) => stage.to_owned(),
+        None if innermost.is_empty() => "the connection failed".to_owned(),
+        None => innermost,
+    }
+}
+
+/// Converts an SDK error. `endpoint` is where the request went (for failures to connect) and
+/// `extra` extracts code-specific details from the modeled error.
+pub fn map_error<E, R>(
+    endpoint: &str,
+    operation: &'static str,
+    error: SdkError<E, R>,
+    extra: impl FnOnce(&E) -> Extra,
+) -> Error
 where
     E: ProvideErrorMetadata + RequestId + std::error::Error + Send + Sync + 'static,
     R: std::fmt::Debug + HttpStatus,
 {
-    // The failure structs inside SdkError do not implement Error; render the whole error.
-    let rendered = DisplayErrorContext(&error).to_string();
+    // The failure structs inside SdkError do not implement Error: the whole error is rendered
+    // where its text decides the kind (credentials), and only then.
+    let render = |error: &SdkError<E, R>| DisplayErrorContext(error).to_string();
     match error {
         SdkError::ServiceError(context) => {
             let status = context.raw().status_code();
@@ -89,6 +167,16 @@ where
             if service.kind == ErrorKind::Other && status >= 500 {
                 service.kind = ErrorKind::Internal;
             }
+            // A signature refused while the clocks are minutes apart: the SDK corrected its
+            // clock from this response's `Date`, and a retry is signed with it.
+            if CLOCK_SKEW_CODES.contains(&service.code.as_str())
+                && skewed(context.raw().header("date"), SystemTime::now())
+            {
+                service.kind = ErrorKind::ClockSkew;
+            }
+            if service.kind == ErrorKind::Throttling {
+                service.throttling_reasons = throttling_reasons(error);
+            }
             match extra(error) {
                 Extra::None => {}
                 Extra::Item(item) => service.item = item,
@@ -99,41 +187,61 @@ where
         SdkError::TimeoutError(_) => {
             Error::Transport { operation, message: "the request timed out".into(), retryable: true, sent: true }
         }
-        SdkError::DispatchFailure(failure) => {
+        SdkError::DispatchFailure(ref failure) => {
+            let rendered = render(&error);
             if mentions_credentials(&rendered) {
-                Error::Credentials(rendered)
+                return Error::Credentials(rendered);
+            }
+            let retryable = failure.is_io() || failure.is_timeout() || failure.is_other();
+            let connector = failure.as_connector_error();
+            let connect = connector.is_some_and(|error| failed_to_connect(error));
+            let detail = connector.map_or_else(|| "the connection failed".to_owned(), |error| cause(error));
+            let message = if connect {
+                let detail = if failure.is_timeout() { format!("timed out ({detail})") } else { detail };
+                format!("cannot connect to {endpoint}: {detail}")
+            } else if failure.is_timeout() {
+                format!("the connection to {endpoint} timed out: {detail}")
             } else {
-                let retryable = failure.is_io() || failure.is_timeout() || failure.is_other();
-                let sent = !failure.as_connector_error().is_some_and(|error| failed_to_connect(error));
-                Error::Transport { operation, message: rendered, retryable, sent }
+                format!("the connection to {endpoint} failed: {detail}")
+            };
+            Error::Transport { operation, message, retryable, sent: !connect }
+        }
+        SdkError::ResponseError(ref response) => {
+            let detail = std::error::Error::source(&error).map_or_else(|| format!("{response:?}"), cause);
+            Error::Transport {
+                operation,
+                message: format!("could not read the response: {detail}"),
+                retryable: true,
+                sent: true,
             }
         }
-        SdkError::ResponseError(_) => Error::Transport {
-            operation,
-            message: format!("could not read the response: {rendered}"),
-            retryable: true,
-            sent: true,
-        },
         SdkError::ConstructionFailure(_) => {
-            if mentions_credentials(&rendered) {
-                Error::Credentials(rendered)
-            } else {
-                Error::Validation(rendered)
-            }
+            let rendered = render(&error);
+            if mentions_credentials(&rendered) { Error::Credentials(rendered) } else { Error::Validation(rendered) }
         }
-        _ => Error::Transport { operation, message: rendered, retryable: false, sent: true },
+        _ => {
+            let rendered = render(&error);
+            Error::Transport { operation, message: rendered, retryable: false, sent: true }
+        }
     }
 }
 
-/// The HTTP status of a raw response (abstracted for testing).
+/// The HTTP status and headers of a raw response (abstracted for testing).
 pub trait HttpStatus {
     /// The status code.
     fn status_code(&self) -> u16;
+
+    /// The value of the header `name`, when the response has it.
+    fn header(&self, name: &str) -> Option<&str>;
 }
 
 impl HttpStatus for aws_sdk_dynamodb::config::http::HttpResponse {
     fn status_code(&self) -> u16 {
         self.status().as_u16()
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers().get(name)
     }
 }
 
@@ -187,6 +295,105 @@ mod tests {
         backend.put_item(input).await.unwrap_err()
     }
 
+    /// A put answered by a local server with `status`, the extra `headers` and `body`.
+    async fn put_answered(status: &str, headers: &str, body: &str) -> Error {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/x-amz-json-1.0\r\nx-amzn-requestid: req-1\r\n\
+             {headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 8192];
+            let _ = stream.read(&mut buffer);
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let error = put_to(format!("http://127.0.0.1:{port}")).await;
+        server.join().unwrap();
+        error
+    }
+
+    #[tokio::test]
+    async fn a_signature_refused_while_the_clocks_are_minutes_apart_is_clock_skew() {
+        let body = r#"{"__type":"com.amazon.coral.service#InvalidSignatureException","message":"The request signature we calculated does not match the signature you provided."}"#;
+        // DynamoDB's clock (its Date) is hours behind the local clock.
+        let error = put_answered("400 Bad Request", "date: Wed, 01 Jan 2020 00:00:00 GMT\r\n", body).await;
+        assert_eq!(error.kind(), Some(ErrorKind::ClockSkew), "{error:?}");
+        assert!(error.is_retryable() && !error.may_have_been_applied());
+        // The same refusal from a service whose clock agrees: a signature problem.
+        let now = aws_sdk_dynamodb::primitives::DateTime::from(SystemTime::now())
+            .fmt(aws_sdk_dynamodb::primitives::DateTimeFormat::HttpDate)
+            .unwrap();
+        let error = put_answered("400 Bad Request", &format!("date: {now}\r\n"), body).await;
+        assert_eq!(error.kind(), Some(ErrorKind::AccessDenied), "{error:?}");
+        assert!(!error.is_retryable());
+        // An IAM denial is not a signature error, however far off the clocks are: the local
+        // clock stays off after the SDK corrects its own, so it would read as skew on every call.
+        let denied = r#"{"__type":"com.amazonaws.dynamodb.v20120810#AccessDeniedException","message":"User is not authorized to perform: dynamodb:PutItem"}"#;
+        let error = put_answered("400 Bad Request", "date: Wed, 01 Jan 2020 00:00:00 GMT\r\n", denied).await;
+        assert_eq!(error.kind(), Some(ErrorKind::AccessDenied), "{error:?}");
+        assert!(!error.is_retryable());
+    }
+
+    #[test]
+    fn skew_is_measured_from_the_date_header() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let date = |offset: i64| {
+            let at = if offset >= 0 {
+                now + Duration::from_secs(offset.unsigned_abs())
+            } else {
+                now - Duration::from_secs(offset.unsigned_abs())
+            };
+            aws_sdk_dynamodb::primitives::DateTime::from(at)
+                .fmt(aws_sdk_dynamodb::primitives::DateTimeFormat::HttpDate)
+                .unwrap()
+        };
+        assert!(skewed(Some(&date(-301)), now));
+        assert!(skewed(Some(&date(301)), now));
+        assert!(!skewed(Some(&date(-60)), now), "a minute is no skew");
+        assert!(!skewed(Some(&date(200)), now));
+        // SigV4 accepts 5 minutes: a refusal within them is not the clock's doing.
+        assert!(!skewed(Some(&date(-290)), now));
+        assert!(!skewed(Some(&date(290)), now));
+        assert!(!skewed(None, now));
+        assert!(!skewed(Some("not a date"), now));
+    }
+
+    #[tokio::test]
+    async fn throttling_reasons_are_kept() {
+        let body = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ThrottlingException","message":"Throughput exceeds the current capacity for one or more partitions.","throttlingReasons":[{"reason":"TableWriteKeyRangeThroughputExceeded","resource":"arn:aws:dynamodb:us-east-1:123456789012:table/t"},{"reason":"IndexWriteProvisionedThroughputExceeded"}]}"#;
+        let error = put_answered("400 Bad Request", "", body).await;
+        let service = error.as_service().unwrap_or_else(|| panic!("{error:?}"));
+        assert_eq!(service.kind, ErrorKind::Throttling);
+        assert_eq!(
+            service.throttling_reasons,
+            [
+                ThrottlingReason {
+                    reason: "TableWriteKeyRangeThroughputExceeded".into(),
+                    resource: Some("arn:aws:dynamodb:us-east-1:123456789012:table/t".into()),
+                },
+                ThrottlingReason { reason: "IndexWriteProvisionedThroughputExceeded".into(), resource: None },
+            ]
+        );
+        assert_eq!(service.request_id.as_deref(), Some("req-1"));
+        // ProvisionedThroughputExceededException carries them too (the SDK's model spells the
+        // member `ThrottlingReasons` there).
+        let body = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException","message":"slow down","ThrottlingReasons":[{"reason":"TableReadProvisionedThroughputExceeded"}]}"#;
+        let error = put_answered("400 Bad Request", "", body).await;
+        assert_eq!(error.as_service().unwrap().throttling_reasons[0].reason, "TableReadProvisionedThroughputExceeded");
+    }
+
+    #[tokio::test]
+    async fn a_replicated_write_conflict_is_a_retryable_conflict() {
+        let body = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ReplicatedWriteConflictException","message":"Write conflict with a concurrent write in another Region"}"#;
+        let error = put_answered("400 Bad Request", "", body).await;
+        assert_eq!(error.kind(), Some(ErrorKind::ReplicatedWriteConflict), "{error:?}");
+        assert!(error.is_retryable() && !error.may_have_been_applied());
+    }
+
     #[tokio::test]
     async fn a_refused_connection_sent_nothing() {
         // A port that nothing listens on: bound, then released.
@@ -197,6 +404,50 @@ mod tests {
             "a failure to connect is retryable and sent nothing: {error:?}"
         );
         assert!(!error.may_have_been_applied());
+        // A short message that names the endpoint and the cause, without the SDK's Debug dump.
+        let message = error.to_string();
+        let expected = format!("PutItem failed: cannot connect to http://127.0.0.1:{port}: ");
+        assert!(message.starts_with(&expected), "{message}");
+        assert!(message.to_lowercase().contains("refused"), "{message}");
+        assert!(!message.contains("DispatchFailure") && !message.contains("ConnectorError"), "{message}");
+        // The OS wording varies (longer on Windows); the SDK's dump was about 390 characters.
+        assert!(message.len() < 200, "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_host_name_that_does_not_resolve_says_so() {
+        // `.invalid` never resolves (RFC 2606).
+        let error = put_to("http://dynamodb.example.invalid:8000".into()).await;
+        let message = error.to_string();
+        assert!(
+            message.starts_with(
+                "PutItem failed: cannot connect to http://dynamodb.example.invalid:8000: DNS lookup failed"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("DispatchFailure") && !message.contains("ConnectorError"), "{message}");
+        assert!(matches!(error, Error::Transport { sent: false, .. }), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_tls_handshake_says_so() {
+        // An https endpoint that answers in plain text.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 1024];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+        });
+        let error = put_to(format!("https://127.0.0.1:{port}")).await;
+        server.join().unwrap();
+        let message = error.to_string();
+        let expected = format!("PutItem failed: cannot connect to https://127.0.0.1:{port}: TLS handshake failed: ");
+        assert!(message.starts_with(&expected), "{message}");
+        assert!(!message.contains("DispatchFailure") && !message.contains("ConnectorError"), "{message}");
+        assert!(message.len() < 200, "{message}");
     }
 
     #[tokio::test]

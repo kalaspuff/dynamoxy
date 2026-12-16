@@ -668,6 +668,7 @@ dependencies = [
  "aws-credential-types",
  "aws-lc-rs",
  "aws-sdk-dynamodb",
+ "aws-smithy-http-client",
  "fastrand",
  "hyper-util",
  "parking_lot",

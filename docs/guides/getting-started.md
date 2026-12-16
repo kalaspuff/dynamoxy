@@ -52,6 +52,10 @@ gaps there. One difference to know when you suppress an error: ty ignores
 only honours a bare `# type: ignore`, `# type: ignore[ty:<rule>]` or its own
 `# ty: ignore[<rule>]` ([ty's suppression comments](https://docs.astral.sh/ty/suppression/)).
 
+mypy with pydantic's plugin (`plugins = ["pydantic.mypy"]`) is checked too, with the plugin's
+`init_typed` and `init_forbid_extra` set: declare indexes of pydantic models `ClassVar` there
+([pydantic models](pydantic.md#differences-from-native-models)).
+
 ## Connect
 
 ```python
@@ -102,9 +106,10 @@ await ada.delete()
 `User.create(client, ...)` builds a `User` and writes it as a new item; type checkers check its
 arguments like the constructor's. `User.get(client, ...)` reads one item by key, and
 `User.query(client, ...)` the items of a partition, `User.scan(client)` every item of the
-model. An instance built already writes itself as a new item with `await user.create(client)`.
+model; `User.get_or_raise(client, ...)`, `User.exists(client, ...)` and
+`User.batch_get(client, keys)` read by key too. An instance built already writes itself as a new item with `await user.create(client)`.
 They all go through `client.model(User)`, the typed operations of a model on this client (a
-`dynamoxy.Repository[User]`), which also has `get_or_raise`, `count`, batches and more. An instance remembers the repository that
+`dynamoxy.Repository[User]`), which also has `count`, batch writes and more. An instance remembers the repository that
 read or wrote it, so with `users = client.model(User)`, `ada.save()` is `users.save(ada)` and
 `ada.increment(User.visits)` is `users.update(ada, User.visits.add(1))`. The repository does the
 same by key, without an instance: `await users.update(User.key("u1"), User.visits.add(1))`.

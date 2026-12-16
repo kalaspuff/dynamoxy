@@ -174,7 +174,7 @@ assert [reply.body for reply in replies] == ["Hello"]
   key condition says "does not begin with"). The items left out still consume read capacity, and
   `count()` of such a query transfers the keys of the items it reads. On an index that does not
   hold another model's type attribute, only `hydrate()` tells that model's entries apart.
-- Writes refuse a key that another model's sort key prefix claims, with `ValueError` before any
+- Writes refuse a key that another model's sort key prefix claims, with `ValidationError` before any
   request (`Reply.create(client, thread="t", sk="header", body="...")`): the item would be a
   `Header`, which reads of `Reply` leave out. A key holds no type attribute, so a write by key
   cannot tell an item that another model claims by its entity name or `FieldValue`: as for models
@@ -217,8 +217,41 @@ sort key condition per query:
 `orders.query(customer_id="c1").where(Order.sk.begins_with("ORDER#2026-05"))`. The entity type
 still keeps other models out (`Order.sk >= "ORDER#2026"` would reach the profile otherwise).
 
-Template values must not contain the separators you rely on: validate them (`pattern=`) when
-they come from users.
+### Separators in values
+
+The characters of a template's own text that are not letters or digits (`#` in
+`"ORDER#{order_id}"`) are its separators, and the text values of the fields it reads must not
+contain them: `order_id="5#LINE#1"` would render the sort key of another item (a line of order 5),
+and a write would replace it. Such a value raises `ValidationError` before any request, wherever
+the field's values are checked: the constructor (of native models; a pydantic model's is
+pydantic's, and the write refuses the value), every write, update actions and keys built from
+field values. Its `.errors` hold a `FieldError` for the field, and the message names the separator,
+not the value ([ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)). Numbers,
+datetimes, UUIDs and enum members are not checked; characters the template does not use (`@`,
+`-`, `/`) are values like any other.
+
+A layout whose values must hold a separator names their fields in a `dynamoxy.KeyTemplate`, and
+takes on telling the values apart (here the path is the last value of its key):
+
+```python
+class StoredFile(dynamoxy.Model, table="app", entity="StoredFile"):
+    pk: Attr[str] = partition_key(template="DRIVE#{drive_id}")
+    sk: Attr[str] = sort_key(template=dynamoxy.KeyTemplate("FILE#{path}", allow_separators=["path"]))
+    drive_id: Attr[str]
+    path: Attr[str]
+```
+
+Items stored before with such values (or by another writer) read as before: queries return them,
+and reads by their stored key find them. Writing the value again is refused, as a new one is.
+
+### Stored keys
+
+A key value given positionally, or by the key field's name, is the key as stored:
+`orders.get("CUSTOMER#c1", "ORDER#o1")`. It must have the template's form, its text in order
+with anything in place of each field, and a constant template must be given as itself: a field
+value where the stored key belongs, as in `orders.get("c1", "o1")`, raises `ValidationError`
+before any request, naming the fields to pass instead (`customer_id=...`). It would address an
+item that no write of the model stores.
 
 ## Generic indexes
 
@@ -239,7 +272,7 @@ Models that should not appear in an index simply have no such fields (sparse ind
 stays out of it too while a field the template uses is `None`, or a value its codec stores as
 no attribute (an empty set, or `""` with a codec that stores it as nothing): the derived
 attribute is then not stored at all, on writes and updates alike, and a query of the index with
-such a value raises `ValueError` before any request, since no item can have that key.
+such a value raises `ValidationError` before any request, since no item can have that key.
 
 An index with a `KEYS_ONLY` or `INCLUDE` projection of a model with an entity type also holds
 the type attribute when dynamoxy creates it, so that queries can filter on it (DynamoDB refuses

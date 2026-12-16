@@ -208,6 +208,14 @@ async def test_calls_without_a_client_fail_before_any_io(client: dynamoxy.Client
             await Player(player_id="p1", name="Ada").create()
         with pytest.raises(TypeError, match=r"Account\.get\(\) needs a client"):
             await Account.get("a1")
+        with pytest.raises(TypeError, match=r"^Player\.get_or_raise\(\) needs a client: .*" + hint):
+            await Player.get_or_raise("p1")
+        with pytest.raises(TypeError, match=r"^Player\.exists\(\) needs a client: .*" + hint):
+            await Player.exists("p1")
+        with pytest.raises(
+            TypeError, match=r"^Account\.batch_get\(\) needs a client: \(?.*`await Account\.batch_get\(client, \["
+        ):
+            await Account.batch_get(["a1"])
         with pytest.raises(TypeError, match=r"Player\.create\(\) takes a dynamoxy\.Client first, got str"):
             await Player.create("p1", name="Ada")  # type: ignore[call-overload]
         with pytest.raises(TypeError, match=r"Player\.query\(\) takes a dynamoxy\.Client first, got NoneType"):

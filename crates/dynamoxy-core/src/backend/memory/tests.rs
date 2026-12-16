@@ -1711,12 +1711,18 @@ async fn partiql_selects_of_an_index_refuse_attributes_it_does_not_hold() {
 #[tokio::test(start_paused = true)]
 async fn faults_inject_errors_unprocessed_batches_and_latency() {
     let backend = backend_with_table().await;
-    backend.inject_fault(Fault {
-        operation: Some("PutItem".into()),
-        table: None,
-        kind: FaultKind::Error { code: "ProvisionedThroughputExceededException".into(), message: "slow down".into() },
-        times: 1,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("PutItem".into()),
+            table: None,
+            kind: FaultKind::Error {
+                code: "ProvisionedThroughputExceededException".into(),
+                message: "slow down".into(),
+            },
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let error = backend
         .put_item(PutItemInput {
             table_name: "items".into(),
@@ -1728,12 +1734,15 @@ async fn faults_inject_errors_unprocessed_batches_and_latency() {
     assert!(error.is_retryable());
     put(&backend, item([("pk", s("a")), ("sk", n(1))])).await;
 
-    backend.inject_fault(Fault {
-        operation: Some("BatchWriteItem".into()),
-        table: None,
-        kind: FaultKind::Unprocessed,
-        times: 1,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("BatchWriteItem".into()),
+            table: None,
+            kind: FaultKind::Unprocessed,
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let input = BatchWriteItemInput {
         request_items: BTreeMap::from([(
             "items".into(),
@@ -1744,22 +1753,80 @@ async fn faults_inject_errors_unprocessed_batches_and_latency() {
     let output = backend.batch_write_item(input).await.unwrap();
     assert_eq!(output.unprocessed_items["items"].len(), 1);
 
-    backend.inject_fault(Fault {
-        operation: None,
-        table: Some("items".into()),
-        kind: FaultKind::Latency(Duration::from_secs(3)),
-        times: 1,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: None,
+            table: Some("items".into()),
+            kind: FaultKind::Latency(Duration::from_secs(3)),
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let started = tokio::time::Instant::now();
     backend.describe_table("items").await.unwrap();
     assert!(started.elapsed() >= Duration::from_secs(3));
 }
 
 #[tokio::test]
+async fn fault_handles_count_calls_and_faults_are_checked() {
+    let backend = backend_with_table().await;
+    let get =
+        || GetItemInput { table_name: "items".into(), key: item([("pk", s("a")), ("sk", n(1))]), ..Default::default() };
+    let throttling =
+        FaultKind::Error { code: "ProvisionedThroughputExceededException".into(), message: "slow down".into() };
+    // A misspelt operation and a count of 0 are refused, and nothing is stored.
+    let misspelt = Fault { operation: Some("GetItems".into()), ..Fault::new(throttling.clone()) };
+    let error = backend.inject_fault(misspelt).unwrap_err();
+    assert!(error.to_string().contains("unknown operation \"GetItems\""), "{error}");
+    let never = Fault { times: Some(0), ..Fault::new(throttling.clone()) };
+    assert!(backend.inject_fault(never).unwrap_err().to_string().contains("at least 1"));
+    assert!(backend.pending_faults().is_empty());
+
+    // `after` lets matching calls through, then `times` calls fail; other operations are not counted.
+    let fault = Fault { operation: Some("GetItem".into()), times: Some(2), after: 1, ..Fault::new(throttling.clone()) };
+    let handle = backend.inject_fault(fault).unwrap();
+    assert_eq!((handle.triggered(), handle.remaining(), handle.pending()), (0, Some(2), true));
+    put(&backend, item([("pk", s("a")), ("sk", n(1))])).await;
+    assert!(backend.get_item(get()).await.is_ok());
+    assert_eq!((handle.passed(), handle.triggered()), (1, 0));
+    assert!(backend.get_item(get()).await.is_err());
+    assert!(backend.get_item(get()).await.is_err());
+    assert!(backend.get_item(get()).await.is_ok());
+    assert_eq!((handle.triggered(), handle.remaining(), handle.pending()), (2, Some(0), false));
+    assert!(backend.pending_faults().is_empty());
+
+    // `times: None` affects every matching call until it is cancelled.
+    let handle = backend.inject_fault(Fault { times: None, ..Fault::new(throttling.clone()) }).unwrap();
+    for _ in 0..5 {
+        assert!(backend.get_item(get()).await.is_err());
+    }
+    assert_eq!((handle.triggered(), handle.remaining()), (5, None));
+    assert_eq!(backend.pending_faults().len(), 1);
+    assert!(backend.cancel_fault(&handle));
+    assert!(!backend.cancel_fault(&handle), "cancelled already");
+    assert_eq!((handle.pending(), handle.remaining()), (false, Some(0)));
+    assert!(backend.get_item(get()).await.is_ok());
+
+    // Clearing them leaves their handles not pending.
+    let first = backend.inject_fault(Fault::new(throttling.clone())).unwrap();
+    let second =
+        backend.inject_fault(Fault { table: Some("items".into()), ..Fault::new(FaultKind::Unprocessed) }).unwrap();
+    let pending = backend.pending_faults();
+    assert_eq!(
+        pending.iter().map(|handle| handle.fault().clone()).collect::<Vec<_>>(),
+        [first.fault().clone(), second.fault().clone()]
+    );
+    backend.clear_faults();
+    assert!(!first.pending() && !second.pending());
+    assert!(backend.get_item(get()).await.is_ok());
+}
+
+#[tokio::test]
 async fn faults_for_a_table_apply_to_calls_that_use_it_among_others() {
     let backend = backend_with_table().await;
     backend.create_table(table_input("other")).await.unwrap();
-    let fault = |kind: FaultKind| Fault { operation: None, table: Some("other".into()), kind, times: 1 };
+    let fault =
+        |kind: FaultKind| Fault { operation: None, table: Some("other".into()), kind, times: Some(1), after: 0 };
     let writes = || BatchWriteItemInput {
         request_items: BTreeMap::from([
             ("items".into(), vec![WriteRequest::Put(item([("pk", s("a")), ("sk", n(1))]))]),
@@ -1768,7 +1835,7 @@ async fn faults_for_a_table_apply_to_calls_that_use_it_among_others() {
         ..Default::default()
     };
     // Only the requests of the fault's table come back unprocessed; the others are written.
-    backend.inject_fault(fault(FaultKind::Unprocessed));
+    backend.inject_fault(fault(FaultKind::Unprocessed)).unwrap();
     let output = backend.batch_write_item(writes()).await.unwrap();
     assert_eq!(output.unprocessed_items.keys().collect::<Vec<_>>(), ["other"]);
     let scan = |table: &str| ScanInput { table_name: table.into(), ..Default::default() };
@@ -1776,7 +1843,7 @@ async fn faults_for_a_table_apply_to_calls_that_use_it_among_others() {
         (backend.scan(scan("items")).await.unwrap().count, backend.scan(scan("other")).await.unwrap().count),
         (1, 0)
     );
-    backend.inject_fault(fault(FaultKind::Unprocessed));
+    backend.inject_fault(fault(FaultKind::Unprocessed)).unwrap();
     let reads = BatchGetItemInput {
         request_items: BTreeMap::from([
             (
@@ -1796,9 +1863,9 @@ async fn faults_for_a_table_apply_to_calls_that_use_it_among_others() {
 
     // Errors fire for the second table of a batch, a transaction and a PartiQL statement.
     let throttle = || fault(FaultKind::Error { code: "ThrottlingException".into(), message: "slow down".into() });
-    backend.inject_fault(throttle());
+    backend.inject_fault(throttle()).unwrap();
     assert_eq!(code(&backend.batch_write_item(writes()).await.unwrap_err()), "ThrottlingException");
-    backend.inject_fault(throttle());
+    backend.inject_fault(throttle()).unwrap();
     let transaction = TransactWriteItemsInput {
         transact_items: ["items", "other"]
             .into_iter()
@@ -1810,10 +1877,10 @@ async fn faults_for_a_table_apply_to_calls_that_use_it_among_others() {
         ..Default::default()
     };
     assert_eq!(code(&backend.transact_write_items(transaction).await.unwrap_err()), "ThrottlingException");
-    backend.inject_fault(throttle());
+    backend.inject_fault(throttle()).unwrap();
     let select = ExecuteStatementInput { statement: "SELECT * FROM other".into(), ..Default::default() };
     assert_eq!(code(&backend.execute_statement(select.clone()).await.unwrap_err()), "ThrottlingException");
-    backend.inject_fault(throttle());
+    backend.inject_fault(throttle()).unwrap();
     let unrelated = ExecuteStatementInput { statement: "SELECT * FROM items".into(), ..Default::default() };
     backend.execute_statement(unrelated).await.unwrap();
     assert_eq!(code(&backend.execute_statement(select).await.unwrap_err()), "ThrottlingException", "still pending");
@@ -2043,6 +2110,189 @@ async fn queries_and_scans_match_a_reference_model() {
             }
         }
         assert_eq!(found.iter().collect::<Vec<_>>(), expected, "scan round {round}: {input:?}");
+    }
+
+    // PartiQL SELECTs without ORDER BY read in key order (partitions by hash): those that name
+    // partition key values read only their partitions, and pages continue after their NextToken.
+    for round in 0..120 {
+        let index = [None, Some("by_group"), Some("by_score")][round % 3];
+        let partition_name = if index == Some("by_group") { "group" } else { "pk" };
+        let choices: &[&str] =
+            if partition_name == "group" { &["g1", "g2", "g3"] } else { &["a", "b", "c", "d", "e", "f"] };
+        let named: Vec<&str> = (0..rng.usize(0..4)).map(|_| choices[rng.usize(0..choices.len())]).collect();
+        let limit = if rng.bool() { None } else { Some(rng.u32(1..40)) };
+        let mut expected: Vec<(StoredKey, StoredKey, &Item)> = items
+            .iter()
+            .filter_map(|item| {
+                let index_key = match index {
+                    None => table_key(item),
+                    Some("by_group") => StoredKey::new(item.get("group")?.clone(), Some(item.get("rank")?.clone())),
+                    Some(_) => StoredKey::new(item["pk"].clone(), Some(item.get("score")?.clone())),
+                };
+                Some((index_key, table_key(item), item))
+            })
+            .filter(|(_, _, item)| named.is_empty() || named.iter().any(|value| item[partition_name] == s(value)))
+            .collect();
+        expected.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+        let expected: Vec<&Item> = expected.into_iter().map(|(_, _, item)| item).collect();
+        let target = match index {
+            None => "diff".to_owned(),
+            Some(index) => format!("diff.\"{index}\""),
+        };
+        let statement = match named.as_slice() {
+            [] => format!("SELECT * FROM {target}"),
+            [value] => format!("SELECT * FROM {target} WHERE {partition_name} = '{value}'"),
+            values => format!(
+                "SELECT * FROM {target} WHERE {partition_name} IN [{}]",
+                values.iter().map(|value| format!("'{value}'")).collect::<Vec<_>>().join(", ")
+            ),
+        };
+        let mut input = ExecuteStatementInput { statement: statement.clone(), limit, ..Default::default() };
+        let mut found = Vec::new();
+        loop {
+            let page = backend.execute_statement(input.clone()).await.unwrap();
+            found.extend(page.items);
+            match page.next_token {
+                Some(token) => input.next_token = Some(token),
+                None => break,
+            }
+        }
+        assert_eq!(found.iter().collect::<Vec<_>>(), expected, "PartiQL round {round}: {statement} {limit:?}");
+    }
+}
+
+#[tokio::test]
+async fn sizes_follow_every_write() {
+    // DescribeTable's sizes are kept as items change rather than summed on each call: they must
+    // equal the sums over the items and index entries, after puts, updates that move or drop
+    // index keys, deletes, a global index backfilled with items it cannot hold, and clear().
+    let backend = backend_with_table().await;
+    let check = |backend: &MemoryBackend, round: usize| {
+        let state = backend.state.lock();
+        let table = &state.tables["items"];
+        let description = table.describe(TableStatus::Active);
+        let size: usize = table.items.values().map(crate::value::item_size).sum();
+        assert_eq!(description.table_size_bytes, size as i64, "round {round}");
+        for index in description.global_secondary_indexes.iter().chain(&description.local_secondary_indexes) {
+            let stored = table.index(&index.index_name).unwrap();
+            let size: usize = stored
+                .entries
+                .iter()
+                .map(|(_, key)| crate::value::item_size(&stored.projected(&table.items[key], &table.key)))
+                .sum();
+            assert_eq!(index.index_size_bytes, size as i64, "round {round}: {}", index.index_name);
+            assert_eq!(index.item_count, stored.entries.len() as i64, "round {round}: {}", index.index_name);
+        }
+    };
+    let mut rng = fastrand::Rng::with_seed(11);
+    for round in 0..400 {
+        let pk = s(["a", "b", "c"][rng.usize(0..3)]);
+        let sk = n(rng.i64(0..20));
+        let mut entry = item([("pk", pk.clone()), ("sk", sk.clone())]);
+        if rng.bool() {
+            entry.insert("status".into(), s(["open", "done"][rng.usize(0..2)]));
+        }
+        if rng.bool() {
+            entry.insert("rank".into(), n(rng.i64(0..5)));
+        }
+        if rng.bool() {
+            entry.insert("name".into(), s(&"x".repeat(rng.usize(1..50))));
+        }
+        if rng.bool() {
+            entry.insert("other".into(), s(&"y".repeat(rng.usize(1..50))));
+        }
+        let key = item([("pk", pk), ("sk", sk)]);
+        match rng.u8(0..4) {
+            0 => {
+                backend
+                    .delete_item(DeleteItemInput { table_name: "items".into(), key, ..Default::default() })
+                    .await
+                    .unwrap();
+            }
+            1 => {
+                backend
+                    .update_item(UpdateItemInput {
+                        table_name: "items".into(),
+                        key,
+                        update_expression: Some("SET #name = :name REMOVE #status".into()),
+                        expression_attribute_names: names(&[("#name", "name"), ("#status", "status")]),
+                        expression_attribute_values: values(&[(":name", s(&"z".repeat(rng.usize(1..30))))]),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+            _ => put(&backend, entry).await,
+        }
+        check(&backend, round);
+    }
+    // A global index added later is backfilled, without the items whose key attribute has
+    // another type.
+    put(&backend, item([("pk", s("a")), ("sk", n(100)), ("level", s("not a number"))])).await;
+    put(&backend, item([("pk", s("a")), ("sk", n(101)), ("level", n(3))])).await;
+    backend
+        .update_table(UpdateTableInput {
+            table_name: "items".into(),
+            attribute_definitions: vec![definition("level", ScalarType::N)],
+            global_secondary_index_updates: vec![GlobalSecondaryIndexUpdate::Create(GlobalSecondaryIndex {
+                index_name: "by_level".into(),
+                key_schema: keys("level", None),
+                projection: Projection { projection_type: ProjectionType::KeysOnly, non_key_attributes: vec![] },
+                provisioned_throughput: None,
+                on_demand_throughput: None,
+            })],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    check(&backend, 1000);
+    // Writes of the item the backfill left out do not take its entry's size off.
+    put(&backend, item([("pk", s("a")), ("sk", n(100)), ("level", n(4))])).await;
+    check(&backend, 1001);
+    backend
+        .delete_item(DeleteItemInput {
+            table_name: "items".into(),
+            key: item([("pk", s("a")), ("sk", n(100))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    check(&backend, 1002);
+    backend.clear();
+    check(&backend, 1003);
+    let description = wait_until_active(&backend, "items").await;
+    assert_eq!(description.table_size_bytes, 0);
+}
+
+#[test]
+fn segments_are_ranges_of_hashes() {
+    use super::table::StoredKey;
+    let key = |hash: u64| StoredKey { hash, ..StoredKey::min() };
+    for total in [1u32, 2, 3, 7, 16, 1000, 999_983, 1_000_000] {
+        let mut previous_end = Some(0);
+        for segment in [0, 1, total / 2, total.saturating_sub(2), total - 1] {
+            if segment >= total {
+                continue;
+            }
+            let (first, end) = StoredKey::segment_hashes(segment, total);
+            assert_eq!(key(first).segment(total), segment, "{segment}/{total}");
+            if first > 0 {
+                assert_eq!(key(first - 1).segment(total), segment - 1, "{segment}/{total}");
+            }
+            match end {
+                Some(end) => {
+                    assert_eq!(key(end - 1).segment(total), segment, "{segment}/{total}");
+                    assert_eq!(key(end).segment(total), segment + 1, "{segment}/{total}");
+                }
+                None => assert_eq!(segment, total - 1, "{segment}/{total}"),
+            }
+            if segment == 0 {
+                assert_eq!(first, 0);
+            }
+            previous_end = end;
+        }
+        assert_eq!(previous_end, None, "the last segment runs to the end: {total}");
+        assert_eq!(key(u64::MAX).segment(total), total - 1);
     }
 }
 
@@ -3060,7 +3310,9 @@ async fn clear_empties_the_tables_and_keeps_their_definitions() {
         .await
         .unwrap();
     backend.create_backup("items", "before").await.unwrap();
-    backend.inject_fault(Fault { operation: None, table: None, kind: FaultKind::Unprocessed, times: 5 });
+    backend
+        .inject_fault(Fault { operation: None, table: None, kind: FaultKind::Unprocessed, times: Some(5), after: 0 })
+        .unwrap();
     backend.clear();
     let description = backend.describe_table("items").await.unwrap();
     assert_eq!(description.table_status, TableStatus::Active);

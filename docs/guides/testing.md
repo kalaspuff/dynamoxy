@@ -146,9 +146,9 @@ tables that exist. `testing.memory_client(tables=(User, Order))` creates its cli
 same way. So a plain fixture, a cached factory or a FastAPI dependency can build an in-memory
 datastore without an event loop of its own.
 
-`store.clear()` deletes every item of every table, and every backup, idempotency token and
-pending fault, and keeps the tables with their indexes and settings; `store.reset()` deletes the
-tables too. A test suite can create the tables once and empty them for each test:
+`store.clear()` (or `testing.clear(client_or_store)`) deletes every item of every table, and
+every backup, idempotency token and pending fault, and keeps the tables with their indexes and
+settings; `store.reset()` (`testing.reset(...)`) deletes the tables too. A test suite can create the tables once and empty them for each test:
 
 <!-- example: new-namespace: another version of the client fixture -->
 
@@ -235,26 +235,64 @@ as a dropped connection does: use it to test how your code handles
 `refuse_connection=True` fails the call before anything is sent, as a refused connection does:
 nothing is applied, and every write, increments too, is sent again.
 
+`inject_fault()` returns the fault: `triggered` counts the calls it affected, `remaining` the
+calls it will still affect, `pending` tells whether it still waits for calls, and `fault.cancel()`
+removes it. `testing.pending_faults(client)` lists the faults no call has used up yet, so a test
+can check that the failure it set up happened, and that nothing is left over to fire in a later
+test that shares the store; `testing.clear_faults(client)` drops them. `table=` takes a model
+class too (its table's physical name in the client):
+
+```python
+testing.clear_faults(client)  # the faults above, which no call met
+fault = testing.inject_fault(client, table=User, error="throttling", times=2)
+await client.model(User).put(User(user_id="u1", email="u1@example.com", name="Ada"))  # retried twice
+assert fault.triggered == 2 and not fault.pending
+assert testing.pending_faults(client) == []
+```
+
+`times=None` affects every matching call until the fault is cancelled or cleared (an outage), and
+`after=2` lets two matching calls through before the fault starts (a failure in the middle of a
+sequence of writes). The arguments are checked before anything is stored: a misspelt operation
+(`"PutItems"`) or error shortcut, `times=0` or a table name that lacks the client's
+`table_prefix` raises `ValueError` with what to write instead, rather than a fault that never
+fires. The table need not exist yet; `dynamoxy operations` lists the operation names.
+
 Faults belong to the store: every client that shares it (`memory_client(store=client.store)`)
 meets them, so a second client to check the results with does too, until the faults are used up
-or `client.store.clear_faults()` drops them. Faults are used in the order they were injected: a
-lost response followed by throttling of every retry leaves the outcome of a transaction, a
-delete or a dict-level write unknown (`WriteOutcomeUnknownError`), as when DynamoDB stays
-unreachable after a dropped connection:
+or `testing.clear_faults(client)` drops them. Faults are used in the order they were injected: a
+lost response followed by throttling of every retry leaves the outcome of a delete (of a model
+without `unique` fields), a transaction of deletes or a dict-level write unknown
+(`WriteOutcomeUnknownError`), as when DynamoDB stays unreachable after a dropped connection:
 
 ```python
 testing.inject_fault(client, operation="DeleteItem", lose_response=True)  # applied, response lost
 testing.inject_fault(client, operation="DeleteItem", error="throttling", times=3)  # the retries
 ```
 
-Model `create()`, `save()` and `update()` (and `increment()`) store a write id, so the same faults
-(on `PutItem` or `UpdateItem`) make them find their earlier attempt applied and succeed, which
-tests that path instead. A model write that writes guard items (a `create()`, `put()`,
-`save()` or `update()` that sets, changes or removes a `unique`
-field's value: a new item's `None` writes no guard) is a
-transaction
-(`TransactWriteItems`) and raises `WriteOutcomeUnknownError` like any transaction, and so do
-models declared with `write_ids=False`.
+Model `create()`, `put()`, `save()` and `update()` (and `increment()`) store a write id, so the
+same faults make them find their earlier attempt applied and succeed, which tests that path
+instead: on `PutItem` or `UpdateItem`, or on `TransactWriteItems` for a write that writes guard
+items (one that sets, changes or removes a `unique` field's value) and for a delete of a model
+with `unique` fields. A `client.transaction()` that puts or updates a model item settles too.
+Models declared with `write_ids=False`, deletes of other models, and deletes or transactions
+that check a version or a condition raise `WriteOutcomeUnknownError`:
+
+<!-- example: setup
+no_backoff = dynamoxy.RetryPolicy(throttle_base_delay=0, throttle_max_delay=0)
+client = testing.memory_client(tables=(User,), retry=no_backoff)  # without the faults above
+users = client.model(User)
+-->
+
+```python
+testing.inject_fault(client, operation="TransactWriteItems", lose_response=True)
+testing.inject_fault(client, operation="TransactWriteItems", error="throttling", times=3)
+user = await users.create(User(user_id="u9", email="u9@example.com", name="Una"))  # settled: it succeeds
+```
+
+<!-- example: setup
+assert user.is_loaded
+assert await users.get("u9", consistent=True) is not None
+-->
 
 Concurrent calls (`asyncio.gather(...)`) interleave on the memory backend as they do on
 DynamoDB, so races between requests can be tested; `latency=` widens their window.

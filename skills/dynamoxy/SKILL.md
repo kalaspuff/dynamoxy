@@ -5,75 +5,59 @@ description: Build DynamoDB data access in Python with dynamoxy (typed async ORM
 
 # Using dynamoxy
 
-Before writing code, read the full usage guide that ships with the installed version:
+Before writing code, read the full usage guide that ships with the installed version; it is
+authoritative, and this checklist only points into it (sections in parentheses):
 
 ```bash
 uv run dynamoxy guide        # or: python -m dynamoxy guide
 ```
 
-It is authoritative for the installed version; this skill only summarizes it.
+## Checklist
 
-## Non-negotiables
-
-1. One `dynamoxy.Client` per process, created after `fork()`, shared, and closed at shutdown
-   (`async with client:`). Tests use `dynamoxy.testing.memory_client()`. Environments sharing
-   an AWS account use `Client(table_prefix="dev-")` (`users` → `dev-users`), not per-environment
-   table names in models.
-2. Models subclass `dynamoxy.Model` (or `dynamoxy.PydanticModel`) with `table="..."`; fields are
-   `Attr[T]` with `field()`, `partition_key()`, `sort_key()`; automatic fields use `created_at()`,
-   `updated_at()`, `version()`; the Time to Live attribute is a field set with `ttl()`
-   (`Attr[datetime | None] = ttl(default=None)` when items may never expire).
-3. All access goes through the model's classmethods (`Model.create(client, ...)`,
-   `Model.get(client, ...)`, `Model.query(client, ...)`, `Model.scan(client)`), the client's typed model operations
-   (`client.model(Model)`, a `Repository[Model]`) or a `Repository[Model]` subclass with domain
-   methods. No raw DynamoDB calls in services. Instances a repository read or wrote write
-   themselves through it: `await item.save()`, `await item.delete()`,
-   `await item.increment(Model.counter)`, `await item.add(Model.tags, "x")`,
-   `await item.update(*actions)`, `await item.refresh()`. The client of model calls is
-   optional: with one client per process, `dynamoxy.set_default_client(client)` where it is
-   created (a web framework's lifespan; clear it with `None` before closing the client), and
-   `with dynamoxy.use(client):` per test; then `await Model.get("k")`. A client passed
-   explicitly always wins; code with several clients passes them.
-4. Pick the write that states the intent: `create` (new only; `await Model.create(client,
-   field=...)` builds and writes in one call, `await item.create(client)` writes an instance), `save` (optimistic locking), `update` with atomic
-   actions (`Model.counter.add(1)`), `put` (overwrite), `delete`.
-5. Lifecycle hooks are decorated model methods: `@dynamoxy.before_save`/`after_save`,
-   `before_update`/`after_update` (also for `add`/`increment`/`decrement`),
-   `before_delete`/`after_delete`, `after_load`; writes by key run none.
-6. Every query needs a partition key value; add a `GlobalIndex` per access pattern. No `scan()` on
-   request paths. Paginate with `page()` / `cursor` / `after(cursor)`; never trust cursors for
-   authorization, and give a web API's client a `cursor_secret` so its cursors are sealed. Reads are eventually consistent: pass `consistent=True` (`get`, `query`,
-   `scan`; not on a `GlobalIndex`) to read your own writes. Reads of a `KEYS_ONLY`/`INCLUDE`
-   global index need `.hydrate()` (full items) or `.project(...)` (dicts of what it holds), and
-   query filters may only name what an index holds. `where()` takes one sort key condition (use
-   `between()` for ranges).
-7. Use `field(unique=True)` for unique values, `version()` for concurrent edits, conditions for
-   business rules, and `client.transaction()` for multi-item changes. After adding
-   `unique=True` to a field with stored items, run `repo.verify_unique()`, resolve its
-   `duplicates`, then `repo.repair_unique()` (old items have no guards). Keys and
-   `immutable=True` fields of loaded instances cannot change: write a copy as a new item.
-   `Model.field.set(None)` removes an attribute. `None` and empty sets are stored as no
-   attribute, which reads back as `None` or an empty set whatever the field's default (a
-   `set[X] | None` field reads an empty set back as `None`).
-8. Catch specific errors: `ItemNotFoundError`, `ItemAlreadyExistsError`, `UniqueConstraintError`,
-   `VersionConflictError`, `ConditionalCheckFailedError`, `TransactionCanceledError`
-   (`.cancellation_reasons`), `ValidationError` (`.errors`), and `WriteOutcomeUnknownError` for
-   a write that may have been applied (never repeat an increment blindly after it). Catch
-   `ItemAlreadyExistsError`, `UniqueConstraintError` and `VersionConflictError` before
-   `ConditionalCheckFailedError`, whose subclasses they are.
-9. Never log item contents; use `dynamoxy.collect()` and events for observability. Error
-   messages leave out keys and values (they are in `error.key`, `error.value`,
-   `FieldError.value`), so logging `str(error)` is safe.
-10. DynamoDB Streams handlers (Lambda) read records with
-    `dynamoxy.streams.changes(event, Model, ..., client=client)`, never by decoding images by
-    hand (guard items and other entities come through the stream too), and report
-    `StreamRecordError.sequence_number` (or the sequence number of the change whose processing
-    failed) in `batchItemFailures`. Records come at least once: write a counter in a transaction
-    with a marker whose condition refuses the second delivery.
-11. Keep the application type-checked: pyright (Pylance), mypy, pyrefly and ty (from 1.4) all
-    infer dynamoxy's types and refuse wrong fields, values and conditions. ty ignores
-    `# type: ignore[code]` with other checkers' codes; silence it with `# ty: ignore[<rule>]`.
-    Leave pydantic's mypy plugin off for modules with dynamoxy models.
+1. **One client per process** (1, 17): one `dynamoxy.Client`, created after `fork()`, shared,
+   closed at shutdown (`async with client:`). Environments sharing an account use
+   `Client(table_prefix="dev-")`, not environment names in models.
+2. **Models** (3): subclass `dynamoxy.Model` (or `dynamoxy.PydanticModel`) with `table="..."`;
+   fields are `Attr[T]` with `field()`, `partition_key()`, `sort_key()`, automatic fields
+   `created_at()`, `updated_at()`, `version()`, and a `ttl()` field for Time to Live. Field names
+   cannot be model API names (`get`, `exists`, `query`, ...): use `attribute_name=`.
+3. **Access through the client** (4, 12): the model's classmethods (`User.create(client, ...)`,
+   `get`, `get_or_raise`, `exists`, `batch_get`, `query`, `scan`), `client.model(User)` (a
+   `Repository[User]`) or a `Repository` subclass with domain methods; no raw DynamoDB calls in
+   services. Loaded instances write themselves (`await user.save()`, `.update(...)`,
+   `.increment(...)`, `.delete()`). The client argument is optional with
+   `dynamoxy.set_default_client(client)` in a web app's lifespan, or `with dynamoxy.use(client):`
+   per test.
+4. **The write that states the intent** (5): `create` (new only), `save` (version-checked),
+   `update` with atomic actions (`User.visits.add(1)`), `put` (overwrite), `delete`.
+5. **Keys** (3, 4): every query needs a partition key value; add a `GlobalIndex` per access
+   pattern, never `scan()` on request paths. Pass the fields of key templates
+   (`orders.get(customer_id="c1", order_id="o1")`); their text values must not contain the
+   template's separators (`#`). Refused key values raise `ValidationError` before any request.
+6. **Queries** (4): `where()` takes one sort key condition, other attributes go in `filter()`;
+   mistakes DynamoDB would refuse raise `ValidationError` before the request. `KEYS_ONLY`/`INCLUDE`
+   global indexes need `.hydrate()` or `.project(...)`. `consistent=True` to read your own
+   writes (not on a global index). Paginate with `page()`/`cursor`/`after(cursor)`.
+7. **Invariants** (6-8): `field(unique=True)`, `version()` for concurrent edits, `condition=` for
+   business rules, `client.transaction()` for multi-item changes. After making a field with stored
+   items unique, run `verify_unique()` and `repair_unique()`.
+8. **Errors** (13, 14): catch `ItemAlreadyExistsError`, `UniqueConstraintError` and
+   `VersionConflictError` before `ConditionalCheckFailedError`; `ItemNotFoundError`,
+   `ValidationError` (`.errors`), `TransactionCanceledError` (`.cancellation_reasons`). Retries
+   are built in (bound a call with `RetryPolicy(total_timeout=...)`, not `asyncio.timeout()`);
+   `WriteOutcomeUnknownError` means a write may have been applied: read the item before
+   repeating it.
+9. **Untrusted input** (1, docs/guides/security.md): access from the session, never from a key or
+   cursor; `Client(cursor_secret=...)` seals a web API's cursors; allowlist attribute names; never
+   format request data into `dynamoxy.condition()` or PartiQL text. Never log item contents.
+10. **Streams** (11): read DynamoDB Streams records with
+    `dynamoxy.streams.changes(event, Model, client=client)`, never by decoding images by hand,
+    and make effects idempotent (records come at least once).
+11. **Tests** (16): `dynamoxy.testing.memory_client()`, the in-memory DynamoDB;
+    `dynamoxy.testing.inject_fault()` for throttling, server errors, latency and lost responses.
+12. **Types** (3): pyright, mypy, pyrefly and ty all check dynamoxy code; with pydantic's mypy
+    plugin, declare pydantic models' indexes `ClassVar[dynamoxy.GlobalIndex]` and set
+    `init_typed` and `init_forbid_extra`.
 
 ## Skeleton
 

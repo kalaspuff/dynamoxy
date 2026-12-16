@@ -85,6 +85,21 @@ def test_retry_policies_validate_counts_and_convert_durations() -> None:
         dynamoxy.RetryPolicy(base_delay=timedelta(seconds=10), max_delay=timedelta(seconds=1))
 
 
+def test_connection_options_reach_the_core() -> None:
+    core = dynamoxy.Client(region="eu-west-1").to_core()
+    assert (core["max_connections"], core["connection_idle_timeout"]) == (128, 30.0)
+    core = dynamoxy.Client(
+        region="eu-west-1", max_connections=None, connection_idle_timeout=timedelta(minutes=1)
+    ).to_core()
+    assert (core["max_connections"], core["connection_idle_timeout"]) == (None, 60.0)
+    with pytest.raises(ValueError, match=r"max_connections must be at least 1 \(None removes the limit\)"):
+        dynamoxy.Client(max_connections=0)
+    with pytest.raises(TypeError, match="max_connections must be an int"):
+        dynamoxy.Client(max_connections=1.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="connection_idle_timeout must be a positive"):
+        dynamoxy.Client(connection_idle_timeout=0)
+
+
 async def test_huge_durations_mean_no_limit() -> None:
     # Durations past what the core's clock can add (about 1.8e19 seconds) panicked in the core.
     retry = dynamoxy.RetryPolicy(max_attempts=2, base_delay=1e300, max_delay=1e300)
@@ -248,7 +263,9 @@ async def test_middleware_added_during_a_call_applies_to_later_calls() -> None:
 
 async def test_every_event_of_a_call_reaches_hooks_before_it_returns() -> None:
     # Without `async with`, no task delivers events while calls run: only the call itself does.
-    retry = dynamoxy.RetryPolicy(max_attempts=700, base_delay=0, max_delay=0)
+    retry = dynamoxy.RetryPolicy(
+        max_attempts=700, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0, budget=None
+    )
     client = testing.memory_client(retry=retry, event_buffer=4096)
     try:
         await client.create_tables(Event)
@@ -408,7 +425,7 @@ async def test_partiql_writes_count_as_writes() -> None:
 
 
 async def test_retries_count_the_attempts_beyond_the_first_of_each_request() -> None:
-    retry = dynamoxy.RetryPolicy(max_attempts=5, base_delay=0, max_delay=0)
+    retry = dynamoxy.RetryPolicy(max_attempts=5, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0)
     async with testing.memory_client(retry=retry, batch_max_rounds=1) as client:
         await client.create_tables(Event)
         events = client.model(Event)
@@ -439,7 +456,7 @@ async def test_batches_that_leave_items_unprocessed_are_recorded_as_failures() -
         (record,) = collected.records
         assert (record.error, record.items, record.requests, collected.errors) == ("UnprocessedItemsError", 0, 2, 1)
         assert [event.fields["operation"] for event in failures] == ["BatchWriteItem"]
-        client.store.clear_faults()  # type: ignore[union-attr]
+        testing.clear_faults(client)
         testing.inject_fault(client, operation="BatchGetItem", unprocessed=True, times=100)
         with dynamoxy.collect() as reads, pytest.raises(dynamoxy.UnprocessedItemsError):
             await client.model(Event).batch_get([("s", 1)])

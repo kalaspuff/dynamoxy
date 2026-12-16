@@ -27,6 +27,7 @@ mod transact;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -135,6 +136,17 @@ pub enum FaultKind {
         /// Message.
         message: String,
     },
+    /// Fail with a throttling error (`code`, e.g. `ThrottlingException`) whose `ThrottlingReasons`
+    /// are `reasons` (`TableWriteKeyRangeThroughputExceeded`, ...), each naming the fault's
+    /// table (its ARN) when it has one.
+    Throttled {
+        /// Error code.
+        code: String,
+        /// Message.
+        message: String,
+        /// Throttling reasons.
+        reasons: Vec<String>,
+    },
     /// `BatchGetItem` / `BatchWriteItem` return requests unprocessed, and do not write them: those of
     /// the fault's table when it has one (the others are processed), else every request.
     Unprocessed,
@@ -182,8 +194,100 @@ pub struct Fault {
     pub table: Option<String>,
     /// What happens.
     pub kind: FaultKind,
-    /// How many matching calls are affected.
-    pub times: u32,
+    /// How many matching calls are affected (at least 1); `None`: every one until the fault is
+    /// cancelled or cleared.
+    pub times: Option<u32>,
+    /// How many matching calls it lets through before it affects one.
+    pub after: u32,
+}
+
+impl Fault {
+    /// A fault of this kind for the next matching call of any operation on any table.
+    pub fn new(kind: FaultKind) -> Self {
+        Self { operation: None, table: None, kind, times: Some(1), after: 0 }
+    }
+
+    /// Checks what the fault names: an operation of the [`Backend`] trait (as the metrics name
+    /// them), a count of at least 1.
+    fn check(&self) -> Result<()> {
+        if let Some(operation) = &self.operation
+            && !crate::metrics::Operation::ALL.iter().any(|known| known.as_str() == operation)
+        {
+            return Err(Error::Validation(format!(
+                "inject_fault: unknown operation {operation:?}: use a DynamoDB operation name such as \"PutItem\" \
+                 (`dynamoxy operations` lists them)"
+            )));
+        }
+        if self.times == Some(0) {
+            return Err(Error::Validation(
+                "inject_fault: times must be at least 1 (or None for every matching call until cleared)".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// How far an injected fault got, shared by the backend and the handles of the fault.
+#[derive(Debug, Default)]
+pub struct FaultProgress {
+    triggered: AtomicU32,
+    passed: AtomicU32,
+    pending: AtomicBool,
+}
+
+/// A handle of an injected fault: how many calls it affected, and whether it is still pending.
+#[derive(Clone, Debug)]
+pub struct FaultHandle {
+    fault: Fault,
+    progress: Arc<FaultProgress>,
+}
+
+impl FaultHandle {
+    /// Whether `other` is a handle of the same injected fault.
+    pub fn same_fault(&self, other: &FaultHandle) -> bool {
+        Arc::ptr_eq(&self.progress, &other.progress)
+    }
+
+    /// A number that identifies the injected fault among the pending ones (for hashing).
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.progress) as usize
+    }
+
+    /// The fault.
+    pub fn fault(&self) -> &Fault {
+        &self.fault
+    }
+
+    /// Calls the fault affected so far.
+    pub fn triggered(&self) -> u32 {
+        self.progress.triggered.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Matching calls the fault let through (its `after`) so far.
+    pub fn passed(&self) -> u32 {
+        self.progress.passed.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Whether the fault is waiting for calls: not used up, cancelled or cleared.
+    pub fn pending(&self) -> bool {
+        self.progress.pending.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Calls it will still affect (`None`: every matching call until it is cancelled or cleared);
+    /// 0 once it is no longer pending.
+    pub fn remaining(&self) -> Option<u32> {
+        if !self.pending() {
+            return Some(0);
+        }
+        self.fault.times.map(|times| times.saturating_sub(self.triggered()))
+    }
+}
+
+/// A fault waiting for calls.
+#[derive(Debug)]
+struct PendingFault {
+    fault: Fault,
+    progress: Arc<FaultProgress>,
 }
 
 /// Everything the backend stores.
@@ -192,12 +296,19 @@ pub(crate) struct State {
     tables: BTreeMap<String, Table>,
     backups: BTreeMap<String, Backup>,
     tokens: Tokens,
-    faults: Vec<Fault>,
+    faults: Vec<PendingFault>,
     region: String,
     account_id: String,
 }
 
 impl State {
+    /// Removes every pending fault (their handles report them no longer pending).
+    fn clear_faults(&mut self) {
+        for pending in self.faults.drain(..) {
+            pending.progress.pending.store(false, AtomicOrdering::Relaxed);
+        }
+    }
+
     /// The table for a data-plane operation.
     fn table(&self, name: &str) -> Result<&Table> {
         self.tables.get(name).ok_or_else(|| ServiceError::resource_not_found("Requested resource not found").into())
@@ -231,14 +342,40 @@ impl MemoryBackend {
         }
     }
 
-    /// Adds a fault; it affects the next `fault.times` matching calls.
-    pub fn inject_fault(&self, fault: Fault) {
-        self.state.lock().faults.push(fault);
+    /// Adds a fault: after letting `fault.after` matching calls through, it affects the next
+    /// `fault.times` ones (every one with `None`). Refuses an operation the backend does not
+    /// have and a count of 0, so that a fault never waits for a call that cannot come.
+    pub fn inject_fault(&self, fault: Fault) -> Result<FaultHandle> {
+        fault.check()?;
+        let progress = Arc::new(FaultProgress { pending: AtomicBool::new(true), ..FaultProgress::default() });
+        self.state.lock().faults.push(PendingFault { fault: fault.clone(), progress: Arc::clone(&progress) });
+        Ok(FaultHandle { fault, progress })
+    }
+
+    /// The faults waiting for calls, in the order they were injected (the order they match in).
+    pub fn pending_faults(&self) -> Vec<FaultHandle> {
+        self.state
+            .lock()
+            .faults
+            .iter()
+            .map(|pending| FaultHandle { fault: pending.fault.clone(), progress: Arc::clone(&pending.progress) })
+            .collect()
+    }
+
+    /// Removes the fault of `handle` if it is pending. Returns whether it was.
+    pub fn cancel_fault(&self, handle: &FaultHandle) -> bool {
+        let mut state = self.state.lock();
+        let Some(position) = state.faults.iter().position(|pending| Arc::ptr_eq(&pending.progress, &handle.progress))
+        else {
+            return false;
+        };
+        state.faults.remove(position).progress.pending.store(false, AtomicOrdering::Relaxed);
+        true
     }
 
     /// Removes every pending fault.
     pub fn clear_faults(&self) {
-        self.state.lock().faults.clear();
+        self.state.lock().clear_faults();
     }
 
     /// Deletes items whose TTL attribute (a number of seconds since the Unix epoch) is at or
@@ -280,17 +417,14 @@ impl MemoryBackend {
     pub fn clear(&self) {
         let mut state = self.state.lock();
         for table in state.tables.values_mut() {
-            table.items.clear();
+            table.clear_items();
             if let Some(pitr) = &mut table.pitr {
                 pitr.forget();
-            }
-            for index in &mut table.indexes {
-                index.entries.clear();
             }
         }
         state.backups.clear();
         state.tokens.clear();
-        state.faults.clear();
+        state.clear_faults();
     }
 
     /// Creates a table at once: `ACTIVE` with its indexes, and with Time to Live enabled on
@@ -325,7 +459,7 @@ impl MemoryBackend {
         state.tables.clear();
         state.backups.clear();
         state.tokens.clear();
-        state.faults.clear();
+        state.clear_faults();
     }
 
     /// Applies a matching fault: fails or sleeps now, or returns what to do once the operation ran.
@@ -333,23 +467,42 @@ impl MemoryBackend {
     async fn fault(&self, operation: &'static str, tables: &[&str]) -> Result<Triggered> {
         let triggered = {
             let mut state = self.state.lock();
-            let position = state.faults.iter().position(|fault| {
-                fault.times > 0
-                    && fault.operation.as_deref().is_none_or(|name| name == operation)
-                    && fault.table.as_deref().is_none_or(|name| tables.contains(&name))
+            // The first matching fault that has let its `after` calls through affects the call;
+            // the matching faults before it count the call as one they let through.
+            let position = state.faults.iter().position(|pending| {
+                let fault = &pending.fault;
+                let matches = fault.operation.as_deref().is_none_or(|name| name == operation)
+                    && fault.table.as_deref().is_none_or(|name| tables.contains(&name));
+                if !matches {
+                    return false;
+                }
+                if pending.progress.passed.load(AtomicOrdering::Relaxed) < fault.after {
+                    pending.progress.passed.fetch_add(1, AtomicOrdering::Relaxed);
+                    return false;
+                }
+                true
             });
             position.map(|position| {
-                let fault = &mut state.faults[position];
-                fault.times -= 1;
-                let triggered = (fault.kind.clone(), fault.table.clone());
-                if fault.times == 0 {
-                    state.faults.remove(position);
+                let pending = &state.faults[position];
+                let triggered = pending.progress.triggered.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                let fired = (pending.fault.kind.clone(), pending.fault.table.clone());
+                if pending.fault.times.is_some_and(|times| triggered >= times) {
+                    state.faults.remove(position).progress.pending.store(false, AtomicOrdering::Relaxed);
                 }
-                triggered
+                let arn = fired.1.as_ref().and_then(|name| state.tables.get(name)).map(|table| table.arn.clone());
+                (fired, arn)
             })
         };
-        let Some((kind, table)) = triggered else { return Ok(Triggered::default()) };
+        let Some(((kind, table), arn)) = triggered else { return Ok(Triggered::default()) };
         match kind {
+            FaultKind::Throttled { code, message, reasons } => {
+                let mut error = ServiceError::new(code, message).with_operation(operation);
+                error.throttling_reasons = reasons
+                    .into_iter()
+                    .map(|reason| crate::error::ThrottlingReason { reason, resource: arn.clone() })
+                    .collect();
+                Err(error.into())
+            }
             FaultKind::Error { code, message } => {
                 let mut error = ServiceError::new(code, message).with_operation(operation);
                 if error.kind.is_retryable() {
@@ -366,7 +519,7 @@ impl MemoryBackend {
             FaultKind::LoseResponse => Ok(Triggered { lose_response: true, ..Triggered::default() }),
             FaultKind::RefuseConnection => Err(Error::Transport {
                 operation,
-                message: "could not connect: connection refused (injected fault)".into(),
+                message: "cannot connect to the in-memory store: connection refused (injected fault)".into(),
                 retryable: true,
                 sent: false,
             }),

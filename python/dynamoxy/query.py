@@ -29,14 +29,19 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
 
 from dynamoxy import _core
-from dynamoxy._utils import number_text, stored_identity
-from dynamoxy.errors import DynamoxyError, FieldError, InvalidCursorError
+from dynamoxy._utils import number_text, request_identity, stored_identity
+from dynamoxy.errors import DynamoxyError, FieldError, InvalidCursorError, ValidationError, validation_error
 from dynamoxy.expressions import (
     And,
+    Between,
     Compare,
     Condition,
     ExpressionBuilder,
     F,
+    Function,
+    In,
+    Not,
+    Or,
     Path,
     Value,
     and_,
@@ -47,7 +52,7 @@ from dynamoxy.expressions import (
 from dynamoxy.results import ConsumedCapacity, Page
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 
     from dynamoxy.client import Client
 
@@ -234,6 +239,10 @@ def _equalities(condition: Condition | None) -> list[tuple[str, Any]]:
 type KeyNames = tuple[str, ...] | Callable[[], Awaitable[tuple[str, ...]]]
 
 
+#: How many segments of ``Scan.segments(n)`` are read at once by default.
+DEFAULT_SEGMENT_CONCURRENCY = 16
+
+
 class ItemCheck:
     """A check of each stored item on the client, for a condition a request cannot express.
 
@@ -256,6 +265,231 @@ class ItemCheck:
 
     def __call__(self, item: dict[str, Any]) -> bool:
         return self.test(item)
+
+
+class QueryKeys:
+    """The key of what a model query reads, which ``where()`` and ``filter()`` check before any request.
+
+    DynamoDB refuses a key condition on another attribute than the sort key, operators other
+    than ``=``, ``<``, ``<=``, ``>``, ``>=``, ``BETWEEN`` and ``begins_with``, and query filters
+    on the key attributes, with messages that name the wrong attribute or none: the checks name
+    the field and say what to write instead.
+
+    Attributes:
+        owner: The call, for messages (``"Event.query()"``, ``"Event.query(index='by_kind')"``).
+        target: What the query reads, for messages (``"the table"``, ``"index 'by_kind'"``).
+        partition: The partition key attribute of what the query reads.
+        sort: Its sort key attribute, or None.
+        sort_type: The sort key's DynamoDB type (``"S"``, ``"N"``, ``"B"``), or None.
+        names: Field names by attribute name, for messages.
+        alternatives: For an attribute that is the sort key of another target with the same
+            partition key (the table or an index), how to query that target instead.
+    """
+
+    __slots__ = ("alternatives", "names", "owner", "partition", "sort", "sort_type", "target")
+
+    def __init__(
+        self,
+        *,
+        owner: str,
+        target: str,
+        partition: str,
+        sort: str | None,
+        sort_type: str | None,
+        names: Mapping[str, str],
+        alternatives: Mapping[str, str],
+    ) -> None:
+        self.owner = owner
+        self.target = target
+        self.partition = partition
+        self.sort = sort
+        self.sort_type = sort_type
+        self.names = dict(names)
+        self.alternatives = dict(alternatives)
+
+    def name(self, attribute: str) -> str:
+        """The field name of an attribute (the attribute name when no field stores it)."""
+        return self.names.get(attribute, attribute)
+
+
+#: The comparisons DynamoDB takes in a key condition (``<>`` is not one of them).
+_KEY_COMPARISONS = frozenset({"=", "<", "<=", ">", ">="})
+
+_NUMBER_TYPES = (int, float, Decimal)
+
+
+def _reversed_bounds(low: object, high: object) -> bool:
+    """Whether ``BETWEEN low AND high`` has bounds DynamoDB refuses: the lower one greater.
+
+    Numbers compare by value, strings by their UTF-8 bytes (which is code point order, as ``str``
+    compares) and binary values by their bytes. Bounds of other or mixed types are left to DynamoDB.
+    """
+    if not isinstance(low, Value) or not isinstance(high, Value):
+        return False
+    first, second = low.value, high.value
+    if isinstance(first, bool) or isinstance(second, bool):
+        return False
+    if isinstance(first, _NUMBER_TYPES) and isinstance(second, _NUMBER_TYPES):
+        try:
+            return first > second
+        except (TypeError, ArithmeticError):  # NaN and the like: DynamoDB's to judge
+            return False
+    if isinstance(first, str) and isinstance(second, str):
+        return first > second
+    if isinstance(first, (bytes, bytearray)) and isinstance(second, (bytes, bytearray)):
+        return bytes(first) > bytes(second)
+    return False
+
+
+def _refused(owner: str, method: str, path: str, problem: str) -> ValidationError:
+    """The error of a query refused before its request: the message names the call, ``.errors`` the field."""
+    return validation_error(f"{owner}.{method}(): {problem}", [FieldError(path, problem)])
+
+
+def _check_between_bounds(owner: str, method: str, condition: Condition) -> None:
+    """Refuses ``between()`` with its lower bound above its upper bound, anywhere in ``condition``.
+
+    The message leaves the bounds out: they often come from a request's parameters.
+    """
+    pending: list[Condition] = [condition]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, (And, Or)):
+            pending.extend(current.parts)
+        elif isinstance(current, Not):
+            pending.append(current.inner)
+        elif isinstance(current, Between) and _reversed_bounds(current.low, current.high):
+            operand = current.operand
+            name = str(operand.elements[0]) if isinstance(operand, Path) else "between"
+            raise _refused(
+                owner,
+                method,
+                name,
+                f"between() of {name} has a lower bound greater than its upper bound, which DynamoDB refuses "
+                "(BETWEEN needs low <= high): swap the bounds, or check them before the query",
+            )
+
+
+def _check_key_condition(owner: str, condition: Condition, keys: QueryKeys | None, taken: set[str]) -> None:
+    """Refuses a ``where()`` condition that DynamoDB would refuse as a key condition, saying what to write.
+
+    ``keys`` is the key of what a model query reads (``None`` for dict-level queries, which are
+    checked for the shape of the condition only), ``taken`` the attributes the key condition
+    names already.
+    """
+    sort = keys.sort if keys is not None else None
+    sort_text = f"the sort key {keys.name(sort)}" if keys is not None and sort is not None else "the sort key"
+    allowed = "=, <, <=, >, >=, between() or begins_with()"
+
+    def refuse(path: str, problem: str) -> ValidationError:
+        return _refused(owner, "where", path, problem)
+
+    if isinstance(condition, And):
+        raise refuse(
+            "where",
+            f"a query takes one condition on {sort_text}, not several joined with &: combine bounds with "
+            "between(), and put conditions on other attributes in .filter()",
+        )
+    if isinstance(condition, Or):
+        raise refuse(
+            "where",
+            f"DynamoDB's key conditions take one condition on {sort_text}, not alternatives joined with |: "
+            "put them in .filter(), or run a query for each",
+        )
+    if isinstance(condition, Not):
+        raise refuse(
+            "where", f"DynamoDB's key conditions take {allowed} on {sort_text}, not a negation (~): use .filter()"
+        )
+    if isinstance(condition, Compare):
+        operand: object = condition.left
+        operator = None if condition.operator in _KEY_COMPARISONS else condition.operator
+        if operator == "<>":
+            operator = "<> (!=)"
+        values: tuple[object, ...] = (condition.right,)
+    elif isinstance(condition, Between):
+        operand, operator, values = condition.operand, None, (condition.low, condition.high)
+    elif isinstance(condition, In):
+        operand, operator, values = condition.operand, "IN (is_in())", ()
+    elif isinstance(condition, Function):
+        operand = condition.path
+        operator = None if condition.name == "begins_with" else f"{condition.name}()"
+        values = (condition.argument,) if condition.argument is not None else ()
+    else:
+        return  # a hand-written condition (dynamoxy.condition()): DynamoDB checks it
+    if not isinstance(operand, Path):
+        raise refuse(
+            "where",
+            f"DynamoDB's key conditions compare {sort_text} itself ({allowed}), not size() or arithmetic: "
+            "use .filter() for such conditions",
+        )
+    attribute = str(operand.elements[0])
+    if keys is not None:
+        name = keys.name(attribute)
+        if attribute == keys.partition:
+            raise refuse(
+                name,
+                f"{name} is the partition key of {keys.target}, which the query() arguments select already: "
+                + (f"where() takes one condition on {sort_text}" if sort is not None else "it has no sort key"),
+            )
+        alternative = keys.alternatives.get(attribute)
+        instead = f", or query {alternative}, whose sort key it is" if alternative else ""
+        if sort is None:
+            raise refuse(
+                name,
+                f"{keys.target} has no sort key, so where() takes no condition: filter on {name} with .filter()"
+                f"{instead}",
+            )
+        if attribute != sort:
+            raise refuse(
+                name,
+                f"{name} is not the sort key of {keys.target} ({keys.name(sort)}), and DynamoDB's key conditions "
+                f"take the sort key only: filter on {name} with .filter(){instead}",
+            )
+    elif attribute in taken:
+        raise refuse(
+            attribute,
+            f"the key condition has a condition on {attribute} already, and DynamoDB takes one condition per key",
+        )
+    else:
+        name = attribute
+    if len(operand.elements) > 1:
+        raise refuse(name, f"DynamoDB's key conditions take {sort_text} itself, not a path into it ({operand.shown()})")
+    if operator is not None:
+        raise refuse(
+            name,
+            f"DynamoDB's key conditions take {allowed} on {sort_text}, not {operator}: use .filter() for it"
+            + (", or a query for each value" if operator.startswith("IN") else ""),
+        )
+    if not all(isinstance(value, Value) for value in values):
+        raise refuse(
+            name, f"DynamoDB's key conditions compare {sort_text} with values, not with attributes: use .filter()"
+        )
+    if isinstance(condition, Function) and keys is not None and keys.sort_type == "N":
+        raise refuse(
+            name,
+            f"begins_with() takes a string or binary sort key, and {name} is a number: use between() or "
+            "bounds (>=, <) instead",
+        )
+
+
+def _check_query_filter(keys: QueryKeys, condition: Condition) -> None:
+    """Refuses a query filter on a key attribute of what the query reads, which DynamoDB refuses."""
+    roots = attribute_roots(condition) or set()
+    for attribute, role in ((keys.partition, "partition"), (keys.sort, "sort")):
+        if attribute is None or attribute not in roots:
+            continue
+        name = keys.name(attribute)
+        if role == "sort":
+            problem = (
+                f"{name} is the sort key of {keys.target}: put its condition in .where() "
+                "(DynamoDB's query filters take attributes other than the key)"
+            )
+        else:
+            problem = (
+                f"{name} is the partition key of {keys.target}, which the query() arguments select already "
+                "(DynamoDB's query filters take attributes other than the key)"
+            )
+        raise _refused(keys.owner, "filter", name, problem)
 
 
 #: How much larger the next request gets when filters (the caller's, or those dynamoxy adds
@@ -299,6 +533,7 @@ class _Reader[T]:
         partial: bool = False,
         select_all: bool = False,
         empty: bool = False,
+        keys: QueryKeys | None = None,
     ) -> None:
         self._client = client
         self._table = table
@@ -322,6 +557,7 @@ class _Reader[T]:
         self._start_from_cursor = False  # the start key came from a cursor: client input
         self._segment: tuple[int, int] | None = None
         self._segments: int | None = None
+        self._concurrency = DEFAULT_SEGMENT_CONCURRENCY  # segments of segments(n) read at once
         self._hydrator = hydrate
         self._hydrate = False
         self._key_names = key_names
@@ -347,6 +583,8 @@ class _Reader[T]:
         # A query of a partition that holds no item of the model, such as a guard item's: it reads
         # nothing, and sends no request.
         self._empty = empty
+        # The key of what a model query reads: where() and filter() refuse what DynamoDB would.
+        self._keys = keys
 
     def _replace(self, **changes: Any) -> Self:
         clone = copy.copy(self)
@@ -366,9 +604,13 @@ class _Reader[T]:
         Filters run after items are read: they reduce what is returned, not what is consumed.
 
         Raises:
-            ValueError: The filter reads attributes that the index being read does not hold
-                (``KEYS_ONLY`` / ``INCLUDE`` projections): DynamoDB refuses such a query filter, and
-                such a scan filter of a global index never matches. A scan of a local index that
+            ValidationError: Before any request, a query filter on a key attribute of what a model
+                query reads (DynamoDB refuses it: the sort key's condition goes in ``where()``),
+                ``between()`` with its lower bound above its upper bound, or a query filter on
+                attributes that the index being read does not hold (``KEYS_ONLY`` / ``INCLUDE``
+                projections), which DynamoDB refuses.
+            ValueError: A scan filter of a global index on attributes it does not hold, which
+                never matches. A scan of a local index that
                 returns the items it reads from the table filters them; when it counts, hydrates or
                 projects only what the index holds, it raises before the request instead.
         """
@@ -376,10 +618,21 @@ class _Reader[T]:
         for condition in conditions:
             checked = as_condition(condition)
             assert checked is not None
+            _check_between_bounds(self._owner(), "filter", checked)
+            if self._keys is not None and self._operation == "Query":
+                _check_query_filter(self._keys, checked)
             if self._operation == "Query" or self._global_index:
                 self._check_projected(checked)
             combined = checked if combined is None else combined & checked
         return self._replace(filter=combined)
+
+    def _owner(self) -> str:
+        """The call that built this read, for messages."""
+        if self._keys is not None:
+            return self._keys.owner
+        if self._model is not None:
+            return f"{self._model.__name__}.{self._method}()"
+        return self._method
 
     def _check_projected(self, condition: Condition) -> None:
         projected = self._projected
@@ -390,12 +643,15 @@ class _Reader[T]:
         if missing:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
             names = ", ".join(repr(name) for name in missing)
-            raise ValueError(
-                f"{owner} {self._index!r} does not hold {names} (see its projection), and DynamoDB filters the "
+            problem = (
+                f"{self._index!r} does not hold {names} (see its projection), and DynamoDB filters the "
                 "index entries before anything else: it refuses this filter in a query, and in a scan it would never "
                 "match. Query the table, add the attribute to the index with Projection.include(...), or check the "
                 "items after .hydrate() in Python"
             )
+            if self._operation == "Query":  # DynamoDB's ValidationException, before the request (ADR 0041)
+                raise validation_error(f"{owner} {problem}", [FieldError(missing[0], problem)])
+            raise ValueError(f"{owner} {problem}")
 
     def _check_projection(self) -> None:
         projected = self._projected
@@ -406,11 +662,12 @@ class _Reader[T]:
         if missing:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
             names = ", ".join(repr(name) for name in missing)
-            raise ValueError(
-                f"{owner} {self._index!r} does not hold {names} (see its projection), and DynamoDB refuses a "
+            problem = (
+                f"{self._index!r} does not hold {names} (see its projection), and DynamoDB refuses a "
                 "projection of a global index that names them: add .hydrate() to read them from the full items, "
                 "project what the index holds, or add the attribute to the index with Projection.include(...)"
             )
+            raise validation_error(f"{owner} {problem}", [FieldError(missing[0], problem)])
 
     def _check_scan_filter(self, params: dict[str, Any]) -> None:
         """Refuses a scan filter of a local index that would never match.
@@ -468,8 +725,8 @@ class _Reader[T]:
         """Strongly consistent reads (twice the read cost), like ``consistent=True``.
 
         Raises:
-            ValueError: The query or scan reads a global secondary index (eventually consistent
-                only).
+            ValidationError: The query or scan reads a global secondary index (eventually
+                consistent only), as DynamoDB would answer.
         """
         self._check_consistent(consistent)
         return self._replace(consistent=consistent)
@@ -477,10 +734,11 @@ class _Reader[T]:
     def _check_consistent(self, consistent: bool) -> None:
         if consistent and self._global_index:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
-            raise ValueError(
-                f"{owner} {self._index!r} is a global secondary index, which does not support consistent reads: "
+            problem = (
+                f"{self._index!r} is a global secondary index, which does not support consistent reads: "
                 "remove consistent=True, or read the table or a local index"
             )
+            raise validation_error(f"{owner} {problem}", [FieldError("consistent", problem)])
 
     def after(self, cursor: str | dict[str, Any] | None) -> Self:
         """Continues after a cursor (``page.cursor``) or a raw ``LastEvaluatedKey``.
@@ -496,7 +754,7 @@ class _Reader[T]:
         else:
             start = cursor
         if start is not None and any(
-            name not in start or stored_identity(start[name]) != stored_identity(value)
+            name not in start or request_identity(start[name]) != stored_identity(value)
             for name, value in _equalities(self._key_condition)
         ):
             raise _cursor_error(
@@ -550,7 +808,7 @@ class _Reader[T]:
         if as_model:
             if self._decode_partial is None:
                 raise TypeError("project(..., as_model=True) needs a model read (repository.query / repository.scan)")
-            nested = [str(path) for path in projected if len(path.elements) > 1]
+            nested = [path.shown() for path in projected if len(path.elements) > 1]
             if nested:
                 raise ValueError(
                     f"project(..., as_model=True) reads whole attributes into fields, not paths into them "
@@ -839,33 +1097,22 @@ class _Reader[T]:
                 "a parallel scan reads every segment from its start: continue one segment with "
                 ".segment(index, total).after(cursor) instead of .segments(n)"
             )
-        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=max(total * 4, 16))
+        # At most `concurrency` segments are read at once: each worker reads one segment to its
+        # end, then takes the next one nobody read, so `total` is the scan's split, not its fan-out.
+        split: int = total  # narrowed for the closures below
+        workers = min(total, self._concurrency)
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=max(workers * 4, 16))
         limit = self._limit
         claimed = 0  # the items the segments decoded and queued: at most the limit
+        segments = iter(range(total))
 
-        async def worker(segment: int) -> None:
-            # The segments share the limit: each request asks for what the scan still needs, and a
-            # page decodes only what the others have not taken meanwhile, so the scan decodes (and
-            # runs after_load hooks for) no item it does not return.
+        async def worker() -> None:
             nonlocal claimed
-            start: dict[str, Any] | None = None
-            growth = 1
             try:
-                while limit is None or claimed < limit:
-                    remaining = None if limit is None else limit - claimed
-                    output = await self._request(
-                        start, self._request_limit(remaining, growth), segment=(segment, total)
-                    )
-                    _, items = await self._checked(output)
-                    kept = items if limit is None else items[: limit - claimed]
-                    claimed += len(kept)  # no await since `limit - claimed` was read: no other segment ran
-                    for item in self._decoded(kept):
-                        await queue.put(("item", item))
-                    start = output["last_evaluated_key"]
-                    if start is None:
+                for segment in segments:
+                    if limit is not None and claimed >= limit:
                         break
-                    if len(items) < output["scanned_count"]:
-                        growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
+                    await read(segment)
             except asyncio.CancelledError:
                 raise  # the consumer stopped: nobody reads the queue any more
             except BaseException as error:  # noqa: BLE001 - forwarded to the consumer
@@ -873,11 +1120,32 @@ class _Reader[T]:
                 return
             await queue.put(("done", None))
 
-        tasks = [asyncio.get_running_loop().create_task(worker(segment)) for segment in range(total)]
+        async def read(segment: int) -> None:
+            # The segments share the limit: each request asks for what the scan still needs, and a
+            # page decodes only what the others have not taken meanwhile, so the scan decodes (and
+            # runs after_load hooks for) no item it does not return.
+            nonlocal claimed
+            start: dict[str, Any] | None = None
+            growth = 1
+            while limit is None or claimed < limit:
+                remaining = None if limit is None else limit - claimed
+                output = await self._request(start, self._request_limit(remaining, growth), segment=(segment, split))
+                _, items = await self._checked(output)
+                kept = items if limit is None else items[: limit - claimed]
+                claimed += len(kept)  # no await since `limit - claimed` was read: no other segment ran
+                for item in self._decoded(kept):
+                    await queue.put(("item", item))
+                start = output["last_evaluated_key"]
+                if start is None:
+                    break
+                if len(items) < output["scanned_count"]:
+                    growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
+
+        tasks = [asyncio.get_running_loop().create_task(worker()) for _ in range(workers)]
         remaining = self._limit
         finished = 0
         try:
-            while finished < total:
+            while finished < workers:
                 kind, value = await queue.get()
                 if kind == "done":
                     finished += 1
@@ -952,13 +1220,25 @@ class _Reader[T]:
                     "a parallel scan counts every segment from its start: count one segment with "
                     ".segment(index, total).after(cursor) instead of .segments(n)"
                 )
-            totals = await asyncio.gather(
-                *(
-                    self._replace(segments=None, segment=(segment, self._segments)).count()
-                    for segment in range(self._segments)
-                )
-            )
-            total = sum(totals)
+            total_segments = self._segments
+            segments = iter(range(total_segments))
+            total = 0
+
+            async def counter() -> None:
+                # One segment after another, as iteration reads them (see _parallel).
+                nonlocal total
+                for segment in segments:
+                    counted = await self._replace(segments=None, segment=(segment, total_segments)).count()
+                    total += counted  # after the await: `total += await ...` would read total before it
+
+            loop = asyncio.get_running_loop()
+            counters = [loop.create_task(counter()) for _ in range(min(total_segments, self._concurrency))]
+            try:
+                await asyncio.gather(*counters)  # the first error itself, as iterating raises it
+            finally:
+                for task in counters:
+                    task.cancel()
+                await asyncio.gather(*counters, return_exceptions=True)
             return min(total, self._limit) if self._limit is not None else total
         checks = self._counted_checks()
         # The keys and what the checks read, of each item (index entries are checked as the index
@@ -1102,21 +1382,38 @@ class Query[T](_Reader[T]):
         one per query (DynamoDB takes one sort key condition). It replaces the ``begins_with`` that
         model queries add for templated sort keys with a constant prefix
         (``orders.query(customer_id="c1").where(Order.sk.begins_with("ORDER#2026"))``).
+        Conditions on other attributes go in :meth:`filter`.
 
         Raises:
-            ValueError: The query has a sort key condition already (a ``where()`` before, or a sort
-                key value given to ``query()``), or several conditions are given: combine bounds
-                with ``between()``.
+            ValidationError: Before any request, a condition DynamoDB refuses in a key condition,
+                with a message that says what to write instead: on another attribute than the
+                sort key of what a model query reads (the partition key, a field that is no key,
+                or the sort key of an index queried without ``index=``), with another operator
+                (``is_in()``, ``!=``, ``contains()``, ``|``, ``~``, several joined with ``&``),
+                ``begins_with()`` on a number, or ``between()`` with its lower bound above its
+                upper bound (the bounds stay out of the message). Also when the query has a sort
+                key condition already (a ``where()`` before, or a sort key value given to
+                ``query()``), or several conditions are given: combine bounds with ``between()``.
+                ``.errors`` holds a :class:`FieldError` for the field.
         """
         checked = [as_condition(condition) for condition in conditions]
         if not checked:
             return self
+        owner = self._owner()
         if len(checked) > 1 or self._where is not None or self._explicit_sort:
-            raise ValueError(
+            raise _refused(
+                owner,
+                "where",
+                "where",
                 "a query takes one sort key condition (DynamoDB allows one): combine bounds with between(), "
-                "and give either a sort key value to query() or a where() condition"
+                "and give either a sort key value to query() or a where() condition",
             )
-        return self._replace(where=checked[0])
+        condition = checked[0]
+        assert condition is not None
+        taken = (attribute_roots(self._key_condition) if self._key_condition is not None else None) or set()
+        _check_key_condition(owner, condition, self._keys, taken)
+        _check_between_bounds(owner, "where", condition)
+        return self._replace(where=condition)
 
     @overload
     def project(self, *paths: Path[Any] | str, as_model: Literal[False] = False) -> Query[dict[str, Any]]: ...
@@ -1159,11 +1456,21 @@ class Scan[T](_Reader[T]):
     _operation = "Scan"
     _method = "scan"
 
-    def segments(self, total: int) -> Self:
-        """Reads ``total`` segments in parallel (iteration, ``all()`` and ``count()``)."""
+    def segments(self, total: int, *, concurrency: int = DEFAULT_SEGMENT_CONCURRENCY) -> Self:
+        """Reads the scan as ``total`` segments, ``concurrency`` of them at once (iteration, ``all()`` and ``count()``).
+
+        ``total`` splits the table; ``concurrency`` bounds the Scan requests in flight (one per
+        segment being read), whatever ``total`` is. Choose both in code or configuration, never from
+        a request: each segment costs at least one request.
+
+        Raises:
+            ValueError: ``total`` is not between 1 and 1,000,000, or ``concurrency`` is below 1.
+        """
         if not 1 <= total <= 1_000_000:
             raise ValueError(f"segments must be between 1 and 1000000, got {total}")
-        return self._replace(segments=total, segment=None)
+        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+            raise ValueError(f"concurrency must be a positive int, got {concurrency!r}")
+        return self._replace(segments=total, segment=None, concurrency=concurrency)
 
     def segment(self, index: int, total: int) -> Self:
         """Reads one segment of a parallel scan (to spread a scan over workers)."""

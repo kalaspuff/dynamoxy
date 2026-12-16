@@ -85,11 +85,16 @@ pub enum ErrorKind {
     IdempotentParameterMismatch,
     /// `ProvisionedThroughputExceededException`, `ThrottlingException`, `RequestLimitExceeded`.
     Throttling,
+    /// `ReplicatedWriteConflictException`: a write to a global table with multi-Region strong
+    /// consistency met a write of the same item in another Region. Nothing was applied; retryable.
+    ReplicatedWriteConflict,
     /// `ResourceNotFoundException`: the table, index or backup does not exist (or is not active yet).
     ResourceNotFound,
     /// `ResourceInUseException`: the table exists already or is being created, updated or deleted.
     ResourceInUse,
-    /// `LimitExceededException`: too many concurrent control-plane operations or too many tables.
+    /// `LimitExceededException`: too many concurrent control-plane operations, an index created
+    /// while another one is, too many tables or tags. Retryable only when the message says too
+    /// many operations run at once ([`ServiceError::is_retryable`]).
     LimitExceeded,
     /// `ItemCollectionSizeLimitExceededException`: an item collection exceeds 10 GB (local indexes).
     ItemCollectionSizeLimitExceeded,
@@ -101,13 +106,57 @@ pub enum ErrorKind {
     DuplicateItem,
     /// `AccessDeniedException`, `UnrecognizedClientException`, signature and token errors.
     AccessDenied,
+    /// A signature refused because the host's clock differs from DynamoDB's by more than five
+    /// minutes: `InvalidSignatureException` with `Signature expired` or `Signature not yet
+    /// current`, `RequestTimeTooSkewed`, or (AWS adapter) a signature error whose response's
+    /// `Date` is more than five minutes from the local clock. Nothing was applied; the SDK corrects its
+    /// clock from the response, so the client retries the attempt once, at once.
+    ClockSkew,
     /// `InternalServerError`, `ServiceUnavailable` and other 5xx errors.
     Internal,
     /// Any other code.
     Other,
 }
 
+/// Codes of signature errors that clock skew causes: with a response `Date` more than five
+/// minutes from the local clock, the AWS adapter classifies them as [`ErrorKind::ClockSkew`].
+/// The SDK's list (`aws-runtime` `service_clock_skew.rs`) without `AccessDeniedException`: an
+/// IAM denial is not a signature error, and the local clock stays off after the SDK corrects its
+/// own, so a denial would read as skew on every later call.
+pub const CLOCK_SKEW_CODES: [&str; 4] =
+    ["InvalidSignatureException", "SignatureDoesNotMatch", "AuthFailure", "RequestTimeTooSkewed"];
+
+/// Whether a signature error's message says the request's time is too far from DynamoDB's
+/// (SigV4's `Signature expired: 20261216T010000Z is now earlier than 20261216T010500Z
+/// (20261216T011000Z - 5 min.)`, or `Signature not yet current: ... is still later than ...`).
+pub fn is_clock_skew_message(message: &str) -> bool {
+    message.starts_with("Signature expired") || message.starts_with("Signature not yet current")
+}
+
+/// Whether a `LimitExceededException`'s message says too many control-plane operations run at
+/// once (`Subscriber limit exceeded: Only 10 tables can be created, updated, or deleted
+/// simultaneously`, the 500 concurrent operations of an account), which a later retry may find
+/// done. Not the one online index a table can create or delete at a time (`Only 1 online index
+/// can be created or deleted simultaneously per table`), which takes minutes and which
+/// `ensure_tables()` waits for, nor quotas (tables, tags, throughput decreases a day).
+pub fn is_concurrency_limit_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    (lower.contains("simultaneous") || lower.contains("concurrent")) && !lower.contains("index")
+}
+
 impl ErrorKind {
+    /// Classifies a service error by its code and message: [`Self::from_code`], and
+    /// [`Self::ClockSkew`] for an `InvalidSignatureException` whose message says the signature
+    /// expired or is not yet current.
+    pub fn classify(code: &str, message: &str) -> Self {
+        match Self::from_code(code) {
+            Self::AccessDenied if code == "InvalidSignatureException" && is_clock_skew_message(message) => {
+                Self::ClockSkew
+            }
+            kind => kind,
+        }
+    }
+
     /// Classifies a service error code (the `__type` of a DynamoDB error response).
     pub fn from_code(code: &str) -> Self {
         match code {
@@ -120,6 +169,8 @@ impl ErrorKind {
             "ProvisionedThroughputExceededException" | "ThrottlingException" | "RequestLimitExceeded" => {
                 Self::Throttling
             }
+            "ReplicatedWriteConflictException" => Self::ReplicatedWriteConflict,
+            "RequestTimeTooSkewed" => Self::ClockSkew,
             "ResourceNotFoundException" => Self::ResourceNotFound,
             "ResourceInUseException" => Self::ResourceInUse,
             "LimitExceededException" => Self::LimitExceeded,
@@ -149,9 +200,18 @@ impl ErrorKind {
         }
     }
 
-    /// Whether errors of this kind are transient.
+    /// Whether errors of this kind are transient. `LimitExceeded` is decided by the message
+    /// ([`ServiceError::is_retryable`]); `ClockSkew` is retried once ([`crate::client`]).
     pub fn is_retryable(self) -> bool {
-        matches!(self, Self::Throttling | Self::Internal | Self::TransactionConflict | Self::TransactionInProgress)
+        matches!(
+            self,
+            Self::Throttling
+                | Self::Internal
+                | Self::TransactionConflict
+                | Self::TransactionInProgress
+                | Self::ReplicatedWriteConflict
+                | Self::ClockSkew
+        )
     }
 
     /// Stable lower-case name (`"conditional_check_failed"`), used across the Python boundary.
@@ -164,6 +224,7 @@ impl ErrorKind {
             Self::TransactionInProgress => "transaction_in_progress",
             Self::IdempotentParameterMismatch => "idempotent_parameter_mismatch",
             Self::Throttling => "throttling",
+            Self::ReplicatedWriteConflict => "replicated_write_conflict",
             Self::ResourceNotFound => "resource_not_found",
             Self::ResourceInUse => "resource_in_use",
             Self::LimitExceeded => "limit_exceeded",
@@ -172,6 +233,7 @@ impl ErrorKind {
             Self::ContinuousBackups => "continuous_backups",
             Self::DuplicateItem => "duplicate_item",
             Self::AccessDenied => "access_denied",
+            Self::ClockSkew => "clock_skew",
             Self::Internal => "internal",
             Self::Other => "other",
         }
@@ -202,6 +264,18 @@ impl CancellationReason {
     }
 }
 
+/// Why DynamoDB throttled a request (`ThrottlingReasons` of its throttling errors): which limit
+/// of which table or index was exceeded. Neither holds item contents or key values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThrottlingReason {
+    /// `<Table|Index><Read|Write><Limit>`, the limit being `ProvisionedThroughputExceeded`,
+    /// `AccountLimitExceeded`, `KeyRangeThroughputExceeded` (a hot partition key) or
+    /// `MaxOnDemandThroughputExceeded`: `TableWriteKeyRangeThroughputExceeded`, ...
+    pub reason: String,
+    /// The ARN of the throttled table or index, when DynamoDB names it.
+    pub resource: Option<String>,
+}
+
 /// An error returned by DynamoDB (or the in-memory backend).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceError {
@@ -221,6 +295,8 @@ pub struct ServiceError {
     pub item: Option<Item>,
     /// For `TransactionCanceled`: one reason per operation of the transaction, in order.
     pub cancellation_reasons: Vec<CancellationReason>,
+    /// For `Throttling`: why DynamoDB throttled the request, when it says.
+    pub throttling_reasons: Vec<ThrottlingReason>,
 }
 
 /// A service message without the values DynamoDB quotes in it.
@@ -239,19 +315,21 @@ pub fn without_values(message: String) -> String {
 }
 
 impl ServiceError {
-    /// A service error with `code` (classified with [`ErrorKind::from_code`]); values quoted in
+    /// A service error with `code` (classified with [`ErrorKind::classify`]); values quoted in
     /// `message` are left out (see [`without_values`]).
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         let code = code.into();
+        let message = without_values(message.into());
         Self {
-            kind: ErrorKind::from_code(&code),
+            kind: ErrorKind::classify(&code, &message),
             code,
-            message: without_values(message.into()),
+            message,
             operation: "",
             request_id: None,
             status: Some(400),
             item: None,
             cancellation_reasons: Vec::new(),
+            throttling_reasons: Vec::new(),
         }
     }
 
@@ -315,17 +393,51 @@ impl ServiceError {
                     )
                 });
         }
+        if self.kind == ErrorKind::LimitExceeded {
+            return is_concurrency_limit_message(&self.message);
+        }
         self.kind.is_retryable()
     }
+
+    /// Whether a retry after this error waits as after throttling (`throttle_base_delay`,
+    /// `throttle_max_delay`) and takes a throttling retry's tokens from the retry budget:
+    /// throttling, a retryable canceled transaction one of whose operations was throttled, and
+    /// too many control-plane operations at once (the SDKs count `LimitExceededException` as
+    /// throttling).
+    pub fn backs_off_as_throttling(&self) -> bool {
+        match self.kind {
+            ErrorKind::Throttling => true,
+            ErrorKind::LimitExceeded => self.is_retryable(),
+            ErrorKind::TransactionCanceled => {
+                self.is_retryable()
+                    && self.cancellation_reasons.iter().any(|reason| {
+                        matches!(reason.code.as_str(), "ThrottlingError" | "ProvisionedThroughputExceeded")
+                    })
+            }
+            _ => false,
+        }
+    }
 }
+
+/// What a clock skew error asks of the reader, after DynamoDB's message.
+const CLOCK_SKEW_HINT: &str = " (the host's clock differs from DynamoDB's by more than 5 minutes: synchronize it, \
+                               with NTP for example)";
 
 impl fmt::Display for ServiceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.operation.is_empty() {
-            write!(f, "{}: {}", self.code, self.message)
+            write!(f, "{}: {}", self.code, self.message)?;
         } else {
-            write!(f, "{} failed: {}: {}", self.operation, self.code, self.message)
+            write!(f, "{} failed: {}: {}", self.operation, self.code, self.message)?;
         }
+        if self.kind == ErrorKind::ClockSkew {
+            f.write_str(CLOCK_SKEW_HINT)?;
+        }
+        if !self.throttling_reasons.is_empty() {
+            let reasons: Vec<&str> = self.throttling_reasons.iter().map(|reason| reason.reason.as_str()).collect();
+            write!(f, " (throttling reasons: {})", reasons.join(", "))?;
+        }
+        Ok(())
     }
 }
 
@@ -373,6 +485,12 @@ impl Error {
     /// The error kind of a service error.
     pub fn kind(&self) -> Option<ErrorKind> {
         self.as_service().map(|error| error.kind)
+    }
+
+    /// Whether a retry after this error waits and pays as after throttling
+    /// ([`ServiceError::backs_off_as_throttling`]).
+    pub fn backs_off_as_throttling(&self) -> bool {
+        self.as_service().is_some_and(ServiceError::backs_off_as_throttling)
     }
 
     /// Sets the operation of a service error (other errors are returned unchanged).
@@ -448,6 +566,65 @@ mod tests {
     }
 
     #[test]
+    fn clock_skew_is_told_by_the_message_of_a_signature_error() {
+        let expired = "Signature expired: 20261216T010000Z is now earlier than 20261216T010500Z (20261216T011000Z - 5 \
+                       min.)";
+        let early = "Signature not yet current: 20261216T013000Z is still later than 20261216T011500Z (20261216T011000Z \
+                     + 5 min.)";
+        assert_eq!(ServiceError::new("InvalidSignatureException", expired).kind, ErrorKind::ClockSkew);
+        assert_eq!(ServiceError::new("InvalidSignatureException", early).kind, ErrorKind::ClockSkew);
+        assert_eq!(ServiceError::new("RequestTimeTooSkewed", "skewed").kind, ErrorKind::ClockSkew);
+        let mismatch =
+            ServiceError::new("InvalidSignatureException", "The request signature we calculated does not match");
+        assert_eq!(mismatch.kind, ErrorKind::AccessDenied);
+        assert!(!mismatch.is_retryable());
+        let skew = ServiceError::new("InvalidSignatureException", expired).with_operation("PutItem");
+        assert!(skew.is_retryable() && !skew.backs_off_as_throttling());
+        assert!(skew.to_string().contains("synchronize it"), "{skew}");
+    }
+
+    #[test]
+    fn limit_exceeded_is_retried_only_for_operations_running_at_once() {
+        let concurrent = ServiceError::new(
+            "LimitExceededException",
+            "Subscriber limit exceeded: Only 10 tables can be created, updated, or deleted simultaneously",
+        );
+        assert!(concurrent.is_retryable() && concurrent.backs_off_as_throttling());
+        let too_many = ServiceError::new("LimitExceededException", "Too many concurrent control plane operations");
+        assert!(too_many.is_retryable());
+        for message in [
+            "Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table",
+            "Too many tags: a resource can have at most 50",
+            "Subscriber limit exceeded: Provisioned throughput decreases are limited within a given UTC day",
+        ] {
+            let error = ServiceError::new("LimitExceededException", message);
+            assert!(!error.is_retryable() && !error.backs_off_as_throttling(), "{message}");
+        }
+    }
+
+    #[test]
+    fn replicated_write_conflicts_are_retryable() {
+        let error = Error::from(ServiceError::new("ReplicatedWriteConflictException", "conflict"));
+        assert_eq!(error.kind(), Some(ErrorKind::ReplicatedWriteConflict));
+        assert!(error.is_retryable() && !error.may_have_been_applied() && !error.backs_off_as_throttling());
+    }
+
+    #[test]
+    fn throttling_reasons_are_named_in_the_message() {
+        let mut error = ServiceError::new("ThrottlingException", "slow down").with_operation("Query");
+        assert!(error.backs_off_as_throttling());
+        error.throttling_reasons = vec![
+            ThrottlingReason { reason: "IndexReadKeyRangeThroughputExceeded".into(), resource: None },
+            ThrottlingReason { reason: "TableReadProvisionedThroughputExceeded".into(), resource: None },
+        ];
+        assert_eq!(
+            error.to_string(),
+            "Query failed: ThrottlingException: slow down (throttling reasons: IndexReadKeyRangeThroughputExceeded, \
+             TableReadProvisionedThroughputExceeded)"
+        );
+    }
+
+    #[test]
     fn canceled_transactions_are_retryable_only_for_transient_reasons() {
         let reason = |code: &str| CancellationReason { code: code.into(), message: None, item: None };
         let transient =
@@ -457,6 +634,14 @@ mod tests {
             ServiceError::transaction_canceled(vec![reason("ConditionalCheckFailed"), reason("ThrottlingError")]);
         assert!(!condition.is_retryable());
         assert!(transient.message.contains("[None, TransactionConflict]"));
+        // A conflict retries after base_delay; an operation that was throttled after the
+        // throttling backoff, at a throttling retry's cost.
+        assert!(!transient.backs_off_as_throttling());
+        for code in ["ThrottlingError", "ProvisionedThroughputExceeded"] {
+            let throttled = ServiceError::transaction_canceled(vec![reason("TransactionConflict"), reason(code)]);
+            assert!(throttled.is_retryable() && throttled.backs_off_as_throttling(), "{code}");
+        }
+        assert!(!condition.backs_off_as_throttling());
     }
 
     #[test]

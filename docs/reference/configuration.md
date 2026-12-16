@@ -16,7 +16,9 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `credentials` | `None` | Static `Credentials`; default: the AWS credential chain (environment, profiles, SSO, web identity, container and instance roles) |
 | `timeout` | `10.0` | Time limit of one attempt of a request |
 | `connect_timeout` | `3.1` | Time limit to establish a connection |
-| `retry` | `RetryPolicy()` | How throttling, server errors, transaction conflicts and timeouts are retried |
+| `max_connections` | `128` | Requests the client has in flight at once, and so its HTTP connections; an attempt waits for a slot before its `timeout` starts, for at most `timeout` (then a retryable `TransportError` that sent nothing) and never past `total_timeout`; one of 100 ms or longer emits `request.queued`. `None`: no limit ([ADR 0035](../adr/0035-bounded-connections.md)) |
+| `connection_idle_timeout` | `30.0` | Seconds an idle HTTP connection stays open for the next request before it is closed |
+| `retry` | `RetryPolicy()` | How throttling, server errors, transaction and replicated write conflicts, concurrent-operation limits, clock skew and timeouts are retried, and the client's retry budget |
 | `table_prefix` | `""` | Prefix added to every logical table name (`"prod-"`) |
 | `table_names` | `None` | Explicit physical names for logical table names (overrides the prefix) |
 | `consumed_capacity` | `"TOTAL"` | Capacity reporting requested from DynamoDB: `"TOTAL"`, `"INDEXES"` or `"NONE"` |
@@ -27,7 +29,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `logging` | `None` | `LoggingConfig`; default: every event to the `dynamoxy.*` loggers at its default level |
 | `event_buffer` | `10000` | Core events buffered for hooks before new ones are dropped (`events.dropped`) |
 | `store` | `None` | A `MemoryStore`: use the in-memory DynamoDB instead of AWS (see `dynamoxy.testing`) |
-| `cursor_secret` | `None` | Seal `page.cursor` (encrypted with AES-256-GCM-SIV, bound to the query's table, index and partition; `after()` refuses other cursors): a random secret of at least 32 bytes, or a list whose first item seals and all open ([ADR 0031](../adr/0031-sealed-cursors.md)) |
+| `cursor_secret` | `None` | Seal `page.cursor` (encrypted with AES-256-GCM-SIV, bound to the operation and the query's table, index and partition; `after()` refuses other cursors): a random secret of at least 32 bytes, or a list whose first item seals and all open ([ADR 0031](../adr/0031-sealed-cursors.md)) |
 
 ## `RetryPolicy(...)`
 
@@ -37,7 +39,10 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `base_delay` | `0.05` | Seconds before the first retry; doubles with every attempt, with full jitter (a `timedelta` is stored as float seconds) |
 | `max_delay` | `5.0` | Longest delay between attempts, in seconds |
 | `retry_timeouts` | `True` | Retry requests that timed out or lost their connection. Such a write may have been applied: writes that would apply twice are not sent again, and an answer the earlier attempt may have caused raises `WriteOutcomeUnknownError` (see [writes with unknown outcome](../guides/errors-and-retries.md#writes-with-unknown-outcome)). When `False`, nothing is sent again after a timeout: writes raise `WriteOutcomeUnknownError`, reads a retryable `TransportError`, and managed batches report the chunk's items in `UnprocessedItemsError` (`.error`) instead of sending them in a later round |
-| `total_timeout` | `None` | Time limit of a call across its attempts and delays, in seconds: no retry starts when its delay would end past it, and the last attempt's timeout is cut to the time left; the call raises its last error, or `WriteOutcomeUnknownError` for a write that may have been applied. A managed batch is one call. `None`: only `max_attempts` and `timeout` bound a call (see [timeouts](../guides/errors-and-retries.md#timeouts)) |
+| `total_timeout` | `None` | Time limit of a call across its attempts and delays, in seconds: no retry starts when its delay would end past it, and the last attempt's timeout is cut to the time left; the call raises its last error, or `WriteOutcomeUnknownError` for a write that may have been applied. A managed batch is one call. `None`: only `max_attempts` and `timeout` bound a call, about 40 s for one whose attempts all hang (see [timeouts](../guides/errors-and-retries.md#timeouts)) |
+| `throttle_base_delay` | `1.0` | Seconds before the first retry after throttling, and before the second round of a managed batch's unprocessed items; doubles each time, with full jitter ([ADR 0033](../adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)) |
+| `throttle_max_delay` | `20.0` | Longest delay after throttling and between rounds of unprocessed items, in seconds |
+| `budget` | `500` | Tokens of the client's retry budget, shared by all its calls: a retry after throttling takes 5, any other retry 14; a call that succeeds gives one back (or its last retry's). A managed batch sending a failed request again in a new round takes them too. With too few left, calls stop retrying (`request.gave_up` with `reason="retry_budget"`, `batch.incomplete` for batches). At least `14`; `None` disables it |
 
 ## `Credentials(...)`
 
@@ -82,7 +87,7 @@ subclasses take `datetime_format` too.
 | `type_attribute` | `"_type"` with `entity`, else `None` | Attribute that stores the entity name |
 | `abstract` | `False` | A base model that is not stored itself |
 | `datetime_format` | inherited, else `"iso"` | How `datetime` fields and automatic timestamps are stored unless a field chooses a codec: `"iso"` (`2026-10-13T08:48:47.966937+00:00`), `"iso_z"` (`2026-10-13T08:48:47.966937Z`), `"epoch"` or `"epoch_ms"` (numbers). Both ISO styles are always read |
-| `write_ids` | inherited, else `True` | Each write that runs alone (not in a transaction or a batch) stores a random id in `_wid`, so that a write whose attempt may have been applied recognises it instead of raising `WriteOutcomeUnknownError` ([ADR 0016](../adr/0016-writes-store-a-write-id.md)) |
+| `write_ids` | inherited, else `True` | Each model write stores an id in `_wid` (a random one when it runs alone, with its unique guard items too; one derived from the token in a `client.transaction()`; none in a batch), so that a write whose attempt may have been applied recognises it instead of raising `WriteOutcomeUnknownError` ([ADR 0016](../adr/0016-writes-store-a-write-id.md), [ADR 0036](../adr/0036-model-transactions-settle-by-write-id.md)) |
 
 ## `field(...)`
 
@@ -90,7 +95,7 @@ subclasses take `datetime_format` too.
 | --- | --- | --- |
 | `default` | none (required) | Value used when none is given |
 | `default_factory` | `None` | Creates the value when none is given (`list`, `set`, `uuid4`, ...); a function of one parameter gets the values of the fields declared before it (`lambda values: values["starts_at"] + timedelta(days=60)`) |
-| `template` | `None` | Derive the value from other fields (`"STATUS#{status}"`); not a constructor argument |
+| `template` | `None` | Derive the value from other fields (`"STATUS#{status}"`, or a `KeyTemplate`); not a constructor argument. Text values of the fields it reads must not contain its separators (`#`) unless `KeyTemplate(..., allow_separators=[...])` names them |
 | `init` | `True` | For type checkers only: templated fields pass `init=False` implicitly |
 | `attribute_name` | the field name | DynamoDB attribute name |
 | `codec` | from the annotation | How the value is stored (`dynamoxy.codecs`) |
@@ -116,7 +121,7 @@ strings, numbers or bytes.
 | --- | --- | --- |
 | `default` | none (required) | Value used when none is given |
 | `default_factory` | `None` | Creates the value (`lambda: uuid4().hex`) |
-| `template` | `None` | Build the key from other fields (`"CUSTOMER#{customer_id}"`) |
+| `template` | `None` | Build the key from other fields (`"CUSTOMER#{customer_id}"`, or a `KeyTemplate`; values hold none of its separators) |
 | `init` | `True` | For type checkers only |
 | `attribute_name` | the field name | DynamoDB attribute name |
 | `codec` | from the annotation | How the value is stored |
@@ -132,7 +137,7 @@ strings, numbers or bytes.
 | --- | --- | --- |
 | `default` | none (required) | Value used when none is given |
 | `default_factory` | `None` | Creates the value |
-| `template` | `None` | Build the key from other fields (`"ORDER#{order_id}"`) |
+| `template` | `None` | Build the key from other fields (`"ORDER#{order_id}"`, or a `KeyTemplate`; values hold none of its separators) |
 | `init` | `True` | For type checkers only |
 | `attribute_name` | the field name | DynamoDB attribute name |
 | `codec` | from the annotation | How the value is stored |
@@ -281,12 +286,19 @@ and TTL settings and never deletes anything.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `target` | required | An in-memory client or `MemoryStore` |
-| `operation` | `None` | DynamoDB operation (`"PutItem"`); every operation when omitted |
-| `table` | `None` | Physical table name; every table when omitted. A call matches when it uses the table, also among others (a batch or transaction of several tables, a PartiQL statement on it) |
-| `error` | `None` | `"throttling"`, `"request_limit"`, `"internal"`, `"unavailable"`, `"conflict"`, `"access_denied"` or any DynamoDB error code |
+| `operation` | `None` | DynamoDB operation (`"PutItem"`, one `dynamoxy operations` lists); every operation when omitted |
+| `table` | `None` | Physical table name, or a model class (its table's name in `target`); every table when omitted. It need not exist yet. A call matches when it uses the table, also among others (a batch or transaction of several tables, a PartiQL statement on it) |
+| `error` | `None` | `"throttling"`, `"request_limit"`, `"internal"`, `"unavailable"`, `"conflict"`, `"replicated_write_conflict"`, `"access_denied"` or any DynamoDB error code (with `message`, a clock skew error is `error="InvalidSignatureException", message="Signature expired: ..."`) |
 | `message` | `None` | Error message |
 | `unprocessed` | `False` | Batch operations return requests unprocessed: those of `table` when it is given (the others are processed), else every request |
 | `latency` | `None` | Seconds to wait before the call runs |
 | `lose_response` | `False` | The call runs, then its response is lost (a `TransportError`, which the client retries), as when a connection drops after a write was applied |
 | `refuse_connection` | `False` | The call fails before its request is sent, as when the connection is refused (a `TransportError` that sent nothing: the client retries every write, and nothing is applied) |
-| `times` | `1` | Number of calls affected |
+| `times` | `1` | Number of calls affected, at least 1; `None`: every matching call until the fault is cancelled or cleared |
+| `after` | `0` | Matching calls to let through before the fault affects one |
+| `throttling_reasons` | `None` | With `error`: the `ThrottlingReasons` of the throttling error (`["TableWriteKeyRangeThroughputExceeded"]`), which `ThrottlingError.reasons`, `request.throttled` events and spans carry; each names the ARN of `table` when it is given |
+
+It returns the `testing.Fault`: `triggered` (calls affected), `remaining`, `pending` and
+`fault.cancel()`. Mistakes (a misspelt operation or error shortcut, `times` below 1, a table name
+DynamoDB refuses or one without the client's `table_prefix`) raise `ValueError` before anything is
+stored.

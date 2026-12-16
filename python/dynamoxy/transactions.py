@@ -25,18 +25,20 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self
 
-from dynamoxy._utils import stored_identity
+from dynamoxy._utils import request_identity
 from dynamoxy.errors import (
     CancellationReason,
     DynamoxyError,
     TransactionCanceledError,
+    WriteOutcomeUnknownError,
     cancellation_reasons,
     condition_failed,
     item_too_large,
     validation_error,
 )
+from dynamoxy.events import EventKind
 from dynamoxy.expressions import Condition, ExpressionBuilder, UpdateAction, as_condition
-from dynamoxy.schema import bound_repository, schema_of
+from dynamoxy.schema import WRITE_ID_ATTRIBUTE, bound_repository, schema_of
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -114,6 +116,8 @@ class Transaction:
     def __init__(self, client: Client, *, token: str | None = None) -> None:
         self.client = client
         self.token = check_token(token)
+        # The ClientRequestToken of the commit: write ids derive from it (ADR 0036).
+        self._request_token = self.token or str(uuid.uuid4())
         self._steps: list[_Step] = []
         self._committed = False
         self._repositories: dict[type, Repository[Any]] = {}
@@ -140,6 +144,15 @@ class Transaction:
         """
         return None if self.token is None else f"{self.token}#{len(self._steps)}"
 
+    def _write_seed(self) -> str:
+        """What the write id of the next operation derives from: the request token and its position.
+
+        The commit settles an unknown outcome by finding one of them in its item (ADR 0036); with
+        an idempotency token, the transaction planned again stores the same ids, and sends the
+        same request.
+        """
+        return f"{self._request_token}#{len(self._steps)}"
+
     def _add(self, description: str, plan: Callable[[], Awaitable[Any]]) -> Self:
         if self._committed:
             raise RuntimeError("this transaction was committed already; start a new one")
@@ -150,24 +163,26 @@ class Transaction:
 
     def create(self, item: Any, *, condition: Condition | bool | None = None) -> Self:
         """Creates an item (fails the transaction if the key exists)."""
-        repository, seed = self._repository(type(item), item), self._version_seed()
+        repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
             f"create {type(item).__name__}",
-            lambda: repository._plan_put(item, "create", condition, version_seed=seed),
+            lambda: repository._plan_put(item, "create", condition, version_seed=seed, write_seed=write_seed),
         )
 
     def put(self, item: Any, *, condition: Condition | bool | None = None) -> Self:
         """Writes an item, replacing any item with the same key."""
-        repository, seed = self._repository(type(item), item), self._version_seed()
+        repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
-            f"put {type(item).__name__}", lambda: repository._plan_put(item, "put", condition, version_seed=seed)
+            f"put {type(item).__name__}",
+            lambda: repository._plan_put(item, "put", condition, version_seed=seed, write_seed=write_seed),
         )
 
     def save(self, item: Any, *, condition: Condition | bool | None = None) -> Self:
         """Writes an item with optimistic locking (versioned models)."""
-        repository, seed = self._repository(type(item), item), self._version_seed()
+        repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
-            f"save {type(item).__name__}", lambda: repository._plan_put(item, "save", condition, version_seed=seed)
+            f"save {type(item).__name__}",
+            lambda: repository._plan_put(item, "save", condition, version_seed=seed, write_seed=write_seed),
         )
 
     def update(
@@ -187,10 +202,12 @@ class Transaction:
         another writer may have changed it since it was read.
         """
         resolved = model or _model_of(target, actions)
-        repository, seed = self._repository(resolved, target), self._version_seed()
+        repository, seed, write_seed = self._repository(resolved, target), self._version_seed(), self._write_seed()
         return self._add(
             f"update {resolved.__name__}",
-            lambda: repository._plan_update(target, actions, condition, upsert, version_seed=seed),
+            lambda: repository._plan_update(
+                target, actions, condition, upsert, version_seed=seed, write_seed=write_seed
+            ),
         )
 
     def delete(self, target: Any, *, condition: Condition | bool | None = None, model: type | None = None) -> Self:
@@ -284,7 +301,10 @@ class Transaction:
         Raises:
             TransactionCanceledError: DynamoDB canceled the transaction; see
                 ``error.cancellation_reasons``.
-            ValueError: More than 100 operations, or none.
+            WriteOutcomeUnknownError: An attempt may have been applied and no item the
+                transaction puts or updates holds its write id (ADR 0036).
+            ValidationError: More than 100 operations, two operations on one item, or a value or
+                key DynamoDB would refuse (a transaction without operations does nothing).
         """
         if self._committed:
             raise RuntimeError("this transaction was committed already")
@@ -320,11 +340,13 @@ class Transaction:
                     "transact_write_items",
                     "TransactWriteItems",
                     transact_items=operations,
-                    client_request_token=self.token or str(uuid.uuid4()),
+                    client_request_token=self._request_token,
                 )
             except TransactionCanceledError as error:
                 self._explain(error, owners)
                 raise
+            except WriteOutcomeUnknownError as error:
+                await self._settle(error, plans)
         # Every write was made: each instance is finalized even when a hook of another one raises.
         errors: list[Exception] = []
         for plan in plans:
@@ -334,6 +356,37 @@ class Transaction:
                 errors.append(error)
         if errors:
             raise errors[0]
+
+    async def _settle(self, error: WriteOutcomeUnknownError, plans: list[_WritePlan]) -> None:
+        """Returns when an item the transaction writes holds its write id: the transaction was applied.
+
+        A transaction is applied whole or not at all, so one item that holds the id this
+        transaction derived for it proves that every operation was applied (ADR 0036). The items
+        are read with strong consistency, one by one, until one holds its id. Otherwise ``error``
+        is raised: the transaction may not have been applied, may still be in flight, or another
+        writer may have written its items since (a transaction of deletes and checks only, or of
+        models with ``write_ids=False``, stores no id and stays unknown).
+        """
+        for plan in plans:
+            if plan.write_id is None or not plan.plan.operations:
+                continue
+            repository = plan.repository
+            try:
+                item = await repository._get_raw(plan.key, consistent=True)
+            except DynamoxyError:
+                raise error from None  # the transaction's outcome is what matters; the read changes nothing
+            if item is not None and item.get(WRITE_ID_ATTRIBUTE) == plan.write_id:
+                self.client.events.emit(
+                    EventKind.REQUEST_OUTCOME_SETTLED,
+                    "a transaction was applied by an earlier attempt (an item holds its write id)",
+                    {
+                        "operation": "TransactWriteItems",
+                        "table": repository.table_name,
+                        "model": repository.model_class.__name__,
+                    },
+                )
+                return
+        raise error
 
     def _check_items_once(
         self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]
@@ -372,7 +425,7 @@ class Transaction:
             key = {name: item.get(name) for name in plan.repository.schema._key_attributes}
         if key is None:
             return None
-        return (operation["table_name"], frozenset((name, stored_identity(value)) for name, value in key.items()))
+        return (operation["table_name"], frozenset((name, request_identity(value)) for name, value in key.items()))
 
     def _drop_absence_checks(
         self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]

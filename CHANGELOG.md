@@ -8,110 +8,207 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.9.0] - Unreleased
+
+This release makes dynamoxy's defaults safe for a production service, after a review of its
+retries, timeouts, inputs and stored keys. Calls are bounded (a retry budget, a backoff for
+throttling, `total_timeout`, `max_connections`), inputs from requests fail as `ValidationError`
+before any request, cursors can be sealed, and unknown outcomes of more writes settle by
+themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
+
+### Upgrading to 0.9.0
+
+- **`ValueError` became `ValidationError`** for invalid input: key values a field refuses, a
+  `None` key value, keys outside a `SortKeyPrefix` or claimed by another model, template values
+  stored as no attribute, invalid cursors, two sort key conditions, query mistakes DynamoDB would
+  refuse (`consistent=True` on a global index, a query filter or a global index projection of
+  an attribute the index does not hold). Catch `dynamoxy.ValidationError` (answer it
+  with a 400) where you caught `ValueError`; `ValueError` stays for mistakes in the call, such as
+  a missing key argument or an unknown index ([ADR 0030](docs/adr/0030-refused-key-values-raise-validation-error.md),
+  [0034](docs/adr/0034-query-mistakes-raise-dynamodbs-error-before-the-request.md),
+  [0041](docs/adr/0041-the-last-refused-keys-raise-validation-error.md)).
+- **Text values of fields that key templates read must not contain the template's separators**
+  (`#` in `"ORDER#{order_id}"`), and keys given as stored values must fit their template. Items
+  already stored read, update and delete as before, but a `save()` or `put()` of one whose value
+  holds a separator raises `ValidationError`: name the field in
+  `KeyTemplate("...", allow_separators=["field"])` if the layout needs such values, or migrate
+  them ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
+- **Partition key values starting with `_unique#`** (the guard items' key space) are refused by
+  every model write ([ADR 0032](docs/adr/0032-writes-refuse-keys-of-guard-items.md)).
+- **`get_or_raise`, `exists` and `batch_get` are model API names**: a field of that name raises
+  `TypeError` at class creation; rename it and keep the stored name with `attribute_name=`
+  ([ADR 0039](docs/adr/0039-model-classmethods-for-every-read-by-key.md)).
+- **Retries take longer after throttling and are budgeted**: up to 7 s of backoff with four
+  attempts (was 0.35 s), up to 71 s between a managed batch's rounds, and calls stop retrying
+  once the client's retry budget is spent. Latency-bound paths set
+  `RetryPolicy(total_timeout=...)`; batch jobs that must retry every call set `budget=None`.
+  Tests that inject throttling set `throttle_base_delay=0` and `throttle_max_delay=0`
+  ([ADR 0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)).
+- **A client has at most `max_connections=128` requests in flight**, and an attempt waits for a
+  slot for at most its `timeout`; raise it (or pass `None`) for very high concurrency per client
+  ([ADR 0035](docs/adr/0035-bounded-connections.md), [0040](docs/adr/0040-how-long-a-call-takes-with-the-defaults.md)).
+- **New error classes**: a refused signature of a host whose clock is off raises `ClockSkewError`
+  (was `AccessDeniedError`), and a replicated write conflict `ReplicatedWriteConflictError` (was
+  `ServiceError`) ([ADR 0038](docs/adr/0038-classify-clock-skew-limits-and-replicated-write-conflicts.md)).
+- **`query.after(cursor)` refuses cursors of another partition** with `InvalidCursorError`
+  before the request ([reading data](docs/guides/reading-data.md#sealed-cursors)).
+- **`testing.inject_fault()` checks its arguments** and returns a `testing.Fault` handle instead
+  of `None`: a misspelt operation or error, `times` below 1 or a table name without the client's
+  `table_prefix` raise `ValueError` (#190).
+- **The in-memory backend follows DynamoDB's table rules** (one TTL change an hour, no
+  `DeleteTable` while an index is being created, point-in-time restores within the window):
+  tests that toggle TTL twice or restore to "now" need to change.
+
 ### Added
 
-- dynamoxy is tested with ty (Astral's type checker, from 1.4) as well as pyright, mypy and
-  pyrefly: the typing suite (`scripts/check_typing.py`) and the examples run under all four in
-  CI, and ty checks the library's sources too. ty infers the same types for the public API as the
-  others, with no known gaps; note that it ignores `# type: ignore[code]` comments with other
-  checkers' codes ([getting started](docs/guides/getting-started.md#type-checkers)).
 - `Client(cursor_secret=...)` seals the cursors of pages: encrypted and authenticated with
-  AES-256-GCM-SIV (in the Rust core) and bound to the query's table, index and partition, so API
-  clients can neither read the key values in a cursor nor forge one or take it to another query;
-  `after()` refuses any other cursor with `InvalidCursorError`. A list of secrets rotates them
-  ([ADR 0031](docs/adr/0031-sealed-cursors.md), [reading data](docs/guides/reading-data.md#sealed-cursors)).
-- `RetryPolicy(total_timeout=...)` bounds a call's total time across its attempts and delays: no
-  retry starts past it, the last attempt's timeout is cut to the time left, and the call ends as
-  when its attempts run out (its last error, or `WriteOutcomeUnknownError` for a write that may
-  have been applied, which model writes settle by write id). `request.gave_up` and
-  `batch.incomplete` have a `reason` field. It replaces the guide's advice to wrap calls in
-  `asyncio.timeout()`, which raises `TimeoutError` without settling or recording the call
+  AES-256-GCM-SIV and bound to the operation, table, index and partition, so API clients can
+  neither read the key values in a cursor nor forge one or take it to another query; a list of
+  secrets rotates them ([ADR 0031](docs/adr/0031-sealed-cursors.md),
+  [reading data](docs/guides/reading-data.md#sealed-cursors)).
+- `RetryPolicy(total_timeout=...)` bounds a call across its attempts, delays and waits for a
+  connection slot; the call ends as when its attempts run out (its last error, or
+  `WriteOutcomeUnknownError` for a write that may have been applied). Prefer it to
+  `asyncio.timeout()`, which neither settles nor records the call
   ([errors and retries](docs/guides/errors-and-retries.md#timeouts)).
+- A client-wide retry budget, `RetryPolicy(budget=500)`, as in the AWS SDKs' standard retry mode:
+  a retry after throttling takes 5 tokens, any other 14, a success gives them back, and with too
+  few left calls stop retrying (`request.gave_up` with `reason="retry_budget"`), so an outage is
+  not multiplied by `max_attempts`. `RetryPolicy(throttle_base_delay=1.0, throttle_max_delay=20.0)`
+  is the backoff after throttling (a transaction canceled by throttling included) and between a
+  managed batch's rounds ([ADR 0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)).
+- `Client(max_connections=128)` bounds a client's requests in flight and so its HTTP
+  connections (before, a burst of 500 calls opened 500); waits of 100 ms or longer emit
+  `request.queued`, and a wait ends after the attempt's `timeout`.
+  `Client(connection_idle_timeout=30.0)` closes idle connections
+  ([ADR 0035](docs/adr/0035-bounded-connections.md),
+  [deployment](docs/guides/deployment.md#connections-and-concurrency)).
+- The errors-and-retries guide states how long a call can take with the defaults: about 40 s
+  when every attempt hangs, 80 s when the client's slots are saturated too, a settlement read
+  after an unknown outcome, and up to 71 s between a managed batch's rounds
+  ([ADR 0040](docs/adr/0040-how-long-a-call-takes-with-the-defaults.md)).
+- Errors that a retry fixes are retried: a clock skew error once, at once (the AWS SDK corrects
+  its clock), `LimitExceededException` for too many control-plane operations at once (with
+  throttling's backoff), and `ReplicatedWriteConflictException` of multi-Region strongly
+  consistent global tables. `ThrottlingError.reasons` keeps DynamoDB's throttling reasons
+  (`dynamoxy.ThrottlingReason`), which tell a hot partition key from a table or index at its
+  capacity; they are in `request.throttled` events, spans and
+  `testing.inject_fault(throttling_reasons=[...])`
+  ([ADR 0038](docs/adr/0038-classify-clock-skew-limits-and-replicated-write-conflicts.md),
+  [why DynamoDB throttled](docs/guides/errors-and-retries.md#why-dynamodb-throttled)).
+- Model writes that run as a transaction settle an unknown outcome by their write id, as single
+  writes do: `create()`, `put()`, `save()` and `update()` of models with `unique` fields, their
+  deletes without a version or condition, `client.transaction()` commits that put or update a
+  model item (such items now store a `_wid` derived from the transaction's token) and
+  `repair_unique()` fixes succeed after a lost response whose retries ran out, instead of raising
+  `WriteOutcomeUnknownError` ([ADR 0036](docs/adr/0036-model-transactions-settle-by-write-id.md)).
+- `Model.get_or_raise(...)`, `Model.exists(...)` and `Model.batch_get(keys)` are classmethods of
+  native and pydantic models, with the optional client of `Model.get`
+  ([ADR 0039](docs/adr/0039-model-classmethods-for-every-read-by-key.md)).
+- Query mistakes fail before the request with a `ValidationError` that names the field and says
+  what to write instead: `where()` on a field that is not the sort key (naming the `index=` whose
+  sort key it is), `is_in()`, `!=`, `|`, `~` or `&` in `where()`, `begins_with()` on a number sort
+  key, reversed `between()` bounds, a query `filter()` on a key attribute. A missing table's
+  `ResourceNotFoundError` names the table (model, `table_prefix`, region or endpoint, `.table`),
+  and a failure to connect is one line naming the endpoint and the cause
+  ([ADR 0034](docs/adr/0034-query-mistakes-raise-dynamodbs-error-before-the-request.md),
+  [mistakes that say what to change](docs/guides/errors-and-retries.md#mistakes-that-say-what-to-change)).
+- Type checkers: dynamoxy is tested with ty as well as pyright, mypy and pyrefly, and pydantic's
+  mypy plugin reads `PydanticModel` classes (declare their indexes
+  `ClassVar[dynamoxy.GlobalIndex]`) ([getting started](docs/guides/getting-started.md#type-checkers),
+  [pydantic models](docs/guides/pydantic.md#differences-from-native-models)).
+- Documentation: a [security guide](docs/guides/security.md) (threat model, guarantees, what
+  applications must do), a [global tables](docs/guides/deployment.md#global-tables) section, and
+  every Python example of the README, guides, usage guide and skill runs and type-checks in CI.
 
 ### Changed
 
-- [**breaking**] Model writes (`create`, `put`, `save`, `update`, upserts, `delete`, and their
-  forms in transactions and batches, and `tx.check()`) refuse a partition key value that starts with `_unique#`,
-  the key space of unique values' guard items in the same table, with `ValidationError` before any
-  request; such writes replaced, changed or deleted guard items, which let a key value from a
-  request free or take a unique value ([ADR 0032](docs/adr/0032-writes-refuse-keys-of-guard-items.md)).
-- [**breaking**] `query.after(cursor)` refuses a cursor of a query of another partition (another
-  tenant's, say) with `dynamoxy.InvalidCursorError`, a `ValidationError` with a `FieldError` for
-  `cursor`, before any request, where DynamoDB refused it with an unexplained `ValidationError`
-  ("The query can return at most one row and cannot be restarted", or the like). An invalid
-  cursor, or one longer than 65,536 characters, raises it too (`dynamoxy.query.decode_cursor()`
-  included), where it raised `ValueError`: a cursor is input from a client, like a key value.
-  So does a cursor whose key does not hold exactly the key attributes of what a model's query
-  reads, before the request.
-- [**breaking**] A key value that its field refuses (`User.get(client, "not valid")`,
-  `User.key(...)`, `query(email=...)`, `dynamoxy.Get(...)`, keys of writes) raises
-  `ValidationError` with the field's `FieldError` in `.errors`, as the constructor and update
-  actions do, where it raised a plain `ValueError`; so does a key outside a model's
-  `SortKeyPrefix`. Applications needed two handlers for one kind of invalid input, and those
-  catching only `ValidationError` answered such requests with a 500. Code that catches
-  `ValueError` around reads by key catches `dynamoxy.ValidationError` now
-  ([ADR 0030](docs/adr/0030-refused-key-values-raise-validation-error.md)).
-- [**breaking**] The in-memory backend follows three rules of DynamoDB that MiniStack 1.6 models
-  too: it allows one change of a table's Time to Live an hour (a second `UpdateTimeToLive` within
-  the hour raises `ValidationError`, "Time to live has been modified multiple times within a fixed
-  interval"; `enable_time_to_live()` and `disable_time_to_live()` say so and what to do), refuses
-  `DeleteTable` while the table or one of its global indexes is being created
-  (`ResourceInUseError`), and keeps the history of tables with point-in-time recovery: a restore
-  reads the table as it was at the requested time, which must lie between the earliest restorable
-  time and the latest, five minutes behind the current time (`BackupError`,
-  `InvalidRestoreTimeException`, otherwise). It restored the current items before. Tests that
-  toggle Time to Live twice, or restore to the latest time and expect the writes just made, need
-  to change.
+- [**breaking**] **testing:** `testing.inject_fault()` checks its arguments before it stores anything: a
+  misspelt operation (`"PutItems"`) or error shortcut, a `times` below 1, a negative `after`, a
+  table name DynamoDB would refuse or one without the client's `table_prefix` raise `ValueError`
+  with what to write (a misspelt fault used to wait forever, and `times=-1` raised
+  `OverflowError`). It returns a `testing.Fault` handle (`triggered`, `remaining`, `pending`,
+  `cancel()`) instead of `None`; `times=None` lasts until the fault is cleared, `after=N` lets N
+  matching calls through first, and `table=` takes a model class. `testing.pending_faults()`,
+  `testing.clear_faults()`, `testing.clear()` and `testing.reset()` take a client or a store.
+  `MemoryStore.inject_fault()` raises `ValueError` rather than `ValidationError` for an invalid
+  combination of arguments ([testing](docs/guides/testing.md#simulating-failures), #190).
+- `scan().segments(n)` reads `concurrency=` segments at once (16 by default), each to its end,
+  where it started all `n` at once (up to 1,000,000 requests in flight)
+  ([reading data](docs/guides/reading-data.md#scans), #302).
+- `query(email=...)` without `index=` says which index to query, and a model constructor called
+  with positional arguments says that fields are keyword arguments.
+- The usage guide (`dynamoxy guide`) and the skill for applications state each rule once, with
+  this release's features where an agent looks for them.
+
+### Security
+
+- Model writes refuse partition keys in the guard items' key space (`_unique#`), which let a key
+  value from a request free or take another user's unique value
+  ([ADR 0032](docs/adr/0032-writes-refuse-keys-of-guard-items.md)).
+- Key template values with separators no longer reach another entity's item (`order_id="5#LINE#1"`
+  replaced a line item) ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
+- Numbers outside DynamoDB's range are refused when validated, before their digits are written
+  out: a 14-character request value such as `"1e999999999999"` took gigabytes of memory, and
+  `int(Decimal("1e1000000"))` half a minute of the event loop.
+- DynamoDB's messages that quote values (`between()` bounds, `AttributeValue: {S:...}`) leave the
+  values out on both backends, transactions' cancellation reasons included.
+- Error messages no longer show the keys of maps, which are often user ids or email addresses
+  and reached logs, traces and API error bodies: the codecs and the core's conversions name a
+  map's member by its position (`scores: .<key 1>: expected int, got str`,
+  `m.<key 0>[0].<key 0>: ...`), and paths into maps (update methods' `Scores.points["ada@..."]`,
+  overlapping paths, projections, key conditions) and pydantic's error locations say `.<key>`.
+  Attribute names of items, field names of documents and pydantic models (aliases included),
+  union members and list and tuple positions are still shown, and `FieldError.value` keeps the
+  whole map for code that needs the key (#303, #315).
+- `Client(endpoint_url=...)` refuses a URL with credentials in it, which the connect event logged.
+- Cursors with characters outside URL-safe base64 raise `InvalidCursorError` (they decoded as the
+  cursor without them; Python 3.15 warned on `+` and `/`).
+- The generated decoder writes field and attribute names with `str`'s own `repr()` (a `str`
+  subclass's `__repr__` ran when the schema was built), and `field(attribute_name=...)` must be
+  a `str`.
+- CI and the release workflows pin every action to a commit, audit locked Rust and Python
+  dependencies (`cargo deny`, `uv audit`), and fuzz the expression language, PartiQL, numbers and
+  cursor decoding weekly, with stateful property tests of model operations.
 
 ### Fixed
 
+- A value DynamoDB cannot store (a NaN, a number out of range) in a transaction, a batch, a
+  batch writer, a PartiQL statement or a cursor raised `TypeError` or `ValueError` where the same
+  value in a `put()` raised `ValidationError`; all raise `ValidationError` now (#304).
 - Writes of models with unique attributes that read the item first (`put()` of an instance that
-  was not loaded, `update()` and `delete()` by key) are planned again when another writer
-  created the item, or changed its unique values, between the read and the write, as `update()`
-  and `delete()` of loaded instances were; they raised `ConditionalCheckFailedError` for a write
-  that had no condition. Found by the new stateful property tests (#176).
-- A transaction's delete by key of a model with unique attributes, when the read found no item,
-  requires that there is still none when it commits: the transaction could commit while another
-  writer created the item, which then stayed, with its guards, though the transaction deleted it.
-- `commit()` refuses a transaction with two operations on one item, a guard item included (two
-  creates that take one unique value, or an update that frees a value a create takes), with a
-  `ValidationError` naming the steps, before any request, where DynamoDB refused it with an
-  unexplained `ValidationError` ("Transaction request cannot include multiple operations on one
-  item").
-- After a transaction's commit, an updated instance whose version the commit did not check (an
-  unversioned model, or an instance that was never loaded) is read as stored, where it was
-  evaluated from its own values: another writer's changes were missing from it, and a versioned
-  instance took the new version with them, so its next `save()` passed the version check and
-  overwrote those changes.
-- An upsert (`update(instance, ..., upsert=True)`) that creates the item renders derived
-  attributes (templates such as `rank = "SCORE#{score:08d}"`) from the values it stores, where it
-  rendered them from the instance's: an increment of a never-written instance's `score` of 5
-  stored `score` 1 with the rank of 6.
-- `Decimal` fields refuse numbers outside DynamoDB's range (magnitudes from 1E-130 to below
-  1E+126) when they are validated, and `int` fields refuse such `Decimal`s, before anything writes
-  their digits out: a 14-character request value such as `"1e999999999999"` in a unique field or a
-  key template took gigabytes of memory, and `int(Decimal("1e1000000"))` half a minute of the
-  event loop, before the core refused the number.
-- DynamoDB's messages that quote values (a `between()` whose lower bound is greater than its
-  upper one names both, `AttributeValue: {S:...}`) leave the values out on both backends, also in
-  transactions' cancellation reasons: such messages reach `str()` of the error, logs and span
-  statuses, and the bounds of a range often come from a request.
-- `Client(endpoint_url=...)` refuses a URL with credentials in it (`user:password@`), which the
-  connect event would have logged.
-- `field(attribute_name=...)` must be a `str` (a `TypeError` when the model's schema is built),
-  and the generated decoder writes field and attribute names with `str`'s own `repr()`: a `str`
-  subclass whose `__repr__` returned code ran it when the schema was built.
-- A failed `tx.check()`, and a failed `condition=` of a dict-level transaction operation
-  (`tx.put_item()`, ...), give the cancellation reason a `ConditionalCheckFailedError` (with
-  `.item`, `None` when no item has the key, and `.key`) in `reason.error` and `error.errors`, as
-  the transactions guide said, where they gave `None`. Cancellation reasons also have `.step`, the
-  position of the `tx.*()` call that planned the operation: `.index` counts the guard items of
-  unique values too, so it did not tell which call failed. `TransactionCanceledError`'s docstring
-  points to `.cancellation_reasons` instead of the raw `.reasons`.
-- `table.delete_table()` and `client.delete_tables()` wait until a table being created or updated,
-  or an index being created or deleted, is active, and delete it then, where they raised
-  `ResourceInUseError` ("Cannot delete table while indexes are being created, updated, or
-  deleted"), also with `wait=False`.
+  was not loaded, `update()` and `delete()` by key) are planned again when another writer created
+  the item or changed its unique values in between, as writes of loaded instances were, where
+  they raised `ConditionalCheckFailedError`; so is an upsert by key of a model with templates
+  whose item was deleted in between. Found by the new stateful property tests (#176).
+- A transaction's delete by key of a missing item of a model with unique attributes requires
+  that none exists at the commit: another writer's item could stay, with its guards.
+- `commit()` refuses a transaction with two operations on one item (guard items included) with a
+  `ValidationError` naming the steps, before any request.
+- After a commit, an updated instance whose version the commit did not check is read as stored,
+  where it was evaluated from its own values and could lose another writer's changes at its next
+  `save()`.
+- An upsert that creates the item renders derived attributes from the values it stores, not the
+  instance's (an increment stored `score` 1 with the rank of 6).
+- A failed `tx.check()` or `condition=` of a dict-level transaction operation gives its
+  cancellation reason a `ConditionalCheckFailedError` (with `.item` and `.key`); reasons have
+  `.step`, the position of the `tx.*()` call that planned them.
+- `table.delete_table()` and `client.delete_tables()` wait until a table or index being created
+  or updated is active, then delete it, where they raised `ResourceInUseError`.
+- A managed batch whose request fails with a clock skew error ends with its items unprocessed,
+  where it sent the request again in every round.
+- Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
+  they were clamped to another number.
+
+### Performance
+
+- **testing:** The in-memory backend no longer walks the whole table for `DescribeTable` (so
+  `table.exists()`, `ensure_tables()` and every waiter round), PartiQL `SELECT` pages, item
+  collection metrics and parallel scan segments: table and index sizes are kept as items change,
+  a `SELECT` reads only the partitions its `WHERE` clause names and stops when its page is full,
+  and each scan segment is one range of keys. On a table of 100,000 items, `DescribeTable` takes
+  9 µs instead of 145 ms and a `SELECT` page of 10 rows 18 µs instead of 11 ms; answers are
+  unchanged, except which parallel scan segment holds an item (#181).
 
 ## [0.8.1] - 2026-12-05
 

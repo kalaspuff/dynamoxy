@@ -65,7 +65,8 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | `VersionConflictError` | concurrent modification | reload and retry, or 409 |
 | `ConditionalCheckFailedError` | your business condition failed | depends |
 | `TransactionCanceledError` | see `.cancellation_reasons` / `.errors` | depends |
-| `ThrottlingError`, `TransportError`, `InternalServerError` | still failing after retries | 503, retry later |
+| `ThrottlingError`, `TransportError`, `InternalServerError`, `ReplicatedWriteConflictError` | still failing after retries | 503, retry later |
+| `ClockSkewError` | the host's clock is more than 5 minutes off | 503; fix the clock (NTP) |
 
 All dynamoxy errors are classes of `dynamoxy.errors` (also exported by `dynamoxy`), the module
 tracebacks name, and derive from `DynamoxyError`. They say whether retrying may help
@@ -82,10 +83,30 @@ pickle because of an attribute, whichever pickler sends it. Copies (`copy.copy`,
 `copy.deepcopy`) keep every attribute.
 
 Messages are safe to log: they name models, fields and types, never keys or values, which may be
-personal data. The errors carry those as attributes, and the messages say where: `User does not
+personal data. Keys of maps are data too: a message names a map's member by its position,
+`scores: .<key 1>: expected int, got str` (pydantic's own checks say `scores.<key>`), and
+`FieldError.value` holds the map. The errors carry those as attributes, and the messages say where: `User does not
 exist (see .key)`, `User.email: the value is already used by another item (see .value)`. Log
 `error.key` yourself only when your keys are not personal data. `FieldError.value` holds the value
 that failed validation or decoding (`str()` and `repr()` leave it out).
+
+## Mistakes that say what to change
+
+Common mistakes fail with a message that names the field, the table or the endpoint and says what
+to write instead, before any request where dynamoxy can tell:
+
+| Mistake | What it raises |
+| --- | --- |
+| `where()` on an attribute that is not the sort key, `is_in()`, `!=`, `\|`, `~`, a function other than `begins_with()`, a comparison with another attribute or several conditions in it, `begins_with()` on a number | `ValidationError`, before the request: `Entry.query().where(): amount is not the sort key of the table (seq), and DynamoDB's key conditions take the sort key only: filter on amount with .filter()` |
+| `filter()` of a query on a key attribute of what it reads | `ValidationError`, before the request: `... seq is the sort key of the table: put its condition in .where()` |
+| `between()` with its lower bound above its upper bound (in `where()` or `filter()`) | `ValidationError`, before the request, without the bounds |
+| `users.query(email=...)` without `index=` | `ValueError`: `User: the key needs user_id=...; email= gives the partition key of index 'by_email': query it with index=User.by_email` |
+| a table that does not exist (no `ensure_tables()`, another `table_prefix`, region or endpoint) | `ResourceNotFoundError` naming the table: `GetItem failed: table 'prod-users' (User, table 'users' with table_prefix 'prod-') does not exist in region eu-west-1: create it (await client.ensure_tables(User)), or check the client's region, endpoint_url and table_prefix (...)`; `.table` is `"prod-users"` |
+| a wrong `endpoint_url` or a server that is not running | `TransportError`, after the retries: `GetItem failed: cannot connect to http://localhost:8000: Connection refused (os error 111)` |
+
+The query mistakes raise the `ValidationError` DynamoDB would answer them with (it raised it before
+too, with a message that named the wrong attribute or none), so code that catches
+`ValidationError` around queries keeps working; `.errors` holds a `FieldError` for the field.
 
 ## Automatic retries
 
@@ -95,11 +116,26 @@ The core retries retryable failures with exponential backoff and full jitter:
   `RequestLimitExceeded`),
 - server errors (HTTP 5xx, `InternalServerError`, `ServiceUnavailable`),
 - `TransactionConflictException` and transactions canceled only by conflicts or throttling,
+- `ReplicatedWriteConflictException`: a write to a global table with multi-Region strong
+  consistency met a write of the same item in another Region (nothing was applied),
+- `LimitExceededException` when too many control-plane operations run at once (`Only 10 tables
+  can be created, updated, or deleted simultaneously`, the account's 500 concurrent operations),
+  with the backoff and budget cost of throttling,
+- clock skew: a signature DynamoDB refused because the host's clock is more than five minutes off
+  (`InvalidSignatureException: Signature expired: ...`, or a signature error whose response's
+  `Date` is more than five minutes from the local clock). The AWS SDK corrects its clock from that response,
+  so the attempt is retried once, at once; a second refusal raises `ClockSkewError`, which says
+  to synchronize the clock (NTP), rather than `AccessDeniedError` (a managed batch then ends
+  with its items unprocessed, rather than sending them again in new rounds),
 - timeouts and connection failures (unless `RetryPolicy(retry_timeouts=False)`).
 
-Conditional failures, validation errors and access errors are never retried. Each retry emits
+Conditional failures, validation errors and access errors are never retried, nor are the
+`LimitExceededException`s that waiting a few seconds does not fix: a table creates or deletes one
+online index at a time, which takes minutes (`ensure_tables()` waits for each index before the
+next), and quotas (tables per account, tags, throughput decreases a day) need a change. Each retry emits
 `request.retry` (and `request.throttled`); a call that gives up emits `request.gave_up`, whose
-`reason` says why: `max_attempts`, or `total_timeout` (see [Timeouts](#timeouts)).
+`reason` says why: `max_attempts`, `retry_budget` (see below), `total_timeout` or
+`max_connections` (no slot was free for the retry within `timeout`; see [Timeouts](#timeouts)).
 
 <!-- example: setup
 assert (await register("u1", "ada@example.com", "Ada")).status == 201
@@ -108,24 +144,100 @@ assert (await register("u3", "cy@example.com", "")).status == 400
 -->
 
 ```python
-dynamoxy.Client(retry=dynamoxy.RetryPolicy(max_attempts=8, base_delay=0.1, max_delay=10))  # batch jobs
+dynamoxy.Client(retry=dynamoxy.RetryPolicy(max_attempts=8, base_delay=0.1, max_delay=10, budget=None))  # batch jobs
 dynamoxy.Client(retry=dynamoxy.RetryPolicy.none(), timeout=0.5)                          # tight latency budgets
 ```
 
 The delay before retry *r* (the first retry is 1) is random between 0 and
-`min(max_delay, base_delay * 2^(r-1))`.
+`min(max_delay, base_delay * 2^(r-1))`. After throttling (a transaction canceled because one
+of its operations was throttled too), and between the rounds of a managed batch's unprocessed
+items, `throttle_base_delay` and `throttle_max_delay` take their place (1 s
+and 20 s by default, as in the AWS SDKs): a partition or table at its limit needs time, not
+another request at once. A throttled call with the default four attempts waits up to 7 s in
+all; bound it with `total_timeout` where latency matters.
+
+A client also has a retry budget, shared by all its calls ([ADR
+0033](../adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)): `RetryPolicy(budget=500)`
+tokens, of which a retry after throttling takes 5 and any other retry 14. A call that succeeds
+gives one back (or, after retries, its last retry's). When too few are left, calls stop retrying
+and raise their error at once (`request.gave_up` with `reason="retry_budget"`), so an outage or
+a throttled table does not get every call sent `max_attempts` times. `budget=None` disables it,
+for a batch job that should retry every call however the others fare.
+
+```python
+dynamoxy.Client(retry=dynamoxy.RetryPolicy(budget=None, throttle_max_delay=60))  # a nightly import
+```
+
+### Why DynamoDB throttled
+
+DynamoDB says why it throttled a request: `ThrottlingError.reasons` holds a
+`dynamoxy.ThrottlingReason` for each limit it hit, with `.reason` (`<Table|Index><Read|Write><Limit>`)
+and `.resource` (the ARN of the table or index). The limit tells what to change:
+
+| Limit in `.reason` | What hit it | Usually |
+| --- | --- | --- |
+| `KeyRangeThroughputExceeded` | one partition: a hot partition key | spread the writes over more key values (write sharding), cache hot reads |
+| `ProvisionedThroughputExceeded` | the table's or index's provisioned capacity | raise it, or use auto scaling or on-demand mode |
+| `AccountLimitExceeded` | the account's per-table quota in on-demand mode | ask AWS for a higher quota |
+| `MaxOnDemandThroughputExceeded` | the table's or index's configured on-demand maximum | raise `max_read_request_units`/`max_write_request_units` |
+
+An `Index...` reason names a global secondary index: its writes are throttled when the index
+cannot keep up, which throttles the table's writes too. The reasons are also in the
+`request.throttled` events of every throttled attempt (field `reasons`: `TableWriteKeyRangeThroughputExceeded
+arn:aws:dynamodb:...:table/users`, comma-separated), in the error's message and, with
+OpenTelemetry, in the span's `dynamoxy.throttling_reasons`. They name tables and limits, never
+keys or values.
+
+<!-- example: setup
+dynamoxy.testing.inject_fault(
+    client,
+    operation="GetItem",
+    error="ThrottlingException",
+    throttling_reasons=["TableReadKeyRangeThroughputExceeded"],
+    times=4,
+)
+hot_keys: list[dynamoxy.ThrottlingReason] = []
+-->
+
+```python
+try:
+    await users.get("u1")
+except dynamoxy.ThrottlingError as error:
+    hot_keys = [reason for reason in error.reasons if reason.reason.endswith("KeyRangeThroughputExceeded")]
+```
+
+<!-- example: setup
+assert hot_keys and hot_keys[0].reason == "TableReadKeyRangeThroughputExceeded"
+-->
 
 ## Timeouts
 
-`timeout` limits each attempt (default 10 s), `connect_timeout` the connection (default 3.1 s).
-Without a limit of its own, a call's total time is at most about `max_attempts * timeout` plus
-delays (about 40 s by default). `RetryPolicy(total_timeout=...)` bounds it: no retry starts when
-its delay would end past the limit, and the last attempt's timeout is cut to the time that is
-left. The call then ends as when its attempts run out: it raises the last attempt's error, or
-`WriteOutcomeUnknownError` for a write that may have been applied (and a model write settles
-that by its write id, in reads of their own), and `request.gave_up` says why
-(`reason="total_timeout"`). A managed batch is one call: its rounds stop at the limit, and what
-is left is reported unprocessed (`batch.incomplete`).
+`timeout` limits each attempt (default 10 s), `connect_timeout` the connection (default 3.1 s),
+and an attempt waits for one of the client's `max_connections` slots for at most `timeout` too
+(when none is free by then, a first attempt raises a retryable `TransportError` that sent
+nothing, and a retry ends the call with the error it retried, `request.gave_up` with
+`reason="max_connections"`). Without
+`total_timeout`, the defaults bound a call as follows ([ADR
+0040](../adr/0040-how-long-a-call-takes-with-the-defaults.md)):
+
+| What happens | How long the call takes at most |
+| --- | --- |
+| DynamoDB answers at once with a retryable error (5xx, a conflict) | 4 attempts and up to 0.35 s of delays |
+| DynamoDB throttles every attempt | 4 attempts and up to 7 s of delays (3.5 s on average) |
+| Every attempt hangs (an endpoint that does not answer) | 4 × 10 s, about 40 s |
+| The same, and every slot is taken by other hanging calls | 4 × (10 s wait + 10 s attempt), about 80 s |
+| A model write whose outcome stays unknown | the write, then one consistent read to settle it (bounded the same way) |
+| A managed batch whose items stay unprocessed | 8 rounds, up to 71 s of delays between them, plus its requests |
+
+That suits batch jobs and workers, not a web request. `RetryPolicy(total_timeout=...)` bounds a
+call: no retry starts when its delay would end past the limit, a wait for a slot ends at it, and
+the last attempt's timeout is cut to the time that is left. The call then ends as when its
+attempts run out: it raises the last attempt's error, or `WriteOutcomeUnknownError` for a write
+that may have been applied, and `request.gave_up` says why (`reason="total_timeout"`). A model
+write settles an unknown outcome afterwards, by its write id, in a consistent read with a
+`total_timeout` of its own, so such a write can take up to twice the limit. A managed batch is
+one call: its rounds stop at the limit, and what is left is reported unprocessed
+(`batch.incomplete`).
 
 ```python
 dynamoxy.Client(timeout=1, retry=dynamoxy.RetryPolicy(total_timeout=2.5))  # an API with a 3 s budget
@@ -203,13 +315,25 @@ progress finish.
 Model writes settle most of these themselves. Each write that runs alone stores a random id in
 the item (`_wid`, [ADR 0016](../adr/0016-writes-store-a-write-id.md)); when the outcome is
 unknown, the repository looks at the item DynamoDB returned with the failed condition, or reads
-it when an update was not sent again. If the item holds this write's id, the write was applied:
-`create()`, `save()`, `update()` and `increment()` succeed, run their hooks once and emit
-`request.outcome_settled`. The outcome stays unknown when another writer wrote in between, for
-deletes, for the dict-level API, for models declared with `write_ids=False`, and for writes
-that run as a transaction: those of a model with `unique` fields that write guard items
-(a `create()`, `put()`, `save()` or `update()` that sets, changes or removes a unique field's
-value: a new item's `None` writes no guard).
+it with strong consistency when no answer returned it (an update not sent again, or attempts
+that ran out). If the item holds this write's id, the write was applied:
+`create()`, `put()`, `save()`, `update()` and `increment()` succeed, run their hooks once and
+emit `request.outcome_settled`.
+
+Writes that run as a transaction settle the same way
+([ADR 0036](../adr/0036-model-transactions-settle-by-write-id.md)). A model with `unique` fields
+writes its item and guard items in one `TransactWriteItems` when a write sets, changes or
+removes a unique value; a transaction is applied whole or not at all, so the item holding this
+write's id proves that the guards were written too. A delete of such a model, which deletes the
+item with its guards, succeeds when a consistent read finds the item gone, unless it checks a
+version or a condition of yours, which a missing item cannot tell. A `client.transaction()`
+stores in each item it puts or updates an id derived from its client request token, and
+`commit()` succeeds when one of those items holds its id. `repair_unique()` succeeds for a fix
+whose guard item is as the fix leaves it.
+
+The outcome stays unknown when another writer wrote in between, for deletes of models without
+`unique` fields and deletes that check a version or a condition, for transactions that only
+delete and check, for the dict-level API, and for models declared with `write_ids=False`.
 
 `WriteOutcomeUnknownError` is a `TransportError` and never a `ConditionalCheckFailedError`, so
 code that handles lost races does not mistake a write that happened for one. It is not
@@ -257,8 +381,8 @@ items with that `TransportError` in `.error`.
 Managed batches retry unprocessed items for `batch_max_rounds` rounds. A chunk whose request
 fails with a retryable error (throttling, 5xx, a lost connection) after its attempts is sent
 again in the next round, while the other chunks go on. A request that fails with an error that
-is not retried (validation, access denied, a missing table) stops the batch: no other chunk is
-sent, and the requests in flight finish. Either way, if items remain, `UnprocessedItemsError`
+is not retried (validation, access denied, a missing table), or with a clock skew error its own
+retry did not fix, stops the batch: no other chunk is sent, and the requests in flight finish. Either way, if items remain, `UnprocessedItemsError`
 is raised: `.unprocessed` lists the `(kind, item_or_key)` pairs that were not done (everything
 else was), and `.error` (also `__cause__`) holds the request's error, `None` when DynamoDB
 returned the items unprocessed. `.retryable` follows that error. Nothing is silently dropped,

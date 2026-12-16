@@ -1,0 +1,109 @@
+"""A value the core cannot store raises ValidationError in every kind of operation (#304).
+
+Conversions of operations of transactions, batches and PartiQL statements raised ``TypeError``
+(``failed to extract field TransactWriteArg.item``) with the ``ValidationError`` as its cause, where
+the same value in a ``put()`` raised ``ValidationError``.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Awaitable, Callable
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+import dynamoxy
+from dynamoxy import Attr, Model, field, partition_key
+
+NAN = math.nan
+HUGE = Decimal("1e200")  # beyond DynamoDB's 38 digits of range
+
+
+class Profile(Model, table="profiles-304"):
+    """A model whose create() is a transaction (a unique field)."""
+
+    profile_id: Attr[str] = partition_key()
+    handle: Attr[str] = field(unique=True)
+    data: Attr[dict[str, Any]] = field(default_factory=dict)
+
+
+async def _refused(call: Callable[[], Awaitable[object]], match: str) -> None:
+    with pytest.raises(dynamoxy.ValidationError, match=match) as caught:
+        await call()
+    assert not isinstance(caught.value, TypeError)
+
+
+async def test_values_of_transactions_and_batches_raise_validation_error(client: dynamoxy.Client) -> None:
+    await client.create_tables(Profile)
+    table = client.model(Profile).table
+    name = table.physical_name
+    numbers = "cannot be NaN or infinite|Number overflow"
+
+    async def tx_put() -> None:
+        async with client.transaction() as tx:
+            tx.put_item(name, {"profile_id": "p1", "n": NAN})
+
+    async def tx_update() -> None:
+        async with client.transaction() as tx:
+            tx.update_item(name, {"profile_id": "p1"}, dynamoxy.F("n").set(HUGE))
+
+    async def tx_check() -> None:
+        async with client.transaction() as tx:
+            tx.check_item(name, {"profile_id": NAN}, dynamoxy.F("n").exists())
+
+    async def tx_delete() -> None:
+        async with client.transaction() as tx:
+            tx.delete_item(name, {"profile_id": NAN})
+
+    for call in (
+        tx_put,
+        tx_update,
+        tx_check,
+        tx_delete,
+        lambda: Profile.create(client, profile_id="p1", handle="ada", data={"score": NAN}),
+        lambda: table.batch_get([{"profile_id": NAN}]),
+        # The native operations behind them, as dynamoxy's own reads call them.
+        lambda: client.call("batch_get_item", "BatchGetItem", request_items={name: {"keys": [{"profile_id": NAN}]}}),
+        lambda: client.call("batch_get", "BatchGetItem", request_items={name: {"keys": [{"profile_id": NAN}]}}),
+        lambda: client.call(
+            "transact_get_items", "TransactGetItems", transact_items=[{"table_name": name, "key": {"profile_id": NAN}}]
+        ),
+        lambda: client.execute_transaction([(f'SELECT * FROM "{name}" WHERE profile_id = ?', [NAN])]),
+        lambda: client.batch_execute([(f'SELECT * FROM "{name}" WHERE profile_id = ?', [NAN])]),
+    ):
+        await _refused(call, numbers)
+    assert await table.scan().all() == [], "nothing was written"
+
+
+async def test_keys_with_numbers_out_of_range_raise_validation_error(client: dynamoxy.Client) -> None:
+    # Keys that nothing validated before dynamoxy compares them (one operation per item in a
+    # transaction, a batch writer's pending items, a cursor's partition) raise ValidationError,
+    # as the request would, not ValueError.
+    await client.create_tables(Profile)
+    table = client.model(Profile).table
+    name = table.physical_name
+    out_of_range = "cannot store this number"
+
+    async def tx_delete() -> None:
+        async with client.transaction() as tx:
+            tx.delete_item(name, {"profile_id": HUGE})
+
+    async def tx_check() -> None:
+        async with client.transaction() as tx:
+            tx.check_item(name, {"profile_id": HUGE}, dynamoxy.F("n").exists())
+
+    async def tx_update() -> None:
+        async with client.transaction() as tx:
+            tx.update_item(name, {"profile_id": HUGE}, dynamoxy.F("n").set(1))
+
+    async def batch_delete() -> None:
+        async with client.batch_writer() as batch:
+            await batch.delete_item(name, {"profile_id": HUGE})
+
+    async def cursor() -> None:
+        await Profile.query(client, profile_id="p1").after({"profile_id": HUGE}).all()
+
+    for call in (tx_delete, tx_check, tx_update, batch_delete, cursor):
+        await _refused(call, out_of_range)

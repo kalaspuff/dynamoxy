@@ -11,12 +11,13 @@ Log records carry the event as `record.dynamoxy`. Change levels or disable kinds
 | Kind | Logger | Default level | Emitted by | Description |
 | --- | --- | --- | --- | --- |
 | `request.retry` | `dynamoxy.request` | info | core | A request failed with a retryable error and will be retried after a delay. |
-| `request.throttled` | `dynamoxy.request` | warning | core | DynamoDB throttled a request (ProvisionedThroughputExceeded, ThrottlingException, RequestLimitExceeded). |
-| `request.gave_up` | `dynamoxy.request` | error | core | A request still failed with a retryable error and gives up: after its last attempt, or when the next would start past total_timeout (field reason: max_attempts or total_timeout). |
+| `request.throttled` | `dynamoxy.request` | warning | core | DynamoDB throttled a request (ProvisionedThroughputExceeded, ThrottlingException, RequestLimitExceeded); `reasons` names its ThrottlingReasons and their tables or indexes, when DynamoDB gives them. |
+| `request.gave_up` | `dynamoxy.request` | error | core | A request still failed with a retryable error and gives up: after its last attempt, when the next would start past total_timeout, when the client's retry budget has too few tokens for another, or when no max_connections slot was free within timeout for it (field reason: max_attempts, total_timeout, retry_budget or max_connections). |
 | `request.outcome_unknown` | `dynamoxy.request` | warning | core | A write may have been applied (an attempt timed out, lost its connection or got a 5xx), and no answer settled whether it was: it was not sent again, or the next attempt's answer may be the earlier attempt's doing. |
 | `request.slow` | `dynamoxy.request` | warning | core | A request took longer than slow_operation_threshold. |
+| `request.queued` | `dynamoxy.request` | warning | core | An attempt waited 100 ms or longer for one of the client's max_connections slots: the client has more requests to send at once than it allows (field wait_ms). |
 | `batch.unprocessed` | `dynamoxy.batch` | info | core | A batch request returned unprocessed items or keys, or failed after its attempts; they are sent again. |
-| `batch.incomplete` | `dynamoxy.batch` | error | core | Unprocessed batch items or keys remained after batch_max_rounds rounds, or when the next round would start past total_timeout (field reason). |
+| `batch.incomplete` | `dynamoxy.batch` | error | core | Unprocessed batch items or keys remained after batch_max_rounds rounds, or when the next round would start past total_timeout or the retry budget cannot pay for sending a failed request again (field reason: batch_max_rounds, total_timeout or retry_budget). |
 | `table.created` | `dynamoxy.table` | info | core | A table was created. |
 | `table.updated` | `dynamoxy.table` | info | core | A table's settings or indexes were updated. |
 | `table.deleted` | `dynamoxy.table` | info | core | A table was deleted. |
@@ -26,4 +27,4 @@ Log records carry the event as `record.dynamoxy`. Change levels or disable kinds
 | `operation.failed` | `dynamoxy.operation` | info | Python | An operation failed (operation, table, error code, attempts). |
 | `hook.failed` | `dynamoxy.hook` | error | Python | An event hook raised an exception (the operation was not affected). |
 | `events.dropped` | `dynamoxy.events` | warning | Python | Core events were dropped because the event buffer was full. |
-| `request.outcome_settled` | `dynamoxy.request` | info | Python | A repository found that a write with an unknown outcome was applied by an earlier attempt (its write id is stored), and completed the call. |
+| `request.outcome_settled` | `dynamoxy.request` | info | Python | A model write or a transaction commit found that a write with an unknown outcome was applied by an earlier attempt (its write id is stored, or the item a delete removes with its guards is gone), and completed the call. |
