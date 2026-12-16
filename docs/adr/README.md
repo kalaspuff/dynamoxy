@@ -11,7 +11,7 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | ADR | Decision | Status |
 | --- | --- | --- |
 | [0001](0001-rust-core-python-api.md) | Rust core for protocol, timing and I/O; Python for models and application objects | Accepted |
-| [0002](0002-aws-sdk-transport-own-retries.md) | The AWS SDK for Rust as transport, with dynamoxy's own retries | Accepted |
+| [0002](0002-aws-sdk-transport-own-retries.md) | The AWS SDK for Rust as transport, with dynamoxy's own retries | Accepted, amended by 0033 |
 | [0003](0003-in-memory-dynamodb.md) | An in-memory DynamoDB in the core, held to parity with the emulator | Accepted |
 | [0004](0004-expressions-built-in-python.md) | Expressions are built in Python and parsed, validated and evaluated in Rust | Accepted |
 | [0005](0005-unique-constraints-guard-items.md) | Unique attributes with guard items written in transactions | Accepted, amended by 0013 |
@@ -39,7 +39,9 @@ Status values: **Accepted** (or **Accepted, amended by NNNN** when a later ADR a
 | [0027](0027-reads-by-key-find-the-models-own-items.md) | Reads by key find only the model's own items: where another model's item or a guard item has the key, `get()` returns `None`, `exists()` `False`, `get_or_raise()` raises `ItemNotFoundError`; queries of a guard item's partition read nothing | Accepted, amended by 0028 and 0032 |
 | [0028](0028-models-without-an-entity-read-the-items-no-other-model-claims.md) | A model without an entity reads the items no other model of its table claims (by entity name, `FieldValue` or `SortKeyPrefix`), and refuses writes at the keys of other models' sort key prefixes | Accepted |
 | [0029](0029-a-default-client-for-model-calls.md) | A default client for model calls: `dynamoxy.use(client)` (a scope of the current context) and `dynamoxy.set_default_client(client)` (process-wide); a client passed explicitly wins | Accepted |
-| [0030](0030-refused-key-values-raise-validation-error.md) | Key values a field refuses (and keys outside a `SortKeyPrefix`) raise `ValidationError` with `.errors`, as the constructor does; mistakes in how a call is made stay `ValueError` | Accepted |
+| [0030](0030-refused-key-values-raise-validation-error.md) | Key values a field refuses (and keys outside a `SortKeyPrefix`) raise `ValidationError` with `.errors`, as the constructor does; mistakes in how a call is made stay `ValueError` | Accepted, amended by 0034 |
 | [0031](0031-sealed-cursors.md) | `Client(cursor_secret=...)` seals cursors: encrypted (AES-256-GCM-SIV) and bound to the query's operation, table, index and partition; unsealed cursors are refused while a secret is set | Accepted |
 | [0032](0032-writes-refuse-keys-of-guard-items.md) | Model writes refuse a partition key value that starts with `_unique#` (the guard items' key space) with `ValidationError`, before any request | Accepted |
+| [0033](0033-a-retry-budget-and-longer-backoff-for-throttling.md) | A client-wide retry budget (`RetryPolicy(budget=500)`: 5 tokens a retry after throttling, 14 any other) and a longer backoff after throttling and between rounds of unprocessed items (`throttle_base_delay=1.0`, `throttle_max_delay=20.0`) | Accepted |
+| [0034](0034-query-mistakes-raise-dynamodbs-error-before-the-request.md) | Query mistakes DynamoDB refuses (`where()` on a non-key field, `is_in()` in it, a query filter on a key) raise its `ValidationError` before the request, saying what to change; missing tables and refused connections name the table and the endpoint | Accepted |
 | [0036](0036-model-transactions-settle-by-write-id.md) | Model writes that run as transactions (unique guards, `client.transaction()`) settle an unknown outcome by the write id in their item; deletes of unique models without a version or condition by the item being gone | Accepted |

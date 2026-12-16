@@ -69,14 +69,46 @@ fn mentions_credentials(message: &str) -> bool {
     lower.contains("credential") || lower.contains("no identity") || lower.contains("identity resolver")
 }
 
-/// Converts an SDK error. `extra` extracts code-specific details from the modeled error.
-pub fn map_error<E, R>(operation: &'static str, error: SdkError<E, R>, extra: impl FnOnce(&E) -> Extra) -> Error
+/// What went wrong in a transport failure, in a few words: the innermost error of the chain,
+/// which names the cause (`Connection refused (os error 111)`, `failed to lookup address
+/// information: ...`, `invalid peer certificate: ...`), with what it was doing when the SDK says
+/// so (`dns error`, `tcp connect error`). The SDK's `Debug` dump of the whole chain stays out.
+fn cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let chain: Vec<&(dyn std::error::Error + 'static)> =
+        std::iter::successors(Some(error), |error| error.source()).collect();
+    let innermost = chain.last().map(ToString::to_string).unwrap_or_default();
+    let mut stage = None;
+    for error in &chain {
+        let text = error.to_string();
+        if text == "dns error" {
+            stage = Some("DNS lookup failed");
+        } else if text.contains("tls") || text.contains("TLS") || text.contains("certificate") {
+            stage = stage.or(Some("TLS handshake failed"));
+        }
+    }
+    match stage {
+        Some(stage) if !innermost.is_empty() => format!("{stage}: {innermost}"),
+        Some(stage) => stage.to_owned(),
+        None if innermost.is_empty() => "the connection failed".to_owned(),
+        None => innermost,
+    }
+}
+
+/// Converts an SDK error. `endpoint` is where the request went (for failures to connect) and
+/// `extra` extracts code-specific details from the modeled error.
+pub fn map_error<E, R>(
+    endpoint: &str,
+    operation: &'static str,
+    error: SdkError<E, R>,
+    extra: impl FnOnce(&E) -> Extra,
+) -> Error
 where
     E: ProvideErrorMetadata + RequestId + std::error::Error + Send + Sync + 'static,
     R: std::fmt::Debug + HttpStatus,
 {
-    // The failure structs inside SdkError do not implement Error; render the whole error.
-    let rendered = DisplayErrorContext(&error).to_string();
+    // The failure structs inside SdkError do not implement Error: the whole error is rendered
+    // where its text decides the kind (credentials), and only then.
+    let render = |error: &SdkError<E, R>| DisplayErrorContext(error).to_string();
     match error {
         SdkError::ServiceError(context) => {
             let status = context.raw().status_code();
@@ -99,29 +131,42 @@ where
         SdkError::TimeoutError(_) => {
             Error::Transport { operation, message: "the request timed out".into(), retryable: true, sent: true }
         }
-        SdkError::DispatchFailure(failure) => {
+        SdkError::DispatchFailure(ref failure) => {
+            let rendered = render(&error);
             if mentions_credentials(&rendered) {
-                Error::Credentials(rendered)
+                return Error::Credentials(rendered);
+            }
+            let retryable = failure.is_io() || failure.is_timeout() || failure.is_other();
+            let connector = failure.as_connector_error();
+            let connect = connector.is_some_and(|error| failed_to_connect(error));
+            let detail = connector.map_or_else(|| "the connection failed".to_owned(), |error| cause(error));
+            let message = if connect {
+                let detail = if failure.is_timeout() { format!("timed out ({detail})") } else { detail };
+                format!("cannot connect to {endpoint}: {detail}")
+            } else if failure.is_timeout() {
+                format!("the connection to {endpoint} timed out: {detail}")
             } else {
-                let retryable = failure.is_io() || failure.is_timeout() || failure.is_other();
-                let sent = !failure.as_connector_error().is_some_and(|error| failed_to_connect(error));
-                Error::Transport { operation, message: rendered, retryable, sent }
+                format!("the connection to {endpoint} failed: {detail}")
+            };
+            Error::Transport { operation, message, retryable, sent: !connect }
+        }
+        SdkError::ResponseError(ref response) => {
+            let detail = std::error::Error::source(&error).map_or_else(|| format!("{response:?}"), cause);
+            Error::Transport {
+                operation,
+                message: format!("could not read the response: {detail}"),
+                retryable: true,
+                sent: true,
             }
         }
-        SdkError::ResponseError(_) => Error::Transport {
-            operation,
-            message: format!("could not read the response: {rendered}"),
-            retryable: true,
-            sent: true,
-        },
         SdkError::ConstructionFailure(_) => {
-            if mentions_credentials(&rendered) {
-                Error::Credentials(rendered)
-            } else {
-                Error::Validation(rendered)
-            }
+            let rendered = render(&error);
+            if mentions_credentials(&rendered) { Error::Credentials(rendered) } else { Error::Validation(rendered) }
         }
-        _ => Error::Transport { operation, message: rendered, retryable: false, sent: true },
+        _ => {
+            let rendered = render(&error);
+            Error::Transport { operation, message: rendered, retryable: false, sent: true }
+        }
     }
 }
 
@@ -197,6 +242,50 @@ mod tests {
             "a failure to connect is retryable and sent nothing: {error:?}"
         );
         assert!(!error.may_have_been_applied());
+        // A short message that names the endpoint and the cause, without the SDK's Debug dump.
+        let message = error.to_string();
+        let expected = format!("PutItem failed: cannot connect to http://127.0.0.1:{port}: ");
+        assert!(message.starts_with(&expected), "{message}");
+        assert!(message.to_lowercase().contains("refused"), "{message}");
+        assert!(!message.contains("DispatchFailure") && !message.contains("ConnectorError"), "{message}");
+        // The OS wording varies (longer on Windows); the SDK's dump was about 390 characters.
+        assert!(message.len() < 200, "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_host_name_that_does_not_resolve_says_so() {
+        // `.invalid` never resolves (RFC 2606).
+        let error = put_to("http://dynamodb.example.invalid:8000".into()).await;
+        let message = error.to_string();
+        assert!(
+            message.starts_with(
+                "PutItem failed: cannot connect to http://dynamodb.example.invalid:8000: DNS lookup failed"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("DispatchFailure") && !message.contains("ConnectorError"), "{message}");
+        assert!(matches!(error, Error::Transport { sent: false, .. }), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_tls_handshake_says_so() {
+        // An https endpoint that answers in plain text.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 1024];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+        });
+        let error = put_to(format!("https://127.0.0.1:{port}")).await;
+        server.join().unwrap();
+        let message = error.to_string();
+        let expected = format!("PutItem failed: cannot connect to https://127.0.0.1:{port}: TLS handshake failed: ");
+        assert!(message.starts_with(&expected), "{message}");
+        assert!(!message.contains("DispatchFailure") && !message.contains("ConnectorError"), "{message}");
+        assert!(message.len() < 200, "{message}");
     }
 
     #[tokio::test]

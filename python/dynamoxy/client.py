@@ -13,7 +13,15 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload
 from dynamoxy import _core
 from dynamoxy._core import CoreClient, MemoryStore
 from dynamoxy._utils import LoopLocal, count, seconds
-from dynamoxy.errors import DynamoxyError, ResourceInUseError, UnprocessedItemsError, unprocessed_items_error
+from dynamoxy.errors import (
+    DynamoxyError,
+    MissingTable,
+    ResourceInUseError,
+    ResourceNotFoundError,
+    UnprocessedItemsError,
+    name_missing_table,
+    unprocessed_items_error,
+)
 from dynamoxy.events import EventDispatcher, EventHook, EventKind, LoggingConfig
 from dynamoxy.middleware import HookContext, HookRegistry, Middleware, Request, Response
 from dynamoxy.query import cursor_keys
@@ -111,6 +119,19 @@ class RetryPolicy:
             applied, as when the attempts run out. A managed batch (``batch_write``,
             ``batch_get``) is one call: its rounds end at the limit and leave what is left
             unprocessed.
+        throttle_base_delay: Seconds (or a ``timedelta``) before the first retry after
+            throttling, and before the second round of a managed batch's unprocessed items;
+            doubles each time, with full jitter. Longer than ``base_delay``: a partition or table
+            at its limit needs time, not another request at once.
+        throttle_max_delay: Longest delay after throttling and between rounds of unprocessed
+            items, in seconds (or a ``timedelta``).
+        budget: Tokens of the client's retry budget, shared by all its calls (``None`` disables
+            it; at least 14). A retry after throttling takes 5 tokens, any other retry 14 (a
+            managed batch sending a failed request again in a new round too); a call that
+            succeeds at once gives one back, one that succeeds after retries the tokens of its
+            last retry. When too few are left, calls stop retrying and raise their error
+            (``request.gave_up`` with ``reason="retry_budget"``), so that an outage or heavy
+            throttling is not multiplied by ``max_attempts``.
     """
 
     max_attempts: int = 4
@@ -118,6 +139,9 @@ class RetryPolicy:
     max_delay: float | timedelta = 5.0
     retry_timeouts: bool = True
     total_timeout: float | timedelta | None = None
+    throttle_base_delay: float | timedelta = 1.0
+    throttle_max_delay: float | timedelta = 20.0
+    budget: int | None = 500
 
     def __post_init__(self) -> None:
         count(self.max_attempts, "max_attempts", hint=" (1 disables retries)")
@@ -127,6 +151,21 @@ class RetryPolicy:
         object.__setattr__(self, "base_delay", base_delay)
         object.__setattr__(self, "max_delay", max_delay)
         object.__setattr__(self, "total_timeout", seconds(self.total_timeout, "total_timeout"))
+        throttle_base_delay = seconds(self.throttle_base_delay, "throttle_base_delay", allow_zero=True)
+        throttle_max_delay = seconds(self.throttle_max_delay, "throttle_max_delay", allow_zero=True)
+        object.__setattr__(self, "throttle_base_delay", throttle_base_delay)
+        object.__setattr__(self, "throttle_max_delay", throttle_max_delay)
+        if throttle_max_delay < throttle_base_delay:
+            raise ValueError(
+                f"throttle_max_delay ({throttle_max_delay}) must be >= throttle_base_delay ({throttle_base_delay})"
+            )
+        if self.budget is not None:
+            count(
+                self.budget,
+                "budget",
+                minimum=14,
+                hint=" (the tokens of one retry after an error other than throttling; None disables the budget)",
+            )
         if max_delay < base_delay:
             raise ValueError(f"max_delay ({max_delay}) must be >= base_delay ({base_delay})")
 
@@ -143,6 +182,9 @@ class RetryPolicy:
             "max_delay": self.max_delay,
             "retry_timeouts": self.retry_timeouts,
             "total_timeout": self.total_timeout,
+            "throttle_base_delay": self.throttle_base_delay,
+            "throttle_max_delay": self.throttle_max_delay,
+            "budget": self.budget,
         }
 
 
@@ -194,6 +236,46 @@ def _statement_writes(operation: str, params: Mapping[str, Any]) -> bool | None:
     else:
         texts = [statement.get("statement", "") for statement in params.get("statements", ())]
     return any(not str(text).lstrip()[:6].upper().startswith("SELECT") for text in texts)
+
+
+#: Operations whose ``ResourceNotFoundException`` means that a table they name does not exist
+#: (others may be about an index, a backup or an ARN).
+_TABLE_OPERATIONS = frozenset(
+    {
+        "GetItem",
+        "PutItem",
+        "UpdateItem",
+        "DeleteItem",
+        "Query",
+        "Scan",
+        "BatchGetItem",
+        "BatchWriteItem",
+        "TransactGetItems",
+        "TransactWriteItems",
+        "DescribeTable",
+        "DeleteTable",
+        "DescribeTimeToLive",
+    }
+)
+
+
+#: Table operations whose missing table is no table to create: the advice is to check its name.
+_TABLE_ADMIN_OPERATIONS = frozenset({"DescribeTable", "DeleteTable", "DescribeTimeToLive"})
+
+
+def _tables_of(params: Mapping[str, Any]) -> list[str]:
+    """The tables a batch or transaction names, in order (``table_name`` of one-table calls)."""
+    names: list[str] = []
+    if isinstance(params.get("table_name"), str):
+        names.append(params["table_name"])
+    names.extend(params.get("request_items", {}))
+    names.extend(request[0] for request in params.get("requests", ()))
+    names.extend(
+        item["table_name"]
+        for item in params.get("transact_items", ())
+        if isinstance(item, dict) and isinstance(item.get("table_name"), str)
+    )
+    return list(dict.fromkeys(names))
 
 
 def _unprocessed(method: str, output: Any) -> list[tuple[str, dict[str, Any]]]:
@@ -600,8 +682,11 @@ class Client:
         try:
             output, stats = await getattr(core, method)(**params)
         except DynamoxyError as error:
+            if isinstance(error, ResourceNotFoundError):
+                self._name_missing_table(error, operation, table, model, params)
             self._failed(core, operation, table, model, started, error)
             raise
+        self._name_batch_error(output, operation, table, model, params)
         incomplete = _incomplete(method, output, stats)
         if incomplete is not None:
             self._finish(core, _success_record(operation, table, model, params, output, stats, incomplete), incomplete)
@@ -624,15 +709,59 @@ class Client:
             try:
                 output, stats = await native(**params)
             except DynamoxyError as error:
+                if isinstance(error, ResourceNotFoundError):
+                    self._name_missing_table(error, operation, table, model, params)
                 entry = _failure_record(operation, table, model, started, error)
                 self._recorder.finish_span(span, None, entry, error)
                 self._finish(core, entry, error)
                 raise
+            self._name_batch_error(output, operation, table, model, params)
             incomplete = _incomplete(method, output, stats)
             entry = _success_record(operation, table, model, params, output, stats, incomplete)
             self._recorder.finish_span(span, output, entry, incomplete)
         self._finish(core, entry, incomplete, returns_rows=_returns_rows(operation, params))
         return output, stats
+
+    def _name_batch_error(
+        self, output: Any, operation: str, table: str | None, model: type | None, params: Any
+    ) -> None:
+        """Names the missing table in the error a managed batch returns with what it left (``output["error"]``)."""
+        error = output.get("error") if isinstance(output, dict) else None
+        if isinstance(error, ResourceNotFoundError):
+            self._name_missing_table(error, operation, table, model, params)
+
+    def _name_missing_table(
+        self, error: ResourceNotFoundError, operation: str, table: str | None, model: type | None, params: Any
+    ) -> None:
+        """Names the table that does not exist in the error of an item, query or table call (see ``errors``)."""
+        if operation not in _TABLE_OPERATIONS or getattr(error, "table", None) is not None:
+            return
+        names = [table] if table is not None else _tables_of(params)
+        tables = [MissingTable(name, self._logical_name(name), model if len(names) == 1 else None) for name in names]
+        check = "the client's region, endpoint_url and table_prefix"
+        if self.store is not None:
+            location, check = "in the client's in-memory store", "the client's table_prefix"
+        elif self.endpoint_url is not None:
+            location = f"at {self.endpoint_url}"
+        else:
+            region = self.region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+            location = f"in region {region}" if region else "in the client's region"
+        name_missing_table(
+            error,
+            tables,
+            location=location,
+            table_prefix=self.table_prefix,
+            check=check,
+            create=operation not in _TABLE_ADMIN_OPERATIONS,
+        )
+
+    def _logical_name(self, physical: str) -> str | None:
+        """The logical name that gives a physical table name (``table_names``, else ``table_prefix``)."""
+        for logical, mapped in self.table_names.items():
+            if mapped == physical:
+                return logical
+        prefix = self.table_prefix
+        return physical.removeprefix(prefix) if prefix and physical.startswith(prefix) else None
 
     def _succeeded(
         self,

@@ -333,8 +333,17 @@ class Document:
             hooks=hooks,
         )
 
-    def __init__(self, **values: Any) -> None:
+    def __init__(self, *positional: Any, **values: Any) -> None:
         schema = schema_of(type(self))
+        if positional:
+            # Python's own message names Document.__init__ and the count only.
+            fields = ", ".join(
+                f"{name}=..." for name in [name for name in schema.fields if name in schema._settable][:3]
+            )
+            raise TypeError(
+                f"{type(self).__name__}() takes its fields as keyword arguments ({fields}), "
+                f"not {len(positional)} positional argument{'s' if len(positional) > 1 else ''}"
+            )
         errors: list[FieldError] = []
         settable = schema._settable
         for name in values:

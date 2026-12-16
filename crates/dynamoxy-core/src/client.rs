@@ -50,7 +50,7 @@ use crate::error::{Error, ErrorKind, Result, ServiceError};
 use crate::events::{Event, EventBus, EventKind};
 use crate::expr::{Placeholders, is_idempotent, parse_update};
 use crate::metrics::{Metrics, Operation};
-use crate::retry::{backoff, backoff_at_least};
+use crate::retry::{RETRY_COST, RetryBudget, THROTTLING_RETRY_COST, backoff, backoff_at_least, throttle_backoff};
 use crate::types::{
     BackupDescription, BackupDetails, BackupStatus, BatchExecuteStatementInput, BatchExecuteStatementOutput,
     BatchGetItemInput, BatchGetItemOutput, BatchWriteItemInput, BatchWriteItemOutput, BillingMode, ConsumedCapacity,
@@ -70,12 +70,22 @@ tokio::task_local! {
     static BATCH_DEADLINE: Option<Instant>;
 }
 
+/// The tokens a retry after `error` takes from the retry budget.
+fn retry_cost_of(error: &Error) -> u32 {
+    if error.kind() == Some(ErrorKind::Throttling) { THROTTLING_RETRY_COST } else { RETRY_COST }
+}
+
 /// The message of `batch.incomplete`.
-fn incomplete(count: usize, what: &str, rounds: u32, late: bool) -> String {
-    if late {
-        format!("{count} {what} still unprocessed after {rounds} rounds: the next would start past total_timeout")
-    } else {
-        format!("{count} {what} still unprocessed after {rounds} rounds")
+fn incomplete(count: usize, what: &str, rounds: u32, reason: &str) -> String {
+    match reason {
+        "total_timeout" => {
+            format!("{count} {what} still unprocessed after {rounds} rounds: the next would start past total_timeout")
+        }
+        "retry_budget" => format!(
+            "{count} {what} still unprocessed after {rounds} rounds: the client's retry budget has no tokens left \
+             to send a failed request again"
+        ),
+        _ => format!("{count} {what} still unprocessed after {rounds} rounds"),
     }
 }
 
@@ -223,6 +233,8 @@ struct Inner {
     events: EventBus,
     metrics: Metrics,
     closed: AtomicBool,
+    /// The retry budget (`retry.budget`), shared by every call of the client.
+    budget: Option<RetryBudget>,
 }
 
 /// What one chunk of a managed batch did.
@@ -654,10 +666,11 @@ impl Client {
             inner: Arc::new(Inner {
                 backend,
                 memory,
-                config,
                 events,
                 metrics: Metrics::default(),
                 closed: AtomicBool::new(false),
+                budget: config.retry.budget.map(RetryBudget::new),
+                config,
             }),
         })
     }
@@ -703,6 +716,11 @@ impl Client {
     /// Refuses new calls from now on (calls in progress finish, retries included).
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
+    }
+
+    /// The client's retry budget (`None` when `retry.budget` is `None`).
+    pub fn retry_budget(&self) -> Option<&RetryBudget> {
+        self.inner.budget.as_ref()
     }
 
     /// Whether [`Self::close`] was called.
@@ -784,6 +802,8 @@ impl Client {
         // last attempt of the call.
         let mut uncertain: Option<(String, u32)> = None;
         let deadline = self.deadline(started);
+        // Tokens the last retry took from the budget (0: no retry).
+        let mut retry_cost = 0;
         // The error of the attempt before the backoff that just ended.
         let mut previous: Option<Error> = None;
         let total_timeout = config.retry.total_timeout.unwrap_or_default();
@@ -880,7 +900,9 @@ impl Client {
                 });
                 break Err(error);
             }
-            let delay = backoff(&config.retry, attempts);
+            let throttled = error.kind() == Some(ErrorKind::Throttling);
+            let delay =
+                if throttled { throttle_backoff(&config.retry, attempts) } else { backoff(&config.retry, attempts) };
             // No retry that would start past the deadline: the call ends with this attempt's error.
             if let Some(deadline) = deadline
                 && Instant::now().checked_add(delay).is_none_or(|start| start >= deadline)
@@ -888,6 +910,28 @@ impl Client {
                 self.gave_up_at_deadline(operation, table, attempts, &error);
                 break Err(error);
             }
+            // Nor one the retry budget has no tokens left for: the dependency is failing for
+            // other calls too.
+            let cost = retry_cost_of(&error);
+            if let Some(budget) = &self.inner.budget
+                && !budget.take(cost)
+            {
+                self.emit(EventKind::RequestGaveUp, || {
+                    Event::new(
+                        EventKind::RequestGaveUp,
+                        format!(
+                            "{} failed after {attempts} attempts, the client's retry budget is spent: {error}",
+                            operation.as_str()
+                        ),
+                    )
+                    .field("operation", operation.as_str())
+                    .field("table", table)
+                    .field("attempts", attempts)
+                    .field("reason", "retry_budget")
+                });
+                break Err(error);
+            }
+            retry_cost = cost;
             self.emit(EventKind::RequestRetry, || {
                 Event::new(EventKind::RequestRetry, format!("retrying {} after: {error}", operation.as_str()))
                     .field("operation", operation.as_str())
@@ -898,6 +942,10 @@ impl Client {
             tokio::time::sleep(delay).await;
             previous = Some(error);
         };
+        // A success gives the budget one token, or the last retry's tokens back.
+        if let (Some(budget), Ok(_)) = (&self.inner.budget, &result) {
+            budget.refill(retry_cost.max(1));
+        }
         let result = match &uncertain {
             Some((earlier, _)) => settle(result, earlier.clone()).await,
             None => result,
@@ -1794,6 +1842,26 @@ impl Client {
         }
     }
 
+    /// Takes the tokens of a retry after `error` from the retry budget: `Some` with the tokens
+    /// taken (0 without a budget), `None` (taking none) when too few are left.
+    fn take_retry_tokens(&self, error: &Error) -> Option<u32> {
+        let Some(budget) = &self.inner.budget else { return Some(0) };
+        let cost = retry_cost_of(error);
+        budget.take(cost).then_some(cost)
+    }
+
+    /// After a managed batch's resend of a failed request succeeded: gives back the tokens the
+    /// resend took (`taken`), as a call that succeeds after a retry does. The request's own call
+    /// gave one back already.
+    fn refund_resend(&self, taken: &mut u32) {
+        if let Some(budget) = &self.inner.budget
+            && *taken > 1
+        {
+            budget.refill(*taken - 1);
+        }
+        *taken = 0;
+    }
+
     /// Whether a wait of `delay` from now would end past the deadline of the call (or managed
     /// batch) this task runs.
     fn past_deadline(&self, delay: Duration) -> bool {
@@ -1827,7 +1895,9 @@ impl Client {
         let mut consumed = Vec::new();
         let mut error = None;
         let rounds = self.inner.config.batch_max_rounds;
-        let mut late = false;
+        let mut reason = "batch_max_rounds";
+        // Tokens the resend of a failed request in this round took from the budget.
+        let mut resent = 0;
         let mut done = 0;
         for round in 1..=rounds {
             done = round;
@@ -1841,6 +1911,7 @@ impl Client {
             add_stats(&mut stats, &call.stats);
             match call.result {
                 Ok(output) => {
+                    self.refund_resend(&mut resent);
                     consumed.extend(output.consumed_capacity);
                     chunk = flatten_writes(output.unprocessed_items);
                     error = None;
@@ -1862,10 +1933,20 @@ impl Client {
             if round == rounds {
                 break;
             }
-            let delay = backoff_at_least(&self.inner.config.retry, round, Duration::from_millis(10));
+            let delay = throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10));
             if self.past_deadline(delay) {
-                late = true;
+                reason = "total_timeout";
                 break;
+            }
+            // Sending a failed request again is a retry: it takes tokens from the budget.
+            if let Some(failed) = &error {
+                match self.take_retry_tokens(failed) {
+                    Some(taken) => resent = taken,
+                    None => {
+                        reason = "retry_budget";
+                        break;
+                    }
+                }
             }
             let count = chunk.len();
             let failed = error.is_some();
@@ -1884,10 +1965,10 @@ impl Client {
         }
         let count = chunk.len();
         self.emit(EventKind::BatchIncomplete, || {
-            Event::new(EventKind::BatchIncomplete, incomplete(count, "writes", done, late))
+            Event::new(EventKind::BatchIncomplete, incomplete(count, "writes", done, reason))
                 .field("operation", "BatchWriteItem")
                 .field("count", count)
-                .field("reason", if late { "total_timeout" } else { "batch_max_rounds" })
+                .field("reason", reason)
         });
         (ChunkDone { left: chunk, consumed, error }, stats)
     }
@@ -1963,7 +2044,9 @@ impl Client {
         let mut error;
         let rounds = self.inner.config.batch_max_rounds;
         let mut round = 1;
-        let mut late = false;
+        let mut reason = "batch_max_rounds";
+        // Tokens the resend of a failed request in this round took from the budget.
+        let mut resent = 0;
         loop {
             let input = BatchGetItemInput { request_items: std::mem::take(&mut chunk), return_consumed_capacity };
             let call = self.send_batch_get(&input).await;
@@ -1971,6 +2054,7 @@ impl Client {
             let mut returned = None;
             match call.result {
                 Ok(output) => {
+                    self.refund_resend(&mut resent);
                     consumed.extend(output.consumed_capacity);
                     chunk = output.unprocessed_keys.into_iter().filter(|(_, keys)| !keys.keys.is_empty()).collect();
                     if !chunk.is_empty() {
@@ -2002,10 +2086,20 @@ impl Client {
             if round == rounds {
                 break;
             }
-            let delay = backoff_at_least(&self.inner.config.retry, round, Duration::from_millis(10));
+            let delay = throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10));
             if self.past_deadline(delay) {
-                late = true;
+                reason = "total_timeout";
                 break;
+            }
+            // Sending a failed request again is a retry: it takes tokens from the budget.
+            if let Some(failed) = &error {
+                match self.take_retry_tokens(failed) {
+                    Some(taken) => resent = taken,
+                    None => {
+                        reason = "retry_budget";
+                        break;
+                    }
+                }
             }
             let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();
             let failed = error.is_some();
@@ -2025,10 +2119,10 @@ impl Client {
         }
         let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();
         self.emit(EventKind::BatchIncomplete, || {
-            Event::new(EventKind::BatchIncomplete, incomplete(count, "keys", round, late))
+            Event::new(EventKind::BatchIncomplete, incomplete(count, "keys", round, reason))
                 .field("operation", "BatchGetItem")
                 .field("count", count)
-                .field("reason", if late { "total_timeout" } else { "batch_max_rounds" })
+                .field("reason", reason)
         });
         (ChunkDone { left: (items, chunk), consumed, error }, stats)
     }

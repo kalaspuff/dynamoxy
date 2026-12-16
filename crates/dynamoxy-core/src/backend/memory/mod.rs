@@ -366,7 +366,7 @@ impl MemoryBackend {
             FaultKind::LoseResponse => Ok(Triggered { lose_response: true, ..Triggered::default() }),
             FaultKind::RefuseConnection => Err(Error::Transport {
                 operation,
-                message: "could not connect: connection refused (injected fault)".into(),
+                message: "cannot connect to the in-memory store: connection refused (injected fault)".into(),
                 retryable: true,
                 sent: false,
             }),
