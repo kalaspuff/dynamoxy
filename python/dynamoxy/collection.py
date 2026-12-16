@@ -134,7 +134,9 @@ class Collection[M]:
         filterable = True
         if self.type_attribute is not None:
             path = F(self.type_attribute)
-            known = path.is_in(list(self._repositories))
+            names = list(self._repositories)
+            # IN takes at most 100 values: an OR of each 100 (a collection may have more models).
+            known = or_(*(path.is_in(names[start : start + 100]) for start in range(0, len(names), 100)))
             if query and self.type_attribute in keys:
                 filterable = False
             elif spec is None or projects_attribute(schema, spec, self.type_attribute):
