@@ -344,7 +344,8 @@ Index projections: `Projection.all()` (default), `Projection.keys_only()`,
 `Projection.include("a", "b")` (or the fields: `Projection.include(a, b)`). Index names default
 to the attribute name. Items without the index key attributes are not in the index (sparse
 indexes). Key attributes, of the table or an index, never hold empty text or binary: writes
-refuse `""` there with `ValidationError` before any request, so declare an index key field
+refuse `""` there with `ValidationError` before any request (except the defaults an upsert
+writes only if it creates the item: DynamoDB refuses those, also a `ValidationError`), so declare an index key field
 `X | None` (`None` stores no attribute) rather than `field(default="")`. For models with an entity type, dynamoxy also projects the type attribute (`_type`)
 into `KEYS_ONLY`/`INCLUDE` indexes it creates.
 
