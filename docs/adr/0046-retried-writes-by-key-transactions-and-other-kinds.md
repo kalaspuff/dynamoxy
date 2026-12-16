@@ -110,9 +110,8 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   call ends, before the application can change the instance again, so the copy holds the values
   it was called with (and what its `before_*` hooks changed, which a put stores and an update's
   answer drops anyway). A write of a transaction copies them when it is planned, since the
-  application may change the instance before the commit. Copying on every write cost about
-  250 µs per write of a model with large lists and maps (16-33% of the write on the in-memory
-  backend).
+  application may change the instance before the commit. Copying on every write cost 140-220 µs
+  per write of a model with large lists and maps (9-25% of the write on the in-memory backend).
 
 ## Consequences
 
