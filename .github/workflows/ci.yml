@@ -101,7 +101,7 @@ jobs:
       - run: uv sync
       - name: Install git-cliff once, the version of scripts/release.py (the changelog template test runs it)
         run: |
-          cliff=$(sed -n 's/^GIT_CLIFF = "\(.*\)"$/\1/p' scripts/release.py)
+          cliff=$(sed -n 's/^GIT_CLIFF = "\(.*\)"/\1/p' scripts/release.py)
           test -n "$cliff"
           for _ in 1 2 3; do uvx "$cliff" --version && exit 0; sleep 5; done; exit 1
         shell: bash
@@ -138,7 +138,7 @@ jobs:
       - run: uv sync
       - name: Install git-cliff once, the version of scripts/release.py (the changelog template test runs it)
         run: |
-          cliff=$(sed -n 's/^GIT_CLIFF = "\(.*\)"$/\1/p' scripts/release.py)
+          cliff=$(sed -n 's/^GIT_CLIFF = "\(.*\)"/\1/p' scripts/release.py)
           test -n "$cliff"
           for _ in 1 2 3; do uvx "$cliff" --version && exit 0; sleep 5; done; exit 1
         shell: bash
