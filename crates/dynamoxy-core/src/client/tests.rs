@@ -1795,6 +1795,19 @@ async fn a_clock_skew_error_its_call_did_not_retry_is_sent_again_once_in_a_batch
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_clock_skew_error_after_a_lost_response_leaves_the_outcome_unknown() {
+    // The first attempt may have been applied; the clock skew refusals of the next ones say
+    // nothing about it, also once retrying them cannot help.
+    let client = client_with_table(retry(RetryConfig { max_attempts: 5, budget: None, ..config().retry })).await;
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(lose("PutItem")).unwrap();
+    backend.inject_fault(fail_with("PutItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 5)).unwrap();
+    let error = client.put_item(put("lost")).await.result.unwrap_err();
+    assert!(matches!(error, Error::OutcomeUnknown { .. }), "{error:?}");
+    backend.clear_faults();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_clock_skew_error_is_retried_once_at_once() {
     let client = client_with_table(retry(RetryConfig { max_attempts: 5, budget: Some(100), ..config().retry })).await;
     kinds(&client);

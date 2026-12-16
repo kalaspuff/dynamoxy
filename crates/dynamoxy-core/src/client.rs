@@ -480,10 +480,11 @@ impl<T> Safety<T> {
 }
 
 /// Whether a failure says nothing about an earlier attempt: no answer came (a timeout, a lost
-/// connection, a 5xx, ...), or DynamoDB refused this attempt only (throttling, conflicts).
+/// connection, a 5xx, ...), or DynamoDB refused this attempt only (throttling, conflicts, a
+/// signature refused for the clock, also when retrying it cannot help).
 fn answers_nothing(error: &Error) -> bool {
     match error {
-        Error::Service(service) => service.is_retryable(),
+        Error::Service(service) => service.is_retryable() || service.kind == ErrorKind::ClockSkew,
         Error::OutcomeUnknown { .. } | Error::Config(_) => false,
         Error::Validation(_) | Error::Transport { .. } | Error::Credentials(_) | Error::Shutdown => true,
     }
