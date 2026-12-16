@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import warnings
+import weakref
 
 import pytest
 
@@ -155,3 +158,37 @@ def test_a_client_entered_in_an_earlier_event_loop_closes_in_another() -> None:
     assert client.closed
     with pytest.raises(dynamoxy.ShutdownError):
         asyncio.run(client.model(Event).get(stream="s", seq=1))
+
+
+async def test_an_entered_client_dropped_without_close_is_collected_with_a_warning() -> None:
+    # #338: the event pump held the client (and itself) for as long as the event loop ran.
+    client = testing.memory_client()
+    await client.__aenter__()
+    task = client._pump_task
+    assert task is not None
+    collected = weakref.ref(client)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        del client
+        gc.collect()
+    assert any("collected without close" in str(warning.message) for warning in caught)
+    assert collected() is None
+    await asyncio.wait([task], timeout=5)
+    assert task.done(), "its pump ended"
+
+
+def test_a_client_entered_again_in_a_new_event_loop_gets_a_pump_there() -> None:
+    client = testing.memory_client(tables=(Event,))
+    asyncio.run(client.__aenter__())  # that loop ends, and its pump with it
+
+    async def again() -> None:
+        await client.__aenter__()
+        task = client._pump_task
+        assert task is not None
+        assert not task.done()
+        assert task.get_loop() is asyncio.get_running_loop()
+        await client.close()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        asyncio.run(again())

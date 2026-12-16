@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 import os
 import time
+import warnings
+import weakref
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -424,6 +426,8 @@ class Client:
         self._key_attribute_cache: dict[tuple[str, str | None], tuple[str, ...]] = {}
         self._models: dict[type[Any], Repository[Any]] = {}
         self._pump_task: asyncio.Task[None] | None = None
+        # Warns and stops the pump when an entered client is collected without close().
+        self._unclosed: weakref.finalize[..., Any] | None = None
         self._closed_metrics: MetricsSnapshot | None = None
         self._entered = 0
         self._closed = False
@@ -495,8 +499,15 @@ class Client:
     async def __aenter__(self) -> Self:
         core = await self._core()
         self._entered += 1
-        if self._pump_task is None:
-            self._pump_task = asyncio.get_running_loop().create_task(self._pump(core), name="dynamoxy-events")
+        task = self._pump_task
+        if task is None or task.done():  # also the pump of an event loop that ended
+            # The pump holds the client weakly: a client entered and dropped without close() is
+            # collected (with a ResourceWarning), and its pump ends.
+            task = asyncio.get_running_loop().create_task(_pump(weakref.ref(self), core), name="dynamoxy-events")
+            self._pump_task = task
+            if self._unclosed is not None:
+                self._unclosed.detach()
+            self._unclosed = weakref.finalize(self, _collected_unclosed, task)
         return self
 
     async def __aexit__(
@@ -536,6 +547,9 @@ class Client:
         finally:
             self._closing = False
         self._closed = True
+        if self._unclosed is not None:
+            self._unclosed.detach()
+            self._unclosed = None
         task, self._pump_task = self._pump_task, None
         if task is not None and not task.done():
             if task.get_loop() is asyncio.get_running_loop():
@@ -570,17 +584,6 @@ class Client:
     def closed(self) -> bool:
         """Whether :meth:`close` was called."""
         return self._closed
-
-    async def _pump(self, core: CoreClient) -> None:
-        # Delivers events while calls are still running (retries, batch rounds). Events are only
-        # ever taken synchronously here and in _dispatch_buffered, so their order is kept.
-        try:
-            while True:
-                await core.wait_events(1.0)
-                self._dispatch_buffered(core)
-        except asyncio.CancelledError:
-            self._dispatch_buffered(core)
-            raise
 
     def _dispatch_raw(self, raw: list[tuple[str, str, dict[str, str]]]) -> None:
         if raw:
@@ -1298,6 +1301,40 @@ class ClientScope:
         token, self._token = self._token, None
         if token is not None:
             _SCOPED.reset(token)
+
+
+async def _pump(client: weakref.ref[Client], core: CoreClient) -> None:
+    """Delivers the events of an entered client while calls are still running (retries, batch rounds).
+
+    Events are only ever taken synchronously here and in ``Client._dispatch_buffered``, so their
+    order is kept. It holds the client weakly, and ends once the client was collected.
+    """
+    try:
+        while True:
+            await core.wait_events(1.0)
+            current = client()
+            if current is None:
+                return
+            current._dispatch_buffered(core)
+            del current
+    except asyncio.CancelledError:
+        current = client()
+        if current is not None:
+            current._dispatch_buffered(core)
+        raise
+
+
+def _collected_unclosed(task: asyncio.Task[None]) -> None:
+    """A client entered with ``async with`` was collected without ``close()``: warn, stop its pump."""
+    warnings.warn(
+        "a dynamoxy client entered with 'async with' was collected without close(): its block never "
+        "ended; close the client (await client.close()) when it is no longer used",
+        ResourceWarning,
+        stacklevel=2,
+    )
+    if not task.done():
+        with contextlib.suppress(RuntimeError):  # its event loop is closed already
+            task.get_loop().call_soon_threadsafe(task.cancel)
 
 
 def use(client: Client) -> ClientScope:
