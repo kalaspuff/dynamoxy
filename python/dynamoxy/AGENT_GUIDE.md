@@ -971,7 +971,9 @@ class Order(Model, table="app", entity="Order"):
   fields the update does not set, and requires them unchanged when it writes: it reads again if
   another writer changed them).
 - `client.collection(Customer, Order).query(customer_id="c1").all()` returns both entity types,
-  decoded by `_type`.
+  decoded by `_type`. Two models of one entity type (an older shape kept for a migration) each
+  read the entity's items on their own, but a collection or `streams.changes()` given both raises
+  `TypeError`: it could not tell which decodes an item.
 - A subclass (`class Admin(Member, entity="Admin")`) has its own repository: `client.model(Member)`
   raises `TypeError` for an `Admin` instance. Document fields refuse instances of subclasses of
   their document class.

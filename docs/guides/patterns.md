@@ -281,7 +281,10 @@ summary item in the same transaction as the write keeps them consistent and make
   `instance.validate()` (reads check no constraints), and `save(condition=...)` on the old
   values it was converted from. A `VersionConflictError` or `ConditionalCheckFailedError` means
   the live application changed the item meanwhile: read it and convert again. Deploy readers of
-  both shapes before the backfill, so old writers don't bring the old shape back.
+  both shapes before the backfill, so old writers don't bring the old shape back. A model of the
+  old shape with the same `entity=` (`class CustomerV1(Model, table="crm", entity="Customer")`)
+  reads the old items on its own; don't give both to one `client.collection()` or
+  `streams.changes()`, which refuse two models of one entity type with `TypeError`.
 - Changing keys or templates: create a new table (or new items), dual-write, backfill, switch
   reads, then remove the old data.
 - Changing a timestamp format (`datetime_format`, `format=`): ISO text in either style is read,
