@@ -123,7 +123,7 @@ or better the template's fields, `orders.get(customer_id="c1", order_id="o1")`. 
 template cannot have rendered (`orders.get("c1", "o1")`) raises `ValidationError` before any
 request, naming the fields to pass, rather than reading nothing; and text values of the
 template's fields must not contain its separators (`#`), which would address another item (see
-[single-table design](single-table-design.md#stored-keys)).
+[single-table design](single-table-design.md#separators-in-values)).
 
 ## Consistency
 
@@ -242,8 +242,8 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
 ### Sealed cursors
 
 Give the client a `cursor_secret` and it seals every cursor it hands out: encrypted and
-authenticated (AES-256-GCM-SIV), and bound to the query's table, index and partition (and a sort
-key value its key condition fixes). Clients can no longer read the key values in a cursor (an
+authenticated (AES-256-GCM-SIV), and bound to the operation (query or scan), the query's table,
+index and partition (and a sort key value its key condition fixes). Clients can no longer read the key values in a cursor (an
 email address in a key), forge one, or take one to another query; `after()` refuses anything
 else, unsealed cursors included, with `InvalidCursorError`
 ([ADR 0031](../adr/0031-sealed-cursors.md)).

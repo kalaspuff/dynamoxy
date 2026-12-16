@@ -94,9 +94,11 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
 5. **Binding**: convert parameters to core types, run the future on the Tokio runtime (in-memory
    clients poll it once on the calling thread first); the result is converted to Python on the
    event loop's thread (see the concurrency model).
-6. **Core, `client.rs`**: validate, send through the backend with a per-attempt timeout; retry
-   retryable errors (throttling, 5xx, transaction conflicts, timeouts) with exponential backoff
-   and full jitter; emit events; record metrics; return the output with `OperationStats`. After
+6. **Core, `client.rs`**: validate, send through the backend with a per-attempt timeout; wait for a
+   `max_connections` slot; retry retryable errors (throttling, 5xx, transaction and replicated
+   write conflicts, concurrent-operation limits, timeouts; a clock skew error once, at once) with
+   exponential backoff and full jitter (longer after throttling), while the client's retry budget
+   and `total_timeout` allow; emit events; record metrics; return the output with `OperationStats`. After
    an attempt that may have been applied (a timeout, a lost connection, a 5xx; not a failure to
    connect, which sent nothing: `Error::Transport { sent: false }`), only writes that
    apply once even when sent twice are sent again, and an answer that attempt may have caused
@@ -253,7 +255,7 @@ These are relied upon across layers; tests cover each of them.
   unprocessed items again for up to `batch_max_rounds` rounds with backoff (keys `BatchGetItem`
   left for its 16 MB response limit at once). A request that fails with a retryable error after
   its attempts leaves its chunk unprocessed for the next round; one that fails with an error that
-  is not retried stops the batch: no other chunk is sent, the chunks in flight are awaited (never
+  is not retried, or with a clock skew error its own retry did not fix, stops the batch: no other chunk is sent, the chunks in flight are awaited (never
   aborted, so their outcome is known), and the result reports what is left with the error
   (`BatchWriteResult::error`). A batch of one chunk,
   and every batch of the in-memory backend (which applies one request at a time anyway), sends its

@@ -18,7 +18,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `connect_timeout` | `3.1` | Time limit to establish a connection |
 | `max_connections` | `128` | Requests the client has in flight at once, and so its HTTP connections; an attempt waits for a slot before its `timeout` starts, for at most `timeout` (then a retryable `TransportError` that sent nothing) and never past `total_timeout`; one of 100 ms or longer emits `request.queued`. `None`: no limit ([ADR 0035](../adr/0035-bounded-connections.md)) |
 | `connection_idle_timeout` | `30.0` | Seconds an idle HTTP connection stays open for the next request before it is closed |
-| `retry` | `RetryPolicy()` | How throttling, server errors, transaction conflicts and timeouts are retried |
+| `retry` | `RetryPolicy()` | How throttling, server errors, transaction and replicated write conflicts, concurrent-operation limits, clock skew and timeouts are retried, and the client's retry budget |
 | `table_prefix` | `""` | Prefix added to every logical table name (`"prod-"`) |
 | `table_names` | `None` | Explicit physical names for logical table names (overrides the prefix) |
 | `consumed_capacity` | `"TOTAL"` | Capacity reporting requested from DynamoDB: `"TOTAL"`, `"INDEXES"` or `"NONE"` |
@@ -29,7 +29,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `logging` | `None` | `LoggingConfig`; default: every event to the `dynamoxy.*` loggers at its default level |
 | `event_buffer` | `10000` | Core events buffered for hooks before new ones are dropped (`events.dropped`) |
 | `store` | `None` | A `MemoryStore`: use the in-memory DynamoDB instead of AWS (see `dynamoxy.testing`) |
-| `cursor_secret` | `None` | Seal `page.cursor` (encrypted with AES-256-GCM-SIV, bound to the query's table, index and partition; `after()` refuses other cursors): a random secret of at least 32 bytes, or a list whose first item seals and all open ([ADR 0031](../adr/0031-sealed-cursors.md)) |
+| `cursor_secret` | `None` | Seal `page.cursor` (encrypted with AES-256-GCM-SIV, bound to the operation and the query's table, index and partition; `after()` refuses other cursors): a random secret of at least 32 bytes, or a list whose first item seals and all open ([ADR 0031](../adr/0031-sealed-cursors.md)) |
 
 ## `RetryPolicy(...)`
 

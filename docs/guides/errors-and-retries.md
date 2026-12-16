@@ -97,7 +97,7 @@ to write instead, before any request where dynamoxy can tell:
 
 | Mistake | What it raises |
 | --- | --- |
-| `where()` on an attribute that is not the sort key, `is_in()`, `!=`, `\|`, `~` or several conditions in it, `begins_with()` on a number | `ValidationError`, before the request: `Entry.query().where(): amount is not the sort key of the table (seq), and DynamoDB's key conditions take the sort key only: filter on amount with .filter()` |
+| `where()` on an attribute that is not the sort key, `is_in()`, `!=`, `\|`, `~`, a function other than `begins_with()`, a comparison with another attribute or several conditions in it, `begins_with()` on a number | `ValidationError`, before the request: `Entry.query().where(): amount is not the sort key of the table (seq), and DynamoDB's key conditions take the sort key only: filter on amount with .filter()` |
 | `filter()` of a query on a key attribute of what it reads | `ValidationError`, before the request: `... seq is the sort key of the table: put its condition in .where()` |
 | `between()` with its lower bound above its upper bound (in `where()` or `filter()`) | `ValidationError`, before the request, without the bounds |
 | `users.query(email=...)` without `index=` | `ValueError`: `User: the key needs user_id=...; email= gives the partition key of index 'by_email': query it with index=User.by_email` |
@@ -125,7 +125,8 @@ The core retries retryable failures with exponential backoff and full jitter:
   (`InvalidSignatureException: Signature expired: ...`, or a signature error whose response's
   `Date` is more than five minutes from the local clock). The AWS SDK corrects its clock from that response,
   so the attempt is retried once, at once; a second refusal raises `ClockSkewError`, which says
-  to synchronize the clock (NTP), rather than `AccessDeniedError`,
+  to synchronize the clock (NTP), rather than `AccessDeniedError` (a managed batch then ends
+  with its items unprocessed, rather than sending them again in new rounds),
 - timeouts and connection failures (unless `RetryPolicy(retry_timeouts=False)`).
 
 Conditional failures, validation errors and access errors are never retried, nor are the
@@ -143,7 +144,7 @@ assert (await register("u3", "cy@example.com", "")).status == 400
 -->
 
 ```python
-dynamoxy.Client(retry=dynamoxy.RetryPolicy(max_attempts=8, base_delay=0.1, max_delay=10))  # batch jobs
+dynamoxy.Client(retry=dynamoxy.RetryPolicy(max_attempts=8, base_delay=0.1, max_delay=10, budget=None))  # batch jobs
 dynamoxy.Client(retry=dynamoxy.RetryPolicy.none(), timeout=0.5)                          # tight latency budgets
 ```
 
@@ -314,7 +315,8 @@ progress finish.
 Model writes settle most of these themselves. Each write that runs alone stores a random id in
 the item (`_wid`, [ADR 0016](../adr/0016-writes-store-a-write-id.md)); when the outcome is
 unknown, the repository looks at the item DynamoDB returned with the failed condition, or reads
-it when an update was not sent again. If the item holds this write's id, the write was applied:
+it with strong consistency when no answer returned it (an update not sent again, or attempts
+that ran out). If the item holds this write's id, the write was applied:
 `create()`, `put()`, `save()`, `update()` and `increment()` succeed, run their hooks once and
 emit `request.outcome_settled`.
 
@@ -379,8 +381,8 @@ items with that `TransportError` in `.error`.
 Managed batches retry unprocessed items for `batch_max_rounds` rounds. A chunk whose request
 fails with a retryable error (throttling, 5xx, a lost connection) after its attempts is sent
 again in the next round, while the other chunks go on. A request that fails with an error that
-is not retried (validation, access denied, a missing table) stops the batch: no other chunk is
-sent, and the requests in flight finish. Either way, if items remain, `UnprocessedItemsError`
+is not retried (validation, access denied, a missing table), or with a clock skew error its own
+retry did not fix, stops the batch: no other chunk is sent, and the requests in flight finish. Either way, if items remain, `UnprocessedItemsError`
 is raised: `.unprocessed` lists the `(kind, item_or_key)` pairs that were not done (everything
 else was), and `.error` (also `__cause__`) holds the request's error, `None` when DynamoDB
 returned the items unprocessed. `.retryable` follows that error. Nothing is silently dropped,
