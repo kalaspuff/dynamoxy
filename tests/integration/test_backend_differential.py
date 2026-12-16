@@ -1346,6 +1346,17 @@ def refused_with(pattern: str) -> Case:
     return matches
 
 
+def reasons_left_out(quirk: Quirk) -> bool:
+    """A transaction cancelled with a ValidationError reason: MiniStack reports None for the other
+    actions, the in-memory backend what they found (a failing condition), as DynamoDB Local does."""
+    if quirk.operation.operation != "TransactWriteItems":
+        return False
+    memory, ministack = quirk.memory.reasons, quirk.ministack.reasons
+    if memory is None or ministack is None or len(memory) != len(ministack) or "ValidationError" not in ministack:
+        return False
+    return all(mine == theirs or theirs == "None" for mine, theirs in zip(memory, ministack, strict=True))
+
+
 def validation_placed_otherwise(quirk: Quirk) -> bool:
     """A transaction one backend refused as a whole with a ValidationError and the other cancelled
     with ValidationError reasons."""
@@ -1353,7 +1364,8 @@ def validation_placed_otherwise(quirk: Quirk) -> bool:
         return False
     sides = (quirk.memory, quirk.ministack)
     whole = [side for side in sides if side.error == "ValidationError"]
-    reasons = [side for side in sides if side.reasons is not None and set(side.reasons) <= {"None", "ValidationError"}]
+    # The reasons of the other actions (a failing condition) are what that side found besides.
+    reasons = [side for side in sides if side.reasons is not None and "ValidationError" in side.reasons]
     return len(whole) == 1 and len(reasons) == 1 and whole[0] is not reasons[0]
 
 
@@ -1384,28 +1396,76 @@ def binary_contains(quirk: Quirk) -> bool:
     return False
 
 
+def size_reported_first(quirk: Quirk) -> bool:
+    """A request with two problems, a put over 400 KB and another the in-memory backend reports:
+    MiniStack reports the size. Which DynamoDB reports first is open (#381)."""
+    if not (quirk.memory.code == quirk.ministack.code == "ValidationException"):
+        return False
+    if quirk.memory.error == "ItemTooLargeError" or not re.search(SIZE_REFUSAL, quirk.ministack.message or ""):
+        return False
+    parts = [quirk.request, *quirk.request.get("transact_items", ())]
+    batch = quirk.request.get("request_items")
+    if quirk.operation.operation == "BatchWriteItem" and batch:
+        parts = [
+            {"table_name": t, "item": item} for t, writes in batch.items() for kind, item in writes if kind == "put"
+        ]
+    return any("item" in part and item_over_limit(str(part.get("table_name")), part["item"]) for part in parts)
+
+
 INDEX_KEYS = {name for partition, sort, _ in INDEXES.values() for name in (partition, sort) if name} - {"pk"}
 
 
-def empty_index_key_refused_first(quirk: Quirk) -> bool:
-    """A transaction with an update that sets an index key to an empty value: MiniStack refuses it
-    as a whole before anything else, the in-memory backend cancels it (with the reasons it finds
-    first, such as a failing condition)."""
+def index_key_checked_before_condition(quirk: Quirk) -> bool:
+    """A transaction's update that sets an index key to an empty value or one of the wrong type,
+    with a condition that fails: the in-memory backend cancels it with ConditionalCheckFailed, as
+    DynamoDB Local does; MiniStack refuses the value first (as a whole, or as a ValidationError
+    reason)."""
     if quirk.operation.operation != "TransactWriteItems" or quirk.memory.reasons is None:
         return False
-    if quirk.ministack.error != "ValidationError" or "update a secondary index key" not in (
-        quirk.ministack.message or ""
-    ):
+    actions = quirk.request["transact_items"]
+    whole = quirk.ministack.error == "ValidationError" and "secondary index key" in (quirk.ministack.message or "")
+    theirs = quirk.ministack.reasons
+    if not whole and (theirs is None or len(theirs) != len(actions)):
         return False
-    for action in quirk.request["transact_items"]:
+    found = False
+    for number, (action, mine) in enumerate(zip(actions, quirk.memory.reasons, strict=False)):
+        other = None if whole or theirs is None else theirs[number]
+        if mine == other:
+            continue
         names = action.get("expression_attribute_names") or {}
         values = action.get("expression_attribute_values") or {}
-        targets = re.findall(r"(#n\d+)\s*=\s*(:v\d+)", action.get("update_expression") or "")
-        if action["kind"] == "update" and any(
-            names.get(name) in INDEX_KEYS and values.get(value) in ("", b"") for name, value in targets
-        ):
-            return True
-    return False
+        invalid = any(
+            names.get(name) in INDEX_KEYS
+            and value in values
+            and (values[value] in ("", b"") or not matches_key_type(values[value], KEY_TYPES[names[name]]))
+            for name, value in assigned_values(action.get("update_expression") or "")
+        )
+        if not (action["kind"] == "update" and action.get("condition_expression") and invalid):
+            return False
+        if mine != "ConditionalCheckFailed" or other not in (None, "ValidationError"):
+            return False
+        found = True
+    return found
+
+
+def assigned_values(update: str) -> list[tuple[str, str]]:
+    """(name placeholder, value placeholder) of each value a SET action may assign to a top-level
+    attribute: ``SET #n0 = if_not_exists(#n1, :v0)`` gives ``("#n0", ":v0")``."""
+    found = []
+    for clause in re.split(r"\b(?=SET |REMOVE |ADD |DELETE )", update):
+        if not clause.startswith("SET "):
+            continue
+        for target, value in re.findall(r"(#n\d+)\s*=\s*(.*?)(?=,\s*#n\d+(?:\.#n\d+|\[\d+\])*\s*=|$)", clause[4:]):
+            found += [(target, placeholder) for placeholder in re.findall(r":v\d+", value)]
+    return found
+
+
+def matches_key_type(value: Any, kind: KeyType) -> bool:
+    if kind == "S":
+        return isinstance(value, str)
+    if kind == "B":
+        return isinstance(value, bytes)
+    return isinstance(value, (int, Decimal)) and not isinstance(value, bool)
 
 
 #: Where MiniStack 1.6 answers otherwise than DynamoDB: (what MiniStack does, what shows that
@@ -1510,6 +1570,12 @@ QUIRKS: list[tuple[str, str, Case]] = [
         refused_with(r"Cannot update attribute \w+\. This attribute is part of the key"),
     ),
     (
+        "reports None for a transaction's other actions once one fails validation",
+        "DynamoDB Local reports each action's reason ([ValidationError, ConditionalCheckFailed]), as the in-memory "
+        "backend does; API reference, TransactWriteItems: CancellationReasons holds one reason per action",
+        reasons_left_out,
+    ),
+    (
         "places a transaction's validation error otherwise: as a whole, or as a ValidationError reason",
         "open: DynamoDB Local cancels a put of an index key of the wrong type with a reason, but refuses an update "
         "of an index key to '' or of a path it cannot follow as a whole; round 6 of scripts/probe_dynamodb.sh",
@@ -1522,10 +1588,16 @@ QUIRKS: list[tuple[str, str, Case]] = [
         binary_contains,
     ),
     (
-        "refuses a transaction that updates an index key to '' as a whole, before its conditions",
-        "open (#381): DynamoDB Local refuses it as a whole too, the in-memory backend cancels it; round 6 of "
-        "scripts/probe_dynamodb.sh asks DynamoDB",
-        empty_index_key_refused_first,
+        "reports a put over 400 KB before the request's other problem",
+        "open (#381): which of several problems of a request DynamoDB reports first; DynamoDB Local reports the "
+        "size too, as it cancels an index key's type mismatch alone with a reason (the first open question)",
+        size_reported_first,
+    ),
+    (
+        "refuses a transaction's update of an index key to '' or another type before the update's condition fails",
+        "DynamoDB Local cancels it with ConditionalCheckFailed when the condition fails, as the in-memory backend "
+        "does (and with the index key's refusal only when it holds)",
+        index_key_checked_before_condition,
     ),
     (
         "compares two missing attributes as equal (a = b holds, a <> b does not)",
@@ -1764,8 +1836,8 @@ def fixed(operation: str, table: str | None, touches: list[tuple[str, dict[str, 
 
 #: Examples that failed CI runs once (each a MiniStack difference the quirks missed at first).
 EXAMPLES_FOUND = [
-    # A transaction updating an index key to "" with a failing condition (#381): MiniStack refuses
-    # it as a whole, the in-memory backend cancels it.
+    # A transaction updating an index key to "" with a failing condition: MiniStack refuses it as a
+    # whole, the in-memory backend cancels it with ConditionalCheckFailed, as DynamoDB Local does.
     [
         fixed(
             "TransactWriteItems",
@@ -1811,6 +1883,108 @@ EXAMPLES_FOUND = [
             expression_attribute_names={"#n0": "pk"},
             expression_attribute_values={":v0": b""},
         ),
+    ],
+    # The same with a value of the wrong type: MiniStack cancels it with a ValidationError reason.
+    [
+        fixed(
+            "TransactWriteItems",
+            None,
+            [(MAIN, {"pk": "p0", "sk": 0})],
+            transact_items=[
+                {
+                    "kind": "update",
+                    "table": MAIN,
+                    "key": {"pk": "p0", "sk": 0},
+                    "update_expression": "SET #n0 = :v0",
+                    "condition_expression": "#n1 = :v1",
+                    "expression_attribute_names": {"#n0": "gk", "#n1": "a"},
+                    "expression_attribute_values": {":v0": 0, ":v1": ""},
+                }
+            ],
+        )
+    ],
+    # The same through if_not_exists() (found by a long run).
+    [
+        fixed(
+            "TransactWriteItems",
+            None,
+            [(MAIN, {"pk": "p0", "sk": 0})],
+            transact_items=[
+                {
+                    "kind": "update",
+                    "table": MAIN,
+                    "key": {"pk": "p0", "sk": 0},
+                    "update_expression": "SET #n0 = if_not_exists(#n1, :v0)",
+                    "condition_expression": "#n1 = :v1",
+                    "expression_attribute_names": {"#n0": "gk", "#n1": "a"},
+                    "expression_attribute_values": {":v0": "", ":v1": ""},
+                }
+            ],
+        )
+    ],
+    # An update of an index key to "" beside a put whose condition fails (found by a long run).
+    [
+        fixed(
+            "TransactWriteItems",
+            None,
+            [(MAIN, {"pk": "p0", "sk": 0}), (MAIN, {"pk": "p0", "sk": 1})],
+            transact_items=[
+                {
+                    "kind": "update",
+                    "table": MAIN,
+                    "key": {"pk": "p0", "sk": 0},
+                    "update_expression": "SET #n0 = :v0",
+                    "expression_attribute_names": {"#n0": "gk"},
+                    "expression_attribute_values": {":v0": ""},
+                },
+                {
+                    "kind": "put",
+                    "table": MAIN,
+                    "item": {"pk": "p0", "sk": 1},
+                    "condition_expression": "#n0 = :v0",
+                    "expression_attribute_names": {"#n0": "a"},
+                    "expression_attribute_values": {":v0": ""},
+                },
+            ],
+        )
+    ],
+    # An update of an index key to a number beside a put whose condition fails (found by a long run).
+    [
+        fixed(
+            "TransactWriteItems",
+            None,
+            [(MAIN, {"pk": "p0", "sk": 0}), (MAIN, {"pk": "p0", "sk": 1})],
+            transact_items=[
+                {
+                    "kind": "update",
+                    "table": MAIN,
+                    "key": {"pk": "p0", "sk": 0},
+                    "update_expression": "SET #n0 = :v0",
+                    "expression_attribute_names": {"#n0": "gk"},
+                    "expression_attribute_values": {":v0": 1},
+                },
+                {
+                    "kind": "put",
+                    "table": MAIN,
+                    "item": {"pk": "p0", "sk": 1},
+                    "condition_expression": "#n0 = :v0",
+                    "expression_attribute_names": {"#n0": "a"},
+                    "expression_attribute_values": {":v0": ""},
+                },
+            ],
+        )
+    ],
+    # An index key of the wrong type and a put over 400 KB in one transaction (found by a long run).
+    [
+        fixed(
+            "TransactWriteItems",
+            None,
+            [(MAIN, {"pk": "p0", "sk": 0}), (BIN, {"pk": b"\x00", "sk": "a"})],
+            transact_items=[
+                {"kind": "put", "table": MAIN, "item": {"pk": "p0", "sk": 0, "gs": ""}},
+                {"kind": "put", "table": BIN, "item": {"pk": b"\x00", "sk": "a", "z": "z" * 409_700}},
+            ],
+        )
     ],
     # 409,552 bytes, and 50 more of its entry in the INCLUDE local index: over 409,600.
     [
