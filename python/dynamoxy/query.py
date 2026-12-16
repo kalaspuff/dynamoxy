@@ -256,10 +256,13 @@ def _sort_order(value: Any) -> tuple[str, Any] | None:
     """A key value as DynamoDB orders it (numbers by value, text by UTF-8 bytes, binary by bytes)."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float, Decimal)):
-        return ("N", Decimal(number_text(value)))
-    if isinstance(value, str):
-        return ("S", value.encode())
+    try:
+        if isinstance(value, (int, float, Decimal)):
+            return ("N", Decimal(number_text(value)))
+        if isinstance(value, str):
+            return ("S", value.encode())
+    except (ValueError, ArithmeticError):  # no number or text DynamoDB takes: left to the request's checks
+        return None
     if isinstance(value, (bytes, bytearray, memoryview)):
         return ("B", bytes(value))
     return None
@@ -847,7 +850,8 @@ class _Reader[T]:
         Raises:
             InvalidCursorError: The cursor is not one dynamoxy produced, or it continues a query of
                 another partition (checked before any request: the partition comes from the query,
-                never from the cursor).
+                never from the cursor). A cursor whose key is outside the query's sort key
+                condition raises it when the query runs, before its first request.
         """
         keys = self._client._cursor_keys
         if isinstance(cursor, str):
@@ -905,7 +909,10 @@ class _Reader[T]:
         return encode_cursor(key) if self._segment is None else _encode_segment_cursor(key, self._segment)
 
     def _first_start(self) -> dict[str, Any] | None:
-        """The start key of the first request, checked when it came from an unsealed cursor.
+        """The start key of the first request, checked when it came from a cursor.
+
+        A cursor's key must fit the query's sort key condition (its ``where()``, or the entity
+        prefix a model query adds), sealed or not: a key outside it is another query's.
 
         A cursor's key holds the key attributes of what this reads and no others: checked before
         the request where they are known without one (model reads; DynamoDB refuses others too,

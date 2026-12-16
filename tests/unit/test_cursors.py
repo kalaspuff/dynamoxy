@@ -146,6 +146,8 @@ def test_sealed_cursors_open_only_with_their_key_and_context() -> None:
         (dynamoxy.F("sk") > 3, "4", True),  # another type than the query's sort key
         (dynamoxy.F("sk").begins_with("a"), b"a", True),
         (dynamoxy.F("other") > 3, 1, False),  # not in the key: left to DynamoDB
+        (dynamoxy.F("sk").begins_with("\ud800"), "a", False),  # text DynamoDB refuses: the request says so
+        (dynamoxy.F("sk") > Decimal("1e200"), 1, False),  # a number out of range likewise
     ],
 )
 def test_cursors_outside_a_sort_key_condition(condition: dynamoxy.Condition, value: Any, outside: bool) -> None:

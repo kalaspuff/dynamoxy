@@ -234,10 +234,11 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
   names would take a `DescribeTable` request). Cursors longer than any key needs (65,536 characters) are refused before they are
   decoded.
 - By default, cursors are base64url JSON of the last evaluated key: URL-safe, but anyone can read
-  the key values in them and change them. A client can continue another query of the same
-  partition (another sort key range or entity) with one: the query's own conditions still decide
-  what it returns, and the partition key of the query must come from your own code, never from a
-  cursor.
+  the key values in them and change them. A cursor whose key is outside the query's sort key
+  condition (another entity's listing of the partition, another range) raises
+  `InvalidCursorError` before the request, sealed or not; within the condition a client can
+  start anywhere, and the query's own conditions still decide what it returns. The partition key
+  of the query must come from your own code, never from a cursor.
 
 ### Sealed cursors
 
