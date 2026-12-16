@@ -112,8 +112,14 @@ def _wait_healthy(url: str, process: subprocess.Popen[bytes], log: Path, timeout
             )
         try:
             with urllib.request.urlopen(f"{url}{HEALTH_PATH}", timeout=2) as response:
-                if response.status == 200:
+                healthy = response.status == 200
+            if healthy:
+                # A 200 may come from another worker's emulator on the same port, while ours is about to
+                # exit because the port is taken: it must still be running a moment after the answer.
+                time.sleep(0.5)
+                if process.poll() is None:
                     return
+                continue
         except OSError:
             time.sleep(0.2)
     raise RuntimeError(
