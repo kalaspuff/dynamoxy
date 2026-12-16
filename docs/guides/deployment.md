@@ -8,7 +8,9 @@
   multiprocessing, Celery prefork) must create the client in each worker. A client created before
   a fork refuses to work in the child process.
 - Close the client at shutdown (`async with` or `await client.close()`) so buffered events reach
-  hooks. dynamoxy also stops its runtime cleanly when the interpreter exits.
+  hooks. dynamoxy also stops its runtime cleanly when the interpreter exits. A shutdown deadline
+  (`asyncio.timeout()` around `close()`) is safe: a cancelled `close()` still closes the client,
+  and raises the cancellation.
 - A process-wide default client (`dynamoxy.set_default_client(client)`, for model calls without
   a client) is set in each worker after the fork, like the client itself, and cleared
   (`set_default_client(None)`) where the client is closed: calls without a client then raise

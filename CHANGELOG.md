@@ -253,6 +253,16 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `DynamoxyError.message` of subclasses, ...) whose types checkers could infer differently, and
   now scores 100%; CI keeps it there, and checks the typing suite, the examples and the docs'
   examples with pyright in strict mode and `mypy --strict`.
+- `client.close()` (and the end of `async with client`) swallowed a cancellation that reached it
+  while it stopped the event pump, so `asyncio.timeout()` around it raised no `TimeoutError` and
+  a cancelled task ran on; a `close()` cancelled while it waited for hooks left the client open
+  for good, with its event pump running. It raises the cancellation now, after closing the client.
+- A parallel scan (`segments(n)`) or a `prefetch()` read whose request raised a `CancelledError`
+  that was not the reader's own (a middleware awaiting a call another task cancelled) waited
+  forever: the reader raises it now.
+- A batch writer flush that was cancelled or failed before sending put its writes back in the
+  queue even when another task had queued and flushed a newer write of the same key meanwhile,
+  so the next flush stored the older value.
 
 ### Performance
 
