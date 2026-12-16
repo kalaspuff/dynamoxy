@@ -36,8 +36,9 @@ send and expensive to handle), or code that runs in the build of the wheels (the
   nothing at a guard's key, so no read or write of a model tells whether a value is taken or
   changes a guard ([ADR 0032](../adr/0032-writes-refuse-keys-of-guard-items.md)).
 - **Cursors are checked.** `after()` refuses, with `InvalidCursorError` before any request, a
-  cursor longer than any key needs, one that does not decode, one of another partition, and (model
-  reads) one without the key attributes of the query. With `Client(cursor_secret=...)` cursors are
+  cursor longer than any key needs, one that does not decode, one of another partition, one whose
+  key is outside the query's sort key condition (another entity's listing of the partition), and
+  (model reads) one without the key attributes of the query. With `Client(cursor_secret=...)` cursors are
   sealed: encrypted and authenticated, bound to the operation (query or scan) and the query's
   table, index and partition (and a sort key value its key condition fixes)
   ([reading data](reading-data.md#sealed-cursors)).

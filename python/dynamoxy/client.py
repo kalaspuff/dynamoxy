@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
-from dynamoxy import _core
+from dynamoxy import _core, _utils
 from dynamoxy._core import CoreClient, MemoryStore
 from dynamoxy._utils import LoopLocal, count, seconds
 from dynamoxy.errors import (
@@ -41,7 +41,17 @@ if TYPE_CHECKING:
     from dynamoxy.table import Billing, Table
     from dynamoxy.transactions import Get, Transaction
 
-__all__ = ["Client", "ClientScope", "Credentials", "RetryPolicy", "current_client", "set_default_client", "use"]
+__all__ = [
+    "Client",
+    "ClientScope",
+    "Credentials",
+    "Deadline",
+    "RetryPolicy",
+    "current_client",
+    "deadline",
+    "set_default_client",
+    "use",
+]
 
 _FORK_HOOK_REGISTERED = False
 
@@ -340,6 +350,9 @@ class Client:
         telemetry: OpenTelemetry settings (``None`` disables spans and OpenTelemetry metrics).
         logging: How events are logged (default: every event to ``dynamoxy.*`` loggers).
         event_buffer: Core events buffered for hooks before new ones are dropped.
+        hook_tasks: Async event hooks running at once (one task per event and hook); past it,
+            events are dropped for async hooks (``client.events.dropped_hooks`` counts them,
+            and a warning is logged) rather than starting ever more tasks.
         store: Use this in-memory DynamoDB instead of AWS (see ``dynamoxy.testing``).
         cursor_secret: Seal the cursors of pages (``page.cursor``): encrypted and authenticated
             (AES-256-GCM-SIV under a key derived from the secret), bound to the query's table,
@@ -371,6 +384,7 @@ class Client:
         telemetry: Telemetry | None = Telemetry(),  # noqa: B008 - frozen dataclass
         logging: LoggingConfig | None = None,
         event_buffer: int = 10_000,
+        hook_tasks: int = 1000,
         store: MemoryStore | None = None,
         cursor_secret: str | bytes | Sequence[str | bytes] | None = None,
     ) -> None:
@@ -391,6 +405,7 @@ class Client:
         count(batch_concurrency, "batch_concurrency")
         count(batch_max_rounds, "batch_max_rounds")
         count(event_buffer, "event_buffer")
+        count(hook_tasks, "hook_tasks")
         if max_connections is not None:
             count(max_connections, "max_connections", hint=" (None removes the limit)")
         if store is not None and endpoint_url is not None:
@@ -413,10 +428,11 @@ class Client:
         self.slow_operation_threshold: float | None = seconds(slow_operation_threshold, "slow_operation_threshold")
         self.telemetry = telemetry
         self.event_buffer = event_buffer
+        self.hook_tasks = hook_tasks
         self.store = store
         # Derived keys only: the secret itself is not kept (and no repr shows the keys).
         self._cursor_keys = cursor_keys(cursor_secret) if cursor_secret is not None else ()
-        self.events: EventDispatcher = EventDispatcher(logging)
+        self.events: EventDispatcher = EventDispatcher(logging, max_tasks=hook_tasks)
         self.events.on_change(self._update_event_filter)
         self.hooks: HookRegistry = HookRegistry()
         self._middleware: list[Middleware] = []
@@ -732,6 +748,9 @@ class Client:
         core = self._core_client
         if core is None or self._closed:
             core = await self._core()
+        limit = _DEADLINE.get()
+        if limit is not None:  # in a dynamoxy.deadline() block: the call ends by it
+            core = core.with_deadline(max(0.0, limit[0] - time.monotonic()))
         if self._recorder.recording_tracer() is not None:
             return await self._perform_traced(core, method, operation, table, model, params)
         started = time.perf_counter()
@@ -1333,6 +1352,107 @@ def use(client: Client) -> ClientScope:
     if not isinstance(client, Client):
         raise TypeError(f"dynamoxy.use() takes a dynamoxy.Client, got {type(client).__name__}")
     return ClientScope(client)
+
+
+#: The deadline of the calls of a ``dynamoxy.deadline()`` block, in ``time.monotonic()`` seconds,
+#: and the block's length (which a settling read gets again, see ``renewed_deadline``).
+_DEADLINE: ContextVar[tuple[float, float] | None] = ContextVar("dynamoxy_deadline", default=None)
+
+
+@contextlib.contextmanager
+def renewed_deadline() -> Generator[None]:
+    """In a ``dynamoxy.deadline()`` block, a deadline of the block's whole length again, from now.
+
+    For the consistent read that settles a write whose outcome is unknown: like the read's own
+    ``total_timeout`` after a write that ``total_timeout`` ended, it may take as long as the
+    write could (so such a write takes up to twice the limit), rather than not be sent because
+    the write's attempt was cut at the deadline.
+    """
+    current = _DEADLINE.get()
+    if current is None:
+        yield
+        return
+    token = _DEADLINE.set((time.monotonic() + current[1], current[1]))
+    try:
+        yield
+    finally:
+        _DEADLINE.reset(token)
+
+
+class Deadline:
+    """The context manager of :func:`dynamoxy.deadline`: calls in its block end by its deadline.
+
+    Each ``deadline()`` call returns a block of its own, to enter once. The time starts when
+    it is entered.
+    """
+
+    __slots__ = ("_at", "_seconds", "_token")
+
+    def __init__(self, seconds: float) -> None:
+        self._seconds = seconds
+        self._at: float | None = None
+        self._token: Token[tuple[float, float] | None] | None = None
+
+    def __repr__(self) -> str:
+        return f"dynamoxy.deadline({self._seconds})"
+
+    @property
+    def remaining(self) -> float | None:
+        """The seconds left before the deadline (0 once it passed), or ``None`` before the block."""
+        return None if self._at is None else max(0.0, self._at - time.monotonic())
+
+    @property
+    def expired(self) -> bool:
+        """Whether the deadline passed (``False`` before the block)."""
+        return self._at is not None and time.monotonic() >= self._at
+
+    def __enter__(self) -> Self:
+        if self._token is not None:
+            raise RuntimeError("this dynamoxy.deadline() block is active already: nest a new one")
+        limit = (time.monotonic() + self._seconds, self._seconds)
+        outer = _DEADLINE.get()
+        if outer is not None and outer[0] < limit[0]:  # an outer block's earlier deadline holds
+            limit = outer
+        self._at = limit[0]
+        self._token = _DEADLINE.set(limit)
+        return self
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        token, self._token = self._token, None
+        if token is not None:
+            _DEADLINE.reset(token)
+
+
+def deadline(seconds: float | timedelta) -> Deadline:
+    """A block whose DynamoDB calls end within ``seconds``, as by ``RetryPolicy.total_timeout``.
+
+    ``with dynamoxy.deadline(2.0):`` bounds every call that starts in the block, and in the
+    tasks created inside it (asyncio copies the context): each call's last attempt is cut to the
+    time left, no retry, wait for a ``max_connections`` slot or round of a managed batch starts
+    past it, and the call raises the error it would raise at ``total_timeout``, with a
+    ``request.gave_up`` event of ``reason="deadline"``: the last attempt's error after retries,
+    a retryable ``TransportError`` for a call that was not sent or a read that got no answer,
+    and ``WriteOutcomeUnknownError`` for a write whose last request may have been applied.
+    Unlike ``asyncio.timeout()``, which cancels the task wherever it is, the error is classified
+    and the operation's own steps (hooks, settling reads) see it rather than a cancellation.
+    Blocks nest (the earliest deadline wins), the
+    client's ``total_timeout`` still applies, and the waits of ``table.wait_until_active()``
+    keep their own ``timeout``.
+
+    Combine it with ``asyncio.timeout()`` a little later than the deadline for code that awaits
+    other things too.
+
+    Example::
+
+        with dynamoxy.deadline(context.get_remaining_time_in_millis() / 1000 - 0.5):
+            await Order.create(order_id="o1", total=10)
+
+    Raises:
+        ValueError: ``seconds`` is negative or not finite.
+    """
+    return Deadline(_utils.seconds(seconds, "deadline", allow_zero=True))
 
 
 def set_default_client(client: Client | None) -> None:
