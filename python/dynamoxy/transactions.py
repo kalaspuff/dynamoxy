@@ -44,6 +44,7 @@ from dynamoxy.schema import WRITE_ID_ATTRIBUTE, bound_repository, schema_of
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from decimal import Decimal
     from types import TracebackType
 
     from dynamoxy._pydantic import PydanticModel
@@ -165,7 +166,7 @@ class Transaction:
 
     # ---- model operations -------------------------------------------------------------------
 
-    def create(self, item: Model | PydanticModel, *, condition: Condition | None = None) -> Self:
+    def create[M: Model | PydanticModel](self, item: M, *, condition: Condition[M] | None = None) -> Self:
         """Creates an item (fails the transaction if the key exists)."""
         repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
@@ -173,7 +174,7 @@ class Transaction:
             lambda: repository._plan_put(item, "create", condition, version_seed=seed, write_seed=write_seed),
         )
 
-    def put(self, item: Model | PydanticModel, *, condition: Condition | None = None) -> Self:
+    def put[M: Model | PydanticModel](self, item: M, *, condition: Condition[M] | None = None) -> Self:
         """Writes an item, replacing any item with the same key."""
         repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
@@ -181,7 +182,7 @@ class Transaction:
             lambda: repository._plan_put(item, "put", condition, version_seed=seed, write_seed=write_seed),
         )
 
-    def save(self, item: Model | PydanticModel, *, condition: Condition | None = None) -> Self:
+    def save[M: Model | PydanticModel](self, item: M, *, condition: Condition[M] | None = None) -> Self:
         """Writes an item with optimistic locking (versioned models)."""
         repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
@@ -189,6 +190,31 @@ class Transaction:
             lambda: repository._plan_put(item, "save", condition, version_seed=seed, write_seed=write_seed),
         )
 
+    # The actions and the condition must be the model's: of the instance, of ``model=``, or (for a
+    # key without ``model=``) of one model, which the actions name. A key is typed without
+    # ``model=`` only as what ``Model.key()`` returns, a tuple or a plain value, so that an instance
+    # of another model never matches that overload.
+    @overload
+    def update[M: Model | PydanticModel](
+        self, target: M, *actions: UpdateAction[M], condition: Condition[M] | None = None, upsert: bool = False
+    ) -> Self: ...
+    @overload
+    def update[M: Model | PydanticModel](
+        self,
+        target: object,
+        *actions: UpdateAction[M],
+        condition: Condition[M] | None = None,
+        model: type[M],
+        upsert: bool = False,
+    ) -> Self: ...
+    @overload
+    def update[M](
+        self,
+        target: Mapping[str, Any] | tuple[Any, ...] | str | int | Decimal | bytes,
+        *actions: UpdateAction[M],
+        condition: Condition[M] | None = None,
+        upsert: bool = False,
+    ) -> Self: ...
     def update(
         self,
         target: Any,
@@ -215,10 +241,10 @@ class Transaction:
         )
 
     @overload
-    def delete(self, target: Model | PydanticModel, *, condition: Condition | None = None) -> Self: ...
+    def delete[M: Model | PydanticModel](self, target: M, *, condition: Condition[M] | None = None) -> Self: ...
     @overload
-    def delete(
-        self, target: object, *, condition: Condition | None = None, model: type[Model | PydanticModel]
+    def delete[M: Model | PydanticModel](
+        self, target: object, *, condition: Condition[M] | None = None, model: type[M]
     ) -> Self: ...
     def delete(self, target: Any, *, condition: Condition | None = None, model: type[Any] | None = None) -> Self:
         """Deletes an item (an instance, or a stored key with ``model=``).
@@ -230,7 +256,7 @@ class Transaction:
         repository = self._repository(resolved, target)
         return self._add(f"delete {resolved.__name__}", lambda: repository._plan_delete(target, condition))
 
-    def check(self, model: type[Any], key: Mapping[str, Any] | Any, condition: Condition) -> Self:
+    def check[M](self, model: type[M], key: Mapping[str, Any] | Any, condition: Condition[M]) -> Self:
         """Requires ``condition`` to hold for an item without writing it (``ConditionCheck``).
 
         Example::

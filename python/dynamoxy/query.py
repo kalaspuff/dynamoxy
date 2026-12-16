@@ -702,7 +702,8 @@ class _Reader[T]:
 
     # ---- builders -------------------------------------------------------------------------
 
-    def filter(self, *conditions: Condition) -> Self:
+    # A model's reads take conditions of its own attributes, and untyped ones (``F("x")``).
+    def filter(self, *conditions: Condition[T]) -> Self:
         """Adds a filter (AND-ed with earlier ones).
 
         Filters run after items are read: they reduce what is returned, not what is consumed.
@@ -1532,7 +1533,7 @@ class Query[T](_Reader[T]):
         """Reverses the sort order."""
         return self._replace(forward=not self._forward)
 
-    def where(self, *conditions: Condition) -> Self:
+    def where(self, *conditions: Condition[T]) -> Self:
         """Adds the sort key condition to the key condition.
 
         Allowed: ``=``, ``<``, ``<=``, ``>``, ``>=``, ``between`` or ``begins_with`` on the sort key,

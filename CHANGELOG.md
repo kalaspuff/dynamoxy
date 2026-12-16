@@ -79,7 +79,8 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   (`Order.status == OrderStatus.PAID`) and annotate forwarded parameters `Condition | None`. A
   `default=` or `default_factory=` of `field()`, `partition_key()`, `sort_key()` or `ttl()` must
   fit the field's type, and a factory of the other fields' values gets them as `object`: narrow
-  them with `cast()` ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
+  them with `cast()`; a model's writes and filters refuse conditions and update actions of
+  another model ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 
 ### Added
 
@@ -193,6 +194,14 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   public attributes and parameters are `type[Any]` instead of a bare `type` (mypy turned
   `client.model(error.model)` into `Repository[Never]`), and `testing.memory_client(**options)`
   is typed with `testing.ClientOptions`, so a misspelled or mistyped option is refused.
+- [**breaking**] **typing:** paths, conditions and update actions belong to the model they are
+  read from (`User.visits` is an `Attr[int, User]`, `User.visits > 3` a `Condition[User]`), and a
+  model's writes, filters, `where()` and transaction steps refuse another model's: `await
+  user.update(Order.total.set(1))`, `condition=Order.total > 1` and `tx.update(order,
+  User.visits.set(1))` type-checked and only failed at runtime. A base class's attributes and
+  untyped `F()` paths are taken; annotate conditions passed around `dynamoxy.Condition[User]` (a
+  bare `dynamoxy.Condition` stays any model's). Nothing changes at runtime ([ADR
+  0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 - [**breaking**] **typing:** a `default_factory=` of `field()` or `ttl()` that takes the other
   fields' values gets them typed `dict[str, object]` (mypy, pyrefly and ty left the lambda's
   parameter untyped, and its result passed as `Any`): narrow a value with `cast()`

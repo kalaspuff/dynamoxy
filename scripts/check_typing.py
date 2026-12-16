@@ -27,12 +27,13 @@ known type (the completeness score must stay 100%): what pyright reports to appl
 mode as unknown or partially unknown, and what checkers could infer differently (an attribute
 assigned without a declared type, an override of a declared attribute without one).
 
-Where ty legitimately differs from the other three, the line says so, with a description of the
-gap (and a link to ty's issue only where one already exists: nothing is filed upstream without the
-maintainer's say):
+Where ty or pyrefly legitimately differs from the others, the line says so, with a description of
+the gap (and a link to the checker's issue only where one already exists: nothing is filed upstream
+without the maintainer's say):
 
-* a marked line that ty accepts adds ``# ty accepts: <description or link>`` after the mark; the script then
-  requires ty to accept it, so the line is revisited when ty changes;
+* a marked line that ty or pyrefly accepts adds ``# ty accepts: <description or link>`` (or
+  ``# pyrefly accepts: ...``) after the mark; the script then requires that checker to accept it,
+  so the line is revisited when the checker changes;
 * a line that ty refuses and the others accept carries ``# ty: ignore[<rule>]  # <description or link>``; ty
   reports the suppression once it no longer applies (``unused-ignore-comment``).
 """
@@ -60,8 +61,8 @@ SUITE = ROOT / "tests" / "typecheck"
 #: The oldest Python dynamoxy supports, so that newer syntax in the suite or the examples fails.
 PYTHON_VERSION = "3.12"
 IGNORE = re.compile(r"#\s*type:\s*ignore\b")
-#: After a mark: ty accepts the line, a known gap of ty (followed by a link to its issue).
-TY_ACCEPTS = re.compile(r"#\s*ty accepts:\s*\S")
+#: After a mark: pyrefly or ty accepts the line, a known gap of that checker (followed by a description).
+ACCEPTS = re.compile(r"#\s*(pyrefly|ty) accepts:\s*\S")
 #: ty checks the examples too; pyrefly checks them in ``pyrefly check`` (the whole project).
 EXAMPLES = ROOT / "examples"
 #: mypy's configuration with pydantic's plugin (``plugins = ["pydantic.mypy"]``), which many
@@ -79,19 +80,19 @@ def run(name: str, command: list[str]) -> bool:
     return result.returncode == 0
 
 
-def marked_lines() -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
-    """The lines of the suite marked as refused, and those of them that ty accepts."""
+def marked_lines() -> tuple[set[tuple[str, int]], dict[str, set[tuple[str, int]]]]:
+    """The lines of the suite marked as refused, and those of them that pyrefly or ty accepts."""
     marked: set[tuple[str, int]] = set()
-    ty_accepts: set[tuple[str, int]] = set()
+    accepts: dict[str, set[tuple[str, int]]] = {"pyrefly": set(), "ty": set()}
     for file in sorted(SUITE.glob("*.py")):
         path = file.relative_to(ROOT).as_posix()
         with file.open("rb") as source:
             for token in tokenize.tokenize(source.readline):
                 if token.type == tokenize.COMMENT and IGNORE.match(token.string):
                     marked.add((path, token.start[0]))
-                    if TY_ACCEPTS.search(token.string):
-                        ty_accepts.add((path, token.start[0]))
-    return marked, ty_accepts
+                    for checker in ACCEPTS.findall(token.string):
+                        accepts[checker].add((path, token.start[0]))
+    return marked, accepts
 
 
 def compare(
@@ -113,7 +114,7 @@ def compare(
         f"{path}:{line}: {name} accepts a line marked as refused" for path, line in sorted(refused - found.keys())
     ]
     problems += [
-        f"{path}:{line}: {name} now refuses a line marked 'ty accepts': drop that note"
+        f"{path}:{line}: {name} now refuses a line marked '{name} accepts': drop that note"
         for path, line in sorted(accepted & found.keys())
     ]
     for problem in problems:
@@ -150,8 +151,8 @@ def pyrefly() -> bool:
         found.setdefault((relative(error["path"]), error["line"]), []).append(
             f"{error['description']} [{error['name']}]"
         )
-    marked, _ = marked_lines()
-    return compare("pyrefly", found, marked, set())
+    marked, accepts = marked_lines()
+    return compare("pyrefly", found, marked - accepts["pyrefly"], accepts["pyrefly"])
 
 
 def ty() -> bool:
@@ -189,8 +190,8 @@ def ty() -> bool:
         location = diagnostic["location"]
         line = location["positions"]["begin"]["line"]
         found.setdefault((relative(location["path"]), line), []).append(diagnostic["description"])
-    marked, accepted = marked_lines()
-    return compare("ty", found, marked - accepted, accepted)
+    marked, accepts = marked_lines()
+    return compare("ty", found, marked - accepts["ty"], accepts["ty"])
 
 
 def verifytypes() -> bool:

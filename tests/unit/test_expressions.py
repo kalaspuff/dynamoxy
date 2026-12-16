@@ -361,3 +361,17 @@ def test_expression_checks_validate_update_paths() -> None:
     with pytest.raises(dynamoxy.ValidationError, match="Two document paths conflict"):
         _core._check_expressions(update="SET a = :v, a = :v", values={":v": 1})
     _core._check_expressions(update="SET a = :v, b = :v", values={":v": 1})
+
+
+def test_paths_conditions_and_actions_take_their_model_at_runtime() -> None:
+    # Annotations that run (model fields, cast(), aliases) subscript them as type checkers read them:
+    # Attr[int] is any model's, Attr[int, User] and Condition[User] one model's.
+    import typing
+
+    assert typing.get_args(Attr[int]) == (int, Any)
+    assert typing.get_args(Attr[int, User]) == (int, User)
+    assert typing.get_args(dynamoxy.Path[str]) == (str, Any)
+    assert typing.get_args(Condition[User]) == (User,)
+    assert typing.get_args(UpdateAction[User]) == (User,)
+    assert isinstance(User.visits > 1, Condition)
+    assert describe((User.visits > 1) & (User.visits < 9)) == "(visits > :v0) AND (visits < :v1)"

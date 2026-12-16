@@ -80,11 +80,11 @@ def instances(user: User, wallet: Wallet) -> None:
 
 
 def conditions() -> None:
-    assert_type(User.visits > 3, dynamoxy.Condition)
+    assert_type(User.visits > 3, dynamoxy.Condition[User])
     _ = User.visits > "3"  # type: ignore[operator]
     assert_type(dynamoxy.attr(Wallet.balance) >= 10, dynamoxy.Condition)
     _ = dynamoxy.attr(Wallet.balance) >= "10"  # type: ignore[operator]
-    assert_type(User.visits.set(4), dynamoxy.UpdateAction)
+    assert_type(User.visits.set(4), dynamoxy.UpdateAction[User])
     User.visits.set("4")  # type: ignore[arg-type]
 
 
@@ -213,7 +213,7 @@ async def transactions(client: dynamoxy.Client, ada: User, wallet: Wallet) -> No
 
     async with client.transaction() as tx:
         tx.put(ada).save(wallet).delete(ada).delete("u1", model=User)
-        tx.create("u1")  # type: ignore[arg-type]
+        tx.create("u1")  # type: ignore[type-var]
         tx.delete("u1")  # type: ignore[call-overload]
 
     try:
@@ -302,7 +302,7 @@ class Account(Model, table="typing-accounts"):
 
 
 async def documents_and_instances(client: dynamoxy.Client, account: Account) -> None:
-    assert_type(Account.balance, Attr[Decimal])
+    assert_type(Account.balance, Attr[Decimal, Account])
     assert_type(account.balance, Decimal)
     assert_type(account.address, Address | None)
     assert_type(account.gsi1pk, str)
@@ -328,9 +328,9 @@ async def query_builders(client: dynamoxy.Client) -> None:
         assert_type(account, Account)
     async for page in query.pages():
         assert_type(page.items, list[Account])
-    assert_type(Account.labels.append(["x"]), dynamoxy.UpdateAction)
-    assert_type(Account.opened.between(datetime.now(), datetime.now()), dynamoxy.Condition)
-    assert_type((Account.balance > 3) & Account.account_id.begins_with("a"), dynamoxy.Condition)
+    assert_type(Account.labels.append(["x"]), dynamoxy.UpdateAction[Account])
+    assert_type(Account.opened.between(datetime.now(), datetime.now()), dynamoxy.Condition[Account])
+    assert_type((Account.balance > 3) & Account.account_id.begins_with("a"), dynamoxy.Condition[Account])
     assert_type(dynamoxy.attr(Wallet.balance).is_in([1, 2]), dynamoxy.Condition)
     _ = Account.opened > "yesterday"  # type: ignore[operator]
     Account.query(client, account_id="a1").where(Account.opened > datetime.now()).limit("3")  # type: ignore[arg-type]
@@ -379,14 +379,14 @@ def key_defaults() -> None:
 async def condition_types(client: dynamoxy.Client) -> None:
     # A comparison with a value of another type is no condition (Python falls back to bool):
     # filter(), where(), condition= and & | refuse it.
-    assert_type(Ticket.priority == 3, dynamoxy.Condition)
+    assert_type(Ticket.priority == 3, dynamoxy.Condition[Ticket])
     Ticket.scan(client).filter(Ticket.priority == "3")  # type: ignore[arg-type]
     Ticket.scan(client).filter(Ticket.priority != "3")  # type: ignore[arg-type]
     _ = (Ticket.priority > 1) & (Ticket.priority == "3")  # type: ignore[operator]
     ticket = Ticket(ticket_id="t1", owner="ada")
     await ticket.save(condition=Ticket.closed_by == 3)  # type: ignore[arg-type]
     # A StrEnum attribute takes its members (their values work at runtime, untyped).
-    assert_type(Ticket.status == Status.OPEN, dynamoxy.Condition)
+    assert_type(Ticket.status == Status.OPEN, dynamoxy.Condition[Ticket])
     assert_type(await Ticket.scan(client).filter(Ticket.status != Status.CLOSED).all(), list[Ticket])
     Ticket.scan(client).filter(Ticket.status == "open")  # type: ignore[arg-type]
 
@@ -426,3 +426,57 @@ def memory_clients() -> None:
     assert_type(testing.memory_client(tables=(User,), table_prefix="test-"), dynamoxy.Client)
     testing.memory_client(retyr=dynamoxy.RetryPolicy.none())  # type: ignore[call-arg]  # ty accepts: https://github.com/astral-sh/ty/issues/5322
     testing.memory_client(timeout="ten")  # type: ignore[arg-type]
+
+
+class Admin(User, table="typing-users"):
+    level: Attr[int] = field(default=0)
+
+
+async def model_owners(client: dynamoxy.Client, ada: User, admin: Admin, order: Order, wallet: Wallet) -> None:
+    # Paths, conditions and update actions belong to the model they are read from: a model's
+    # writes and reads take its own (and its base classes'), and refuse another model's.
+    assert_type(User.visits, Attr[int, User])
+    assert_type(Admin.visits, Attr[int, Admin])
+    assert_type(User.visits["x"], dynamoxy.Path[Any, User])
+    await ada.update(User.visits.set(1), User.tags.add({"a"}), condition=User.visits > 0)
+    await admin.update(User.visits.set(1), Admin.level.set(2), condition=(User.visits > 0) & (Admin.level > 1))
+    await ada.update(Order.order_id.set("o1"))  # type: ignore[arg-type]
+    await ada.update(Admin.level.set(1))  # type: ignore[arg-type]
+    await ada.update(User.visits.set(1), condition=Order.order_id == "o1")  # type: ignore[arg-type]
+    await ada.save(condition=Order.order_id.exists())  # type: ignore[arg-type]
+    await ada.delete(condition=Order.order_id.exists())  # type: ignore[arg-type]
+    await ada.increment(User.visits, condition=User.visits < 10)
+    await ada.increment(Ticket.priority)  # type: ignore[arg-type]
+    # (A subclass's field on an instance of its base, ada.increment(Admin.level), is refused by
+    # pyright, pyrefly and ty; mypy reads Admin.level as User's there, since type[Admin] fits
+    # Attr.__get__'s owner: type[M] for M = User. Its update actions are refused by all four.)
+    await order.update(dynamoxy.F("note").set("x"), condition=dynamoxy.F("note").not_exists())
+    # Conditions of two models do not combine (pyright and mypy refuse the & itself, ty types it
+    # Condition[User & Order], which no read or write takes).
+    User.scan(client).filter((User.visits > 1) & (Order.order_id == "o1"))  # type: ignore[operator]  # pyrefly accepts: solves the type of both as Condition[Order | User]
+    User.scan(client).filter(dynamoxy.and_(User.visits > 1, Order.order_id == "o1"))  # type: ignore[arg-type]  # pyrefly accepts: solves the type of both as Condition[Order | User]
+    assert_type(dynamoxy.or_(User.visits > 1, User.name == "Ada"), dynamoxy.Condition[User])
+
+    users = client.model(User)
+    await users.update(ada, User.visits.increment(), condition=User.visits < 10)
+    await users.update(User.key("u1"), Order.order_id.set("o1"))  # type: ignore[arg-type]
+    await users.create(ada, condition=Order.order_id.not_exists())  # type: ignore[arg-type]
+    await users.delete("u1", condition=Order.order_id.exists())  # type: ignore[arg-type]
+    await users.scan().filter(User.visits > 1).all()
+    users.scan().filter(Order.order_id == "o1")  # type: ignore[arg-type]
+    User.query(client, user_id="u1").filter(Order.order_id == "o1")  # type: ignore[arg-type]
+    Order.query(client, customer_id="c1").where(Customer.sk == "profile")  # type: ignore[arg-type]
+    Order.query(client, customer_id="c1").where(Order.sk.begins_with("order#"))
+
+    async with client.transaction() as tx:
+        tx.update(ada, User.visits.increment(), condition=User.visits < 10)
+        tx.update(User.key("u1"), User.visits.increment())
+        tx.update("u1", User.visits.increment(), model=User)
+        tx.update(ada, Order.order_id.set("o1"))  # type: ignore[misc]
+        tx.update("u1", Order.order_id.set("o1"), model=User)  # type: ignore[misc]
+        tx.create(ada, condition=Order.order_id.not_exists())  # type: ignore[misc]
+        tx.delete(ada, condition=Order.order_id.exists())  # type: ignore[misc]
+        tx.check(User, "u1", User.visits > 1)
+        tx.check(User, "u1", Order.order_id == "o1")  # type: ignore[misc]
+        # pydantic models' paths (dynamoxy.attr()) have no owner: any model's writes take them.
+        tx.update(wallet, dynamoxy.attr(Wallet.balance).add(5))

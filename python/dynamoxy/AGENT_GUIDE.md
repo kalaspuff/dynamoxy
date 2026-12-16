@@ -103,7 +103,12 @@ mistakes, so run the application's checker over code that uses dynamoxy, in stri
 comparison with a value of another type than the field's (`User.visits == "3"`) is a `bool` for
 checkers, which `filter()`, `where()`, `condition=` and `&`/`|` refuse; compare enum fields with
 members (`Order.status == OrderStatus.PAID`). `field(default=...)` and `default_factory=` must fit
-the field's type. ty 1.4 misses a misspelled option of `testing.memory_client()` (other checkers
+the field's type. Paths, conditions and update actions belong to the model they are read from
+(`User.visits` is an `Attr[int, User]`, `User.visits > 3` a `Condition[User]`): a model's writes,
+filters and transaction steps refuse another model's (`await user.update(Order.total.set(1))`), and
+accept those of its base classes and untyped `F("x")` paths. Annotate a condition you pass around
+`dynamoxy.Condition[User]` (a bare `dynamoxy.Condition` is any model's). Paths of pydantic models
+(`dynamoxy.attr(Wallet.balance)`) have no owner and are taken anywhere. ty 1.4 misses a misspelled option of `testing.memory_client()` (other checkers
 refuse it), and it ignores `# type: ignore[code]` with other checkers' codes (mypy's `arg-type`):
 use a bare `# type: ignore` or `# ty: ignore[<rule>]` where ty must be silenced too.
 

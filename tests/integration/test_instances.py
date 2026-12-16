@@ -601,7 +601,7 @@ async def test_atomic_changes_check_versions_and_fail_before_io(client: dynamoxy
         with pytest.raises(ValueError, match="at least one element"):
             await player.add(Player.badges, set())
         with pytest.raises(TypeError, match=r"Event\.seq is not a field of Player"):
-            await player.increment(Event.seq)
+            await player.increment(Event.seq)  # pyrefly: ignore[no-matching-overload]
         with pytest.raises(ValueError, match="key or derived attribute"):
             await event.increment(Event.seq)
         with pytest.raises(ValueError, match="at least one action"):
@@ -647,7 +647,7 @@ async def test_atomic_changes_take_the_paths_of_the_model_or_its_bases(client: d
     # Each class has paths of its own, so a sibling's path is another model's, as for any model.
     with dynamoxy.collect() as usage:
         with pytest.raises(TypeError, match=r"^Page\.views is not a field of Post: use Post\.views$"):
-            await post.increment(Page.views)
+            await post.increment(Page.views)  # pyrefly: ignore[no-matching-overload]
         with pytest.raises(TypeError, match=r"^PageRecord\.views is not a field of PostRecord: use PostRecord\.views$"):
             await record.increment(dynamoxy.attr(PageRecord.views))
     assert usage.calls == 0, "refused before any I/O"

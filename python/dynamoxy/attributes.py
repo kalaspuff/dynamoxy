@@ -23,11 +23,11 @@ Pydantic models use the same options as ``Annotated`` markers (:class:`Partition
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Literal, Self, overload, override
+from typing import TYPE_CHECKING, Any, Literal, overload, override
 
 from dynamoxy._utils import MISSING
 from dynamoxy.errors import FieldError, validation_error
-from dynamoxy.expressions import Function, Operand, Path, Value, is_field_step
+from dynamoxy.expressions import _O, _T, Function, Operand, Path, Value, is_field_step
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -56,7 +56,7 @@ __all__ = [
 ]
 
 
-class FieldPath[T](Path[T]):
+class FieldPath(Path[_T, _O]):
     """The class attribute of a model field: an expression path whose values use the field's codec.
 
     Every model class has paths of its own, also for the fields it inherits: a path encodes values
@@ -142,7 +142,7 @@ class FieldPath[T](Path[T]):
             raise validation_error(f"{where}: {problem}", [FieldError(self._name, problem, amount)])
         return Value(-encoded if negate else encoded)
 
-    def __getitem__(self, key: str | int) -> Path[Any]:
+    def __getitem__(self, key: str | int) -> Path[Any, _O]:
         codec = self.spec.codec
         encoder = codec.element() if isinstance(key, int) else codec.member(key)
         hidden = () if is_field_step(codec, key, encoder) else (1,)
@@ -167,11 +167,14 @@ class FieldPath[T](Path[T]):
     def __hash__(self) -> int:
         return Path.__hash__(self)
 
+    # On the class, the path of the model it is read from: ``User.visits`` is a
+    # ``FieldPath[int, User]`` (an ``Attr[int, User]``), whose conditions and update actions only
+    # that model (and its subclasses) take.
     @overload
-    def __get__(self, instance: None, owner: type[Any]) -> Self: ...
+    def __get__[M](self, instance: None, owner: type[M]) -> FieldPath[_T, M]: ...
     @overload
-    def __get__(self, instance: object, owner: type[Any]) -> T: ...
-    def __get__(self, instance: object | None, owner: type[Any]) -> Self | T:
+    def __get__(self, instance: object, owner: type[Any]) -> _T: ...
+    def __get__(self, instance: object | None, owner: type[Any]) -> FieldPath[_T, Any] | _T:
         if instance is None:
             return self
         try:
@@ -187,14 +190,23 @@ class FieldPath[T](Path[T]):
             raise AttributeError(f"{where} is not set") from None
 
 
-class Attr[T](FieldPath[T]):
+class Attr(FieldPath[_T, _O]):
     """A field of a :class:`dynamoxy.Model`: the value on instances, a typed path on the class.
 
     Annotate fields with it (``name: Attr[str] = field()``). Assigning a value validates it
     (type, constraints, validators) and raises :class:`dynamoxy.ValidationError` when invalid.
     """
 
-    def __set__(self, instance: object, value: T) -> None:
+    if TYPE_CHECKING:  # FieldPath's at runtime; typed here to return an Attr
+
+        @overload
+        def __get__[M](self, instance: None, owner: type[M]) -> Attr[_T, M]: ...
+        @overload
+        def __get__(self, instance: object, owner: type[Any]) -> _T: ...
+        @override
+        def __get__(self, instance: object | None, owner: type[Any]) -> Attr[_T, Any] | _T: ...
+
+    def __set__(self, instance: object, value: _T) -> None:
         spec = self.spec
         if spec.template is not None:
             owner = type(instance).__name__
