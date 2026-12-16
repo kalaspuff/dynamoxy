@@ -474,7 +474,8 @@ constraint or validator with `users.get({"user_id": "Ada"})`, and index entries 
 
 The client of model calls is optional. A call without one uses the innermost
 `dynamoxy.use(client)` block of the current context, else the process-wide
-`dynamoxy.set_default_client(client)`; with neither, it raises `TypeError` before any I/O. A
+`dynamoxy.set_default_client(client)`; with neither, it raises `RuntimeError` before any I/O
+(classmethods and instance methods alike; passing something else than a client is a `TypeError`). A
 client passed explicitly always wins.
 
 ```python
@@ -610,6 +611,9 @@ busy = await User.scan(client).filter(User.visits > 100).all()  # the same from 
 everyone = await users.scan().segments(4).all()  # parallel scan: 4 segments, up to concurrency=16 at once
 part = users.scan().segment(0, 8)  # one segment of a scan spread over workers
 ```
+
+A segment's `page.cursor` continues only that segment (`users.scan().segment(0, 8).after(cursor)`):
+any other read refuses it with `InvalidCursorError` before the request.
 
 ### Conditions and paths
 
@@ -1331,7 +1335,7 @@ DynamoxyError
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
 | `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`) | Read the item, then decide; never repeat an increment blindly |
 | `CredentialsError`, `AccessDeniedError` | Missing credentials or IAM permissions | Fix configuration |
-| `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first) | Synchronize the clock (NTP) |
+| `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first; `.retryable` is false once that retry was refused too) | Synchronize the clock (NTP) |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |
 
 ## 15. Observability

@@ -2049,8 +2049,8 @@ impl Client {
             }
             return (false, error.with_skew_persisting());
         }
-        let resend =
-            !ends_batch(&error) && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }));
+        let resend = !ends_batch(&error)
+            && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }));
         (resend, error)
     }
 
