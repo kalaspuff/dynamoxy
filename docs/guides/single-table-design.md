@@ -223,7 +223,8 @@ The characters of a template's own text that are not letters or digits (`#` in
 `"ORDER#{order_id}"`) are its separators, and the text values of the fields it reads must not
 contain them: `order_id="5#LINE#1"` would render the sort key of another item (a line of order 5),
 and a write would replace it. Such a value raises `ValidationError` before any request, wherever
-the field's values are checked: the constructor, every write, update actions and keys built from
+the field's values are checked: the constructor (of native models; a pydantic model's is
+pydantic's, and the write refuses the value), every write, update actions and keys built from
 field values. Its `.errors` hold a `FieldError` for the field, and the message names the separator,
 not the value ([ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)). Numbers,
 datetimes, UUIDs and enum members are not checked; characters the template does not use (`@`,

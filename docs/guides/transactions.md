@@ -154,7 +154,9 @@ it succeeds without being applied again. A *different* transaction with a used t
 again is the same request; timestamps (`updated_at`) differ
 between attempts, though, so application-level retries are best protected by conditions too, such
 as creating an item keyed by the operation id in the same transaction (see
-`examples/transactions.py`).
+`examples/transactions.py`). Don't use a token again after the 10 minutes: DynamoDB applies the
+transaction again, and since the write ids are the same, an unknown outcome of the second commit
+can be settled by the items the first one wrote, although the second was not applied.
 
 ## Limits and costs
 
