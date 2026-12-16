@@ -1229,7 +1229,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `endpoint_url` | AWS | DynamoDB Local, emulators, VPC endpoints |
 | `timeout` | `10.0` | Time limit of one attempt (seconds) |
 | `connect_timeout` | `3.1` | Connection establishment |
-| `max_connections` | `128` | Requests in flight (and HTTP connections) per client; more calls at once wait for a slot (`request.queued`). Raise it for very high concurrency per process |
+| `max_connections` | `128` | Requests in flight (and HTTP connections) per client; more calls at once wait for a slot (`request.queued`), for at most `timeout` (then a retryable `TransportError`). Raise it for very high concurrency per process |
 | `connection_idle_timeout` | `30.0` | Idle connections closed after this; lower it for Lambda, where a frozen environment's connections may be gone |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths; more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | A request budget: the time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
