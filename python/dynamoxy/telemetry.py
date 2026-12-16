@@ -188,6 +188,7 @@ class TelemetryRecorder:
         # instruments record nothing, so the work around them is skipped until one is set.
         self._tracer_proxy: Any = None
         self._meter_proxy: Any = None
+        self._meter_provider: Any = None
         if settings is None or not (settings.tracing or settings.metrics):
             return
         try:
@@ -208,28 +209,39 @@ class TelemetryRecorder:
                 if isinstance(provider, trace.ProxyTracerProvider):
                     self._tracer_proxy = provider
         if settings.metrics:
+            self._meter_provider = settings.meter_provider
             if settings.meter_provider is None:
                 provider = metrics.get_meter_provider()
                 if type(provider).__name__ == "_ProxyMeterProvider":
+                    # The proxy keeps every meter and instrument made through it for good (to
+                    # replay them once an SDK is set): one set per client would grow without end
+                    # in a process that makes many clients. They are made once an SDK is set.
                     self._meter_proxy = provider
-            meter = metrics.get_meter("dynamoxy", __version__, meter_provider=settings.meter_provider)
-            self._instruments = {
-                "duration": meter.create_histogram(
-                    "db.client.operation.duration", unit="s", description="Duration of DynamoDB operations."
-                ),
-                "rows": meter.create_histogram(
-                    "db.client.response.returned_rows", unit="{row}", description="Items returned by an operation."
-                ),
-                "capacity": meter.create_counter(
-                    "dynamoxy.consumed_capacity", unit="{capacity_unit}", description="Capacity units consumed."
-                ),
-                "attempts": meter.create_counter(
-                    "dynamoxy.request.attempts", unit="{attempt}", description="Attempts sent, retries included."
-                ),
-                "throttles": meter.create_counter(
-                    "dynamoxy.request.throttles", unit="{attempt}", description="Attempts DynamoDB throttled."
-                ),
-            }
+                    self._instruments = {}
+                    return
+            self._instruments = self._create_instruments()
+
+    def _create_instruments(self) -> dict[str, Any]:
+        from dynamoxy import __version__
+
+        meter = self._otel_metrics.get_meter("dynamoxy", __version__, meter_provider=self._meter_provider)
+        return {
+            "duration": meter.create_histogram(
+                "db.client.operation.duration", unit="s", description="Duration of DynamoDB operations."
+            ),
+            "rows": meter.create_histogram(
+                "db.client.response.returned_rows", unit="{row}", description="Items returned by an operation."
+            ),
+            "capacity": meter.create_counter(
+                "dynamoxy.consumed_capacity", unit="{capacity_unit}", description="Capacity units consumed."
+            ),
+            "attempts": meter.create_counter(
+                "dynamoxy.request.attempts", unit="{attempt}", description="Attempts sent, retries included."
+            ),
+            "throttles": meter.create_counter(
+                "dynamoxy.request.throttles", unit="{attempt}", description="Attempts DynamoDB throttled."
+            ),
+        }
 
     @property
     def tracing(self) -> bool:
@@ -257,7 +269,8 @@ class TelemetryRecorder:
             current = self._metrics_globals.get("_METER_PROVIDER", _UNKNOWN)
             if current is None or (current is _UNKNOWN and self._otel_metrics.get_meter_provider() is proxy):
                 return False
-            self._meter_proxy = None
+            self._meter_proxy = None  # an SDK provider was set; it cannot be unset
+            self._instruments = self._create_instruments()
         return True
 
     def base_attributes(self, operation: str, table: str | None) -> dict[str, Any]:

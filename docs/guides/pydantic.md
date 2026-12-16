@@ -132,6 +132,12 @@ needs `populate_by_name=True`: without it the model raises `TypeError` when it i
 | `TTL()` | the Time to Live attribute (epoch seconds), set like any field: `Annotated[datetime \| None, TTL()] = None` for items that may never expire, `Annotated[datetime, TTL()]` when every item must |
 | `UseCodec(codec)` | custom storage (`Annotated[X \| None, UseCodec(...)]` stays optional) |
 
+Templated keys and derived fields are not the constructor's to set: declare them optional with a
+`None` default, and writes render them
+(`pk: Annotated[str | None, dynamoxy.PartitionKey(template="TENANT#{tenant_id}")] = None`,
+`email_key: Annotated[str | None, dynamoxy.Template("EMAIL#{tenant_id}#{email}"), dynamoxy.Unique()] = None`
+for an email unique per tenant).
+
 Class keywords are the same as for native models, including `datetime_format`
 (`class Customer(dynamoxy.PydanticModel, table="customers", datetime_format="iso_z")` stores
 datetimes as `2026-10-13T08:48:47.966937Z`; see

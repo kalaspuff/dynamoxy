@@ -787,6 +787,48 @@ async fn waiting_for_tables() {
     assert!(client.wait_for_table("items", false, Duration::from_secs(1)).await.unwrap().is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_slow_describe_ends_the_wait_for_a_table_at_its_timeout() {
+    let client = client_with_table(config()).await;
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("DescribeTable".into()),
+            table: None,
+            kind: FaultKind::Latency(Duration::from_secs(3)),
+            times: None,
+            after: 0,
+        })
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let error = client.wait_for_table("items", true, Duration::from_millis(100)).await.unwrap_err();
+    assert!(error.to_string().contains("did not become ACTIVE within 0.1 seconds"), "{error}");
+    assert!(started.elapsed() <= Duration::from_millis(101), "waited {:?}", started.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_table_with_a_zero_timeout_checks_once() {
+    let client = client_with_table(config()).await;
+    client.wait_for_table("items", true, Duration::from_secs(5)).await.unwrap();
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("DescribeTable".into()),
+            table: None,
+            kind: FaultKind::Latency(Duration::from_millis(50)),
+            times: None,
+            after: 0,
+        })
+        .unwrap();
+    // The describe answers after the (zero) deadline, as DynamoDB's always does.
+    let description = client.wait_for_table("items", true, Duration::ZERO).await.unwrap();
+    assert_eq!(description.unwrap().table_status, crate::types::TableStatus::Active);
+    let error = client.wait_for_table("missing", true, Duration::ZERO).await.unwrap_err();
+    assert!(error.to_string().contains("did not become ACTIVE within 0 seconds"), "{error}");
+}
+
 #[test]
 fn invalid_config_is_rejected_before_any_io() {
     let error = Client::memory(ClientConfig { event_capacity: 0, ..ClientConfig::default() }, None).unwrap_err();

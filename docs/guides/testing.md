@@ -302,6 +302,22 @@ assert await users.get("u9", consistent=True) is not None
 Concurrent calls (`asyncio.gather(...)`) interleave on the memory backend as they do on
 DynamoDB, so races between requests can be tested; `latency=` widens their window.
 
+What fault tests should know:
+
+- `memory_client()` retries with the default policy's attempts but short delays
+  (`RetryPolicy(base_delay=0.001, max_delay=0.01, throttle_base_delay=0.001,
+  throttle_max_delay=0.01)`). A `retry=` you pass replaces that policy whole: give it short
+  delays too (as `no_backoff` above does), or a throttled retry waits seconds.
+- `latency=` delays a request before the backend applies it: a call cancelled (or cut by a
+  timeout) during the latency applied nothing. To test a caller that gives up after the write
+  was applied, cancel it in middleware once the call it wraps returns (see Middleware in the observability
+  guide).
+- The memory backend sends the chunks of a managed batch one after another, so a fault with
+  `times=` meets the first chunks first; on DynamoDB they go in parallel
+  (`batch_concurrency`). Don't assert which items of a large batch a fault hit.
+- `testing.store_time(client)` returns the store's clock (below): code that takes its own
+  timestamps (a `ttl()` derived from a received-at time) follows `set_time()` when it reads that.
+
 ## Time to Live
 
 `testing.purge_expired(client, at=datetime)` (synchronous, returns how many it deleted) deletes
@@ -395,6 +411,43 @@ For end-to-end tests against a real protocol implementation, point the client at
 dynamoxy.Client(endpoint_url="http://127.0.0.1:4566", region="us-east-1",
                 credentials=dynamoxy.Credentials("test", "test"), table_prefix=f"test-{uuid4().hex[:8]}-")
 ```
+
+A fixture that runs the same tests on the memory backend by default and on an emulator (or a
+test account) when an environment variable names an endpoint, creating the tables under a
+unique prefix and deleting them afterwards:
+
+<!-- example: no-run: a pytest fixture, and an emulator endpoint -->
+```python
+import os
+from collections.abc import AsyncIterator
+
+import pytest
+
+ENDPOINT = os.environ.get("TEST_DYNAMODB_ENDPOINT")
+memory_only = pytest.mark.skipif(ENDPOINT is not None, reason="faults need the memory backend")
+
+
+@pytest.fixture
+async def db_client() -> AsyncIterator[dynamoxy.Client]:
+    if ENDPOINT is None:
+        async with testing.memory_client(tables=(User,)) as memory:
+            yield memory
+        return
+    real = dynamoxy.Client(
+        endpoint_url=ENDPOINT,
+        region="us-east-1",
+        credentials=dynamoxy.Credentials("test", "test"),
+        table_prefix=f"test-{uuid4().hex[:8]}-",
+    )
+    async with real:
+        await real.create_tables(User)
+        try:
+            yield real
+        finally:
+            await real.delete_tables(User)
+```
+
+Tests that inject faults or move the store's clock take `memory_only`.
 
 [MiniStack](https://pypi.org/project/ministack/) is a pip-installable AWS emulator (no Docker)
 that dynamoxy's own test suite uses; DynamoDB Local and LocalStack work too. Emulators accept much

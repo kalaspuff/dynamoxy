@@ -40,7 +40,10 @@ infer, but in their default modes, and nothing checked the API as a whole:
 * Decorators return what they decorate (`client.hook()`, `client.on()`), model classes are
   `type[Any]`, and keyword options that are passed on are a `TypedDict` (`testing.ClientOptions`).
 * Where a checker misses a mistake the others refuse, the suite marks the line with
-  `# ty accepts: <issue>` (an issue of the checker, filed when none existed).
+  `# ty accepts: <description>`: what the checker misses, in a few words, with a link to the
+  checker's issue only where one already exists. The project files nothing on other repositories
+  without the maintainer's say, so a gap without an upstream issue is recorded by its description
+  (or in a dynamoxy issue).
 
 ## Consequences
 
