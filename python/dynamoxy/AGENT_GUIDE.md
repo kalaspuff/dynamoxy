@@ -737,8 +737,9 @@ them, as `("put", item)` or `("delete", key)` pairs of stored dicts (match them 
 key), and `.error` holds the request's error; only the writes that were made update their
 instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
 validation raised) keeps the other writes queued; what its `UnprocessedItemsError` reports is no
-longer queued. A block that raises writes nothing more; `await batch.flush()` writes what is still
-queued.
+longer queued. A block that raises writes nothing more (also no automatic flush of what other tasks
+queue afterwards); `await batch.flush()` writes what is still queued. Tasks can share a writer: a
+flush waits for an earlier one still sending the same key, so the last write queued wins.
 
 A put (`put()`, batch puts) replaces the whole item, attributes that other writers set by
 `update()` included (a "processed" flag, a counter): send it only for new items, or with a

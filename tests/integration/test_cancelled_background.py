@@ -109,10 +109,15 @@ async def test_a_cancelled_flush_does_not_put_back_a_write_that_a_newer_one_repl
     first = asyncio.create_task(writer.flush())
     await sent.wait()
     await writer.put(Event(stream="s", seq=1, kind="new"))
-    await writer.flush()  # another task's flush of the same key writes the newer value
+    # Another task's flush of the same key waits for the first one's request (which could still
+    # be sent), and writes the newer value after it.
+    second = asyncio.create_task(writer.flush())
+    await asyncio.sleep(0.01)
+    assert not second.done(), "the newer write waits for the request of the older one"
     first.cancel()
     with pytest.raises(asyncio.CancelledError):
         await first
+    await second
     remove()
     assert len(writer) == 0, "the cancelled write was replaced by the one written since"
     await writer.flush()
@@ -146,6 +151,64 @@ async def test_a_cancelled_flush_puts_back_the_writes_nothing_replaced(
     assert len(writer) == 2
     await writer.flush()
     assert [(event.seq, event.kind) for event in await events.query(stream="s").all()] == [(1, "a"), (2, "c")]
+
+
+async def test_a_flush_leaves_out_writes_that_a_newer_one_replaced(
+    client: dynamoxy.Client, events: dynamoxy.Repository[Event]
+) -> None:
+    hold = asyncio.Event()
+    requests: list[list[int]] = []
+
+    async def held_first_batch(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "BatchWriteItem":
+            requests.append(sorted(int(item["seq"]) for _, _, item in request.params["requests"]))
+            if len(requests) == 1:
+                await hold.wait()
+        return await call_next(request)
+
+    remove = client.use(held_first_batch)
+    writer = client.batch_writer()
+    await writer.put(Event(stream="s", seq=1, kind="a"))
+    first = asyncio.create_task(writer.flush())  # sent, and held
+    await asyncio.sleep(0.01)
+    await writer.put(Event(stream="s", seq=1, kind="b"))
+    await writer.put(Event(stream="s", seq=2, kind="b"))
+    second = asyncio.create_task(writer.flush())  # waits for the first: it writes seq 1 too
+    await asyncio.sleep(0.01)
+    await writer.put(Event(stream="s", seq=1, kind="c"))
+    third = asyncio.create_task(writer.flush())
+    await asyncio.sleep(0.01)
+    hold.set()
+    await asyncio.gather(first, second, third)
+    remove()
+    assert requests[0] == [1]
+    assert sorted(requests[1:]) == [[1], [2]], "the second flush left out seq 1, which the third replaced"
+    assert [(event.seq, event.kind) for event in await events.query(stream="s").all()] == [(1, "c"), (2, "b")]
+
+
+async def test_a_block_that_raised_flushes_no_more_writes(
+    client: dynamoxy.Client, events: dynamoxy.Repository[Event]
+) -> None:
+    writer = client.batch_writer(flush_size=2)
+
+    async def raising_block() -> None:
+        async with writer:
+            await writer.put(Event(stream="s", seq=1, kind="a"))
+            raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError, match="stop"):
+        await raising_block()
+    # Another task goes on queueing past flush_size: nothing is written until flush().
+    for seq in range(2, 6):
+        await writer.put(Event(stream="s", seq=seq, kind="a"))
+    assert len(writer) == 5
+    assert await events.query(stream="s").all() == []
+    await writer.flush()
+    assert len(await events.query(stream="s").all()) == 5
+    async with writer:  # a new block flushes automatically again
+        await writer.put(Event(stream="t", seq=1, kind="a"))
+        await writer.put(Event(stream="t", seq=2, kind="a"))
+        assert len(writer) == 0
 
 
 def test_a_client_entered_in_an_earlier_event_loop_closes_in_another() -> None:
