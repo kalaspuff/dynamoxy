@@ -177,9 +177,21 @@ async def test_an_entered_client_dropped_without_close_is_collected_with_a_warni
     assert task.done(), "its pump ended"
 
 
-def test_a_client_entered_again_in_a_new_event_loop_gets_a_pump_there() -> None:
+def _enter_in_a_loop_closed_without_cancelling(client: dynamoxy.Client) -> None:
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(client.__aenter__())
+    finally:
+        loop.close()  # leaves its pump pending, not done
+
+
+@pytest.mark.parametrize("ended", ["asyncio.run", "loop.close"])
+def test_a_client_entered_again_in_a_new_event_loop_gets_a_pump_there(ended: str) -> None:
     client = testing.memory_client(tables=(Event,))
-    asyncio.run(client.__aenter__())  # that loop ends, and its pump with it
+    if ended == "asyncio.run":
+        asyncio.run(client.__aenter__())  # that loop ends, and its pump with it
+    else:
+        _enter_in_a_loop_closed_without_cancelling(client)
 
     async def again() -> None:
         await client.__aenter__()

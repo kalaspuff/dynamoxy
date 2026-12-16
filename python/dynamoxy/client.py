@@ -502,7 +502,7 @@ class Client:
         core = await self._core()
         self._entered += 1
         task = self._pump_task
-        if task is None or task.done():  # also the pump of an event loop that ended
+        if task is None or task.done() or task.get_loop().is_closed():  # also a pump its ended loop left
             # The pump holds the client weakly: a client entered and dropped without close() is
             # collected (with a ResourceWarning), and its pump ends.
             task = asyncio.get_running_loop().create_task(_pump(weakref.ref(self), core), name="dynamoxy-events")
