@@ -146,3 +146,12 @@ async def test_a_cancelled_flush_puts_back_the_writes_nothing_replaced(
     assert len(writer) == 2
     await writer.flush()
     assert [(event.seq, event.kind) for event in await events.query(stream="s").all()] == [(1, "a"), (2, "c")]
+
+
+def test_a_client_entered_in_an_earlier_event_loop_closes_in_another() -> None:
+    client = testing.memory_client(tables=(Event,))
+    asyncio.run(client.__aenter__())  # its event pump belongs to a loop that ends here
+    asyncio.run(client.close())
+    assert client.closed
+    with pytest.raises(dynamoxy.ShutdownError):
+        asyncio.run(client.model(Event).get(stream="s", seq=1))
