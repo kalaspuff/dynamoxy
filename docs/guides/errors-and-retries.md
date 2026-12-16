@@ -295,12 +295,23 @@ Model writes settle most of these themselves. Each write that runs alone stores 
 the item (`_wid`, [ADR 0016](../adr/0016-writes-store-a-write-id.md)); when the outcome is
 unknown, the repository looks at the item DynamoDB returned with the failed condition, or reads
 it when an update was not sent again. If the item holds this write's id, the write was applied:
-`create()`, `save()`, `update()` and `increment()` succeed, run their hooks once and emit
-`request.outcome_settled`. The outcome stays unknown when another writer wrote in between, for
-deletes, for the dict-level API, for models declared with `write_ids=False`, and for writes
-that run as a transaction: those of a model with `unique` fields that write guard items
-(a `create()`, `put()`, `save()` or `update()` that sets, changes or removes a unique field's
-value: a new item's `None` writes no guard).
+`create()`, `put()`, `save()`, `update()` and `increment()` succeed, run their hooks once and
+emit `request.outcome_settled`.
+
+Writes that run as a transaction settle the same way
+([ADR 0036](../adr/0036-model-transactions-settle-by-write-id.md)). A model with `unique` fields
+writes its item and guard items in one `TransactWriteItems` when a write sets, changes or
+removes a unique value; a transaction is applied whole or not at all, so the item holding this
+write's id proves that the guards were written too. A delete of such a model, which deletes the
+item with its guards, succeeds when a consistent read finds the item gone, unless it checks a
+version or a condition of yours, which a missing item cannot tell. A `client.transaction()`
+stores in each item it puts or updates an id derived from its client request token, and
+`commit()` succeeds when one of those items holds its id. `repair_unique()` succeeds for a fix
+whose guard item is as the fix leaves it.
+
+The outcome stays unknown when another writer wrote in between, for deletes of models without
+`unique` fields and deletes that check a version or a condition, for transactions that only
+delete and check, for the dict-level API, and for models declared with `write_ids=False`.
 
 `WriteOutcomeUnknownError` is a `TransportError` and never a `ConditionalCheckFailedError`, so
 code that handles lost races does not mistake a write that happened for one. It is not

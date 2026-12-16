@@ -111,6 +111,14 @@ Key values are validated like the stored values, so a field's validators apply: 
 its `FieldError` in `.errors`, as the constructor does (see
 [constraints and validators](modeling.md#constraints-and-validators)).
 
+A positional key value, or one given by the key field's name, is the key as stored. For a key
+built by a template it must have the template's form: `orders.get("CUSTOMER#c1", "ORDER#o1")`,
+or better the template's fields, `orders.get(customer_id="c1", order_id="o1")`. A value that the
+template cannot have rendered (`orders.get("c1", "o1")`) raises `ValidationError` before any
+request, naming the fields to pass, rather than reading nothing; and text values of the
+template's fields must not contain its separators (`#`), which would address another item (see
+[single-table design](single-table-design.md#stored-keys)).
+
 ## Consistency
 
 Reads are eventually consistent by default: a read right after a write may (rarely) miss it.

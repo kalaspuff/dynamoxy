@@ -441,7 +441,11 @@ many = await users.batch_get(["u1", "u2", "u3"])  # any number of keys; missing 
 ```
 
 Keys are given positionally (partition, then sort), by key field name, or by the fields a key
-template uses: `orders.get(customer_id="c1", order_id="o1")`. `User.key("u1")` builds a stored
+template uses: `orders.get(customer_id="c1", order_id="o1")`. Positional values are the stored
+key: for a templated key they must have the template's form (`orders.get("CUSTOMER#c1",
+"ORDER#o1")`), else `ValidationError`; pass the template's fields instead. Text values of fields
+a key template reads must not contain its separators (`#`): `ValidationError` before any request,
+since `order_id="5#LINE#1"` would address another item. `User.key("u1")` builds a stored
 key for APIs that take one. `User.get(client, ...)`, `User.query(client, ...)` and
 `User.scan(client)` take the same arguments as the repository's `get`, `query` and `scan`, after
 the client. Those four and `create` are the model's only data classmethods: every other read
@@ -1249,8 +1253,12 @@ A failure to connect (refused, DNS, TLS, no file descriptors, and a connect time
 increments too, and it never leaves the outcome unknown.
 Model writes store a random write id (`_wid`) and recognise their own earlier attempt by it, so
 a timed-out `create()`, `save()` or `increment()` that was applied succeeds, applied once.
-Otherwise (another writer wrote in between, deletes, the dict-level API, writes that set,
-change or remove a `unique` field's value, which are transactions with their guard items, models declared with `write_ids=False`)
+So do writes that set, change or remove a `unique` field's value (a transaction with their
+guard items, settled by the item's id), deletes of models with `unique` fields that check no
+version or condition (settled when the item is gone), `client.transaction()` commits that put or
+update a model item, and `repair_unique()` fixes.
+Otherwise (another writer wrote in between, other deletes, transactions that only delete, the
+dict-level API, models declared with `write_ids=False`)
 the call raises `WriteOutcomeUnknownError`, never a conflict error, and so
 does a write whose attempts ran out after one that may have been applied (never a retryable
 `ThrottlingError` or `InternalServerError`).
@@ -1473,12 +1481,12 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   nothing (`refuse_connection=True`). Faults belong to the store, so every client of it
   (`client.store`) meets them; they are used in the order they were injected, and
   `client.store.clear_faults()` drops the rest. A lost response followed by throttling of every
-  retry (`times=3`) leaves a transaction's, a delete's or a dict-level write's outcome unknown
-  (`WriteOutcomeUnknownError`); model `create()`, `save()`, `update()` and `increment()` find
-  their write id and succeed instead, except a write that writes guard items (a `create()`,
-  `put()`, `save()` or `update()` that sets, changes or removes a `unique` field's value: a
-  new item's `None` writes no guard): that one is a
-  transaction and its outcome stays unknown.
+  retry (`times=3`) leaves a delete's (of a model without `unique` fields), a transaction of
+  deletes' or a dict-level write's outcome unknown
+  (`WriteOutcomeUnknownError`); model `create()`, `put()`, `save()`, `update()` and
+  `increment()` find their write id and succeed instead, also when they write guard items of
+  `unique` fields (one `TransactWriteItems`: inject the faults on that operation), and so do
+  `client.transaction()` commits that put or update a model item.
 - Concurrent calls (`asyncio.gather`) interleave on the memory backend as they would on DynamoDB;
   `latency=` widens a race window.
 - `testing.purge_expired(client, at=...)` (synchronous; returns the number deleted): deletes
