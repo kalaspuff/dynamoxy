@@ -102,6 +102,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- A value DynamoDB cannot store (a NaN, a number out of range) in an operation of a transaction,
+  a batch read or a PartiQL statement raised `TypeError` ("failed to extract field
+  TransactWriteArg.item"), with the `ValidationError` only as its cause, where the same value in a
+  `put()` raised `ValidationError`; a model's `create()` with a unique field (a transaction) did
+  too. They raise `ValidationError` now, so web APIs answer them with a 4xx, not a 500 (#304).
 - An upsert by key of a model with derived attributes (templates) whose item another writer
   deleted between its read and its write is planned again and creates the item, instead of
   raising `ConditionalCheckFailedError`.
