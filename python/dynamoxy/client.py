@@ -30,7 +30,7 @@ from dynamoxy.results import CallStats, ConsumedCapacity, MetricsSnapshot, Opera
 from dynamoxy.telemetry import Collector, Telemetry, TelemetryRecorder, active_collectors, collect
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
     from datetime import timedelta
     from types import TracebackType
 
@@ -1351,7 +1351,7 @@ _DEADLINE: ContextVar[tuple[float, float] | None] = ContextVar("dynamoxy_deadlin
 
 
 @contextlib.contextmanager
-def renewed_deadline() -> Iterator[None]:
+def renewed_deadline() -> Generator[None]:
     """In a ``dynamoxy.deadline()`` block, a deadline of the block's whole length again, from now.
 
     For the consistent read that settles a write whose outcome is unknown: like the read's own
