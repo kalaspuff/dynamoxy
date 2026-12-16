@@ -581,7 +581,8 @@ next_page = await entries.query(account_id="a1").page_size(50).after(page.cursor
 
 Cursors come back from clients: `after()` raises `InvalidCursorError`, a `ValidationError` (a
 400 in an API), before any request, for a cursor dynamoxy did not produce, one of another
-partition, or (model reads) one without the key attributes of what the query reads. By default a cursor is
+partition, one outside the query's sort key condition (another entity's listing of the
+partition), or (model reads) one without the key attributes of what the query reads. By default a cursor is
 base64url JSON of the last key read: clients can read the key values in it and change it. In a
 web API, give the client a secret and cursors are sealed: encrypted, authenticated and bound to
 the operation and the query's table, index and partition, so they neither show keys nor continue another query:
