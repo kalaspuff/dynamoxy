@@ -605,11 +605,12 @@ class _Reader[T]:
 
         Raises:
             ValidationError: Before any request, a query filter on a key attribute of what a model
-                query reads (DynamoDB refuses it: the sort key's condition goes in ``where()``), or
-                ``between()`` with its lower bound above its upper bound.
-            ValueError: The filter reads attributes that the index being read does not hold
-                (``KEYS_ONLY`` / ``INCLUDE`` projections): DynamoDB refuses such a query filter, and
-                such a scan filter of a global index never matches. A scan of a local index that
+                query reads (DynamoDB refuses it: the sort key's condition goes in ``where()``),
+                ``between()`` with its lower bound above its upper bound, or a query filter on
+                attributes that the index being read does not hold (``KEYS_ONLY`` / ``INCLUDE``
+                projections), which DynamoDB refuses.
+            ValueError: A scan filter of a global index on attributes it does not hold, which
+                never matches. A scan of a local index that
                 returns the items it reads from the table filters them; when it counts, hydrates or
                 projects only what the index holds, it raises before the request instead.
         """
