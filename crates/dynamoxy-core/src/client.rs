@@ -1852,9 +1852,15 @@ impl Client {
         let mut round = 0;
         loop {
             round += 1;
-            // A describe that answers slowly (or retries) ends at the deadline too.
-            let Ok(described) = tokio::time::timeout_at(deadline, self.describe_table(table_name)).await else {
-                return Err(timed_out());
+            // A describe that answers slowly (or retries) ends at the deadline too; a zero
+            // timeout checks once, so its one describe runs to its end.
+            let described = if timeout.is_zero() {
+                self.describe_table(table_name).await
+            } else {
+                match tokio::time::timeout_at(deadline, self.describe_table(table_name)).await {
+                    Ok(described) => described,
+                    Err(_) => return Err(timed_out()),
+                }
             };
             match described.result {
                 Ok(description) if exists => {
