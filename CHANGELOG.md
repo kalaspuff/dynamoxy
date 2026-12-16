@@ -72,6 +72,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - **The in-memory backend follows DynamoDB's table rules** (one TTL change an hour, no
   `DeleteTable` while an index is being created, point-in-time restores within the window):
   tests that toggle TTL twice or restore to "now" need to change.
+- **Stricter annotations** (nothing changes at runtime): conditions are typed `Condition`, not
+  `Condition | bool`, so a comparison with a value of another type than the field's
+  (`User.visits == "3"`, an enum field compared with a plain string) and a `bool` passed as a
+  condition fail type checking; compare enum fields with their members
+  (`Order.status == OrderStatus.PAID`) and annotate forwarded parameters `Condition | None`. A
+  `default=` or `default_factory=` of `field()`, `partition_key()`, `sort_key()` or `ttl()` must
+  fit the field's type ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 
 ### Added
 

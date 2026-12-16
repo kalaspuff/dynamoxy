@@ -674,7 +674,11 @@ def _as_condition(value: object) -> Condition:
 
 
 def as_condition(value: Condition | None) -> Condition | None:
-    """Checks a ``condition=`` / ``filter=`` argument (``bool`` only appears in annotations)."""
+    """Checks a ``condition=`` / ``filter=`` argument.
+
+    A ``bool`` (a comparison of plain values, or with a value of another type than the field's,
+    which type checkers refuse too) raises ``TypeError``.
+    """
     if value is None:
         return None
     return _as_condition(value)
