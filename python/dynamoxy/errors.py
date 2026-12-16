@@ -420,7 +420,8 @@ class UnprocessedItemsError(DynamoxyError):
     Items are left when DynamoDB still returned them unprocessed after every retry round
     (sustained throttling), when a request failed with a retryable error (throttling, 5xx, a
     lost connection) after its attempts in every round, or when a request failed with an error
-    that is not retried (validation, access denied, a missing table), which stops the batch: the
+    that is not retried (validation, access denied, a missing table) or a clock skew error the
+    request's own retry did not fix, which stops the batch: the
     requests in flight finish and no other is sent. Nothing is lost silently: ``.unprocessed``
     lists what was not done. Batch writes are unconditional, so sending them again is safe (a
     write whose request timed out may already have been made).
