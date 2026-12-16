@@ -71,7 +71,6 @@ tokio::task_local! {
     static BATCH_DEADLINE: Option<Instant>;
 }
 
-/// The tokens a retry after `error` takes from the retry budget.
 /// Whether a request of a managed batch that failed with `error` ends the batch: an error that is
 /// not retried, or a clock skew error, which the request's own call already retried once (the
 /// host's clock is still off, and every other request would fail the same way).
@@ -79,6 +78,7 @@ fn ends_batch(error: &Error) -> bool {
     !error.is_retryable() || error.kind() == Some(ErrorKind::ClockSkew)
 }
 
+/// The tokens a retry after `error` takes from the retry budget.
 fn retry_cost_of(error: &Error) -> u32 {
     if error.backs_off_as_throttling() { THROTTLING_RETRY_COST } else { RETRY_COST }
 }
@@ -217,7 +217,7 @@ no_capacity!(
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BatchWriteResult {
     /// Writes not made (normally empty): still unprocessed after `batch_max_rounds` rounds, those
-    /// of a request that failed, and, after an error that is not retried, those never sent.
+    /// of a request that failed, and, after an error that ends the batch, those never sent.
     /// Batch writes are unconditional, so sending them again is safe.
     pub unprocessed: Vec<(String, WriteRequest)>,
     /// Consumed capacity, summed per table.
@@ -232,12 +232,12 @@ pub struct BatchGetResult {
     /// Items found, per table (in no particular order).
     pub items: BTreeMap<String, Vec<Item>>,
     /// Keys not read (normally empty): still unprocessed after `batch_max_rounds` rounds, those of
-    /// a request that failed, and, after an error that is not retried, those never sent.
+    /// a request that failed, and, after an error that ends the batch, those never sent.
     pub unprocessed: BTreeMap<String, KeysAndAttributes>,
     /// Consumed capacity, summed per table.
     pub consumed_capacity: Vec<ConsumedCapacity>,
-    /// Why keys are left, when a request failed: an error that is not retried (validation, access
-    /// denied, a missing table), which stopped the batch (requests in flight finished, no other was
+    /// Why keys are left, when a request failed: an error that ends the batch (one not retried:
+    /// validation, access denied, a missing table; or clock skew), which stopped it (requests in flight finished, no other was
     /// sent), else the last retryable error (throttling, 5xx, transport) of a request that failed
     /// after its attempts in the last round. `None` when DynamoDB returned the requests
     /// unprocessed.
@@ -281,11 +281,11 @@ struct ChunkDone<T> {
 /// What one chunk of a managed batch did, with the chunk's stats.
 type ChunkOutcome<T> = (ChunkDone<T>, OperationStats);
 
-/// Keeps the error a managed batch reports: the first one that is not retried (which ends the
-/// batch), else the last retryable one.
+/// Keeps the error a managed batch reports: the first one that ends the batch ([`ends_batch`]),
+/// else the last retryable one.
 fn keep_error(kept: &mut Option<Error>, error: Option<Error>) {
     let Some(error) = error else { return };
-    if kept.as_ref().is_none_or(Error::is_retryable) {
+    if kept.as_ref().is_none_or(|kept| !ends_batch(kept)) {
         *kept = Some(error);
     }
 }
@@ -1839,7 +1839,7 @@ impl Client {
     ///
     /// Not atomic. Every write ends made or in [`BatchWriteResult::unprocessed`]: a request that
     /// fails with a retryable error after its attempts leaves its writes unprocessed for the next
-    /// round, and one that fails with an error that is not retried stops the batch (requests in
+    /// round, and one that fails with an error that ends the batch ([`ends_batch`]) stops it (requests in
     /// flight finish, no other is sent) with [`BatchWriteResult::error`] set. The call itself only
     /// fails when a chunk's task did not finish. Requests must not contain the same key twice
     /// (DynamoDB rejects such a chunk).
@@ -1898,7 +1898,7 @@ impl Client {
 
     /// Sends the chunks of a managed batch with `send`, `batch_concurrency` at a time (or one
     /// after the other, see [`Self::sequential_chunks`]), and passes each one's outcome to
-    /// `merge`. Once `merge` says stop (an error that is not retried), no other chunk is sent:
+    /// `merge`. Once `merge` says stop (an error that ends the batch), no other chunk is sent:
     /// the chunks in flight are awaited, so their outcome is known, and the chunks never sent are
     /// returned. Fails only when a chunk's task did not finish (it panicked or was cancelled),
     /// after the others did.

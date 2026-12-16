@@ -1571,12 +1571,28 @@ async fn a_clock_skew_error_ends_a_managed_batch() {
     kinds(&client);
     let backend = client.memory_backend().unwrap();
     backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
-    let call = client.batch_write(puts("items", "s", 3), ReturnConsumedCapacity::None).await;
+    // Two chunks of writes: the first fails, the second is never sent.
+    let call = client.batch_write(puts("items", "s", 30), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
-    assert_eq!(result.unprocessed.len(), 3);
+    assert_eq!(result.unprocessed.len(), 30);
     assert_eq!(result.error.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
     assert_eq!((call.stats.requests, call.stats.attempts), (1, 2), "one request, retried once");
     backend.clear_faults();
+
+    // Reads alike: two chunks of keys, one request.
+    backend.inject_fault(fail_with("BatchGetItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
+    let call = client.batch_get(keys("items", "k", 150), ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!(result.unprocessed["items"].keys.len(), 150);
+    assert_eq!(result.error.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
+    assert_eq!((call.stats.requests, call.stats.attempts), (1, 2));
+    backend.clear_faults();
+
+    // A retryable error of a later chunk does not replace the clock skew error that ended it.
+    let mut kept = Some(Error::from(ServiceError::new("InvalidSignatureException", SIGNATURE_EXPIRED)));
+    assert_eq!(kept.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
+    keep_error(&mut kept, Some(Error::from(ServiceError::new("ThrottlingException", "slow down"))));
+    assert_eq!(kept.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
 }
 
 #[tokio::test(start_paused = true)]
