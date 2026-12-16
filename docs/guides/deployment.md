@@ -13,8 +13,8 @@
   and raises the cancellation.
 - A process-wide default client (`dynamoxy.set_default_client(client)`, for model calls without
   a client) is set in each worker after the fork, like the client itself, and cleared
-  (`set_default_client(None)`) where the client is closed: calls without a client then raise
-  `TypeError`, not `ShutdownError`.
+  (`set_default_client(None)`) where the client is closed: model calls without a client then raise
+  `RuntimeError` before any I/O, not `ShutdownError`.
 - Any asyncio event loop works, including [uvloop](https://github.com/MagicStack/uvloop) (which
   uvicorn picks when it is installed): dynamoxy's test suite runs on both, against the in-memory
   backend and an emulator.

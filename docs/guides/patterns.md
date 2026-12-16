@@ -207,7 +207,8 @@ class DefaultClient:
 
 Map errors to responses in one exception handler (`ItemNotFoundError` → 404,
 `UniqueConstraintError`/`ItemAlreadyExistsError`/`VersionConflictError` → 409,
-`ValidationError` → 422 with `.errors`).
+`ValidationError` → 400 or 422 with `.errors`, `TransactionCanceledError` by its first specific
+error in `.errors`, which is not a `ConditionalCheckFailedError` itself).
 
 ## Message consumers
 

@@ -861,19 +861,25 @@ except dynamoxy.TransactionCanceledError as error:
 
 `error.errors` holds the specific error of each failed condition (`ItemAlreadyExistsError`,
 `VersionConflictError`, `UniqueConstraintError`, `ItemNotFoundError`, else
-`ConditionalCheckFailedError` with `.item`, `None` for a missing item). Match reasons to your
+`ConditionalCheckFailedError` with `.item`, `None` for a missing item). `.item` is the stored
+item as a dict (attribute names, plain numbers, `_wid` included), not an instance: decode it with
+`client.model(Account).from_item(error.item)`. Match reasons to your
 `tx.*()` calls by `reason.step`, their position: `reason.index` counts the guard items of unique
 values too.
 
 dynamoxy's own retries of a commit reuse its idempotency token, so a retried commit is applied
-once, and a commit that puts or updates a model item settles an unknown outcome (section 13). To
-make *your* retries idempotent (after a timeout, say), pass
-`client.transaction(token=transfer_id)` (1 to 36 characters, unique across the account, e.g. a
-UUID): an identical transaction with the same token succeeds
-without being applied again for 10 minutes, and a different one raises
-`IdempotentParameterMismatchError`. Automatic fields (`created_at()`, `updated_at()`) change
-between attempts, so for such models make the transaction itself refuse duplicates, for example
-with `tx.create()` of an item keyed by the operation id.
+once, and a commit that puts or updates a model item settles an unknown outcome (section 13).
+To make *your* retries idempotent (a client repeating a request, a retry after a timeout), make
+the transaction refuse duplicates itself: `tx.create()` an item keyed by the operation id
+(`Transfer(transfer_id=...)`) in it, and treat an `ItemAlreadyExistsError` of that step as
+"applied already" (read the record to answer). `client.transaction(token=transfer_id)` (1 to 36
+characters, unique across the account) only helps for 10 minutes, and only for an identical
+transaction: automatic fields (`created_at()`, `updated_at()`) change between attempts and make
+the repeat raise `IdempotentParameterMismatchError`.
+
+Updates and deletes by key take the model: `tx.update(Account.key("a1"),
+Account.balance.add(5), model=Account)` (`model=` can be left out when the actions name the
+model's attributes), `tx.delete(Cart.key("cart-1"), model=Cart)`.
 
 Consistent multi-item reads:
 
@@ -1199,9 +1205,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 An API follows docs/guides/security.md (rule 9: access from the session, bounded input,
 allowlisted attribute names, sealed cursors, least-privilege IAM). Map `ValidationError`
-(`InvalidCursorError` included) to 422, `ItemNotFoundError` to 404,
-`ConditionalCheckFailedError` (its subclasses included) to 409, retryable errors to 503 and
-`WriteOutcomeUnknownError` to 504 (section 14). Measure what a request costs with
+(`InvalidCursorError` included) to 400 (or 422, whichever your API answers invalid input with),
+`ItemNotFoundError` to 404, `ConditionalCheckFailedError` (its subclasses included) to 409,
+`TransactionCanceledError` by its first specific error (`error.errors[0]`: an
+`ItemAlreadyExistsError` of a `tx.create()` is a 409 too; it is not a
+`ConditionalCheckFailedError` itself), retryable errors to 503 and `WriteOutcomeUnknownError` to
+504 (section 14). Measure what a request costs with
 `dynamoxy.collect()` (section 15) and expose it in logs.
 
 Tests of such an application build it with a memory client (a factory parameter of the app, or
