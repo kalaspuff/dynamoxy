@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import threading
 from collections.abc import Mapping
@@ -115,3 +116,28 @@ async def test_a_connection_made_while_the_client_closes_is_closed(monkeypatch: 
     assert [core.closed for core in made] == [True], "the connection made meanwhile was closed"
     assert connected == []
     assert client.closed
+
+
+async def test_a_close_from_a_connected_hook_in_another_thread_is_no_assertion_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # close() of another thread runs while the winning connect emits client.connected.
+    from dynamoxy import client as client_module
+
+    async def connect(config: Mapping[str, object]) -> dynamoxy._core.CoreClient:
+        return client_module.CoreClient.memory(config, testing.MemoryStore())
+
+    monkeypatch.setattr(client_module.CoreClient, "connect", staticmethod(connect))
+    client = dynamoxy.Client(region="us-east-1")
+
+    def close_elsewhere(event: dynamoxy.Event) -> None:
+        thread = threading.Thread(target=asyncio.run, args=(client.close(),))
+        thread.start()
+        thread.join()
+
+    client.on("client.connected", close_elsewhere)
+    with contextlib.suppress(dynamoxy.ShutdownError):
+        await client.connect()
+    assert client.closed
+    with pytest.raises(dynamoxy.ShutdownError):
+        await client.model(Event).get(stream="s", seq=1)
