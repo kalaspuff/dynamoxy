@@ -131,8 +131,8 @@ Conditional failures, validation errors and access errors are never retried, nor
 online index at a time, which takes minutes (`ensure_tables()` waits for each index before the
 next), and quotas (tables per account, tags, throughput decreases a day) need a change. Each retry emits
 `request.retry` (and `request.throttled`); a call that gives up emits `request.gave_up`, whose
-`reason` says why: `max_attempts`, `retry_budget` (see below) or `total_timeout` (see
-[Timeouts](#timeouts)).
+`reason` says why: `max_attempts`, `retry_budget` (see below), `total_timeout` or
+`max_connections` (no slot was free for the retry within `timeout`; see [Timeouts](#timeouts)).
 
 <!-- example: setup
 assert (await register("u1", "ada@example.com", "Ada")).status == 201
@@ -146,8 +146,9 @@ dynamoxy.Client(retry=dynamoxy.RetryPolicy.none(), timeout=0.5)                 
 ```
 
 The delay before retry *r* (the first retry is 1) is random between 0 and
-`min(max_delay, base_delay * 2^(r-1))`. After throttling, and between the rounds of a managed
-batch's unprocessed items, `throttle_base_delay` and `throttle_max_delay` take their place (1 s
+`min(max_delay, base_delay * 2^(r-1))`. After throttling (a transaction canceled because one
+of its operations was throttled too), and between the rounds of a managed batch's unprocessed
+items, `throttle_base_delay` and `throttle_max_delay` take their place (1 s
 and 20 s by default, as in the AWS SDKs): a partition or table at its limit needs time, not
 another request at once. A throttled call with the default four attempts waits up to 7 s in
 all; bound it with `total_timeout` where latency matters.
@@ -208,15 +209,32 @@ assert hot_keys and hot_keys[0].reason == "TableReadKeyRangeThroughputExceeded"
 
 ## Timeouts
 
-`timeout` limits each attempt (default 10 s), `connect_timeout` the connection (default 3.1 s).
-Without a limit of its own, a call's total time is at most about `max_attempts * timeout` plus
-delays (about 40 s by default). `RetryPolicy(total_timeout=...)` bounds it: no retry starts when
-its delay would end past the limit, and the last attempt's timeout is cut to the time that is
-left. The call then ends as when its attempts run out: it raises the last attempt's error, or
-`WriteOutcomeUnknownError` for a write that may have been applied (and a model write settles
-that by its write id, in reads of their own), and `request.gave_up` says why
-(`reason="total_timeout"`). A managed batch is one call: its rounds stop at the limit, and what
-is left is reported unprocessed (`batch.incomplete`).
+`timeout` limits each attempt (default 10 s), `connect_timeout` the connection (default 3.1 s),
+and an attempt waits for one of the client's `max_connections` slots for at most `timeout` too
+(when none is free by then, a first attempt raises a retryable `TransportError` that sent
+nothing, and a retry ends the call with the error it retried, `request.gave_up` with
+`reason="max_connections"`). Without
+`total_timeout`, the defaults bound a call as follows ([ADR
+0040](../adr/0040-how-long-a-call-takes-with-the-defaults.md)):
+
+| What happens | How long the call takes at most |
+| --- | --- |
+| DynamoDB answers at once with a retryable error (5xx, a conflict) | 4 attempts and up to 0.35 s of delays |
+| DynamoDB throttles every attempt | 4 attempts and up to 7 s of delays (3.5 s on average) |
+| Every attempt hangs (an endpoint that does not answer) | 4 × 10 s, about 40 s |
+| The same, and every slot is taken by other hanging calls | 4 × (10 s wait + 10 s attempt), about 80 s |
+| A model write whose outcome stays unknown | the write, then one consistent read to settle it (bounded the same way) |
+| A managed batch whose items stay unprocessed | 8 rounds, up to 71 s of delays between them, plus its requests |
+
+That suits batch jobs and workers, not a web request. `RetryPolicy(total_timeout=...)` bounds a
+call: no retry starts when its delay would end past the limit, a wait for a slot ends at it, and
+the last attempt's timeout is cut to the time that is left. The call then ends as when its
+attempts run out: it raises the last attempt's error, or `WriteOutcomeUnknownError` for a write
+that may have been applied, and `request.gave_up` says why (`reason="total_timeout"`). A model
+write settles an unknown outcome afterwards, by its write id, in a consistent read with a
+`total_timeout` of its own, so such a write can take up to twice the limit. A managed batch is
+one call: its rounds stop at the limit, and what is left is reported unprocessed
+(`batch.incomplete`).
 
 ```python
 dynamoxy.Client(timeout=1, retry=dynamoxy.RetryPolicy(total_timeout=2.5))  # an API with a 3 s budget

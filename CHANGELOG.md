@@ -179,6 +179,16 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
   they were clamped to another number.
 
+### Performance
+
+- **testing:** The in-memory backend no longer walks the whole table for `DescribeTable` (so
+  `table.exists()`, `ensure_tables()` and every waiter round), PartiQL `SELECT` pages, item
+  collection metrics and parallel scan segments: table and index sizes are kept as items change,
+  a `SELECT` reads only the partitions its `WHERE` clause names and stops when its page is full,
+  and each scan segment is one range of keys. On a table of 100,000 items, `DescribeTable` takes
+  9 µs instead of 145 ms and a `SELECT` page of 10 rows 18 µs instead of 11 ms; answers are
+  unchanged, except which parallel scan segment holds an item (#181).
+
 ## [0.8.1] - 2026-12-05
 
 ### Added
