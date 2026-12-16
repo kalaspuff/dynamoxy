@@ -89,6 +89,8 @@ event kinds that logging or a hook wants, so unused kinds cost nothing.
 ## OpenTelemetry
 
 Install `dynamoxy[otel]` (or any `opentelemetry-api`) and configure an SDK in the application.
+Until an SDK is configured, clients create no instruments (OpenTelemetry's placeholder provider
+would keep every client's for good); they create them once one is set.
 dynamoxy then creates one `CLIENT` span per call, named `<Operation> <table>`, as a child of the
 current span:
 
