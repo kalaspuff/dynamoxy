@@ -185,7 +185,8 @@ the key), of derived (templated) and `immutable` fields, and of unique fields wi
 `None` means "no attribute" for model fields, as in `put()` and `save()`: `User.nickname.set(None)`
 removes the attribute (it never stores DynamoDB's `NULL`). A `NULL` that another writer stored
 reads as `None` too, so `User.nickname == None` matches items without the attribute or with a
-`NULL`, and `!= None` matches the others. Untyped paths (`F("x")`) keep DynamoDB's `NULL`.
+`NULL`, and `!= None` matches the others; also of a field that cannot be `None`, whose items
+another writer may have stored without it. Untyped paths (`F("x")`) keep DynamoDB's `NULL`.
 Empty sets are no attribute too (DynamoDB has none, and a `NULL` would make later `add()` and
 `delete()` of the set fail): `User.tags.set(set())` and `User.tags.remove()` empty a set field,
 and `User.tags == set()` compares like `== None`.

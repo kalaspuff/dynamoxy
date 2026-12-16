@@ -32,7 +32,8 @@ infer, but in their default modes, and nothing checked the API as a whole:
   `bool`: a comparison of the wrong type is refused where it is used. Enum fields compare with
   their members; plain values still work at runtime. No overload takes a `StrEnum` member's value:
   written for `Path[E]` with `E: StrEnum`, mypy, pyrefly and ty match it for any `Attr`, ignoring
-  the bound, which would let every comparison with a string through again.
+  the bound, which would let every comparison with a string through again. (Measured again with
+  mypy 2.4, pyrefly 1.5.3 and ty 1.4.0: mypy honours the bound now, pyrefly and ty still do not.)
 * `field()`, `partition_key()`, `sort_key()` and `ttl()` with `default=` or `default_factory=`
   return `Attr[T]`, so the default must fit the annotation; without them, and with `template=`, they
   return `Any` as before (`dataclass_transform` needs the specifier's result to be assignable to
@@ -71,6 +72,14 @@ infer, but in their default modes, and nothing checked the API as a whole:
   `type[Admin]` fits `owner: type[M]` with `M = User`), and pyrefly combines conditions of two
   models with `&` or `and_()` as `Condition[Order | User]`, which a read of `User` takes; the
   suite records both.
+* `== None` and `!= None` are conditions of every model field (`Condition[Owner]`), not only of
+  fields that can be `None`: at runtime they ask whether the item has the attribute, which items
+  another writer stored can lack (Decimal fields took `None` already).
+* `testing.ClientOptions` is a closed `TypedDict` (PEP 728, `closed=True`), so all four checkers
+  refuse an unknown keyword of `testing.memory_client(**options)`: ty accepts unknown keys of an
+  open `TypedDict` on purpose, as PEP 728 says of `TypedDict`s not marked closed. `typing.TypedDict`
+  takes `closed=` only from Python 3.15: checkers read `typing_extensions.TypedDict`, and before
+  3.15 a runtime stand-in (`_utils.ClosedTypedDict`) builds the same `TypedDict` without it.
 * Decorators return what they decorate (`client.hook()`, `client.on()`), model classes are
   `type[Any]`, and keyword options that are passed on are a `TypedDict` (`testing.ClientOptions`).
 * Where a checker misses a mistake the others refuse, the suite marks the line with

@@ -109,8 +109,8 @@ filters and transaction steps refuse another model's (`await user.update(Order.t
 accept those of its base classes and untyped `F("x")` paths; a collection's reads take any of its
 models' conditions, also combined (`(Order.status == "paid") | Customer.name.exists()`). Annotate a condition you pass around
 `dynamoxy.Condition[User]` (a bare `dynamoxy.Condition` is any model's). Paths of pydantic models
-(`dynamoxy.attr(Wallet.balance)`) have no owner and are taken anywhere. ty 1.4 misses a misspelled option of `testing.memory_client()` (other checkers
-refuse it), and it ignores `# type: ignore[code]` with other checkers' codes (mypy's `arg-type`):
+(`dynamoxy.attr(Wallet.balance)`) have no owner and are taken anywhere. `== None` asks whether an
+item has the attribute, on any field. ty ignores `# type: ignore[code]` with other checkers' codes (mypy's `arg-type`):
 use a bare `# type: ignore` or `# ty: ignore[<rule>]` where ty must be silenced too.
 
 ### Fields
@@ -647,7 +647,8 @@ Model attributes are typed paths: `User.visits > 3`, `User.name.begins_with("A")
 `contains()` (`Bird.seen.contains(moment)` on a `list[datetime]`). Like in DynamoDB, a comparison with a missing attribute is false (except `!=`): items
 whose `tags` set is empty store no `tags` attribute, so select them with `User.tags.not_exists()`
 or `User.tags == set()`, not `User.tags.size() == 0`. `None` is no attribute for model fields:
-`User.age == None` matches items without `age`, or with a `NULL` (which reads as `None` too).
+`User.age == None` matches items without `age`, or with a `NULL` (which reads as `None` too), also
+for a field that cannot be `None` (items another writer stored without it).
 `dynamoxy.F("raw", "path")` builds untyped paths for dict-level code.
 `dynamoxy.condition("#s = :s", names={"#s": "status"}, values={":s": "x"})` is the escape
 hatch for hand-written expressions: its text is code (a constant), and request data goes in
