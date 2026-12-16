@@ -304,6 +304,11 @@ class Order(dynamoxy.Model, table="orders"):
   (dicts), and raise `ValueError` otherwise; local indexes read the missing attributes from the
   table (see [indexes and projections](reading-data.md#indexes-and-projections)).
 - Indexes are sparse: items without the index key attributes are not indexed.
+- Key attributes of the table and its indexes never hold empty text or binary, as DynamoDB
+  requires: a write (a put, a batch, a transaction, an update's `set("")`, a template that
+  renders `""`) refuses one with `ValidationError` before any request, naming the field and the
+  index. Make an index key field optional (`Attr[str | None]`) so items without a value stay out
+  of the index.
 - Fields declared without a specifier have no class attribute yet while the class body runs:
   name them as strings (`GlobalIndex(partition_key="kind")`). A field named like a builtin (`id`,
   `type`, `hash`) would otherwise pass the builtin, which raises `TypeError` when the class is

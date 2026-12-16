@@ -1134,6 +1134,7 @@ class ModelSchema:
     def _plan(self, fields: list[FieldSpec]) -> None:
         """Precomputes what every validation, encoding and decoding does (fields never change)."""
         self._key_specs: tuple[FieldSpec, ...] = tuple(self.key_fields())
+        self._key_owners_cache: dict[str, tuple[FieldSpec, str]] | None = None  # once the indexes are known
         self._key_attributes: tuple[str, ...] = tuple(spec.attribute for spec in self._key_specs)
         self._key_attribute_set: frozenset[str] = frozenset(self._key_attributes)
         # Key fields built by a template, whose stored values given by callers must fit it.
@@ -1292,6 +1293,45 @@ class ModelSchema:
             cached = self._claims = (_registrations, claims)
         return cached[1]
 
+    def _key_owners(self) -> dict[str, tuple[FieldSpec, str]]:
+        """The key attributes of the table and its indexes: (field, what it keys) by attribute name."""
+        owners = self._key_owners_cache
+        if owners is None:
+            owners = {spec.attribute: (spec, "the table") for spec in self._key_specs}
+            for index in self.indexes.values():
+                for spec in (index.partition_key, index.sort_key):
+                    if spec is not None:
+                        owners.setdefault(spec.attribute, (spec, f"index {index.name!r}"))
+            self._key_owners_cache = owners
+        return owners
+
+    def check_key_values(self, item: Mapping[str, Any]) -> None:
+        """Refuses empty text or binary in an attribute that keys the table or one of its indexes.
+
+        DynamoDB refuses such a value in a key attribute (``The AttributeValue for a key attribute
+        cannot contain an empty string value``) after the request is sent: this says so before.
+
+        Raises:
+            ValidationError: The field, and what it keys (never the value).
+        """
+        owners = self._key_owners()
+        for attribute, value in item.items():
+            if (isinstance(value, (str, bytes)) and not value) and attribute in owners:
+                spec, keyed = owners[attribute]
+                kind = "text" if isinstance(value, str) else "binary value"
+                hint = (
+                    "give it a value"
+                    if keyed == "the table"
+                    else "make the field optional: None stores no attribute, which leaves the item out of the index"
+                )
+                problem = (
+                    f"must not be empty: it is a key attribute of {keyed}, and DynamoDB refuses an empty {kind} "
+                    f"in keys ({hint})"
+                )
+                raise validation_error(
+                    f"{self.model.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem, value)]
+                )
+
     def check_claims(self, item: Mapping[str, Any]) -> None:
         """Refuses the key (or the item) of a write that would address another model's item or a guard item.
 
@@ -1309,6 +1349,7 @@ class ModelSchema:
                 and the prefix, or the other model and how, never the value; ``.errors`` holds the
                 :class:`FieldError`).
         """
+        self.check_key_values(item)
         partition = self.partition_key
         if partition is not None:
             value = item.get(partition.attribute)
@@ -1390,6 +1431,7 @@ class ModelSchema:
             projection=self._resolve_projection(declaration.projection, name),
             throughput=declaration.throughput,
         )
+        self._key_owners_cache = None
 
     # ---- values ---------------------------------------------------------------------------
 

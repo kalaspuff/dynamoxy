@@ -107,3 +107,42 @@ async def test_keys_with_numbers_out_of_range_raise_validation_error(client: dyn
 
     for call in (tx_delete, tx_check, tx_update, batch_delete, cursor):
         await _refused(call, out_of_range)
+
+
+class Customer(Model, table="customers-354"):
+    """A field that keys a global index, and a derived index key."""
+
+    customer_id: Attr[str] = partition_key()
+    last_name: Attr[str] = field(default="")
+    tier: Attr[str] = field(default="gold")
+    tier_key: Attr[str] = field(template="{tier}")
+
+    by_last_name = dynamoxy.GlobalIndex(partition_key="last_name")
+    by_tier = dynamoxy.GlobalIndex(partition_key="tier_key")
+
+
+async def test_empty_key_values_are_refused_before_any_request(client: dynamoxy.Client) -> None:
+    await client.create_tables(Customer)
+    customers = client.model(Customer)
+    await customers.create(Customer(customer_id="c1", last_name="Lovelace"))
+    with dynamoxy.collect() as collected:
+        index = r"Customer\.last_name: must not be empty: it is a key attribute of index 'by_last_name'"
+        await _refused(lambda: customers.create(Customer(customer_id="c2")), index)
+        await _refused(lambda: customers.batch_put([Customer(customer_id="c3")]), index)
+        await _refused(lambda: customers.update(Customer.key("c1"), Customer.last_name.set("")), index)
+        await _refused(
+            lambda: customers.update(Customer.key("c1"), Customer.tier.set("")),
+            r"Customer\.tier_key: must not be empty: it is a key attribute of index 'by_tier'",
+        )
+        await _refused(
+            lambda: client.transaction().create(Customer(customer_id="c4")).commit(),
+            index,
+        )
+        await _refused(
+            lambda: customers.create(Customer(customer_id="", last_name="x")),
+            r"Customer\.customer_id: must not be empty: it is a key attribute of the table",
+        )
+    assert collected.calls == 0
+    with pytest.raises(dynamoxy.ValidationError) as caught:
+        await customers.create(Customer(customer_id="c5"))
+    assert [error.path for error in caught.value.errors] == ["last_name"]

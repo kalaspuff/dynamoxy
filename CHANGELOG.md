@@ -215,6 +215,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- Empty text or binary in a key attribute of the table or of an index (a `field(default="")`
+  that keys a global index, an update's `set("")`, a template rendering `""`) was sent and
+  refused by DynamoDB; model writes refuse it with `ValidationError` before any request, with a
+  `FieldError` naming the field and the index (#354).
 - `update()` (and `tx.update()`) that changed a field a unique templated attribute reads
   (`email_key = field(template="EMAIL#{tenant_id}#{email}", unique=True)`) rendered the attribute
   again but left its guard item behind: the new value was not reserved and the old one stayed

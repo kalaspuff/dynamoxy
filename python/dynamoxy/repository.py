@@ -1525,6 +1525,9 @@ class Repository[M]:
                     else:
                         literals[spec.name] = checked
                         actions_list[position] = UpdateAction("SET", action.path, Value(encoded))
+        schema.check_key_values(
+            {touched[name].attribute: value for name, value in literals.items() if name not in removed}
+        )
         assert schema.partition_key is not None
         parts: list[Condition] = []
         if not upsert:
@@ -1619,6 +1622,7 @@ class Repository[M]:
             for spec in derived_specs:
                 assert spec.template is not None
                 rendered = spec.template.render(known, schema.codecs)
+                schema.check_key_values({spec.attribute: rendered})
                 if spec.unique:
                     literals[spec.name] = rendered  # a template renders text, which its field holds as is
                 path = schema._path(spec.attribute)
