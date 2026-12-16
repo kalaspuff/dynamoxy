@@ -140,6 +140,14 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `int(Decimal("1e1000000"))` half a minute of the event loop.
 - DynamoDB's messages that quote values (`between()` bounds, `AttributeValue: {S:...}`) leave the
   values out on both backends, transactions' cancellation reasons included.
+- Error messages no longer show the keys of maps, which are often user ids or email addresses
+  and reached logs, traces and API error bodies: the codecs and the core's conversions name a
+  map's member by its position (`scores: .<key 1>: expected int, got str`,
+  `m.<key 0>[0].<key 0>: ...`), and paths into maps (update methods' `Scores.points["ada@..."]`,
+  overlapping paths, projections, key conditions) and pydantic's error locations say `.<key>`.
+  Attribute names of items, field names of documents and pydantic models (aliases included),
+  union members and list and tuple positions are still shown, and `FieldError.value` keeps the
+  whole map for code that needs the key (#303, #315).
 - `Client(endpoint_url=...)` refuses a URL with credentials in it, which the connect event logged.
 - Cursors with characters outside URL-safe base64 raise `InvalidCursorError` (they decoded as the
   cursor without them; Python 3.15 warned on `+` and `/`).

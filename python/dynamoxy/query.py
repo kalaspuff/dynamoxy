@@ -453,7 +453,7 @@ def _check_key_condition(owner: str, condition: Condition, keys: QueryKeys | Non
     else:
         name = attribute
     if len(operand.elements) > 1:
-        raise refuse(name, f"DynamoDB's key conditions take {sort_text} itself, not a path into it ({operand})")
+        raise refuse(name, f"DynamoDB's key conditions take {sort_text} itself, not a path into it ({operand.shown()})")
     if operator is not None:
         raise refuse(
             name,
@@ -802,7 +802,7 @@ class _Reader[T]:
         if as_model:
             if self._decode_partial is None:
                 raise TypeError("project(..., as_model=True) needs a model read (repository.query / repository.scan)")
-            nested = [str(path) for path in projected if len(path.elements) > 1]
+            nested = [path.shown() for path in projected if len(path.elements) > 1]
             if nested:
                 raise ValueError(
                     f"project(..., as_model=True) reads whole attributes into fields, not paths into them "
