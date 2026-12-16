@@ -61,6 +61,23 @@ class ValueEncoder(Protocol):
         ...
 
 
+def _members_are_fields(encoder: ValueEncoder) -> bool:
+    """Whether ``encoder``'s map members are fields (a codec of documents; see ``Codec.members_are_fields``)."""
+    check = getattr(encoder, "members_are_fields", None)
+    return bool(check()) if callable(check) else False
+
+
+def is_field_step(parent: ValueEncoder | None, key: str | int, encoder: ValueEncoder | None) -> bool:
+    """Whether a step to ``key`` (from a value of codec ``parent`` to one of codec ``encoder``) is shown.
+
+    A list index is shown, and so is a field of a document that its codec declares (also below a
+    map's key: ``notes.<key>.city``); a map's key, or a member the codec does not know, is not.
+    """
+    if isinstance(key, int):
+        return True
+    return parent is not None and encoder is not None and _members_are_fields(parent)
+
+
 class ExpressionBuilder:
     """Allocates placeholders and compiles the expressions of one request.
 
@@ -123,7 +140,8 @@ class ExpressionBuilder:
             for other in seen:
                 if path.overlaps(other):
                     raise ValueError(
-                        f"two update actions write overlapping paths: {other} and {path}; combine them into one action"
+                        f"two update actions write overlapping paths: {other.shown()} and {path.shown()}; "
+                        "combine them into one action"
                     )
             seen.append(path)
         sections: dict[str, list[str]] = {"SET": [], "REMOVE": [], "ADD": [], "DELETE": []}
@@ -292,9 +310,11 @@ class Path[T](Operand):
         F("tags")[0].exists()
     """
 
-    __slots__ = ("_elements", "_encoder")
+    __slots__ = ("_elements", "_encoder", "_hidden")
 
-    def __init__(self, *elements: str | int, encoder: ValueEncoder | None = None) -> None:
+    def __init__(
+        self, *elements: str | int, encoder: ValueEncoder | None = None, hidden: tuple[int, ...] | None = None
+    ) -> None:
         if not elements or not isinstance(elements[0], str):
             raise ValueError("a path starts with an attribute name")
         for element in elements:
@@ -304,6 +324,13 @@ class Path[T](Operand):
                 raise ValueError(f"list indexes must be non-negative integers, got {element!r}")
         self._elements: tuple[str | int, ...] = tuple(elements)
         self._encoder = encoder
+        # The positions of the steps that may be keys of maps, which messages leave out (see
+        # shown()); without a codec that tells, every member below the attribute.
+        self._hidden: tuple[int, ...] = (
+            hidden
+            if hidden is not None
+            else tuple(position for position, element in enumerate(elements) if position and isinstance(element, str))
+        )
 
     @property
     def elements(self) -> tuple[str | int, ...]:
@@ -328,7 +355,8 @@ class Path[T](Operand):
         encoder = None
         if self._encoder is not None:
             encoder = self._encoder.element() if isinstance(key, int) else self._encoder.member(key)
-        return Path(*self._elements, key, encoder=encoder)
+        hidden = self._hidden if is_field_step(self._encoder, key, encoder) else (*self._hidden, len(self._elements))
+        return Path(*self._elements, key, encoder=encoder, hidden=hidden)
 
     @override
     def compile(self, builder: ExpressionBuilder) -> str:
@@ -338,6 +366,24 @@ class Path[T](Operand):
         text = ""
         for element in self._elements:
             text += f"[{element}]" if isinstance(element, int) else (f".{element}" if text else element)
+        return text
+
+    def shown(self) -> str:
+        """The path as error messages show it: names of the schema, and ``<key>`` for each map member.
+
+        The attribute and the fields of documents (``User.address.city``) are shown, and so are
+        indexes of lists. Keys of maps are often data (user ids, email addresses), which messages
+        leave out as they leave out values; so are members a path's codec does not know.
+        A document's fields below a map's key are shown (``notes.<key>.city``).
+        """
+        text = ""
+        for position, element in enumerate(self._elements):
+            if isinstance(element, int):
+                text += f"[{element}]"
+            elif position in self._hidden:
+                text += ".<key>"
+            else:
+                text += f".{element}" if text else element
         return text
 
     def __repr__(self) -> str:
@@ -500,7 +546,7 @@ class Path[T](Operand):
         operand = self._value(value)
         if self._stores_nothing(operand):
             what = "None" if value is None else "an empty set"
-            raise ValueError(f"{self}.set_if_not_exists() of {what} would store nothing: give a value")
+            raise ValueError(f"{self.shown()}.set_if_not_exists() of {what} would store nothing: give a value")
         return UpdateAction("SET", self, IfNotExists(self, operand))
 
     @overload

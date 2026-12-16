@@ -145,6 +145,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- Error messages name the members of maps by their position (`scores: .<key 1>: expected int,
+  got str`, `value.<key 0>: not a number`; `scores.<key>` for pydantic's own checks) where they
+  named the map key, which is often a user id or an email address and ended up in logs, traces
+  and API error bodies; attribute names of items and field names of documents are still shown,
+  and `FieldError.value` keeps the map. Paths into maps that update methods take (`item.increment(Scores.points["ada@example.com"], ...)`) say `points.<key>` (#303).
 - `scan().segments(n)` started all `n` segments at once (up to 1,000,000 Scan requests in flight,
   also for `count()`). It reads `concurrency=` segments at once now, 16 by default, each to its
   end before the next one starts: `scan().segments(1000, concurrency=32)`
