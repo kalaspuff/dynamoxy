@@ -141,7 +141,7 @@ def _open_cursor(keys: tuple[bytes, ...], cursor: str, context: bytes) -> dict[s
             return _key_of(text)
     raise _cursor_error(
         "it is not a cursor this query returned (cursors are sealed with the client's cursor_secret, "
-        "and continue only the query, table, index and partition whose page returned them)"
+        "and continue only the query, table, index, partition and scan segment whose page returned them)"
     )
 
 
@@ -158,11 +158,45 @@ _CURSOR_TEXT = re.compile(r"[A-Za-z0-9_-]*={0,2}")
 def decode_cursor(cursor: str) -> dict[str, Any]:
     """The ``LastEvaluatedKey`` a cursor of :func:`encode_cursor` holds.
 
+    Also the key of an unsealed cursor of one segment of a parallel scan, which records its
+    segment too (see :func:`_decode_cursor`).
+
     Raises:
         InvalidCursorError: The cursor is not one dynamoxy produced (a cursor is input from a
             client, like a key value), or longer than any cursor of a key.
     """
-    return _key_of(_cursor_bytes(cursor))
+    return _decode_cursor(cursor)[0]
+
+
+def _encode_segment_cursor(key: dict[str, Any] | None, segment: tuple[int, int]) -> str | None:
+    """An unsealed cursor of a page of one segment of a parallel scan: the key and the segment.
+
+    ``{"key": <key>, "segment": [index, total]}``: a key's members are attribute values (JSON
+    objects), never a list, so the two forms cannot be mistaken for each other.
+    """
+    if key is None:
+        return None
+    wire = _core.to_wire(key, base64_binary=True)
+    return _b64encode(json.dumps({"key": wire, "segment": list(segment)}, separators=(",", ":")).encode())
+
+
+def _decode_cursor(cursor: str) -> tuple[dict[str, Any], tuple[int, int] | None]:
+    """The key of an unsealed cursor, and the scan segment it continues (``None``: not recorded)."""
+    wire = _cursor_json(_cursor_bytes(cursor))
+    segment: tuple[int, int] | None = None
+    if set(wire) == {"key", "segment"} and isinstance(wire["segment"], list):
+        recorded = wire["segment"]
+        if (
+            len(recorded) != 2
+            or not all(type(part) is int for part in recorded)
+            or not 0 <= recorded[0] < recorded[1] <= MAX_SEGMENTS
+        ):
+            raise _cursor_error("it does not hold a segment that dynamoxy encoded")
+        segment = (recorded[0], recorded[1])
+        wire = wire["key"]
+        if not isinstance(wire, dict):
+            raise _cursor_error("it does not hold a key that dynamoxy encoded")
+    return _key_from_wire(wire), segment
 
 
 def _cursor_bytes(cursor: str) -> bytes:
@@ -182,6 +216,11 @@ def _cursor_bytes(cursor: str) -> bytes:
 
 def _key_of(text: bytes) -> dict[str, Any]:
     """The key in a cursor's JSON."""
+    return _key_from_wire(_cursor_json(text))
+
+
+def _cursor_json(text: bytes) -> dict[str, Any]:
+    """The JSON object of a cursor."""
     try:
         wire = json.loads(text)
     except RecursionError:  # JSON nested too deeply for the parser: no cursor dynamoxy encoded
@@ -190,6 +229,11 @@ def _key_of(text: bytes) -> dict[str, Any]:
         raise _cursor_error(str(error)) from None
     if not isinstance(wire, dict):
         raise _cursor_error("not an object")
+    return wire
+
+
+def _key_from_wire(wire: dict[str, Any]) -> dict[str, Any]:
+    """The key of a cursor's JSON object."""
     try:
         return _core.from_wire(wire)
     except (ValueError, TypeError, DynamoxyError):
@@ -238,6 +282,9 @@ def _equalities(condition: Condition | None) -> list[tuple[str, Any]]:
 #: reads), or an async function that looks them up (dict-level reads of any table).
 type KeyNames = tuple[str, ...] | Callable[[], Awaitable[tuple[str, ...]]]
 
+
+#: The most segments a parallel scan can have (DynamoDB's ``TotalSegments`` limit).
+MAX_SEGMENTS = 1_000_000
 
 #: How many segments of ``Scan.segments(n)`` are read at once by default.
 DEFAULT_SEGMENT_CONCURRENCY = 16
@@ -555,6 +602,7 @@ class _Reader[T]:
         self._consistent = consistent
         self._start: dict[str, Any] | None = None
         self._start_from_cursor = False  # the start key came from a cursor: client input
+        self._cursor: str | None = None  # that cursor, opened again when segment() changes the read
         self._segment: tuple[int, int] | None = None
         self._segments: int | None = None
         self._concurrency = DEFAULT_SEGMENT_CONCURRENCY  # segments of segments(n) read at once
@@ -750,7 +798,16 @@ class _Reader[T]:
         """
         keys = self._client._cursor_keys
         if isinstance(cursor, str):
-            start = _open_cursor(keys, cursor, self._cursor_context()) if keys else decode_cursor(cursor)
+            if keys:
+                start = _open_cursor(keys, cursor, self._cursor_context())
+            else:
+                start, segment = _decode_cursor(cursor)
+                if segment is not None and segment != self._segment:
+                    index, total = segment
+                    raise _cursor_error(
+                        f"it continues segment {index} of a parallel scan of {total} segments, "
+                        f"not {self._segment_text()}; give a cursor only to the segment whose page returned it"
+                    )
         else:
             start = cursor
         if start is not None and any(
@@ -761,24 +818,38 @@ class _Reader[T]:
                 "it continues a query of another partition (or of another table or index); "
                 "give a cursor only to the query whose page returned it"
             )
-        return self._replace(start=start, start_from_cursor=isinstance(cursor, str))
+        return self._replace(
+            start=start, start_from_cursor=isinstance(cursor, str), cursor=cursor if isinstance(cursor, str) else None
+        )
+
+    def _segment_text(self) -> str:
+        """What this reads, for messages: ``segment 1 of 2`` or ``a whole scan`` / ``a query``."""
+        if self._segment is not None:
+            return f"segment {self._segment[0]} of {self._segment[1]}"
+        return "a whole scan" if self._operation == "Scan" else "a query"
 
     def _cursor_context(self) -> bytes:
         """What a sealed cursor of this read is bound to.
 
         The operation, the table (its name in DynamoDB), the index and the equalities of the key
-        condition (the partition key, and a sort key value), which no builder changes.
+        condition (the partition key, and a sort key value), which no builder changes, and the
+        segment of a scan of one segment (:meth:`Scan.segment`, which opens the cursor again).
         """
         parts = [b"dynamoxy cursor v1", self._operation.encode(), self._table.encode(), (self._index or "").encode()]
         for name, value in sorted(_equalities(self._key_condition), key=lambda pair: pair[0]):
             parts.append(name.encode())
             parts.append(_identity_bytes(value))
+        if self._segment is not None:
+            parts.append(b"segment")
+            parts.append(f"{self._segment[0]}/{self._segment[1]}".encode())
         return b"".join(_context_part(part) for part in parts)
 
     def _encode_cursor(self, key: dict[str, Any] | None) -> str | None:
         """The cursor of a page: sealed when the client has a ``cursor_secret``."""
         keys = self._client._cursor_keys
-        return _seal_cursor(keys, key, self._cursor_context()) if keys else encode_cursor(key)
+        if keys:
+            return _seal_cursor(keys, key, self._cursor_context())
+        return encode_cursor(key) if self._segment is None else _encode_segment_cursor(key, self._segment)
 
     def _first_start(self) -> dict[str, Any] | None:
         """The start key of the first request, checked when it came from an unsealed cursor.
@@ -1466,17 +1537,30 @@ class Scan[T](_Reader[T]):
         Raises:
             ValueError: ``total`` is not between 1 and 1,000,000, or ``concurrency`` is below 1.
         """
-        if not 1 <= total <= 1_000_000:
-            raise ValueError(f"segments must be between 1 and 1000000, got {total}")
+        if not 1 <= total <= MAX_SEGMENTS:
+            raise ValueError(f"segments must be between 1 and {MAX_SEGMENTS}, got {total}")
         if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
             raise ValueError(f"concurrency must be a positive int, got {concurrency!r}")
         return self._replace(segments=total, segment=None, concurrency=concurrency)
 
     def segment(self, index: int, total: int) -> Self:
-        """Reads one segment of a parallel scan (to spread a scan over workers)."""
+        """Reads one segment of a parallel scan (to spread a scan over workers).
+
+        A page's cursor continues only this segment (``.segment(index, total).after(cursor)``): it
+        records the segment, or binds it when the client seals cursors, and ``after()`` refuses it
+        for another segment or a whole scan.
+
+        Raises:
+            ValueError: ``total`` is not between 1 and 1,000,000, or ``index`` not below it.
+            InvalidCursorError: A cursor given to :meth:`after` before does not continue this segment.
+        """
+        if not 1 <= total <= MAX_SEGMENTS:
+            raise ValueError(f"total segments must be between 1 and {MAX_SEGMENTS}, got {total}")
         if not 0 <= index < total:
             raise ValueError(f"segment index must be in [0, {total}), got {index}")
-        return self._replace(segment=(index, total), segments=None)
+        reader = self._replace(segment=(index, total), segments=None)
+        # The cursor is checked against the segment it now continues.
+        return reader.after(self._cursor) if self._cursor is not None else reader
 
     @overload
     def project(self, *paths: Path[Any] | str, as_model: Literal[False] = False) -> Scan[dict[str, Any]]: ...

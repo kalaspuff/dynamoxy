@@ -14,6 +14,7 @@ check: lint typecheck docs-check test-rust test  ## Everything CI runs
 lint:  ## Format check and lint (Rust + Python + workflows)
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 	uv run ruff format --check python tests examples scripts
 	uv run ruff check python tests examples scripts
 	uvx --from actionlint-py==1.7.12.25 actionlint

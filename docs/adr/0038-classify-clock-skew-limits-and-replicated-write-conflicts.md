@@ -1,6 +1,6 @@
 # 0038: Retry clock skew, concurrent-operation limits and replicated write conflicts; keep throttling reasons
 
-Status: Accepted (amends [0002](0002-aws-sdk-transport-own-retries.md)'s retry classification and [0033](0033-a-retry-budget-and-longer-backoff-for-throttling.md))
+Status: Accepted (amends [0002](0002-aws-sdk-transport-own-retries.md)'s retry classification and [0033](0033-a-retry-budget-and-longer-backoff-for-throttling.md)), amended by [0043](0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md) (`retryable` of a clock skew error its retry did not fix)
 
 ## Context
 

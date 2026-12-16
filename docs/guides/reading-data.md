@@ -243,7 +243,7 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
 
 Give the client a `cursor_secret` and it seals every cursor it hands out: encrypted and
 authenticated (AES-256-GCM-SIV), and bound to the operation (query or scan), the query's table,
-index and partition (and a sort key value its key condition fixes). Clients can no longer read the key values in a cursor (an
+index and partition (and a sort key value its key condition fixes, and a scan's segment). Clients can no longer read the key values in a cursor (an
 email address in a key), forge one, or take one to another query; `after()` refuses anything
 else, unsealed cursors included, with `InvalidCursorError`
 ([ADR 0031](../adr/0031-sealed-cursors.md)).
@@ -386,7 +386,9 @@ and reads 16 of them at once, each to its end before the next one starts, so `n`
 table is split and `concurrency=` how many Scan requests are in flight:
 `users.scan().segments(1000, concurrency=32)`. Choose both in code or configuration, never from a
 request. `segments(n)` reads every segment from its start: continue a scan with one segment's
-cursor, `.segment(index, total).after(cursor)`.
+cursor, `.segment(index, total).after(cursor)`. A segment's cursor continues only that segment:
+another segment, another number of segments or a whole scan refuses it with `InvalidCursorError`
+before any request (an unsealed cursor records its segment, a sealed one is bound to it).
 
 ## Counting
 
