@@ -1389,7 +1389,7 @@ fn get(key: &str) -> GetItemInput {
 
 #[tokio::test(start_paused = true)]
 async fn max_connections_bounds_the_requests_in_flight() {
-    let client = client_with_table(ClientConfig { max_connections: Some(2), ..config() }).await;
+    let client = client_with_table(ClientConfig { max_connections: Some(2), timeout: 10.0, ..config() }).await;
     kinds(&client);
     client.memory_backend().unwrap().inject_fault(latency("GetItem", 1, 5));
     let started = Instant::now();
@@ -1421,6 +1421,56 @@ async fn max_connections_bounds_the_requests_in_flight() {
     let started = Instant::now();
     let _ = tokio::join!(unbounded.get_item(get("a")), unbounded.get_item(get("b")), unbounded.get_item(get("c")));
     assert_eq!(started.elapsed(), Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_slot_ends_after_the_attempts_timeout_without_total_timeout() {
+    // Without total_timeout a saturated client still bounds a call: one slot, calls of 2 s, a
+    // timeout of 3 s. The second call waits 2 s and runs; the third waits 3 s for a slot and
+    // fails without sending anything.
+    let client = client_with_table(ClientConfig {
+        max_connections: Some(1),
+        timeout: 3.0,
+        ..retry(RetryConfig { max_attempts: 1, ..config().retry })
+    })
+    .await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(latency("GetItem", 2, 3));
+    let started = Instant::now();
+    let (first, second, third) =
+        tokio::join!(client.get_item(get("a")), client.get_item(get("b")), client.get_item(get("c")));
+    assert_eq!(started.elapsed(), Duration::from_secs(4));
+    assert!(first.result.is_ok(), "{:?}", first.result);
+    assert!(second.result.is_ok(), "{:?}", second.result);
+    let error = third.result.unwrap_err();
+    assert!(matches!(error, Error::Transport { sent: false, retryable: true, .. }), "{error:?}");
+    assert!(error.to_string().contains("max_connections slots (1) was free within timeout (3 seconds)"), "{error}");
+    assert_eq!(third.stats.attempts, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_gets_no_slot_within_its_timeout_ends_with_the_error_it_retried() {
+    // One slot, a timeout of 3 s. The put fails at once and backs off; meanwhile two gets of
+    // 2 s each take the slot in turn, so the put's retry waits from about 0 s to 3 s and gives
+    // up with the error it retried.
+    let client = client_with_table(ClientConfig {
+        max_connections: Some(1),
+        timeout: 3.0,
+        ..retry(RetryConfig { max_attempts: 3, base_delay: 0.01, max_delay: 0.01, ..config().retry })
+    })
+    .await;
+    kinds(&client);
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(fail_with("PutItem", "InternalServerError", "internal", 1));
+    backend.inject_fault(latency("GetItem", 2, 2));
+    let (put, first, second) =
+        tokio::join!(client.put_item(put("p")), client.get_item(get("a")), client.get_item(get("b")));
+    assert!(first.result.is_ok() && second.result.is_ok(), "{:?} {:?}", first.result, second.result);
+    let error = put.result.unwrap_err();
+    assert!(error.to_string().contains("InternalServerError"), "{error}");
+    assert_eq!(put.stats.attempts, 1);
+    assert_eq!(gave_up_reasons(&client), ["max_connections"]);
+    assert!(stored(&client, "p").await.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1558,6 +1608,67 @@ fn fail_with(operation: &str, code: &str, message: &str, times: u32) -> Fault {
 
 const SIGNATURE_EXPIRED: &str =
     "Signature expired: 20261216T010000Z is now earlier than 20261216T010500Z (20261216T011000Z - 5 min.)";
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_skew_error_ends_a_managed_batch() {
+    // The request's own call retries a clock skew error once; a new round would only meet it
+    // again (and retry it again): the batch ends with its writes unprocessed and the error.
+    let client = client_with_table(ClientConfig {
+        batch_max_rounds: 8,
+        ..retry(RetryConfig { max_attempts: 4, budget: None, ..config().retry })
+    })
+    .await;
+    kinds(&client);
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
+    // Two chunks of writes: the first fails, the second is never sent.
+    let call = client.batch_write(puts("items", "s", 30), ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!(result.unprocessed.len(), 30);
+    assert_eq!(result.error.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
+    assert_eq!((call.stats.requests, call.stats.attempts), (1, 2), "one request, retried once");
+    backend.clear_faults();
+
+    // Reads alike: two chunks of keys, one request.
+    backend.inject_fault(fail_with("BatchGetItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
+    let call = client.batch_get(keys("items", "k", 150), ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!(result.unprocessed["items"].keys.len(), 150);
+    assert_eq!(result.error.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
+    assert_eq!((call.stats.requests, call.stats.attempts), (1, 2));
+    backend.clear_faults();
+
+    // A retryable error of a later chunk does not replace the clock skew error that ended it.
+    let mut kept = Some(Error::from(ServiceError::new("InvalidSignatureException", SIGNATURE_EXPIRED)));
+    assert_eq!(kept.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
+    keep_error(&mut kept, Some(Error::from(ServiceError::new("ThrottlingException", "slow down"))));
+    assert_eq!(kept.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_skew_error_its_call_did_not_retry_is_sent_again_once_in_a_batch() {
+    // max_attempts=1: the request's call does not retry, so the next round does, once.
+    let client = client_with_table(ClientConfig {
+        batch_max_rounds: 8,
+        ..retry(RetryConfig { max_attempts: 1, budget: None, ..config().retry })
+    })
+    .await;
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1));
+    let call = client.batch_write(puts("items", "o", 3), ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert!(result.unprocessed.is_empty() && result.error.is_none(), "{result:?}");
+    assert_eq!(call.stats.requests, 2);
+
+    // Refused again: the clock is still off, and the batch ends.
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
+    let call = client.batch_write(puts("items", "t", 3), ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!(result.unprocessed.len(), 3);
+    assert_eq!(result.error.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
+    assert_eq!(call.stats.requests, 2);
+    backend.clear_faults();
+}
 
 #[tokio::test(start_paused = true)]
 async fn a_clock_skew_error_is_retried_once_at_once() {

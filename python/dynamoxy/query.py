@@ -29,7 +29,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
 
 from dynamoxy import _core
-from dynamoxy._utils import number_text, stored_identity
+from dynamoxy._utils import number_text, request_identity, stored_identity
 from dynamoxy.errors import DynamoxyError, FieldError, InvalidCursorError, ValidationError, validation_error
 from dynamoxy.expressions import (
     And,
@@ -237,6 +237,10 @@ def _equalities(condition: Condition | None) -> list[tuple[str, Any]]:
 #: The key attribute names of what a read targets (the table's key, plus the index key for index
 #: reads), or an async function that looks them up (dict-level reads of any table).
 type KeyNames = tuple[str, ...] | Callable[[], Awaitable[tuple[str, ...]]]
+
+
+#: How many segments of ``Scan.segments(n)`` are read at once by default.
+DEFAULT_SEGMENT_CONCURRENCY = 16
 
 
 class ItemCheck:
@@ -449,7 +453,7 @@ def _check_key_condition(owner: str, condition: Condition, keys: QueryKeys | Non
     else:
         name = attribute
     if len(operand.elements) > 1:
-        raise refuse(name, f"DynamoDB's key conditions take {sort_text} itself, not a path into it ({operand})")
+        raise refuse(name, f"DynamoDB's key conditions take {sort_text} itself, not a path into it ({operand.shown()})")
     if operator is not None:
         raise refuse(
             name,
@@ -553,6 +557,7 @@ class _Reader[T]:
         self._start_from_cursor = False  # the start key came from a cursor: client input
         self._segment: tuple[int, int] | None = None
         self._segments: int | None = None
+        self._concurrency = DEFAULT_SEGMENT_CONCURRENCY  # segments of segments(n) read at once
         self._hydrator = hydrate
         self._hydrate = False
         self._key_names = key_names
@@ -600,11 +605,12 @@ class _Reader[T]:
 
         Raises:
             ValidationError: Before any request, a query filter on a key attribute of what a model
-                query reads (DynamoDB refuses it: the sort key's condition goes in ``where()``), or
-                ``between()`` with its lower bound above its upper bound.
-            ValueError: The filter reads attributes that the index being read does not hold
-                (``KEYS_ONLY`` / ``INCLUDE`` projections): DynamoDB refuses such a query filter, and
-                such a scan filter of a global index never matches. A scan of a local index that
+                query reads (DynamoDB refuses it: the sort key's condition goes in ``where()``),
+                ``between()`` with its lower bound above its upper bound, or a query filter on
+                attributes that the index being read does not hold (``KEYS_ONLY`` / ``INCLUDE``
+                projections), which DynamoDB refuses.
+            ValueError: A scan filter of a global index on attributes it does not hold, which
+                never matches. A scan of a local index that
                 returns the items it reads from the table filters them; when it counts, hydrates or
                 projects only what the index holds, it raises before the request instead.
         """
@@ -637,12 +643,15 @@ class _Reader[T]:
         if missing:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
             names = ", ".join(repr(name) for name in missing)
-            raise ValueError(
-                f"{owner} {self._index!r} does not hold {names} (see its projection), and DynamoDB filters the "
+            problem = (
+                f"{self._index!r} does not hold {names} (see its projection), and DynamoDB filters the "
                 "index entries before anything else: it refuses this filter in a query, and in a scan it would never "
                 "match. Query the table, add the attribute to the index with Projection.include(...), or check the "
                 "items after .hydrate() in Python"
             )
+            if self._operation == "Query":  # DynamoDB's ValidationException, before the request (ADR 0041)
+                raise validation_error(f"{owner} {problem}", [FieldError(missing[0], problem)])
+            raise ValueError(f"{owner} {problem}")
 
     def _check_projection(self) -> None:
         projected = self._projected
@@ -653,11 +662,12 @@ class _Reader[T]:
         if missing:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
             names = ", ".join(repr(name) for name in missing)
-            raise ValueError(
-                f"{owner} {self._index!r} does not hold {names} (see its projection), and DynamoDB refuses a "
+            problem = (
+                f"{self._index!r} does not hold {names} (see its projection), and DynamoDB refuses a "
                 "projection of a global index that names them: add .hydrate() to read them from the full items, "
                 "project what the index holds, or add the attribute to the index with Projection.include(...)"
             )
+            raise validation_error(f"{owner} {problem}", [FieldError(missing[0], problem)])
 
     def _check_scan_filter(self, params: dict[str, Any]) -> None:
         """Refuses a scan filter of a local index that would never match.
@@ -715,8 +725,8 @@ class _Reader[T]:
         """Strongly consistent reads (twice the read cost), like ``consistent=True``.
 
         Raises:
-            ValueError: The query or scan reads a global secondary index (eventually consistent
-                only).
+            ValidationError: The query or scan reads a global secondary index (eventually
+                consistent only), as DynamoDB would answer.
         """
         self._check_consistent(consistent)
         return self._replace(consistent=consistent)
@@ -724,10 +734,11 @@ class _Reader[T]:
     def _check_consistent(self, consistent: bool) -> None:
         if consistent and self._global_index:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
-            raise ValueError(
-                f"{owner} {self._index!r} is a global secondary index, which does not support consistent reads: "
+            problem = (
+                f"{self._index!r} is a global secondary index, which does not support consistent reads: "
                 "remove consistent=True, or read the table or a local index"
             )
+            raise validation_error(f"{owner} {problem}", [FieldError("consistent", problem)])
 
     def after(self, cursor: str | dict[str, Any] | None) -> Self:
         """Continues after a cursor (``page.cursor``) or a raw ``LastEvaluatedKey``.
@@ -743,7 +754,7 @@ class _Reader[T]:
         else:
             start = cursor
         if start is not None and any(
-            name not in start or stored_identity(start[name]) != stored_identity(value)
+            name not in start or request_identity(start[name]) != stored_identity(value)
             for name, value in _equalities(self._key_condition)
         ):
             raise _cursor_error(
@@ -797,7 +808,7 @@ class _Reader[T]:
         if as_model:
             if self._decode_partial is None:
                 raise TypeError("project(..., as_model=True) needs a model read (repository.query / repository.scan)")
-            nested = [str(path) for path in projected if len(path.elements) > 1]
+            nested = [path.shown() for path in projected if len(path.elements) > 1]
             if nested:
                 raise ValueError(
                     f"project(..., as_model=True) reads whole attributes into fields, not paths into them "
@@ -1086,33 +1097,22 @@ class _Reader[T]:
                 "a parallel scan reads every segment from its start: continue one segment with "
                 ".segment(index, total).after(cursor) instead of .segments(n)"
             )
-        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=max(total * 4, 16))
+        # At most `concurrency` segments are read at once: each worker reads one segment to its
+        # end, then takes the next one nobody read, so `total` is the scan's split, not its fan-out.
+        split: int = total  # narrowed for the closures below
+        workers = min(total, self._concurrency)
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=max(workers * 4, 16))
         limit = self._limit
         claimed = 0  # the items the segments decoded and queued: at most the limit
+        segments = iter(range(total))
 
-        async def worker(segment: int) -> None:
-            # The segments share the limit: each request asks for what the scan still needs, and a
-            # page decodes only what the others have not taken meanwhile, so the scan decodes (and
-            # runs after_load hooks for) no item it does not return.
+        async def worker() -> None:
             nonlocal claimed
-            start: dict[str, Any] | None = None
-            growth = 1
             try:
-                while limit is None or claimed < limit:
-                    remaining = None if limit is None else limit - claimed
-                    output = await self._request(
-                        start, self._request_limit(remaining, growth), segment=(segment, total)
-                    )
-                    _, items = await self._checked(output)
-                    kept = items if limit is None else items[: limit - claimed]
-                    claimed += len(kept)  # no await since `limit - claimed` was read: no other segment ran
-                    for item in self._decoded(kept):
-                        await queue.put(("item", item))
-                    start = output["last_evaluated_key"]
-                    if start is None:
+                for segment in segments:
+                    if limit is not None and claimed >= limit:
                         break
-                    if len(items) < output["scanned_count"]:
-                        growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
+                    await read(segment)
             except asyncio.CancelledError:
                 raise  # the consumer stopped: nobody reads the queue any more
             except BaseException as error:  # noqa: BLE001 - forwarded to the consumer
@@ -1120,11 +1120,32 @@ class _Reader[T]:
                 return
             await queue.put(("done", None))
 
-        tasks = [asyncio.get_running_loop().create_task(worker(segment)) for segment in range(total)]
+        async def read(segment: int) -> None:
+            # The segments share the limit: each request asks for what the scan still needs, and a
+            # page decodes only what the others have not taken meanwhile, so the scan decodes (and
+            # runs after_load hooks for) no item it does not return.
+            nonlocal claimed
+            start: dict[str, Any] | None = None
+            growth = 1
+            while limit is None or claimed < limit:
+                remaining = None if limit is None else limit - claimed
+                output = await self._request(start, self._request_limit(remaining, growth), segment=(segment, split))
+                _, items = await self._checked(output)
+                kept = items if limit is None else items[: limit - claimed]
+                claimed += len(kept)  # no await since `limit - claimed` was read: no other segment ran
+                for item in self._decoded(kept):
+                    await queue.put(("item", item))
+                start = output["last_evaluated_key"]
+                if start is None:
+                    break
+                if len(items) < output["scanned_count"]:
+                    growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
+
+        tasks = [asyncio.get_running_loop().create_task(worker()) for _ in range(workers)]
         remaining = self._limit
         finished = 0
         try:
-            while finished < total:
+            while finished < workers:
                 kind, value = await queue.get()
                 if kind == "done":
                     finished += 1
@@ -1199,13 +1220,25 @@ class _Reader[T]:
                     "a parallel scan counts every segment from its start: count one segment with "
                     ".segment(index, total).after(cursor) instead of .segments(n)"
                 )
-            totals = await asyncio.gather(
-                *(
-                    self._replace(segments=None, segment=(segment, self._segments)).count()
-                    for segment in range(self._segments)
-                )
-            )
-            total = sum(totals)
+            total_segments = self._segments
+            segments = iter(range(total_segments))
+            total = 0
+
+            async def counter() -> None:
+                # One segment after another, as iteration reads them (see _parallel).
+                nonlocal total
+                for segment in segments:
+                    counted = await self._replace(segments=None, segment=(segment, total_segments)).count()
+                    total += counted  # after the await: `total += await ...` would read total before it
+
+            loop = asyncio.get_running_loop()
+            counters = [loop.create_task(counter()) for _ in range(min(total_segments, self._concurrency))]
+            try:
+                await asyncio.gather(*counters)  # the first error itself, as iterating raises it
+            finally:
+                for task in counters:
+                    task.cancel()
+                await asyncio.gather(*counters, return_exceptions=True)
             return min(total, self._limit) if self._limit is not None else total
         checks = self._counted_checks()
         # The keys and what the checks read, of each item (index entries are checked as the index
@@ -1423,11 +1456,21 @@ class Scan[T](_Reader[T]):
     _operation = "Scan"
     _method = "scan"
 
-    def segments(self, total: int) -> Self:
-        """Reads ``total`` segments in parallel (iteration, ``all()`` and ``count()``)."""
+    def segments(self, total: int, *, concurrency: int = DEFAULT_SEGMENT_CONCURRENCY) -> Self:
+        """Reads the scan as ``total`` segments, ``concurrency`` of them at once (iteration, ``all()`` and ``count()``).
+
+        ``total`` splits the table; ``concurrency`` bounds the Scan requests in flight (one per
+        segment being read), whatever ``total`` is. Choose both in code or configuration, never from
+        a request: each segment costs at least one request.
+
+        Raises:
+            ValueError: ``total`` is not between 1 and 1,000,000, or ``concurrency`` is below 1.
+        """
         if not 1 <= total <= 1_000_000:
             raise ValueError(f"segments must be between 1 and 1000000, got {total}")
-        return self._replace(segments=total, segment=None)
+        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+            raise ValueError(f"concurrency must be a positive int, got {concurrency!r}")
+        return self._replace(segments=total, segment=None, concurrency=concurrency)
 
     def segment(self, index: int, total: int) -> Self:
         """Reads one segment of a parallel scan (to spread a scan over workers)."""

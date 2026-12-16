@@ -999,8 +999,8 @@ class _Persistence:
                 ...
 
         Raises:
-            ValueError: The index is unknown, or ``consistent=True`` targets a global secondary
-                index.
+            ValueError: The index is unknown.
+            ValidationError: ``consistent=True`` targets a global secondary index.
             TypeError: ``client`` is not a ``dynamoxy.Client``, no client is passed or set, or
                 the model is not stored in a table.
         """
@@ -1291,13 +1291,20 @@ def _target(instance: Any, path: Path[Any], method: str) -> tuple[str, Codec[Any
         raise TypeError(problem)
     root, *rest = path.elements
     spec = schema_of(model).attributes.get(str(root))
+    from dynamoxy.expressions import is_field_step
+
     codec: Codec[Any] | None = spec.codec if spec is not None else None
-    for element in rest:
-        if codec is None:
-            break
-        codec = codec.element() if isinstance(element, int) else codec.member(element)
     where = spec.name if spec is not None else str(root)
-    where += "".join(f"[{element}]" if isinstance(element, int) else f".{element}" for element in rest)
+    for element in rest:
+        parent = codec
+        if codec is not None:
+            codec = codec.element() if isinstance(element, int) else codec.member(element)
+        # A document's field is named (as Path.shown() names it); a map's key, or a key the
+        # document does not declare, is data (a user id, an email), left out as values are.
+        if isinstance(element, int):
+            where += f"[{element}]"
+        else:
+            where += f".{element}" if is_field_step(parent, element, codec) else ".<key>"
     return f"{model.__name__}.{where}", codec
 
 

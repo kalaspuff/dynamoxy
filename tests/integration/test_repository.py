@@ -1164,13 +1164,13 @@ async def test_consistent_reads_of_global_indexes_fail_before_any_io(client: dyn
     events = client.model(Event)
     refused = r"^Event index 'by_kind' is a global secondary index, which does not support consistent reads: remove"
     with dynamoxy.collect() as usage:
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             events.query(index=Event.by_kind, kind="k", consistent=True)
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             events.query(index=Event.by_kind, kind="k").consistent()
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             events.scan(index="by_kind", consistent=True)
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             await events.count(index=Event.by_kind, kind="k", consistent=True)
         events.query(index=Event.by_kind, kind="k").consistent(False)
     assert usage.calls == 0
@@ -1901,7 +1901,7 @@ async def test_index_reads_never_make_up_values(client: dynamoxy.Client, backend
     # DynamoDB refuses a query filter on what a local index does not hold too, although it reads
     # the items from the table; a filter on what it holds goes through.
     by_kind = events.query(index="by_kind_local", stream="x")
-    with pytest.raises(ValueError, match="'by_kind_local' does not hold 'expires_at'"):
+    with pytest.raises(dynamoxy.ValidationError, match="'by_kind_local' does not hold 'expires_at'"):
         by_kind.filter(Event.expires_at.exists())
     assert len(await by_kind.filter(Event.payload["a"] == 1).all()) == 1
     # A scan of a local index reads the items from the table (Select=ALL_ATTRIBUTES), and its
@@ -2080,3 +2080,49 @@ async def test_derived_keys_read_a_null_and_a_missing_attribute_alike(client: dy
     updated = await badges.update(Badge.key("b"), Badge.count.increment(1))
     assert (updated.group, updated.count, updated.slot) == (None, 2, None)
     assert removed
+
+
+async def test_parallel_scans_read_a_bounded_number_of_segments_at_once(events: dynamoxy.Repository[Event]) -> None:
+    # segments(n) splits the scan; at most `concurrency` (16 by default) Scan requests are in
+    # flight, whatever n is (#302).
+    await events.batch_put([Event(stream=f"s{index % 13}", seq=index, kind="k") for index in range(200)])
+    in_flight = 0
+    peak = 0
+    segments: set[int] = set()
+
+    async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        segments.add(request.params["segment"])
+        try:
+            await asyncio.sleep(0.001)  # let the other segments start, as a request in flight would
+            return await call_next(request)
+        finally:
+            in_flight -= 1
+
+    events.client.use(record)
+    assert len(await events.scan().segments(100).all()) == 200
+    assert (peak, segments) == (16, set(range(100)))
+    peak = 0
+    segments.clear()
+    assert await events.scan().segments(100).count() == 200
+    assert (peak, segments) == (16, set(range(100)))
+    peak = 0
+    assert len(await events.scan().segments(50, concurrency=3).all()) == 200
+    assert peak == 3
+    peak = 0
+    assert await events.scan().segments(50, concurrency=3).count() == 200
+    assert peak == 3
+    assert len(await events.scan().segments(30, concurrency=4).limit(7).all()) == 7
+    # A segment's error is raised as it is, by count() as by iteration (not in an ExceptionGroup).
+    with pytest.raises(dynamoxy.ValidationError):
+        await (
+            events.scan()
+            .filter(dynamoxy.condition("begins_with(#k, :v)", names={"#k": "kind"}, values={":v": 1}))
+            .segments(8)
+            .count()
+        )
+    for wrong in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="concurrency must be a positive int"):
+            events.scan().segments(4, concurrency=wrong)  # type: ignore[arg-type]

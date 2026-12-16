@@ -594,10 +594,16 @@ pub fn scan(state: &State, input: &ScanInput) -> Result<QueryOutput> {
         check_index_projection(index, &table.key, parsed.projection.as_deref())?;
     }
     let select = effective_select(input.select, parsed.projection.as_ref(), &target)?;
-    let in_segment = |stored: &StoredKey| match (input.segment, input.total_segments) {
-        (Some(segment), Some(total)) => stored.segment(total) == segment,
-        _ => true,
+    // A segment is one range of hashes ([`StoredKey::segment`]): its keys from the first of its
+    // hashes up to the first hash of the next segment.
+    let (segment_start, segment_end) = match (input.segment, input.total_segments) {
+        (Some(segment), Some(total)) => {
+            let (first, end) = StoredKey::segment_hashes(segment, total);
+            (Some(StoredKey::first_with_hash(first)), end)
+        }
+        _ => (None, None),
     };
+    let in_segment = |stored: &StoredKey| segment_end.is_none_or(|end| stored.hash < end);
     let start = match &input.exclusive_start_key {
         Some(start) => Some(target.start_position(start, true)?),
         None => None,
@@ -614,23 +620,28 @@ pub fn scan(state: &State, input: &ScanInput) -> Result<QueryOutput> {
     // Items after the start key, in key order (partitions by hash).
     Ok(match target.index {
         None => {
-            let range = match &start {
-                Some((start, _)) => table.items.range::<StoredKey, _>((Bound::Excluded(start), Bound::Unbounded)),
-                None => table.items.range::<StoredKey, _>(..),
+            let lower = match (&start, &segment_start) {
+                (Some((start, _)), Some(first)) if start < first => Bound::Included(first),
+                (Some((start, _)), _) => Bound::Excluded(start),
+                (None, Some(first)) => Bound::Included(first),
+                (None, None) => Bound::Unbounded,
             };
-            let candidates = range.filter(|(stored, _)| in_segment(stored)).map(|(_, item)| item);
+            let range = table.items.range::<StoredKey, _>((lower, Bound::Unbounded));
+            let candidates = range.take_while(|(stored, _)| in_segment(stored)).map(|(_, item)| item);
             page(&target, candidates, &request)
         }
         Some(index) => {
             let start = start.map(|(start, start_table)| (start, start_table.unwrap_or_else(StoredKey::min)));
-            let range = match &start {
-                Some(start) => {
-                    index.entries.range::<(StoredKey, StoredKey), _>((Bound::Excluded(start), Bound::Unbounded))
-                }
-                None => index.entries.range::<(StoredKey, StoredKey), _>(..),
+            let segment_start = segment_start.map(|first| (first, StoredKey::min()));
+            let lower = match (&start, &segment_start) {
+                (Some(start), Some(first)) if start < first => Bound::Included(first),
+                (Some(start), _) => Bound::Excluded(start),
+                (None, Some(first)) => Bound::Included(first),
+                (None, None) => Bound::Unbounded,
             };
+            let range = index.entries.range::<(StoredKey, StoredKey), _>((lower, Bound::Unbounded));
             let candidates = range
-                .filter(|(index_key, _)| in_segment(index_key))
+                .take_while(|(index_key, _)| in_segment(index_key))
                 .filter_map(|(_, table_key)| table.items.get(table_key));
             page(&target, candidates, &request)
         }

@@ -1304,11 +1304,10 @@ class ModelSchema:
         it holds too.
 
         Raises:
-            ValidationError: The partition key value starts with the guard items' prefix (the
-                message names the field and the prefix, not the value; ``.errors`` holds the
+            ValidationError: The partition key value starts with the guard items' prefix, or
+                another model of the table claims the key or item (the message names the field
+                and the prefix, or the other model and how, never the value; ``.errors`` holds the
                 :class:`FieldError`).
-            ValueError: Another model of the table claims the key or item (the message names it and
-                how, not the value).
         """
         partition = self.partition_key
         if partition is not None:
@@ -1327,10 +1326,13 @@ class ModelSchema:
         if found is not None:
             name = self.model.__name__
             other, why = found
-            raise ValueError(
-                f"{name}: an item with this key is another model's, {other.__name__} ({why}), and reads of {name} "
+            problem = (
+                f"an item with this key is another model's, {other.__name__} ({why}), and reads of {name} "
                 f"leave such items out: give the {name} a key that no other model of the table claims"
             )
+            key_field = self.sort_key if self.sort_key is not None else self.partition_key
+            path = key_field.name if key_field is not None else "key"
+            raise validation_error(f"{name}: {problem}", [FieldError(path, problem)])
 
     def _single(self, fields: list[FieldSpec], auto: AutoField) -> FieldSpec | None:
         matching = [spec for spec in fields if spec.auto == auto]
@@ -1928,7 +1930,10 @@ class ModelSchema:
                     if spec.role is not None
                     else f"items store no {spec.attribute!r} attribute then, and are in no index keyed on it"
                 )
-                raise ValueError(f"{self.model.__name__}.{spec.name}: no item has this key ({missing}): {why}")
+                problem = f"no item has this key ({missing}): {why}"
+                raise validation_error(
+                    f"{self.model.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)]
+                )
         elif positional:
             value = positional.pop(0)
             self._check_template(spec, value)

@@ -344,12 +344,9 @@ impl MemoryBackend {
     pub fn clear(&self) {
         let mut state = self.state.lock();
         for table in state.tables.values_mut() {
-            table.items.clear();
+            table.clear_items();
             if let Some(pitr) = &mut table.pitr {
                 pitr.forget();
-            }
-            for index in &mut table.indexes {
-                index.entries.clear();
             }
         }
         state.backups.clear();

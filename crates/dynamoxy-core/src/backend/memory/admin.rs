@@ -145,6 +145,7 @@ pub fn create_table(state: &mut State, input: CreateTableInput) -> Result<TableD
             key: index_key,
             projection: local.projection.clone(),
             entries: BTreeSet::new(),
+            size_bytes: 0,
             status: IndexStatus::Active,
             provisioned_throughput: None,
             on_demand_throughput: None,
@@ -178,6 +179,7 @@ pub fn create_table(state: &mut State, input: CreateTableInput) -> Result<TableD
             key: index_key,
             projection: global.projection.clone(),
             entries: BTreeSet::new(),
+            size_bytes: 0,
             status: IndexStatus::Active,
             provisioned_throughput: global.provisioned_throughput,
             on_demand_throughput: global.on_demand_throughput,
@@ -213,6 +215,7 @@ pub fn create_table(state: &mut State, input: CreateTableInput) -> Result<TableD
         key,
         attribute_definitions: input.attribute_definitions,
         items: BTreeMap::new(),
+        size_bytes: 0,
         indexes,
         billing_mode: input.billing_mode,
         provisioned_throughput: input.provisioned_throughput,
@@ -424,6 +427,7 @@ pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableD
                     key,
                     projection: global.projection.clone(),
                     entries: BTreeSet::new(),
+                    size_bytes: 0,
                     status: IndexStatus::Creating,
                     provisioned_throughput: global.provisioned_throughput,
                     on_demand_throughput: global.on_demand_throughput,
@@ -464,10 +468,8 @@ pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableD
                 let Some((mut index, definitions)) = created.take() else { continue };
                 // Backfill: items whose index key attributes have the wrong type are not indexed.
                 for (stored, item) in &table.items {
-                    if index.check_item(item, false).is_ok()
-                        && let Some(entry) = index.entry_key(item)
-                    {
-                        index.entries.insert((entry, stored.clone()));
+                    if index.check_item(item, false).is_ok() {
+                        index.insert(item, stored, &table.key);
                     }
                 }
                 table.indexes.push(index);
@@ -843,10 +845,7 @@ pub fn restore_table_to_point_in_time(
     let items = pitr.items_at(at);
     let mut source = source.clone();
     source.pitr = None;
-    source.items = BTreeMap::new();
-    for index in &mut source.indexes {
-        index.entries.clear();
-    }
+    source.clear_items();
     for (key, item) in items {
         source.write(&key, Some(item), current);
     }

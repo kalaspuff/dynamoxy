@@ -2112,6 +2112,189 @@ async fn queries_and_scans_match_a_reference_model() {
         }
         assert_eq!(found.iter().collect::<Vec<_>>(), expected, "scan round {round}: {input:?}");
     }
+
+    // PartiQL SELECTs without ORDER BY read in key order (partitions by hash): those that name
+    // partition key values read only their partitions, and pages continue after their NextToken.
+    for round in 0..120 {
+        let index = [None, Some("by_group"), Some("by_score")][round % 3];
+        let partition_name = if index == Some("by_group") { "group" } else { "pk" };
+        let choices: &[&str] =
+            if partition_name == "group" { &["g1", "g2", "g3"] } else { &["a", "b", "c", "d", "e", "f"] };
+        let named: Vec<&str> = (0..rng.usize(0..4)).map(|_| choices[rng.usize(0..choices.len())]).collect();
+        let limit = if rng.bool() { None } else { Some(rng.u32(1..40)) };
+        let mut expected: Vec<(StoredKey, StoredKey, &Item)> = items
+            .iter()
+            .filter_map(|item| {
+                let index_key = match index {
+                    None => table_key(item),
+                    Some("by_group") => StoredKey::new(item.get("group")?.clone(), Some(item.get("rank")?.clone())),
+                    Some(_) => StoredKey::new(item["pk"].clone(), Some(item.get("score")?.clone())),
+                };
+                Some((index_key, table_key(item), item))
+            })
+            .filter(|(_, _, item)| named.is_empty() || named.iter().any(|value| item[partition_name] == s(value)))
+            .collect();
+        expected.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+        let expected: Vec<&Item> = expected.into_iter().map(|(_, _, item)| item).collect();
+        let target = match index {
+            None => "diff".to_owned(),
+            Some(index) => format!("diff.\"{index}\""),
+        };
+        let statement = match named.as_slice() {
+            [] => format!("SELECT * FROM {target}"),
+            [value] => format!("SELECT * FROM {target} WHERE {partition_name} = '{value}'"),
+            values => format!(
+                "SELECT * FROM {target} WHERE {partition_name} IN [{}]",
+                values.iter().map(|value| format!("'{value}'")).collect::<Vec<_>>().join(", ")
+            ),
+        };
+        let mut input = ExecuteStatementInput { statement: statement.clone(), limit, ..Default::default() };
+        let mut found = Vec::new();
+        loop {
+            let page = backend.execute_statement(input.clone()).await.unwrap();
+            found.extend(page.items);
+            match page.next_token {
+                Some(token) => input.next_token = Some(token),
+                None => break,
+            }
+        }
+        assert_eq!(found.iter().collect::<Vec<_>>(), expected, "PartiQL round {round}: {statement} {limit:?}");
+    }
+}
+
+#[tokio::test]
+async fn sizes_follow_every_write() {
+    // DescribeTable's sizes are kept as items change rather than summed on each call: they must
+    // equal the sums over the items and index entries, after puts, updates that move or drop
+    // index keys, deletes, a global index backfilled with items it cannot hold, and clear().
+    let backend = backend_with_table().await;
+    let check = |backend: &MemoryBackend, round: usize| {
+        let state = backend.state.lock();
+        let table = &state.tables["items"];
+        let description = table.describe(TableStatus::Active);
+        let size: usize = table.items.values().map(crate::value::item_size).sum();
+        assert_eq!(description.table_size_bytes, size as i64, "round {round}");
+        for index in description.global_secondary_indexes.iter().chain(&description.local_secondary_indexes) {
+            let stored = table.index(&index.index_name).unwrap();
+            let size: usize = stored
+                .entries
+                .iter()
+                .map(|(_, key)| crate::value::item_size(&stored.projected(&table.items[key], &table.key)))
+                .sum();
+            assert_eq!(index.index_size_bytes, size as i64, "round {round}: {}", index.index_name);
+            assert_eq!(index.item_count, stored.entries.len() as i64, "round {round}: {}", index.index_name);
+        }
+    };
+    let mut rng = fastrand::Rng::with_seed(11);
+    for round in 0..400 {
+        let pk = s(["a", "b", "c"][rng.usize(0..3)]);
+        let sk = n(rng.i64(0..20));
+        let mut entry = item([("pk", pk.clone()), ("sk", sk.clone())]);
+        if rng.bool() {
+            entry.insert("status".into(), s(["open", "done"][rng.usize(0..2)]));
+        }
+        if rng.bool() {
+            entry.insert("rank".into(), n(rng.i64(0..5)));
+        }
+        if rng.bool() {
+            entry.insert("name".into(), s(&"x".repeat(rng.usize(1..50))));
+        }
+        if rng.bool() {
+            entry.insert("other".into(), s(&"y".repeat(rng.usize(1..50))));
+        }
+        let key = item([("pk", pk), ("sk", sk)]);
+        match rng.u8(0..4) {
+            0 => {
+                backend
+                    .delete_item(DeleteItemInput { table_name: "items".into(), key, ..Default::default() })
+                    .await
+                    .unwrap();
+            }
+            1 => {
+                backend
+                    .update_item(UpdateItemInput {
+                        table_name: "items".into(),
+                        key,
+                        update_expression: Some("SET #name = :name REMOVE #status".into()),
+                        expression_attribute_names: names(&[("#name", "name"), ("#status", "status")]),
+                        expression_attribute_values: values(&[(":name", s(&"z".repeat(rng.usize(1..30))))]),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+            _ => put(&backend, entry).await,
+        }
+        check(&backend, round);
+    }
+    // A global index added later is backfilled, without the items whose key attribute has
+    // another type.
+    put(&backend, item([("pk", s("a")), ("sk", n(100)), ("level", s("not a number"))])).await;
+    put(&backend, item([("pk", s("a")), ("sk", n(101)), ("level", n(3))])).await;
+    backend
+        .update_table(UpdateTableInput {
+            table_name: "items".into(),
+            attribute_definitions: vec![definition("level", ScalarType::N)],
+            global_secondary_index_updates: vec![GlobalSecondaryIndexUpdate::Create(GlobalSecondaryIndex {
+                index_name: "by_level".into(),
+                key_schema: keys("level", None),
+                projection: Projection { projection_type: ProjectionType::KeysOnly, non_key_attributes: vec![] },
+                provisioned_throughput: None,
+                on_demand_throughput: None,
+            })],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    check(&backend, 1000);
+    // Writes of the item the backfill left out do not take its entry's size off.
+    put(&backend, item([("pk", s("a")), ("sk", n(100)), ("level", n(4))])).await;
+    check(&backend, 1001);
+    backend
+        .delete_item(DeleteItemInput {
+            table_name: "items".into(),
+            key: item([("pk", s("a")), ("sk", n(100))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    check(&backend, 1002);
+    backend.clear();
+    check(&backend, 1003);
+    let description = wait_until_active(&backend, "items").await;
+    assert_eq!(description.table_size_bytes, 0);
+}
+
+#[test]
+fn segments_are_ranges_of_hashes() {
+    use super::table::StoredKey;
+    let key = |hash: u64| StoredKey { hash, ..StoredKey::min() };
+    for total in [1u32, 2, 3, 7, 16, 1000, 999_983, 1_000_000] {
+        let mut previous_end = Some(0);
+        for segment in [0, 1, total / 2, total.saturating_sub(2), total - 1] {
+            if segment >= total {
+                continue;
+            }
+            let (first, end) = StoredKey::segment_hashes(segment, total);
+            assert_eq!(key(first).segment(total), segment, "{segment}/{total}");
+            if first > 0 {
+                assert_eq!(key(first - 1).segment(total), segment - 1, "{segment}/{total}");
+            }
+            match end {
+                Some(end) => {
+                    assert_eq!(key(end - 1).segment(total), segment, "{segment}/{total}");
+                    assert_eq!(key(end).segment(total), segment + 1, "{segment}/{total}");
+                }
+                None => assert_eq!(segment, total - 1, "{segment}/{total}"),
+            }
+            if segment == 0 {
+                assert_eq!(first, 0);
+            }
+            previous_end = end;
+        }
+        assert_eq!(previous_end, None, "the last segment runs to the end: {total}");
+        assert_eq!(key(u64::MAX).segment(total), total - 1);
+    }
 }
 
 fn key_query(condition: &str, values_: &[(&str, AttributeValue)]) -> QueryInput {

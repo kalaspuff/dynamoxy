@@ -11,7 +11,7 @@
 Batches are not atomic and have no conditions. Requests for the same key are de-duplicated
 (the last one wins). Unprocessed items, and the items of a request that failed with a retryable
 error, are resent with backoff; whatever remains after every round, or after a request failed
-with an error that is not retried (which stops the flush), is raised as
+with an error that is not retried or a clock skew error (which stops the flush), is raised as
 :class:`dynamoxy.UnprocessedItemsError` (``.unprocessed``, the request's error in ``.error``),
 and only the writes that were made update their instances and run ``after_*`` hooks. A flush
 that fails before anything is sent (a ``before_*`` hook or a validation raised) keeps the
@@ -26,7 +26,7 @@ from __future__ import annotations
 import itertools
 from typing import TYPE_CHECKING, Any, Self
 
-from dynamoxy._utils import stored_identity
+from dynamoxy._utils import request_identity, stored_identity
 from dynamoxy.errors import unprocessed_items_error
 from dynamoxy.schema import bound_repository
 
@@ -83,7 +83,7 @@ class BatchWriter:
 
     @staticmethod
     def _identity(key: Mapping[str, Any]) -> Any:
-        return stored_identity(dict(key))
+        return request_identity(dict(key))
 
     async def put(self, item: Any) -> None:
         """Queues a model instance (validated now; hooks run at flush)."""

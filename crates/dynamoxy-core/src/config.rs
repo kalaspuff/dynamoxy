@@ -92,8 +92,9 @@ pub struct ClientConfig {
     /// Events buffered for the Python layer before new ones are dropped.
     pub event_capacity: usize,
     /// Requests the client has in flight at once (`None`: no limit). Each attempt takes a slot
-    /// before its timer starts and gives it back when it ends; since an HTTP connection carries
-    /// one request at a time, this also bounds the client's connections.
+    /// before its timer starts (waiting for one for at most `timeout`) and gives it back when it
+    /// ends; since an HTTP connection carries one request at a time, this also bounds the
+    /// client's connections.
     pub max_connections: Option<usize>,
     /// Seconds an idle HTTP connection stays in the pool before it is closed.
     pub connection_idle_timeout: f64,

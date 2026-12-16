@@ -48,7 +48,7 @@ optimistic locking · transactions · single-table design · tables · the dict-
    `query.after(cursor)` continues. `all()` reads every page: use it only for bounded results.
 9. **Never put secrets or personal data in key names or events.** Keys appear in logs, metrics
    and traces as table names and counts only; dynamoxy never logs item contents, and its error
-   messages leave out keys and values (`error.key`, `error.value` and `FieldError.value` hold
+   messages leave out keys, values and the keys of maps (`.<key 1>` names a map's member; `error.key`, `error.value` and `FieldError.value` hold
    them: log them only when they are not personal data). The guard item of a `unique=True`
    value has the value in its key (`_unique#User#email#ada@example.com`), which exports, backups
    and streams carry.
@@ -547,14 +547,14 @@ when read), for aggregations that need the model's properties. They can be `upda
 `delete()`d and `refresh()`ed, by the key as read; `create()`, `put()`, `save()`, upserts, batch
 and transaction writes, `copy()` and `copy.replace()` of them raise `ValueError`, since they would
 store defaults for what was not read. A query filter
-on an attribute an index does not hold (global or local), a scan filter of such a global index
-(or of a local one that counts, hydrates or projects only what it holds), and a `.project(...)`
-of one from a global index without `.hydrate()`, raise `ValueError`: DynamoDB refuses them (or
-they would never match).
+on an attribute an index does not hold (global or local) and a `.project(...)` of one from a
+global index without `.hydrate()` raise `ValidationError`, as DynamoDB refuses them; a scan filter
+of such a global index (or of a local one that counts, hydrates or projects only what it holds)
+raises `ValueError`, since it would never match.
 
 Reads are eventually consistent by default. `consistent=True` on `query`, `scan` and `count` (as
 on `get`) reflects every write that succeeded before the read, at twice the read cost: use it to
-read your own writes. Global secondary indexes do not support it (`ValueError` before any
+read your own writes. Global secondary indexes do not support it (`ValidationError` before any
 request); the table and local indexes do.
 
 ### Pagination
@@ -606,7 +606,7 @@ migrations). Results, cursors and errors are the same; a read that stops early m
 async for user in users.scan().filter(User.visits > 100):  # reads the whole table
     ...
 busy = await User.scan(client).filter(User.visits > 100).all()  # the same from the model
-everyone = await users.scan().segments(4).all()  # parallel scan
+everyone = await users.scan().segments(4).all()  # parallel scan, 16 segments at once (concurrency=)
 part = users.scan().segment(0, 8)  # one segment of a scan spread over workers
 ```
 
@@ -729,7 +729,7 @@ Batch writes are unconditional and not atomic, and DynamoDB allows no two writes
 in one request: `batch_put()`, `batch_delete()` and the batch writer keep the last one. They are
 refused for models with unique attributes (guard items need transactions). If items stay
 unprocessed after every retry round, or their request failed (a retryable error in every round,
-or one that is not retried, which stops the batch), `UnprocessedItemsError.unprocessed` lists
+or one that stops the batch: not retried, or a clock skew error), `UnprocessedItemsError.unprocessed` lists
 them, as `("put", item)` or `("delete", key)` pairs of stored dicts (match them to your data by
 key), and `.error` holds the request's error; only the writes that were made update their
 instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
@@ -973,7 +973,7 @@ class Order(Model, table="app", entity="Order"):
   `SortKeyPrefix("header")` row). Its reads by key find no item where another model claims the
   item, its queries and scans leave such items out (prefixes in a query of the table are checked
   on the client, and `count()` then transfers the keys of the items it reads), and its writes
-  raise `ValueError` for a key that another model's sort key prefix claims (an update or delete
+  raise `ValidationError` for a key that another model's sort key prefix claims (an update or delete
   by key of an item that another model claims by its entity name is applied, and then raises
   `ItemDecodeError`).
 
@@ -1229,7 +1229,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `endpoint_url` | AWS | DynamoDB Local, emulators, VPC endpoints |
 | `timeout` | `10.0` | Time limit of one attempt (seconds) |
 | `connect_timeout` | `3.1` | Connection establishment |
-| `max_connections` | `128` | Requests in flight (and HTTP connections) per client; more calls at once wait for a slot (`request.queued`). Raise it for very high concurrency per process |
+| `max_connections` | `128` | Requests in flight (and HTTP connections) per client; more calls at once wait for a slot (`request.queued`), for at most `timeout` (then a retryable `TransportError`). Raise it for very high concurrency per process |
 | `connection_idle_timeout` | `30.0` | Idle connections closed after this; lower it for Lambda, where a frozen environment's connections may be gone |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths; more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | A request budget: the time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |

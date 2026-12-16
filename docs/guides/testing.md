@@ -320,7 +320,7 @@ testing.set_time(client, None)  # back to the system clock
 time-machine and freezegun patch Python's clock only: with them, model timestamps and
 `purge_expired()` follow the patched time, but token lifetimes and point-in-time recovery follow
 the store's clock, which `testing.set_time()` controls
-([ADR 0041](../adr/0041-one-clock-for-tests-of-the-memory-backend.md)).
+([ADR 0042](../adr/0042-one-clock-for-tests-of-the-memory-backend.md)).
 
 ## Events
 

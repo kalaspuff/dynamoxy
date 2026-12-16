@@ -43,8 +43,9 @@ send and expensive to handle), or code that runs in the build of the wheels (the
 - **No payload logging.** Events, log records, metrics, `dynamoxy.collect()` records and
   OpenTelemetry spans carry operation names, table and index names, counts, durations, error codes
   and request ids. `Telemetry(record_expressions=True)` adds expressions with their placeholders,
-  never values. Exception messages name fields, not values: `FieldError.value` holds
-  the refused value, and errors about items hold their key and item (`.key` of
+  never values. Exception messages name fields, not values, and name the members of maps by
+  position (`scores: .<key 1>: expected int`), since map keys are often user ids or email
+  addresses: `FieldError.value` holds the refused value (the whole map), and errors about items hold their key and item (`.key` of
   `ItemNotFoundError`, `ItemDecodeError` and `ConditionalCheckFailedError`, `.item` of the
   latter) for code that needs them, out of `str()` and `repr()`. Where DynamoDB
   quotes values in a message (`AttributeValue: {...}`), dynamoxy leaves them out.
@@ -75,7 +76,9 @@ client = dynamoxy.Client(region="eu-west-1", cursor_secret=os.environ["CURSOR_SE
 ```
 
 - **Bound what clients send.** Limit request body sizes in the web framework, cap `limit()` and
-  `page_size()` values taken from query strings, and do not take `segments(n)` from a client. Give
+  `page_size()` values taken from query strings, and do not take `segments(n)` from a client
+  (a parallel scan reads at most `concurrency=`, 16 by default, segments at once, but each of its
+  `n` segments costs a request). Give
   text fields `max_length=` (a `pattern=` is checked after it, with Python's backtracking `re`).
 - **Choose attribute names from an allowlist.** A sort, filter or projection field taken from a
   query string can name any stored attribute (`_wid`, another entity's data), and a filter on it

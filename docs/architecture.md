@@ -253,13 +253,15 @@ These are relied upon across layers; tests cover each of them.
   unprocessed items again for up to `batch_max_rounds` rounds with backoff (keys `BatchGetItem`
   left for its 16 MB response limit at once). A request that fails with a retryable error after
   its attempts leaves its chunk unprocessed for the next round; one that fails with an error that
-  is not retried stops the batch: no other chunk is sent, the chunks in flight are awaited (never
+  is not retried, or with a clock skew error its own retry did not fix, stops the batch: no other chunk is sent, the chunks in flight are awaited (never
   aborted, so their outcome is known), and the result reports what is left with the error
   (`BatchWriteResult::error`). A batch of one chunk,
   and every batch of the in-memory backend (which applies one request at a time anyway), sends its
   chunks from the calling task.
 - **The in-memory backend** keeps tables behind a lock; each operation (including a whole
-  transaction) is applied atomically.
+  transaction) is applied atomically: it reads ranges of keys (a partition, a scan segment,
+  the rest of a PartiQL page) and keeps table and index sizes as items change, so describing a table, a
+  page of a PartiQL `SELECT` and item collection metrics cost the same whatever the table's size.
 - **Python**: no threads. Each `Client` has a per-event-loop connect lock (`LoopLocal`), so it
   can be used from several loops (tests) in one process. Async hooks run as tasks; `close()`
   drains them.

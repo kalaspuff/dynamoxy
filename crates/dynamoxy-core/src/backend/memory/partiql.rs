@@ -22,7 +22,9 @@
 //! key value, then by sort key, each in the direction of its first `ORDER BY` key (ascending by
 //! default), and pages continue in that order.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::ops::Bound;
 
 use super::items::{Failure, Prepared, apply, prepare_delete, prepare_put, prepare_update};
 use super::table::{CapacityMeter, Index, KeyInfo, PageRead, StoredKey, Table, read_units};
@@ -1098,6 +1100,53 @@ fn returned(prepared_old: Option<Item>, prepared_new: Option<Item>, returning: R
 /// entry in the index (the index key, then the table key).
 type Position = (StoredKey, Option<StoredKey>);
 
+/// The keys of each partition, first and last.
+fn table_spans(partitions: Vec<StoredKey>) -> Vec<(StoredKey, StoredKey)> {
+    partitions
+        .into_iter()
+        .map(|partition| {
+            let end = partition.partition_end();
+            (partition, end)
+        })
+        .collect()
+}
+
+/// The index entries of each partition, first and last.
+fn index_spans(partitions: Vec<StoredKey>) -> Vec<((StoredKey, StoredKey), (StoredKey, StoredKey))> {
+    partitions
+        .into_iter()
+        .map(|partition| {
+            let end = (partition.partition_end(), StoredKey::max());
+            ((partition, StoredKey::min()), end)
+        })
+        .collect()
+}
+
+/// The key ranges a `SELECT` reads, in key order: each span (inclusive bounds, in key order and
+/// apart), or every key when there are none, and only the keys after `after`.
+fn read_ranges<K: Ord + Clone>(spans: Option<Vec<(K, K)>>, after: Option<&K>) -> Vec<(Bound<K>, Bound<K>)> {
+    let spans = match spans {
+        Some(spans) => {
+            spans.into_iter().map(|(lower, upper)| (Bound::Included(lower), Bound::Included(upper))).collect()
+        }
+        None => vec![(Bound::Unbounded, Bound::Unbounded)],
+    };
+    spans
+        .into_iter()
+        .filter_map(|(lower, upper)| {
+            let Some(after) = after else { return Some((lower, upper)) };
+            if matches!(&upper, Bound::Included(upper) if after >= upper) {
+                return None;
+            }
+            let lower = match lower {
+                Bound::Included(lower) if *after < lower => Bound::Included(lower),
+                _ => Bound::Excluded(after.clone()),
+            };
+            Some((lower, upper))
+        })
+        .collect()
+}
+
 /// The position of the key a `NextToken` names (`None` when it is not a key of this read).
 fn start_position(table: &Table, index: Option<&Index>, start: &Item) -> Option<Position> {
     let table_key = table.key.exact_key(&table.key.key_of(start)).ok()?;
@@ -1247,68 +1296,101 @@ fn select(
     }
     // A WHERE clause that names the partition key values is one query per value (no scan): only
     // their items are read, evaluated (`Limit`) and charged.
-    let partitions: Option<Vec<StoredKey>> = condition
-        .as_ref()
-        .and_then(|condition| partition_values(condition, &key.partition.name))
-        .map(|values| values.into_iter().map(|value| StoredKey::new(value, None)).collect());
-    let queried = |stored: &StoredKey| {
-        partitions.as_ref().is_none_or(|partitions| {
-            partitions.iter().any(|partition| stored.hash == partition.hash && stored.partition == partition.partition)
-        })
-    };
-    // Each candidate with its position in iteration order: its key in the table, or its entry in the index.
-    let mut candidates: Vec<(Position, &Item)> = match index {
-        None => table
-            .items
-            .iter()
-            .filter(|(stored, _)| queried(stored))
-            .map(|(stored, item)| ((stored.clone(), None), item))
-            .collect(),
-        Some(index) => index
-            .entries
-            .iter()
-            .filter(|(stored, _)| queried(stored))
-            .filter_map(|(stored, table_key)| {
-                table.items.get(table_key).map(|item| ((stored.clone(), Some(table_key.clone())), item))
-            })
-            .collect(),
-    };
-    // ORDER BY sorts by the key values (partitions are in hash order otherwise), ties in iteration order.
-    let ordering = |left: (&Position, &Item), right: (&Position, &Item)| match directions {
-        Some((partition_descending, sort_descending)) => {
-            let directed =
-                |ordering: std::cmp::Ordering, descending: bool| if descending { ordering.reverse() } else { ordering };
-            directed(key_order(left.1, right.1, &key.partition.name), partition_descending)
-                .then_with(|| match &key.sort {
-                    Some(sort) => directed(key_order(left.1, right.1, &sort.name), sort_descending),
-                    None => std::cmp::Ordering::Equal,
-                })
-                .then_with(|| left.0.cmp(right.0))
-        }
-        None => left.0.cmp(right.0),
-    };
-    if directions.is_some() {
-        candidates.sort_by(|left, right| ordering((&left.0, left.1), (&right.0, right.1)));
-    }
+    let partitions: Option<Vec<StoredKey>> =
+        condition.as_ref().and_then(|condition| partition_values(condition, &key.partition.name)).map(|values| {
+            let mut partitions: Vec<StoredKey> = values.into_iter().map(|value| StoredKey::new(value, None)).collect();
+            partitions.sort();
+            partitions.dedup();
+            partitions
+        });
     // A page continues after the key of the last item the previous page evaluated, wherever that
     // key is now: deleted or inserted items do not shift the rows of later pages.
-    if let Some(token) = next_token {
-        let start = decode_next_token(token).ok_or_else(|| invalid("Invalid NextToken"))?;
-        let position = start_position(table, index, &start).ok_or_else(|| invalid("Invalid NextToken"))?;
-        candidates.retain(|(candidate, item)| ordering((candidate, item), (&position, &start)).is_gt());
-    }
+    let start = match next_token {
+        Some(token) => {
+            let start = decode_next_token(token).ok_or_else(|| invalid("Invalid NextToken"))?;
+            let position = start_position(table, index, &start).ok_or_else(|| invalid("Invalid NextToken"))?;
+            Some((position, start))
+        }
+        None => None,
+    };
+    // The rows in the order the read evaluates them. Without ORDER BY, the key order (partitions
+    // by hash): each queried partition's range from the token's position on, read lazily, so a
+    // page reads only the rows it evaluates.
+    let rows: Box<dyn Iterator<Item = &Item> + '_> = match directions {
+        None => match index {
+            None => {
+                let spans = partitions.map(table_spans);
+                let after = start.map(|((position, _), _)| position);
+                let ranges = read_ranges(spans, after.as_ref());
+                Box::new(ranges.into_iter().flat_map(|range| table.items.range(range)).map(|(_, item)| item))
+            }
+            Some(index) => {
+                let spans = partitions.map(index_spans);
+                let after = start
+                    .map(|((position, table_position), _)| (position, table_position.unwrap_or_else(StoredKey::min)));
+                let ranges = read_ranges(spans, after.as_ref());
+                Box::new(
+                    ranges
+                        .into_iter()
+                        .flat_map(|range| index.entries.range(range))
+                        .filter_map(|(_, table_key)| table.items.get(table_key)),
+                )
+            }
+        },
+        Some((partition_descending, sort_descending)) => {
+            // ORDER BY sorts by the key values, ties in key order: every row of the queried
+            // partitions is read and sorted, and the page starts after the token's row.
+            let ordering = |left: (&Position, &Item), right: (&Position, &Item)| {
+                let directed = |ordering: std::cmp::Ordering, descending: bool| {
+                    if descending { ordering.reverse() } else { ordering }
+                };
+                directed(key_order(left.1, right.1, &key.partition.name), partition_descending)
+                    .then_with(|| match &key.sort {
+                        Some(sort) => directed(key_order(left.1, right.1, &sort.name), sort_descending),
+                        None => std::cmp::Ordering::Equal,
+                    })
+                    .then_with(|| left.0.cmp(right.0))
+            };
+            let mut candidates: Vec<(Position, &Item)> = match index {
+                None => {
+                    let spans = partitions.map(table_spans);
+                    read_ranges(spans, None)
+                        .into_iter()
+                        .flat_map(|range| table.items.range(range))
+                        .map(|(stored, item)| ((stored.clone(), None), item))
+                        .collect()
+                }
+                Some(index) => {
+                    let spans = partitions.map(index_spans);
+                    read_ranges(spans, None)
+                        .into_iter()
+                        .flat_map(|range| index.entries.range(range))
+                        .filter_map(|(stored, table_key)| {
+                            table.items.get(table_key).map(|item| ((stored.clone(), Some(table_key.clone())), item))
+                        })
+                        .collect()
+                }
+            };
+            candidates.sort_by(|left, right| ordering((&left.0, left.1), (&right.0, right.1)));
+            if let Some((position, start)) = &start {
+                candidates.retain(|(candidate, item)| ordering((candidate, item), (position, start)).is_gt());
+            }
+            Box::new(candidates.into_iter().map(|(_, item)| item))
+        }
+    };
     // Like a query, a local index fetches each item from the table when the projection names an
     // attribute the index does not hold. The WHERE clause still reads the index entries.
     let fetch = index.zip(projection.as_ref()).is_some_and(|(index, paths)| index.fetches(paths, &table.key));
     let mut output = ExecuteStatementOutput::default();
     let mut read = PageRead::new(consistent);
-    let mut evaluated = 0usize;
-    for (_, item) in &candidates {
+    let mut last = None;
+    let mut rows = rows.peekable();
+    for (row, item) in rows.by_ref().enumerate() {
         let visible = match index {
-            Some(index) => index.project(item, &table.key),
-            None => (*item).clone(),
+            Some(index) => index.projected(item, &table.key),
+            None => Cow::Borrowed(item),
         };
-        evaluated += 1;
+        last = Some(item);
         read.entry(&visible);
         if fetch {
             read.fetch(item);
@@ -1316,15 +1398,16 @@ fn select(
         if condition.as_ref().is_none_or(|condition| evaluate(condition, &visible)) {
             output.items.push(match projection {
                 Some(paths) => project(if fetch { item } else { &visible }, paths),
-                None => visible,
+                None => visible.into_owned(),
             });
         }
-        if limit.is_some_and(|limit| evaluated >= limit as usize) || read.is_full() {
+        if limit.is_some_and(|limit| row + 1 >= limit as usize) || read.is_full() {
             break;
         }
     }
-    if evaluated < candidates.len() {
-        let (_, last) = candidates[evaluated - 1];
+    if let Some(last) = last
+        && rows.peek().is_some()
+    {
         let mut last_key = table.key.key_of(last);
         if let Some(index) = index {
             last_key.extend(index.key.key_of(last));
