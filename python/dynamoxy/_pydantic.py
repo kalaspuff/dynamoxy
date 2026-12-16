@@ -2,7 +2,7 @@
 
 ::
 
-    from typing import Annotated
+    from typing import Annotated, ClassVar
 
     import dynamoxy
 
@@ -13,7 +13,7 @@
         name: str
         age: int | None = None
 
-        by_email = dynamoxy.GlobalIndex(partition_key="email")
+        by_email: ClassVar[dynamoxy.GlobalIndex] = dynamoxy.GlobalIndex(partition_key="email")
 
 Pydantic validates the data; dynamoxy adds the table mapping. Field options are ``Annotated``
 markers: :class:`dynamoxy.PartitionKey`, :class:`dynamoxy.SortKey`, :class:`dynamoxy.Unique`,
@@ -29,9 +29,9 @@ from __future__ import annotations
 
 import copy
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, dataclass_transform, overload, override
+from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload, override
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, PydanticUndefinedAnnotation
+from pydantic import AliasChoices, BaseModel, ConfigDict, PydanticUndefinedAnnotation
 from pydantic import ValidationError as PydanticValidationError
 from pydantic._internal._model_construction import ModelMetaclass
 from pydantic_core import PydanticUndefined, SchemaValidator
@@ -221,10 +221,6 @@ def _without_inputs(error: PydanticValidationError) -> ValueError:
 _BUILDING: ContextVar[bool] = ContextVar("dynamoxy_pydantic_building", default=False)
 
 
-# Type checkers apply a metaclass's ``dataclass_transform`` only to classes built by that very
-# metaclass, not by a subclass of it: without repeating pydantic's, pyright and mypy would type the
-# constructor (and ``create()``) of every ``PydanticModel`` as ``(**data: Any)``.
-@dataclass_transform(kw_only_default=True, field_specifiers=(Field, PrivateAttr))
 class _ModelMetaclass(ModelMetaclass):
     """Pydantic's metaclass, with the field paths of base classes hidden while it builds a class.
 
@@ -243,6 +239,16 @@ class _ModelMetaclass(ModelMetaclass):
             return super().__new__(mcs, *args, **kwargs)
         finally:
             _BUILDING.reset(token)
+
+
+if TYPE_CHECKING:
+    # Type checkers see pydantic's own metaclass: they apply its ``dataclass_transform`` (which
+    # they apply only to classes of that very metaclass, not of a subclass), and pydantic's mypy
+    # plugin, which replaces that transform for classes of that metaclass alone, reads
+    # ``PydanticModel`` classes as the pydantic models they are (inherited fields included).
+    _Metaclass = ModelMetaclass
+else:
+    _Metaclass = _ModelMetaclass
 
 
 class _PydanticFieldPath[T](FieldPath[T]):
@@ -464,13 +470,17 @@ def build_plain_schema(model: type[BaseModel]) -> ModelSchema:
     return _build(model, ModelOptions(abstract=True))
 
 
-class PydanticModel(BaseModel, _Persistence, metaclass=_ModelMetaclass):
+class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
     """A pydantic model stored in DynamoDB. Class keywords are the same as :class:`dynamoxy.Model`'s.
 
-    Indexes are class attributes (``by_email = dynamoxy.GlobalIndex(partition_key="email")``).
+    Indexes are class attributes, annotated ``ClassVar`` as pydantic expects of class attributes
+    that are not fields (``by_email: ClassVar[dynamoxy.GlobalIndex] = dynamoxy.GlobalIndex(...)``;
+    pydantic's mypy plugin refuses them unannotated).
     Instances compare like any pydantic model: an instance read from DynamoDB equals a new one
     with the same values. Like native models, ``Model.create(client, ...)``,
-    ``Model.get(client, ...)`` and ``Model.query(client, ...)`` create and read items, and
+    ``Model.get(client, ...)``, ``Model.get_or_raise(client, ...)``, ``Model.exists(client, ...)``,
+    ``Model.batch_get(client, keys)``, ``Model.query(client, ...)`` and ``Model.scan(client)``
+    create and read items, and
     instances that a repository read or wrote can persist themselves: ``save()``,
     ``delete()``, ``update(...)``, ``add(...)``, ``increment(...)``, ``decrement(...)`` and
     ``refresh()`` (paths as ``dynamoxy.attr(Model.field)`` for static typing). The client is

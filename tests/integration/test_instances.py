@@ -284,6 +284,50 @@ async def test_models_read_items_by_key_and_by_partition(client: dynamoxy.Client
     assert client.model(User) is client.model(User), "one repository per model and client"
 
 
+async def test_models_read_by_key_with_get_or_raise_exists_and_batch_get(client: dynamoxy.Client) -> None:
+    await client.create_tables(Order, User, Account)
+    placed_at = datetime(2026, 10, 30, tzinfo=UTC)
+    orders = [
+        await Order.create(client, customer_id="c1", order_id=f"o{n}", placed_at=placed_at, total=Decimal(n))
+        for n in range(3)
+    ]
+    found = await Order.get_or_raise(client, customer_id="c1", order_id="o1", consistent=True)
+    assert_type(found, Order)
+    assert found == orders[1]
+    assert found.is_loaded
+    with pytest.raises(dynamoxy.ItemNotFoundError):
+        await Order.get_or_raise(client, customer_id="c1", order_id="o9")
+    assert await Order.exists(client, customer_id="c1", order_id="o2") is True
+    assert await Order.exists(client, customer_id="c1", order_id="o9", consistent=True) is False
+    batch = await Order.batch_get(
+        client,
+        [
+            ("CUSTOMER#c1", "ORDER#o2"),
+            Order.key(customer_id="c1", order_id="o9"),
+            Order.key(customer_id="c1", order_id="o0"),
+        ],
+    )
+    assert_type(batch, list[Order])
+    assert batch == [orders[2], orders[0]], "missing keys are skipped and the order follows the keys"
+    assert all(order.is_loaded for order in batch)
+    assert await Order.batch_get(client, [], consistent=True) == []
+
+    await User.create(client, user_id="u1", email="ada@example.com", name="Ada")
+    assert not await User.exists(client, "_unique#email#ada@example.com"), "a guard item is no user"
+
+    account = await Account.create(client, account_id="a1", owner="Ada", handle="ada")
+    assert await Account.get_or_raise(client, "a1") == account
+    assert await Account.exists(client, "a1")
+    assert await Account.batch_get(client, ["a1", "a2"], consistent=True) == [account]
+    with dynamoxy.use(client):
+        assert await Account.get_or_raise("a1") == account
+        assert await Account.exists("a1", consistent=True)
+        assert not await Order.exists(customer_id="c1", order_id="o9")
+        assert await Account.batch_get(["a2", "a1"]) == [account]
+        with pytest.raises(dynamoxy.ItemNotFoundError):
+            await Account.get_or_raise("a2", consistent=True)
+
+
 async def test_reads_from_the_model_refuse_bad_arguments_before_any_io(client: dynamoxy.Client) -> None:
     class Base(dynamoxy.Model, abstract=True):
         pk: Attr[str] = partition_key()
@@ -304,6 +348,18 @@ async def test_reads_from_the_model_refuse_bad_arguments_before_any_io(client: d
             await Base.get(client, "b1")
         with pytest.raises(TypeError, match="Base is not stored in a table"):
             Base.query(client, pk="b1")
+        with pytest.raises(ValueError, match=r"User: the key needs user_id=\.\.\."):
+            await User.get_or_raise(client)
+        with pytest.raises(ValueError, match=r"User: the key needs user_id=\.\.\."):
+            await User.exists(client)
+        with pytest.raises(
+            TypeError, match=r"User\.batch_get\(\) takes the keys after the client: `await User\.batch_get"
+        ):
+            await User.batch_get(client)  # type: ignore[call-overload]
+        with pytest.raises(TypeError, match=r"User\.batch_get\(\) takes a dynamoxy\.Client first, got str"):
+            await User.batch_get("u1", ["u1"])  # type: ignore[call-overload]
+        with pytest.raises(TypeError, match="Base is not stored in a table"):
+            await Base.batch_get(client, ["b1"])
     assert usage.calls == 0
 
 

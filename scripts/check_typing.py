@@ -11,6 +11,10 @@ ignore`` disabled, and its errors must fall on exactly the marked lines. ty neve
 ignore[code]`` with codes of other checkers (only a bare ``# type: ignore``, which this script turns
 off too), so its diagnostics must fall on exactly the marked lines as well.
 
+mypy runs twice: as it is, and with pydantic's mypy plugin (``tests/typecheck/mypy-pydantic.ini``,
+with the plugin's strict settings ``init_typed`` and ``init_forbid_extra``), which replaces the
+``dataclass_transform`` of pydantic models by its own reading of them.
+
 The Python blocks of the documentation (``scripts/doc_examples.py`` turns each document into a
 module in ``build/doc_examples``) must type-check without any error; errors there name the
 document line too.
@@ -45,6 +49,9 @@ IGNORE = re.compile(r"#\s*type:\s*ignore\b")
 TY_ACCEPTS = re.compile(r"#\s*ty accepts:\s*https://\S+")
 #: ty checks the examples too; pyrefly checks them in ``pyrefly check`` (the whole project).
 EXAMPLES = ROOT / "examples"
+#: mypy's configuration with pydantic's plugin (``plugins = ["pydantic.mypy"]``), which many
+#: pydantic code bases enable: the suite, the examples and the docs must hold with it too.
+MYPY_PYDANTIC = SUITE / "mypy-pydantic.ini"
 #: The modules made of the documentation's Python blocks (written by ``main()``).
 DOCS = doc_examples.GENERATED
 LINES: dict[str, tuple[str, list[int]]] = {}
@@ -193,6 +200,22 @@ def main() -> int:
                 sys.executable,
                 "-m",
                 "mypy",
+                "--python-version",
+                PYTHON_VERSION,
+                "--warn-unused-ignores",
+                "--strict-equality",
+                "--no-incremental",
+                *targets,
+            ],
+        ),
+        run(
+            "mypy with pydantic's plugin",
+            [
+                sys.executable,
+                "-m",
+                "mypy",
+                "--config-file",
+                str(MYPY_PYDANTIC.relative_to(ROOT)),
                 "--python-version",
                 PYTHON_VERSION,
                 "--warn-unused-ignores",

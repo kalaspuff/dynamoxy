@@ -70,18 +70,24 @@ order = await Order.get(client, customer_id="c1", order_id="o1", consistent=True
 recent = await Order.query(client, customer_id="c1").descending().limit(10).all()
 ada = await User.query(client, index=User.by_email, email="ada@example.com").first()
 busy = await User.scan(client).filter(User.visits > 100).all()  # reads the whole table
+ada = await User.get_or_raise(client, "u1")                   # ItemNotFoundError when missing
+known = await User.exists(client, "u1")
+many = await User.batch_get(client, ["u1", "u2"])             # missing keys are skipped
 ```
 
 `User.get(client, ...)` is `client.model(User).get(...)`, `User.query(client, ...)` is
 `client.model(User).query(...)` and `User.scan(client)` is `client.model(User).scan()`: the
 same arguments, the same results, and instances bound to `client.model(User)`, so their
 `save()`, `update()` and `delete()` work. Type checkers know the results: `User | None`,
-`Query[User]` and `Scan[User]`. Everything else on this page (`get_or_raise`, `batch_get`,
-`count`, ...) is a method of the repository, `users = client.model(User)`,
-or of your own repository subclass. `client.model(User)` returns the same repository every time,
+`Query[User]` and `Scan[User]`. `User.get_or_raise(client, ...)`, `User.exists(client, ...)` and
+`User.batch_get(client, keys)` are the repository's methods of those names in the same way
+(`User`, `bool` and `list[User]`). Everything else on this page (`count`, projections, parallel
+scans, ...) is a method of the repository, `users = client.model(User)`, of its queries and
+scans, or of your own repository subclass. `client.model(User)` returns the same repository every time,
 so calling it where you need it costs a dictionary lookup.
 
-The client is optional: `User.get("u1")`, `User.query(customer_id="c1")` and `User.scan()` use
+The client is optional: `User.get("u1")`, `User.get_or_raise("u1")`, `User.exists("u1")`,
+`User.batch_get(["u1"])`, `User.query(customer_id="c1")` and `User.scan()` use
 the client of the current `dynamoxy.use(client)` block, else the one
 `dynamoxy.set_default_client(client)` set, with the same results and types
 ([getting started](getting-started.md#without-passing-the-client)). A first positional argument
