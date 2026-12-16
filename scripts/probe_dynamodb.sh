@@ -769,6 +769,15 @@ BODY=1 probe tx-reasons-validation-condition "TransactWriteItems Update SET gk =
 BODY=1 probe tx-index-key-empty-condition-put "TransactWriteItems Update SET gk = '' with a failing condition, then a Put that succeeds" transact-write-items \
     --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"w\"}}, \"UpdateExpression\": \"SET gk = :v\", \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":v\": {\"S\": \"\"}, \":w\": {\"S\": \"\"}}}}, {\"Put\": {\"TableName\": \"$T\", \"Item\": {\"pk\": {\"S\": \"u\"}}}}]"
 
+log "## size() of a number (MiniStack: a size; DynamoDB Local: no value, so the comparison is false)"
+probe setup "an item with a number" put-item --table-name "$T" --item '{"pk": {"S": "n"}, "n": {"N": "5"}}' >/dev/null
+BODY=1 probe size-number "a condition size(n) >= :zero, n a number" put-item --table-name "$T" --item '{"pk": {"S": "n"}, "n": {"N": "5"}}' \
+    --condition-expression "size(n) >= :zero" --expression-attribute-values '{":zero": {"N": "0"}}'
+BODY=1 probe size-number-filter "a scan filter size(n) >= :zero" scan --table-name "$T" \
+    --filter-expression "size(n) >= :zero" --expression-attribute-values '{":zero": {"N": "0"}}'
+BODY=1 probe tx-index-key-empty-condition-fails "TransactWriteItems Put whose condition fails, then Update SET gk = '' with a failing condition" transact-write-items \
+    --transact-items "[{\"Put\": {\"TableName\": \"$T\", \"Item\": {\"pk\": {\"S\": \"u\"}}, \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":w\": {\"S\": \"\"}}}}, {\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"w\"}}, \"UpdateExpression\": \"SET gk = :v\", \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":v\": {\"S\": \"\"}, \":w\": {\"S\": \"\"}}}}]"
+
 log "## Two problems in one transaction: which is reported (MiniStack: the size; the in-memory backend: the first item)"
 python3 - "$T" "$TMP/two-problems.json" <<'PY'
 import json, sys

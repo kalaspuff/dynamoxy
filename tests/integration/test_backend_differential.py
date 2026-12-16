@@ -1454,6 +1454,9 @@ def index_key_checked_before_condition(quirk: Quirk) -> bool:
             for name, value in assigned_values(action.get("update_expression") or "")
         )
         if not (action["kind"] == "update" and action.get("condition_expression") and invalid):
+            # Beside a whole refusal, another action whose own condition fails.
+            if whole and mine == "ConditionalCheckFailed":
+                continue
             return False
         if mine != "ConditionalCheckFailed" or other not in (None, "ValidationError"):
             return False
@@ -1939,6 +1942,33 @@ EXAMPLES_FOUND = [
                     "expression_attribute_values": {":v0": "", ":v1": ""},
                 },
                 {"kind": "put", "table": MAIN, "item": {"pk": "p0", "sk": 1}},
+            ],
+        )
+    ],
+    # The same beside a put whose own condition fails (from review).
+    [
+        fixed(
+            "TransactWriteItems",
+            None,
+            [(MAIN, {"pk": "p0", "sk": 1}), (MAIN, {"pk": "p0", "sk": 0})],
+            transact_items=[
+                {
+                    "kind": "put",
+                    "table": MAIN,
+                    "item": {"pk": "p0", "sk": 1},
+                    "condition_expression": "#n0 = :v0",
+                    "expression_attribute_names": {"#n0": "a"},
+                    "expression_attribute_values": {":v0": ""},
+                },
+                {
+                    "kind": "update",
+                    "table": MAIN,
+                    "key": {"pk": "p0", "sk": 0},
+                    "update_expression": "SET #n0 = :v0",
+                    "condition_expression": "#n1 = :v1",
+                    "expression_attribute_names": {"#n0": "gk", "#n1": "a"},
+                    "expression_attribute_values": {":v0": "", ":v1": ""},
+                },
             ],
         )
     ],

@@ -241,7 +241,7 @@ MiniStack 1.6.2 differs from DynamoDB in these cases, which the test leaves out 
 | `REMOVE q.x` of an item that does not exist | refused: invalid document path (DynamoDB Local) | accepted (refused for an item that exists) |
 | a transaction's update of an index key to `""` or a value of another type, whose condition fails | cancelled with `ConditionalCheckFailed`: the condition comes first (DynamoDB Local, round 6 log) | refused for the value, as a whole (`""`) or as a `ValidationError` reason |
 | a transaction with an action that fails validation (`SET gk = :number`) and another whose condition fails | reasons `[ValidationError, ConditionalCheckFailed]` (DynamoDB Local, round 6 log) | `[ValidationError, None]` |
-| `size(n)` of a number in a condition or filter (`size(n) >= :zero`) | no value: the comparison is false (Developer Guide; DynamoDB Local) | a size: true |
+| `size(n)` of a number in a condition or filter (`size(n) >= :zero`) | no value: the comparison is false (Developer Guide; DynamoDB Local, round 6 log) | a size: true |
 | arithmetic beyond 38 significant digits (also with a key attribute of an item the update creates: `1E+125 + sk`) | refused (Developer Guide, Number) | stored |
 | `contains(b, :v)` of a binary value in a binary attribute that holds it (`b'\x01'` in `b'\x01\x02'`, or `b''`) | true (API reference, Condition expressions; DynamoDB Local) | false |
 | `TransactGetItems` whose projection matches nothing of an item | an empty item (DynamoDB Local; `GetItem` and `BatchGetItem` on every backend) | no item |
