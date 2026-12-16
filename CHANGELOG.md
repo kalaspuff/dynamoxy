@@ -203,6 +203,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   take any of its models' conditions; annotate conditions passed around `dynamoxy.Condition[User]`
   (a bare `dynamoxy.Condition` stays any model's). Nothing changes at runtime ([ADR
   0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
+- **typing:** `== None` and `!= None` are conditions of every model field, not only of fields that
+  can be `None` (they ask whether the item has the attribute, as at runtime; a `filter()` refused
+  them), and `testing.ClientOptions` is a closed `TypedDict` (PEP 728), so ty refuses a misspelled
+  option of `testing.memory_client()` too ([ADR
+  0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 - [**breaking**] **typing:** a `default_factory=` of `field()` or `ttl()` that takes the other
   fields' values gets them typed `dict[str, object]` (mypy, pyrefly and ty left the lambda's
   parameter untyped, and its result passed as `Any`): narrow a value with `cast()`

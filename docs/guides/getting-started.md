@@ -51,8 +51,7 @@ scores 100%), so applications can check in strict mode (pyright's `strict`, `myp
 without an `Any` of dynamoxy's reaching their code. CI checks all of this on every change with a
 typing suite (`tests/typecheck` in the repository), the examples and these guides' examples, in
 strict mode. Compare enum fields with members (`Order.status == OrderStatus.PAID`): a plain string
-works at runtime, but checkers refuse it. ty 1.4 misses one mistake: a misspelled option of
-`testing.memory_client()` ([ty#5322](https://github.com/astral-sh/ty/issues/5322)). One
+works at runtime, but checkers refuse it. One
 difference to know when you suppress an error: ty ignores
 `# type: ignore[code]` comments that carry other checkers' codes (such as mypy's `arg-type`), and
 only honours a bare `# type: ignore`, `# type: ignore[ty:<rule>]` or its own

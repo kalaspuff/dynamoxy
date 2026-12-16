@@ -375,3 +375,9 @@ def test_paths_conditions_and_actions_take_their_model_at_runtime() -> None:
     assert typing.get_args(UpdateAction[User]) == (User,)
     assert isinstance(User.visits > 1, Condition)
     assert describe((User.visits > 1) & (User.visits < 9)) == "(visits > :v0) AND (visits < :v1)"
+
+
+def test_none_asks_for_the_attribute_of_any_field() -> None:
+    # Also of a field that cannot be None: items another writer stored without the attribute.
+    assert describe(User.visits == None).startswith("(attribute_not_exists(visits))")  # noqa: E711
+    assert describe(User.visits != None).startswith("(attribute_exists(visits))")  # noqa: E711

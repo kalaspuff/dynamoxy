@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import typing
 import warnings
 from datetime import UTC, datetime, timedelta
 from typing import Any, assert_type
@@ -46,6 +47,12 @@ def test_memory_client_options_are_the_clients() -> None:
         name: getattr(value, "__forward_arg__", value) for name, value in testing.ClientOptions.__annotations__.items()
     }
     assert options == expected
+    # Closed (PEP 728) for type checkers; at runtime the same TypedDict on every Python version.
+    assert typing.is_typeddict(testing.ClientOptions)
+    assert testing.ClientOptions.__optional_keys__ == frozenset(expected)
+    assert testing.ClientOptions.__module__ == "dynamoxy.testing"
+    assert testing.ClientOptions.__doc__ is not None
+    assert "closed" in testing.ClientOptions.__doc__
 
 
 @pytest.mark.parametrize(

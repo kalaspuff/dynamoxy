@@ -6,11 +6,12 @@ import asyncio
 import functools
 import inspect
 import sys
+import typing
 import warnings
 import weakref
 from datetime import timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Self, overload
+from typing import TYPE_CHECKING, Any, Self, cast, overload
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -223,3 +224,26 @@ def stored_identity(value: Any) -> Any:
     if isinstance(value, (bytearray, memoryview)):
         return bytes(value)
     return value
+
+
+class _ClosedTypedDictMeta(type):
+    """Builds a TypedDict from a class statement that also passes PEP 728's ``closed=``."""
+
+    def __new__(
+        cls, name: str, bases: tuple[type, ...], namespace: dict[str, Any], *, total: bool = True, closed: bool = False
+    ) -> Any:
+        del bases, closed  # closed: for type checkers, which read typing_extensions.TypedDict
+        make = cast("Callable[..., Any]", typing.TypedDict)  # its functional form, with the statement's values
+        result = make(name, namespace.get("__annotations__", {}), total=total)
+        result.__doc__ = namespace.get("__doc__")
+        result.__module__ = namespace["__module__"]
+        result.__qualname__ = namespace.get("__qualname__", name)
+        return result
+
+
+#: ``class X(TypedDict, closed=True)`` at runtime: typing.TypedDict takes ``closed=`` (PEP 728) only
+#: from Python 3.15; before, this stand-in builds the same TypedDict without it. Type checkers read
+#: ``typing_extensions.TypedDict`` instead (``if TYPE_CHECKING:``), and refuse unknown keys.
+ClosedTypedDict: Any = (
+    typing.TypedDict if sys.version_info >= (3, 15) else type.__new__(_ClosedTypedDictMeta, "TypedDict", (), {})
+)
