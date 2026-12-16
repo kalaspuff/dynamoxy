@@ -99,6 +99,9 @@ jobs:
           python-version: ${{ matrix.python }}
           enable-cache: true
       - run: uv sync
+      - name: Install git-cliff once (the changelog template test runs it)
+        run: for _ in 1 2 3; do uvx git-cliff@2.14.2 --version && exit 0; sleep 5; done; exit 1
+        shell: bash
       - name: Tests (unit, integration on the in-memory backend and MiniStack, e2e)
         run: uv run pytest -n auto --dist worksteal --durations=15 --cov=dynamoxy --cov-report=term --cov-report=xml
       - name: The runtime tests and the integration suite (in-memory backend and MiniStack) under uvloop
@@ -130,6 +133,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync
+      - name: Install git-cliff once (the changelog template test runs it)
+        run: for _ in 1 2 3; do uvx git-cliff@2.14.2 --version && exit 0; sleep 5; done; exit 1
+        shell: bash
       - name: Tests without the emulator
         run: uv run pytest -n auto --dist worksteal --durations=15 -m "not e2e"
 

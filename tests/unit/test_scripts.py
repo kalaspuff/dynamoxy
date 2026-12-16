@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
@@ -242,13 +243,23 @@ def test_changelog_template_lists_each_pull_request_once(tmp_path: Path) -> None
     ]
     path = tmp_path / "context.json"
     path.write_text(json.dumps(context))
+    git_cliff = ["uvx", load("release").GIT_CLIFF]
+    # uvx downloads git-cliff on first use: a network or cache hiccup (parallel workers installing the
+    # same tool) skips the test, as CI installs it beforehand; only git-cliff's own failure fails it.
+    for attempt in range(3):
+        probe = subprocess.run([*git_cliff, "--version"], capture_output=True, text=True)
+        if probe.returncode == 0:
+            break
+        time.sleep(2 * (attempt + 1))
+    else:
+        pytest.skip(f"uvx could not run git-cliff (exit {probe.returncode}): {probe.stderr.strip()}")
     result = subprocess.run(
-        ["uvx", load("release").GIT_CLIFF, "--config", "cliff.toml", "--from-context", str(path), "--strip", "all"],
+        [*git_cliff, "--config", "cliff.toml", "--from-context", str(path), "--strip", "all"],
         cwd=SCRIPTS.parent,
-        check=True,
         capture_output=True,
         text=True,
     )
+    assert result.returncode == 0, f"git-cliff exited with {result.returncode}: {result.stderr}"
     assert result.stdout.strip().partition("\n")[2].strip() == (
         "### Features\n\n- Add the other thing (#7)\n- Pushed directly\n\n### Bug fixes\n\n- Fix the thing (#5)"
     )
