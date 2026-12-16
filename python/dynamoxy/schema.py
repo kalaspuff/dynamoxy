@@ -1147,6 +1147,14 @@ class ModelSchema:
     def _plan(self, fields: list[FieldSpec]) -> None:
         """Precomputes what every validation, encoding and decoding does (fields never change)."""
         self._key_specs: tuple[FieldSpec, ...] = tuple(self.key_fields())
+        # Datetimes stored as epoch seconds or milliseconds (TTL attributes): writes round them down
+        # on the instance too, which pydantic models do not do on construction.
+        self._epoch_fields: tuple[tuple[str, DateTimeCodec], ...] = tuple(
+            (spec.name, codec)
+            for spec in self.fields.values()
+            for codec in [spec.codec.inner if isinstance(spec.codec, OptionalCodec) else spec.codec]
+            if isinstance(codec, DateTimeCodec) and codec.format in ("epoch", "epoch_ms")
+        )
         self._key_attributes: tuple[str, ...] = tuple(spec.attribute for spec in self._key_specs)
         self._key_attribute_set: frozenset[str] = frozenset(self._key_attributes)
         # Key fields built by a template, whose stored values given by callers must fit it.

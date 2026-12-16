@@ -408,7 +408,8 @@ class DateTimeCodec(Codec[datetime]):
     ``2026-10-13T08:48:47.966937+00:00`` and ``"iso_z"`` the RFC 3339 form with a ``Z`` suffix,
     ``2026-10-13T08:48:47.966937Z``. Naive datetimes are rejected (use ``datetime.now(UTC)``).
     Epoch seconds is the format DynamoDB's Time to Live needs. Epoch values are exact: the
-    whole seconds or milliseconds since 1970 before the datetime (rounded down).
+    whole seconds or milliseconds since 1970 before the datetime (rounded down). Validation
+    rounds the value down the same way, so an instance holds what a read of it returns.
 
     Text is read in either ISO style whatever the format: ``Z`` or an offset, with or without
     fractional seconds, so items written by other services or before a format change decode.
@@ -432,6 +433,11 @@ class DateTimeCodec(Codec[datetime]):
             raise _type_error("datetime", value)
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("naive datetimes are ambiguous; use timezone-aware values such as datetime.now(UTC)")
+        # Epoch formats store whole seconds or milliseconds: the value holds what a read returns.
+        if self.format == "epoch" and value.microsecond:
+            return value.replace(microsecond=0)
+        if self.format == "epoch_ms" and value.microsecond % 1_000:
+            return value.replace(microsecond=value.microsecond - value.microsecond % 1_000)
         return value
 
     @override
