@@ -1164,13 +1164,13 @@ async def test_consistent_reads_of_global_indexes_fail_before_any_io(client: dyn
     events = client.model(Event)
     refused = r"^Event index 'by_kind' is a global secondary index, which does not support consistent reads: remove"
     with dynamoxy.collect() as usage:
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             events.query(index=Event.by_kind, kind="k", consistent=True)
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             events.query(index=Event.by_kind, kind="k").consistent()
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             events.scan(index="by_kind", consistent=True)
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             await events.count(index=Event.by_kind, kind="k", consistent=True)
         events.query(index=Event.by_kind, kind="k").consistent(False)
     assert usage.calls == 0
@@ -1901,7 +1901,7 @@ async def test_index_reads_never_make_up_values(client: dynamoxy.Client, backend
     # DynamoDB refuses a query filter on what a local index does not hold too, although it reads
     # the items from the table; a filter on what it holds goes through.
     by_kind = events.query(index="by_kind_local", stream="x")
-    with pytest.raises(ValueError, match="'by_kind_local' does not hold 'expires_at'"):
+    with pytest.raises(dynamoxy.ValidationError, match="'by_kind_local' does not hold 'expires_at'"):
         by_kind.filter(Event.expires_at.exists())
     assert len(await by_kind.filter(Event.payload["a"] == 1).all()) == 1
     # A scan of a local index reads the items from the table (Select=ALL_ATTRIBUTES), and its
