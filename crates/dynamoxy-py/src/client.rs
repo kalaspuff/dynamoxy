@@ -1738,10 +1738,7 @@ impl PyCoreClient {
     /// `TagResource`.
     fn tag_resource<'py>(&self, py: Python<'py>, resource_arn: String, tags: PyStrMap) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
-        future_into_py(
-            py,
-            async move { finish(client.tag_resource(&resource_arn, tags.0).await, |py, ()| Ok(py.None())) },
-        )
+        self.run(py, async move { finish(client.tag_resource(&resource_arn, tags.0).await, |py, ()| Ok(py.None())) })
     }
 
     /// `UntagResource`.

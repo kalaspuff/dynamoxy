@@ -46,6 +46,26 @@ async def test_calls_after_the_deadline_are_not_sent(
         assert await events.get(stream="s", seq=1, consistent=True) is not None
 
 
+async def test_every_call_of_a_table_ends_by_the_deadline(
+    client: dynamoxy.Client, events: dynamoxy.Repository[Event]
+) -> None:
+    table = events.table
+    arn = (await table.describe()).arn
+    assert arn is not None
+    with dynamoxy.deadline(0):
+        # TagResource and UntagResource themselves (table.tag() describes the table first).
+        for call in (
+            client.call("tag_resource", "TagResource", resource_arn=arn, tags={"team": "a"}),
+            client.call("untag_resource", "UntagResource", resource_arn=arn, tag_keys=["team"]),
+            table.describe(),
+            table.time_to_live(),
+        ):
+            with pytest.raises(dynamoxy.TransportError, match="deadline"):
+                await call
+    await table.tag({"team": "a"})
+    assert await table.tags() == {"team": "a"}
+
+
 async def test_nested_deadlines_keep_the_earliest() -> None:
     with dynamoxy.deadline(0), dynamoxy.deadline(60) as inner:
         assert inner.expired, "the outer deadline passed already"
