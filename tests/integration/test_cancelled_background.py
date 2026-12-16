@@ -204,3 +204,13 @@ def test_a_client_entered_again_in_a_new_event_loop_gets_a_pump_there(ended: str
     with warnings.catch_warnings():
         warnings.simplefilter("error", ResourceWarning)
         asyncio.run(again())
+
+
+def test_a_client_left_entered_by_an_ended_event_loop_is_collected_with_a_warning() -> None:
+    client = testing.memory_client(tables=(Event,))
+    asyncio.run(client.__aenter__())  # cancels the pump: its frame must not keep the client
+    ref = weakref.ref(client)
+    with pytest.warns(ResourceWarning, match="collected without close"):
+        del client
+        gc.collect()
+    assert ref() is None

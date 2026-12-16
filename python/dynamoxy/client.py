@@ -1323,6 +1323,8 @@ async def _pump(client: weakref.ref[Client], core: CoreClient) -> None:
         current = client()
         if current is not None:
             current._dispatch_buffered(core)
+        # The cancelled task keeps this frame in its traceback, and weakref.finalize keeps the task.
+        del current
         raise
 
 
