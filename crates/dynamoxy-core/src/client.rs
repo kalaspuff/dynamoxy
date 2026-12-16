@@ -1255,14 +1255,24 @@ impl Client {
 
     /// `BatchGetItem` (one request; see [`Self::batch_get`] for any number of keys).
     pub async fn batch_get_item(&self, input: BatchGetItemInput) -> Call<BatchGetItemOutput> {
-        self.send_batch_get(&input).await
+        self.send_batch_get(&input, None).await
     }
 
     /// `BatchGetItem`, keeping the input (a managed batch resends it when the request fails).
-    async fn send_batch_get(&self, input: &BatchGetItemInput) -> Call<BatchGetItemOutput> {
+    ///
+    /// `resend`: the tokens a resend of the request took, kept once it is sent (it has a slot),
+    /// given back if the call ends before.
+    async fn send_batch_get(
+        &self,
+        input: &BatchGetItemInput,
+        mut resend: Option<crate::retry::Refund<'_>>,
+    ) -> Call<BatchGetItemOutput> {
         let table = input.request_items.keys().next().cloned();
         let backend = Arc::clone(&self.inner.backend);
         self.run(Operation::BatchGetItem, table.as_deref(), Safety::resendable(), || {
+            if let Some(resend) = resend.take() {
+                resend.keep();
+            }
             let backend = Arc::clone(&backend);
             let input = input.clone();
             async move { backend.batch_get_item(input).await }
@@ -1272,14 +1282,24 @@ impl Client {
 
     /// `BatchWriteItem` (one request; see [`Self::batch_write`] for any number of writes).
     pub async fn batch_write_item(&self, input: BatchWriteItemInput) -> Call<BatchWriteItemOutput> {
-        self.send_batch_write(&input).await
+        self.send_batch_write(&input, None).await
     }
 
     /// `BatchWriteItem`, keeping the input (a managed batch resends it when the request fails).
-    async fn send_batch_write(&self, input: &BatchWriteItemInput) -> Call<BatchWriteItemOutput> {
+    ///
+    /// `resend`: the tokens a resend of the request took, kept once it is sent (it has a slot),
+    /// given back if the call ends before.
+    async fn send_batch_write(
+        &self,
+        input: &BatchWriteItemInput,
+        mut resend: Option<crate::retry::Refund<'_>>,
+    ) -> Call<BatchWriteItemOutput> {
         let table = input.request_items.keys().next().cloned();
         let backend = Arc::clone(&self.inner.backend);
         self.run(Operation::BatchWriteItem, table.as_deref(), Safety::resendable(), || {
+            if let Some(resend) = resend.take() {
+                resend.keep();
+            }
             let backend = Arc::clone(&backend);
             let input = input.clone();
             async move { backend.batch_write_item(input).await }
@@ -2096,12 +2116,7 @@ impl Client {
             }
             let input =
                 BatchWriteItemInput { request_items, return_consumed_capacity, return_item_collection_metrics: false };
-            let call = self.send_batch_write(&input).await;
-            if call.stats.attempts > 0
-                && let Some(resend) = unsent.take()
-            {
-                resend.keep();
-            }
+            let call = self.send_batch_write(&input, unsent.take()).await;
             add_stats(&mut stats, &call.stats);
             match call.result {
                 Ok(output) => {
@@ -2254,12 +2269,7 @@ impl Client {
         let mut skew_resent = false;
         loop {
             let input = BatchGetItemInput { request_items: std::mem::take(&mut chunk), return_consumed_capacity };
-            let call = self.send_batch_get(&input).await;
-            if call.stats.attempts > 0
-                && let Some(resend) = unsent.take()
-            {
-                resend.keep();
-            }
+            let call = self.send_batch_get(&input, unsent.take()).await;
             add_stats(&mut stats, &call.stats);
             let mut returned = None;
             match call.result {

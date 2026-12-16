@@ -2075,3 +2075,24 @@ async fn a_batch_resend_that_never_gets_a_slot_gives_its_tokens_back() {
     assert_eq!((batch.stats.requests, batch.stats.attempts), (3, 2), "one request got no slot");
     assert_eq!(client.retry_budget().unwrap().available(), 100, "the resend that got no slot kept no token");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_cancelled_while_its_resend_is_in_flight_keeps_the_tokens() {
+    let client = client_with_table(ClientConfig {
+        timeout: 10.0,
+        ..retry(RetryConfig {
+            max_attempts: 1,
+            budget: Some(100),
+            throttle_base_delay: 0.01,
+            throttle_max_delay: 0.01,
+            ..config().retry
+        })
+    })
+    .await;
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(throttle("BatchWriteItem", 1)).unwrap();
+    backend.inject_fault(latency("BatchWriteItem", 5, 1)).unwrap();
+    let batch = client.batch_write(puts("items", "k", 10), ReturnConsumedCapacity::None);
+    assert!(tokio::time::timeout(Duration::from_millis(500), batch).await.is_err());
+    assert_eq!(client.retry_budget().unwrap().available(), 100 - THROTTLING_RETRY_COST, "the resend was sent");
+}
