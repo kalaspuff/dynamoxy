@@ -1722,6 +1722,7 @@ async fn faults_inject_errors_unprocessed_batches_and_latency() {
             times: Some(1),
             after: 0,
         })
+        .unwrap()
         .unwrap();
     let error = backend
         .put_item(PutItemInput {
@@ -1742,6 +1743,7 @@ async fn faults_inject_errors_unprocessed_batches_and_latency() {
             times: Some(1),
             after: 0,
         })
+        .unwrap()
         .unwrap();
     let input = BatchWriteItemInput {
         request_items: BTreeMap::from([(
@@ -1761,6 +1763,7 @@ async fn faults_inject_errors_unprocessed_batches_and_latency() {
             times: Some(1),
             after: 0,
         })
+        .unwrap()
         .unwrap();
     let started = tokio::time::Instant::now();
     backend.describe_table("items").await.unwrap();
@@ -1776,10 +1779,10 @@ async fn fault_handles_count_calls_and_faults_are_checked() {
         FaultKind::Error { code: "ProvisionedThroughputExceededException".into(), message: "slow down".into() };
     // A misspelt operation and a count of 0 are refused, and nothing is stored.
     let misspelt = Fault { operation: Some("GetItems".into()), ..Fault::new(throttling.clone()) };
-    let error = backend.inject_fault(misspelt).unwrap_err();
+    let error = backend.inject_fault(misspelt).unwrap().unwrap_err();
     assert!(error.to_string().contains("unknown operation \"GetItems\""), "{error}");
     let never = Fault { times: Some(0), ..Fault::new(throttling.clone()) };
-    assert!(backend.inject_fault(never).unwrap_err().to_string().contains("at least 1"));
+    assert!(backend.inject_fault(never).unwrap().unwrap_err().to_string().contains("at least 1"));
     assert!(backend.pending_faults().is_empty());
 
     // `after` lets matching calls through, then `times` calls fail; other operations are not counted.
@@ -3312,6 +3315,7 @@ async fn clear_empties_the_tables_and_keeps_their_definitions() {
     backend.create_backup("items", "before").await.unwrap();
     backend
         .inject_fault(Fault { operation: None, table: None, kind: FaultKind::Unprocessed, times: Some(5), after: 0 })
+        .unwrap()
         .unwrap();
     backend.clear();
     let description = backend.describe_table("items").await.unwrap();
