@@ -2035,7 +2035,8 @@ impl Client {
     }
 
     /// Whether a managed batch sends a chunk again in its next round after its request failed
-    /// with `error`: a retryable error, but no timeout or lost connection with `retry_timeouts`
+    /// with `error`: a retryable error that does not end the batch (not clock skew, see
+    /// [`ends_batch`]), but no timeout or lost connection with `retry_timeouts`
     /// off (nothing is sent again after one; the chunk is reported with the error, and the other
     /// chunks go on).
     fn resends_chunk(&self, error: &Error) -> bool {
