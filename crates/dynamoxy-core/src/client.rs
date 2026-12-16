@@ -1840,10 +1840,29 @@ impl Client {
         timeout: Duration,
     ) -> Result<Option<TableDescription>> {
         let deadline = Instant::now() + timeout.min(crate::config::MAX_DURATION);
+        let timed_out = || {
+            let state = if exists { "become ACTIVE" } else { "be deleted" };
+            Error::Transport {
+                operation: "DescribeTable",
+                message: format!("table {table_name} did not {state} within {} seconds", timeout.as_secs_f64()),
+                retryable: true,
+                sent: true,
+            }
+        };
         let mut round = 0;
         loop {
             round += 1;
-            match self.describe_table(table_name).await.result {
+            // A describe that answers slowly (or retries) ends at the deadline too; a zero
+            // timeout checks once, so its one describe runs to its end.
+            let described = if timeout.is_zero() {
+                self.describe_table(table_name).await
+            } else {
+                match tokio::time::timeout_at(deadline, self.describe_table(table_name)).await {
+                    Ok(described) => described,
+                    Err(_) => return Err(timed_out()),
+                }
+            };
+            match described.result {
                 Ok(description) if exists => {
                     let indexes_ready = description
                         .global_secondary_indexes
@@ -1862,13 +1881,7 @@ impl Client {
                 Err(error) => return Err(error),
             }
             if Instant::now() >= deadline {
-                let state = if exists { "become ACTIVE" } else { "be deleted" };
-                return Err(Error::Transport {
-                    operation: "DescribeTable",
-                    message: format!("table {table_name} did not {state} within {} seconds", timeout.as_secs_f64()),
-                    retryable: true,
-                    sent: true,
-                });
+                return Err(timed_out());
             }
             if self.inner.memory.is_some() && round < 3 {
                 // The in-memory backend activates a table on the next poll (backend::memory::admin):

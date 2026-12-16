@@ -247,3 +247,47 @@ def test_server_attributes_come_from_the_endpoint() -> None:
         "server.address": "localhost",
         "server.port": 4566,
     }
+
+
+_PROXY_SCRIPT = """
+import asyncio
+from opentelemetry import metrics
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+import dynamoxy
+from dynamoxy import testing
+from tests.models import Event
+
+async def main():
+    proxy = metrics.get_meter_provider()
+    store = testing.MemoryStore()
+    first = testing.memory_client(store=store, tables=(Event,))
+    for _ in range(200):
+        await dynamoxy.Client(store=store).close()
+    print("proxy meters", len(proxy._meters))
+    reader = InMemoryMetricReader()
+    metrics.set_meter_provider(MeterProvider(metric_readers=[reader]))
+    await first.model(Event).put(Event(stream="s", seq=1, kind="k"))
+    data = reader.get_metrics_data()
+    names = sorted({m.name for r in data.resource_metrics for s in r.scope_metrics for m in s.metrics})
+    print("recorded", names)
+
+asyncio.run(main())
+"""
+
+
+def test_clients_keep_nothing_in_the_proxy_meter_provider_until_an_sdk_is_set() -> None:
+    # OpenTelemetry's global proxy keeps every meter made through it for good (it replays them
+    # when an SDK is set): a client made per request or per test must not add one. A subprocess,
+    # since the global provider can be set once per process.
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, "-c", _PROXY_SCRIPT], capture_output=True, text=True, check=True, cwd=root, timeout=120
+    )
+    lines = result.stdout.splitlines()
+    assert lines[0] == "proxy meters 0", result.stdout
+    assert "db.client.operation.duration" in lines[1], "metrics are recorded once an SDK is set"
