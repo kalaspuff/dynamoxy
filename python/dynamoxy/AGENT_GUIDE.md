@@ -547,10 +547,10 @@ when read), for aggregations that need the model's properties. They can be `upda
 `delete()`d and `refresh()`ed, by the key as read; `create()`, `put()`, `save()`, upserts, batch
 and transaction writes, `copy()` and `copy.replace()` of them raise `ValueError`, since they would
 store defaults for what was not read. A query filter
-on an attribute an index does not hold (global or local), a scan filter of such a global index
-(or of a local one that counts, hydrates or projects only what it holds), and a `.project(...)`
-of one from a global index without `.hydrate()`, raise `ValueError`: DynamoDB refuses them (or
-they would never match).
+on an attribute an index does not hold (global or local) and a `.project(...)` of one from a
+global index without `.hydrate()` raise `ValidationError`, as DynamoDB refuses them; a scan filter
+of such a global index (or of a local one that counts, hydrates or projects only what it holds)
+raises `ValueError`, since it would never match.
 
 Reads are eventually consistent by default. `consistent=True` on `query`, `scan` and `count` (as
 on `get`) reflects every write that succeeded before the read, at twice the read cost: use it to

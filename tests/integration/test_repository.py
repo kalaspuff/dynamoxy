@@ -1901,7 +1901,7 @@ async def test_index_reads_never_make_up_values(client: dynamoxy.Client, backend
     # DynamoDB refuses a query filter on what a local index does not hold too, although it reads
     # the items from the table; a filter on what it holds goes through.
     by_kind = events.query(index="by_kind_local", stream="x")
-    with pytest.raises(ValueError, match="'by_kind_local' does not hold 'expires_at'"):
+    with pytest.raises(dynamoxy.ValidationError, match="'by_kind_local' does not hold 'expires_at'"):
         by_kind.filter(Event.expires_at.exists())
     assert len(await by_kind.filter(Event.payload["a"] == 1).all()) == 1
     # A scan of a local index reads the items from the table (Select=ALL_ATTRIBUTES), and its

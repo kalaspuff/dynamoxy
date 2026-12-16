@@ -281,9 +281,9 @@ async def test_indexes_that_hold_some_attributes(client: dynamoxy.Client, backen
     ]
     with pytest.raises(ValueError, match=r"add \.hydrate\(\)"):
         await open_payments.all()
-    with pytest.raises(ValueError, match="does not hold 'amount'"):
+    with pytest.raises(dynamoxy.ValidationError, match="does not hold 'amount'"):
         open_payments.filter(Payment.amount > 1)
-    with pytest.raises(ValueError, match=r"does not hold 'amount'.*add \.hydrate\(\)"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"does not hold 'amount'.*add \.hydrate\(\)"):
         await open_payments.project("sk", "amount").all()
     assert [row["amount"] for row in await open_payments.project("amount").hydrate().all()] == [5]
     assert [row["amount"] for row in await open_payments.hydrate().project("amount").all()] == [5]

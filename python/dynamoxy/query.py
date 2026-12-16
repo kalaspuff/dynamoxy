@@ -642,12 +642,15 @@ class _Reader[T]:
         if missing:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
             names = ", ".join(repr(name) for name in missing)
-            raise ValueError(
-                f"{owner} {self._index!r} does not hold {names} (see its projection), and DynamoDB filters the "
+            problem = (
+                f"{self._index!r} does not hold {names} (see its projection), and DynamoDB filters the "
                 "index entries before anything else: it refuses this filter in a query, and in a scan it would never "
                 "match. Query the table, add the attribute to the index with Projection.include(...), or check the "
                 "items after .hydrate() in Python"
             )
+            if self._operation == "Query":  # DynamoDB's ValidationException, before the request (ADR 0041)
+                raise validation_error(f"{owner} {problem}", [FieldError(missing[0], problem)])
+            raise ValueError(f"{owner} {problem}")
 
     def _check_projection(self) -> None:
         projected = self._projected
@@ -658,11 +661,12 @@ class _Reader[T]:
         if missing:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
             names = ", ".join(repr(name) for name in missing)
-            raise ValueError(
-                f"{owner} {self._index!r} does not hold {names} (see its projection), and DynamoDB refuses a "
+            problem = (
+                f"{self._index!r} does not hold {names} (see its projection), and DynamoDB refuses a "
                 "projection of a global index that names them: add .hydrate() to read them from the full items, "
                 "project what the index holds, or add the attribute to the index with Projection.include(...)"
             )
+            raise validation_error(f"{owner} {problem}", [FieldError(missing[0], problem)])
 
     def _check_scan_filter(self, params: dict[str, Any]) -> None:
         """Refuses a scan filter of a local index that would never match.

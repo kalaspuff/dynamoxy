@@ -14,18 +14,21 @@ classes for the same kind of input:
   `ValueError`;
 * a key template given a `None` value raised `ValidationError`, one given a value its codec
   stores as no attribute (`""`, an empty set) `ValueError`;
-* `consistent=True` on a global secondary index raised `ValueError`, while the same request
-  through `client.table()` gets DynamoDB's `ValidationError`;
+* `consistent=True` on a global secondary index, a query filter on an attribute an index does not
+  hold, and a projection of a global index naming one raised `ValueError`, while DynamoDB refuses
+  the same requests with `ValidationException` (docs/parity, ADR 0021);
 * a key holding a number DynamoDB cannot store raised `ValueError` where dynamoxy compares keys
   before the request (one operation per item in a transaction, a batch writer, a cursor given as
   a dict), and `ValidationError` everywhere else.
 
 ## Decision
 
-All four raise `ValidationError` (with a `FieldError` where a field is known). `ValueError`
+All of these raise `ValidationError` (with a `FieldError` where a field is known). `ValueError`
 stays for mistakes in the call that DynamoDB has no answer to: missing or unexpected key
-arguments, an unknown index, a projection or filter of an attribute an index does not hold
-(DynamoDB returns nothing for such attributes rather than refusing them).
+arguments, an unknown index, a scan filter on an attribute an index does not hold (DynamoDB
+accepts it, and it never matches), and a model read of a partial global index without
+`.hydrate()` or `.project(...)` (dynamoxy's own rule, so that no instance shows defaults for
+values it did not read).
 
 ## Consequences
 

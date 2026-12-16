@@ -349,11 +349,11 @@ Entries of an index with a `KEYS_ONLY` or `INCLUDE` projection hold only some at
   from the table, at the cost of a read of each item besides the index entries (a 1 MB page
   holds fewer items too).
 - `.project(...)` of a *global* index that names an attribute the index does not hold raises
-  `ValueError`, since DynamoDB refuses it, unless the query adds `.hydrate()`: then the index is
+  `ValidationError`, since DynamoDB refuses it, unless the query adds `.hydrate()`: then the index is
   read for the keys and the attributes come from the full items.
-- A filter on an attribute an index does not hold raises `ValueError` in a query, global or local
-  (DynamoDB refuses it, also when the query reads the items from the table), and in a scan of a
-  global index (it filters the entries and would never match). A scan of a local index that
+- A filter on an attribute an index does not hold raises `ValidationError` in a query, global or
+  local (DynamoDB refuses it, also when the query reads the items from the table), and
+  `ValueError` in a scan of a global index (it filters the entries and would never match). A scan of a local index that
   returns the items it reads from the table filters them; one that counts, hydrates or projects
   only what the index holds filters the entries, and raises `ValueError` too. Otherwise filter the
   hydrated items in Python, or project the attribute into the index.
