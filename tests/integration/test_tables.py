@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from datetime import UTC, datetime
 from typing import Any
@@ -240,6 +241,30 @@ async def test_tables_created_by_another_writer_meanwhile_are_existing_tables(
         assert await client.ensure_tables(Event) == []
     description = await client.table("events").describe()
     assert description.status == "ACTIVE"
+
+
+async def test_create_tables_with_exist_ok_enables_the_ttl_a_cancelled_one_left_off(
+    client: dynamoxy.Client,
+) -> None:
+    # Cancelled after CreateTable answered, before Time to Live was enabled (#343).
+    async def cancel_after_create(request: dynamoxy.Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        if request.operation == "CreateTable":
+            remove()
+            asyncio.current_task().cancel()  # type: ignore[union-attr]
+            await asyncio.sleep(0)
+        return response
+
+    remove = client.use(cancel_after_create)
+    with pytest.raises(asyncio.CancelledError):
+        await client.create_tables(Event)
+    table = client.table("events")
+    await table.wait_until_active()
+    assert not (await table.time_to_live()).enabled
+    assert await client.create_tables(Event, exist_ok=True) == []
+    ttl = await table.time_to_live()
+    assert (ttl.enabled, ttl.attribute) == (True, "expires_at")
+    assert await client.create_tables(Event, exist_ok=True) == [], "a no-op once enabled"
 
 
 async def test_indexes_can_be_added_and_removed(client: dynamoxy.Client) -> None:

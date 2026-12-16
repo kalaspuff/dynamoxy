@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from dynamoxy.collection import Collection
     from dynamoxy.repository import Repository
     from dynamoxy.schema import HookPoint
-    from dynamoxy.table import Billing, Table
+    from dynamoxy.table import Billing, Table, TableDefinition
     from dynamoxy.transactions import Get, Transaction
 
 __all__ = ["Client", "ClientScope", "Credentials", "RetryPolicy", "current_client", "set_default_client", "use"]
@@ -1084,7 +1084,9 @@ class Client:
             wait: Wait until each table is active. Tables with a TTL attribute are waited for
                 anyway, since DynamoDB enables Time to Live on active tables only.
             exist_ok: Skip tables that exist instead of raising ``ResourceInUseError``, also tables
-                that another writer creates at the same time (waited for with ``wait``).
+                that another writer creates at the same time (waited for with ``wait``). A
+                skipped table without Time to Live gets the models' TTL attribute (what a
+                ``create_tables()`` cut after ``CreateTable`` left off); nothing else is checked.
             stream: Enable a DynamoDB stream with this view type (``"NEW_AND_OLD_IMAGES"``, ...).
             deletion_protection: Turn on deletion protection.
             tags: Tags for every table.
@@ -1098,6 +1100,7 @@ class Client:
         for definition in definitions_for(models):
             table = self.table(definition.name)
             if exist_ok and await table.exists():
+                await _enable_missing_ttl(table, definition, wait=wait)
                 continue
             try:
                 await table.create_from(
@@ -1114,6 +1117,7 @@ class Client:
                 # Another writer (a replica starting at the same time) created it since exists().
                 if wait:
                     await table.wait_until_active()
+                await _enable_missing_ttl(table, definition, wait=wait)
                 continue
             created.append(table.physical_name)
         return created
@@ -1266,6 +1270,25 @@ class Client:
 # current context, else the process-wide default. The process-wide default is the one piece of
 # global mutable state dynamoxy keeps on purpose (ADR 0029): one module-level reference, which
 # assignments replace atomically, also on free-threaded Python.
+
+
+async def _enable_missing_ttl(table: Table, definition: TableDefinition, *, wait: bool) -> None:
+    """Enables the Time to Live ``definition`` declares on an existing table that has none.
+
+    For ``create_tables(exist_ok=True)``: a ``create_tables()`` cut after ``CreateTable`` (cancelled,
+    or its process ended) leaves the table without it. A table with Time to Live on, also on
+    another attribute, is left as it is (``ensure_tables()`` reports that); a table still being
+    created is waited for only with ``wait``, since DynamoDB describes no Time to Live before.
+    """
+    if definition.ttl_attribute is None:
+        return
+    if (await table.describe()).status == "CREATING":
+        if not wait:
+            return
+        await table.wait_until_active()
+    if not (await table.time_to_live()).enabled:
+        await table.enable_time_to_live(definition.ttl_attribute)
+
 
 _SCOPED: ContextVar[Client | None] = ContextVar("dynamoxy_client", default=None)
 _default: Client | None = None

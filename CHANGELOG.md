@@ -287,6 +287,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   the update: the instance (or the item returned for a key) takes the update evaluated on the
   item the plan read.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
+- `create_tables(..., exist_ok=True)` never enabled the Time to Live that a `create_tables()`
+  cancelled (or ended with its process) after `CreateTable` left off: it enables the models' TTL
+  attribute on a skipped table that has none (#343).
 - Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
   five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
   client, closed or not): instruments are created once an SDK is set.
