@@ -10,7 +10,10 @@
 # PartiQL errors for items that exist, PartiQL pages, Time to Live of a table created again, item
 # collection metrics and binary values. ROUND 4 asks what MiniStack 1.6 began to refuse:
 # DeleteTable while a table or an index is being created, a second UpdateTimeToLive within the
-# hour, and the window of point-in-time restores (about 10 minutes, waiting for an index).
+# hour, and the window of point-in-time restores (about 10 minutes, waiting for an index). ROUND 5
+# asks what a parallel scan does with an ExclusiveStartKey another segment returned (issue #328):
+# DynamoDB's documentation says a Scan "must specify the same segment whose previous Scan returned"
+# it, not whether it refuses another (dynamoxy refuses such cursors before the request).
 #
 # It creates a few tables named dynamoxy-probe-<random>-*, writes to them, and deletes them at the
 # end (also when interrupted). It costs cents: on-demand tables (round 1 also has one provisioned
@@ -37,9 +40,9 @@ fi
 P="dynamoxy-probe-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
 ROUND="${1:-1}"
 case "$ROUND" in
-1 | 2 | 3 | 4) ;;
+1 | 2 | 3 | 4 | 5) ;;
 *)
-    echo "Unknown round $ROUND: give 1, 2, 3 or 4." >&2
+    echo "Unknown round $ROUND: give 1, 2, 3, 4 or 5." >&2
     exit 2
     ;;
 esac
@@ -667,6 +670,29 @@ probe pitr-now "RestoreTableToPointInTime at the current time (after the latest 
 TABLES+=("$P-pitr-now")
 wait_active "$P-pitr-latest" 1800
 probe pitr-latest-items "Scan of the table restored to the latest restorable time" scan --table-name "$P-pitr-latest"
+}
+
+round5() {
+create "$P-seg" --billing-mode PAY_PER_REQUEST --attribute-definitions AttributeName=pk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH
+wait_active "$P-seg"
+python3 - "$TMP" "$P-seg" <<'EOF'
+import json, sys
+tmp, table = sys.argv[1], sys.argv[2]
+for chunk in range(4):
+    requests = [{"PutRequest": {"Item": {"pk": {"S": f"item-{n:03d}"}}}} for n in range(chunk * 25, chunk * 25 + 25)]
+    with open(f"{tmp}/seg{chunk}.json", "w") as f:
+        json.dump({table: requests}, f)
+EOF
+for chunk in 0 1 2 3; do probe setup "25 items" batch-write-item --request-items "file://$TMP/seg$chunk.json" >/dev/null; done
+log "## A parallel scan's ExclusiveStartKey given to another segment"
+probe seg-first "Scan segment 0 of 2, Limit=3: its LastEvaluatedKey" scan --table-name "$P-seg" --segment 0 --total-segments 2 --limit 3
+START=$(ddb scan --table-name "$P-seg" --segment 0 --total-segments 2 --limit 3 | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["LastEvaluatedKey"]))')
+log "start key: $START"
+probe seg-same "Scan segment 0 of 2 from that key (its own segment)" scan --table-name "$P-seg" --segment 0 --total-segments 2 --limit 3 --exclusive-start-key "$START"
+BODY=1 probe seg-other "Scan segment 1 of 2 from that key (another segment)" scan --table-name "$P-seg" --segment 1 --total-segments 2 --limit 3 --exclusive-start-key "$START"
+BODY=1 probe seg-other-total "Scan segment 0 of 4 from that key (another number of segments)" scan --table-name "$P-seg" --segment 0 --total-segments 4 --limit 3 --exclusive-start-key "$START"
+BODY=1 probe seg-other-total-3 "Scan segment 3 of 4 from that key" scan --table-name "$P-seg" --segment 3 --total-segments 4 --limit 3 --exclusive-start-key "$START"
+probe seg-whole "Scan of the whole table (no segment) from that key" scan --table-name "$P-seg" --limit 3 --exclusive-start-key "$START"
 }
 
 "round$ROUND"

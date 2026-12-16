@@ -201,7 +201,7 @@ class Value(Operand):
     __slots__ = ("value",)
 
     def __init__(self, value: Any) -> None:
-        self.value = value
+        self.value: Any = value
 
     def compile(self, builder: ExpressionBuilder) -> str:
         return builder.value(self.value)
@@ -216,7 +216,7 @@ class Size(Operand):
     __slots__ = ("path",)
 
     def __init__(self, path: Path[Any]) -> None:
-        self.path = path
+        self.path: Path[Any] = path
 
     def compile(self, builder: ExpressionBuilder) -> str:
         return f"size({builder.path(self.path)})"
@@ -242,7 +242,9 @@ class Size(Operand):
     def __ge__(self, other: int) -> Condition:
         return self._compare(">=", other)
 
-    __hash__ = object.__hash__
+    @override
+    def __hash__(self) -> int:
+        return object.__hash__(self)
 
     def between(self, low: int, high: int) -> Condition:
         """``size(path) BETWEEN low AND high``."""
@@ -255,9 +257,9 @@ class Arithmetic(Operand):
     __slots__ = ("left", "operator", "right")
 
     def __init__(self, left: Operand, operator: Literal["+", "-"], right: Operand) -> None:
-        self.left = left
+        self.left: Operand = left
         self.operator = operator
-        self.right = right
+        self.right: Operand = right
 
     def compile(self, builder: ExpressionBuilder) -> str:
         return f"{self.left.compile(builder)} {self.operator} {self.right.compile(builder)}"
@@ -269,8 +271,8 @@ class IfNotExists(Operand):
     __slots__ = ("default", "path")
 
     def __init__(self, path: Path[Any], default: Operand) -> None:
-        self.path = path
-        self.default = default
+        self.path: Path[Any] = path
+        self.default: Operand = default
 
     def compile(self, builder: ExpressionBuilder) -> str:
         return f"if_not_exists({builder.path(self.path)}, {self.default.compile(builder)})"
@@ -282,8 +284,8 @@ class ListAppend(Operand):
     __slots__ = ("first", "second")
 
     def __init__(self, first: Operand, second: Operand) -> None:
-        self.first = first
-        self.second = second
+        self.first: Operand = first
+        self.second: Operand = second
 
     def compile(self, builder: ExpressionBuilder) -> str:
         return f"list_append({self.first.compile(builder)}, {self.second.compile(builder)})"
@@ -680,9 +682,9 @@ class Compare(Condition):
     __slots__ = ("left", "operator", "right")
 
     def __init__(self, left: Operand, operator: str, right: Operand) -> None:
-        self.left = left
-        self.operator = operator
-        self.right = right
+        self.left: Operand = left
+        self.operator: str = operator
+        self.right: Operand = right
 
     def compile(self, builder: ExpressionBuilder) -> str:
         return f"{self.left.compile(builder)} {self.operator} {self.right.compile(builder)}"
@@ -694,9 +696,9 @@ class Between(Condition):
     __slots__ = ("high", "low", "operand")
 
     def __init__(self, operand: Operand, low: Operand, high: Operand) -> None:
-        self.operand = operand
-        self.low = low
-        self.high = high
+        self.operand: Operand = operand
+        self.low: Operand = low
+        self.high: Operand = high
 
     def compile(self, builder: ExpressionBuilder) -> str:
         return f"{self.operand.compile(builder)} BETWEEN {self.low.compile(builder)} AND {self.high.compile(builder)}"
@@ -708,8 +710,8 @@ class In(Condition):
     __slots__ = ("candidates", "operand")
 
     def __init__(self, operand: Operand, candidates: Sequence[Operand]) -> None:
-        self.operand = operand
-        self.candidates = tuple(candidates)
+        self.operand: Operand = operand
+        self.candidates: tuple[Operand, ...] = tuple(candidates)
 
     def compile(self, builder: ExpressionBuilder) -> str:
         values = ", ".join(candidate.compile(builder) for candidate in self.candidates)
@@ -722,9 +724,9 @@ class Function(Condition):
     __slots__ = ("argument", "name", "path")
 
     def __init__(self, name: str, path: Path[Any], argument: Operand | None) -> None:
-        self.name = name
-        self.path = path
-        self.argument = argument
+        self.name: str = name
+        self.path: Path[Any] = path
+        self.argument: Operand | None = argument
 
     def compile(self, builder: ExpressionBuilder) -> str:
         if self.argument is None:
@@ -762,7 +764,7 @@ class And(Condition):
         flat: list[Condition] = []
         for part in parts:
             flat.extend(part.parts if isinstance(part, And) else (part,))
-        self.parts = tuple(flat)
+        self.parts: tuple[Condition, ...] = tuple(flat)
 
     def compile(self, builder: ExpressionBuilder) -> str:
         return " AND ".join(_grouped(part.compile(builder)) for part in self.parts)
@@ -777,7 +779,7 @@ class Or(Condition):
         flat: list[Condition] = []
         for part in parts:
             flat.extend(part.parts if isinstance(part, Or) else (part,))
-        self.parts = tuple(flat)
+        self.parts: tuple[Condition, ...] = tuple(flat)
 
     def compile(self, builder: ExpressionBuilder) -> str:
         return " OR ".join(_grouped(part.compile(builder)) for part in self.parts)
@@ -789,7 +791,7 @@ class Not(Condition):
     __slots__ = ("inner",)
 
     def __init__(self, inner: Condition) -> None:
-        self.inner = inner
+        self.inner: Condition = inner
 
     def compile(self, builder: ExpressionBuilder) -> str:
         return f"NOT {_grouped(self.inner.compile(builder))}"
@@ -801,9 +803,9 @@ class RawCondition(Condition):
     __slots__ = ("names", "text", "values")
 
     def __init__(self, text: str, names: Mapping[str, str], values: Mapping[str, Any]) -> None:
-        self.text = text
-        self.names = dict(names)
-        self.values = dict(values)
+        self.text: str = text
+        self.names: dict[str, str] = dict(names)
+        self.values: dict[str, Any] = dict(values)
 
     def compile(self, builder: ExpressionBuilder) -> str:
         # Unparenthesized: `&`, `|` and `~` put their parts in parentheses already, and DynamoDB
@@ -861,8 +863,8 @@ class UpdateAction:
         self, kind: Literal["SET", "REMOVE", "ADD", "DELETE"], path: Path[Any], operand: Operand | None
     ) -> None:
         self.kind = kind
-        self.path = path
-        self.operand = operand
+        self.path: Path[Any] = path
+        self.operand: Operand | None = operand
 
     def compile(self, builder: ExpressionBuilder) -> str:
         """Renders the action (without its section keyword)."""

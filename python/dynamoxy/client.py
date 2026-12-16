@@ -398,25 +398,25 @@ class Client:
         self.endpoint_url = endpoint_url
         self.profile = profile
         self.credentials = credentials
-        self.timeout = seconds(timeout, "timeout")
-        self.connect_timeout = seconds(connect_timeout, "connect_timeout")
+        self.timeout: float = seconds(timeout, "timeout")
+        self.connect_timeout: float = seconds(connect_timeout, "connect_timeout")
         self.max_connections = max_connections
-        self.connection_idle_timeout = seconds(connection_idle_timeout, "connection_idle_timeout")
-        self.retry = retry if retry is not None else RetryPolicy()
+        self.connection_idle_timeout: float = seconds(connection_idle_timeout, "connection_idle_timeout")
+        self.retry: RetryPolicy = retry if retry is not None else RetryPolicy()
         self.table_prefix = table_prefix
-        self.table_names = dict(table_names or {})
+        self.table_names: dict[str, str] = dict(table_names or {})
         self.consumed_capacity = consumed_capacity
         self.batch_concurrency = batch_concurrency
         self.batch_max_rounds = batch_max_rounds
-        self.slow_operation_threshold = seconds(slow_operation_threshold, "slow_operation_threshold")
+        self.slow_operation_threshold: float | None = seconds(slow_operation_threshold, "slow_operation_threshold")
         self.telemetry = telemetry
         self.event_buffer = event_buffer
         self.store = store
         # Derived keys only: the secret itself is not kept (and no repr shows the keys).
         self._cursor_keys = cursor_keys(cursor_secret) if cursor_secret is not None else ()
-        self.events = EventDispatcher(logging)
+        self.events: EventDispatcher = EventDispatcher(logging)
         self.events.on_change(self._update_event_filter)
-        self.hooks = HookRegistry()
+        self.hooks: HookRegistry = HookRegistry()
         self._middleware: list[Middleware] = []
         self._recorder = TelemetryRecorder(telemetry, region=region, endpoint=endpoint_url)
         self._core_client: CoreClient | None = None

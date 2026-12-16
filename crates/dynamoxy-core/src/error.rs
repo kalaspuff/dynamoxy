@@ -297,6 +297,10 @@ pub struct ServiceError {
     pub cancellation_reasons: Vec<CancellationReason>,
     /// For `Throttling`: why DynamoDB throttled the request, when it says.
     pub throttling_reasons: Vec<ThrottlingReason>,
+    /// For `ClockSkew`: DynamoDB refused the request again after the SDK corrected its clock
+    /// from an earlier refusal (the client's one clock skew retry, or a managed batch's resend).
+    /// No retry helps until the host's clock is fixed, so the error is not retryable.
+    pub skew_persists: bool,
 }
 
 /// A service message without the values DynamoDB quotes in it.
@@ -330,6 +334,7 @@ impl ServiceError {
             item: None,
             cancellation_reasons: Vec::new(),
             throttling_reasons: Vec::new(),
+            skew_persists: false,
         }
     }
 
@@ -395,6 +400,9 @@ impl ServiceError {
         }
         if self.kind == ErrorKind::LimitExceeded {
             return is_concurrency_limit_message(&self.message);
+        }
+        if self.kind == ErrorKind::ClockSkew {
+            return !self.skew_persists;
         }
         self.kind.is_retryable()
     }
@@ -467,6 +475,18 @@ impl Error {
             Self::Service(error) => error.kind == ErrorKind::Internal,
             _ => false,
         }
+    }
+
+    /// Marks a clock skew error as refused again after the SDK corrected its clock
+    /// ([`ServiceError::skew_persists`]): it is no longer retryable. Other errors are unchanged.
+    #[must_use]
+    pub fn with_skew_persisting(mut self) -> Self {
+        if let Self::Service(service) = &mut self
+            && service.kind == ErrorKind::ClockSkew
+        {
+            service.skew_persists = true;
+        }
+        self
     }
 
     /// A `ValidationException`-style service error (what DynamoDB returns for invalid requests).
