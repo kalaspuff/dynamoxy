@@ -272,6 +272,15 @@ summary item in the same transaction as the write keeps them consistent and make
   (`Attr[int | str]`), or a `codec=` that converts, until every item is rewritten.
 - Changing a shape: upgrade in `@dynamoxy.after_load`, write back lazily on the next save, and
   backfill with a scan job (`scan().segment(i, n)` per worker, `save()` each item).
+- Items the new model cannot decode (a required field missing, a value its enum lacks): hooks
+  run only after a successful decode, and a model scan raises `ItemDecodeError` at the first such
+  item. Scan the table's dicts (`repository.table.scan().segment(i, n)`), convert each one,
+  bind it with `repository.from_item(converted)` keeping its `version` (so `save()` checks the
+  version; an item without one is saved only while it still has none), call
+  `instance.validate()` (reads check no constraints), and `save(condition=...)` on the old
+  values it was converted from. A `VersionConflictError` or `ConditionalCheckFailedError` means
+  the live application changed the item meanwhile: read it and convert again. Deploy readers of
+  both shapes before the backfill, so old writers don't bring the old shape back.
 - Changing keys or templates: create a new table (or new items), dual-write, backfill, switch
   reads, then remove the old data.
 - Changing a timestamp format (`datetime_format`, `format=`): ISO text in either style is read,

@@ -193,7 +193,7 @@ Automatic fields are set by dynamoxy and are not constructor arguments:
 | `dynamoxy.updated_at()` | `datetime` of every write |
 | `dynamoxy.version()` | `str`, a random token, new on every write; enables optimistic locking |
 
-`dynamoxy.ttl()` declares the Time to Live attribute: a `datetime` (stored as epoch seconds) or
+`dynamoxy.ttl()` declares the Time to Live attribute: a `datetime` (stored as whole epoch seconds: a fraction is dropped, so the item reads back without it) or
 `int` after which DynamoDB deletes the item. The application sets it like any field, and its
 annotation decides whether it can be `None`, which is no expiry (no attribute):
 `expires_at: Attr[datetime | None] = ttl(default=None)` for items that may never expire, or
@@ -205,8 +205,9 @@ count, such as an idempotency record.
 
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
 (equal, but its JSON differs). Where the exponent matters, such as prices in an API, quantize in
-a property or the API's response model; `field(validators=...)` runs on construction and
-assignment, not on reads (a `PydanticModel`'s `AfterValidator` does run on reads).
+a property or the API's response model; `field(validators=...)` and constraints (`min_length`,
+`ge`, ...) run on construction and assignment, not on reads (a `PydanticModel`'s `AfterValidator`
+does run on reads): `instance.validate()` checks a read instance.
 
 Timestamp formats: `"iso"` (default, `2026-10-13T08:48:47.966937+00:00`), `"iso_z"`
 (`2026-10-13T08:48:47.966937Z`, the RFC 3339 style with a `Z` suffix), `"epoch"` and
@@ -656,7 +657,7 @@ await users.update(user, User.visits.set(User.visits + 10), condition=User.visit
 await stats.update(PageStats.key("home"), PageStats.views.add(1), upsert=True)  # creates it when missing
 
 deleted = await users.delete(user)  # returns the deleted item, or None
-await users.delete("u3", condition=User.visits == 0)  # the condition fails for a missing item too
+await users.delete("u3", condition=User.visits == 0)  # missing: ConditionalCheckFailedError, .item None
 ```
 
 Update actions: `set(value or path or arithmetic)`, `set_if_not_exists(value)`, `add(n or set)`,
@@ -1232,8 +1233,13 @@ it). Upgrade old shapes in `@dynamoxy.after_load`, and rewrite items in the back
 and `save()`, which keeps attributes no field declares (section 5); drop a retired attribute with
 `update(item, F("old").remove())`.
 Changing a field's type: items stored with the old type raise `ItemDecodeError`, so rewrite them
-first (`repository.table.scan()` returns dicts), or declare both types (`Attr[int | str]`) until
-every item is rewritten. Changing a key or a key template is a new table.
+first, or declare both types (`Attr[int | str]`) until every item is rewritten. `after_load` runs
+only on items that decode, and a model scan raises at the first one that does not, so a
+backfill of such items scans dicts (`repository.table.scan()`), converts each, binds it with
+`repository.from_item(converted)` (keep the item's `version`: `save()` then checks it; an item
+without one is saved only while it still has none), calls `instance.validate()`, and
+`save(condition=...)`s it on the old values it converted from; a `VersionConflictError` or
+`ConditionalCheckFailedError` means a live writer changed the item: read and convert it again. Changing a key or a key template is a new table.
 Adding `unique=True` to a field with stored items (or renaming the entity type or a unique
 field's stored name): deploy the model, run `verify_unique()`, resolve its `duplicates`, then
 `repair_unique()` until `verify_unique().ok`; until then the stored values are not guarded.

@@ -168,7 +168,7 @@ Ways to consume it:
 | `await query.one()` | exactly one item (`ItemNotFoundError` / `ValueError` otherwise) |
 | `await query.count()` | the number of matching items (`Select=COUNT`, no items transferred) |
 | `await query.exists()` | whether any item matches |
-| `await query.page()` | one `Page` (`items`, `cursor`, `has_more`, `count`, `scanned_count`, ...) |
+| `await query.page()` | one `dynamoxy.Page[M]` (`items`, `cursor`, `has_more`, `count`, `scanned_count`, ...) |
 | `query.pages()` | an async iterator of pages |
 
 Queries are immutable: every builder method returns a new query.
