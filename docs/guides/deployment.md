@@ -122,7 +122,7 @@ Grant the actions you use on the table ARNs and `arn:...:table/<name>/index/*`:
 | Feature | Actions |
 | --- | --- |
 | Reads | `dynamodb:GetItem`, `Query`, `Scan`, `BatchGetItem`, `ConditionCheckItem` |
-| Writes | `dynamodb:PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem` |
+| Writes | `dynamodb:PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`, and `GetItem`: model writes and `client.transaction()` commits read the item to settle an unknown outcome |
 | Transactions and unique attributes | `dynamodb:TransactWriteItems` is not a separate IAM action: grant the item actions above (and `ConditionCheckItem`) |
 | PartiQL | `dynamodb:PartiQLSelect`, `PartiQLInsert`, `PartiQLUpdate`, `PartiQLDelete` |
 | `ensure_tables()` and admin | `dynamodb:DescribeTable`, `CreateTable`, `UpdateTable`, `UpdateTimeToLive`, `DescribeTimeToLive`, `ListTables`, `TagResource` |
