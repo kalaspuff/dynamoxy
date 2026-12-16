@@ -82,10 +82,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Added
 
-- `Client(hook_tasks=1000)` bounds the async event hooks running at once: each event an async
-  hook matched started a task without a limit (26,667 tasks and +134 MB with a slow hook under
-  20,000 concurrent gets). Past it, events are dropped for async hooks, counted in
-  `client.events.dropped_hooks`, with a logged warning (#344).
 - One clock for tests of the in-memory backend: `testing.set_time(client, at)` and
   `testing.advance_time(client, seconds)` set and move the store's clock, which Time to Live
   purges, transaction token lifetimes, point-in-time recovery and creation times read and, while
