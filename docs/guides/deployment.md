@@ -21,7 +21,12 @@
 - AWS Lambda: create the client at module level and reuse it across invocations; dynamoxy
   connects lazily on first use. Connections idle for longer than `connection_idle_timeout`
   (30 s) are closed rather than reused, so the first call after a long-frozen environment opens
-  a new connection instead of failing on one the network dropped.
+  a new connection instead of failing on one the network dropped. A handler that runs
+  `asyncio.run()` per invocation should `await client.wait_for_hooks()` before it returns when
+  the client has async event hooks: the end of `asyncio.run()` cancels hooks still running (an
+  `operation.failed` hook that writes an audit item), and dynamoxy logs a warning for each.
+- Several threads may share one client, each with its own event loop: the first calls of loops
+  that start at once connect it once.
 
 ## Connections and concurrency
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import threading
 import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -421,6 +422,7 @@ class Client:
         self._recorder = TelemetryRecorder(telemetry, region=region, endpoint=endpoint_url)
         self._core_client: CoreClient | None = None
         self._connect_lock = LoopLocal(asyncio.Lock)
+        self._connect_guard = threading.Lock()
         self._key_attribute_cache: dict[tuple[str, str | None], tuple[str, ...]] = {}
         self._models: dict[type[Any], Repository[Any]] = {}
         self._pump_task: asyncio.Task[None] | None = None
@@ -477,7 +479,16 @@ class Client:
                     core = CoreClient.memory(self.to_core(), self.store)
                 else:
                     core = await CoreClient.connect(self.to_core())
-                self._core_client = core
+                # The lock above is one per event loop: loops of other threads may connect at the
+                # same time. The first core client stays; the others are closed unused.
+                with self._connect_guard:
+                    won = self._core_client is None
+                    if won:
+                        self._core_client = core
+                if not won:
+                    core.close()
+                    assert self._core_client is not None
+                    return self._core_client
                 self._update_event_filter()
                 self.events.emit(
                     EventKind.CLIENT_CONNECTED,
@@ -558,6 +569,18 @@ class Client:
         self.events.emit(EventKind.CLIENT_CLOSED, "client closed")
         if cancelled is not None:
             raise cancelled
+        await self.events.drain()
+
+    async def wait_for_hooks(self) -> None:
+        """Waits for the async event hooks still running on this event loop (and those they start).
+
+        Await it where an event loop ends while the client lives on: at the end of each AWS
+        Lambda invocation that runs ``asyncio.run()`` with a module-level client, whose end would
+        cancel the hooks (an ``operation.failed`` hook that writes an audit item). ``close()``
+        waits for them too. Cancelling it does not cancel the hooks.
+        """
+        if self._core_client is not None:
+            self._dispatch_buffered(self._core_client)
         await self.events.drain()
 
     @property
