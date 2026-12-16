@@ -21,7 +21,8 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - **`ValueError` became `ValidationError`** for invalid input: key values a field refuses, a
   `None` key value, keys outside a `SortKeyPrefix` or claimed by another model, template values
   stored as no attribute, invalid cursors, two sort key conditions, query mistakes DynamoDB would
-  refuse, and `consistent=True` on a global index. Catch `dynamoxy.ValidationError` (answer it
+  refuse (`consistent=True` on a global index, a query filter or a global index projection of
+  an attribute the index does not hold). Catch `dynamoxy.ValidationError` (answer it
   with a 400) where you caught `ValueError`; `ValueError` stays for mistakes in the call, such as
   a missing key argument or an unknown index ([ADR 0030](docs/adr/0030-refused-key-values-raise-validation-error.md),
   [0034](docs/adr/0034-query-mistakes-raise-dynamodbs-error-before-the-request.md),
