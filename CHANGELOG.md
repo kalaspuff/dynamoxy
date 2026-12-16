@@ -156,6 +156,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- `scan().segments(n)` started all `n` segments at once (up to 1,000,000 Scan requests in flight,
+  also for `count()`). It reads `concurrency=` segments at once now, 16 by default, each to its
+  end before the next one starts: `scan().segments(1000, concurrency=32)`
+  ([reading data](docs/guides/reading-data.md#scans), #302).
 - A value DynamoDB cannot store (a NaN, a number out of range) in an operation of a transaction,
   a batch read or a PartiQL statement raised `TypeError` ("failed to extract field
   TransactWriteArg.item"), with the `ValidationError` only as its cause, where the same value in a
@@ -211,6 +215,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   or an index being created or deleted, is active, and delete it then, where they raised
   `ResourceInUseError` ("Cannot delete table while indexes are being created, updated, or
   deleted"), also with `wait=False`.
+
+### Performance
+
+- **testing:** The in-memory backend no longer walks the whole table for `DescribeTable` (so
+  `table.exists()`, `ensure_tables()` and every waiter round), PartiQL `SELECT` pages, item
+  collection metrics and parallel scan segments: table and index sizes are kept as items change,
+  a `SELECT` reads only the partitions its `WHERE` clause names and stops when its page is full,
+  and each scan segment is one range of keys. On a table of 100,000 items, `DescribeTable` takes
+  9 µs instead of 145 ms and a `SELECT` page of 10 rows 18 µs instead of 11 ms; answers are
+  unchanged, except which parallel scan segment holds an item (#181).
 
 ## [0.8.1] - 2026-12-05
 

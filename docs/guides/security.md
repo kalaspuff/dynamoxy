@@ -75,7 +75,9 @@ client = dynamoxy.Client(region="eu-west-1", cursor_secret=os.environ["CURSOR_SE
 ```
 
 - **Bound what clients send.** Limit request body sizes in the web framework, cap `limit()` and
-  `page_size()` values taken from query strings, and do not take `segments(n)` from a client. Give
+  `page_size()` values taken from query strings, and do not take `segments(n)` from a client
+  (a parallel scan reads at most `concurrency=`, 16 by default, segments at once, but each of its
+  `n` segments costs a request). Give
   text fields `max_length=` (a `pattern=` is checked after it, with Python's backtracking `re`).
 - **Choose attribute names from an allowlist.** A sort, filter or projection field taken from a
   query string can name any stored attribute (`_wid`, another entity's data), and a filter on it
