@@ -250,7 +250,7 @@ class Reading(Base, table="readings"):
 - A field can still choose for itself: `created_at(format="epoch_ms")`,
   `field(codec=DateTimeCodec("iso"))` or
   `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]` (`DateTimeCodec` is in
-  `dynamoxy.codecs`). TTL attributes are always epoch seconds.
+  `dynamoxy.codecs`). TTL attributes are always whole epoch seconds (a fraction of a second is dropped).
 - A subclass can choose another format
   (`class Legacy(Base, table="legacy", datetime_format="iso")`). It stores the fields it inherits
   in that format, and its class attributes encode values in it too (`Legacy.created_at >= moment`).
