@@ -289,6 +289,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   the update: the instance (or the item returned for a key) takes the update evaluated on the
   item the plan read.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
+- A `create()`, `put()` or `save()` cancelled (or failed) after it was sent left the instance on its
+  old version, so running it again raised `ItemAlreadyExistsError`/`VersionConflictError` for its
+  own write. The instance keeps the write's id, and its next such write settles it by the stored
+  item: an applied `create()` returns as created, and a `save()`/`put()` writes again on the
+  version it stored ([ADR 0044](docs/adr/0044-call-deadlines.md), #337).
 - Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
   five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
   client, closed or not): instruments are created once an SDK is set.

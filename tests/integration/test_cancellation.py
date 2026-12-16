@@ -9,7 +9,7 @@ import pytest
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key, testing
 from tests.integration.test_unique import Current, Legacy
-from tests.models import Event, User
+from tests.models import Event, Player, User
 
 
 class Handle(Model, table="handles"):
@@ -211,3 +211,76 @@ async def test_a_repair_whose_fix_was_cancelled_does_not_report_it(client: dynam
     assert len((await current.verify_unique()).missing) == 1
     assert len((await current.repair_unique()).created) == 1
     assert (await current.verify_unique()).ok
+
+
+@pytest.mark.parametrize("operation", ["PutItem", "TransactWriteItems"])
+async def test_a_save_cancelled_after_it_was_applied_is_settled_by_the_next_save(
+    client: dynamoxy.Client, operation: str
+) -> None:
+    # A versioned model written alone (PutItem) or with guard items (TransactWriteItems): the
+    # instance keeps its old version after the cancellation, and its next save() finds its own
+    # write in the stored item rather than raising VersionConflictError (ADR 0044).
+    await client.create_tables(Player, User)
+    settled: list[dynamoxy.Event] = []
+    client.on("request.outcome_settled", settled.append)
+    if operation == "PutItem":
+        instance: Player | User = await client.model(Player).create(Player(player_id="p1", name="Ada"))
+    else:
+        instance = await client.model(User).create(User(user_id="u1", email="a@example.com", name="Ada"))
+    old = instance.version
+    instance.name = "Bo"
+    if isinstance(instance, User):
+        instance.email = "b@example.com"  # a new unique value: the item and its guards together
+    remove = client.use(cancel_at(operation, after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await instance.save()
+    remove()
+    assert instance.version == old, "the instance does not know that its write was applied"
+    instance.name = "Cy"
+    await instance.save()  # no VersionConflictError on its own write
+    assert [event.fields["operation"] for event in settled] == ["save"]
+    if isinstance(instance, Player):
+        stored: Player | User | None = await client.model(Player).get("p1", consistent=True)
+    else:
+        stored = await client.model(User).get("u1", consistent=True)
+    assert stored is not None
+    assert (stored.name, stored.version) == ("Cy", instance.version)
+    instance.name = "Di"
+    await instance.save()  # settled: an ordinary save again
+    assert len(settled) == 1
+
+
+async def test_a_create_cancelled_after_it_was_applied_is_settled_by_the_next_create(client: dynamoxy.Client) -> None:
+    await client.create_tables(Player)
+    players = client.model(Player)
+    player = Player(player_id="p1", name="Ada")
+    remove = client.use(cancel_at("PutItem", after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await players.create(player)
+    remove()
+    assert not player.is_loaded
+    await players.create(player)  # the earlier attempt created it: no ItemAlreadyExistsError
+    assert player.is_loaded
+    stored = await players.get("p1", consistent=True)
+    assert stored is not None
+    assert stored.version == player.version
+    other = Player(player_id="p1", name="Bo")
+    with pytest.raises(dynamoxy.ItemAlreadyExistsError):
+        await players.create(other)  # another instance's create still conflicts
+
+
+async def test_a_save_cancelled_before_it_was_sent_is_an_ordinary_conflict_later(client: dynamoxy.Client) -> None:
+    await client.create_tables(Player)
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    other = await players.get("p1", consistent=True)
+    assert other is not None
+    remove = client.use(cancel_at("PutItem"))
+    player.name = "Bo"
+    with pytest.raises(asyncio.CancelledError):
+        await player.save()  # not sent
+    remove()
+    other.name = "Cy"
+    await other.save()
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await player.save()  # another writer's change: its pending id is not in the item

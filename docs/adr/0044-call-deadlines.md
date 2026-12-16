@@ -1,4 +1,4 @@
-# 0044: A deadline for the calls of a block, `dynamoxy.deadline()`
+# 0044: A deadline for the calls of a block, `dynamoxy.deadline()`, and cancelled writes settled by the next one
 
 Status: Accepted
 
@@ -34,6 +34,16 @@ with no `WriteOutcomeUnknownError`, no settlement by write id ([ADR
   sent settles nothing. This is what `total_timeout` does (the read has a `total_timeout` of
   its own), so a write in a block can take up to twice its length.
 * Waiters (`table.wait_until_active()`, ...) keep their own `timeout`.
+* A `create()`, `put()` or `save()` of an instance that is cancelled, or fails, after it may
+  have been sent keeps its write id on the instance (`ModelState.pending`, not copied or
+  pickled). The instance's next one of these settles it: when its condition fails and the
+  stored item holds that id, the conflict is its own earlier write, which was applied. A
+  `create()` then takes the item and returns; a `put()`/`save()` takes the stored version and
+  writes its current values again on it (absolute values: writing them twice is idempotent).
+  `request.outcome_settled` says so. A successful write clears the id; an id of a write that
+  was not applied never matches (ids are random), so another writer's change is still a
+  `VersionConflictError`. `update()`, `delete()` and transactions keep the old behaviour: an
+  update's actions may be relative (`ADD`), so writing them again could apply them twice.
 
 ## Consequences
 
@@ -43,7 +53,7 @@ with no `WriteOutcomeUnknownError`, no settlement by write id ([ADR
   tool for code that awaits other things too, set a little after the deadline.
 * A deadline is per-context state; nothing outside a block changes, and a client passed to
   another context does not carry it.
-* Not decided here: keeping the write id of a write that was cancelled (not cut by a deadline)
-  on its instance, so that its next write settles it (issue #337). A deadline covers the timeout
-  case, which is the common one; cancellation for other reasons (a disconnected client, a failed
-  `TaskGroup` sibling) still leaves the outcome to the application.
+* A request handler that retries a cancelled `save()` or `create()` of the same instance no
+  longer fails on its own write. An instance that holds a pending id costs nothing until its
+  next write conflicts. A cancelled `update()` or `delete()` still leaves the outcome to the
+  application (read the item), as the guides say (issue #337).
