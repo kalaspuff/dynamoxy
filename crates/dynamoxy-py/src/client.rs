@@ -447,8 +447,9 @@ impl PyMemoryStore {
     }
 
     /// Makes the next `times` matching calls fail, return unprocessed batch items, wait, or run
-    /// and lose their response, or fail before sending (a refused connection).
-    #[pyo3(signature = (*, operation = None, table = None, error_code = None, message = None, unprocessed = false, latency = None, lose_response = false, refuse_connection = false, times = 1))]
+    /// and lose their response, or fail before sending (a refused connection). An error can
+    /// carry `throttling_reasons`, which name the fault's table (its ARN) when it has one.
+    #[pyo3(signature = (*, operation = None, table = None, error_code = None, message = None, unprocessed = false, latency = None, lose_response = false, refuse_connection = false, times = 1, throttling_reasons = None))]
     #[allow(clippy::too_many_arguments)]
     fn inject_fault(
         &self,
@@ -461,10 +462,18 @@ impl PyMemoryStore {
         lose_response: bool,
         refuse_connection: bool,
         times: u32,
+        throttling_reasons: Option<Vec<String>>,
     ) -> PyResult<()> {
+        if throttling_reasons.is_some() && error_code.is_none() {
+            return Err(ValidationError::new_err("inject_fault takes throttling_reasons only with error_code=..."));
+        }
         let kind = match (error_code, unprocessed, latency, lose_response, refuse_connection) {
             (Some(code), false, None, false, false) => {
-                FaultKind::Error { message: message.unwrap_or_else(|| format!("injected {code}")), code }
+                let message = message.unwrap_or_else(|| format!("injected {code}"));
+                match throttling_reasons {
+                    Some(reasons) => FaultKind::Throttled { code, message, reasons },
+                    None => FaultKind::Error { message, code },
+                }
             }
             (None, true, None, false, false) => FaultKind::Unprocessed,
             (None, false, Some(seconds), false, false) => FaultKind::Latency(duration(seconds, "latency")?),

@@ -38,8 +38,27 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   connections (hyper's default kept them for 90 s). Before, a burst of 500 calls opened 500
   connections ([ADR 0035](docs/adr/0035-bounded-connections.md),
   [deployment](docs/guides/deployment.md#connections-and-concurrency)).
+- `ThrottlingError.reasons` keeps DynamoDB's throttling reasons (`dynamoxy.ThrottlingReason`:
+  `TableWriteKeyRangeThroughputExceeded`, ..., and the ARN of the table or index), which tell a
+  hot partition key from an index or a table at its capacity; `request.throttled` events carry
+  them in a `reasons` field, spans of failed calls in `dynamoxy.throttling_reasons`, and
+  `testing.inject_fault(throttling_reasons=[...])` injects them
+  ([errors and retries](docs/guides/errors-and-retries.md#why-dynamodb-throttled)).
+- A "Global tables" section says what dynamoxy's guarantees become in each replication mode
+  (MREC: unique values and versions per Region; MRSC: no transactions, TTL or local indexes)
+  ([deployment](docs/guides/deployment.md#global-tables)).
 
 ### Changed
+
+- [**breaking**] Errors that a retry fixes are retried, and say what to fix when they remain
+  ([ADR 0038](docs/adr/0038-classify-clock-skew-limits-and-replicated-write-conflicts.md)): a
+  signature refused because the host's clock is more than five minutes off is retried once, at
+  once (the AWS SDK corrects its clock from the response), and raises the new `ClockSkewError`
+  rather than `AccessDeniedError` when refused again; `LimitExceededException` for too many
+  control-plane operations at once is retried with throttling's backoff (not the one online index
+  a table builds at a time, nor quotas); `ReplicatedWriteConflictException` of multi-Region
+  strongly consistent global tables is retried, every write included, as it applied nothing, and
+  raises the new `ReplicatedWriteConflictError` rather than `ServiceError`.
 
 - [**breaking**] Text values of fields that key templates read must not contain the templates'
   separators (`#` in `"ORDER#{order_id}"`): `order_id="5#LINE#1"` rendered the key of another

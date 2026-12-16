@@ -23,7 +23,10 @@ DynamoDB also carry ``.code`` (e.g. ``"ConditionalCheckFailedException"``), ``.m
     │   │   ├── VersionConflictError     optimistic locking: the item changed meanwhile
     │   │   └── UniqueConstraintError    a unique value is taken (.field, .value)
     │   ├── TransactionCanceledError     (.cancellation_reasons, .errors)
-    │   ├── ThrottlingError, ResourceNotFoundError, ResourceInUseError, ...
+    │   ├── ThrottlingError              (.reasons: ThrottlingReason, which table or index limit)
+    │   ├── ReplicatedWriteConflictError a global table's write met one in another Region
+    │   ├── ClockSkewError               the host's clock is more than 5 minutes off
+    │   ├── ResourceNotFoundError, ResourceInUseError, LimitExceededError, AccessDeniedError, ...
     ├── UnprocessedItemsError            a managed batch could not finish (.unprocessed, .error)
     ├── TransportError
     │   └── WriteOutcomeUnknownError     a write may have been applied (.item)
@@ -44,6 +47,7 @@ from dynamoxy import _core
 from dynamoxy._core import (
     AccessDeniedError,
     BackupError,
+    ClockSkewError,
     ConditionalCheckFailedError,
     ConfigurationError,
     CredentialsError,
@@ -54,6 +58,7 @@ from dynamoxy._core import (
     ItemCollectionSizeLimitExceededError,
     ItemTooLargeError,
     LimitExceededError,
+    ReplicatedWriteConflictError,
     ResourceInUseError,
     ResourceNotFoundError,
     ServiceError,
@@ -74,6 +79,7 @@ __all__ = [
     "AccessDeniedError",
     "BackupError",
     "CancellationReason",
+    "ClockSkewError",
     "ConditionalCheckFailedError",
     "ConfigurationError",
     "CredentialsError",
@@ -89,12 +95,14 @@ __all__ = [
     "ItemNotFoundError",
     "ItemTooLargeError",
     "LimitExceededError",
+    "ReplicatedWriteConflictError",
     "ResourceInUseError",
     "ResourceNotFoundError",
     "ServiceError",
     "ShutdownError",
     "StreamRecordError",
     "ThrottlingError",
+    "ThrottlingReason",
     "TransactionCanceledError",
     "TransactionConflictError",
     "TransactionInProgressError",
@@ -451,6 +459,24 @@ def unprocessed_items_error(
     return UnprocessedItemsError(
         f"{len(unprocessed)} {what} stayed unprocessed ({reason})", unprocessed=unprocessed, error=error
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ThrottlingReason:
+    """Why DynamoDB throttled a request: one of :attr:`ThrottlingError.reasons`.
+
+    Attributes:
+        reason: ``<Table|Index><Read|Write><Limit>``, the limit being
+            ``ProvisionedThroughputExceeded`` (the provisioned capacity),
+            ``AccountLimitExceeded`` (the account's per-table quota in on-demand mode),
+            ``KeyRangeThroughputExceeded`` (one partition: a hot key) or
+            ``MaxOnDemandThroughputExceeded`` (the table's or index's configured maximum):
+            ``"TableWriteKeyRangeThroughputExceeded"``, ``"IndexReadProvisionedThroughputExceeded"``, ...
+        resource: The ARN of the throttled table or index, when DynamoDB names it.
+    """
+
+    reason: str
+    resource: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

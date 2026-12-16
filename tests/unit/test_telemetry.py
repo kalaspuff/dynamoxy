@@ -174,6 +174,23 @@ async def test_failed_calls_record_their_throttles(otel: Telemetry) -> None:
     assert [point.value for point in otel.points("dynamoxy.request.throttles")] == [attempts]
 
 
+async def test_failed_calls_record_their_throttling_reasons(otel: Telemetry) -> None:
+    testing.inject_fault(
+        otel.client,
+        operation="GetItem",
+        error="ThrottlingException",
+        throttling_reasons=["IndexReadKeyRangeThroughputExceeded", "TableReadKeyRangeThroughputExceeded"],
+        times=10,
+    )
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await otel.client.model(Event).get("s", 1)
+    (span,) = otel.finished()
+    assert dict(span.attributes or {})["dynamoxy.throttling_reasons"] == (
+        "IndexReadKeyRangeThroughputExceeded",
+        "TableReadKeyRangeThroughputExceeded",
+    )
+
+
 async def test_batches_that_leave_items_unprocessed_are_failures(otel: Telemetry) -> None:
     testing.inject_fault(otel.client, operation="BatchWriteItem", unprocessed=True, times=100)
     with pytest.raises(dynamoxy.UnprocessedItemsError):
