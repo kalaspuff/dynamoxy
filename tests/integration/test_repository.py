@@ -2136,9 +2136,10 @@ class Expiring(Model, table="expiring-357"):
     seen_ms: Attr[datetime | None] = field(default=None, codec=dynamoxy.codecs.DateTimeCodec("epoch_ms"))
 
 
-class PydanticExpiring(dynamoxy.PydanticModel, table="pydantic-expiring-357"):
+class PydanticExpiring(dynamoxy.PydanticModel, table="pydantic-expiring-357", datetime_format="epoch"):
     item_id: Annotated[str, dynamoxy.PartitionKey()]
     expires_at: Annotated[datetime | None, dynamoxy.TTL()] = None
+    created: Annotated[datetime | None, dynamoxy.CreatedAt()] = None
 
 
 async def test_epoch_datetimes_hold_what_a_read_returns(client: dynamoxy.Client) -> None:
@@ -2153,3 +2154,23 @@ async def test_epoch_datetimes_hold_what_a_read_returns(client: dynamoxy.Client)
     await client.model(PydanticExpiring).create(pydantic_item)
     assert pydantic_item.expires_at == when.replace(microsecond=0), "rounded down by the write"
     assert await client.model(PydanticExpiring).get("p1") == pydantic_item
+    assert pydantic_item.created is not None
+    assert pydantic_item.created.microsecond == 0, "an epoch created_at() holds whole seconds too"
+    # Every write path sets the stored value on the instance.
+    repository = client.model(PydanticExpiring)
+    pydantic_item.expires_at = when
+    await repository.save(pydantic_item)
+    assert pydantic_item.expires_at == when.replace(microsecond=0)
+    batched = [PydanticExpiring(item_id="p2", expires_at=when)]
+    await repository.batch_put(batched)
+    assert batched[0].expires_at == when.replace(microsecond=0)
+    written = PydanticExpiring(item_id="p3", expires_at=when)
+    async with client.batch_writer() as batch:
+        await batch.put(written)
+    assert written.expires_at == when.replace(microsecond=0)
+    in_transaction = PydanticExpiring(item_id="p4", expires_at=when)
+    async with client.transaction() as tx:
+        tx.create(in_transaction)
+    assert in_transaction.expires_at == when.replace(microsecond=0)
+    for instance in (batched[0], written, in_transaction):
+        assert await repository.get(instance.item_id) == instance
