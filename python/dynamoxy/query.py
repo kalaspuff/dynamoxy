@@ -1184,8 +1184,11 @@ class _Reader[T]:
                     if limit is not None and claimed >= limit:
                         break
                     await read(segment)
-            except asyncio.CancelledError:
-                raise  # the consumer stopped: nobody reads the queue any more
+            except asyncio.CancelledError as error:
+                if _cancelled_itself():
+                    raise  # the consumer stopped: nobody reads the queue any more
+                await queue.put(("error", error))  # a request's (a middleware's), not this task's
+                return
             except BaseException as error:  # noqa: BLE001 - forwarded to the consumer
                 await queue.put(("error", error))
                 return
@@ -1358,6 +1361,17 @@ class _Reader[T]:
         return await self.first() is not None
 
 
+def _cancelled_itself() -> bool:
+    """Whether the running task was cancelled, rather than a call it awaited raising ``CancelledError``.
+
+    A task that ends with another's ``CancelledError`` (a middleware that awaits a shared call
+    another task cancelled) must report it to whoever waits for the task's output, or they wait
+    for good.
+    """
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 class _ReadAhead:
     """The requests of a read made ahead of the pages its reader hands over (see ``prefetch()``).
 
@@ -1396,8 +1410,11 @@ class _ReadAhead:
                 if count < output["scanned_count"]:
                     growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
                 start = last
-        except asyncio.CancelledError:
-            raise  # the reader stopped
+        except asyncio.CancelledError as error:
+            if _cancelled_itself():
+                raise  # the reader stopped
+            self._outputs.put_nowait(("error", error))  # a request's (a middleware's), not this task's
+            return
         except BaseException as error:  # noqa: BLE001 - raised by the reader when it reaches this page
             self._outputs.put_nowait(("error", error))
             return

@@ -228,6 +228,16 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `cargo doc` of the core built with a broken link; CI builds the docs with `-D warnings` (#328).
 - Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
   they were clamped to another number.
+- `client.close()` (and the end of `async with client`) swallowed a cancellation that reached it
+  while it stopped the event pump, so `asyncio.timeout()` around it raised no `TimeoutError` and
+  a cancelled task ran on; a `close()` cancelled while it waited for hooks left the client open
+  for good, with its event pump running. It raises the cancellation now, after closing the client.
+- A parallel scan (`segments(n)`) or a `prefetch()` read whose request raised a `CancelledError`
+  that was not the reader's own (a middleware awaiting a call another task cancelled) waited
+  forever: the reader raises it now.
+- A batch writer flush that was cancelled or failed before sending put its writes back in the
+  queue even when another task had queued and flushed a newer write of the same key meanwhile,
+  so the next flush stored the older value.
 
 ### Performance
 

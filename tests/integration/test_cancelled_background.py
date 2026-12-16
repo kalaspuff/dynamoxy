@@ -1,0 +1,148 @@
+"""Cancellation of what runs beside the caller: closing a client, parallel and prefetching reads, batch writers."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import dynamoxy
+from dynamoxy import testing
+from tests.models import Event
+
+
+@pytest.fixture
+async def events(client: dynamoxy.Client) -> dynamoxy.Repository[Event]:
+    await client.create_tables(Event)
+    return client.model(Event)
+
+
+async def test_a_cancelled_close_raises_the_cancellation_and_closes_the_client() -> None:
+    client = testing.memory_client(tables=(Event,))
+    await client.__aenter__()  # starts the event pump, which close() stops and waits for
+    loop = asyncio.get_running_loop()
+    with pytest.raises(TimeoutError):  # noqa: PT012 - the deadline passes inside close()
+        async with asyncio.timeout(10) as deadline:
+            loop.call_soon(deadline.reschedule, loop.time() - 1)
+            await client.close()
+            pytest.fail("close() swallowed the cancellation of asyncio.timeout()")
+    assert client.closed
+
+
+async def test_a_close_cancelled_while_it_waits_for_hooks_closes_the_client() -> None:
+    client = testing.memory_client(tables=(Event,))
+    release = asyncio.Event()
+
+    async def slow_hook(event: dynamoxy.Event) -> None:
+        await release.wait()
+
+    client.on("client.connected", slow_hook)
+    async with client:
+        closing = asyncio.create_task(client.close())
+        await asyncio.sleep(0.01)
+        assert not closing.done(), "close() waits for the hook"
+        await asyncio.create_task(client.close())  # a second close() returns at once
+        assert not client.closed
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert client.closed, "a cancelled close() must not leave the client open (and its event pump running)"
+        release.set()
+    with pytest.raises(dynamoxy.ShutdownError):
+        await client.model(Event).get(stream="s", seq=1)
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(lambda events: events.scan().segments(4).page_size(2).all(), id="parallel-scan"),
+        pytest.param(lambda events: events.scan().page_size(2).prefetch(2).all(), id="prefetch"),
+        pytest.param(lambda events: events.query(stream="s").page_size(2).prefetch(2).all(), id="prefetch-query"),
+    ],
+)
+async def test_a_request_that_raises_cancelled_error_ends_a_background_read(
+    client: dynamoxy.Client, events: dynamoxy.Repository[Event], read: object
+) -> None:
+    for seq in range(12):
+        await events.put(Event(stream="s", seq=seq, kind="k"))
+    calls = 0
+
+    async def cancelled_request(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        # A middleware whose shared call another task cancelled: not the reader's own cancellation.
+        nonlocal calls
+        if request.operation in {"Scan", "Query"}:
+            calls += 1
+            if calls == 3:
+                raise asyncio.CancelledError
+        return await call_next(request)
+
+    remove = client.use(cancelled_request)
+    with pytest.raises(asyncio.CancelledError):
+        async with asyncio.timeout(20):  # a worker that ends without telling the reader hangs it
+            await read(events)  # type: ignore[operator]
+    remove()
+    current = asyncio.current_task()
+    assert current is not None
+    assert current.cancelling() == 0, "the caller itself was not cancelled"
+    assert len(await events.scan().segments(4).all()) == 12
+
+
+async def test_a_cancelled_flush_does_not_put_back_a_write_that_a_newer_one_replaced(
+    client: dynamoxy.Client, events: dynamoxy.Repository[Event]
+) -> None:
+    sent = asyncio.Event()
+    hold = asyncio.Event()
+    calls = 0
+
+    async def held_first_batch(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal calls
+        if request.operation == "BatchWriteItem":
+            calls += 1
+            if calls == 1:
+                sent.set()
+                await hold.wait()  # cancelled here, before it is sent
+        return await call_next(request)
+
+    remove = client.use(held_first_batch)
+    writer = client.batch_writer()
+    await writer.put(Event(stream="s", seq=1, kind="old"))
+    first = asyncio.create_task(writer.flush())
+    await sent.wait()
+    await writer.put(Event(stream="s", seq=1, kind="new"))
+    await writer.flush()  # another task's flush of the same key writes the newer value
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    remove()
+    assert len(writer) == 0, "the cancelled write was replaced by the one written since"
+    await writer.flush()
+    stored = await events.get(stream="s", seq=1, consistent=True)
+    assert stored is not None
+    assert stored.kind == "new"
+
+
+async def test_a_cancelled_flush_puts_back_the_writes_nothing_replaced(
+    client: dynamoxy.Client, events: dynamoxy.Repository[Event]
+) -> None:
+    hold = asyncio.Event()
+
+    async def held(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "BatchWriteItem" and not hold.is_set():
+            await hold.wait()
+        return await call_next(request)
+
+    remove = client.use(held)
+    writer = client.batch_writer()
+    await writer.put(Event(stream="s", seq=1, kind="a"))
+    await writer.put(Event(stream="s", seq=2, kind="b"))
+    first = asyncio.create_task(writer.flush())
+    await asyncio.sleep(0.01)
+    await writer.put(Event(stream="s", seq=2, kind="c"))  # queued again: replaces the one in flight
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    hold.set()
+    remove()
+    assert len(writer) == 2
+    await writer.flush()
+    assert [(event.seq, event.kind) for event in await events.query(stream="s").all()] == [(1, "a"), (2, "c")]
