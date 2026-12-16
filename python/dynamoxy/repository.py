@@ -1561,6 +1561,10 @@ class Repository[M]:
             known = {**self._key_field_values(target), **literals} if instance is None else {}
             completion_actions, completion = self._upsert_completion(instance, touched, provided, known)
             actions_list.extend(completion_actions)
+            # What a created item holds: a default of an index key field must not be empty either.
+            schema.check_key_values(
+                {schema.fields[name].attribute: value for name, value in completion.items() if name in schema.fields}
+            )
         loaded = state.stored if state is not None and state.loaded and not fresh else None
         stored_old = loaded
         unique_touched = [spec for spec in schema.unique_fields if spec.name in touched] if schema.unique_fields else []
@@ -1650,6 +1654,7 @@ class Repository[M]:
                 if spec.template is None or spec.role is not None or spec in derived_specs:
                     continue
                 rendered = spec.template.render(created, schema.codecs)
+                schema.check_key_values({spec.attribute: rendered})
                 if rendered is not None:
                     actions_list.append(schema._path(spec.attribute).set_if_not_exists(rendered))
         # The read (for unique values or derived attributes) found no item: an upsert creates it
