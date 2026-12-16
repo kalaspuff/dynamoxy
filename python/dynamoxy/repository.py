@@ -119,7 +119,6 @@ type WriteMode = Literal["create", "put", "save"]
 #: An update expression as rendered: (expression, names, values).
 type _RenderedUpdate = tuple[str | None, dict[str, str], dict[str, Any]]
 
-#: Native method, operation name and ``ReturnValues`` of the single operation of a plan, by kind.
 # Times a write whose own conditions failed because other writers changed the item meanwhile is
 # planned again (see Repository._execute_replanning), and the bounds of the random delay before
 # each time after the first.
@@ -127,6 +126,7 @@ _REPLANS = 10
 _REPLAN_BASE_DELAY = 0.005
 _REPLAN_MAX_DELAY = 0.2
 
+#: Native method, operation name and ``ReturnValues`` of the single operation of a plan, by kind.
 _SINGLE_OPERATIONS = {
     "put": ("put_item", "PutItem", "NONE"),
     "update": ("update_item", "UpdateItem", "ALL_NEW"),
@@ -1370,14 +1370,12 @@ class Repository[M]:
 
     async def _write(self, instance: M, mode: WriteMode, condition: Condition | bool | None) -> M:
         write = await self._plan_put(instance, mode, condition, standalone=True)
-        try:
-            await write.execute()
-        except ConditionalCheckFailedError as error:
-            if type(error) is not ConditionalCheckFailedError or not write.outdated(error.item):
-                raise
-            # Another writer changed the unique values since the instance was loaded: plan the
-            # guards again from the item as stored now (the write itself is unchanged).
-            await (await self._plan_put(instance, mode, condition, prepared=write.prepared, standalone=True)).execute()
+        # Another writer changed the unique values since the instance was loaded: the guards are
+        # planned again from the item as stored now (the write itself is unchanged).
+        prepared = write.prepared
+        await self._execute_replanning(
+            write, lambda: self._plan_put(instance, mode, condition, prepared=prepared, standalone=True)
+        )
         return instance
 
     async def create(self, item: M, *, condition: Condition | bool | None = None) -> M:

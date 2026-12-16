@@ -53,3 +53,16 @@ async def test_writers_that_keep_changing_the_item_are_explained(
         assert "another writer changed the fields derived attributes are rendered from: retry" in str(failure)
     stored = await players.get_or_raise("p1", consistent=True)
     assert stored.score == len(results) - len(failures)
+
+
+async def test_concurrent_puts_that_change_a_unique_value_all_apply(client: dynamoxy.Client) -> None:
+    await client.create_tables(User)
+    users = client.model(User)
+    await users.create(User(user_id="u1", email="u1@example.com", name="Ada"))
+    loaded = [await users.get_or_raise("u1", consistent=True) for _ in range(8)]
+    for index, user in enumerate(loaded):
+        user.email = f"new{index}@example.com"
+    await asyncio.gather(*(users.put(user) for user in loaded))
+    stored = await users.get_or_raise("u1", consistent=True)
+    assert stored.email in {user.email for user in loaded}
+    assert (await users.verify_unique()).ok

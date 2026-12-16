@@ -243,7 +243,7 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   reads (an increment of a leaderboard's score with a rank rendered from it), failed with a bare
   `ConditionalCheckFailedError` for all but two writers, although the caller gave no condition:
   such writes read the item and plan again up to ten times, with a short random delay, and say
-  that other writers kept changing the item when they give up. So do `delete()` calls.
+  that other writers kept changing the item when they give up. So do `put()`, `save()` and `delete()`.
 
 ### Performance
 

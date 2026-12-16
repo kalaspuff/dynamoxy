@@ -133,8 +133,8 @@ value and finds no item creates it only if it is still missing: when another wri
 since the read, the upsert reads it and writes again, deleting the guard of the value it
 replaces (in a transaction, it cancels with a `ConditionalCheckFailedError` that says to retry).
 
-Such a write reads and writes again as long as other writers keep changing the item, up to ten
-times, with a short random delay from the second time on, so that many tasks that update one
+Such a write (`put()`, `save()`, `update()` or `delete()`) reads and writes again as long as other
+writers keep changing the item, up to ten times, with a short random delay from the second time on, so that many tasks that update one
 item at once all get through: concurrent changes of a unique value, and concurrent updates of a
 field a key template reads (`Player.score.add(1)` with a `rank` rendered from the score), whose
 plan requires the values it rendered from. When other writers still changed the item each time,
