@@ -580,7 +580,7 @@ def _replacements(instance: Any, changes: Mapping[str, Any]) -> dict[str, Any]:
     return checked
 
 
-def own_annotations(cls: type) -> dict[str, Any]:
+def own_annotations(cls: type[Any]) -> dict[str, Any]:
     """The annotations a class itself declares, without evaluating them.
 
     Python 3.14 evaluates annotations lazily (PEP 649); forward references must not fail here.
@@ -631,7 +631,7 @@ def _unwrap_attr(annotation: Any) -> Any:
     return annotation
 
 
-def _class_values(cls: type) -> list[Any]:
+def _class_values(cls: type[Any]) -> list[Any]:
     values: dict[str, Any] = {}
     for klass in reversed(cls.__mro__):
         values.update(vars(klass))
@@ -641,7 +641,7 @@ def _class_values(cls: type) -> list[Any]:
 #: Paths of sets and lists of ``E`` (for the overloads of ``add``).
 type _SetPath[E] = Path[set[E]] | Path[frozenset[E]] | Path[set[E] | None] | Path[frozenset[E] | None]
 type _ListPath[E] = Path[list[E]] | Path[tuple[E, ...]] | Path[list[E] | None] | Path[tuple[E, ...] | None]
-type _Condition = Condition | bool | None
+type _Condition = Condition | None
 
 
 async def _create_from_values(model: Any, /, *args: Any, **kwargs: Any) -> Any:
@@ -1011,7 +1011,7 @@ class _Persistence:
         """
         return _model_on(cls, client, "scan").scan(index=index, consistent=consistent)
 
-    async def save(self, *, condition: Condition | bool | None = None) -> Self:
+    async def save(self, *, condition: Condition | None = None) -> Self:
         """Writes the instance: creates the item, or replaces the stored one (``repository.save``).
 
         For models with a ``version()`` field, the write only succeeds if the stored item is
@@ -1032,7 +1032,7 @@ class _Persistence:
         """
         return await _repository_of(self, "save", "save").save(self, condition=condition)
 
-    async def delete(self, *, condition: Condition | bool | None = None) -> Self | None:
+    async def delete(self, *, condition: Condition | None = None) -> Self | None:
         """Deletes the item (``repository.delete``).
 
         The instance is no longer loaded afterwards, but stays bound to the repository.
@@ -1048,9 +1048,7 @@ class _Persistence:
         """
         return await _repository_of(self, "delete", "delete").delete(self, condition=condition)
 
-    async def update(
-        self, *actions: UpdateAction, condition: Condition | bool | None = None, upsert: bool = False
-    ) -> Self:
+    async def update(self, *actions: UpdateAction, condition: Condition | None = None, upsert: bool = False) -> Self:
         """Applies update actions atomically and refreshes the instance (``repository.update``).
 
         Example::
@@ -1089,7 +1087,7 @@ class _Persistence:
     async def add(
         self, path: Path[timedelta] | Path[timedelta | None], value: timedelta, *, condition: _Condition = None
     ) -> Self: ...
-    async def add(self, path: Path[Any], value: Any, *, condition: Condition | bool | None = None) -> Self:
+    async def add(self, path: Path[Any], value: Any, *, condition: Condition | None = None) -> Self:
         """Adds ``value`` atomically: to a number, as an element of a set, or at the end of a list.
 
         ``path`` is a field (``Player.score``) or a nested path (``Player.stats["wins"]``). Sets
@@ -1131,7 +1129,7 @@ class _Persistence:
         self, path: Path[timedelta] | Path[timedelta | None], amount: timedelta, *, condition: _Condition = None
     ) -> Self: ...
     async def increment(
-        self, path: Path[Any], amount: float | Decimal | timedelta = 1, *, condition: Condition | bool | None = None
+        self, path: Path[Any], amount: float | Decimal | timedelta = 1, *, condition: Condition | None = None
     ) -> Self:
         """Adds ``amount`` (default 1) to a number atomically; a missing number counts as 0.
 
@@ -1171,7 +1169,7 @@ class _Persistence:
         self, path: Path[timedelta] | Path[timedelta | None], amount: timedelta, *, condition: _Condition = None
     ) -> Self: ...
     async def decrement(
-        self, path: Path[Any], amount: float | Decimal | timedelta = 1, *, condition: Condition | bool | None = None
+        self, path: Path[Any], amount: float | Decimal | timedelta = 1, *, condition: Condition | None = None
     ) -> Self:
         """Subtracts ``amount`` (default 1) from a number atomically (see :meth:`increment`).
 
@@ -1216,7 +1214,7 @@ _USAGE = {
 _SET_CLIENT = "set one with `with dynamoxy.use(client):` or `dynamoxy.set_default_client(client)`"
 
 
-def _usage(model: type, method: str) -> str:
+def _usage(model: type[Any], method: str) -> str:
     return _USAGE[method].format(name=model.__name__)
 
 
@@ -1493,7 +1491,7 @@ class Model(Document, _Persistence):
         return state is not None and state.loaded
 
 
-def _api_names(*classes: type) -> frozenset[str]:
+def _api_names(*classes: type[Any]) -> frozenset[str]:
     return frozenset(name for cls in classes for name in vars(cls) if not name.startswith("_"))
 
 
@@ -1504,5 +1502,5 @@ _DOCUMENT_API = _api_names(Document)
 _MODEL_API = _api_names(Document, Model, _Persistence)
 
 
-def _reserved_names(cls: type) -> frozenset[str]:
+def _reserved_names(cls: type[Any]) -> frozenset[str]:
     return _MODEL_API if issubclass(cls, Model) else _DOCUMENT_API

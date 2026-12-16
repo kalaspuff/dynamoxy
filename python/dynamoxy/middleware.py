@@ -59,7 +59,7 @@ class Request:
     method: str
     table: str | None
     params: dict[str, Any]
-    model: type | None = None
+    model: type[Any] | None = None
     context: dict[str, Any] = field(default_factory=dict)
 
 
@@ -93,7 +93,7 @@ class HookContext:
     """
 
     operation: str
-    model: type
+    model: type[Any]
     client: Client
 
 
@@ -107,10 +107,10 @@ class HookRegistry:
         self._hooks: list[tuple[HookPoint, type | None, ClientHook]] = []
         # Matching hooks, and whether any hook runs, by (point, model class); rebuilt when hooks
         # are added or removed (a model's own hooks never change).
-        self._matches: dict[tuple[HookPoint, type], tuple[ClientHook, ...]] = {}
-        self._any: dict[tuple[HookPoint, type], bool] = {}
+        self._matches: dict[tuple[HookPoint, type[Any]], tuple[ClientHook, ...]] = {}
+        self._any: dict[tuple[HookPoint, type[Any]], bool] = {}
 
-    def add(self, point: HookPoint, hook: ClientHook, model: type | None = None) -> Callable[[], None]:
+    def add(self, point: HookPoint, hook: ClientHook, model: type[Any] | None = None) -> Callable[[], None]:
         """Registers ``hook`` (sync or async) for ``point``, for one model or every model.
 
         Returns:
@@ -136,7 +136,7 @@ class HookRegistry:
 
         return remove
 
-    def _matching(self, point: HookPoint, model: type) -> tuple[ClientHook, ...]:
+    def _matching(self, point: HookPoint, model: type[Any]) -> tuple[ClientHook, ...]:
         hooks = self._matches.get((point, model))
         if hooks is None:
             hooks = self._matches[(point, model)] = tuple(
@@ -146,7 +146,7 @@ class HookRegistry:
             )
         return hooks
 
-    def matching(self, point: HookPoint, model: type) -> list[ClientHook]:
+    def matching(self, point: HookPoint, model: type[Any]) -> list[ClientHook]:
         """The hooks for ``point`` that apply to ``model`` (subclasses included)."""
         return list(self._matching(point, model))
 
@@ -181,7 +181,7 @@ class HookRegistry:
                     close()
                 raise TypeError(f"{point} hooks must be synchronous (they run while items are decoded)")
 
-    def has(self, point: HookPoint, model: type) -> bool:
+    def has(self, point: HookPoint, model: type[Any]) -> bool:
         """Whether any hook would run for ``point`` and ``model``."""
         found = self._any.get((point, model))
         if found is None:

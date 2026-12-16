@@ -692,7 +692,7 @@ class AuditedPlayers(dynamoxy.Repository[Player]):
         self.log: list[str] = []
 
     @override
-    async def save(self, item: Player, *, condition: dynamoxy.Condition | bool | None = None) -> Player:
+    async def save(self, item: Player, *, condition: dynamoxy.Condition | None = None) -> Player:
         self.log.append(f"save {item.name}")
         return await super().save(item, condition=condition)
 
@@ -702,7 +702,7 @@ class AuditedPlayers(dynamoxy.Repository[Player]):
         target: Player | Mapping[str, Any],
         /,
         *actions: dynamoxy.UpdateAction,
-        condition: dynamoxy.Condition | bool | None = None,
+        condition: dynamoxy.Condition | None = None,
         upsert: bool = False,
     ) -> Player:
         self.log.append("update")
@@ -710,7 +710,7 @@ class AuditedPlayers(dynamoxy.Repository[Player]):
 
     @override
     async def delete(
-        self, target: Player | Mapping[str, Any] | Any, /, *, condition: dynamoxy.Condition | bool | None = None
+        self, target: Player | Mapping[str, Any] | Any, /, *, condition: dynamoxy.Condition | None = None
     ) -> Player | None:
         self.log.append("delete")
         return await super().delete(target, condition=condition)
