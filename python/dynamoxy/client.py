@@ -475,6 +475,8 @@ class Client:
         if core is not None:
             return core
         async with self._connect_lock.get():
+            if self._closed:  # closed while this task waited for the lock
+                raise _core.ShutdownError("this dynamoxy client is closed; create a new Client")
             if self._core_client is None:
                 if self.store is not None:
                     core = CoreClient.memory(self.to_core(), self.store)
@@ -483,11 +485,15 @@ class Client:
                 # The lock above is one per event loop: loops of other threads may connect at the
                 # same time. The first core client stays; the others are closed unused.
                 with self._connect_guard:
-                    won = self._core_client is None
+                    # Not on a client that close() closed meanwhile (from another thread, or this
+                    # loop while the connection was made): it would never close this core client.
+                    won = self._core_client is None and not self._closed
                     if won:
                         self._core_client = core
                 if not won:
                     core.close()
+                    if self._closed:
+                        raise _core.ShutdownError("this dynamoxy client is closed; create a new Client")
                     assert self._core_client is not None
                     return self._core_client
                 self._update_event_filter()

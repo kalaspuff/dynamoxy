@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from collections.abc import Mapping
 
 import pytest
 
@@ -82,3 +83,35 @@ def test_a_hook_that_its_event_loop_cancels_is_reported(caplog: pytest.LogCaptur
     with caplog.at_level(logging.WARNING, logger="dynamoxy"):
         asyncio.run(invocation())  # ends with the hook running: asyncio.run() cancels it
     assert any("was cancelled before it finished" in record.getMessage() for record in caplog.records)
+
+
+async def test_a_connection_made_while_the_client_closes_is_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A loop (here: this one) is still connecting when close() runs (from another thread, or
+    # here): the core client it gets must not be installed on the closed client, unclosed.
+    from dynamoxy import client as client_module
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    made: list[dynamoxy._core.CoreClient] = []
+
+    async def slow_connect(config: Mapping[str, object]) -> dynamoxy._core.CoreClient:
+        entered.set()
+        await release.wait()
+        core = client_module.CoreClient.memory(config, testing.MemoryStore())
+        made.append(core)
+        return core
+
+    monkeypatch.setattr(client_module.CoreClient, "connect", staticmethod(slow_connect))
+    client = dynamoxy.Client(region="us-east-1")
+    connected: list[dynamoxy.Event] = []
+    client.on("client.connected", connected.append)
+    connecting = asyncio.create_task(client.connect())
+    waiting = asyncio.create_task(client.connect())  # waits for the loop's connect lock
+    await entered.wait()
+    await client.close()
+    release.set()
+    for task in (connecting, waiting):
+        with pytest.raises(dynamoxy.ShutdownError):
+            await task
+    assert [core.closed for core in made] == [True], "the connection made meanwhile was closed"
+    assert connected == []
+    assert client.closed
