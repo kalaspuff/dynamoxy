@@ -1034,13 +1034,16 @@ class _Persistence:
         """
         return await _repository_of(self, "save", "save").save(self, condition=condition)
 
-    async def delete(self, *, condition: Condition[Self] | None = None) -> Self | None:
+    async def delete(self, *, condition: Condition[Self] | None = None, token: str | None = None) -> Self | None:
         """Deletes the item (``repository.delete``).
 
-        The instance is no longer loaded afterwards, but stays bound to the repository.
+        The instance is no longer loaded afterwards, but stays bound to the repository. ``token``
+        is an idempotency key of the application's, which makes a repeat of the delete with it
+        succeed (``repository.delete``).
 
         Returns:
-            The item as it was stored (a new instance), or ``None`` when nothing was stored.
+            The item as it was stored (a new instance), or ``None`` when nothing was stored (and
+            always with ``token``).
 
         Raises:
             VersionConflictError: The item changed since it was loaded (versioned models).
@@ -1048,12 +1051,22 @@ class _Persistence:
             ValueError: The key of the instance changed since it was loaded.
             RuntimeError: The instance is not bound to a repository, and no client is set.
         """
-        return await _repository_of(self, "delete", "delete").delete(self, condition=condition)
+        repository = _repository_of(self, "delete", "delete")
+        if token is None:  # repositories that override delete() without token= keep working
+            return await repository.delete(self, condition=condition)
+        return await repository.delete(self, condition=condition, token=token)
 
     async def update(
-        self, *actions: UpdateAction[Self], condition: Condition[Self] | None = None, upsert: bool = False
+        self,
+        *actions: UpdateAction[Self],
+        condition: Condition[Self] | None = None,
+        upsert: bool = False,
+        token: str | None = None,
     ) -> Self:
         """Applies update actions atomically and refreshes the instance (``repository.update``).
+
+        ``token`` is an idempotency key of the application's: the update with the same token again
+        is not applied twice (``repository.update``).
 
         Example::
 
@@ -1068,7 +1081,9 @@ class _Persistence:
             RuntimeError: The instance is not bound to a repository, and no client is set.
         """
         repository = _repository_of(self, "update", "update")
-        return await repository.update(self, *actions, condition=condition, upsert=upsert)
+        if token is None:  # repositories that override update() without token= keep working
+            return await repository.update(self, *actions, condition=condition, upsert=upsert)
+        return await repository.update(self, *actions, condition=condition, upsert=upsert, token=token)
 
     # Overloads let type checkers check the value against the attribute: elements for sets and
     # lists, numbers of the attribute's type otherwise. Nested paths (``Path[Any]``) accept any.

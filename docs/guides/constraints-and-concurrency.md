@@ -315,6 +315,7 @@ them raise `ValueError`, and so does every write through a loaded instance whose
 
 - Conditional creates are naturally idempotent: create an item keyed by the request or message id
   (`ProcessedMessage(message_id=...)`) in the same transaction as the effect.
-- Transactions take `token=`: an identical retry within 10 minutes succeeds without being
-  applied twice (see [transactions](transactions.md)).
+- Transactions, `update()` and `delete()` take `token=`: a retry within 10 minutes succeeds
+  without being applied twice (see [transactions](transactions.md) and
+  [retrying a request](errors-and-retries.md#retrying-a-request)).
 - dynamoxy's own retries reuse the transaction token and never retry conditional failures.

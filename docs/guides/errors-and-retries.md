@@ -283,26 +283,26 @@ cancelled call leaves depends on when it was cut:
 - **After a write was sent**: DynamoDB may have applied it, and nothing tells which. The table
   is consistent either way: an item and its unique guards are written in one transaction, so a
   guard never stays without its item, nor an item without its guards. The instance still holds
-  its old version, but a `create()`, `put()` or `save()` keeps its write id on the instance, and
-  the instance's next one of these settles it: if the stored item is exactly the item that write
-  stored (its id included; another writer's write that kept the id is still a conflict), the earlier
-  write was applied, so a `create()` of the same values returns as created, and a `save()`/`put()`
-  (or a `create()` of values changed since) writes the instance's values again on the version
-  it stored, rather than raise `ItemAlreadyExistsError` or `VersionConflictError` for its own
-  write (`request.outcome_settled`; [ADR 0044](../adr/0044-call-deadlines.md)). Until that
-  write answers, the instance stays as it was before the call: if it is cut again, the instance
-  keeps its old version, and its next write settles again.
-  An `update()` or `delete()` of the instance run again settles it in the same way: the same
-  update (actions and condition) finds itself applied and returns the item it left, without
-  applying its actions twice; another update applies on that item; a delete that finds the item
-  gone returns as deleted. A write of another kind after it (a `save()` after a cut `update()`),
-  or an update or delete by key, can still fail on its own write (`VersionConflictError` of a
-  versioned instance, `UniqueConstraintError` for a value it took itself), or apply an update's
-  relative actions again. Then read the item again (`await users.get(user_id, consistent=True)`,
-  or `refresh()`) and check whether it holds what you wrote before you write it again, or bound
-  the write with `dynamoxy.deadline()` rather than cancel it, which settles it. A transaction with an idempotency `token=` that you keep
-  for the request can simply be sent again within ten minutes (see
-  [Idempotency tokens](transactions.md#idempotency-tokens)).
+  its old version, but its write stays pending on it, and the instance's next write settles it
+  ([ADR 0044](../adr/0044-call-deadlines.md), [ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)):
+  when that write's condition fails on the item the pending write left (its write id included;
+  another writer's write that kept the id is still a conflict), the pending write was applied,
+  and the instance becomes what its answer would have made it (`request.outcome_settled`). Then
+  a `create()` of the same values returns as created, and the same `update()` (actions and
+  condition) returns without applying its actions twice; any other write is made on that item:
+  a `save()`/`put()` writes the item the earlier write left with the fields you changed since
+  you called it on top, on the version it stored, another update
+  applies on top, and a `delete()` deletes it. A `delete()` that finds the item gone after a cut
+  delete returns as deleted. Until that write answers, the instance stays as it was before the
+  call: if it is cut again, the instance keeps its old version, and its next write settles
+  again. This holds for the writes of a `client.transaction()` too. A transaction settles
+  nothing itself: a `tx.put()`/`tx.save()` of an instance whose cut `update()` was applied is
+  canceled (`TransactionCanceledError`) rather than replace what the update did; write the
+  instance alone first, or `refresh()` it, which ends its pending writes. A write after a cut
+  `delete()` is not settled: it fails or succeeds as it would have had the delete answered. A
+  write by key, or of an instance read again (the retry of a web request), has nothing pending:
+  give it an idempotency `token=` ([Retrying a request](#retrying-a-request)), or bound the
+  write with `dynamoxy.deadline()` rather than cancel it, which settles it.
 - **After a transaction was applied, in its `after_*` hooks or the read of an updated
   instance**: every instance written is final before the first hook runs; an instance whose
   read was cut forgets its stored copy (its next write reads the item first), and the hooks
@@ -311,6 +311,88 @@ cancelled call leaves depends on when it was cut:
 A batch writer keeps the writes of a flush that was cancelled queued, and the next flush sends
 them again (batch writes are unconditional, so that is safe). An abandoned `async for` over a
 query or scan, a parallel scan or a prefetching read stops its requests.
+
+## Retrying a request
+
+A web request whose write timed out (`dynamoxy.deadline()`, a gateway's timeout) or whose client
+went away is often sent again, by the client or a queue: the retry is a new request, which reads
+its instances again, so nothing of the first attempt is pending on them. Give a write that must
+not be applied twice a token made from the request's idempotency key (an `Idempotency-Key`
+header, a message id; 1 to 36 characters) as `token=`: `update()` and `delete()` (by key or of
+an instance) and `client.transaction()` take it. A token names one write (or one transaction),
+like DynamoDB's `ClientRequestToken` it becomes, unique across the account: a second, different
+write with a token already used is refused with `IdempotentParameterMismatchError` and not
+applied. A request that makes several writes puts them in one `client.transaction(token=key)`
+when they belong together, or gives each its own token (`f"{key}:debit"`, `f"{key}:credit"`;
+36 characters at most, so hash a longer key).
+
+<!-- example: setup
+from datetime import datetime
+
+from dynamoxy import updated_at
+
+
+class Account(dynamoxy.Model, table="accounts"):
+    account_id: Attr[str] = partition_key()
+    balance: Attr[Decimal]
+    updated: Attr[datetime] = updated_at()
+
+
+class Transfer(dynamoxy.Model, table="transfers"):
+    transfer_id: Attr[str] = partition_key()
+    amount: Attr[Decimal]
+
+
+await client.create_tables(Account, Transfer)
+accounts = client.model(Account)
+account = await accounts.create(Account(account_id="a1", balance=Decimal(100)))
+request_id, amount = str(uuid.uuid4()), Decimal(10)
+-->
+
+```python
+async def withdraw(request_id: str, account_id: str, amount: Decimal) -> Account:
+    # Sent again with the same request_id, it is not applied twice.
+    return await accounts.update(Account.key(account_id), Account.balance.add(-amount), token=request_id)
+
+
+assert (await withdraw(request_id, "a1", amount)).balance == 90
+assert (await withdraw(request_id, "a1", amount)).balance == 90  # the retry
+```
+
+A write with a token runs as a transaction of that one operation with the token as its
+`ClientRequestToken`: it costs twice the write units, an update by key reads the item back, and
+a delete returns `None` (a transaction returns no item). Within 10 minutes DynamoDB applies a
+token once, whatever other writers do meanwhile; a retry while the first attempt is still running
+waits for it. When the retry is not the same request (an `updated_at()` timestamp, a version
+loaded since), dynamoxy settles it by the write id the token derives
+([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)): the item holding
+it shows the first attempt applied, and the call returns the item as stored. If another writer
+wrote the item in between, nothing can show it, and the retry raises
+`IdempotentParameterMismatchError`: since the token names this write only, it was made; read
+the item.
+After 10 minutes DynamoDB forgets the token, and the write id settles the retry only while
+nothing else wrote the item: don't retry with a token that old.
+
+Several writes that must happen together, or a write with a record of it, go in a transaction
+with the token:
+
+```python
+async def transfer(request_id: str, source: Account, amount: Decimal) -> None:
+    async with client.transaction(token=request_id) as tx:
+        tx.create(Transfer(transfer_id=request_id, amount=amount))
+        tx.update(source, Account.balance.add(-amount))
+
+
+source = await accounts.get_or_raise("a1", consistent=True)
+await transfer(request_id[:30] + "-t", source, amount)
+retried = await accounts.get_or_raise("a1", consistent=True)  # the retry reads it again
+await transfer(request_id[:30] + "-t", retried, amount)
+assert retried.balance == 80
+```
+
+`create()` needs no token: its condition refuses a second item (`ItemAlreadyExistsError`), and
+a `save()` or `put()` writes the same values again. A `create()` that must tell "I created it
+before" from "someone else did" goes in a transaction with the token, as above.
 
 ## Writes with unknown outcome
 
@@ -404,30 +486,8 @@ code that handles lost races does not mistake a write that happened for one. It 
 Each one emits `request.outcome_unknown`. Reads have no outcome to lose: they raise the last
 attempt's error.
 
-A write that must apply exactly once even when the application repeats it (a payment, a stock
-count) can go alone into a transaction with a token of your own, such as the idempotency key of
-the request that asked for it. Within 10 minutes, DynamoDB applies the same token once:
-
-<!-- example: setup
-class Account(dynamoxy.Model, table="accounts"):
-    account_id: Attr[str] = partition_key()
-    balance: Attr[Decimal]
-
-
-await client.create_tables(Account)
-account = await Account.create(client, account_id="a1", balance=Decimal(100))
-request_id, amount = str(uuid.uuid4()), Decimal(10)
--->
-
-```python
-async with client.transaction(token=request_id) as tx:
-    tx.update(account, Account.balance.add(-amount))
-```
-
-The repeated transaction must be identical: automatic timestamps such as `updated_at()` change
-between calls, so for such models also make it refuse a repeat, for example with `tx.create()` of
-an item keyed by the request id ([idempotency tokens](transactions.md#idempotency-tokens)). It
-costs twice the write units of a single write.
+A write that must apply exactly once even when the application repeats it takes a token of
+your own: see [Retrying a request](#retrying-a-request).
 
 `RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout or a lost connection.
 A write whose attempt may have been applied raises `WriteOutcomeUnknownError` (a

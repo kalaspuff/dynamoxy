@@ -891,13 +891,16 @@ values too.
 
 dynamoxy's own retries of a commit reuse its idempotency token, so a retried commit is applied
 once, and a commit that puts or updates a model item settles an unknown outcome (section 13).
-To make *your* retries idempotent (a client repeating a request, a retry after a timeout), make
-the transaction refuse duplicates itself: `tx.create()` an item keyed by the operation id
-(`Transfer(transfer_id=...)`) in it, and treat an `ItemAlreadyExistsError` of that step as
-"applied already" (read the record to answer). `client.transaction(token=transfer_id)` (1 to 36
-characters, unique across the account) only helps for 10 minutes, and only for an identical
-transaction: automatic fields (`created_at()`, `updated_at()`) change between attempts and make
-the repeat raise `IdempotentParameterMismatchError`.
+To make *your* retries idempotent (a client repeating a request, a retry after a timeout), pass
+the operation's id as `client.transaction(token=transfer_id)` (1 to 36 characters, unique across
+the account): the transaction made again with that token, also from a new request that read its
+instances again, is applied once. A repeat that is not the same request (automatic `updated_at()`
+timestamps, a version loaded since) is settled by the write ids the token derives; when another
+writer wrote the items in between, it raises `IdempotentParameterMismatchError`, which means
+"applied already" (read the items) as long as the token names only this transaction: another
+transaction or write with a used token raises it too, and is not applied. After 10 minutes DynamoDB forgets the token: a record
+created in the transaction (`tx.create(Transfer(transfer_id=...))`, whose `ItemAlreadyExistsError`
+says "applied already") protects repeats for good.
 
 Updates and deletes by key take the model: `tx.update(Account.key("a1"),
 Account.balance.add(5), model=Account)` (`model=` can be left out when the actions name the
@@ -1238,6 +1241,53 @@ allowlisted attribute names, sealed cursors, least-privilege IAM). Map `Validati
 504 (section 14). Measure what a request costs with
 `dynamoxy.collect()` (section 15) and expose it in logs.
 
+A request the client sends again (a timeout, a dropped connection, a queue's redelivery) must
+not apply its writes twice. Pass a token made from the request's idempotency key (an
+`Idempotency-Key` header, a message id; 1 to 36 characters) as `token=` to `update()` and
+`delete()` (by key or of an instance) and to `client.transaction()`, and bound the handler with
+`dynamoxy.deadline()` rather than `asyncio.timeout()`. The retry, within 10 minutes, returns
+what the first attempt wrote instead of applying it again (ADR 0046; a write with a token is a
+one-operation transaction: twice the write units). A token names exactly one write or
+transaction (it is DynamoDB's `ClientRequestToken`): another write with the same token raises
+`IdempotentParameterMismatchError` and is not applied, so a handler with several writes puts
+them in one `client.transaction(token=key)` or gives each its own token (`f"{key}:debit"`). With
+that rule, `IdempotentParameterMismatchError` on a retry means the first attempt was applied and
+another writer wrote the item since: answer from a fresh read.
+`create()` needs no token (`ItemAlreadyExistsError` on the retry), nor does a `save()`/`put()`
+of the same values.
+
+<!-- example: new-namespace: a handler of its own -->
+
+<!-- example: setup
+from datetime import datetime
+from decimal import Decimal
+
+import dynamoxy
+from dynamoxy import Attr, Model, partition_key, updated_at
+
+
+class Account(Model, table="accounts"):
+    account_id: Attr[str] = partition_key()
+    balance: Attr[Decimal]
+    updated: Attr[datetime] = updated_at()
+
+
+client = dynamoxy.testing.memory_client(tables=(Account,))
+accounts = client.model(Account)
+await accounts.create(Account(account_id="a1", balance=Decimal(100)))
+-->
+
+```python
+async def withdraw(account_id: str, amount: Decimal, idempotency_key: str) -> Account:
+    with dynamoxy.deadline(2.5):  # the request's budget; a write cut at it is settled
+        return await accounts.update(Account.key(account_id), Account.balance.add(-amount), token=idempotency_key)
+
+
+first = await withdraw("a1", Decimal(10), "req-7f3a")
+again = await withdraw("a1", Decimal(10), "req-7f3a")  # the client's retry
+assert first.balance == again.balance == 90
+```
+
 Tests of such an application build it with a memory client (a factory parameter of the app, or
 a dependency override) and run its lifespan around the requests: httpx's `ASGITransport` does not
 run lifespans, so wrap it in `async with app.router.lifespan_context(app):`, or use FastAPI's
@@ -1320,11 +1370,12 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 - A cancelled call (`asyncio.timeout()`, a disconnected client, a failed `TaskGroup` sibling)
   raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
   wrote nothing and can run again; cut after, it may have been applied (guards stay consistent
-  with their items), and the instance keeps its old version. Running the same `create()`,
-  `put()`, `save()`, `update()` or `delete()` of the instance again settles it (its write id
-  stays on the instance; the same update is not applied twice). A write of another kind after
-  it, or one by key, may raise `VersionConflictError` caused by its own write: read the item
-  again and check before writing. Bound request handlers with `with dynamoxy.deadline(seconds):`
+  with their items), and the instance keeps its old version. The instance's next write settles
+  it, whatever its kind and also after a `client.transaction()` commit (its write id stays on
+  the instance): the same `create()` or `update()` returns without applying it twice, another
+  write is made on the item it left (a `save()` after a cut `update()` keeps the update and the
+  fields changed since). A write by key, or of an instance read again (a retried request), has
+  nothing pending: give it `token=` (section 12, Web applications). Bound request handlers with `with dynamoxy.deadline(seconds):`
   instead of `asyncio.timeout()`: a write cut at the deadline is settled by its write id. A transaction applied before the cancellation updates every
   instance first; its remaining `after_*` hooks do not run.
 

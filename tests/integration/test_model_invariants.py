@@ -28,6 +28,7 @@ from hypothesis.stateful import Bundle, invariant, rule
 
 import dynamoxy
 from dynamoxy import Attr, Model, PydanticModel, field, partition_key
+from dynamoxy.repository import new_write_id
 from tests.invariants import (
     FAULTS,
     GONE,
@@ -240,6 +241,15 @@ class Step:
     # The instance as it was when the step was made (predictions are made after it ran too).
     partial: bool = False
     loaded: Values | None = None  # the values of the item it was loaded with
+    token: str | None = None  # an update by key with an idempotency token (ADR 0046)
+    replayed: bool = False  # its token was used by an update that was applied: nothing changes
+
+    def tolerated(self, reference: Reference) -> tuple[type[BaseException], ...]:
+        """A repeat of an applied update: its request differs (a later timestamp) and another writer
+        wrote the item since, or another writer deleted the item it reads back."""
+        if not self.replayed:
+            return ()
+        return (dynamoxy.IdempotentParameterMismatchError, dynamoxy.ItemNotFoundError)
 
     def __repr__(self) -> str:
         target = repr(self.held) if self.held is not None else self.member_id
@@ -248,6 +258,8 @@ class Step:
             extras.append("upsert=True")
         if self.condition is not None:
             extras.append(f"name == {self.condition!r}")
+        if self.token is not None:
+            extras.append(f"token={self.token!r}{' (applied)' if self.replayed else ''}")
         if self.style != "repository":
             extras.append(f"style={self.style}")
         return f"{self.kind}({', '.join([target, *extras])})"
@@ -383,7 +395,7 @@ class Step:
             case "save":
                 return repository.save(instance)
             case "update":
-                return repository.update(target, *actions_built, upsert=self.upsert)
+                return repository.update(target, *actions_built, upsert=self.upsert, token=self.token)
             case "delete":
                 return repository.delete(target, condition=condition)
         raise AssertionError(self.kind)
@@ -419,6 +431,8 @@ class MemberMachine(InvariantMachine):
     def __init__(self) -> None:
         super().__init__()
         self.repository = self.client.model(self.model)
+        self.tokens: dict[str, bool] = {}  # by token: whether an update with it was applied
+        self.last_token: Step | None = None
 
     async def items(self) -> tuple[dict[Any, dict[str, Any]], dict[str, dict[str, Any]]]:
         """The member items by id, and the guard items by partition key (a raw, consistent scan)."""
@@ -524,6 +538,7 @@ class MemberMachine(InvariantMachine):
                 return
             raise AssertionError("refresh() of a missing item should raise ItemNotFoundError")
         self.run(self.repository.refresh(member))
+        held.pending = []  # it holds the item as stored: nothing of its own is pending (ADR 0046)
         assert values_of(member) == self.reference[member.member_id]
         stored = self.run(self.repository.get(member.member_id, consistent=True))
         assert as_dict(stored) == as_dict(member)
@@ -624,6 +639,25 @@ class MemberMachine(InvariantMachine):
         if len(steps) < 2:
             return
         self.attempt(Operation(steps, transaction=True))
+
+    @rule(member_id=st.sampled_from(IDS), chosen=action_lists, upsert=st.booleans(), again=st.booleans())
+    def update_by_key_with_token(self, member_id: str, chosen: list[Action], upsert: bool, again: bool) -> None:
+        """An update by key with an idempotency token, or the last one again (a retry, ADR 0046)."""
+        if upsert and not any(action.kind == "set_email" for action in chosen):
+            upsert = False  # an upsert must set the unique email
+        if again and self.last_token is not None:
+            step = self.last_token
+        else:
+            step = Step("update", member_id, chosen=tuple(chosen), upsert=upsert, token=self.label("token"))
+        token = step.token
+        assert token is not None
+        step = dataclasses.replace(step, replayed=self.tokens.get(token, False))
+        self.attempt(Operation([step]))
+        items, _ = self.run(self.items())
+        item = items.get(step.member_id)
+        applied = item is not None and item.get("_wid") == new_write_id(f"{token}#0")
+        self.tokens[token] = self.tokens.get(token, False) or applied
+        self.last_token = step
 
     # ---- rules: interleavings and faults ------------------------------------------------------
 

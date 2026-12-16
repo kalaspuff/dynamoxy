@@ -157,6 +157,18 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   (`WriteOutcomeUnknownError` for a write that may have been applied, settled by its write id),
   and `request.gave_up`/`batch.incomplete` say `reason="deadline"`; unlike `asyncio.timeout()`,
   nothing is cancelled ([ADR 0044](docs/adr/0044-call-deadlines.md), #358).
+- Retried requests apply their writes once: `update()` and `delete()` (by key or of an instance)
+  take `token=`, an idempotency key of the application's (the request's `Idempotency-Key`, a
+  message id), and run as a one-operation transaction with that `ClientRequestToken`, so that the
+  same write sent again within 10 minutes is not applied twice, whatever other writers did
+  meanwhile (twice the write units; an update by key reads the item back, a delete returns
+  `None`). A `client.transaction(token=...)` made again that is not the same request (an
+  `updated_at()` timestamp, a version loaded since), which DynamoDB refuses with
+  `IdempotentParameterMismatchError`, or that comes after DynamoDB forgot the token, succeeds
+  when an item holds the write id the token derives: its puts and updates now also require that
+  the item does not hold it yet
+  ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md),
+  [retrying a request](docs/guides/errors-and-retries.md#retrying-a-request), #337).
 - `Client(hook_tasks=1000)` bounds the async event hooks running at once: each event an async
   hook matched started a task without a limit (26,667 tasks and +134 MB with a slow hook under
   20,000 concurrent gets). Past it, events are dropped for async hooks, counted in
@@ -422,6 +434,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   twice. Its next `update()` settles it by the write id: the same update returns the item it
   left without applying it again, another applies on top; a `delete()` that finds the item gone
   returns as deleted ([ADR 0044](docs/adr/0044-call-deadlines.md), #337).
+- Writes of an instance cut after they were sent are settled by its next write of any kind, and
+  after a `client.transaction()` commit too: a `save()` after a cut `update()` raised
+  `VersionConflictError` for its own write (and a `put()` replaced what the update did); it now
+  writes the item the update left with the fields changed since on top. An `update()` after a
+  cut `save()` applies on the saved item, and a `delete()` deletes it
+  ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md), #337).
 - The in-memory backend took three kinds of request DynamoDB refuses, so tests on it passed
   where production fails with a `ValidationError`: a condition or filter whose first operand
   is named again by its others (`a = a`, `a IN (b, a)`, `begins_with(a, a)`; `contains` was
