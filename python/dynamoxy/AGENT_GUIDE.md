@@ -1476,15 +1476,20 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
 - `testing.memory_client(store=...)`: clients sharing a `dynamoxy.MemoryStore` share data.
 - `testing.create_tables(client_or_store, *models)` and `testing.memory_client(tables=(User,))`
   create tables at once, without awaiting (`ACTIVE`, TTL enabled), for synchronous fixtures and
-  factories; `store.clear()` empties every table and keeps its definition, and `store.reset()`
-  deletes the tables too.
+  factories; `testing.clear(client_or_store)` empties every table and keeps its definition, and
+  `testing.reset(...)` deletes the tables too.
 - `testing.inject_fault(client, operation="PutItem", error="throttling", times=2)`: throttling,
   server errors, latency (`latency=0.5`), unprocessed batch items (`unprocessed=True`) and
   lost responses of applied writes (`lose_response=True`) and refused connections, which send
   nothing (`refuse_connection=True`). Faults belong to the store, so every client of it
   (`client.store`) meets them; they are used in the order they were injected, and
-  `client.store.clear_faults()` drops the rest. A lost response followed by throttling of every
-  retry (`times=3`) makes an unknown outcome, which settles or raises
+  `testing.clear_faults(client)` drops the rest. `inject_fault()` returns the fault
+  (`fault.triggered` calls affected, `fault.pending`, `fault.cancel()`), and
+  `testing.pending_faults(client)` lists those still waiting: assert on them rather than assume a
+  fault fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
+  `table=User` names a model's table. Misspelt operations or errors, `times=0` and table names
+  without the client's `table_prefix` raise `ValueError`. A lost response followed by throttling
+  of every retry (`times=3`) makes an unknown outcome, which settles or raises
   `WriteOutcomeUnknownError` as section 13 says (writes with guard items of `unique` fields are
   one `TransactWriteItems`: inject the faults on that operation).
 - Concurrent calls (`asyncio.gather`) interleave on the memory backend as they would on DynamoDB;
