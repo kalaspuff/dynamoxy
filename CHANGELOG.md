@@ -219,6 +219,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   matched lifecycle hooks could be left out of the cached route for good, and a model without an
   entity in a table of more than 100 entity models failed every read with `ValueError` (DynamoDB's
   `IN` takes at most 100 values); its filter now excludes them 100 at a time.
+- `update()` (and `tx.update()`) that changed a field a unique templated attribute reads
+  (`email_key = field(template="EMAIL#{tenant_id}#{email}", unique=True)`) rendered the attribute
+  again but left its guard item behind: the new value was not reserved and the old one stayed
+  taken. The update moves the guard now, as `save()` did.
 - A value DynamoDB cannot store (a NaN, a number out of range) in a transaction, a batch, a
   batch writer, a PartiQL statement or a cursor raised `TypeError` or `ValueError` where the same
   value in a `put()` raised `ValidationError`; all raise `ValidationError` now (#304).
@@ -252,6 +256,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `cargo doc` of the core built with a broken link; CI builds the docs with `-D warnings` (#328).
 - Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
   they were clamped to another number.
+- Hooks of the core's events (`request.retry`, `request.throttled`, `batch.*`, ...) ran in the
+  context of whichever call delivered them next: an async hook that wrote without a client wrote
+  through another request's `dynamoxy.use()` client, and its calls were recorded in that
+  request's `collect()` block. They run in an empty context now.
+- `table.wait_until_active()`/`wait_until_deleted()` (and the waits of `create_tables()` and
+  index changes) overran their `timeout` by a slow `DescribeTable`'s whole time and retries;
+  the wait ends at the timeout.
 - The public API is type-complete: `pyright --verifytypes dynamoxy` scored 82.4%, with 291
   attributes and overrides (`Client.timeout`, `ModelSchema.codecs`, `Repository.table`,
   `DynamoxyError.message` of subclasses, ...) whose types checkers could infer differently, and
@@ -280,6 +291,17 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   the update: the instance (or the item returned for a key) takes the update evaluated on the
   item the plan read.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
+- Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
+  five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
+  client, closed or not): instruments are created once an SDK is set.
+- `client.close()` kept the client's pooled HTTP connections open until their idle timeout (or
+  until the client was garbage-collected): they close at once now. `metrics()` answers with the
+  counters as they were at the close.
+- Concurrent `update()` calls of one item that change a unique value, or a field a key template
+  reads (an increment of a leaderboard's score with a rank rendered from it), failed with a bare
+  `ConditionalCheckFailedError` for all but two writers, although the caller gave no condition:
+  such writes read the item and plan again up to ten times, with a short random delay, and say
+  that other writers kept changing the item when they give up. So do `put()`, `save()` and `delete()`.
 
 ### Performance
 

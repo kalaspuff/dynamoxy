@@ -19,6 +19,7 @@ durations - never item contents.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import fnmatch
 import logging
 import threading
@@ -283,49 +284,63 @@ class EventDispatcher:
             or any(fnmatch.fnmatchcase(kind.value, pattern) for pattern, _ in self._hooks)
         ]
 
-    def emit(self, kind: EventKind, message: str, fields: Mapping[str, Any] | None = None) -> None:
-        """Builds and dispatches an event (Python-side kinds)."""
+    def emit(
+        self, kind: EventKind, message: str, fields: Mapping[str, Any] | None = None, *, isolated: bool = False
+    ) -> None:
+        """Builds and dispatches an event (Python-side kinds; ``isolated``: hooks run in an empty context)."""
         if not self.wants(kind):
             return
-        self.dispatch_event(Event(kind=kind, message=message, fields=dict(fields or {}), level=self.level(kind)))
+        event = Event(kind=kind, message=message, fields=dict(fields or {}), level=self.level(kind))
+        self.dispatch_event(event, isolated=isolated)
 
     def dispatch(self, raw: Iterable[tuple[str, str, Mapping[str, str]]]) -> None:
-        """Delivers raw events from the core."""
+        """Delivers raw events from the core.
+
+        Their hooks run in an empty context: the core's events are delivered by whichever call
+        or task drains them next, whose context (a ``dynamoxy.use()`` scope, a ``collect()``
+        block, the current span) is not the one of the call they are about.
+        """
         for name, message, fields in raw:
             try:
                 kind = EventKind(name)
             except ValueError:  # a newer core with kinds this Python layer does not know
                 continue
-            self.dispatch_event(Event(kind=kind, message=message, fields=dict(fields), level=self.level(kind)))
+            event = Event(kind=kind, message=message, fields=dict(fields), level=self.level(kind))
+            self.dispatch_event(event, isolated=True)
 
-    def dispatch_event(self, event: Event) -> None:
-        """Logs ``event`` and calls the hooks that match it."""
+    def dispatch_event(self, event: Event, *, isolated: bool = False) -> None:
+        """Logs ``event`` and calls the hooks that match it (each in an empty context when ``isolated``)."""
         self._log(event)
         for hook in self._route(event.kind).hooks:
+            context = contextvars.Context() if isolated else None
             try:
-                result = hook(event)
+                result = context.run(hook, event) if context is not None else hook(event)
             except Exception as error:  # noqa: BLE001 - a failing hook must never break the library
-                self._hook_failed(event, hook, error)
+                self._hook_failed(event, hook, error, isolated=isolated)
                 continue
             if isinstance(result, Awaitable):
-                self._schedule(event, hook, result)
+                self._schedule(event, hook, result, context)
 
-    def _schedule(self, event: Event, hook: EventHook, result: Awaitable[None]) -> None:
+    def _schedule(
+        self, event: Event, hook: EventHook, result: Awaitable[None], context: contextvars.Context | None = None
+    ) -> None:
         async def run() -> None:
             try:
                 await result
             except Exception as error:  # noqa: BLE001 - a failing hook must never break the library
-                self._hook_failed(event, hook, error)
+                self._hook_failed(event, hook, error, isolated=context is not None)
 
         try:
-            task = asyncio.get_running_loop().create_task(run(), name=f"dynamoxy-hook-{event.kind.value}")
+            task = asyncio.get_running_loop().create_task(
+                run(), name=f"dynamoxy-hook-{event.kind.value}", context=context
+            )
         except RuntimeError:  # no running loop: run to completion now
             asyncio.run(run())
             return
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def _hook_failed(self, event: Event, hook: EventHook, error: Exception) -> None:
+    def _hook_failed(self, event: Event, hook: EventHook, error: Exception, *, isolated: bool = False) -> None:
         name = getattr(hook, "__qualname__", repr(hook))
         if event.kind is EventKind.HOOK_FAILED:  # never recurse
             _logger.error("event hook %s failed while handling hook.failed: %r", name, error)
@@ -339,10 +354,11 @@ class EventDispatcher:
         self._log(failure, exc_info=error)
         for pattern, other in list(self._hooks):
             if other is not hook and fnmatch.fnmatchcase(failure.kind.value, pattern):
+                context = contextvars.Context() if isolated else None  # as the failed hook's event
                 try:
-                    result = other(failure)
+                    result = context.run(other, failure) if context is not None else other(failure)
                     if isinstance(result, Awaitable):
-                        self._schedule(failure, other, result)
+                        self._schedule(failure, other, result, context)
                 except Exception:
                     _logger.exception("event hook %r failed for hook.failed", other)
 
