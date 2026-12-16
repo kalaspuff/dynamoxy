@@ -128,16 +128,30 @@ def as_dict(instance: Any) -> dict[str, Any]:
     return instance.to_dict()
 
 
+@dataclasses.dataclass(frozen=True)
+class Pending:
+    """A write of a held instance whose outcome is unknown."""
+
+    kind: str  # put (create, put, save), update or delete
+    item: dict[str, Any] | None  # the item it left stored, if it was applied (not a delete)
+    call: Any = None  # an update's actions and upsert, which tell the same update again
+
+
+def family(kind: str) -> str:
+    return "put" if kind in ("create", "put", "save") else kind
+
+
 @dataclasses.dataclass
 class Held:
     """An instance the test holds (loaded, stale, deleted, fresh or partial)."""
 
     label: str
     instance: Any
-    # Its create/put/save writes whose outcome is unknown (cancelled after it was planned, or an
-    # unknown outcome), the last PENDING_WRITES: the item the write stored if it was applied, else
-    # None. Its next create/put/save that finds one of these items stored settles it (ADR 0044).
-    pending: list[dict[str, Any] | None] = dataclasses.field(default_factory=list)
+    # Its writes whose outcome is unknown (cancelled after it was planned, or an unknown outcome),
+    # the last PENDING_WRITES (ADR 0044). Its next write of the same kind settles one: a
+    # create/put/save or an update that finds the item one left stored, a delete that finds the
+    # item gone.
+    pending: list[Pending] = dataclasses.field(default_factory=list)
 
     @property
     def partial(self) -> bool:
@@ -344,15 +358,18 @@ class InvariantMachine(RuleBasedStateMachine):
         self.run(self._attempt(operation))
 
     def predict(
-        self, operation: Operation, reference: Reference, versions: Versions, *, settling: bool = False
+        self, operation: Operation, reference: Reference, versions: Versions, *, settling: str | None = None
     ) -> Outcome:
-        if settling:
-            # The instance's own earlier write is stored (ADR 0044): a create() of the values it
-            # stored returns as created and writes nothing; otherwise (a put()/save(), or a create()
-            # of values changed since) the instance's values are written again on the stored version.
+        """The expected outcome; ``settling`` (see :meth:`settling`) when it settles an earlier write."""
+        if settling == "nothing":
+            return Ok(dict(reference))
+        if settling == "write":
+            # The instance's own earlier write is stored (ADR 0044): a put()/save(), or a create()
+            # of values changed since, writes the instance's values again on the stored version;
+            # another update than the earlier one applies on the item it left.
             step = operation.steps[0]
-            if step.kind == "create" and step.values == reference.get(step.key):
-                return Ok(dict(reference))
+            if step.kind == "update":
+                return dataclasses.replace(step, version=None).predict(reference, versions)
             return dataclasses.replace(step, kind="put").predict(reference, versions)
         return operation.predict(reference, versions, self.valid)
 
@@ -362,17 +379,39 @@ class InvariantMachine(RuleBasedStateMachine):
         if operation.transaction or len(operation.steps) != 1:
             return None
         step = operation.steps[0]
-        if step.kind not in ("create", "put", "save") or step.held is None:
+        if step.held is None:
             return None
+        if step.kind == "delete":
+            return step.held
         return step.held if schema_of(type(step.held.instance)).write_ids else None
 
-    def settling(self, operation: Operation, items: Mapping[Any, dict[str, Any]]) -> bool:
-        """Whether the operation finds one of its instance's pending writes stored, exactly."""
+    @staticmethod
+    def call_of(step: Any) -> Any:
+        return (step.chosen, step.upsert) if step.kind == "update" else None
+
+    def settling(self, operation: Operation, items: Mapping[Any, dict[str, Any]]) -> str | None:
+        """Whether the operation settles one of its instance's pending writes (ADR 0044).
+
+        ``"nothing"``: it returns as the earlier write left the item (a create of the values it
+        stored, the same update again, a delete of an item that is gone); ``"write"``: it writes
+        on the item the earlier write left; ``None``: it finds no pending write of its own.
+        """
         held = self.pending_holder(operation)
         if held is None:
-            return False
-        current = items.get(operation.steps[0].key)
-        return current is not None and any(entry == current for entry in held.pending if entry is not None)
+            return None
+        step = operation.steps[0]
+        current = items.get(step.key)
+        kind = family(step.kind)
+        if kind == "delete":
+            return "nothing" if current is None and any(p.kind == "delete" for p in held.pending) else None
+        matches = [p for p in held.pending if p.kind == kind and p.item is not None and p.item == current]
+        if not matches or current is None:
+            return None
+        if step.kind == "create" and step.values == self.value_of(current):
+            return "nothing"
+        if step.kind == "update" and matches[-1].call == self.call_of(step):
+            return "nothing"
+        return "write"
 
     async def _attempt(self, operation: Operation) -> None:
         before_items, _ = await self.items()
@@ -525,16 +564,16 @@ class InvariantMachine(RuleBasedStateMachine):
         raced: bool = False,
         snapshots: list[Any] | None = None,
         also: tuple[type[BaseException], ...] = (),
-        settled: bool = False,
+        settled: str | None = None,
     ) -> None:
         """Checks what ``operation`` did against ``expected``, and moves the reference on.
 
-        ``settled``: the operation found its instance's own earlier write stored (ADR 0044).
+        ``settled``: the operation settles its instance's own earlier write (ADR 0044, :meth:`settling`).
         """
         before = self.reference
         holder = self.pending_holder(operation)
         if settled:
-            event(f"{operation.kind} settled its earlier write: {type(error).__name__ if error else 'ok'}")
+            event(f"{operation.kind} settled its earlier write ({settled}): {type(error).__name__ if error else 'ok'}")
         what = f"{operation!r} (fault={fault}, raced={raced})"
         event(
             f"{operation.kind}{' raced' if raced else ''}{' fault' if fault else ''}: "
@@ -559,7 +598,7 @@ class InvariantMachine(RuleBasedStateMachine):
             await self.check_store(self.reference)
             await self.check_cancelled(operation, snapshots)
             if holder is not None and self.cancel_planned:
-                await self.keep_pending(holder, operation, before_items)
+                await self.keep_pending(holder, operation, before_items, snapshots)
             return
         if isinstance(error, dynamoxy.WriteOutcomeUnknownError):
             assert fault is not None, f"{what}: an unknown outcome without a fault: {error!r}"
@@ -573,7 +612,7 @@ class InvariantMachine(RuleBasedStateMachine):
             await self.check_store(self.reference)
             self.check_unchanged(operation, snapshots, error)
             if holder is not None:
-                await self.keep_pending(holder, operation, before_items)
+                await self.keep_pending(holder, operation, before_items, snapshots)
             return
         allowed: tuple[type[BaseException], ...] = (expected.errors if isinstance(expected, Fails) else ()) + also
         for step in operation.steps:
@@ -592,12 +631,26 @@ class InvariantMachine(RuleBasedStateMachine):
         await self.check_store(before)
         self.check_unchanged(operation, snapshots, error)
 
-    async def keep_pending(self, held: Held, operation: Operation, before_items: Mapping[Any, dict[str, Any]]) -> None:
-        """A write of ``held`` whose outcome is unknown: its next create/put/save settles it if it was applied."""
-        key = operation.steps[0].key
+    async def keep_pending(
+        self,
+        held: Held,
+        operation: Operation,
+        before_items: Mapping[Any, dict[str, Any]],
+        snapshots: list[Any] | None,
+    ) -> None:
+        """A write of ``held`` whose outcome is unknown: its next write of the same kind may settle it.
+
+        Not when the instance took what the write left (a transaction applied, whose read of the
+        item was cut): it knows the outcome.
+        """
+        if snapshots is not None and self.snapshot(held.instance) != snapshots[0]:
+            return
+        step = operation.steps[0]
         items, _ = await self.items()
-        applied = items.get(key) if items.get(key) != before_items.get(key) else None
-        held.pending = [*held.pending, applied][-PENDING_WRITES:]
+        after = items.get(step.key)
+        applied = after if after != before_items.get(step.key) else None
+        entry = Pending(family(step.kind), applied, self.call_of(step))
+        held.pending = [*held.pending, entry][-PENDING_WRITES:]
 
     def snapshot(self, instance: Any) -> Any:
         return (as_dict(instance), instance.is_loaded)
@@ -634,11 +687,11 @@ class InvariantMachine(RuleBasedStateMachine):
         snapshots: list[Any] | None,
         *,
         raced: bool = False,
-        settled: bool = False,
+        settled: str | None = None,
     ) -> None:
         """After a success: instances match their items, versions changed and timestamps moved on.
 
-        A ``settled`` create wrote nothing: its earlier write, applied, created the item.
+        An operation that ``settled`` its earlier write with ``"nothing"`` to write left the item as it was.
         """
         items, _ = await self.items()
         instances = iter(zip(operation.instances, snapshots or [], strict=True))
@@ -650,7 +703,7 @@ class InvariantMachine(RuleBasedStateMachine):
                 # process) may store a later one first, as DynamoDB keeps no time of its own.
                 if not raced:
                     assert after["created_at"] <= after["updated_at"], f"{step!r}: created after it was updated"
-                if before is not None and settled and step.kind == "create" and step.values == self.value_of(before):
+                if before is not None and settled == "nothing":
                     assert after == before, f"{step!r} settled its earlier write, and wrote nothing"
                 elif before is not None:
                     assert after["version"] != before["version"], f"{step!r} did not change the version"
