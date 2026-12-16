@@ -220,6 +220,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `Client(table_prefix=None)` was accepted and prefixed every table with `None`; a prefix that
   is not a `str` raises `TypeError`. A value that is not JSON in a JSON field is reported as "a
   value of type X" (it read "a object").
+- `update()` (and `tx.update()`) that changed a field a unique templated attribute reads
+  (`email_key = field(template="EMAIL#{tenant_id}#{email}", unique=True)`) rendered the attribute
+  again but left its guard item behind: the new value was not reserved and the old one stayed
+  taken. The update moves the guard now, as `save()` did.
 - A value DynamoDB cannot store (a NaN, a number out of range) in a transaction, a batch, a
   batch writer, a PartiQL statement or a cursor raised `TypeError` or `ValueError` where the same
   value in a `put()` raised `ValidationError`; all raise `ValidationError` now (#304).
@@ -253,6 +257,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `cargo doc` of the core built with a broken link; CI builds the docs with `-D warnings` (#328).
 - Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
   they were clamped to another number.
+- Hooks of the core's events (`request.retry`, `request.throttled`, `batch.*`, ...) ran in the
+  context of whichever call delivered them next: an async hook that wrote without a client wrote
+  through another request's `dynamoxy.use()` client, and its calls were recorded in that
+  request's `collect()` block. They run in an empty context now.
+- `table.wait_until_active()`/`wait_until_deleted()` (and the waits of `create_tables()` and
+  index changes) overran their `timeout` by a slow `DescribeTable`'s whole time and retries;
+  the wait ends at the timeout.
 - The public API is type-complete: `pyright --verifytypes dynamoxy` scored 82.4%, with 291
   attributes and overrides (`Client.timeout`, `ModelSchema.codecs`, `Repository.table`,
   `DynamoxyError.message` of subclasses, ...) whose types checkers could infer differently, and

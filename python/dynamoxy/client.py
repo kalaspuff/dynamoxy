@@ -595,6 +595,7 @@ class Client:
                 EventKind.EVENTS_DROPPED,
                 f"{dropped} events were dropped because the buffer was full",
                 {"dropped": dropped, "event_buffer": self.event_buffer},
+                isolated=True,  # reported by whichever call drains the buffer
             )
 
     def _dispatch_buffered(self, core: CoreClient) -> None:
