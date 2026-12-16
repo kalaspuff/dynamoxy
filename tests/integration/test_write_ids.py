@@ -2,7 +2,7 @@
 
 A write whose attempt may have been applied recognises it by its id (``test_faults.py``).
 Operations of a transaction store ids derived from its client request token, so that a transaction
-sent again with its token is identical (ADR 0035, ``test_unique_outcomes.py``); batches store none.
+sent again with its token is identical (ADR 0036, ``test_unique_outcomes.py``); batches store none.
 """
 
 from __future__ import annotations

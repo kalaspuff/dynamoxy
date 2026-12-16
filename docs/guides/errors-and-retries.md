@@ -208,7 +208,7 @@ it when an update was not sent again. If the item holds this write's id, the wri
 emit `request.outcome_settled`.
 
 Writes that run as a transaction settle the same way
-([ADR 0035](../adr/0035-model-transactions-settle-by-write-id.md)). A model with `unique` fields
+([ADR 0036](../adr/0036-model-transactions-settle-by-write-id.md)). A model with `unique` fields
 writes its item and guard items in one `TransactWriteItems` when a write sets, changes or
 removes a unique value; a transaction is applied whole or not at all, so the item holding this
 write's id proves that the guards were written too. A delete of such a model, which deletes the

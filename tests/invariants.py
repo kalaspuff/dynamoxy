@@ -20,7 +20,7 @@ and can make the next operation meet
   stays unknown), throttling, refused connections, a timeout or transaction conflicts. A
   ``WriteOutcomeUnknownError`` is settled by reading the table: the write was applied, or nothing
   changed. A transaction (a write with guard items, or one the test commits) that was applied must
-  not leave it unknown, unless no write id can settle it (ADR 0035): it deletes items only, with a
+  not leave it unknown, unless no write id can settle it (ADR 0036): it deletes items only, with a
   version or a condition.
 
 The normal suite runs a few examples of each machine; ``HYPOTHESIS_PROFILE=long`` (registered in
@@ -182,7 +182,7 @@ class Operation:
 
     @property
     def settles(self) -> bool:
-        """Whether an applied ``TransactWriteItems`` of the operation settles its unknown outcome (ADR 0035).
+        """Whether an applied ``TransactWriteItems`` of the operation settles its unknown outcome (ADR 0036).
 
         A transaction the test commits settles by the write id of an item it puts or updates; a
         write alone by the write id of its item, and a delete by its item being gone when the

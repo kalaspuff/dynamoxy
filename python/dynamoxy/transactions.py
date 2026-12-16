@@ -116,7 +116,7 @@ class Transaction:
     def __init__(self, client: Client, *, token: str | None = None) -> None:
         self.client = client
         self.token = check_token(token)
-        # The ClientRequestToken of the commit: write ids derive from it (ADR 0035).
+        # The ClientRequestToken of the commit: write ids derive from it (ADR 0036).
         self._request_token = self.token or str(uuid.uuid4())
         self._steps: list[_Step] = []
         self._committed = False
@@ -147,7 +147,7 @@ class Transaction:
     def _write_seed(self) -> str:
         """What the write id of the next operation derives from: the request token and its position.
 
-        The commit settles an unknown outcome by finding one of them in its item (ADR 0035); with
+        The commit settles an unknown outcome by finding one of them in its item (ADR 0036); with
         an idempotency token, the transaction planned again stores the same ids, and sends the
         same request.
         """
@@ -302,7 +302,7 @@ class Transaction:
             TransactionCanceledError: DynamoDB canceled the transaction; see
                 ``error.cancellation_reasons``.
             WriteOutcomeUnknownError: An attempt may have been applied and no item the
-                transaction puts or updates holds its write id (ADR 0035).
+                transaction puts or updates holds its write id (ADR 0036).
             ValueError: More than 100 operations, or none.
         """
         if self._committed:
@@ -360,7 +360,7 @@ class Transaction:
         """Returns when an item the transaction writes holds its write id: the transaction was applied.
 
         A transaction is applied whole or not at all, so one item that holds the id this
-        transaction derived for it proves that every operation was applied (ADR 0035). The items
+        transaction derived for it proves that every operation was applied (ADR 0036). The items
         are read with strong consistency, one by one, until one holds its id. Otherwise ``error``
         is raised: the transaction may not have been applied, may still be in flight, or another
         writer may have written its items since (a transaction of deletes and checks only, or of

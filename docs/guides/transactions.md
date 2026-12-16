@@ -140,7 +140,7 @@ transaction puts or updates a model item, `commit()` reads those items (consiste
 when one holds the write id the transaction stored in it: a transaction is applied whole or not
 at all. Otherwise (only deletes and checks, models with `write_ids=False`, or another writer
 wrote the items since) it raises `WriteOutcomeUnknownError`
-([ADR 0035](../adr/0035-model-transactions-settle-by-write-id.md),
+([ADR 0036](../adr/0036-model-transactions-settle-by-write-id.md),
 [errors and retries](errors-and-retries.md#writes-with-unknown-outcome)).
 
 ## Idempotency tokens

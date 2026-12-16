@@ -1,4 +1,4 @@
-"""Unknown outcomes of writes that write unique guard items (issue #290, ADR 0035).
+"""Unknown outcomes of writes that write unique guard items (issue #290, ADR 0036).
 
 A write of a model with unique fields that sets, changes or removes a unique value writes its
 item and guard items as one ``TransactWriteItems``. When the transaction's response is lost and

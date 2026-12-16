@@ -1,4 +1,4 @@
-# 0035: Model writes that run as transactions settle their unknown outcome by write id
+# 0036: Model writes that run as transactions settle their unknown outcome by write id
 
 Status: Accepted (amends [0016](0016-writes-store-a-write-id.md))
 

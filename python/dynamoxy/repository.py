@@ -139,7 +139,7 @@ def new_write_id(seed: str | None = None) -> str:
     From the operating system's random source: ids of different processes never follow one
     seeded sequence (an application may seed ``random``). Unless a ``seed`` derives it: the
     operations of a transaction derive theirs from its client request token, so that the
-    transaction planned again with an idempotency token sends the same request (ADR 0035).
+    transaction planned again with an idempotency token sends the same request (ADR 0036).
     """
     if seed is None:
         return os.urandom(8).hex()
@@ -224,7 +224,7 @@ class _WritePlan:
         self.write_id = write_id
         # A delete of a unique model's item and its guards (a transaction) whose only conditions
         # are that the item still holds the unique values it read: when its outcome is unknown,
-        # an item that is gone settles it (ADR 0035).
+        # an item that is gone settles it (ADR 0036).
         self.settles_when_gone = False
         # Whether the instance was loaded (a save of one without a version expects no version).
         self.loaded = loaded
@@ -329,7 +329,7 @@ class _WritePlan:
         ``WriteOutcomeUnknownError``). The item DynamoDB returned to the next attempt, or a
         consistent read when it returned none, holds this write's id only if the write was applied
         (ids are random): then the write succeeded, and an update returns that item. A write that
-        runs as a transaction with guard items settles the same way, by its item (ADR 0035). A
+        runs as a transaction with guard items settles the same way, by its item (ADR 0036). A
         delete of a unique model's item (``settles_when_gone``) succeeded when the item is gone.
         Otherwise ``error`` is raised with the item as stored now (another writer may have written
         after this write, or the write may still be in flight).
@@ -1205,7 +1205,7 @@ class Repository[M]:
 
         A ``standalone`` put (not part of a transaction) stores a new write id. A put in a
         transaction stores the id its ``write_seed`` derives from the transaction's token, so that
-        the same transaction sent again with the same token is identical (ADR 0035).
+        the same transaction sent again with the same token is identical (ADR 0036).
         """
         schema = self.schema
         hooks = self.client.hooks
@@ -1997,7 +1997,7 @@ class Repository[M]:
         # Its conditions require only that the item holds the unique values it read: when another
         # writer deleted the item first, the delete planned again would succeed too, so an item
         # that is gone settles an unknown outcome. A version or the caller's condition cannot be
-        # told from the item that is gone: it stays unknown (ADR 0035).
+        # told from the item that is gone: it stays unknown (ADR 0036).
         write.settles_when_gone = old is not None and only_guards and len(plan.operations) > 1
         return write
 
@@ -2358,7 +2358,7 @@ class Repository[M]:
 
         A fix writes guard items only, which store no write id. It is idempotent: when the guard
         is as the fix leaves it (created for, or given to, the item that holds the value, or
-        deleted), what the repair asked for holds, whichever attempt or writer made it so (ADR 0035).
+        deleted), what the repair asked for holds, whichever attempt or writer made it so (ADR 0036).
         """
         schema = self.schema
         if isinstance(fix, MissingGuard):
