@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import threading
 import time
 import warnings
 import weakref
@@ -447,6 +448,7 @@ class Client:
         self._recorder = TelemetryRecorder(telemetry, region=region, endpoint=endpoint_url)
         self._core_client: CoreClient | None = None
         self._connect_lock = LoopLocal(asyncio.Lock)
+        self._connect_guard = threading.Lock()
         self._key_attribute_cache: dict[tuple[str, str | None], tuple[str, ...]] = {}
         self._models: dict[type[Any], Repository[Any]] = {}
         self._pump_task: asyncio.Task[None] | None = None
@@ -501,20 +503,41 @@ class Client:
         if core is not None:
             return core
         async with self._connect_lock.get():
-            if self._core_client is None:
-                if self.store is not None:
-                    core = CoreClient.memory(self.to_core(), self.store)
-                else:
-                    core = await CoreClient.connect(self.to_core())
-                self._core_client = core
-                self._update_event_filter()
-                self.events.emit(
-                    EventKind.CLIENT_CONNECTED,
-                    f"connected to {'the in-memory DynamoDB' if self.store is not None else 'DynamoDB'}",
-                    {"backend": core.backend, "region": self.region or "", "endpoint": self.endpoint_url or ""},
-                )
-        assert self._core_client is not None
-        return self._core_client
+            if self._closed:  # closed while this task waited for the lock
+                raise _core.ShutdownError("this dynamoxy client is closed; create a new Client")
+            current = self._core_client
+            if current is not None:  # connected by another task of this loop meanwhile
+                return current
+            if self.store is not None:
+                core = CoreClient.memory(self.to_core(), self.store)
+            else:
+                core = await CoreClient.connect(self.to_core())
+            # The lock above is one per event loop: loops of other threads may connect at the
+            # same time. The first core client stays; the others are closed unused.
+            with self._connect_guard:
+                # Not on a client that close() closed meanwhile (from another thread, or this
+                # loop while the connection was made): it would never close this core client.
+                # close() sets _closed under the same guard.
+                closed = self._closed
+                current = self._core_client
+                won = current is None and not closed
+                if won:
+                    self._core_client = core
+            if not won:
+                core.close()
+                if closed or current is None:
+                    raise _core.ShutdownError("this dynamoxy client is closed; create a new Client")
+                return current
+            self._update_event_filter()
+            self.events.emit(
+                EventKind.CLIENT_CONNECTED,
+                f"connected to {'the in-memory DynamoDB' if self.store is not None else 'DynamoDB'}",
+                {"backend": core.backend, "region": self.region or "", "endpoint": self.endpoint_url or ""},
+            )
+        # The core client installed above, not self._core_client, which a close() of another
+        # thread (or a sync hook of client.connected) may have dropped since: a call on it then
+        # gets the closed core client's ShutdownError, never an AssertionError.
+        return core
 
     def _update_event_filter(self) -> None:
         if self._core_client is not None:
@@ -571,7 +594,8 @@ class Client:
             cancelled = error  # closed all the same: a cancelled shutdown must not leave the client open
         finally:
             self._closing = False
-        self._closed = True
+        with self._connect_guard:  # a connect of another thread installs no core client from now on
+            self._closed = True
         if self._unclosed is not None:
             self._unclosed.detach()
             self._unclosed = None
@@ -603,6 +627,18 @@ class Client:
         self.events.emit(EventKind.CLIENT_CLOSED, "client closed")
         if cancelled is not None:
             raise cancelled
+        await self.events.drain()
+
+    async def wait_for_hooks(self) -> None:
+        """Waits for the async event hooks still running on this event loop (and those they start).
+
+        Await it where an event loop ends while the client lives on: at the end of each AWS
+        Lambda invocation that runs ``asyncio.run()`` with a module-level client, whose end would
+        cancel the hooks (an ``operation.failed`` hook that writes an audit item). ``close()``
+        waits for them too. Cancelling it does not cancel the hooks.
+        """
+        if self._core_client is not None:
+            self._dispatch_buffered(self._core_client)
         await self.events.drain()
 
     @property

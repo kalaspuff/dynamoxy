@@ -336,6 +336,16 @@ class EventDispatcher:
                 await result
             except Exception as error:  # noqa: BLE001 - a failing hook must never break the library
                 self._hook_failed(event, hook, error, isolated=context is not None)
+            except asyncio.CancelledError:
+                # Nothing in dynamoxy cancels hooks: their event loop ended (asyncio.run() of a
+                # Lambda invocation) or the application cancelled the task. Not silently.
+                _logger.warning(
+                    "event hook %s for %s was cancelled before it finished (did its event loop end? "
+                    "await client.wait_for_hooks() before it does)",
+                    getattr(hook, "__qualname__", repr(hook)),
+                    event.kind.value,
+                )
+                raise
 
         try:
             loop = asyncio.get_running_loop()

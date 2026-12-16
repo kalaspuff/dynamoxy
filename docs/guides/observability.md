@@ -76,7 +76,9 @@ never affects the operation; it emits `hook.failed`. Events of a call reach hook
 returns, however many there are; async hooks run as tasks, at most `Client(hook_tasks=...)`
 (1000) at once: past it, events are dropped for async hooks (`client.events.dropped_hooks`
 counts them, and a warning is logged when dropping starts and when it ends), so keep async
-hooks quick, or queue slow work yourself. `close()` waits for those of the current event loop before it
+hooks quick, or queue slow work yourself. `await client.wait_for_hooks()` waits for those
+of the current event loop (before an `asyncio.run()` ends, which would cancel them: dynamoxy
+logs a warning for a hook cancelled so), and `close()` waits for them before it
 closes the client, so they may still use it (an `operation.failed` hook that writes an audit
 item); a hook that calls `close()` itself is not waited for. A `close()` that is cancelled
 (an `asyncio.timeout()` around it, a cancelled shutdown task) stops waiting for them, closes

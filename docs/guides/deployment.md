@@ -24,7 +24,11 @@
   connects lazily on first use. Connections idle for longer than `connection_idle_timeout`
   (30 s) are closed rather than reused, so the first call after a long-frozen environment opens
   a new connection instead of failing on one the network dropped. Setting it as the default
-  client (`set_default_client()`) at module level, next to its creation, is fine there.
+  client (`set_default_client()`) at module level, next to its creation, is fine there. A
+  handler that runs `asyncio.run()` per invocation should `await client.wait_for_hooks()` before
+  it returns when the client has async event hooks: the end of `asyncio.run()` cancels hooks
+  still running (an `operation.failed` hook that writes an audit item), and dynamoxy logs a
+  warning for each.
 - Bound a Lambda invocation (or any request with a deadline) by the time it has: an attempt
   `timeout` of a second or two, `RetryPolicy(total_timeout=...)` below the time the caller waits
   (API Gateway gives up after 29 s; the function's own timeout), and a `dynamoxy.deadline()` of
@@ -37,6 +41,8 @@
   to deadlocks`) when a process forks after its first dynamoxy call, which starts the runtime's
   threads. Fork before the first call, or use the `spawn` or `forkserver` start method of
   `multiprocessing`; either way, the child creates its own client.
+- Several threads may share one client, each with its own event loop: the first calls of loops
+  that start at once connect it once.
 
 ## Synchronous callers
 

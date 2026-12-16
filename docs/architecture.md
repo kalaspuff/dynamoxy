@@ -271,11 +271,17 @@ These are relied upon across layers; tests cover each of them.
   transaction) is applied atomically: it reads ranges of keys (a partition, a scan segment,
   the rest of a PartiQL page) and keeps table and index sizes as items change, so describing a table, a
   page of a PartiQL `SELECT` and item collection metrics cost the same whatever the table's size.
-- **Python**: no threads. Each `Client` has a per-event-loop connect lock (`LoopLocal`), so it
-  can be used from several loops (tests) in one process. Async hooks run as tasks; `close()`
-  drains them. The process-wide registries (models by table, entity claims) and the caches of
-  event routes and lifecycle hooks are read without a lock from any thread: writers take a lock,
-  and a cache stores what it computed only when no hook was added or model declared meanwhile.
+- **Python**: dynamoxy starts no threads, but one `Client` may be used from several event loops,
+  also loops of several threads (a thread pool of a synchronous framework, each with its own
+  `asyncio.run()`). Each loop has its own connect lock (`LoopLocal`), and a `threading.Lock`
+  (`_connect_guard`) decides between loops that connect at once: the first core client stays,
+  the others are closed unused, and `close()` sets `closed` under the same lock, so no connect
+  installs a core client on a closed client. Async hooks run as tasks of the loop whose call
+  delivered their event; `close()` drains those of its own loop, and `wait_for_hooks()` waits
+  for them where a loop is about to end (a Lambda invocation).
+  The process-wide registries (models by table, entity claims) and the caches of event routes
+  and lifecycle hooks are read without a lock from any thread: writers take a lock, and a cache
+  stores what it computed only when no hook was added or model declared meanwhile.
 
 ## Extension points
 
