@@ -148,6 +148,25 @@ note that unique guard items live under `_unique#...` partition keys.
 | Local index item collection | 10 GB per partition key value |
 | Partition throughput | about 3000 RCU and 1000 WCU per second |
 
+## Global tables
+
+dynamoxy's guarantees hold within one Region. A [global table](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GlobalTables.html)
+replicates between Regions in one of two modes, and each changes what holds:
+
+- **Multi-Region eventual consistency (MREC)**, the default: transactions are atomic only in the
+  Region where they run, and concurrent writes in two Regions resolve as last writer wins. Unique
+  values and versions are checked per Region: two Regions can each accept the same email, or each
+  a `save()` of the same version, and one write silently wins once they replicate. Route the
+  writes of a key (an account, a tenant) to one home Region, and read the others' data as
+  eventually consistent.
+- **Multi-Region strong consistency (MRSC)**: no transactions, no Time to Live and no local
+  secondary indexes. Writes of models with `unique=True` fields (transactions with their guard
+  items), `client.transaction()`, `ensure_tables()` of models with `ttl()` fields and models with
+  local indexes fail there with DynamoDB's error. A write that meets a write of the
+  same item in another Region fails with `ReplicatedWriteConflictException`, which applied
+  nothing: dynamoxy retries it like a transaction conflict, every write included, and raises
+  `ReplicatedWriteConflictError` when its attempts run out.
+
 ## Costs
 
 - On-demand tables bill per request unit; provisioned tables per capacity unit-hour.

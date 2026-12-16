@@ -10,9 +10,17 @@ use aws_sdk_dynamodb::error::{DisplayErrorContext, ProvideErrorMetadata, SdkErro
 use aws_sdk_dynamodb::operation::RequestId;
 use aws_sdk_dynamodb::types as sdk;
 
+use std::time::{Duration, SystemTime};
+
 use super::convert::optional_item;
-use crate::error::{CancellationReason, Error, ErrorKind, ServiceError};
+use crate::error::{CLOCK_SKEW_CODES, CancellationReason, Error, ErrorKind, ServiceError, ThrottlingReason};
 use crate::value::Item;
+
+/// A signature error whose response's `Date` is further than this from the local clock is a
+/// clock skew error: SigV4 accepts 5 minutes, so a refusal within them is not the clock's doing.
+/// (The SDK's threshold is 4 minutes, which would take a wrong secret key on a host 4 to 5 minutes
+/// off for skew.)
+const SKEW_THRESHOLD: Duration = Duration::from_secs(5 * 60);
 
 /// Details some error codes carry.
 pub enum Extra {
@@ -45,6 +53,44 @@ pub fn cancellation_reasons(error: &sdk::error::TransactionCanceledException) ->
             })
             .collect(),
     )
+}
+
+/// The `ThrottlingReasons` of a throttling error (`ProvisionedThroughputExceededException`,
+/// `ThrottlingException`, `RequestLimitExceeded`), found as the source of the operation's error.
+fn throttling_reasons(error: &(dyn std::error::Error + 'static)) -> Vec<ThrottlingReason> {
+    let Some(source) = error.source() else { return Vec::new() };
+    let reasons = if let Some(error) = source.downcast_ref::<sdk::error::ProvisionedThroughputExceededException>() {
+        error.throttling_reasons()
+    } else if let Some(error) = source.downcast_ref::<sdk::error::ThrottlingException>() {
+        error.throttling_reasons()
+    } else if let Some(error) = source.downcast_ref::<sdk::error::RequestLimitExceeded>() {
+        error.throttling_reasons()
+    } else {
+        return Vec::new();
+    };
+    reasons
+        .iter()
+        .filter_map(|reason| {
+            Some(ThrottlingReason {
+                reason: reason.reason()?.to_owned(),
+                resource: reason.resource().map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
+/// Whether the clock of the service that sent a response with this `Date` header differs from
+/// the local clock by more than [`SKEW_THRESHOLD`] (`now`: the local clock).
+fn skewed(date: Option<&str>, now: SystemTime) -> bool {
+    use aws_sdk_dynamodb::primitives::{DateTime, DateTimeFormat};
+    let Some(server) = date
+        .and_then(|date| DateTime::from_str(date, DateTimeFormat::HttpDate).ok())
+        .and_then(|date| SystemTime::try_from(date).ok())
+    else {
+        return false;
+    };
+    let skew = server.duration_since(now).unwrap_or_else(|error| error.duration());
+    skew > SKEW_THRESHOLD
 }
 
 fn reason_code(code: Option<&str>) -> String {
@@ -121,6 +167,16 @@ where
             if service.kind == ErrorKind::Other && status >= 500 {
                 service.kind = ErrorKind::Internal;
             }
+            // A signature refused while the clocks are minutes apart: the SDK corrected its
+            // clock from this response's `Date`, and a retry is signed with it.
+            if CLOCK_SKEW_CODES.contains(&service.code.as_str())
+                && skewed(context.raw().header("date"), SystemTime::now())
+            {
+                service.kind = ErrorKind::ClockSkew;
+            }
+            if service.kind == ErrorKind::Throttling {
+                service.throttling_reasons = throttling_reasons(error);
+            }
             match extra(error) {
                 Extra::None => {}
                 Extra::Item(item) => service.item = item,
@@ -170,15 +226,22 @@ where
     }
 }
 
-/// The HTTP status of a raw response (abstracted for testing).
+/// The HTTP status and headers of a raw response (abstracted for testing).
 pub trait HttpStatus {
     /// The status code.
     fn status_code(&self) -> u16;
+
+    /// The value of the header `name`, when the response has it.
+    fn header(&self, name: &str) -> Option<&str>;
 }
 
 impl HttpStatus for aws_sdk_dynamodb::config::http::HttpResponse {
     fn status_code(&self) -> u16 {
         self.status().as_u16()
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers().get(name)
     }
 }
 
@@ -230,6 +293,105 @@ mod tests {
         let input =
             PutItemInput { table_name: "t".into(), item: item([("pk", AttributeValue::s("a"))]), ..Default::default() };
         backend.put_item(input).await.unwrap_err()
+    }
+
+    /// A put answered by a local server with `status`, the extra `headers` and `body`.
+    async fn put_answered(status: &str, headers: &str, body: &str) -> Error {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/x-amz-json-1.0\r\nx-amzn-requestid: req-1\r\n\
+             {headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 8192];
+            let _ = stream.read(&mut buffer);
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let error = put_to(format!("http://127.0.0.1:{port}")).await;
+        server.join().unwrap();
+        error
+    }
+
+    #[tokio::test]
+    async fn a_signature_refused_while_the_clocks_are_minutes_apart_is_clock_skew() {
+        let body = r#"{"__type":"com.amazon.coral.service#InvalidSignatureException","message":"The request signature we calculated does not match the signature you provided."}"#;
+        // DynamoDB's clock (its Date) is hours behind the local clock.
+        let error = put_answered("400 Bad Request", "date: Wed, 01 Jan 2020 00:00:00 GMT\r\n", body).await;
+        assert_eq!(error.kind(), Some(ErrorKind::ClockSkew), "{error:?}");
+        assert!(error.is_retryable() && !error.may_have_been_applied());
+        // The same refusal from a service whose clock agrees: a signature problem.
+        let now = aws_sdk_dynamodb::primitives::DateTime::from(SystemTime::now())
+            .fmt(aws_sdk_dynamodb::primitives::DateTimeFormat::HttpDate)
+            .unwrap();
+        let error = put_answered("400 Bad Request", &format!("date: {now}\r\n"), body).await;
+        assert_eq!(error.kind(), Some(ErrorKind::AccessDenied), "{error:?}");
+        assert!(!error.is_retryable());
+        // An IAM denial is not a signature error, however far off the clocks are: the local
+        // clock stays off after the SDK corrects its own, so it would read as skew on every call.
+        let denied = r#"{"__type":"com.amazonaws.dynamodb.v20120810#AccessDeniedException","message":"User is not authorized to perform: dynamodb:PutItem"}"#;
+        let error = put_answered("400 Bad Request", "date: Wed, 01 Jan 2020 00:00:00 GMT\r\n", denied).await;
+        assert_eq!(error.kind(), Some(ErrorKind::AccessDenied), "{error:?}");
+        assert!(!error.is_retryable());
+    }
+
+    #[test]
+    fn skew_is_measured_from_the_date_header() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let date = |offset: i64| {
+            let at = if offset >= 0 {
+                now + Duration::from_secs(offset.unsigned_abs())
+            } else {
+                now - Duration::from_secs(offset.unsigned_abs())
+            };
+            aws_sdk_dynamodb::primitives::DateTime::from(at)
+                .fmt(aws_sdk_dynamodb::primitives::DateTimeFormat::HttpDate)
+                .unwrap()
+        };
+        assert!(skewed(Some(&date(-301)), now));
+        assert!(skewed(Some(&date(301)), now));
+        assert!(!skewed(Some(&date(-60)), now), "a minute is no skew");
+        assert!(!skewed(Some(&date(200)), now));
+        // SigV4 accepts 5 minutes: a refusal within them is not the clock's doing.
+        assert!(!skewed(Some(&date(-290)), now));
+        assert!(!skewed(Some(&date(290)), now));
+        assert!(!skewed(None, now));
+        assert!(!skewed(Some("not a date"), now));
+    }
+
+    #[tokio::test]
+    async fn throttling_reasons_are_kept() {
+        let body = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ThrottlingException","message":"Throughput exceeds the current capacity for one or more partitions.","throttlingReasons":[{"reason":"TableWriteKeyRangeThroughputExceeded","resource":"arn:aws:dynamodb:us-east-1:123456789012:table/t"},{"reason":"IndexWriteProvisionedThroughputExceeded"}]}"#;
+        let error = put_answered("400 Bad Request", "", body).await;
+        let service = error.as_service().unwrap_or_else(|| panic!("{error:?}"));
+        assert_eq!(service.kind, ErrorKind::Throttling);
+        assert_eq!(
+            service.throttling_reasons,
+            [
+                ThrottlingReason {
+                    reason: "TableWriteKeyRangeThroughputExceeded".into(),
+                    resource: Some("arn:aws:dynamodb:us-east-1:123456789012:table/t".into()),
+                },
+                ThrottlingReason { reason: "IndexWriteProvisionedThroughputExceeded".into(), resource: None },
+            ]
+        );
+        assert_eq!(service.request_id.as_deref(), Some("req-1"));
+        // ProvisionedThroughputExceededException carries them too (the SDK's model spells the
+        // member `ThrottlingReasons` there).
+        let body = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException","message":"slow down","ThrottlingReasons":[{"reason":"TableReadProvisionedThroughputExceeded"}]}"#;
+        let error = put_answered("400 Bad Request", "", body).await;
+        assert_eq!(error.as_service().unwrap().throttling_reasons[0].reason, "TableReadProvisionedThroughputExceeded");
+    }
+
+    #[tokio::test]
+    async fn a_replicated_write_conflict_is_a_retryable_conflict() {
+        let body = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ReplicatedWriteConflictException","message":"Write conflict with a concurrent write in another Region"}"#;
+        let error = put_answered("400 Bad Request", "", body).await;
+        assert_eq!(error.kind(), Some(ErrorKind::ReplicatedWriteConflict), "{error:?}");
+        assert!(error.is_retryable() && !error.may_have_been_applied());
     }
 
     #[tokio::test]

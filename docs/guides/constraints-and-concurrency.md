@@ -2,6 +2,8 @@
 
 DynamoDB guarantees two things natively: primary keys are unique, and a write can be conditional
 on the item's current state. dynamoxy builds the common invariants of applications on those.
+They hold within one Region: on a global table, see [Global tables](deployment.md#global-tables)
+for what each replication mode keeps.
 
 ## Unique values
 

@@ -75,7 +75,7 @@ macro_rules! event_kinds {
 
 event_kinds! {
     RequestRetry => ("request.retry", Info, "A request failed with a retryable error and will be retried after a delay."),
-    RequestThrottled => ("request.throttled", Warning, "DynamoDB throttled a request (ProvisionedThroughputExceeded, ThrottlingException, RequestLimitExceeded)."),
+    RequestThrottled => ("request.throttled", Warning, "DynamoDB throttled a request (ProvisionedThroughputExceeded, ThrottlingException, RequestLimitExceeded); `reasons` names its ThrottlingReasons and their tables or indexes, when DynamoDB gives them."),
     RequestGaveUp => ("request.gave_up", Error, "A request still failed with a retryable error and gives up: after its last attempt, when the next would start past total_timeout, or when the client's retry budget has too few tokens for another (field reason: max_attempts, total_timeout or retry_budget)."),
     RequestOutcomeUnknown => ("request.outcome_unknown", Warning, "A write may have been applied (an attempt timed out, lost its connection or got a 5xx), and no answer settled whether it was: it was not sent again, or the next attempt's answer may be the earlier attempt's doing."),
     RequestSlow => ("request.slow", Warning, "A request took longer than slow_operation_threshold."),

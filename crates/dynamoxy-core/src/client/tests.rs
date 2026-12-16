@@ -1545,3 +1545,188 @@ async fn a_slot_granted_past_total_timeout_starts_no_attempt() {
     assert_eq!(second.stats.attempts, 0);
     assert!(stored(&client, "b").await.is_none());
 }
+
+/// The next `times` calls of `operation` fail with `code` and `message`.
+fn fail_with(operation: &str, code: &str, message: &str, times: u32) -> Fault {
+    Fault {
+        operation: Some(operation.into()),
+        table: None,
+        kind: FaultKind::Error { code: code.into(), message: message.into() },
+        times,
+    }
+}
+
+const SIGNATURE_EXPIRED: &str =
+    "Signature expired: 20261216T010000Z is now earlier than 20261216T010500Z (20261216T011000Z - 5 min.)";
+
+#[tokio::test(start_paused = true)]
+async fn a_clock_skew_error_is_retried_once_at_once() {
+    let client = client_with_table(retry(RetryConfig { max_attempts: 5, budget: Some(100), ..config().retry })).await;
+    kinds(&client);
+    let backend = client.memory_backend().unwrap();
+    // The SDK corrected its clock from the refusal's Date: the next attempt is signed right.
+    backend.inject_fault(fail_with("PutItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1));
+    let started = Instant::now();
+    let call = client.put_item(put("a")).await;
+    assert!(call.result.is_ok(), "{:?}", call.result);
+    assert_eq!((call.stats.attempts, call.stats.throttles), (2, 0));
+    assert_eq!(started.elapsed(), Duration::ZERO, "retried at once");
+    assert_eq!(kinds(&client), [EventKind::RequestRetry]);
+    assert_eq!(client.retry_budget().unwrap().available(), 100, "the success gave the retry's tokens back");
+
+    // A second refusal in the same call: the clock is still off, and the call says so.
+    backend.inject_fault(fail_with("PutItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 5));
+    let call = client.put_item(put("a")).await;
+    let error = call.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::ClockSkew));
+    assert_eq!(call.stats.attempts, 2, "one retry only, although max_attempts is 5");
+    assert!(error.to_string().contains("the host's clock differs from DynamoDB's"), "{error}");
+    assert!(!error.may_have_been_applied());
+    assert_eq!(client.retry_budget().unwrap().available(), 100 - RETRY_COST, "the retry took tokens");
+    backend.clear_faults();
+
+    // A write that must not be sent twice is retried: a refused signature applied nothing.
+    client
+        .put_item(PutItemInput {
+            item: item([("pk", AttributeValue::s("n")), ("n", AttributeValue::n(0))]),
+            ..put("n")
+        })
+        .await
+        .result
+        .unwrap();
+    backend.inject_fault(fail_with("UpdateItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1));
+    let call = client.update_item(update("n", "ADD n :v", AttributeValue::n(1))).await;
+    assert!(call.result.is_ok(), "{:?}", call.result);
+    assert_eq!(stored(&client, "n").await.unwrap()["n"], AttributeValue::n(1));
+
+    // Other signature errors stay access denied, and are not retried.
+    backend.inject_fault(fail_with(
+        "PutItem",
+        "InvalidSignatureException",
+        "The request signature we calculated does not match the signature you provided.",
+        1,
+    ));
+    let call = client.put_item(put("a")).await;
+    assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::AccessDenied));
+    assert_eq!(call.stats.attempts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn too_many_control_plane_operations_are_retried_as_after_throttling() {
+    let delays = RetryConfig {
+        max_attempts: 3,
+        base_delay: 0.0,
+        max_delay: 0.0,
+        throttle_base_delay: 1.0,
+        throttle_max_delay: 1.0,
+        budget: Some(100),
+        ..config().retry
+    };
+    let client = client_with_table(retry(delays)).await;
+    client.wait_for_table("items", true, Duration::from_secs(5)).await.unwrap();
+    let backend = client.memory_backend().unwrap();
+    let input = UpdateTimeToLiveInput { table_name: "items".into(), attribute_name: "expires".into(), enabled: true };
+    backend.inject_fault(fail_with(
+        "UpdateTimeToLive",
+        "LimitExceededException",
+        "Subscriber limit exceeded: Only 10 tables can be created, updated, or deleted simultaneously",
+        2,
+    ));
+    let started = Instant::now();
+    let call = client.update_time_to_live(input.clone()).await;
+    assert!(call.result.is_ok(), "{:?}", call.result);
+    assert_eq!((call.stats.attempts, call.stats.throttles), (3, 0), "not counted as throttled");
+    assert!(started.elapsed() > Duration::ZERO, "throttling's backoff, not base_delay's (0)");
+    // Two retries of a throttling retry's 5 tokens; the success gives the last one's back.
+    assert_eq!(client.retry_budget().unwrap().available(), 100 - THROTTLING_RETRY_COST);
+    backend.inject_fault(fail_with(
+        "UpdateTimeToLive",
+        "LimitExceededException",
+        "Subscriber limit exceeded: Only 10 tables can be created, updated, or deleted simultaneously",
+        3,
+    ));
+    let call = client.update_time_to_live(input).await;
+    assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::LimitExceeded));
+    assert_eq!(client.retry_budget().unwrap().available(), 100 - 3 * THROTTLING_RETRY_COST);
+
+    // One index at a time takes minutes (ensure_tables() waits for it): not retried.
+    backend.inject_fault(fail_with(
+        "UpdateTable",
+        "LimitExceededException",
+        "Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table",
+        1,
+    ));
+    let call = client.update_table(UpdateTableInput { table_name: "items".into(), ..Default::default() }).await;
+    let error = call.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::LimitExceeded));
+    assert!(!error.is_retryable());
+    assert_eq!(call.stats.attempts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replicated_write_conflicts_are_retried_and_applied_nothing() {
+    let client = client_with_table(retry(RetryConfig { budget: Some(100), ..config().retry })).await;
+    let backend = client.memory_backend().unwrap();
+    client
+        .put_item(PutItemInput {
+            item: item([("pk", AttributeValue::s("a")), ("n", AttributeValue::n(0))]),
+            ..put("a")
+        })
+        .await
+        .result
+        .unwrap();
+    let conflict = "Conflict with a write of the item in another Region";
+    // A write that would apply twice is sent again: the conflict applied nothing.
+    backend.inject_fault(fail_with("UpdateItem", "ReplicatedWriteConflictException", conflict, 1));
+    let call = client.update_item(update("a", "ADD n :v", AttributeValue::n(1))).await;
+    assert!(call.result.is_ok(), "{:?}", call.result);
+    assert_eq!(call.stats.attempts, 2);
+    assert_eq!(stored(&client, "a").await.unwrap()["n"], AttributeValue::n(1), "applied once");
+
+    backend.inject_fault(fail_with("UpdateItem", "ReplicatedWriteConflictException", conflict, 3));
+    let call = client.update_item(update("a", "ADD n :v", AttributeValue::n(1))).await;
+    let error = call.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::ReplicatedWriteConflict));
+    assert!(error.is_retryable() && !error.may_have_been_applied());
+    assert_eq!(call.stats.attempts, 3);
+    assert_eq!(client.retry_budget().unwrap().available(), 100 - 2 * RETRY_COST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttling_reasons_reach_the_error_and_the_events() {
+    let client = client_with_table(retry(RetryConfig { max_attempts: 2, ..config().retry })).await;
+    kinds(&client);
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(Fault {
+        operation: Some("PutItem".into()),
+        table: Some("items".into()),
+        kind: FaultKind::Throttled {
+            code: "ThrottlingException".into(),
+            message: "Throughput exceeds the current capacity for one or more partitions.".into(),
+            reasons: vec!["TableWriteKeyRangeThroughputExceeded".into()],
+        },
+        times: 2,
+    });
+    let call = client.put_item(put("a")).await;
+    let error = call.result.unwrap_err();
+    let service = error.as_service().unwrap();
+    assert_eq!(service.kind, ErrorKind::Throttling);
+    let arn = "arn:aws:dynamodb:us-east-1:000000000000:table/items";
+    assert_eq!(
+        service.throttling_reasons,
+        [crate::error::ThrottlingReason {
+            reason: "TableWriteKeyRangeThroughputExceeded".into(),
+            resource: Some(arn.into())
+        }]
+    );
+    assert!(error.to_string().ends_with("(throttling reasons: TableWriteKeyRangeThroughputExceeded)"), "{error}");
+    let reasons: Vec<String> = client
+        .events()
+        .drain(1000)
+        .into_iter()
+        .filter(|event| event.kind == EventKind::RequestThrottled)
+        .filter_map(|event| event.fields.iter().find(|(name, _)| *name == "reasons").map(|(_, value)| value.clone()))
+        .collect();
+    let expected = format!("TableWriteKeyRangeThroughputExceeded {arn}");
+    assert_eq!(reasons, [expected.clone(), expected]);
+}

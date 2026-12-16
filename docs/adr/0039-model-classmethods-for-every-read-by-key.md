@@ -1,4 +1,4 @@
-# 0038: Model classmethods for every read by key: `get_or_raise`, `exists` and `batch_get`
+# 0039: Model classmethods for every read by key: `get_or_raise`, `exists` and `batch_get`
 
 Status: Accepted (amends [0018](0018-models-read-items-with-an-explicit-client.md))
 

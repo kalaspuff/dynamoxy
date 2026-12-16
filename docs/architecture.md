@@ -64,7 +64,7 @@ calls it with an instance built already; `User.get(client, ...)`, `User.get_or_r
 the repository's methods of those names
 ([ADR 0018](adr/0018-models-read-items-with-an-explicit-client.md),
 [ADR 0023](adr/0023-models-scan-and-instances-create-themselves.md),
-[ADR 0038](adr/0038-model-classmethods-for-every-read-by-key.md)). The client builds one
+[ADR 0039](adr/0039-model-classmethods-for-every-read-by-key.md)). The client builds one
 plain repository per model, on first use, and returns it afterwards. Called without a client,
 they take the innermost `dynamoxy.use(client)` scope (a `ContextVar` in `client.py`), else the
 process-wide `dynamoxy.set_default_client(client)` (one module-level reference, the only global
