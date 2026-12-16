@@ -239,6 +239,10 @@ def _equalities(condition: Condition | None) -> list[tuple[str, Any]]:
 type KeyNames = tuple[str, ...] | Callable[[], Awaitable[tuple[str, ...]]]
 
 
+#: How many segments of ``Scan.segments(n)`` are read at once by default.
+DEFAULT_SEGMENT_CONCURRENCY = 16
+
+
 class ItemCheck:
     """A check of each stored item on the client, for a condition a request cannot express.
 
@@ -553,6 +557,7 @@ class _Reader[T]:
         self._start_from_cursor = False  # the start key came from a cursor: client input
         self._segment: tuple[int, int] | None = None
         self._segments: int | None = None
+        self._concurrency = DEFAULT_SEGMENT_CONCURRENCY  # segments of segments(n) read at once
         self._hydrator = hydrate
         self._hydrate = False
         self._key_names = key_names
@@ -1086,33 +1091,22 @@ class _Reader[T]:
                 "a parallel scan reads every segment from its start: continue one segment with "
                 ".segment(index, total).after(cursor) instead of .segments(n)"
             )
-        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=max(total * 4, 16))
+        # At most `concurrency` segments are read at once: each worker reads one segment to its
+        # end, then takes the next one nobody read, so `total` is the scan's split, not its fan-out.
+        split: int = total  # narrowed for the closures below
+        workers = min(total, self._concurrency)
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=max(workers * 4, 16))
         limit = self._limit
         claimed = 0  # the items the segments decoded and queued: at most the limit
+        segments = iter(range(total))
 
-        async def worker(segment: int) -> None:
-            # The segments share the limit: each request asks for what the scan still needs, and a
-            # page decodes only what the others have not taken meanwhile, so the scan decodes (and
-            # runs after_load hooks for) no item it does not return.
+        async def worker() -> None:
             nonlocal claimed
-            start: dict[str, Any] | None = None
-            growth = 1
             try:
-                while limit is None or claimed < limit:
-                    remaining = None if limit is None else limit - claimed
-                    output = await self._request(
-                        start, self._request_limit(remaining, growth), segment=(segment, total)
-                    )
-                    _, items = await self._checked(output)
-                    kept = items if limit is None else items[: limit - claimed]
-                    claimed += len(kept)  # no await since `limit - claimed` was read: no other segment ran
-                    for item in self._decoded(kept):
-                        await queue.put(("item", item))
-                    start = output["last_evaluated_key"]
-                    if start is None:
+                for segment in segments:
+                    if limit is not None and claimed >= limit:
                         break
-                    if len(items) < output["scanned_count"]:
-                        growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
+                    await read(segment)
             except asyncio.CancelledError:
                 raise  # the consumer stopped: nobody reads the queue any more
             except BaseException as error:  # noqa: BLE001 - forwarded to the consumer
@@ -1120,11 +1114,32 @@ class _Reader[T]:
                 return
             await queue.put(("done", None))
 
-        tasks = [asyncio.get_running_loop().create_task(worker(segment)) for segment in range(total)]
+        async def read(segment: int) -> None:
+            # The segments share the limit: each request asks for what the scan still needs, and a
+            # page decodes only what the others have not taken meanwhile, so the scan decodes (and
+            # runs after_load hooks for) no item it does not return.
+            nonlocal claimed
+            start: dict[str, Any] | None = None
+            growth = 1
+            while limit is None or claimed < limit:
+                remaining = None if limit is None else limit - claimed
+                output = await self._request(start, self._request_limit(remaining, growth), segment=(segment, split))
+                _, items = await self._checked(output)
+                kept = items if limit is None else items[: limit - claimed]
+                claimed += len(kept)  # no await since `limit - claimed` was read: no other segment ran
+                for item in self._decoded(kept):
+                    await queue.put(("item", item))
+                start = output["last_evaluated_key"]
+                if start is None:
+                    break
+                if len(items) < output["scanned_count"]:
+                    growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
+
+        tasks = [asyncio.get_running_loop().create_task(worker()) for _ in range(workers)]
         remaining = self._limit
         finished = 0
         try:
-            while finished < total:
+            while finished < workers:
                 kind, value = await queue.get()
                 if kind == "done":
                     finished += 1
@@ -1199,13 +1214,20 @@ class _Reader[T]:
                     "a parallel scan counts every segment from its start: count one segment with "
                     ".segment(index, total).after(cursor) instead of .segments(n)"
                 )
-            totals = await asyncio.gather(
-                *(
-                    self._replace(segments=None, segment=(segment, self._segments)).count()
-                    for segment in range(self._segments)
-                )
-            )
-            total = sum(totals)
+            total_segments = self._segments
+            segments = iter(range(total_segments))
+            total = 0
+
+            async def counter() -> None:
+                # One segment after another, as iteration reads them (see _parallel).
+                nonlocal total
+                for segment in segments:
+                    counted = await self._replace(segments=None, segment=(segment, total_segments)).count()
+                    total += counted  # after the await: `total += await ...` would read total before it
+
+            async with asyncio.TaskGroup() as group:
+                for _ in range(min(total_segments, self._concurrency)):
+                    group.create_task(counter())
             return min(total, self._limit) if self._limit is not None else total
         checks = self._counted_checks()
         # The keys and what the checks read, of each item (index entries are checked as the index
@@ -1423,11 +1445,21 @@ class Scan[T](_Reader[T]):
     _operation = "Scan"
     _method = "scan"
 
-    def segments(self, total: int) -> Self:
-        """Reads ``total`` segments in parallel (iteration, ``all()`` and ``count()``)."""
+    def segments(self, total: int, *, concurrency: int = DEFAULT_SEGMENT_CONCURRENCY) -> Self:
+        """Reads the scan as ``total`` segments, ``concurrency`` of them at once (iteration, ``all()`` and ``count()``).
+
+        ``total`` splits the table; ``concurrency`` bounds the Scan requests in flight (one per
+        segment being read), whatever ``total`` is. Choose both in code or configuration, never from
+        a request: each segment costs at least one request.
+
+        Raises:
+            ValueError: ``total`` is not between 1 and 1,000,000, or ``concurrency`` is below 1.
+        """
         if not 1 <= total <= 1_000_000:
             raise ValueError(f"segments must be between 1 and 1000000, got {total}")
-        return self._replace(segments=total, segment=None)
+        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+            raise ValueError(f"concurrency must be a positive int, got {concurrency!r}")
+        return self._replace(segments=total, segment=None, concurrency=concurrency)
 
     def segment(self, index: int, total: int) -> Self:
         """Reads one segment of a parallel scan (to spread a scan over workers)."""

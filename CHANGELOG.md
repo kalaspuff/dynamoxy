@@ -93,6 +93,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- `scan().segments(n)` started all `n` segments at once (up to 1,000,000 Scan requests in flight,
+  also for `count()`). It reads `concurrency=` segments at once now, 16 by default, each to its
+  end before the next one starts: `scan().segments(1000, concurrency=32)`
+  ([reading data](docs/guides/reading-data.md#scans), #302).
 - Writes of models with unique attributes that read the item first (`put()` of an instance that
   was not loaded, `update()` and `delete()` by key) are planned again when another writer
   created the item, or changed its unique values, between the read and the write, as `update()`
