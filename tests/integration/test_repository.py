@@ -621,7 +621,9 @@ async def test_parallel_scans_that_stop_early_finish(events: dynamoxy.Repository
     scan = events.scan().segments(4)
 
     def workers() -> list[asyncio.Task[Any]]:
-        return [task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("worker")]  # type: ignore[union-attr]
+        # A task of another test's async generator closing wraps an async_generator_athrow, which has no
+        # __qualname__: only look at the coroutines that have one.
+        return [task for task in asyncio.all_tasks() if getattr(task.get_coro(), "__qualname__", "").endswith("worker")]
 
     # Every segment fills the queue while the scan stops after one item: nothing may block.
     assert len(await asyncio.wait_for(scan.limit(1).all(), timeout=10)) == 1
