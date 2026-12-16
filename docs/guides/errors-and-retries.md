@@ -295,7 +295,10 @@ cancelled call leaves depends on when it was cut:
   applies on top, and a `delete()` deletes it. A `delete()` that finds the item gone after a cut
   delete returns as deleted. Until that write answers, the instance stays as it was before the
   call: if it is cut again, the instance keeps its old version, and its next write settles
-  again. This holds for the writes of a `client.transaction()` too. A write after a cut
+  again. This holds for the writes of a `client.transaction()` too. A transaction settles
+  nothing itself: a `tx.put()`/`tx.save()` of an instance whose cut `update()` was applied is
+  canceled (`TransactionCanceledError`) rather than replace what the update did; write the
+  instance alone first, or `refresh()` it, which ends its pending writes. A write after a cut
   `delete()` is not settled: it fails or succeeds as it would have had the delete answered. A
   write by key, or of an instance read again (the retry of a web request), has nothing pending:
   give it an idempotency `token=` ([Retrying a request](#retrying-a-request)), or bound the

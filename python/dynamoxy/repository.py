@@ -740,7 +740,9 @@ class Repository[M]:
     async def refresh(self, instance: M, *, consistent: bool = True) -> M:
         """Reloads ``instance`` in place from DynamoDB.
 
-        A loaded instance reloads the item it was loaded from, also when a key field changed.
+        A loaded instance reloads the item it was loaded from, also when a key field changed. The
+        writes of the instance that were cut after they were sent are then no longer pending: the
+        instance holds what they did.
 
         Raises:
             ItemNotFoundError: The item no longer exists, or another model's item has its key now.
@@ -753,6 +755,10 @@ class Repository[M]:
         if item is None or self._not_own(item):
             raise self._not_found(key, item, "no longer exists")
         self._assign(instance, self._load(item), item)
+        state = self.schema.state(instance)
+        if state is not None:
+            # The instance holds the item as stored now, whatever its pending writes did (ADR 0046).
+            state.pending = None
         return instance
 
     def _assign_written(self, instance: M, item: dict[str, Any], operation: str) -> None:

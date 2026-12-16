@@ -110,7 +110,8 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
 * A `put()` (or unversioned `save()`) in a transaction of an instance with a pending update
   requires the same as alone, that the item holds none of the update's write ids: a transaction
   settles nothing, so it is canceled (`TransactionCanceledError`) rather than replace what the
-  update did; the instance's next write alone settles the update.
+  update did; the instance's next write alone settles the update, and `refresh()`, after which
+  the instance holds what its cut writes did, ends its pending writes.
 * Token writes cost twice the write units, and an update by key one strongly consistent read.
 * Retrying an instance's writes in any order no longer fails on its own earlier write; only a
   write that another writer's write followed still raises its conflict.

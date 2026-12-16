@@ -350,3 +350,15 @@ async def test_a_transaction_put_does_not_replace_a_cut_update(client: dynamoxy.
     await players.put(player)  # alone, it settles the update
     assert (await players.get_or_raise("p1", consistent=True)).score == 5
     assert player.score == 5
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_refreshed_instance_has_nothing_pending(client: dynamoxy.Client) -> None:
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    await cut(client, "UpdateItem", player.update(Player.score.add(5)))
+    await player.refresh()
+    assert player.score == 5
+    async with client.transaction() as tx:  # holds what the update did: not canceled
+        tx.put(player)
+    assert (await players.get_or_raise("p1", consistent=True)).score == 5

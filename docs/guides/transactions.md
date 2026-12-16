@@ -182,8 +182,11 @@ take a token too (`users.update(key, ..., token=request_id)`: a transaction of o
 see [Retrying a request](errors-and-retries.md#retrying-a-request)).
 
 A commit cut after its request was sent (cancelled, or `WriteOutcomeUnknownError`) keeps each
-instance's write pending on the instance: the instance's next write settles it, as after a
-write of its own ([errors and retries](errors-and-retries.md#cancellation)).
+instance's write pending on the instance: the instance's next write alone settles it, as after a
+write of its own ([errors and retries](errors-and-retries.md#cancellation)), and `refresh()`
+ends it. A transaction settles nothing: a `tx.put()` or `tx.save()` of an instance whose cut
+`update()` was applied is canceled (`TransactionCanceledError`, as a version check fails) rather
+than replace what the update did; write the instance alone, or `refresh()` it, first.
 
 ## Limits and costs
 
