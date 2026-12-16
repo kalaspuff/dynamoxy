@@ -82,12 +82,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Added
 
-- `with dynamoxy.deadline(seconds):` bounds the DynamoDB calls of a block (and of the tasks it
-  creates) as `RetryPolicy.total_timeout` bounds every call, whichever ends first: the time a
-  web request or a Lambda invocation has left. A call ends with the errors of `total_timeout`
-  (`WriteOutcomeUnknownError` for a write that may have been applied, settled by its write id),
-  and `request.gave_up`/`batch.incomplete` say `reason="deadline"`; unlike `asyncio.timeout()`,
-  nothing is cancelled ([ADR 0044](docs/adr/0044-call-deadlines.md), #358).
 - One clock for tests of the in-memory backend: `testing.set_time(client, at)` and
   `testing.advance_time(client, seconds)` set and move the store's clock, which Time to Live
   purges, transaction token lifetimes, point-in-time recovery and creation times read and, while
@@ -221,6 +215,15 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- An `ItemDecodeError` for a required field whose stored value does not decode (a value its
+  enum lacks) also said the item had no such attribute; it reports the decoding problem alone.
+- `Client(table_prefix=None)` was accepted and prefixed every table with `None`; a prefix that
+  is not a `str` raises `TypeError`. A value that is not JSON in a JSON field is reported as "a
+  value of type X" (it read "a object").
+- `update()` (and `tx.update()`) that changed a field a unique templated attribute reads
+  (`email_key = field(template="EMAIL#{tenant_id}#{email}", unique=True)`) rendered the attribute
+  again but left its guard item behind: the new value was not reserved and the old one stayed
+  taken. The update moves the guard now, as `save()` did.
 - A value DynamoDB cannot store (a NaN, a number out of range) in a transaction, a batch, a
   batch writer, a PartiQL statement or a cursor raised `TypeError` or `ValueError` where the same
   value in a `put()` raised `ValidationError`; all raise `ValidationError` now (#304).
@@ -289,11 +292,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   the update: the instance (or the item returned for a key) takes the update evaluated on the
   item the plan read.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
-- A `create()`, `put()` or `save()` cancelled (or failed) after it was sent left the instance on its
-  old version, so running it again raised `ItemAlreadyExistsError`/`VersionConflictError` for its
-  own write. The instance keeps the write's id, and its next such write settles it by the stored
-  item: an applied `create()` returns as created, and a `save()`/`put()` writes again on the
-  version it stored ([ADR 0044](docs/adr/0044-call-deadlines.md), #337).
 - Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
   five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
   client, closed or not): instruments are created once an SDK is set.
