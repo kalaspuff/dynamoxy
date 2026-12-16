@@ -3,8 +3,11 @@
     uv run python scripts/check_typing.py
 
 Applications use any of the four checkers (VS Code's Pylance is pyright), and they disagree on
-details such as which metaclasses apply ``dataclass_transform``. The suite pins what the public API
-promises: ``assert_type`` lines must hold, and each line marked ``# type: ignore[<mypy's code>]``
+details such as which metaclasses apply ``dataclass_transform``. pyright runs in strict mode (but
+for the rules about unused names, which documentation snippets have) and mypy with ``--strict``,
+as applications that check strictly run them: an ``Any`` or unknown type of dynamoxy's that
+reaches their code, or a function of the docs without annotations, fails. The suite pins what
+the public API promises: ``assert_type`` lines must hold, and each line marked ``# type: ignore[<mypy's code>]``
 must be refused. mypy (``--warn-unused-ignores``) and pyright (``reportUnnecessaryTypeIgnoreComment``
 in ``tests/typecheck/pyrightconfig.json``) check the marks themselves. pyrefly runs with ``# type:
 ignore`` disabled, and its errors must fall on exactly the marked lines. ty never honours ``# type:
@@ -270,8 +273,8 @@ def main() -> int:
                 "mypy",
                 "--python-version",
                 PYTHON_VERSION,
+                "--strict",
                 "--warn-unused-ignores",
-                "--strict-equality",
                 "--no-incremental",
                 *targets,
             ],
@@ -286,8 +289,8 @@ def main() -> int:
                 str(MYPY_PYDANTIC.relative_to(ROOT)),
                 "--python-version",
                 PYTHON_VERSION,
+                "--strict",
                 "--warn-unused-ignores",
-                "--strict-equality",
                 "--no-incremental",
                 *targets,
             ],

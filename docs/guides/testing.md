@@ -51,6 +51,8 @@ class SignupService:
 -->
 
 ```python
+from collections.abc import AsyncIterator
+
 import pytest
 
 import dynamoxy
@@ -58,7 +60,7 @@ from dynamoxy import testing
 
 
 @pytest.fixture
-async def client():
+async def client() -> AsyncIterator[dynamoxy.Client]:
     async with testing.memory_client() as client:
         await client.create_tables(User, Order)
         yield client
@@ -89,6 +91,8 @@ when they run concurrently in one event loop, since each test's task sees only i
 <!-- example: new-namespace: another version of the client fixture -->
 
 <!-- example: setup
+from collections.abc import AsyncIterator
+
 import pytest
 
 from dynamoxy import testing
@@ -114,7 +118,7 @@ async def sign_up(user_id: str, email: str, name: str) -> User:
 
 ```python
 @pytest.fixture(autouse=True)
-async def client():
+async def client() -> AsyncIterator[dynamoxy.Client]:
     async with testing.memory_client() as client:
         await client.create_tables(User, Order)
         with dynamoxy.use(client):

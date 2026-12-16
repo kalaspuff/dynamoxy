@@ -1064,8 +1064,8 @@ from dynamoxy import streams
 client = dynamoxy.Client()  # module level, reused across invocations
 
 
-async def handle(event):
-    current = None
+async def handle(event: streams.StreamEvent) -> dict[str, list[dict[str, str | None]]]:
+    current: str | None = None
     try:
         for change in streams.changes(event, Order, client=client):  # Iterator[Change[Order]]
             current = change.sequence_number
@@ -1080,7 +1080,7 @@ async def handle(event):
     return {"batchItemFailures": []}
 
 
-def handler(event, context):
+def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[str, str | None]]]:
     return asyncio.run(handle(event))
 ```
 
@@ -1151,13 +1151,14 @@ async def place_order(client: dynamoxy.Client, order: Order, account: Account) -
 Create the client in the application's lifespan and share it:
 
 ```python
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     async with dynamoxy.Client() as client:
         app.state.users = UserRepository(client)
         yield
@@ -1172,6 +1173,7 @@ For model calls without a client in handlers, set the process-wide default in th
 <!-- example: new-namespace: another version of the lifespan above -->
 
 <!-- example: setup
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -1181,7 +1183,7 @@ import dynamoxy
 
 ```python
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     async with dynamoxy.Client() as client:
         dynamoxy.set_default_client(client)
         try:
@@ -1448,6 +1450,8 @@ class User(dynamoxy.Model, table="users"):  # as in section 2
 -->
 
 ```python
+from collections.abc import AsyncIterator
+
 import pytest
 
 import dynamoxy
@@ -1455,7 +1459,7 @@ from dynamoxy import testing
 
 
 @pytest.fixture
-async def client():
+async def client() -> AsyncIterator[dynamoxy.Client]:
     async with testing.memory_client() as client:
         await client.create_tables(User)
         yield client
