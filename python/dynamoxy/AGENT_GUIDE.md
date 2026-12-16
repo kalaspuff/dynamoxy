@@ -355,7 +355,7 @@ another tool, whose keys hold values no attribute does, needs plain key fields (
 
 ```python
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, ClassVar
 
 import dynamoxy
 
@@ -366,10 +366,11 @@ class Wallet(dynamoxy.PydanticModel, table="wallets"):
     balance: Decimal = Decimal(0)
     version: Annotated[str | None, dynamoxy.Version()] = None
 
-    by_handle = dynamoxy.GlobalIndex(partition_key="handle")
+    by_handle: ClassVar[dynamoxy.GlobalIndex] = dynamoxy.GlobalIndex(partition_key="handle")
 ```
 
-Pydantic validates; dynamoxy maps. Markers: `PartitionKey`, `SortKey`, `Unique`,
+Pydantic validates; dynamoxy maps. Declare indexes of pydantic models `ClassVar` as above (the
+unannotated form works at runtime, but pydantic's mypy plugin refuses it). Markers: `PartitionKey`, `SortKey`, `Unique`,
 `AttributeName`, `Template`, `CreatedAt`, `UpdatedAt`, `Version`, `TTL`, `UseCodec`. Class
 attributes are expression paths at runtime; wrap them in `dynamoxy.attr()` for static typing:
 `dynamoxy.attr(Wallet.balance) >= 10`. Install with `pip install 'dynamoxy[pydantic]'`.
@@ -380,10 +381,10 @@ only: items store field names (or `AttributeName`), and read back with or withou
 `populate_by_name`; only an `AliasPath` validation alias needs `populate_by_name=True`.
 A union of pydantic models (a discriminated union such as `list[Paragraph | Image]`) is not
 stored: the first use of the model raises `TypeError`; give the field a codec of its own
-(`UseCodec`, a `dynamoxy.codecs.Codec` around pydantic's `TypeAdapter`). Leave pydantic's mypy
-plugin (`pydantic.mypy`) off for modules with dynamoxy models: it drops inherited fields from
-the constructor of a model that subclasses an existing one, and refuses index declarations
-without `ClassVar[...]`; mypy reads dynamoxy's models without it.
+(`UseCodec`, a `dynamoxy.codecs.Codec` around pydantic's `TypeAdapter`). mypy reads the models
+with and without pydantic's mypy plugin (`plugins = ["pydantic.mypy"]`); with the plugin, set
+`init_typed = true` and `init_forbid_extra = true` in its `[pydantic-mypy]` section, or it types
+constructor values as `Any` and takes any keyword.
 
 To store an existing pydantic model without changing it, subclass it together with
 `dynamoxy.PydanticModel` and re-declare only the fields that need a marker
@@ -429,6 +430,9 @@ order = Order(customer_id="c1", order_id="o2", total=Decimal(30))
 
 ```python
 user = await User.get(client, "u1")  # None when missing; User | None for type checkers
+user = await User.get_or_raise(client, "u1")  # ItemNotFoundError when missing
+present = await User.exists(client, "u1")
+many = await User.batch_get(client, ["u1", "u2", "u3"])  # any number of keys; missing ones are skipped
 orders = await Order.query(client, customer_id="c1").descending().limit(10).all()
 
 users = client.model(User)  # the same repository on every call: every read of the model
@@ -446,11 +450,13 @@ key: for a templated key they must have the template's form (`orders.get("CUSTOM
 "ORDER#o1")`), else `ValidationError`; pass the template's fields instead. Text values of fields
 a key template reads must not contain its separators (`#`): `ValidationError` before any request,
 since `order_id="5#LINE#1"` would address another item. `User.key("u1")` builds a stored
-key for APIs that take one. `User.get(client, ...)`, `User.query(client, ...)` and
-`User.scan(client)` take the same arguments as the repository's `get`, `query` and `scan`, after
-the client. Those four and `create` are the model's only data classmethods: every other read
-(`get_or_raise`, `exists`, `batch_get`, ...) is the repository's, `client.model(User)` (or
-`dynamoxy.current_client().model(User)` with a default client).
+key for APIs that take one. The model's data classmethods are `create`, `get`, `get_or_raise`,
+`exists`, `batch_get`, `query`, `scan`, `key` and `from_item`: the reads take the same arguments
+as the repository's methods of the same names, after the client. Every other repository method
+(`count`, `batch_put`, `batch_delete`, `verify_unique`, ...) is only the repository's,
+`client.model(User)` (or `dynamoxy.current_client().model(User)` with a default client); count
+a partition with `await Order.query(client, customer_id="c1").count()`. These names are taken:
+a field named `exists` (or any of them) declares `attribute_name="exists"` under another name.
 
 ### A default client
 
