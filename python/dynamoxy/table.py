@@ -510,6 +510,8 @@ class Table:
         """Writes any number of items and deletes (managed ``BatchWriteItem``; not atomic).
 
         Raises:
+            ItemTooLargeError: A put is over DynamoDB's 400 KB item limit (named by its position,
+                ``puts[i]``): nothing is sent.
             UnprocessedItemsError: Some writes were not made: still unprocessed after every retry
                 round, or their request failed (``.error``).
         """
