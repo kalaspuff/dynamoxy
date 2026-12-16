@@ -76,7 +76,7 @@ never affects the operation; it emits `hook.failed`. Events of a call reach hook
 returns, however many there are; async hooks run as tasks. `close()` waits for those of the current event loop before it
 closes the client, so they may still use it (an `operation.failed` hook that writes an audit
 item); a hook that calls `close()` itself is not waited for. Hooks of the core's events
-(`request.*`, `batch.*`, `table.*`) run in an empty context: whichever call or task delivers them
+(`request.*`, `batch.*`, `table.*`, and `events.dropped`, and `hook.failed` of their hooks) run in an empty context: whichever call or task delivers them
 is not the call they are about, so they see none of its context variables (its
 `dynamoxy.use()` scope, `collect()` blocks, the current span). Pass the client to the calls
 such a hook makes. Hooks of the events the Python layer emits (`operation.*`, `client.*`,

@@ -28,8 +28,16 @@ async def test_hooks_of_core_events_do_not_run_in_the_context_of_the_call_that_d
         except RuntimeError:
             seen.append(("async", "no client"))
 
+    def failing_hook(event: dynamoxy.Event) -> None:
+        raise RuntimeError("the hook failed")
+
+    def failure_hook(event: dynamoxy.Event) -> None:
+        seen.append(("hook.failed", CALLER.get()))
+
     client.on("request.retry", sync_hook)
     client.on("request.retry", async_hook)
+    client.on("request.retry", failing_hook)
+    client.on("hook.failed", failure_hook)
     # A's get is throttled, then its retry is slow: B's call finishes first and delivers the retry.
     testing.inject_fault(client, operation="GetItem", error="throttling", times=1)
     testing.inject_fault(client, operation="GetItem", latency=0.3, times=1)
@@ -48,6 +56,6 @@ async def test_hooks_of_core_events_do_not_run_in_the_context_of_the_call_that_d
 
     _, records = await asyncio.gather(a(), b())
     await client.events.drain()
-    assert seen == [("sync", "none"), ("async", "none"), ("async", "no client")]
+    assert seen == [("sync", "none"), ("hook.failed", "none"), ("async", "none"), ("async", "no client")]
     assert [record.operation for record in records] == ["GetItem"], "the hook's call is not B's"
     assert await other.model(Event).scan().all() == []
