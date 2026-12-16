@@ -102,6 +102,7 @@ from dynamoxy.schema import (
     FieldSpec,
     IndexSpec,
     ModelSchema,
+    ModelState,
     _KnownValues,
     prefix_of,
     registry_generation,
@@ -1430,31 +1431,89 @@ class Repository[M]:
             if earlier is None:
                 raise
             # The conflict is this instance's own earlier write, which was applied though it was
-            # cancelled (or failed) after it was sent (ADR 0044): it ends now, as if its answer had
-            # come (the instance takes its version and timestamps, and its after_save hooks run).
+            # cancelled (or failed) after it was sent (ADR 0044).
             assert state is not None
-            state.pending = None
-            model = self.model_class.__name__
-            self.client.events.emit(
-                EventKind.REQUEST_OUTCOME_SETTLED,
-                f"{mode}() of {model}: its earlier attempt, cancelled or failed after it was sent, was applied",
-                {"operation": mode, "table": self.table_name, "model": model},
-            )
-            await earlier.finalize(None)
-            if mode == "create":  # the earlier attempt created it
-                return instance
-            return await self._write(instance, mode, condition)  # its values now, on that version
-        except BaseException:
-            # The write may have been sent (cancelled, or an unknown outcome): the next write of
-            # the instance settles it by the item it stores. Writes that were not applied never
-            # match (their ids are random); the last few are kept, since a retry may fail before
-            # it is sent after the first attempt was applied.
-            if state is not None and write.write_id is not None:
+            assert prepared is not None
+            return await self._settle_earlier(instance, mode, condition, state, pending, earlier, prepared[0])
+        except BaseException as error:
+            # The write may have been sent and its outcome is unknown (cancelled, or an unknown
+            # outcome): the next write of the instance settles it by the item it stores. An answer
+            # (a refused condition, a throttled request) says it was not applied. Writes that were
+            # not applied never match (their ids are random); the last few are kept, since a retry
+            # may fail before it is sent after the first attempt was applied.
+            unknown = isinstance(error, WriteOutcomeUnknownError) or not isinstance(error, DynamoxyError)
+            if state is not None and write.write_id is not None and unknown:
                 state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
             raise
         if state is not None:
             state.pending = None
         return instance
+
+    async def _settle_earlier(
+        self,
+        instance: M,
+        mode: WriteMode,
+        condition: Condition | None,
+        state: ModelState,
+        pending: list[_WritePlan],
+        earlier: _WritePlan,
+        item: dict[str, Any],
+    ) -> M:
+        """Ends ``earlier`` (applied, its answer lost) as if its answer had come, and writes again if needed.
+
+        A ``create()`` of the values the earlier write stored returns as created, with that
+        write's hooks. Otherwise (a ``put()``/``save()``, or a ``create()`` of values changed
+        since) the instance's values are written again, as by ``save()``, on the version the
+        earlier write stored: until that rewrite answers, the instance stays as it was (a rewrite
+        cut again leaves it so, and its next write settles again), and its ``after_save`` hooks
+        run once, for the rewrite. ``item`` is what the write that found the earlier one stores.
+        """
+        model = self.model_class.__name__
+        self.client.events.emit(
+            EventKind.REQUEST_OUTCOME_SETTLED,
+            f"{mode}() of {model}: its earlier attempt, cancelled or failed after it was sent, was applied",
+            {"operation": mode, "table": self.table_name, "model": model},
+        )
+        state.pending = None
+        assert earlier.prepared is not None
+        stored_item, changed, _ = earlier.prepared
+        if mode == "create" and self._same_values(stored_item, item, changed):
+            await earlier.finalize(None)  # the earlier attempt created it
+            return instance
+        adapter = self.schema.adapter
+        kept = {name: adapter.get(instance, name) for name in changed}
+        stored, repository = state.stored, state.repository
+        await earlier.apply(None)  # its version and timestamps, which the rewrite plans on
+        try:
+            return await self._write(instance, "save" if mode == "create" else mode, condition)
+        except BaseException:
+            for name, value in kept.items():
+                adapter.set(instance, name, value)
+            state.stored, state.repository = stored, repository
+            rewrites = state.pending or []
+            for rewrite in rewrites:
+                # Settling the rewrite later makes the instance what the earlier write made it
+                # too (created_at), and what the rewrite changed on top.
+                assert rewrite.prepared is not None
+                for name, value in changed.items():
+                    rewrite.prepared[1].setdefault(name, value)
+            state.pending = [*pending, *rewrites][-_PENDING_WRITES:]
+            raise
+
+    def _same_values(self, stored: dict[str, Any], item: dict[str, Any], changed: Mapping[str, Any]) -> bool:
+        """Whether two items of the instance hold the same values, but for those dynamoxy sets on a write."""
+        managed = {WRITE_ID_ATTRIBUTE}
+        for name in changed:
+            spec = self.schema.fields.get(name)
+            managed.add(spec.attribute if spec is not None else name)
+        for spec in (self.schema.version_field, self.schema.created_at_field, self.schema.updated_at_field):
+            if spec is not None:
+                managed.add(spec.attribute)
+
+        def values(source: dict[str, Any]) -> Any:
+            return stored_identity({name: value for name, value in source.items() if name not in managed})
+
+        return values(stored) == values(item)
 
     async def create(self, item: M, *, condition: Condition | None = None) -> M:
         """Writes a new item.

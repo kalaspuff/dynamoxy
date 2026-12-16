@@ -378,6 +378,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   client): the pump holds the client weakly, and a client collected without `close()` warns with
   `ResourceWarning`. A client entered again in a new event loop started no pump there; it does
   now (#338).
+- A `create()`, `put()` or `save()` cancelled (or ended by `WriteOutcomeUnknownError`) after it
+  was sent left the instance on its old version, so running it again raised
+  `ItemAlreadyExistsError`/`VersionConflictError` for its own write. The instance keeps the
+  write's id, and its next such write settles it by the stored item: a `create()` of the same
+  values returns as created, and a `save()`/`put()` writes again on the version it stored,
+  leaving the instance as it was until that write answers ([ADR 0044](docs/adr/0044-call-deadlines.md), #337).
 
 ### Performance
 

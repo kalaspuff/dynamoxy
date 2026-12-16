@@ -286,9 +286,12 @@ cancelled call leaves depends on when it was cut:
   its old version, but a `create()`, `put()` or `save()` keeps its write id on the instance, and
   the instance's next one of these settles it: if the stored item is exactly the item that write
   stored (its id included; another writer's write that kept the id is still a conflict), the earlier
-  write was applied, so a `create()` returns as created and a `save()`/`put()` writes again on
-  the version it stored, rather than raise `ItemAlreadyExistsError` or `VersionConflictError`
-  for its own write (`request.outcome_settled`; [ADR 0044](../adr/0044-call-deadlines.md)).
+  write was applied, so a `create()` of the same values returns as created, and a `save()`/`put()`
+  (or a `create()` of values changed since) writes the instance's values again on the version
+  it stored, rather than raise `ItemAlreadyExistsError` or `VersionConflictError` for its own
+  write (`request.outcome_settled`; [ADR 0044](../adr/0044-call-deadlines.md)). Until that
+  write answers, the instance stays as it was before the call: if it is cut again, the instance
+  keeps its old version, and its next write settles again.
   An `update()` or `delete()` done again can still fail on its own write
   (`VersionConflictError` of a versioned instance, `UniqueConstraintError` for a value it took
   itself), since an update's actions may be relative. Read the item again
