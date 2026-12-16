@@ -378,6 +378,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   client): the pump holds the client weakly, and a client collected without `close()` warns with
   `ResourceWarning`. A client entered again in a new event loop started no pump there; it does
   now (#338).
+- A `prefetch()` read or a parallel scan (`segments(n)`) waited for good when middleware (or
+  anything but the reader) cancelled the task that makes its requests: the reader raises the
+  `CancelledError` now, as the same middleware's cancellation does on a read without a
+  background task, and the other segments' tasks stop (#360). An async event hook that raised an
+  exception that is not an `Exception` (other than a cancellation) left it in its task, for
+  asyncio to report only when the task was collected: it is reported as `hook.failed`, like a
+  hook's `Exception`.
 - A `create()`, `put()` or `save()` cancelled (or ended by `WriteOutcomeUnknownError`) after it
   was sent left the instance on its old version, so running it again raised
   `ItemAlreadyExistsError`/`VersionConflictError` for its own write. The instance keeps the
