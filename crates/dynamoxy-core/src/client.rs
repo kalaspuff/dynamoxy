@@ -66,9 +66,49 @@ use crate::types::{
 use crate::value::{BATCH_GET_RESPONSE_LIMIT, Item, MAX_ITEM_SIZE, item_size};
 
 tokio::task_local! {
-    /// The deadline of the managed batch (`total_timeout` from its start) whose request runs in
-    /// this task: its requests, their retries and its rounds all end by it.
-    static BATCH_DEADLINE: Option<Instant>;
+    /// The deadline of the managed batch (`total_timeout` from its start, or the deadline of the
+    /// call that runs it) whose request runs in this task: its requests, their retries and its
+    /// rounds all end by it.
+    static BATCH_DEADLINE: Option<(Instant, Limit)>;
+
+    /// The deadline of the calls this task makes ([`with_deadline`]): their attempts, retries,
+    /// waits for a connection slot and a managed batch's rounds all end by it, as by
+    /// `total_timeout`, whichever comes first.
+    static CALL_DEADLINE: Instant;
+}
+
+/// Runs `call` (calls of a [`Client`]) with a deadline of its own: the calls end by `deadline`
+/// as by `total_timeout` (their last attempt's timeout is cut to the time left, no retry or
+/// round starts past it, and an error says so), whichever of the two comes first.
+pub async fn with_deadline<F: Future>(deadline: Instant, call: F) -> F::Output {
+    CALL_DEADLINE.scope(deadline, call).await
+}
+
+/// What set a call's deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    /// The client's `total_timeout` (of the call, or of the managed batch it is a request of).
+    TotalTimeout,
+    /// The call's own deadline ([`with_deadline`]).
+    Deadline,
+}
+
+impl Limit {
+    /// The `reason` field of `request.gave_up` and `batch.incomplete`.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::TotalTimeout => "total_timeout",
+            Self::Deadline => "deadline",
+        }
+    }
+
+    /// The limit in messages: `total_timeout (2 seconds)` or `the call's deadline`.
+    fn describe(self, config: &ClientConfig) -> String {
+        match self {
+            Self::TotalTimeout => format!("total_timeout ({} seconds)", config.retry.total_timeout.unwrap_or_default()),
+            Self::Deadline => "the call's deadline".to_owned(),
+        }
+    }
 }
 
 /// Whether a request of a managed batch that failed with `error` ends the batch: an error that is
@@ -105,6 +145,11 @@ fn incomplete(count: usize, what: &str, rounds: u32, reason: &str) -> String {
     match reason {
         "total_timeout" => {
             format!("{count} {what} still unprocessed after {rounds} rounds: the next would start past total_timeout")
+        }
+        "deadline" => {
+            format!(
+                "{count} {what} still unprocessed after {rounds} rounds: the next would start past the call's deadline"
+            )
         }
         "retry_budget" => format!(
             "{count} {what} still unprocessed after {rounds} rounds: the client's retry budget has no tokens left \
@@ -774,15 +819,20 @@ impl Client {
         self.inner.events.emit(kind, build);
     }
 
-    /// The deadline of a call that started at `started`: its `total_timeout`, or the deadline of
-    /// the managed batch it is a request of ([`BATCH_DEADLINE`]), whichever comes first.
-    fn deadline(&self, started: Instant) -> Option<Instant> {
-        let own = self.inner.config.retry.total_timeout().and_then(|limit| started.checked_add(limit));
+    /// The deadline of a call that started at `started`, and what set it: its `total_timeout`,
+    /// the deadline of the managed batch it is a request of ([`BATCH_DEADLINE`]) or its own
+    /// ([`CALL_DEADLINE`]), whichever comes first.
+    fn deadline(&self, started: Instant) -> Option<(Instant, Limit)> {
+        let own = self
+            .inner
+            .config
+            .retry
+            .total_timeout()
+            .and_then(|limit| started.checked_add(limit))
+            .map(|deadline| (deadline, Limit::TotalTimeout));
         let batch = BATCH_DEADLINE.try_with(|deadline| *deadline).ok().flatten();
-        match (own, batch) {
-            (Some(own), Some(batch)) => Some(own.min(batch)),
-            (own, batch) => own.or(batch),
-        }
+        let call = CALL_DEADLINE.try_with(|deadline| (*deadline, Limit::Deadline)).ok();
+        [own, batch, call].into_iter().flatten().min_by_key(|(deadline, _)| *deadline)
     }
 
     /// Waits for a slot of `max_connections` (none to wait for without a limit), for at most the
@@ -838,22 +888,22 @@ impl Client {
         Ok(Some(permit))
     }
 
-    /// Emits `request.gave_up` for a call that `total_timeout` ended after `attempts` attempts.
-    fn gave_up_at_deadline(&self, operation: Operation, table: &str, attempts: u32, error: &Error) {
-        let total_timeout = self.inner.config.retry.total_timeout.unwrap_or_default();
+    /// Emits `request.gave_up` for a call that its deadline (`limit`) ended after `attempts`
+    /// attempts.
+    fn gave_up_at_deadline(&self, operation: Operation, table: &str, attempts: u32, error: &Error, limit: Limit) {
         self.emit(EventKind::RequestGaveUp, || {
             Event::new(
                 EventKind::RequestGaveUp,
                 format!(
-                    "{} failed after {attempts} attempts, the next would start past total_timeout ({total_timeout} \
-                     seconds): {error}",
-                    operation.as_str()
+                    "{} failed after {attempts} attempts, the next would start past {}: {error}",
+                    operation.as_str(),
+                    limit.describe(&self.inner.config)
                 ),
             )
             .field("operation", operation.as_str())
             .field("table", table)
             .field("attempts", attempts)
-            .field("reason", "total_timeout")
+            .field("reason", limit.reason())
         });
     }
 
@@ -896,14 +946,18 @@ impl Client {
         // What the last attempt that may have been applied failed with, and whether it was the
         // last attempt of the call.
         let mut uncertain: Option<(String, u32)> = None;
-        let deadline = self.deadline(started);
+        let (deadline, limit) = match self.deadline(started) {
+            Some((deadline, limit)) => (Some(deadline), limit),
+            None => (None, Limit::TotalTimeout),
+        };
         // Tokens the last retry took from the budget (0: no retry).
         let mut retry_cost = 0;
+        // The tokens of a retry not sent yet, given back if the call ends (or is dropped) first.
+        let mut unsent: Option<crate::retry::Refund<'_>> = None;
         // The error of the attempt before the backoff that just ended.
         let mut previous: Option<Error> = None;
         // Whether an attempt was retried after a clock skew error (only one is).
         let mut skew_retried = false;
-        let total_timeout = config.retry.total_timeout.unwrap_or_default();
         let result = loop {
             // Calls in progress finish their retries after `close()`; new calls are refused.
             if attempts == 0 && !safety.lookup && self.is_closed() {
@@ -916,12 +970,12 @@ impl Client {
             let last = previous.take();
             if left == Some(Duration::ZERO) {
                 if let Some(error) = last {
-                    self.gave_up_at_deadline(operation, table, attempts, &error);
+                    self.gave_up_at_deadline(operation, table, attempts, &error, limit);
                     break Err(error);
                 }
                 break Err(Error::Transport {
                     operation: operation.as_str(),
-                    message: format!("not sent: total_timeout of {total_timeout} seconds passed"),
+                    message: format!("not sent: {} passed", limit.describe(config)),
                     retryable: true,
                     sent: false,
                 });
@@ -929,7 +983,12 @@ impl Client {
             // A slot for the attempt, before its timer starts; waiting for one counts in the
             // call's duration and ends at the deadline like a backoff.
             let slot = match self.slot(deadline, operation, table).await {
-                Ok(slot) => slot,
+                Ok(slot) => {
+                    if let Some(retry) = unsent.take() {
+                        retry.keep();
+                    }
+                    slot
+                }
                 Err(NoSlot::Timeout) => {
                     let max_connections = config.max_connections.unwrap_or_default();
                     if let Some(error) = last {
@@ -962,14 +1021,14 @@ impl Client {
                 }
                 Err(NoSlot::Deadline) => {
                     if let Some(error) = last {
-                        self.gave_up_at_deadline(operation, table, attempts, &error);
+                        self.gave_up_at_deadline(operation, table, attempts, &error, limit);
                         break Err(error);
                     }
                     break Err(Error::Transport {
                         operation: operation.as_str(),
                         message: format!(
-                            "not sent: total_timeout of {total_timeout} seconds passed while waiting for one of the \
-                             client's max_connections slots"
+                            "not sent: {} passed while waiting for one of the client's max_connections slots",
+                            limit.describe(config)
                         ),
                         retryable: true,
                         sent: false,
@@ -986,8 +1045,9 @@ impl Client {
                 Err(_) if timeout < config.timeout() => Err(Error::Transport {
                     operation: operation.as_str(),
                     message: format!(
-                        "no response within the {:.3} seconds left of total_timeout ({total_timeout} seconds)",
-                        timeout.as_secs_f64()
+                        "no response within the {:.3} seconds left of {}",
+                        timeout.as_secs_f64(),
+                        limit.describe(config)
                     ),
                     retryable: true,
                     sent: true,
@@ -1070,7 +1130,7 @@ impl Client {
             if let Some(deadline) = deadline
                 && Instant::now().checked_add(delay).is_none_or(|start| start >= deadline)
             {
-                self.gave_up_at_deadline(operation, table, attempts, &error);
+                self.gave_up_at_deadline(operation, table, attempts, &error, limit);
                 break Err(error);
             }
             // Nor one the retry budget has no tokens left for: the dependency is failing for
@@ -1102,6 +1162,9 @@ impl Client {
                     .field("attempt", attempts)
                     .field("delay_ms", delay.as_millis())
             });
+            // A call cancelled in its backoff, or in the wait for a slot that follows, never sends
+            // the retry: it gives the tokens back.
+            unsent = Some(crate::retry::Refund::new(self.inner.budget.as_ref(), cost));
             tokio::time::sleep(delay).await;
             previous = Some(error);
         };
@@ -1245,14 +1308,24 @@ impl Client {
 
     /// `BatchGetItem` (one request; see [`Self::batch_get`] for any number of keys).
     pub async fn batch_get_item(&self, input: BatchGetItemInput) -> Call<BatchGetItemOutput> {
-        self.send_batch_get(&input).await
+        self.send_batch_get(&input, None).await
     }
 
     /// `BatchGetItem`, keeping the input (a managed batch resends it when the request fails).
-    async fn send_batch_get(&self, input: &BatchGetItemInput) -> Call<BatchGetItemOutput> {
+    ///
+    /// `resend`: the tokens a resend of the request took, kept once it is sent (it has a slot),
+    /// given back if the call ends before.
+    async fn send_batch_get(
+        &self,
+        input: &BatchGetItemInput,
+        mut resend: Option<crate::retry::Refund<'_>>,
+    ) -> Call<BatchGetItemOutput> {
         let table = input.request_items.keys().next().cloned();
         let backend = Arc::clone(&self.inner.backend);
         self.run(Operation::BatchGetItem, table.as_deref(), Safety::resendable(), || {
+            if let Some(resend) = resend.take() {
+                resend.keep();
+            }
             let backend = Arc::clone(&backend);
             let input = input.clone();
             async move { backend.batch_get_item(input).await }
@@ -1262,14 +1335,24 @@ impl Client {
 
     /// `BatchWriteItem` (one request; see [`Self::batch_write`] for any number of writes).
     pub async fn batch_write_item(&self, input: BatchWriteItemInput) -> Call<BatchWriteItemOutput> {
-        self.send_batch_write(&input).await
+        self.send_batch_write(&input, None).await
     }
 
     /// `BatchWriteItem`, keeping the input (a managed batch resends it when the request fails).
-    async fn send_batch_write(&self, input: &BatchWriteItemInput) -> Call<BatchWriteItemOutput> {
+    ///
+    /// `resend`: the tokens a resend of the request took, kept once it is sent (it has a slot),
+    /// given back if the call ends before.
+    async fn send_batch_write(
+        &self,
+        input: &BatchWriteItemInput,
+        mut resend: Option<crate::retry::Refund<'_>>,
+    ) -> Call<BatchWriteItemOutput> {
         let table = input.request_items.keys().next().cloned();
         let backend = Arc::clone(&self.inner.backend);
         self.run(Operation::BatchWriteItem, table.as_deref(), Safety::resendable(), || {
+            if let Some(resend) = resend.take() {
+                resend.keep();
+            }
             let backend = Arc::clone(&backend);
             let input = input.clone();
             async move { backend.batch_write_item(input).await }
@@ -1967,7 +2050,7 @@ impl Client {
     async fn run_chunks<C, T, F, Fut>(
         &self,
         operation: &'static str,
-        deadline: Option<Instant>,
+        deadline: Option<(Instant, Limit)>,
         chunks: Vec<C>,
         send: F,
         mut merge: impl FnMut(ChunkOutcome<T>) -> bool,
@@ -2038,14 +2121,15 @@ impl Client {
         *taken = 0;
     }
 
-    /// Whether a wait of `delay` from now would end past the deadline of the call (or managed
-    /// batch) this task runs.
-    fn past_deadline(&self, delay: Duration) -> bool {
+    /// The deadline that a wait of `delay` from now would end past (of the call, or managed
+    /// batch, this task runs), if any.
+    fn past_deadline(&self, delay: Duration) -> Option<Limit> {
         BATCH_DEADLINE
             .try_with(|deadline| *deadline)
             .ok()
             .flatten()
-            .is_some_and(|deadline| Instant::now().checked_add(delay).is_none_or(|end| end >= deadline))
+            .filter(|(deadline, _)| Instant::now().checked_add(delay).is_none_or(|end| end >= *deadline))
+            .map(|(_, limit)| limit)
     }
 
     /// Whether a managed batch sends a chunk again in its next round after its request failed
@@ -2086,6 +2170,8 @@ impl Client {
         let mut reason = "batch_max_rounds";
         // Tokens the resend of a failed request in this round took from the budget.
         let mut resent = 0;
+        // The tokens of a resend not sent yet, given back if the batch ends (or is dropped) first.
+        let mut unsent: Option<crate::retry::Refund<'_>> = None;
         // Whether a clock skew error the request's call did not retry was sent again.
         let mut skew_resent = false;
         let mut done = 0;
@@ -2097,7 +2183,7 @@ impl Client {
             }
             let input =
                 BatchWriteItemInput { request_items, return_consumed_capacity, return_item_collection_metrics: false };
-            let call = self.send_batch_write(&input).await;
+            let call = self.send_batch_write(&input, unsent.take()).await;
             add_stats(&mut stats, &call.stats);
             match call.result {
                 Ok(output) => {
@@ -2124,14 +2210,18 @@ impl Client {
                 break;
             }
             let delay = throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10));
-            if self.past_deadline(delay) {
-                reason = "total_timeout";
+            if let Some(limit) = self.past_deadline(delay) {
+                reason = limit.reason();
                 break;
             }
             // Sending a failed request again is a retry: it takes tokens from the budget.
+            let mut taken_now = 0;
             if let Some(failed) = &error {
                 match self.take_retry_tokens(failed) {
-                    Some(taken) => resent = taken,
+                    Some(taken) => {
+                        resent = taken;
+                        taken_now = taken;
+                    }
                     None => {
                         reason = "retry_budget";
                         break;
@@ -2151,6 +2241,9 @@ impl Client {
                     .field("count", count)
                     .field("round", round)
             });
+            // A batch cancelled in the backoff, or whose resend gets no slot, never sends it: it
+            // gives the tokens back.
+            unsent = Some(crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now));
             tokio::time::sleep(delay).await;
         }
         let count = chunk.len();
@@ -2237,11 +2330,13 @@ impl Client {
         let mut reason = "batch_max_rounds";
         // Tokens the resend of a failed request in this round took from the budget.
         let mut resent = 0;
+        // The tokens of a resend not sent yet, given back if the batch ends (or is dropped) first.
+        let mut unsent: Option<crate::retry::Refund<'_>> = None;
         // Whether a clock skew error the request's call did not retry was sent again.
         let mut skew_resent = false;
         loop {
             let input = BatchGetItemInput { request_items: std::mem::take(&mut chunk), return_consumed_capacity };
-            let call = self.send_batch_get(&input).await;
+            let call = self.send_batch_get(&input, unsent.take()).await;
             add_stats(&mut stats, &call.stats);
             let mut returned = None;
             match call.result {
@@ -2279,14 +2374,18 @@ impl Client {
                 break;
             }
             let delay = throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10));
-            if self.past_deadline(delay) {
-                reason = "total_timeout";
+            if let Some(limit) = self.past_deadline(delay) {
+                reason = limit.reason();
                 break;
             }
             // Sending a failed request again is a retry: it takes tokens from the budget.
+            let mut taken_now = 0;
             if let Some(failed) = &error {
                 match self.take_retry_tokens(failed) {
-                    Some(taken) => resent = taken,
+                    Some(taken) => {
+                        resent = taken;
+                        taken_now = taken;
+                    }
                     None => {
                         reason = "retry_budget";
                         break;
@@ -2306,6 +2405,9 @@ impl Client {
                     .field("count", count)
                     .field("round", round)
             });
+            // A batch cancelled in the backoff, or whose resend gets no slot, never sends it: it
+            // gives the tokens back.
+            unsent = Some(crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now));
             tokio::time::sleep(delay).await;
             round += 1;
         }

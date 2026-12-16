@@ -243,3 +243,39 @@ def test_unsealed_segment_cursors_record_their_segment() -> None:
         text = base64.urlsafe_b64encode(json.dumps({"key": {"pk": {"S": "a"}}, "segment": segment}).encode()).decode()
         with pytest.raises(dynamoxy.InvalidCursorError, match="segment"):
             _decode_cursor(text)
+
+
+class Member(Model, table="cursor-listings", entity="Member"):
+    pk: Attr[str] = partition_key(template="TENANT#{tenant_id}")
+    sk: Attr[str] = sort_key(template="MEMBER#{member_id}")
+    tenant_id: Attr[str]
+    member_id: Attr[str]
+
+
+class Project(Model, table="cursor-listings", entity="Project"):
+    pk: Attr[str] = partition_key(template="TENANT#{tenant_id}")
+    sk: Attr[str] = sort_key(template="PROJECT#{project_id}")
+    tenant_id: Attr[str]
+    project_id: Attr[str]
+
+
+@pytest.mark.parametrize("secret", [None, SECRET])
+async def test_a_cursor_of_another_query_of_the_partition_is_refused(
+    client_factory: ClientFactory, secret: str | None
+) -> None:
+    client = client_factory(cursor_secret=secret)
+    await client.create_tables(Member)
+    members, projects = client.model(Member), client.model(Project)
+    await members.batch_put([Member(tenant_id="t1", member_id=f"m{n}") for n in range(3)])
+    await projects.batch_put([Project(tenant_id="t1", project_id=f"p{n}") for n in range(3)])
+    page = await members.query(tenant_id="t1").page_size(1).page()
+    assert page.cursor is not None
+    with dynamoxy.collect() as collected:
+        with pytest.raises(dynamoxy.InvalidCursorError, match="another query returned it"):
+            await projects.query(tenant_id="t1").after(page.cursor).page()
+        with pytest.raises(dynamoxy.InvalidCursorError, match="another query returned it"):
+            await members.query(tenant_id="t1").where(Member.sk > "MEMBER#m1").after(page.cursor).all()
+    assert collected.calls == 0
+    # The query that returned it continues.
+    rest = await members.query(tenant_id="t1").after(page.cursor).all()
+    assert [member.member_id for member in rest] == ["m1", "m2"]

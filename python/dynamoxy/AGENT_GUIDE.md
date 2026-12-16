@@ -193,7 +193,11 @@ Automatic fields are set by dynamoxy and are not constructor arguments:
 | `dynamoxy.updated_at()` | `datetime` of every write |
 | `dynamoxy.version()` | `str`, a random token, new on every write; enables optimistic locking |
 
-`dynamoxy.ttl()` declares the Time to Live attribute: a `datetime` (stored as whole epoch seconds: a fraction is dropped, so the item reads back without it) or
+Items written without them (by other tools, or before the field existed) read them as `None`:
+annotate them `Attr[datetime | None]` / `Attr[str | None]` where such items exist.
+
+`dynamoxy.ttl()` declares the Time to Live attribute: a `datetime` (stored as whole epoch seconds: the value is rounded down when set, or by the
+write for pydantic models, so the instance holds what a read returns) or
 `int` after which DynamoDB deletes the item. The application sets it like any field, and its
 annotation decides whether it can be `None`, which is no expiry (no attribute):
 `expires_at: Attr[datetime | None] = ttl(default=None)` for items that may never expire, or
@@ -580,7 +584,8 @@ next_page = await entries.query(account_id="a1").page_size(50).after(page.cursor
 
 Cursors come back from clients: `after()` raises `InvalidCursorError`, a `ValidationError` (a
 400 in an API), before any request, for a cursor dynamoxy did not produce, one of another
-partition, or (model reads) one without the key attributes of what the query reads. By default a cursor is
+partition, one outside the query's sort key condition (another entity's listing of the
+partition), or (model reads) one without the key attributes of what the query reads. By default a cursor is
 base64url JSON of the last key read: clients can read the key values in it and change it. In a
 web API, give the client a secret and cursors are sealed: encrypted, authenticated and bound to
 the operation and the query's table, index and partition, so they neither show keys nor continue another query:
@@ -969,7 +974,9 @@ class Order(Model, table="app", entity="Order"):
   fields the update does not set, and requires them unchanged when it writes: it reads again if
   another writer changed them).
 - `client.collection(Customer, Order).query(customer_id="c1").all()` returns both entity types,
-  decoded by `_type`.
+  decoded by `_type`. Two models of one entity type (an older shape kept for a migration) each
+  read the entity's items on their own, but a collection or `streams.changes()` given both raises
+  `TypeError`: it could not tell which decodes an item.
 - A subclass (`class Admin(Member, entity="Admin")`) has its own repository: `client.model(Member)`
   raises `TypeError` for an `Admin` instance. Document fields refuse instances of subclasses of
   their document class.
@@ -1263,6 +1270,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `connection_idle_timeout` | `30.0` | Idle connections closed after this; lower it for Lambda, where a frozen environment's connections may be gone |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths; more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | The time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
+| `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left; `request.gave_up` says `reason="deadline"` |
 | `RetryPolicy(budget=..., throttle_base_delay=..., throttle_max_delay=...)` | `500`, `1.0`, `20.0` | The client-wide retry budget (retries stop when an outage spends it; `None` disables it) and the longer backoff after throttling and between rounds of unprocessed batch items |
 | `cursor_secret` | none | Seal cursors in web APIs (section 4, "Pagination") |
 | `table_prefix`, `table_names` | none | Environments sharing an account (section 10) |
@@ -1272,6 +1280,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `telemetry` | `Telemetry()` | `None` to disable OpenTelemetry spans and metrics |
 | `logging` | every event to `dynamoxy.*` loggers | Levels per kind, disabled kinds, structured fields |
 | `event_buffer` | `10000` | Very bursty hooks |
+| `hook_tasks` | `1000` | Async event hooks running at once; past it events are dropped for them (`client.events.dropped_hooks`): keep async hooks quick |
 
 ### Retries and unknown outcomes
 
@@ -1303,7 +1312,8 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   wrote nothing and can run again; cut after, it may have been applied (guards stay consistent
   with their items), and the instance keeps its old version, so running it again may raise
   `VersionConflictError` or `ItemAlreadyExistsError` caused by its own write: read the item
-  again and check before writing. A transaction applied before the cancellation updates every
+  again and check before writing. Bound request handlers with `with dynamoxy.deadline(seconds):`
+  instead of `asyncio.timeout()`: a write cut at the deadline is settled by its write id. A transaction applied before the cancellation updates every
   instance first; its remaining `after_*` hooks do not run.
 
 ### Credentials and region

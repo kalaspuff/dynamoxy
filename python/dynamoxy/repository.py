@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from dynamoxy import _core
 from dynamoxy._utils import MISSING, stored_identity
+from dynamoxy.client import renewed_deadline
 from dynamoxy.constraints import (
     GUARD_PREFIX,
     MissingGuard,
@@ -374,7 +375,8 @@ class _WritePlan:
         item = error.item
         if item is None:
             try:
-                item = await repository._get_raw(self.key, consistent=True)
+                with renewed_deadline():  # the write may have been cut at a dynamoxy.deadline()
+                    item = await repository._get_raw(self.key, consistent=True)
             except DynamoxyError:
                 raise error from None  # the write's outcome is what matters; the read changes nothing
         if self.write_id is None:
@@ -1085,6 +1087,10 @@ class Repository[M]:
             derived = schema.render_derived(values)
             values.update(derived)
             changes.update(derived)
+        for name, codec in schema._epoch_fields:
+            value = values.get(name)
+            if value is not None and (stored := codec.validate(value)) is not value:
+                changes[name] = stored  # the instance holds what a read returns
         item = schema._encode_rendered(values)
         schema.check_prefix(item)
         schema.check_claims(item)
@@ -2525,7 +2531,8 @@ class Repository[M]:
         else:
             key, owner = fix.key, fix.holder
         try:
-            guard = await self._get_raw(key, consistent=True)
+            with renewed_deadline():
+                guard = await self._get_raw(key, consistent=True)
         except DynamoxyError:
             raise error from None  # the fix's outcome is what matters; the read changes nothing
         if owner is None:
@@ -2902,7 +2909,10 @@ def _rest_selection(
             checks.append(ItemCheck((attribute,), functools.partial(_lacks_entities, attribute, frozenset(names))))
         else:
             path = schema._path(attribute)
-            parts.append(~(path == names[0]) if len(names) == 1 else ~path.is_in(names))
+            # IN takes at most 100 values: a NOT IN of each 100 (a table may have more models).
+            for start in range(0, len(names), 100):
+                chunk = names[start : start + 100]
+                parts.append(~(path == chunk[0]) if len(chunk) == 1 else ~path.is_in(chunk))
     sort = schema.sort_key
     if claims.prefixes and sort is not None:
         prefixes = tuple(sorted(claims.prefixes))
