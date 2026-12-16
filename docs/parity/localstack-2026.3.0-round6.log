@@ -1,8 +1,8 @@
-# dynamoxy DynamoDB probes, round 6, 2026-12-16T22:50:52Z, region us-east-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
-tables: dynamoxy-probe-49c6fe-*
-### setup: create dynamoxy-probe-49c6fe-diff
+# dynamoxy DynamoDB probes, round 6, 2026-12-16T23:08:02Z, region us-east-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
+tables: dynamoxy-probe-733fb0-*
+### setup: create dynamoxy-probe-733fb0-diff
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-49c6fe-diff", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797461453.609, "ProvisionedThroughput": {"LastIncreaseDateTime": 0.0, "LastDecreaseDateTime": 0.0, "NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-49c6fe-diff", "TableId": "02b30386-f1a5-4b2a-801d-5ca600daf4bc", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST", "LastUpdateToPayPerRequestDateTime": 1797461453.609}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-49c6fe-diff/index/gsi"}], "DeletionProtectionEnabled": false}}
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-733fb0-diff", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797462483.781, "ProvisionedThroughput": {"LastIncreaseDateTime": 0.0, "LastDecreaseDateTime": 0.0, "NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-733fb0-diff", "TableId": "97fb6259-07ad-44da-9809-afdf67c74f48", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST", "LastUpdateToPayPerRequestDateTime": 1797462483.781}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-733fb0-diff/index/gsi"}], "DeletionProtectionEnabled": false}}
 
 ### setup: item
 exit: 0
@@ -155,6 +155,17 @@ exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
 body: b'{"__type": "TransactionCanceledException", "Message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
 
+## Each action's reason when one fails validation and another its condition (DynamoDB Local: [ValidationError, ConditionalCheckFailed]; MiniStack: [ValidationError, None])
+### tx-reasons-validation-condition: TransactWriteItems Update SET gk = 1 (a number), then a Put whose condition fails
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, ConditionalCheckFailed]
+body: b'{"__type": "TransactionCanceledException", "Message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ValidationError", "Message": "One or more parameter values were invalid: Type mismatch for Index Key"}, {"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
+
+### tx-index-key-empty-condition-put: TransactWriteItems Update SET gk = '' with a failing condition, then a Put that succeeds
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed, None]
+body: b'{"__type": "TransactionCanceledException", "Message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed, None]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}, {"Code": "None"}]}'
+
 ## Two problems in one transaction: which is reported (MiniStack: the size; the in-memory backend: the first item)
 ### tx-type-then-size: TransactWriteItems Put of gk as a number, then a Put over 400 KB
 exit: 255
@@ -162,4 +173,4 @@ err: An error occurred (ValidationException) when calling the TransactWriteItems
 body: b'{"__type": "ValidationException", "message": "Item size has exceeded the maximum allowed size"}'
 
 ## cleanup
-deleted dynamoxy-probe-49c6fe-diff
+deleted dynamoxy-probe-733fb0-diff

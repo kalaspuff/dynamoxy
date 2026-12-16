@@ -1369,6 +1369,19 @@ def validation_placed_otherwise(quirk: Quirk) -> bool:
     return len(whole) == 1 and len(reasons) == 1 and whole[0] is not reasons[0]
 
 
+def size_of_number(quirk: Quirk) -> bool:
+    """A condition or filter with ``size(path)`` of a stored number: size() of a number has no
+    value (Developer Guide: size takes a string, binary, set, list or map), so its comparison is
+    false, as in DynamoDB Local; MiniStack gives a number a size."""
+    for text, names, items in quirk.conditions():
+        for path in re.findall(rf"size\(({PATH})\)", text):
+            for item in items:
+                value = resolve(item, path, names)
+                if isinstance(value, (int, Decimal)) and not isinstance(value, bool):
+                    return True
+    return False
+
+
 def binary_contains(quirk: Quirk) -> bool:
     """A condition or filter ``contains(path, :v)`` of a binary value in a stored binary that holds
     it: MiniStack finds it false (also b'\\x01' in b'\\x01\\x02'), DynamoDB Local true."""
@@ -1430,7 +1443,7 @@ def index_key_checked_before_condition(quirk: Quirk) -> bool:
     found = False
     for number, (action, mine) in enumerate(zip(actions, quirk.memory.reasons, strict=False)):
         other = None if whole or theirs is None else theirs[number]
-        if mine == other:
+        if mine == other or (whole and mine == "None"):
             continue
         names = action.get("expression_attribute_names") or {}
         values = action.get("expression_attribute_values") or {}
@@ -1580,6 +1593,12 @@ QUIRKS: list[tuple[str, str, Case]] = [
         "open: DynamoDB Local cancels a put of an index key of the wrong type with a reason, but refuses an update "
         "of an index key to '' or of a path it cannot follow as a whole; round 6 of scripts/probe_dynamodb.sh",
         validation_placed_otherwise,
+    ),
+    (
+        "gives a number a size() (size(n) >= 0 is true for a number n)",
+        "Developer Guide, Condition and filter expressions: size() takes a string, binary, set, list or map; "
+        "DynamoDB Local finds such a comparison false, as the in-memory backend does",
+        size_of_number,
     ),
     (
         "finds no binary value contains() another (contains(b'\\x01\\x02', b'\\x01') is false)",
@@ -1903,6 +1922,26 @@ EXAMPLES_FOUND = [
             ],
         )
     ],
+    # The same beside a put that succeeds (from review): MiniStack still refuses it as a whole.
+    [
+        fixed(
+            "TransactWriteItems",
+            None,
+            [(MAIN, {"pk": "p0", "sk": 0}), (MAIN, {"pk": "p0", "sk": 1})],
+            transact_items=[
+                {
+                    "kind": "update",
+                    "table": MAIN,
+                    "key": {"pk": "p0", "sk": 0},
+                    "update_expression": "SET #n0 = :v0",
+                    "condition_expression": "#n1 = :v1",
+                    "expression_attribute_names": {"#n0": "gk", "#n1": "a"},
+                    "expression_attribute_values": {":v0": "", ":v1": ""},
+                },
+                {"kind": "put", "table": MAIN, "item": {"pk": "p0", "sk": 1}},
+            ],
+        )
+    ],
     # The same through if_not_exists() (found by a long run).
     [
         fixed(
@@ -1973,6 +2012,17 @@ EXAMPLES_FOUND = [
                 },
             ],
         )
+    ],
+    # size() of a number in a filter (found by a long run).
+    [
+        fixed("PutItem", MAIN, [(MAIN, {"pk": "p0", "sk": 0})], item={"pk": "p0", "sk": 0, "b": "a"}),
+        fixed(
+            "Scan",
+            MAIN,
+            [],
+            filter_expression="size(#n0) > size(#n1)",
+            expression_attribute_names={"#n0": "b", "#n1": "sk"},
+        ),
     ],
     # An index key of the wrong type and a put over 400 KB in one transaction (found by a long run).
     [

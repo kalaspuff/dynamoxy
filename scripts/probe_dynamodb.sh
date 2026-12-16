@@ -763,6 +763,12 @@ BODY=1 probe tx-index-key-type-condition "TransactWriteItems Update SET gk = 1 (
 BODY=1 probe tx-index-key-empty-condition "TransactWriteItems Update SET gk = '' with a failing condition" transact-write-items \
     --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"w\"}}, \"UpdateExpression\": \"SET gk = :v\", \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":v\": {\"S\": \"\"}, \":w\": {\"S\": \"\"}}}}]"
 
+log "## Each action's reason when one fails validation and another its condition (DynamoDB Local: [ValidationError, ConditionalCheckFailed]; MiniStack: [ValidationError, None])"
+BODY=1 probe tx-reasons-validation-condition "TransactWriteItems Update SET gk = 1 (a number), then a Put whose condition fails" transact-write-items \
+    --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"w\"}}, \"UpdateExpression\": \"SET gk = :v\", \"ExpressionAttributeValues\": {\":v\": {\"N\": \"1\"}}}}, {\"Put\": {\"TableName\": \"$T\", \"Item\": {\"pk\": {\"S\": \"u\"}}, \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":w\": {\"S\": \"\"}}}}]"
+BODY=1 probe tx-index-key-empty-condition-put "TransactWriteItems Update SET gk = '' with a failing condition, then a Put that succeeds" transact-write-items \
+    --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"w\"}}, \"UpdateExpression\": \"SET gk = :v\", \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":v\": {\"S\": \"\"}, \":w\": {\"S\": \"\"}}}}, {\"Put\": {\"TableName\": \"$T\", \"Item\": {\"pk\": {\"S\": \"u\"}}}}]"
+
 log "## Two problems in one transaction: which is reported (MiniStack: the size; the in-memory backend: the first item)"
 python3 - "$T" "$TMP/two-problems.json" <<'PY'
 import json, sys
