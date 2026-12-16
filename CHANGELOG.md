@@ -292,9 +292,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   the update: the instance (or the item returned for a key) takes the update evaluated on the
   item the plan read.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
-- `close()` on the AWS backend refused calls made before it that the runtime had not started yet
-  with `ShutdownError` (383 of 500 concurrent puts in a probe), though calls in progress finish and
-  the in-memory backend ran them all: a call is admitted when it is made (#336).
 - Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
   five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
   client, closed or not): instruments are created once an SDK is set.
