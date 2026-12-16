@@ -215,6 +215,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- A TTL datetime (or any datetime stored as epoch seconds or milliseconds) kept its fraction on
+  the instance while the item stored whole seconds, so a written instance differed from the item
+  read back. Native models round the value down when it is set, pydantic models when it is
+  written (#357).
 - `update()` (and `tx.update()`) that changed a field a unique templated attribute reads
   (`email_key = field(template="EMAIL#{tenant_id}#{email}", unique=True)`) rendered the attribute
   again but left its guard item behind: the new value was not reserved and the old one stayed

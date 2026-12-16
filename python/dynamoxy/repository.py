@@ -1085,6 +1085,10 @@ class Repository[M]:
             derived = schema.render_derived(values)
             values.update(derived)
             changes.update(derived)
+        for name, codec in schema._epoch_fields:
+            value = values.get(name)
+            if value is not None and (stored := codec.validate(value)) is not value:
+                changes[name] = stored  # the instance holds what a read returns
         item = schema._encode_rendered(values)
         schema.check_prefix(item)
         schema.check_claims(item)

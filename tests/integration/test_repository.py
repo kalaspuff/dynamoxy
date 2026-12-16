@@ -2126,3 +2126,30 @@ async def test_parallel_scans_read_a_bounded_number_of_segments_at_once(events: 
     for wrong in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="concurrency must be a positive int"):
             events.scan().segments(4, concurrency=wrong)  # type: ignore[arg-type]
+
+
+class Expiring(Model, table="expiring-357"):
+    """Datetimes stored as whole epoch seconds and milliseconds."""
+
+    item_id: Attr[str] = partition_key()
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(default=None)
+    seen_ms: Attr[datetime | None] = field(default=None, codec=dynamoxy.codecs.DateTimeCodec("epoch_ms"))
+
+
+class PydanticExpiring(dynamoxy.PydanticModel, table="pydantic-expiring-357"):
+    item_id: Annotated[str, dynamoxy.PartitionKey()]
+    expires_at: Annotated[datetime | None, dynamoxy.TTL()] = None
+
+
+async def test_epoch_datetimes_hold_what_a_read_returns(client: dynamoxy.Client) -> None:
+    await client.create_tables(Expiring, PydanticExpiring)
+    when = datetime(2030, 1, 1, 12, 0, 0, 987654, tzinfo=UTC)
+    item = Expiring(item_id="e1", expires_at=when, seen_ms=when)
+    assert item.expires_at == when.replace(microsecond=0), "rounded down when validated"
+    assert item.seen_ms == when.replace(microsecond=987000)
+    await client.model(Expiring).create(item)
+    assert await client.model(Expiring).get("e1") == item
+    pydantic_item = PydanticExpiring(item_id="p1", expires_at=when)
+    await client.model(PydanticExpiring).create(pydantic_item)
+    assert pydantic_item.expires_at == when.replace(microsecond=0), "rounded down by the write"
+    assert await client.model(PydanticExpiring).get("p1") == pydantic_item
