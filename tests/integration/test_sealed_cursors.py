@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import uuid
 
 import pytest
@@ -190,3 +191,57 @@ def test_clients_do_not_show_their_cursor_secret() -> None:
     client = dynamoxy.Client(cursor_secret=secret)
     assert secret not in repr(client)
     assert all(secret not in repr(value) for value in vars(client).values())
+
+
+@pytest.mark.parametrize("secret", [None, SECRET], ids=["unsealed", "sealed"])
+async def test_a_scan_cursor_continues_only_its_segment(client_factory: ClientFactory, secret: str | None) -> None:
+    # DynamoDB's Scan must be given a segment's ExclusiveStartKey with that segment: a cursor of
+    # another segment is refused before the request, sealed (bound to the segment) or not
+    # (it records its segment).
+    client = client_factory(cursor_secret=secret) if secret else client_factory()
+    messages = await _messages(client)
+    scan = messages.scan().page_size(1)
+    first = await scan.segment(0, 2).page()
+    if first.cursor is None:
+        pytest.skip("segment 0 of 2 holds at most one item")  # pragma: no cover
+    cursor = first.cursor
+    # Its own segment continues.
+    rest = await scan.segment(0, 2).after(cursor).all()
+    assert len(rest) + len(first.items) == len(await scan.segment(0, 2).all())
+    for other in (scan.segment(1, 2), scan.segment(0, 4), scan):
+        with dynamoxy.collect() as collected, pytest.raises(dynamoxy.InvalidCursorError, match="segment"):
+            await other.after(cursor).page()
+        assert collected.records == [], "refused before any request"
+    # segment() after after() checks the cursor against the segment it now reads.
+    with pytest.raises(dynamoxy.InvalidCursorError, match="segment"):
+        scan.segment(0, 2).after(cursor).segment(1, 2)
+    with pytest.raises(dynamoxy.InvalidCursorError):
+        messages.query(mailbox="ada@example.com").after(cursor)
+    # A cursor of a whole scan carries no segment: a segment read cannot tell it apart from one
+    # of its own.
+    whole = await scan.page()
+    assert whole.cursor is not None
+    if secret is None:
+        await scan.segment(1, 2).after(whole.cursor).page()
+        await scan.after(whole.cursor).segment(1, 2).page()
+    else:
+        with pytest.raises(dynamoxy.InvalidCursorError):
+            await scan.segment(1, 2).after(whole.cursor).page()
+        with pytest.raises(dynamoxy.InvalidCursorError):
+            scan.after(whole.cursor).segment(1, 2)
+
+
+def test_unsealed_segment_cursors_record_their_segment() -> None:
+    from dynamoxy.query import _decode_cursor, _encode_segment_cursor, decode_cursor
+
+    cursor = _encode_segment_cursor({"pk": "a"}, (1, 3))
+    assert cursor is not None
+    assert _decode_cursor(cursor) == ({"pk": "a"}, (1, 3))
+    assert decode_cursor(cursor) == {"pk": "a"}
+    assert _decode_cursor(encode_cursor({"pk": "a"}) or "") == ({"pk": "a"}, None)
+    for segment in ([3, 3], [-1, 2], [0], [0, 2_000_000], [True, 2], ["0", 2]):
+        text = base64.urlsafe_b64encode(
+            json.dumps({"key": {"pk": {"S": "a"}}, "segment": segment}).encode()
+        ).decode()
+        with pytest.raises(dynamoxy.InvalidCursorError, match="segment"):
+            _decode_cursor(text)

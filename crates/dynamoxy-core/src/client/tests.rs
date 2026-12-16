@@ -1718,6 +1718,7 @@ async fn a_clock_skew_error_ends_a_managed_batch() {
     assert_eq!(result.unprocessed.len(), 30);
     assert_eq!(result.error.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
     assert_eq!((call.stats.requests, call.stats.attempts), (1, 2), "one request, retried once");
+    assert!(!result.error.as_ref().unwrap().is_retryable(), "refused after the clock was corrected");
     backend.clear_faults();
 
     // Reads alike: two chunks of keys, one request.
@@ -1727,6 +1728,7 @@ async fn a_clock_skew_error_ends_a_managed_batch() {
     assert_eq!(result.unprocessed["items"].keys.len(), 150);
     assert_eq!(result.error.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
     assert_eq!((call.stats.requests, call.stats.attempts), (1, 2));
+    assert!(!result.error.as_ref().unwrap().is_retryable());
     backend.clear_faults();
 
     // A retryable error of a later chunk does not replace the clock skew error that ended it.
@@ -1758,7 +1760,38 @@ async fn a_clock_skew_error_its_call_did_not_retry_is_sent_again_once_in_a_batch
     assert_eq!(result.unprocessed.len(), 3);
     assert_eq!(result.error.as_ref().and_then(Error::kind), Some(ErrorKind::ClockSkew));
     assert_eq!(call.stats.requests, 2);
+    assert!(!result.error.as_ref().unwrap().is_retryable(), "the resend was refused too");
     backend.clear_faults();
+
+    // A call that did not retry its clock skew error leaves it retryable: the next request is
+    // signed with the corrected clock.
+    backend.inject_fault(fail_with("PutItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1)).unwrap();
+    let error = client.put_item(put("u")).await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::ClockSkew));
+    assert!(error.is_retryable());
+    backend.clear_faults();
+
+    // A batch whose request ran out of attempts before it could retry its clock skew error
+    // (throttled first) sends it again once.
+    let client = client_with_table(ClientConfig {
+        batch_max_rounds: 8,
+        ..retry(RetryConfig {
+            max_attempts: 2,
+            budget: None,
+            base_delay: 0.0,
+            throttle_base_delay: 0.0,
+            throttle_max_delay: 0.0,
+            ..config().retry
+        })
+    })
+    .await;
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(fail_with("BatchWriteItem", "ThrottlingException", "slow down", 1)).unwrap();
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1)).unwrap();
+    let call = client.batch_write(puts("items", "v", 3), ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert!(result.unprocessed.is_empty() && result.error.is_none(), "{result:?}");
+    assert_eq!(call.stats.requests, 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1782,6 +1815,7 @@ async fn a_clock_skew_error_is_retried_once_at_once() {
     let error = call.result.unwrap_err();
     assert_eq!(error.kind(), Some(ErrorKind::ClockSkew));
     assert_eq!(call.stats.attempts, 2, "one retry only, although max_attempts is 5");
+    assert!(!error.is_retryable(), "the retry did not help: retrying again cannot either");
     assert!(error.to_string().contains("the host's clock differs from DynamoDB's"), "{error}");
     assert!(!error.may_have_been_applied());
     assert_eq!(client.retry_budget().unwrap().available(), 100 - RETRY_COST, "the retry took tokens");

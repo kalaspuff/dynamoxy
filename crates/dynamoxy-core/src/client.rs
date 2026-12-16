@@ -1022,7 +1022,7 @@ impl Client {
             // skew error. Another one means the clock is still off.
             let skewed = error.kind() == Some(ErrorKind::ClockSkew);
             if skewed && std::mem::replace(&mut skew_retried, true) {
-                break Err(error);
+                break Err(error.with_skew_persisting());
             }
             // Also on the last attempt: one that may have been applied leaves the outcome unknown
             // whether or not attempts are left.
@@ -2039,13 +2039,19 @@ impl Client {
     /// connection with `retry_timeouts` off (nothing is sent again after one; the chunk is
     /// reported with the error, and the other chunks go on). A clock skew error is sent again
     /// once (`skew_resent`), and only when the request's own call did not retry it already
-    /// (`max_attempts=1`): the SDK corrected its clock from the refusal, and a second refusal
-    /// ends the batch ([`ends_batch`]).
-    fn resends_chunk(&self, error: &Error, attempts: u32, skew_resent: &mut bool) -> bool {
+    /// (`max_attempts=1`, or its attempts ran out before it): the SDK corrected its clock from
+    /// the refusal, and a second refusal ends the batch ([`ends_batch`]), marked as no longer
+    /// retryable ([`Error::with_skew_persisting`]).
+    fn resends_chunk(&self, error: Error, skew_resent: &mut bool) -> (bool, Error) {
         if error.kind() == Some(ErrorKind::ClockSkew) {
-            return attempts <= 1 && !std::mem::replace(skew_resent, true);
+            if error.is_retryable() && !std::mem::replace(skew_resent, true) {
+                return (true, error);
+            }
+            return (false, error.with_skew_persisting());
         }
-        !ends_batch(error) && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }))
+        let resend =
+            !ends_batch(&error) && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }));
+        (resend, error)
     }
 
     async fn write_chunk(
@@ -2090,7 +2096,7 @@ impl Client {
                     // Nothing of a request DynamoDB rejected was applied; a request that timed
                     // out may have been, and writing its items again is harmless.
                     chunk = flatten_writes(input.request_items);
-                    let resend = self.resends_chunk(&failed, call.stats.attempts, &mut skew_resent);
+                    let (resend, failed) = self.resends_chunk(failed, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
                         return (ChunkDone { left: chunk, consumed, error }, stats);
@@ -2239,7 +2245,7 @@ impl Client {
                 }
                 Err(failed) => {
                     chunk = input.request_items.into_iter().filter(|(_, keys)| !keys.keys.is_empty()).collect();
-                    let resend = self.resends_chunk(&failed, call.stats.attempts, &mut skew_resent);
+                    let (resend, failed) = self.resends_chunk(failed, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
                         return (ChunkDone { left: (items, chunk), consumed, error }, stats);
