@@ -522,13 +522,16 @@ class Client:
                 current = self._core_client
                 won = current is None and not closed
                 if won:
+                    # Loops of other threads use it once it is published: it records the events
+                    # hooks want from their first call on.
+                    core.set_event_filter([kind.value for kind in self.events.wanted()])
                     self._core_client = core
             if not won:
                 core.close()
                 if closed or current is None:
                     raise _core.ShutdownError("this dynamoxy client is closed; create a new Client")
                 return current
-            self._update_event_filter()
+            core.set_event_filter([kind.value for kind in self.events.wanted()])  # hooks added meanwhile
             self.events.emit(
                 EventKind.CLIENT_CONNECTED,
                 f"connected to {'the in-memory DynamoDB' if self.store is not None else 'DynamoDB'}",
@@ -540,8 +543,9 @@ class Client:
         return core
 
     def _update_event_filter(self) -> None:
-        if self._core_client is not None:
-            self._core_client.set_event_filter([kind.value for kind in self.events.wanted()])
+        core = self._core_client  # read once: close() of another thread may clear it
+        if core is not None:
+            core.set_event_filter([kind.value for kind in self.events.wanted()])
 
     async def __aenter__(self) -> Self:
         core = await self._core()
@@ -637,8 +641,9 @@ class Client:
         cancel the hooks (an ``operation.failed`` hook that writes an audit item). ``close()``
         waits for them too. Cancelling it does not cancel the hooks.
         """
-        if self._core_client is not None:
-            self._dispatch_buffered(self._core_client)
+        core = self._core_client  # read once: close() of another thread may clear it
+        if core is not None:
+            self._dispatch_buffered(core)
         await self.events.drain()
 
     @property
