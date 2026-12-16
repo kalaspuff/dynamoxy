@@ -193,7 +193,11 @@ Automatic fields are set by dynamoxy and are not constructor arguments:
 | `dynamoxy.updated_at()` | `datetime` of every write |
 | `dynamoxy.version()` | `str`, a random token, new on every write; enables optimistic locking |
 
-`dynamoxy.ttl()` declares the Time to Live attribute: a `datetime` (stored as whole epoch seconds: a fraction is dropped, so the item reads back without it) or
+Items written without them (by other tools, or before the field existed) read them as `None`:
+annotate them `Attr[datetime | None]` / `Attr[str | None]` where such items exist.
+
+`dynamoxy.ttl()` declares the Time to Live attribute: a `datetime` (stored as whole epoch seconds: the value is rounded down when set, or by the
+write for pydantic models, so the instance holds what a read returns) or
 `int` after which DynamoDB deletes the item. The application sets it like any field, and its
 annotation decides whether it can be `None`, which is no expiry (no attribute):
 `expires_at: Attr[datetime | None] = ttl(default=None)` for items that may never expire, or
@@ -1269,6 +1273,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `telemetry` | `Telemetry()` | `None` to disable OpenTelemetry spans and metrics |
 | `logging` | every event to `dynamoxy.*` loggers | Levels per kind, disabled kinds, structured fields |
 | `event_buffer` | `10000` | Very bursty hooks |
+| `hook_tasks` | `1000` | Async event hooks running at once; past it events are dropped for them (`client.events.dropped_hooks`): keep async hooks quick |
 
 ### Retries and unknown outcomes
 

@@ -279,6 +279,9 @@ These are relied upon across layers; tests cover each of them.
   installs a core client on a closed client. Async hooks run as tasks of the loop whose call
   delivered their event; `close()` drains those of its own loop, and `wait_for_hooks()` waits
   for them where a loop is about to end (a Lambda invocation).
+  The process-wide registries (models by table, entity claims) and the caches of event routes
+  and lifecycle hooks are read without a lock from any thread: writers take a lock, and a cache
+  stores what it computed only when no hook was added or model declared meanwhile.
 
 ## Extension points
 

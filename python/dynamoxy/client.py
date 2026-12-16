@@ -341,6 +341,9 @@ class Client:
         telemetry: OpenTelemetry settings (``None`` disables spans and OpenTelemetry metrics).
         logging: How events are logged (default: every event to ``dynamoxy.*`` loggers).
         event_buffer: Core events buffered for hooks before new ones are dropped.
+        hook_tasks: Async event hooks running at once (one task per event and hook); past it,
+            events are dropped for async hooks (``client.events.dropped_hooks`` counts them,
+            and a warning is logged) rather than starting ever more tasks.
         store: Use this in-memory DynamoDB instead of AWS (see ``dynamoxy.testing``).
         cursor_secret: Seal the cursors of pages (``page.cursor``): encrypted and authenticated
             (AES-256-GCM-SIV under a key derived from the secret), bound to the query's table,
@@ -372,6 +375,7 @@ class Client:
         telemetry: Telemetry | None = Telemetry(),  # noqa: B008 - frozen dataclass
         logging: LoggingConfig | None = None,
         event_buffer: int = 10_000,
+        hook_tasks: int = 1000,
         store: MemoryStore | None = None,
         cursor_secret: str | bytes | Sequence[str | bytes] | None = None,
     ) -> None:
@@ -392,6 +396,7 @@ class Client:
         count(batch_concurrency, "batch_concurrency")
         count(batch_max_rounds, "batch_max_rounds")
         count(event_buffer, "event_buffer")
+        count(hook_tasks, "hook_tasks")
         if max_connections is not None:
             count(max_connections, "max_connections", hint=" (None removes the limit)")
         if store is not None and endpoint_url is not None:
@@ -414,10 +419,11 @@ class Client:
         self.slow_operation_threshold: float | None = seconds(slow_operation_threshold, "slow_operation_threshold")
         self.telemetry = telemetry
         self.event_buffer = event_buffer
+        self.hook_tasks = hook_tasks
         self.store = store
         # Derived keys only: the secret itself is not kept (and no repr shows the keys).
         self._cursor_keys = cursor_keys(cursor_secret) if cursor_secret is not None else ()
-        self.events: EventDispatcher = EventDispatcher(logging)
+        self.events: EventDispatcher = EventDispatcher(logging, max_tasks=hook_tasks)
         self.events.on_change(self._update_event_filter)
         self.hooks: HookRegistry = HookRegistry()
         self._middleware: list[Middleware] = []
