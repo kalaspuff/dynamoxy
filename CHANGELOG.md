@@ -162,13 +162,14 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   with positional arguments says that fields are keyword arguments.
 - The usage guide (`dynamoxy guide`) and the skill for applications state each rule once, with
   this release's features where an agent looks for them.
-- [**breaking**] **typing:** `filter()`, `where()`, `condition=`, `tx.check()`, `and_()`/`or_()`/`not_()`
-  and `&`/`|` of conditions take a `Condition` and no longer a `bool` in their annotations: a
-  comparison with a value of another type than the field's (`User.visits == "3"`, or a plain
-  string for an enum field) falls back to `bool` for type checkers, and passed silently until it
-  raised at runtime. Compare enum fields with their members. `field(default=...)` and
-  `default_factory=` must fit the field's type (`count: Attr[int] = field(default="0")` is
-  refused). Nothing changes at runtime ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
+- [**breaking**] **typing:** `filter()`, `where()`, `condition=`, `tx.check()`,
+  `and_()`/`or_()`/`not_()` and `&`/`|` of conditions take a `Condition` and no longer a `bool` in
+  their annotations: a comparison with a value of another type than the field's (`User.visits ==
+  "3"`, or a plain string for an enum field) falls back to `bool` for type checkers, and passed
+  silently until it raised at runtime. Compare enum fields with their members. `field(default=...)`
+  and `default_factory=` (also of `partition_key()`, `sort_key()` and `ttl()`) must fit the field's
+  type (`count: Attr[int] = field(default="0")` is refused). Nothing changes at runtime ([ADR
+  0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 - **typing:** `client.hook()` and `client.on()` used as decorators return the decorated function
   with its own type (it was `Callable[..., Any]`, or the `EventHook` union), model classes in
   public attributes and parameters are `type[Any]` instead of a bare `type` (mypy turned

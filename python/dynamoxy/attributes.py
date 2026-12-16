@@ -430,10 +430,32 @@ def partition_key(
     description: str | None = None,
 ) -> Any: ...
 @overload
+def partition_key[T](
+    *,
+    default: T,
+    attribute_name: str | None = None,
+    codec: Codec[Any] | None = None,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    pattern: str | None = None,
+    validators: tuple[Callable[[Any], Any], ...] = (),
+    description: str | None = None,
+) -> Attr[T]: ...
+@overload
+def partition_key[T](
+    *,
+    default_factory: Callable[[], T],
+    attribute_name: str | None = None,
+    codec: Codec[Any] | None = None,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    pattern: str | None = None,
+    validators: tuple[Callable[[Any], Any], ...] = (),
+    description: str | None = None,
+) -> Attr[T]: ...
+@overload
 def partition_key(
     *,
-    default: Any = ...,
-    default_factory: Callable[[], Any] | None = None,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
     min_length: int | None = None,
@@ -494,10 +516,32 @@ def sort_key(
     description: str | None = None,
 ) -> Any: ...
 @overload
+def sort_key[T](
+    *,
+    default: T,
+    attribute_name: str | None = None,
+    codec: Codec[Any] | None = None,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    pattern: str | None = None,
+    validators: tuple[Callable[[Any], Any], ...] = (),
+    description: str | None = None,
+) -> Attr[T]: ...
+@overload
+def sort_key[T](
+    *,
+    default_factory: Callable[[], T],
+    attribute_name: str | None = None,
+    codec: Codec[Any] | None = None,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    pattern: str | None = None,
+    validators: tuple[Callable[[Any], Any], ...] = (),
+    description: str | None = None,
+) -> Attr[T]: ...
+@overload
 def sort_key(
     *,
-    default: Any = ...,
-    default_factory: Callable[[], Any] | None = None,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
     min_length: int | None = None,
@@ -612,6 +656,17 @@ def version(*, init: Literal[False] = False, attribute_name: str | None = None, 
     return _auto("version", attribute_name, None, description=description)
 
 
+@overload
+def ttl[T](*, default: T, attribute_name: str | None = None, description: str | None = None) -> Attr[T]: ...
+@overload
+def ttl[T](
+    *,
+    default_factory: Callable[[], T] | Callable[[dict[str, Any]], T],
+    attribute_name: str | None = None,
+    description: str | None = None,
+) -> Attr[T]: ...
+@overload
+def ttl(*, attribute_name: str | None = None, description: str | None = None) -> Any: ...
 def ttl(
     *,
     default: Any = MISSING,

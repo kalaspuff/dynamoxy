@@ -338,6 +338,23 @@ class WrongDefaults(Model, table="typing-wrong-defaults"):
     status: Attr[Status] = field(default="open")  # type: ignore[arg-type]
 
 
+class KeyDefaults(Model, table="typing-key-defaults"):
+    key_id: Attr[str] = partition_key(default_factory=lambda: "k")
+    at: Attr[datetime] = sort_key(default_factory=datetime.now)
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(default=None)
+
+
+class WrongKeyDefaults(Model, table="typing-wrong-key-defaults"):
+    key_id: Attr[str] = partition_key(default=3)  # type: ignore[arg-type]
+    at: Attr[datetime] = sort_key(default_factory=list)  # type: ignore[arg-type]
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(default="never")  # type: ignore[arg-type]
+
+
+def key_defaults() -> None:
+    assert_type(KeyDefaults().key_id, str)
+    assert_type(KeyDefaults(key_id="k", at=datetime.now()).expires_at, datetime | None)
+
+
 async def condition_types(client: dynamoxy.Client) -> None:
     # A comparison with a value of another type is no condition (Python falls back to bool):
     # filter(), where(), condition= and & | refuse it.

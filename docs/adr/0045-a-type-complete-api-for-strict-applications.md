@@ -33,9 +33,10 @@ infer, but in their default modes, and nothing checked the API as a whole:
   their members; plain values still work at runtime. No overload takes a `StrEnum` member's value:
   written for `Path[E]` with `E: StrEnum`, mypy, pyrefly and ty match it for any `Attr`, ignoring
   the bound, which would let every comparison with a string through again.
-* `field()` with `default=` or `default_factory=` returns `Attr[T]`, so the default must fit the
-  annotation; without them, and with `template=`, it returns `Any` as before (`dataclass_transform`
-  needs the specifier's result to be assignable to the annotation).
+* `field()`, `partition_key()`, `sort_key()` and `ttl()` with `default=` or `default_factory=`
+  return `Attr[T]`, so the default must fit the annotation; without them, and with `template=`, it
+  returns `Any` as before (`dataclass_transform` needs the specifier's result to be assignable to
+  the annotation).
 * Decorators return what they decorate (`client.hook()`, `client.on()`), model classes are
   `type[Any]`, and keyword options that are passed on are a `TypedDict` (`testing.ClientOptions`).
 * Where a checker misses a mistake the others refuse, the suite marks the line with
