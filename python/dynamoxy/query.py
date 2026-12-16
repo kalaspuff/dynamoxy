@@ -851,7 +851,9 @@ class _Reader[T]:
             InvalidCursorError: The cursor is not one dynamoxy produced, or it continues a query of
                 another partition (checked before any request: the partition comes from the query,
                 never from the cursor). A cursor whose key is outside the query's sort key
-                condition raises it when the query runs, before its first request.
+                condition (its ``where()``, or a model query's entity prefix) raises it when the
+                query runs, before its first request; a key condition given to a dict-level
+                ``query()`` itself is left to DynamoDB, like that query's other keys.
         """
         keys = self._client._cursor_keys
         if isinstance(cursor, str):

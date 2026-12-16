@@ -215,11 +215,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
-- A cursor of another query of the same partition (a members listing's cursor given to the
-  projects listing of one tenant, or to a query of another sort key range) was sent, and
-  DynamoDB refused it with a `ValidationError` that APIs answered as a server error. A cursor
-  whose key is outside the query's sort key condition raises `InvalidCursorError` before any
-  request, sealed or not (#356).
 - An `ItemDecodeError` for a required field whose stored value does not decode (a value its
   enum lacks) also said the item had no such attribute; it reports the decoding problem alone.
 - `Client(table_prefix=None)` was accepted and prefixed every table with `None`; a prefix that
