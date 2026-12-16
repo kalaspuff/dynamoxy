@@ -80,7 +80,17 @@ from dynamoxy.errors import (
     validation_error,
 )
 from dynamoxy.events import EventKind
-from dynamoxy.expressions import Condition, ExpressionBuilder, F, UpdateAction, Value, and_, as_condition, or_
+from dynamoxy.expressions import (
+    Condition,
+    ExpressionBuilder,
+    F,
+    IfNotExists,
+    UpdateAction,
+    Value,
+    and_,
+    as_condition,
+    or_,
+)
 from dynamoxy.query import ItemCheck, Query, QueryKeys, Scan
 from dynamoxy.schema import (
     WRITE_ID_ATTRIBUTE,
@@ -533,6 +543,7 @@ class Repository[M]:
             if target.keys() == schema._key_attribute_set and all(
                 _is_stored_key_value(spec, target[spec.attribute]) for spec in schema._key_specs
             ):
+                schema.check_templates(target)
                 schema.check_prefix(target)
                 return dict(target)
             # Field values (a UUID, a datetime, ... where the attribute has the field's name).
@@ -876,6 +887,7 @@ class Repository[M]:
                     f"{model}.query(key=...): {name!r} must hold its stored value ({field.codec.key_type()}), not "
                     f"{type(value).__name__}: give field values as keyword arguments instead"
                 )
+            self.schema._check_template(field, value)
         table_sort = self.schema.sort_key
         if table_sort is not None and table_sort.attribute in key:
             self.schema.check_prefix(key)  # another entity's item otherwise
@@ -1069,6 +1081,28 @@ class Repository[M]:
             # Replaces the id of the write that stored the loaded item.
             item[WRITE_ID_ATTRIBUTE] = new_write_id(write_seed)
         return item, changes, expected
+
+    def _check_default(self, spec: FieldSpec, action: UpdateAction) -> None:
+        """Checks the value ``set_if_not_exists()`` would store as a value set outright is checked.
+
+        Raises:
+            ValidationError: The field refuses the value (a separator of a key template it feeds,
+                a constraint).
+        """
+        operand = action.operand
+        if not (action.kind == "SET" and isinstance(operand, IfNotExists) and isinstance(operand.default, Value)):
+            return
+        value = operand.default.value
+        if value is None:
+            return
+        decoded = spec.codec.decode(value)
+        try:
+            spec.validate(decoded)
+        except ValueError as error:
+            model = self.model_class.__name__
+            raise validation_error(
+                f"{model}.{spec.name}: {error}", [FieldError(spec.name, str(error), decoded)]
+            ) from None
 
     def _refuse_partial(self, instance: M, operation: str) -> None:
         """Refuses a write of the whole item from an instance that holds only the fields a projection read.
@@ -1436,6 +1470,7 @@ class Repository[M]:
                     literals[spec.name] = self._after_removal(spec)
                     removed.add(spec.name)
                 else:
+                    self._check_default(spec, action)
                     continue
                 # Values set outright must satisfy the field like a constructor argument would
                 # (arithmetic such as add() cannot be checked locally: guard it with a condition);
