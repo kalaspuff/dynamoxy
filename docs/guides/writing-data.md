@@ -292,7 +292,10 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
   `batch_delete()` and `client.batch_writer()` write each key once (the last write wins). The
   batch writer flushes every `flush_size` operations; a flush that fails before its request (a
   `before_save` hook or validation raised) keeps the other writes queued; the writes a flush's
-  `UnprocessedItemsError` reports are no longer queued.
+  `UnprocessedItemsError` reports are no longer queued. A flush that is cancelled, or whose
+  request fails before anything was sent, puts its writes back too, except those of keys
+  written again since (by another task's `put()` and flush of the same writer): the newer write
+  replaced them.
   When the `async with` block raises (also with the error of such a flush), the writer writes
   nothing more, as a transaction: what is queued stays in it (`len(batch)`), and
   `await batch.flush()` writes it.

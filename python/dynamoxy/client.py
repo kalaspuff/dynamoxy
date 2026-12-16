@@ -512,10 +512,15 @@ class Client:
         running may use the client until they finish (an ``operation.failed`` hook that writes an
         audit item, say): the client closes after them. A hook that calls ``close()`` itself is
         not waited for, and a ``close()`` while another one waits for hooks returns at once.
+
+        A ``close()`` that is cancelled (``asyncio.timeout()``, a cancelled task) closes the
+        client all the same, without waiting for the hooks any longer, and then raises the
+        cancellation.
         """
         if self._closed or self._closing:
             return
         self._closing = True
+        cancelled: asyncio.CancelledError | None = None
         try:
             # Deliver what the core buffered, and wait for the hooks it starts, until none is left.
             while True:
@@ -525,20 +530,34 @@ class Client:
                 if not pending:
                     break
                 await asyncio.wait(pending)
+        except asyncio.CancelledError as error:
+            cancelled = error  # closed all the same: a cancelled shutdown must not leave the client open
         finally:
             self._closing = False
         self._closed = True
         task, self._pump_task = self._pump_task, None
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        if task is not None and not task.done():
+            if task.get_loop() is asyncio.get_running_loop():
+                task.cancel()
+                try:
+                    # wait() raises the caller's cancellation, never the pump's (suppressing
+                    # CancelledError here swallowed the caller's, which asyncio.timeout() relies on).
+                    await asyncio.wait([task])
+                except asyncio.CancelledError as error:
+                    cancelled = cancelled or error
+            else:
+                # The pump of another event loop (entered in an earlier asyncio.run()): a closed
+                # loop cannot take the cancellation, and nothing here can wait for it.
+                with contextlib.suppress(RuntimeError):
+                    task.get_loop().call_soon_threadsafe(task.cancel)
         core = self._core_client
         if core is not None:
             self._dispatch_buffered(core)
             core.close()
         self._models.clear()
         self.events.emit(EventKind.CLIENT_CLOSED, "client closed")
+        if cancelled is not None:
+            raise cancelled
         await self.events.drain()
 
     @property

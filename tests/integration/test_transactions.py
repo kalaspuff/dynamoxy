@@ -236,7 +236,7 @@ async def test_transactions_validate_before_writing(client_with_tables: dynamoxy
         transaction.put_item("events", {"stream": "big", "seq": index, "kind": "k"})
     with pytest.raises(dynamoxy.ValidationError, match="DynamoDB allows 100"):
         await transaction.commit()
-    with pytest.raises(RuntimeError, match="committed already"):
+    with pytest.raises(dynamoxy.ValidationError, match="DynamoDB allows 100"):  # nothing was sent: planned again
         await transaction.commit()
     with pytest.raises(TypeError, match="pass model="):
         client.transaction().delete({"stream": "x", "seq": 1})

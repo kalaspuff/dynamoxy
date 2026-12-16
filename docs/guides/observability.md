@@ -75,7 +75,9 @@ Hooks may be sync or async and match kinds or globs (a typo raises `ValueError`)
 never affects the operation; it emits `hook.failed`. Events of a call reach hooks before the call
 returns, however many there are; async hooks run as tasks. `close()` waits for those of the current event loop before it
 closes the client, so they may still use it (an `operation.failed` hook that writes an audit
-item); a hook that calls `close()` itself is not waited for. Hooks of the core's events
+item); a hook that calls `close()` itself is not waited for. A `close()` that is cancelled
+(an `asyncio.timeout()` around it, a cancelled shutdown task) stops waiting for them, closes
+the client all the same and raises the cancellation. Hooks of the core's events
 (`request.*`, `batch.*`, `table.*`, and `events.dropped`, and `hook.failed` of their hooks) run in an empty context: whichever call or task delivers them
 is not the call they are about, so they see none of its context variables (its
 `dynamoxy.use()` scope, `collect()` blocks, the current span). Pass the client to the calls

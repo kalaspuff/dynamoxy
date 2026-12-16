@@ -249,6 +249,38 @@ at once, but a write already sent may still be applied by DynamoDB, and the call
 no `request.gave_up`, and no failed call in `dynamoxy.collect()`, metrics or spans. Keep
 `asyncio.timeout()` for a deadline around several calls, with a `total_timeout` within it.
 
+## Cancellation
+
+An asyncio application cancels calls all the time: a client disconnects, an `asyncio.timeout()`
+ends, a `TaskGroup` sibling fails, the service shuts down. dynamoxy lets the cancellation through
+(`asyncio.CancelledError`, or the `TimeoutError` of the `asyncio.timeout()`), never swallows it,
+and leaves no task, connection slot or scope behind: the next call on the client works. What the
+cancelled call leaves depends on when it was cut:
+
+- **Before a write was sent** (a `before_*` hook, the read a write of a unique attribute plans
+  with, a wait for a connection slot, a retry's delay before the first attempt): nothing was
+  written, and the instance is as it was. Doing it again is safe. A transaction cancelled while
+  it plans (its `before_*` hooks and reads) can be committed again; once its commit started the
+  request, commit a new transaction (with the same `token=` to make it the same request).
+- **After a write was sent**: DynamoDB may have applied it, and nothing tells which. The table
+  is consistent either way: an item and its unique guards are written in one transaction, so a
+  guard never stays without its item, nor an item without its guards. But the instance still
+  holds its old version, so doing it again can fail on its own write: `ItemAlreadyExistsError`
+  for a `create()`, `VersionConflictError` for a `save()`, `update()` or `delete()` of a
+  versioned instance, `UniqueConstraintError` for a value it took itself. Read the item again
+  (`await users.get(user_id, consistent=True)`, or `refresh()`), and check whether it holds what
+  you wrote before you write it again. A transaction with an idempotency `token=` that you keep
+  for the request can simply be sent again within ten minutes (see
+  [Idempotency tokens](transactions.md#idempotency-tokens)).
+- **After a transaction was applied, in its `after_*` hooks or the read of an updated
+  instance**: every instance written is final before the first hook runs; an instance whose
+  read was cut forgets its stored copy (its next write reads the item first), and the hooks
+  that had not run yet do not run.
+
+A batch writer keeps the writes of a flush that was cancelled queued, and the next flush sends
+them again (batch writes are unconditional, so that is safe). An abandoned `async for` over a
+query or scan, a parallel scan or a prefetching read stops its requests.
+
 ## Writes with unknown outcome
 
 An attempt that times out, loses its connection or gets a 5xx may have been applied (DynamoDB:
