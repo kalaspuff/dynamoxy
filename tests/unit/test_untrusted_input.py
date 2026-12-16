@@ -96,7 +96,10 @@ cursors = st.one_of(
 #: ``DYNAMOXY_FUZZ_EXAMPLES=100000 uv run pytest tests/unit/test_untrusted_input.py`` runs them longer.
 UNTRUSTED = settings(
     max_examples=int(os.environ.get("DYNAMOXY_FUZZ_EXAMPLES", "400")),
-    deadline=1000,
+    # Catches a parser that hangs or blows up on a short input (milliseconds normally). A shared Windows
+    # runner has stalled one 0.05 ms example for 1.8 s (CI run 49907025584, Hypothesis' FlakyFailure),
+    # so the bound sits well above a stall, and far below pytest-timeout.
+    deadline=10_000,
     suppress_health_check=[HealthCheck.too_slow],
 )
 
