@@ -335,16 +335,24 @@ class Transaction:
         # Every write was made: every instance is final before the first after_* hook runs, also
         # when a read-back (an update that checked no version) fails or is cancelled. A cancelled
         # one leaves the instances after it without a read-back (they forget their stored copy).
+        # An instance that fails to apply (an ItemDecodeError of the item read back, an after_load
+        # hook) does not stop the others; its after_* hook does not run, and its error is raised
+        # once every hook ran.
         cancelled: BaseException | None = None
+        errors: list[Exception] = []
+        applied: list[_WritePlan] = []
         for plan in plans:
             try:
                 await plan.apply(None, read=cancelled is None)
             except asyncio.CancelledError as error:
                 cancelled = error
+            except Exception as error:  # noqa: BLE001 - raised once every instance is final
+                errors.append(error)
+            else:
+                applied.append(plan)
         if cancelled is not None:
             raise cancelled  # the hooks do not run
-        errors: list[Exception] = []
-        for plan in plans:
+        for plan in applied:
             if plan.after is None:
                 continue
             try:

@@ -98,6 +98,31 @@ async def test_a_transaction_cancelled_in_a_read_back_finalizes_the_instances_af
     assert (await handles.verify_unique()).ok
 
 
+async def test_an_instance_that_fails_to_apply_after_a_commit_does_not_leave_the_others_stale(
+    client: dynamoxy.Client, users: dynamoxy.Repository[User]
+) -> None:
+    handles = client.model(Handle)
+    h = await handles.create(Handle(handle_id="h1", handle="first"))
+    b = await users.create(User(user_id="u2", email="b@example.com", name="B"))
+    saved: list[str] = []
+
+    def refuse(handle: Handle, context: dynamoxy.HookContext) -> None:
+        raise RuntimeError("after_load failed")
+
+    remove_load = client.hooks.add("after_load", refuse, Handle)  # runs when h1 is read back
+    remove_save = client.hooks.add("after_save", lambda user, context: saved.append(user.user_id), User)
+    b.name = "B2"
+    tx = client.transaction().update(h, Handle.note.set("noted")).save(b)
+    with pytest.raises(RuntimeError, match="after_load failed"):
+        await tx.commit()
+    remove_load()
+    remove_save()
+    assert b.version == await stored_version(users, "u2")
+    assert saved == ["u2"], "the other instances' after_* hooks run"
+    b.name = "B3"
+    await users.save(b)
+
+
 async def test_a_commit_cancelled_while_it_plans_can_be_committed_again(
     client: dynamoxy.Client, users: dynamoxy.Repository[User]
 ) -> None:
