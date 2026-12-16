@@ -215,6 +215,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- A model item over DynamoDB's 400 KB limit is refused before any request with
+  `ItemTooLargeError`, which names the model and the sizes: in `put()`/`create()`/`save()`,
+  transactions, `batch_put()` (nothing of it is written) and the batch writer's `put()` and
+  `put_item()`, where one such item used to fail its whole chunk of 25 as unprocessed without
+  saying which (#355). Updates, whose size depends on the stored item, are still DynamoDB's to
+  refuse.
 - `update()` (and `tx.update()`) that changed a field a unique templated attribute reads
   (`email_key = field(template="EMAIL#{tenant_id}#{email}", unique=True)`) rendered the attribute
   again but left its guard item behind: the new value was not reserved and the old one stayed

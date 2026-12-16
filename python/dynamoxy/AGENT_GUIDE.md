@@ -1334,7 +1334,7 @@ DynamoxyError
 | Error | Raised when | What to do |
 | --- | --- | --- |
 | `ValidationError` | A value or request is invalid (before any I/O for models: constructor, assignment, update actions, key values, query mistakes such as `where()` on a non-key field); `.errors` lists fields. Not a `ValueError` | Fix the input (400/422), or the query the message names |
-| `ItemTooLargeError` | A `ValidationError`: an item is over DynamoDB's 400 KB limit (with its local index entries); in transactions, in `CancellationReason.error` | Store large values elsewhere (S3) and keep a reference |
+| `ItemTooLargeError` | A `ValidationError`: an item is over DynamoDB's 400 KB limit (with its local index entries). Model writes, transactions and batches refuse a whole item over it before any request (a batch writer in `put()`); updates and local index entries are DynamoDB's to refuse (in transactions, in `CancellationReason.error`) | Store large values elsewhere (S3) and keep a reference |
 | `ItemNotFoundError` | `get_or_raise()`, `one()`, or `update()` of a missing item | 404 or create it |
 | `ItemAlreadyExistsError` | `create()` of an existing key | Conflict; choose another key |
 | `VersionConflictError` | `save()`/`update()`/`delete()` of a stale instance | Reload, re-apply, retry |

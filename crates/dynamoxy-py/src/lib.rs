@@ -97,6 +97,14 @@ fn is_item_size_message(message: &str) -> bool {
     dynamoxy_core::is_item_size_message(message)
 }
 
+/// The size DynamoDB counts for a stored item, in bytes (attribute names and values), and its
+/// limit: writes check it before any request.
+#[pyfunction]
+fn item_size(item: &Bound<'_, PyAny>) -> PyResult<(usize, usize)> {
+    let item = py_to_item(item, "item")?;
+    Ok((dynamoxy_core::value::item_size(&item), dynamoxy_core::value::MAX_ITEM_SIZE))
+}
+
 /// Validates expressions with the same parser as the in-memory backend (raises
 /// `ValidationError` like DynamoDB would). Used by tests of the expression builder.
 #[pyfunction]
@@ -189,6 +197,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(unseal, m)?)?;
     m.add_function(wrap_pyfunction!(is_reserved_word, m)?)?;
     m.add_function(wrap_pyfunction!(is_item_size_message, m)?)?;
+    m.add_function(wrap_pyfunction!(item_size, m)?)?;
     m.add_function(wrap_pyfunction!(_check_expressions, m)?)?;
     m.add_function(wrap_pyfunction!(_apply_update, m)?)?;
     m.add_function(wrap_pyfunction!(_reset_after_fork, m)?)?;
