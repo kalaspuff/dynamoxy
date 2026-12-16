@@ -29,7 +29,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
 
 from dynamoxy import _core
-from dynamoxy._utils import number_text, stored_identity
+from dynamoxy._utils import number_text, request_identity, stored_identity
 from dynamoxy.errors import DynamoxyError, FieldError, InvalidCursorError, ValidationError, validation_error
 from dynamoxy.expressions import (
     And,
@@ -605,11 +605,12 @@ class _Reader[T]:
 
         Raises:
             ValidationError: Before any request, a query filter on a key attribute of what a model
-                query reads (DynamoDB refuses it: the sort key's condition goes in ``where()``), or
-                ``between()`` with its lower bound above its upper bound.
-            ValueError: The filter reads attributes that the index being read does not hold
-                (``KEYS_ONLY`` / ``INCLUDE`` projections): DynamoDB refuses such a query filter, and
-                such a scan filter of a global index never matches. A scan of a local index that
+                query reads (DynamoDB refuses it: the sort key's condition goes in ``where()``),
+                ``between()`` with its lower bound above its upper bound, or a query filter on
+                attributes that the index being read does not hold (``KEYS_ONLY`` / ``INCLUDE``
+                projections), which DynamoDB refuses.
+            ValueError: A scan filter of a global index on attributes it does not hold, which
+                never matches. A scan of a local index that
                 returns the items it reads from the table filters them; when it counts, hydrates or
                 projects only what the index holds, it raises before the request instead.
         """
@@ -642,12 +643,15 @@ class _Reader[T]:
         if missing:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
             names = ", ".join(repr(name) for name in missing)
-            raise ValueError(
-                f"{owner} {self._index!r} does not hold {names} (see its projection), and DynamoDB filters the "
+            problem = (
+                f"{self._index!r} does not hold {names} (see its projection), and DynamoDB filters the "
                 "index entries before anything else: it refuses this filter in a query, and in a scan it would never "
                 "match. Query the table, add the attribute to the index with Projection.include(...), or check the "
                 "items after .hydrate() in Python"
             )
+            if self._operation == "Query":  # DynamoDB's ValidationException, before the request (ADR 0041)
+                raise validation_error(f"{owner} {problem}", [FieldError(missing[0], problem)])
+            raise ValueError(f"{owner} {problem}")
 
     def _check_projection(self) -> None:
         projected = self._projected
@@ -658,11 +662,12 @@ class _Reader[T]:
         if missing:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
             names = ", ".join(repr(name) for name in missing)
-            raise ValueError(
-                f"{owner} {self._index!r} does not hold {names} (see its projection), and DynamoDB refuses a "
+            problem = (
+                f"{self._index!r} does not hold {names} (see its projection), and DynamoDB refuses a "
                 "projection of a global index that names them: add .hydrate() to read them from the full items, "
                 "project what the index holds, or add the attribute to the index with Projection.include(...)"
             )
+            raise validation_error(f"{owner} {problem}", [FieldError(missing[0], problem)])
 
     def _check_scan_filter(self, params: dict[str, Any]) -> None:
         """Refuses a scan filter of a local index that would never match.
@@ -720,8 +725,8 @@ class _Reader[T]:
         """Strongly consistent reads (twice the read cost), like ``consistent=True``.
 
         Raises:
-            ValueError: The query or scan reads a global secondary index (eventually consistent
-                only).
+            ValidationError: The query or scan reads a global secondary index (eventually
+                consistent only), as DynamoDB would answer.
         """
         self._check_consistent(consistent)
         return self._replace(consistent=consistent)
@@ -729,10 +734,11 @@ class _Reader[T]:
     def _check_consistent(self, consistent: bool) -> None:
         if consistent and self._global_index:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
-            raise ValueError(
-                f"{owner} {self._index!r} is a global secondary index, which does not support consistent reads: "
+            problem = (
+                f"{self._index!r} is a global secondary index, which does not support consistent reads: "
                 "remove consistent=True, or read the table or a local index"
             )
+            raise validation_error(f"{owner} {problem}", [FieldError("consistent", problem)])
 
     def after(self, cursor: str | dict[str, Any] | None) -> Self:
         """Continues after a cursor (``page.cursor``) or a raw ``LastEvaluatedKey``.
@@ -748,7 +754,7 @@ class _Reader[T]:
         else:
             start = cursor
         if start is not None and any(
-            name not in start or stored_identity(start[name]) != stored_identity(value)
+            name not in start or request_identity(start[name]) != stored_identity(value)
             for name, value in _equalities(self._key_condition)
         ):
             raise _cursor_error(

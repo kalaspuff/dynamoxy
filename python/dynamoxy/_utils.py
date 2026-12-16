@@ -190,6 +190,20 @@ def number_text(value: float | Decimal) -> str:
     return "0" if text in ("-0", "") else text
 
 
+def request_identity(value: Any) -> Any:
+    """:func:`stored_identity` of a value nothing validated yet (a transaction's, batch's or cursor's key).
+
+    A number DynamoDB cannot store raises ``ValidationError``, as the request would, not
+    ``ValueError``.
+    """
+    try:
+        return stored_identity(value)
+    except ValueError as error:
+        from dynamoxy.errors import validation_error
+
+        raise validation_error(str(error)) from None
+
+
 def stored_identity(value: Any) -> Any:
     """A hashable form of a stored value that compares like DynamoDB compares values.
 
