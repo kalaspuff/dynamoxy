@@ -131,3 +131,26 @@ def test_sealed_cursors_open_only_with_their_key_and_context() -> None:
             _open_cursor(other_keys, cursor, context)
     with pytest.raises(dynamoxy.InvalidCursorError, match="longer than"):
         _open_cursor(keys, "A" * 70_000, b"context")
+
+
+@pytest.mark.parametrize(
+    ("condition", "value", "outside"),
+    [
+        (dynamoxy.F("sk").begins_with("MEMBER#"), "MEMBER#m1", False),
+        (dynamoxy.F("sk").begins_with("MEMBER#"), "PROJECT#p1", True),
+        (dynamoxy.F("sk").between(2, 5), Decimal(5), False),
+        (dynamoxy.F("sk").between(2, 5), 6, True),
+        (dynamoxy.F("sk") > 3, Decimal("3.5"), False),
+        (dynamoxy.F("sk") <= "b", "c", True),
+        (dynamoxy.F("sk") == "é", "é", False),
+        (dynamoxy.F("sk") > 3, "4", True),  # another type than the query's sort key
+        (dynamoxy.F("sk").begins_with("a"), b"a", True),
+        (dynamoxy.F("other") > 3, 1, False),  # not in the key: left to DynamoDB
+        (dynamoxy.F("sk").begins_with("\ud800"), "a", False),  # text DynamoDB refuses: the request says so
+        (dynamoxy.F("sk") > Decimal("1e200"), 1, False),  # a number out of range likewise
+    ],
+)
+def test_cursors_outside_a_sort_key_condition(condition: dynamoxy.Condition, value: Any, outside: bool) -> None:
+    from dynamoxy.query import _outside_sort_condition
+
+    assert _outside_sort_condition(condition, {"pk": "p", "sk": value}) is outside

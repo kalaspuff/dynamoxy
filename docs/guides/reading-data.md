@@ -231,16 +231,16 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
   tenant's, say), or, in a model read, one whose key does not hold the key attributes of what
   the query reads raises `InvalidCursorError` (a `ValidationError`) before any request: answer
   it as invalid input (400). A cursor of another query of the same partition (a users listing's
-  cursor given to the projects listing of one tenant) passes these checks, and DynamoDB refuses
-  the request with `ValidationError` ("The provided starting key does not match the range key
-  predicate"): map `ValidationError`, not only `InvalidCursorError`, to invalid input. Dict-level reads leave the key attributes to DynamoDB (their key
+  cursor given to the projects listing of one tenant) raises it too, when the query runs: its
+  key is outside the query's sort key condition. Dict-level reads leave the key attributes to DynamoDB (their key
   names would take a `DescribeTable` request). Cursors longer than any key needs (65,536 characters) are refused before they are
   decoded.
 - By default, cursors are base64url JSON of the last evaluated key: URL-safe, but anyone can read
-  the key values in them and change them. A client can continue another query of the same
-  partition (another sort key range or entity) with one: the query's own conditions still decide
-  what it returns, and the partition key of the query must come from your own code, never from a
-  cursor.
+  the key values in them and change them. A cursor whose key is outside the query's sort key
+  condition (another entity's listing of the partition, another range) raises
+  `InvalidCursorError` before the request, sealed or not; within the condition a client can
+  start anywhere, and the query's own conditions still decide what it returns. The partition key
+  of the query must come from your own code, never from a cursor.
 
 ### Sealed cursors
 

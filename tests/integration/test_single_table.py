@@ -1086,3 +1086,24 @@ def test_entities_by_sort_key_prefix_or_field_value_are_declared_correctly() -> 
 
     with pytest.raises(ValueError, match="non-empty prefix"):
         dynamoxy.SortKeyPrefix("")
+
+
+class LegacyCustomer(Model, table="app", entity="Customer"):
+    """An older shape of Customer's items, for a migration that reads them."""
+
+    pk: Attr[str] = partition_key(template="CUSTOMER#{customer_id}")
+    sk: Attr[str] = sort_key(template="PROFILE")
+    customer_id: Attr[str]
+    name: Attr[str | None] = field(default=None)
+
+
+async def test_a_collection_refuses_two_models_of_one_entity_type(client: dynamoxy.Client) -> None:
+    await client.create_tables(Customer)
+    await client.model(Customer).create(Customer(customer_id="c1", name="Ada"))
+    with pytest.raises(TypeError, match=r"^Customer and LegacyCustomer store the same entity type, 'Customer'"):
+        client.collection(Customer, LegacyCustomer, Order)
+    client.collection(Customer, Customer, Order)  # one model given twice is one model
+    # On its own, the older model reads the items of its entity type (a migration's legacy reader).
+    legacy = await client.model(LegacyCustomer).get(customer_id="c1")
+    assert legacy is not None
+    assert legacy.name == "Ada"

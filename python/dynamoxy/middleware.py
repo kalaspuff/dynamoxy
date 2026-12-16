@@ -27,6 +27,7 @@ or on the client for any model::
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -109,6 +110,10 @@ class HookRegistry:
         # are added or removed (a model's own hooks never change).
         self._matches: dict[tuple[HookPoint, type[Any]], tuple[ClientHook, ...]] = {}
         self._any: dict[tuple[HookPoint, type[Any]], bool] = {}
+        # What a call computed while another thread added or removed a hook is not cached: it
+        # could miss the hook until the next change. Changes bump the version.
+        self._version = 0
+        self._lock = threading.Lock()
 
     def add(self, point: HookPoint, hook: ClientHook, model: type[Any] | None = None) -> Callable[[], None]:
         """Registers ``hook`` (sync or async) for ``point``, for one model or every model.
@@ -125,25 +130,39 @@ class HookRegistry:
             raise ValueError(f"unknown hook point {point!r}; use one of {', '.join(HOOK_POINTS)}")
         entry = (point, model, hook)
         self._hooks.append(entry)
-        self._matches.clear()
-        self._any.clear()
+        self._changed()
 
         def remove() -> None:
             if entry in self._hooks:
                 self._hooks.remove(entry)
-                self._matches.clear()
-                self._any.clear()
+                self._changed()
 
         return remove
+
+    def _changed(self) -> None:
+        with self._lock:
+            self._version += 1
+            self._matches.clear()
+            self._any.clear()
+
+    def _cache[V](
+        self, cache: dict[tuple[HookPoint, type[Any]], V], key: tuple[HookPoint, type[Any]], version: int, value: V
+    ) -> V:
+        with self._lock:
+            if self._version == version:
+                cache[key] = value
+        return value
 
     def _matching(self, point: HookPoint, model: type[Any]) -> tuple[ClientHook, ...]:
         hooks = self._matches.get((point, model))
         if hooks is None:
-            hooks = self._matches[(point, model)] = tuple(
+            version = self._version
+            hooks = tuple(
                 hook
                 for entry_point, target, hook in self._hooks
                 if entry_point == point and (target is None or issubclass(model, target))
             )
+            self._cache(self._matches, (point, model), version, hooks)
         return hooks
 
     def matching(self, point: HookPoint, model: type[Any]) -> list[ClientHook]:
@@ -187,7 +206,7 @@ class HookRegistry:
         if found is None:
             from dynamoxy.schema import schema_of
 
-            found = self._any[(point, model)] = bool(schema_of(model).hooks.get(point)) or bool(
-                self._matching(point, model)
-            )
+            version = self._version
+            found = bool(schema_of(model).hooks.get(point)) or bool(self._matching(point, model))
+            self._cache(self._any, (point, model), version, found)
         return found

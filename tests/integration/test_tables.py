@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -13,6 +13,7 @@ import pytest
 import dynamoxy
 import dynamoxy.table
 from dynamoxy import Attr, F, GlobalIndex, LocalIndex, Model, Projection, field, partition_key, sort_key, testing, ttl
+from dynamoxy.table import definitions_for
 from tests.conftest import ClientFactory
 from tests.helpers import record_consistent_reads
 from tests.models import Customer, Event, Order, User
@@ -267,6 +268,86 @@ async def test_create_tables_with_exist_ok_enables_the_ttl_a_cancelled_one_left_
     ttl = await table.time_to_live()
     assert (ttl.enabled, ttl.attribute) == (True, "expires_at")
     assert await client.create_tables(Event, exist_ok=True) == [], "a no-op once enabled"
+
+
+@pytest.mark.parametrize("call", ["create_tables", "ensure_tables", "enable_time_to_live"])
+async def test_time_to_live_enabled_by_another_writer_meanwhile_is_enabled(
+    client_factory: ClientFactory, call: str
+) -> None:
+    # Two replicas run ensure_tables() at the same time: the other one enables Time to Live
+    # after this one described it and before its UpdateTimeToLive, which DynamoDB then refuses.
+    client = client_factory()
+    other = client_factory(store=client.store) if client.store is not None else client_factory()  # the same tables
+    table = client.table("events")
+    if call != "create_tables":
+        (definition,) = definitions_for([Event])
+        await table.create_from(dataclasses.replace(definition, ttl_attribute=None))
+
+    async def race(request: dynamoxy.Request, call_next: Any) -> Any:
+        if request.operation == "UpdateTimeToLive":
+            remove()
+            await other.table("events").enable_time_to_live("expires_at")
+        return await call_next(request)
+
+    remove = client.use(race)
+    if call == "create_tables":
+        assert await client.create_tables(Event) == [table.physical_name]
+    elif call == "ensure_tables":
+        assert await client.ensure_tables(Event) == [table.physical_name]
+    else:
+        assert (await table.enable_time_to_live("expires_at")).attribute == "expires_at"
+    ttl = await table.time_to_live()
+    assert (ttl.enabled, ttl.attribute) == (True, "expires_at")
+
+
+async def test_time_to_live_disabled_by_another_writer_meanwhile_is_disabled() -> None:
+    # Memory backend only: DynamoDB allows one change of a table's Time to Live an hour, which
+    # only the in-memory clock gets past in a test.
+    client = testing.memory_client()
+    other = testing.memory_client(store=client.store)
+    await client.create_tables(Event)
+    table = client.table("events")
+    testing.advance_time(client, timedelta(hours=2))
+
+    async def race(request: dynamoxy.Request, call_next: Any) -> Any:
+        if request.operation == "UpdateTimeToLive":
+            remove()
+            await other.table("events").disable_time_to_live()
+        return await call_next(request)
+
+    remove = client.use(race)
+    assert not (await table.disable_time_to_live()).enabled
+    assert not (await table.time_to_live()).enabled
+
+
+@pytest.mark.parametrize("other_waits", [True, False])
+async def test_indexes_added_by_another_writer_meanwhile_are_existing_indexes(
+    client_factory: ClientFactory, other_waits: bool
+) -> None:
+    # Two replicas run ensure_tables() at the same time: the other one adds the missing index
+    # after this one described the table and before its UpdateTable, which DynamoDB then refuses
+    # (the index exists, or another is being created).
+    client = client_factory()
+    other = client_factory(store=client.store) if client.store is not None else client_factory()  # the same tables
+    table = client.table("events")
+    (definition,) = definitions_for([Event])
+    missing = [index for index in definition.indexes if index.kind == "global"]
+    assert missing
+    await table.create_from(
+        dataclasses.replace(definition, indexes=tuple(i for i in definition.indexes if i not in missing))
+    )
+
+    async def race(request: dynamoxy.Request, call_next: Any) -> Any:
+        if request.operation == "UpdateTable":
+            remove()
+            await other.table("events").add_index(missing[0], wait=other_waits)
+        return await call_next(request)
+
+    remove = client.use(race)
+    assert await client.ensure_tables(Event) == [table.physical_name]
+    description = await table.describe()
+    assert description.active
+    assert {index.name for index in missing} <= set(description.indexes)
 
 
 async def test_indexes_can_be_added_and_removed(client: dynamoxy.Client) -> None:

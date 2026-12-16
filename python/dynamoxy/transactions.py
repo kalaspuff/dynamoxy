@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self
 
 from dynamoxy._utils import request_identity
+from dynamoxy.client import renewed_deadline
 from dynamoxy.errors import (
     CancellationReason,
     DynamoxyError,
@@ -404,7 +405,8 @@ class Transaction:
                 continue
             repository = plan.repository
             try:
-                item = await repository._get_raw(plan.key, consistent=True)
+                with renewed_deadline():  # the commit may have been cut at a dynamoxy.deadline()
+                    item = await repository._get_raw(plan.key, consistent=True)
             except DynamoxyError:
                 raise error from None  # the transaction's outcome is what matters; the read changes nothing
             if item is not None and item.get(WRITE_ID_ATTRIBUTE) == plan.write_id:

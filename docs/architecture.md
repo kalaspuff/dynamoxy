@@ -273,7 +273,9 @@ These are relied upon across layers; tests cover each of them.
   page of a PartiQL `SELECT` and item collection metrics cost the same whatever the table's size.
 - **Python**: no threads. Each `Client` has a per-event-loop connect lock (`LoopLocal`), so it
   can be used from several loops (tests) in one process. Async hooks run as tasks; `close()`
-  drains them.
+  drains them. The process-wide registries (models by table, entity claims) and the caches of
+  event routes and lifecycle hooks are read without a lock from any thread: writers take a lock,
+  and a cache stores what it computed only when no hook was added or model declared meanwhile.
 
 ## Extension points
 
