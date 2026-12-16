@@ -292,11 +292,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   the update: the instance (or the item returned for a key) takes the update evaluated on the
   item the plan read.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
-- A client entered with `async with` whose block never ended kept its event pump task, and
-  through it the client, for as long as the event loop ran (one task and about 13 KB per
-  client): the pump holds the client weakly, and a client collected without `close()` warns with
-  `ResourceWarning`. A client entered again in a new event loop started no pump there; it does
-  now (#338).
 - Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
   five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
   client, closed or not): instruments are created once an SDK is set.
