@@ -469,10 +469,17 @@ impl MemoryBackend {
     /// share them and start from empty tables.
     pub fn clear(&self) {
         let mut state = self.state.lock();
+        // Back to the system clock: times a test's clock stamped in its future are forgotten, so
+        // the next test does not wait for them (an hour after a TTL change, a recovery period).
+        let now = system_now();
         for table in state.tables.values_mut() {
             table.clear_items();
+            if table.ttl_changed_at.is_some_and(|changed| changed > now) {
+                table.ttl_changed_at = None;
+            }
             if let Some(pitr) = &mut table.pitr {
                 pitr.forget();
+                pitr.since = pitr.since.min(now);
             }
         }
         state.backups.clear();

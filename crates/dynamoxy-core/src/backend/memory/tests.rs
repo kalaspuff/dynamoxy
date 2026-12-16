@@ -890,10 +890,18 @@ async fn the_clock_a_test_sets_is_the_clock_of_every_time_the_backend_reads() {
     // A running clock moved forward keeps running.
     backend.advance_time(3600.0);
     assert!((backend.time() - super::system_now() - 3600.0).abs() < 5.0);
-    // clear() and reset() return the next test to the system clock.
+    // clear() and reset() return the next test to the system clock, and forget what a clock in
+    // the future stamped: the next test can change Time to Live and restore at once.
     backend.set_time(Some(at));
+    backend.update_continuous_backups("items", true, None).await.unwrap();
     backend.clear();
     assert!(!backend.time_controlled());
+    // Time to Live was enabled above, at the set clock's time.
+    let disable =
+        UpdateTimeToLiveInput { table_name: "items".into(), enabled: false, attribute_name: "expires".into() };
+    backend.update_time_to_live(disable).await.unwrap();
+    let backups = backend.describe_continuous_backups("items").await.unwrap();
+    assert!(backups.earliest_restorable_date_time.unwrap() <= super::system_now());
     backend.advance_time(60.0);
     backend.reset();
     assert!(!backend.time_controlled());
