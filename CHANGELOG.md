@@ -292,13 +292,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   the update: the instance (or the item returned for a key) takes the update evaluated on the
   item the plan read.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
-- `ensure_tables()`, `create_tables()`, `enable_time_to_live()` and `disable_time_to_live()`
-  raised `ValidationError` ("TimeToLive is already enabled") when another process, such as a
-  replica starting at the same time, made the same Time to Live change between their read of it
-  and their change: a refused change that leaves the table as asked is a success. Likewise
-  `ensure_tables()` raised `ValidationError`, `LimitExceededError` or `ResourceInUseError` when
-  another process added the same missing global index meanwhile: it checks the table again,
-  waits for that index, and goes on.
 - Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
   five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
   client, closed or not): instruments are created once an SDK is set.
