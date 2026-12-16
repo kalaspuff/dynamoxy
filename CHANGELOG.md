@@ -215,6 +215,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- `client.collection()` given two models of one entity type (an older shape kept for a
+  migration) decoded the entity's items with whichever came last; it raises `TypeError`, as
+  `streams.changes()` did (#359).
 - `update()` (and `tx.update()`) that changed a field a unique templated attribute reads
   (`email_key = field(template="EMAIL#{tenant_id}#{email}", unique=True)`) rendered the attribute
   again but left its guard item behind: the new value was not reserved and the old one stayed
