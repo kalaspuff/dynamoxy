@@ -648,13 +648,14 @@ class MemberMachine(InvariantMachine):
             step = self.last_token
         else:
             step = Step("update", member_id, chosen=tuple(chosen), upsert=upsert, token=self.label("token"))
-        assert step.token is not None
-        step = dataclasses.replace(step, replayed=self.tokens.get(step.token, False))
+        token = step.token
+        assert token is not None
+        step = dataclasses.replace(step, replayed=self.tokens.get(token, False))
         self.attempt(Operation([step]))
         items, _ = self.run(self.items())
         item = items.get(step.member_id)
-        applied = item is not None and item.get("_wid") == new_write_id(f"{step.token}#0")
-        self.tokens[step.token] = self.tokens.get(step.token, False) or applied
+        applied = item is not None and item.get("_wid") == new_write_id(f"{token}#0")
+        self.tokens[token] = self.tokens.get(token, False) or applied
         self.last_token = step
 
     # ---- rules: interleavings and faults ------------------------------------------------------
