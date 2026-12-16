@@ -123,7 +123,8 @@ The core retries retryable failures with exponential backoff and full jitter:
   (`InvalidSignatureException: Signature expired: ...`, or a signature error whose response's
   `Date` is more than five minutes from the local clock). The AWS SDK corrects its clock from that response,
   so the attempt is retried once, at once; a second refusal raises `ClockSkewError`, which says
-  to synchronize the clock (NTP), rather than `AccessDeniedError`,
+  to synchronize the clock (NTP), rather than `AccessDeniedError` (a managed batch then ends
+  with its items unprocessed, rather than sending them again in new rounds),
 - timeouts and connection failures (unless `RetryPolicy(retry_timeouts=False)`).
 
 Conditional failures, validation errors and access errors are never retried, nor are the

@@ -72,6 +72,13 @@ tokio::task_local! {
 }
 
 /// The tokens a retry after `error` takes from the retry budget.
+/// Whether a request of a managed batch that failed with `error` ends the batch: an error that is
+/// not retried, or a clock skew error, which the request's own call already retried once (the
+/// host's clock is still off, and every other request would fail the same way).
+fn ends_batch(error: &Error) -> bool {
+    !error.is_retryable() || error.kind() == Some(ErrorKind::ClockSkew)
+}
+
 fn retry_cost_of(error: &Error) -> u32 {
     if error.backs_off_as_throttling() { THROTTLING_RETRY_COST } else { RETRY_COST }
 }
@@ -1867,7 +1874,7 @@ impl Client {
                     result.unprocessed.extend(done.left);
                     merge_capacity(&mut capacity, done.consumed);
                     keep_error(&mut result.error, done.error);
-                    result.error.as_ref().is_some_and(|error| !error.is_retryable())
+                    result.error.as_ref().is_some_and(ends_batch)
                 },
             )
             .await;
@@ -1984,7 +1991,7 @@ impl Client {
     /// off (nothing is sent again after one; the chunk is reported with the error, and the other
     /// chunks go on).
     fn resends_chunk(&self, error: &Error) -> bool {
-        error.is_retryable() && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }))
+        !ends_batch(error) && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }))
     }
 
     async fn write_chunk(
@@ -2117,7 +2124,7 @@ impl Client {
                     merge_keys(&mut result.unprocessed, unprocessed);
                     merge_capacity(&mut capacity, done.consumed);
                     keep_error(&mut result.error, done.error);
-                    result.error.as_ref().is_some_and(|error| !error.is_retryable())
+                    result.error.as_ref().is_some_and(ends_batch)
                 },
             )
             .await;
