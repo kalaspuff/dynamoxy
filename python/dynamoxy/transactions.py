@@ -25,7 +25,7 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self
 
-from dynamoxy._utils import stored_identity
+from dynamoxy._utils import request_identity
 from dynamoxy.errors import (
     CancellationReason,
     DynamoxyError,
@@ -303,7 +303,8 @@ class Transaction:
                 ``error.cancellation_reasons``.
             WriteOutcomeUnknownError: An attempt may have been applied and no item the
                 transaction puts or updates holds its write id (ADR 0036).
-            ValueError: More than 100 operations, or none.
+            ValidationError: More than 100 operations, two operations on one item, or a value or
+                key DynamoDB would refuse (a transaction without operations does nothing).
         """
         if self._committed:
             raise RuntimeError("this transaction was committed already")
@@ -424,7 +425,7 @@ class Transaction:
             key = {name: item.get(name) for name in plan.repository.schema._key_attributes}
         if key is None:
             return None
-        return (operation["table_name"], frozenset((name, stored_identity(value)) for name, value in key.items()))
+        return (operation["table_name"], frozenset((name, request_identity(value)) for name, value in key.items()))
 
     def _drop_absence_checks(
         self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]
