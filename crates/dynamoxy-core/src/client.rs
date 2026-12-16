@@ -899,6 +899,8 @@ impl Client {
         let deadline = self.deadline(started);
         // Tokens the last retry took from the budget (0: no retry).
         let mut retry_cost = 0;
+        // The tokens of a retry not sent yet, given back if the call ends (or is dropped) first.
+        let mut unsent: Option<crate::retry::Refund<'_>> = None;
         // The error of the attempt before the backoff that just ended.
         let mut previous: Option<Error> = None;
         // Whether an attempt was retried after a clock skew error (only one is).
@@ -929,7 +931,12 @@ impl Client {
             // A slot for the attempt, before its timer starts; waiting for one counts in the
             // call's duration and ends at the deadline like a backoff.
             let slot = match self.slot(deadline, operation, table).await {
-                Ok(slot) => slot,
+                Ok(slot) => {
+                    if let Some(retry) = unsent.take() {
+                        retry.keep();
+                    }
+                    slot
+                }
                 Err(NoSlot::Timeout) => {
                     let max_connections = config.max_connections.unwrap_or_default();
                     if let Some(error) = last {
@@ -1102,6 +1109,9 @@ impl Client {
                     .field("attempt", attempts)
                     .field("delay_ms", delay.as_millis())
             });
+            // A call cancelled in its backoff, or in the wait for a slot that follows, never sends
+            // the retry: it gives the tokens back.
+            unsent = Some(crate::retry::Refund::new(self.inner.budget.as_ref(), cost));
             tokio::time::sleep(delay).await;
             previous = Some(error);
         };
@@ -1245,14 +1255,24 @@ impl Client {
 
     /// `BatchGetItem` (one request; see [`Self::batch_get`] for any number of keys).
     pub async fn batch_get_item(&self, input: BatchGetItemInput) -> Call<BatchGetItemOutput> {
-        self.send_batch_get(&input).await
+        self.send_batch_get(&input, None).await
     }
 
     /// `BatchGetItem`, keeping the input (a managed batch resends it when the request fails).
-    async fn send_batch_get(&self, input: &BatchGetItemInput) -> Call<BatchGetItemOutput> {
+    ///
+    /// `resend`: the tokens a resend of the request took, kept once it is sent (it has a slot),
+    /// given back if the call ends before.
+    async fn send_batch_get(
+        &self,
+        input: &BatchGetItemInput,
+        mut resend: Option<crate::retry::Refund<'_>>,
+    ) -> Call<BatchGetItemOutput> {
         let table = input.request_items.keys().next().cloned();
         let backend = Arc::clone(&self.inner.backend);
         self.run(Operation::BatchGetItem, table.as_deref(), Safety::resendable(), || {
+            if let Some(resend) = resend.take() {
+                resend.keep();
+            }
             let backend = Arc::clone(&backend);
             let input = input.clone();
             async move { backend.batch_get_item(input).await }
@@ -1262,14 +1282,24 @@ impl Client {
 
     /// `BatchWriteItem` (one request; see [`Self::batch_write`] for any number of writes).
     pub async fn batch_write_item(&self, input: BatchWriteItemInput) -> Call<BatchWriteItemOutput> {
-        self.send_batch_write(&input).await
+        self.send_batch_write(&input, None).await
     }
 
     /// `BatchWriteItem`, keeping the input (a managed batch resends it when the request fails).
-    async fn send_batch_write(&self, input: &BatchWriteItemInput) -> Call<BatchWriteItemOutput> {
+    ///
+    /// `resend`: the tokens a resend of the request took, kept once it is sent (it has a slot),
+    /// given back if the call ends before.
+    async fn send_batch_write(
+        &self,
+        input: &BatchWriteItemInput,
+        mut resend: Option<crate::retry::Refund<'_>>,
+    ) -> Call<BatchWriteItemOutput> {
         let table = input.request_items.keys().next().cloned();
         let backend = Arc::clone(&self.inner.backend);
         self.run(Operation::BatchWriteItem, table.as_deref(), Safety::resendable(), || {
+            if let Some(resend) = resend.take() {
+                resend.keep();
+            }
             let backend = Arc::clone(&backend);
             let input = input.clone();
             async move { backend.batch_write_item(input).await }
@@ -2086,6 +2116,8 @@ impl Client {
         let mut reason = "batch_max_rounds";
         // Tokens the resend of a failed request in this round took from the budget.
         let mut resent = 0;
+        // The tokens of a resend not sent yet, given back if the batch ends (or is dropped) first.
+        let mut unsent: Option<crate::retry::Refund<'_>> = None;
         // Whether a clock skew error the request's call did not retry was sent again.
         let mut skew_resent = false;
         let mut done = 0;
@@ -2097,7 +2129,7 @@ impl Client {
             }
             let input =
                 BatchWriteItemInput { request_items, return_consumed_capacity, return_item_collection_metrics: false };
-            let call = self.send_batch_write(&input).await;
+            let call = self.send_batch_write(&input, unsent.take()).await;
             add_stats(&mut stats, &call.stats);
             match call.result {
                 Ok(output) => {
@@ -2129,9 +2161,13 @@ impl Client {
                 break;
             }
             // Sending a failed request again is a retry: it takes tokens from the budget.
+            let mut taken_now = 0;
             if let Some(failed) = &error {
                 match self.take_retry_tokens(failed) {
-                    Some(taken) => resent = taken,
+                    Some(taken) => {
+                        resent = taken;
+                        taken_now = taken;
+                    }
                     None => {
                         reason = "retry_budget";
                         break;
@@ -2151,6 +2187,9 @@ impl Client {
                     .field("count", count)
                     .field("round", round)
             });
+            // A batch cancelled in the backoff, or whose resend gets no slot, never sends it: it
+            // gives the tokens back.
+            unsent = Some(crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now));
             tokio::time::sleep(delay).await;
         }
         let count = chunk.len();
@@ -2237,11 +2276,13 @@ impl Client {
         let mut reason = "batch_max_rounds";
         // Tokens the resend of a failed request in this round took from the budget.
         let mut resent = 0;
+        // The tokens of a resend not sent yet, given back if the batch ends (or is dropped) first.
+        let mut unsent: Option<crate::retry::Refund<'_>> = None;
         // Whether a clock skew error the request's call did not retry was sent again.
         let mut skew_resent = false;
         loop {
             let input = BatchGetItemInput { request_items: std::mem::take(&mut chunk), return_consumed_capacity };
-            let call = self.send_batch_get(&input).await;
+            let call = self.send_batch_get(&input, unsent.take()).await;
             add_stats(&mut stats, &call.stats);
             let mut returned = None;
             match call.result {
@@ -2284,9 +2325,13 @@ impl Client {
                 break;
             }
             // Sending a failed request again is a retry: it takes tokens from the budget.
+            let mut taken_now = 0;
             if let Some(failed) = &error {
                 match self.take_retry_tokens(failed) {
-                    Some(taken) => resent = taken,
+                    Some(taken) => {
+                        resent = taken;
+                        taken_now = taken;
+                    }
                     None => {
                         reason = "retry_budget";
                         break;
@@ -2306,6 +2351,9 @@ impl Client {
                     .field("count", count)
                     .field("round", round)
             });
+            // A batch cancelled in the backoff, or whose resend gets no slot, never sends it: it
+            // gives the tokens back.
+            unsent = Some(crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now));
             tokio::time::sleep(delay).await;
             round += 1;
         }
