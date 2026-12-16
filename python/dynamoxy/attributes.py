@@ -233,6 +233,7 @@ def field(
     init: Literal[False] = False,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
+    unique: bool = False,
     description: str | None = None,
     repr: bool = True,
 ) -> Any: ...
@@ -335,7 +336,8 @@ def field(
         codec: How the value is stored (default: from the annotation, see ``dynamoxy.codecs``).
             With an ``X | None`` annotation the field stays optional: ``None`` is not stored.
         unique: No two items may have the same value (enforced with guard items in
-            transactions; see the constraints guide).
+            transactions; see the constraints guide). With ``template=``, the rendered value is
+            unique: ``template="EMAIL#{tenant_id}#{email}"`` makes emails unique per tenant.
         min_length: Minimum length of strings, lists, sets and maps.
         max_length: Maximum length.
         pattern: Regular expression strings must match entirely.
