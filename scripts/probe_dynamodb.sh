@@ -756,6 +756,40 @@ BODY=1 probe tx-remove-missing-parent "TransactWriteItems Update REMOVE q.x (Dyn
     --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"x\"}}, \"UpdateExpression\": \"REMOVE q.x\"}}]"
 BODY=1 probe tx-precision "TransactWriteItems Update SET n = :a + :b beyond 38 digits (DynamoDB Local: as a whole)" transact-write-items \
     --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"x\"}}, \"UpdateExpression\": \"SET n = :a + :b\", \"ExpressionAttributeValues\": {\":a\": {\"N\": \"1\"}, \":b\": {\"N\": \"1E+125\"}}}}]"
+
+log "## An invalid index key value and a failing condition in one transaction update (DynamoDB Local: the condition first)"
+BODY=1 probe tx-index-key-type-condition "TransactWriteItems Update SET gk = 1 (a number) with a failing condition" transact-write-items \
+    --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"w\"}}, \"UpdateExpression\": \"SET gk = :v\", \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":v\": {\"N\": \"1\"}, \":w\": {\"S\": \"\"}}}}]"
+BODY=1 probe tx-index-key-empty-condition "TransactWriteItems Update SET gk = '' with a failing condition" transact-write-items \
+    --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"w\"}}, \"UpdateExpression\": \"SET gk = :v\", \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":v\": {\"S\": \"\"}, \":w\": {\"S\": \"\"}}}}]"
+
+log "## Each action's reason when one fails validation and another its condition (DynamoDB Local: [ValidationError, ConditionalCheckFailed]; MiniStack: [ValidationError, None])"
+BODY=1 probe tx-reasons-validation-condition "TransactWriteItems Update SET gk = 1 (a number), then a Put whose condition fails" transact-write-items \
+    --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"w\"}}, \"UpdateExpression\": \"SET gk = :v\", \"ExpressionAttributeValues\": {\":v\": {\"N\": \"1\"}}}}, {\"Put\": {\"TableName\": \"$T\", \"Item\": {\"pk\": {\"S\": \"u\"}}, \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":w\": {\"S\": \"\"}}}}]"
+BODY=1 probe tx-index-key-empty-condition-put "TransactWriteItems Update SET gk = '' with a failing condition, then a Put that succeeds" transact-write-items \
+    --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"w\"}}, \"UpdateExpression\": \"SET gk = :v\", \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":v\": {\"S\": \"\"}, \":w\": {\"S\": \"\"}}}}, {\"Put\": {\"TableName\": \"$T\", \"Item\": {\"pk\": {\"S\": \"u\"}}}}]"
+
+log "## size() of a number (MiniStack: a size; DynamoDB Local: no value, so the comparison is false)"
+probe setup "an item with a number" put-item --table-name "$T" --item '{"pk": {"S": "n"}, "n": {"N": "5"}}' >/dev/null
+BODY=1 probe size-number "a condition size(n) >= :zero, n a number" put-item --table-name "$T" --item '{"pk": {"S": "n"}, "n": {"N": "5"}}' \
+    --condition-expression "size(n) >= :zero" --expression-attribute-values '{":zero": {"N": "0"}}'
+BODY=1 probe size-number-filter "a scan filter size(n) >= :zero" scan --table-name "$T" \
+    --filter-expression "size(n) >= :zero" --expression-attribute-values '{":zero": {"N": "0"}}'
+BODY=1 probe tx-index-key-empty-condition-fails "TransactWriteItems Put whose condition fails, then Update SET gk = '' with a failing condition" transact-write-items \
+    --transact-items "[{\"Put\": {\"TableName\": \"$T\", \"Item\": {\"pk\": {\"S\": \"u\"}}, \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":w\": {\"S\": \"\"}}}}, {\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"w\"}}, \"UpdateExpression\": \"SET gk = :v\", \"ConditionExpression\": \"a = :w\", \"ExpressionAttributeValues\": {\":v\": {\"S\": \"\"}, \":w\": {\"S\": \"\"}}}}]"
+
+log "## Two problems in one transaction: which is reported (MiniStack: the size; the in-memory backend: the first item)"
+python3 - "$T" "$TMP/two-problems.json" <<'PY'
+import json, sys
+table, path = sys.argv[1], sys.argv[2]
+items = [
+    {"Put": {"TableName": table, "Item": {"pk": {"S": "v1"}, "gk": {"N": "1"}}}},
+    {"Put": {"TableName": table, "Item": {"pk": {"S": "v2"}, "z": {"S": "z" * 409700}}}},
+]
+json.dump(items, open(path, "w"))
+PY
+BODY=1 probe tx-type-then-size "TransactWriteItems Put of gk as a number, then a Put over 400 KB" transact-write-items \
+    --transact-items "file://$TMP/two-problems.json"
 }
 
 "round$ROUND"

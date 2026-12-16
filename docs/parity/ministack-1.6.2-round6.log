@@ -1,8 +1,8 @@
-# dynamoxy DynamoDB probes, round 6, 2026-12-16T20:37:18Z, region us-east-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
-tables: dynamoxy-probe-9b906c-*
-### setup: create dynamoxy-probe-9b906c-diff
+# dynamoxy DynamoDB probes, round 6, 2026-12-16T23:16:59Z, region us-east-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
+tables: dynamoxy-probe-db7284-*
+### setup: create dynamoxy-probe-db7284-diff
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-9b906c-diff", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797453439, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-9b906c-diff", "TableId": "722033bd-0a7f-46bd-8b08-1c153aad767a", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-9b906c-diff/index/gsi"}], "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-db7284-diff", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797463020, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-db7284-diff", "TableId": "61007f37-3907-4c49-8520-e9126b8287ea", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-db7284-diff/index/gsi"}], "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
 
 ### setup: item
 exit: 0
@@ -140,5 +140,51 @@ body: b'{"__type": "TransactionCanceledException", "message": "Transaction cance
 exit: 0
 body: b'{}'
 
+## An invalid index key value and a failing condition in one transaction update (DynamoDB Local: the condition first)
+### tx-index-key-type-condition: TransactWriteItems Update SET gk = 1 (a number) with a failing condition
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"}]}'
+
+### tx-index-key-empty-condition: TransactWriteItems Update SET gk = '' with a failing condition
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value.
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
+
+## Each action's reason when one fails validation and another its condition (DynamoDB Local: [ValidationError, ConditionalCheckFailed]; MiniStack: [ValidationError, None])
+### tx-reasons-validation-condition: TransactWriteItems Update SET gk = 1 (a number), then a Put whose condition fails
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, None]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, None]", "CancellationReasons": [{"Code": "ValidationError", "Message": "One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"}, {"Code": "None"}]}'
+
+### tx-index-key-empty-condition-put: TransactWriteItems Update SET gk = '' with a failing condition, then a Put that succeeds
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value.
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
+
+## size() of a number (MiniStack: a size; DynamoDB Local: no value, so the comparison is false)
+### setup: an item with a number
+exit: 0
+
+### size-number: a condition size(n) >= :zero, n a number
+exit: 0
+body: b'{}'
+
+### size-number-filter: a scan filter size(n) >= :zero
+exit: 0
+out: {"Items": [{"pk": {"S": "n"}, "n": {"N": "5"}}, {"pk": {"S": "x"}, "gk": {"S": "g"}, "a": {"S": "s"}, "b": {"S": "t"}, "m": {"M": {"x": {"N": "1"}}}, "n": {"N": "<account><account><account><account><account><account><account><account><account><account>000000"}}], "Count": 2, "ScannedCount": 3, "ConsumedCapacity": null}
+body: b'{"Items": [{"pk": {"S": "n"}, "n": {"N": "5"}}, {"pk": {"S": "x"}, "gk": {"S": "g"}, "a": {"S": "s"}, "b": {"S": "t"}, "m": {"M": {"x": {"N": "1"}}}, "n": {"N": "<account><account><account><account><account><account><account><account><account><account>000000"}}], "Count": 2, "ScannedCount": 3}'
+
+### tx-index-key-empty-condition-fails: TransactWriteItems Put whose condition fails, then Update SET gk = '' with a failing condition
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value.
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
+
+## Two problems in one transaction: which is reported (MiniStack: the size; the in-memory backend: the first item)
+### tx-type-then-size: TransactWriteItems Put of gk as a number, then a Put over 400 KB
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: Item size has exceeded the maximum allowed size
+body: b'{"__type": "ValidationException", "message": "Item size has exceeded the maximum allowed size"}'
+
 ## cleanup
-deleted dynamoxy-probe-9b906c-diff
+deleted dynamoxy-probe-db7284-diff

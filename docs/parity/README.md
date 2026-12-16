@@ -239,10 +239,14 @@ MiniStack 1.6.2 differs from DynamoDB in these cases, which the test leaves out 
 | a clause twice in an update expression (`SET a = :v SET b = :v`) | refused (Developer Guide; DynamoDB Local) | accepted |
 | `UpdateItem` of an item that does not exist, leaving only its key (`REMOVE a`) | adds the key-only item (API reference, UpdateItem; DynamoDB Local) | adds nothing |
 | `REMOVE q.x` of an item that does not exist | refused: invalid document path (DynamoDB Local) | accepted (refused for an item that exists) |
-| arithmetic beyond 38 significant digits | refused (Developer Guide, Number) | stored |
+| a transaction's update of an index key to `""` or a value of another type, whose condition fails | cancelled with `ConditionalCheckFailed`: the condition comes first (DynamoDB Local, round 6 log) | refused for the value, as a whole (`""`) or as a `ValidationError` reason |
+| a transaction with an action that fails validation (`SET gk = :number`) and another whose condition fails | reasons `[ValidationError, ConditionalCheckFailed]` (DynamoDB Local, round 6 log) | `[ValidationError, None]` |
+| `size(n)` of a number in a condition or filter (`size(n) >= :zero`) | no value: the comparison is false (Developer Guide; DynamoDB Local, round 6 log) | a size: true |
+| arithmetic beyond 38 significant digits (also with a key attribute of an item the update creates: `1E+125 + sk`) | refused (Developer Guide, Number) | stored |
+| `contains(b, :v)` of a binary value in a binary attribute that holds it (`b'\x01'` in `b'\x01\x02'`, or `b''`) | true (API reference, Condition expressions; DynamoDB Local) | false |
 | `TransactGetItems` whose projection matches nothing of an item | an empty item (DynamoDB Local; `GetItem` and `BatchGetItem` on every backend) | no item |
 | a query filter on a key attribute, `<>` in a key condition, a key condition value of another type, an unknown `attribute_type` name, `BETWEEN` bounds in the wrong order | refused (API reference, Query; Developer Guide) | accepted |
-| items over 400 KB with their local index entries | refused (round 1) | accepted |
+| items over 400 KB with their local index entries (each entry the attributes it holds, so 409,552 bytes with a 50-byte `INCLUDE` entry are too many) | refused (round 1) | accepted |
 | `ConsumedCapacity` of `TransactWriteItems` and others | returned (API reference) | left out |
 
 Open questions, which round 6 asks DynamoDB:
@@ -252,6 +256,11 @@ Open questions, which round 6 asks DynamoDB:
   where the in-memory backend refuses the whole request, and refuses as a whole an update of an
   index key to `""`, a `REMOVE` under a missing parent and arithmetic beyond 38 digits, where the
   in-memory backend cancels; MiniStack answers each way in turn. The test leaves these out.
+- Which of several problems of one request DynamoDB reports: for a transaction with a put of an
+  index key of the wrong type and then a put over 400 KB, MiniStack and DynamoDB Local refuse it
+  for the size, the in-memory backend for the first invalid item in request order. It hangs on the
+  first question (DynamoDB Local cancels the type mismatch alone with a reason, so it checks sizes
+  first); the test leaves it out.
 - Whether an update of a key attribute (`SET pk = :v`) whose condition fails is refused as such
   (the in-memory backend, after dynoxide-rs) or fails its condition first (DynamoDB Local and
   MiniStack). The test leaves it out.
