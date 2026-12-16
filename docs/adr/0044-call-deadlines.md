@@ -57,8 +57,23 @@ with no `WriteOutcomeUnknownError`, no settlement by write id ([ADR
     pending, and its next write settles whichever is stored. We chose this over leaving the
     instance as the earlier write made it, which would show a version the instance never wrote
     and tell a caller whose call failed that it half-succeeded.
-* `update()`, `delete()` and transactions keep the old behaviour: an update's actions may be
-  relative (`ADD`), so writing them again could apply them twice.
+* An `update()` or `delete()` of an instance is kept pending in the same way (an update with
+  its write id, the version it stores and the call: actions, condition, `upsert`), and its next
+  call of the same kind settles it. An `update()` whose condition fails with the item holding a
+  pending update's write id and version finds that update applied: the instance becomes that
+  item (`request.outcome_settled`). The same update again (its actions and condition render
+  alike) returns then, with the earlier update's `after_update` hooks, and is not applied twice:
+  an update's actions may be relative (`ADD`, appends), so sending them again would. Another
+  update is applied on that item, as a new one; until it answers, the instance stays as it was.
+  On a model without a version, an update of an instance with pending updates requires that the
+  item holds none of their write ids, so that the condition fails when one was applied and
+  nothing wrote the item since. A `delete()` whose condition fails because the item is gone,
+  with a delete of the instance pending, returns as deleted (the item it deleted, its
+  `after_delete` hooks): the item is gone, which is what it is for, whether that delete or
+  another writer's removed it. Kinds do not mix: a `save()` after a cut `update()` (or the other
+  way round) still raises `VersionConflictError`, since an update's result is not the
+  instance's fields and a save's values are not an update's actions. Transactions and updates
+  or deletes by key keep the old behaviour.
 
 ## Consequences
 
@@ -70,5 +85,6 @@ with no `WriteOutcomeUnknownError`, no settlement by write id ([ADR
   another context does not carry it.
 * A request handler that retries a cancelled `save()` or `create()` of the same instance no
   longer fails on its own write. An instance that holds a pending id costs nothing until its
-  next write conflicts. A cancelled `update()` or `delete()` still leaves the outcome to the
-  application (read the item), as the guides say (issue #337).
+  next write conflicts. The same holds for running a cut `update()` or `delete()` of an
+  instance again; a write of another kind after it, or one by key, still leaves the outcome to
+  the application (read the item), as the guides say (issue #337).
