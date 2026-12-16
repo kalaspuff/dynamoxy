@@ -569,6 +569,7 @@ class Transaction:
                 continue
             state = plan.repository.schema.state(owner)
             if state is not None:
+                plan.keep_snapshot()
                 state.pending = [*(state.pending or ())[-(_PENDING_WRITES - 1) :], plan]
 
     def _check_items_once(

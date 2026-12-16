@@ -93,6 +93,18 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   both pending. A
   write after a cut `delete()` is not settled: the item is gone, and the write fails or succeeds
   as it would had the delete answered.
+* The call that settles a pending write and writes again on top of it runs its `before_*`
+  hooks once, before the write that found the earlier one, as it runs its `after_*` hooks once
+  (one call, one run of each hook; the first version ran the `before_*` hooks again for the
+  write on top, and a hook that counts or appends stored its change twice).
+* "The fields changed since it was called" compare with a deep copy of the instance's fields
+  taken when the write is kept pending, not on every call: a write alone is kept pending as its
+  call ends, before the application can change the instance again, so the copy holds the values
+  it was called with (and what its `before_*` hooks changed, which a put stores and an update's
+  answer drops anyway). A write of a transaction copies them when it is planned, since the
+  application may change the instance before the commit. Copying on every write cost about
+  250 µs per write of a model with large lists and maps (16-33% of the write on the in-memory
+  backend).
 
 ## Consequences
 
