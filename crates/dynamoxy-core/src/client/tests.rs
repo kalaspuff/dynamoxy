@@ -1711,7 +1711,7 @@ async fn a_clock_skew_error_ends_a_managed_batch() {
     .await;
     kinds(&client);
     let backend = client.memory_backend().unwrap();
-    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100)).unwrap();
     // Two chunks of writes: the first fails, the second is never sent.
     let call = client.batch_write(puts("items", "s", 30), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
@@ -1721,7 +1721,7 @@ async fn a_clock_skew_error_ends_a_managed_batch() {
     backend.clear_faults();
 
     // Reads alike: two chunks of keys, one request.
-    backend.inject_fault(fail_with("BatchGetItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
+    backend.inject_fault(fail_with("BatchGetItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100)).unwrap();
     let call = client.batch_get(keys("items", "k", 150), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert_eq!(result.unprocessed["items"].keys.len(), 150);
@@ -1745,14 +1745,14 @@ async fn a_clock_skew_error_its_call_did_not_retry_is_sent_again_once_in_a_batch
     })
     .await;
     let backend = client.memory_backend().unwrap();
-    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1));
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1)).unwrap();
     let call = client.batch_write(puts("items", "o", 3), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert!(result.unprocessed.is_empty() && result.error.is_none(), "{result:?}");
     assert_eq!(call.stats.requests, 2);
 
     // Refused again: the clock is still off, and the batch ends.
-    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100)).unwrap();
     let call = client.batch_write(puts("items", "t", 3), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert_eq!(result.unprocessed.len(), 3);
