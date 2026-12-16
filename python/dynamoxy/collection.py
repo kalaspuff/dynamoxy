@@ -66,7 +66,7 @@ class Collection[M]:
         if len(attributes) > 1:
             raise TypeError("the models of a collection with entity names need the same type_attribute")
         self.client = client
-        self.models = tuple(models)
+        self.models: tuple[type[M], ...] = tuple(models)
         self.type_attribute: str | None = next(iter(attributes)) if attributes else None
         self._repositories: dict[str, Repository[Any]] = {}
         self._prefixes: dict[str, Repository[Any]] = {}
@@ -83,7 +83,7 @@ class Collection[M]:
             raise TypeError("the models of a collection with sort key prefixes need the same sort key attribute")
         self.sort_attribute: str | None = next(iter(sorts)) if sorts else None
         self._first = next(iter((*self._repositories.values(), *self._prefixes.values())))
-        self.table_name = self._first.table_name
+        self.table_name: str = self._first.table_name
 
     def _repository_of(self, item: dict[str, Any]) -> Repository[Any] | None:
         """The repository of the model an item belongs to, or ``None``."""

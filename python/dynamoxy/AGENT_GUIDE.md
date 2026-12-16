@@ -474,7 +474,8 @@ constraint or validator with `users.get({"user_id": "Ada"})`, and index entries 
 
 The client of model calls is optional. A call without one uses the innermost
 `dynamoxy.use(client)` block of the current context, else the process-wide
-`dynamoxy.set_default_client(client)`; with neither, it raises `TypeError` before any I/O. A
+`dynamoxy.set_default_client(client)`; with neither, it raises `RuntimeError` before any I/O
+(classmethods and instance methods alike; passing something else than a client is a `TypeError`). A
 client passed explicitly always wins.
 
 ```python
@@ -610,6 +611,9 @@ busy = await User.scan(client).filter(User.visits > 100).all()  # the same from 
 everyone = await users.scan().segments(4).all()  # parallel scan: 4 segments, up to concurrency=16 at once
 part = users.scan().segment(0, 8)  # one segment of a scan spread over workers
 ```
+
+A segment's `page.cursor` continues only that segment (`users.scan().segment(0, 8).after(cursor)`):
+any other read refuses it with `InvalidCursorError` before the request.
 
 ### Conditions and paths
 
@@ -1060,8 +1064,8 @@ from dynamoxy import streams
 client = dynamoxy.Client()  # module level, reused across invocations
 
 
-async def handle(event):
-    current = None
+async def handle(event: streams.StreamEvent) -> dict[str, list[dict[str, str | None]]]:
+    current: str | None = None
     try:
         for change in streams.changes(event, Order, client=client):  # Iterator[Change[Order]]
             current = change.sequence_number
@@ -1076,7 +1080,7 @@ async def handle(event):
     return {"batchItemFailures": []}
 
 
-def handler(event, context):
+def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[str, str | None]]]:
     return asyncio.run(handle(event))
 ```
 
@@ -1147,13 +1151,14 @@ async def place_order(client: dynamoxy.Client, order: Order, account: Account) -
 Create the client in the application's lifespan and share it:
 
 ```python
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     async with dynamoxy.Client() as client:
         app.state.users = UserRepository(client)
         yield
@@ -1168,6 +1173,7 @@ For model calls without a client in handlers, set the process-wide default in th
 <!-- example: new-namespace: another version of the lifespan above -->
 
 <!-- example: setup
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -1177,7 +1183,7 @@ import dynamoxy
 
 ```python
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     async with dynamoxy.Client() as client:
         dynamoxy.set_default_client(client)
         try:
@@ -1338,7 +1344,7 @@ DynamoxyError
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
 | `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`) | Read the item, then decide; never repeat an increment blindly |
 | `CredentialsError`, `AccessDeniedError` | Missing credentials or IAM permissions | Fix configuration |
-| `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first) | Synchronize the clock (NTP) |
+| `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first; `.retryable` is false once that retry was refused too) | Synchronize the clock (NTP) |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |
 
 ## 15. Observability
@@ -1451,6 +1457,8 @@ class User(dynamoxy.Model, table="users"):  # as in section 2
 -->
 
 ```python
+from collections.abc import AsyncIterator
+
 import pytest
 
 import dynamoxy
@@ -1458,7 +1466,7 @@ from dynamoxy import testing
 
 
 @pytest.fixture
-async def client():
+async def client() -> AsyncIterator[dynamoxy.Client]:
     async with testing.memory_client() as client:
         await client.create_tables(User)
         yield client

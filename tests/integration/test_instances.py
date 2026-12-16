@@ -175,7 +175,7 @@ async def test_instance_create_refuses_bad_arguments_before_any_io(client: dynam
             TypeError, match=r"User\.create\(\) of an instance takes a dynamoxy\.Client, got str: .*instance\.create"
         ):
             await user.create("db")  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
+        with pytest.raises(RuntimeError, match="needs a client"):
             await user.create()  # type: ignore[call-overload]
         with pytest.raises(TypeError):
             await user.create(client, name="Bo")  # type: ignore[call-overload]
@@ -334,7 +334,7 @@ async def test_reads_from_the_model_refuse_bad_arguments_before_any_io(client: d
 
     await client.create_tables(User)
     with dynamoxy.collect() as usage:
-        with pytest.raises(TypeError, match=r"User\.get\(\) needs a client: pass one \(`await User\.get\(client"):
+        with pytest.raises(RuntimeError, match=r"User\.get\(\) needs a client: pass one \(`await User\.get\(client"):
             await User.get("u1")  # a key value, never a client: no client is set
         with pytest.raises(TypeError, match=r"User\.query\(\) takes a dynamoxy\.Client first, got str"):
             User.query("u1")  # type: ignore[call-overload]

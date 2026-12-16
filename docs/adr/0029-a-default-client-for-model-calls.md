@@ -3,7 +3,7 @@
 Status: Accepted (amends [0011](0011-instances-remember-their-repository.md),
 [0017](0017-models-create-items-with-an-explicit-client.md),
 [0018](0018-models-read-items-with-an-explicit-client.md) and
-[0023](0023-models-scan-and-instances-create-themselves.md))
+[0023](0023-models-scan-and-instances-create-themselves.md)), amended by [0043](0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md) (`RuntimeError` for every call without a client)
 
 ## Context
 

@@ -78,7 +78,7 @@ class Get[M]:
 
     def __init__(self, model: type[M], *key: Any, **key_values: Any) -> None:
         self.model = model
-        self.key = schema_of(model).key_from(key, key_values)
+        self.key: dict[str, Any] = schema_of(model).key_from(key, key_values)
 
     def __repr__(self) -> str:
         return f"Get({self.model.__name__}, {self.key})"
@@ -116,7 +116,7 @@ class Transaction:
 
     def __init__(self, client: Client, *, token: str | None = None) -> None:
         self.client = client
-        self.token = check_token(token)
+        self.token: str | None = check_token(token)
         # The ClientRequestToken of the commit: write ids derive from it (ADR 0036).
         self._request_token = self.token or str(uuid.uuid4())
         self._steps: list[_Step] = []

@@ -100,6 +100,27 @@ async def test_retryable_errors(client: dynamoxy.Client, fault: str, expected: t
     assert caught.value.retryable is not unknown  # type: ignore[attr-defined]
 
 
+async def test_clock_skew_is_retryable_only_while_its_retry_is_left() -> None:
+    # max_attempts=1: the call ends before its clock skew retry, which can still help.
+    async with testing.memory_client(retry=dynamoxy.RetryPolicy(max_attempts=1), batch_max_rounds=4) as client:
+        await client.create_tables(Event)
+        events = client.model(Event)
+        testing.inject_fault(client, operation="PutItem", error="InvalidSignatureException", message=SIGNATURE_EXPIRED)
+        with pytest.raises(dynamoxy.ClockSkewError) as caught:
+            await events.put(event(1))
+        assert (caught.value.retryable, caught.value.attempts) == (True, 1)
+        # A managed batch sends the request again once; refused again, it ends, and neither its
+        # error nor the batch's says to retry.
+        testing.inject_fault(
+            client, operation="BatchWriteItem", error="InvalidSignatureException", message=SIGNATURE_EXPIRED, times=10
+        )
+        with pytest.raises(dynamoxy.UnprocessedItemsError) as unprocessed:
+            await events.batch_put([event(seq) for seq in range(3)])
+        assert isinstance(unprocessed.value.error, dynamoxy.ClockSkewError)
+        assert (unprocessed.value.retryable, unprocessed.value.error.retryable) == (False, False)
+        assert len(unprocessed.value.unprocessed) == 3
+
+
 async def test_errors_that_are_not_retried(client: dynamoxy.Client) -> None:
     testing.inject_fault(client, operation="PutItem", error="ValidationException", message="nope")
     with pytest.raises(dynamoxy.ValidationError, match="nope") as caught:
@@ -127,6 +148,9 @@ async def test_clock_skew_is_retried_once_at_once(client: dynamoxy.Client) -> No
         await client.model(Event).get("s", 1)
     assert not isinstance(caught.value, dynamoxy.AccessDeniedError)
     assert (caught.value.attempts, caught.value.code) == (2, "InvalidSignatureException")
+    # The retry after the SDK corrected its clock was refused too: retrying cannot help until
+    # the host's clock is fixed.
+    assert caught.value.retryable is False
     testing.clear_faults(client)
     # Other signature errors are access denied, and not retried.
     testing.inject_fault(client, error="InvalidSignatureException", message="The request signature does not match")

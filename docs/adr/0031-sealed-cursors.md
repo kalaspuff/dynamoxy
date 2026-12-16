@@ -1,6 +1,6 @@
 # 0031: Sealed cursors: `Client(cursor_secret=...)` encrypts and binds cursors to their query
 
-Status: Accepted (amends [0008](0008-stored-formats.md))
+Status: Accepted (amends [0008](0008-stored-formats.md)), amended by [0043](0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md) (scan cursors bound to their segment)
 
 ## Context
 

@@ -248,3 +248,9 @@ not refused (DynamoDB's answer to them was not measured).
   within an hour, and point-in-time restores to the latest restorable time, five minutes behind.
   The in-memory backend models those three with MiniStack's messages; round 4 of
   `scripts/probe_dynamodb.sh` asks DynamoDB for its own, and its answers are not in yet.
+- Round 5 of `scripts/probe_dynamodb.sh` asks what a parallel scan does with an
+  `ExclusiveStartKey` another segment returned (issue #328), which DynamoDB's documentation only
+  says a caller must not send; dynamoxy refuses such cursors before the request
+  ([ADR 0043](../adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
+  MiniStack 1.6.2 takes it and returns items after the key of other segments
+  ([its log](ministack-1.6.2-round5.log)); DynamoDB's answers are not in yet.

@@ -1,0 +1,53 @@
+# dynamoxy DynamoDB probes, round 5, 2026-12-16T07:52:28Z, region us-east-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
+tables: dynamoxy-probe-259ddb-*
+### setup: create dynamoxy-probe-259ddb-seg
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-259ddb-seg", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797407549, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-259ddb-seg", "TableId": "04c4ab8c-6f3e-4ce0-9154-0ae7c2d0acf3", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+### setup: 25 items
+exit: 0
+out: {"UnprocessedItems": {}}
+
+### setup: 25 items
+exit: 0
+out: {"UnprocessedItems": {}}
+
+### setup: 25 items
+exit: 0
+out: {"UnprocessedItems": {}}
+
+### setup: 25 items
+exit: 0
+out: {"UnprocessedItems": {}}
+
+## A parallel scan's ExclusiveStartKey given to another segment
+### seg-first: Scan segment 0 of 2, Limit=3: its LastEvaluatedKey
+exit: 0
+out: {"Items": [{"pk": {"S": "item-001"}}, {"pk": {"S": "item-003"}}, {"pk": {"S": "item-005"}}], "Count": 3, "ScannedCount": 3, "LastEvaluatedKey": {"pk": {"S": "item-005"}}}
+
+start key: {"pk": {"S": "item-005"}}
+### seg-same: Scan segment 0 of 2 from that key (its own segment)
+exit: 0
+out: {"Items": [{"pk": {"S": "item-006"}}, {"pk": {"S": "item-007"}}, {"pk": {"S": "item-008"}}], "Count": 3, "ScannedCount": 3, "LastEvaluatedKey": {"pk": {"S": "item-008"}}}
+
+### seg-other: Scan segment 1 of 2 from that key (another segment)
+exit: 0
+out: {"Items": [{"pk": {"S": "item-013"}}, {"pk": {"S": "item-014"}}, {"pk": {"S": "item-017"}}], "Count": 3, "ScannedCount": 3, "LastEvaluatedKey": {"pk": {"S": "item-017"}}}
+body: b'{"Items": [{"pk": {"S": "item-013"}}, {"pk": {"S": "item-014"}}, {"pk": {"S": "item-017"}}], "Count": 3, "ScannedCount": 3, "LastEvaluatedKey": {"pk": {"S": "item-017"}}}'
+
+### seg-other-total: Scan segment 0 of 4 from that key (another number of segments)
+exit: 0
+out: {"Items": [{"pk": {"S": "item-006"}}, {"pk": {"S": "item-008"}}, {"pk": {"S": "item-015"}}], "Count": 3, "ScannedCount": 3, "LastEvaluatedKey": {"pk": {"S": "item-015"}}}
+body: b'{"Items": [{"pk": {"S": "item-006"}}, {"pk": {"S": "item-008"}}, {"pk": {"S": "item-015"}}], "Count": 3, "ScannedCount": 3, "LastEvaluatedKey": {"pk": {"S": "item-015"}}}'
+
+### seg-other-total-3: Scan segment 3 of 4 from that key
+exit: 0
+out: {"Items": [{"pk": {"S": "item-013"}}, {"pk": {"S": "item-018"}}, {"pk": {"S": "item-024"}}], "Count": 3, "ScannedCount": 3, "LastEvaluatedKey": {"pk": {"S": "item-024"}}}
+body: b'{"Items": [{"pk": {"S": "item-013"}}, {"pk": {"S": "item-018"}}, {"pk": {"S": "item-024"}}], "Count": 3, "ScannedCount": 3, "LastEvaluatedKey": {"pk": {"S": "item-024"}}}'
+
+### seg-whole: Scan of the whole table (no segment) from that key
+exit: 0
+out: {"Items": [{"pk": {"S": "item-006"}}, {"pk": {"S": "item-007"}}, {"pk": {"S": "item-008"}}], "Count": 3, "ScannedCount": 3, "LastEvaluatedKey": {"pk": {"S": "item-008"}}}
+
+## cleanup
+deleted dynamoxy-probe-259ddb-seg

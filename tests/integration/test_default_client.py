@@ -196,24 +196,26 @@ async def test_calls_without_a_client_fail_before_any_io(client: dynamoxy.Client
     await client.create_tables(Player)
     hint = r"or set one with `with dynamoxy\.use\(client\):` or `dynamoxy\.set_default_client\(client\)`"
     with dynamoxy.collect() as usage:
-        with pytest.raises(TypeError, match=r"^Player\.get\(\) needs a client: pass one \(`await Player\.get\(client"):
+        with pytest.raises(
+            RuntimeError, match=r"^Player\.get\(\) needs a client: pass one \(`await Player\.get\(client"
+        ):
             await Player.get("p1")
-        with pytest.raises(TypeError, match=r"Player\.query\(\) needs a client: .*" + hint):
+        with pytest.raises(RuntimeError, match=r"Player\.query\(\) needs a client: .*" + hint):
             Player.query(player_id="p1")
-        with pytest.raises(TypeError, match=r"Player\.scan\(\) needs a client: .*" + hint):
+        with pytest.raises(RuntimeError, match=r"Player\.scan\(\) needs a client: .*" + hint):
             Player.scan()
-        with pytest.raises(TypeError, match=r"Player\.create\(\) needs a client: .*" + hint):
+        with pytest.raises(RuntimeError, match=r"Player\.create\(\) needs a client: .*" + hint):
             await Player.create(player_id="p1", name="Ada")
-        with pytest.raises(TypeError, match=r"Player\.create\(\) needs a client: .*" + hint):
+        with pytest.raises(RuntimeError, match=r"Player\.create\(\) needs a client: .*" + hint):
             await Player(player_id="p1", name="Ada").create()
-        with pytest.raises(TypeError, match=r"Account\.get\(\) needs a client"):
+        with pytest.raises(RuntimeError, match=r"Account\.get\(\) needs a client"):
             await Account.get("a1")
-        with pytest.raises(TypeError, match=r"^Player\.get_or_raise\(\) needs a client: .*" + hint):
+        with pytest.raises(RuntimeError, match=r"^Player\.get_or_raise\(\) needs a client: .*" + hint):
             await Player.get_or_raise("p1")
-        with pytest.raises(TypeError, match=r"^Player\.exists\(\) needs a client: .*" + hint):
+        with pytest.raises(RuntimeError, match=r"^Player\.exists\(\) needs a client: .*" + hint):
             await Player.exists("p1")
         with pytest.raises(
-            TypeError, match=r"^Account\.batch_get\(\) needs a client: \(?.*`await Account\.batch_get\(client, \["
+            RuntimeError, match=r"^Account\.batch_get\(\) needs a client: \(?.*`await Account\.batch_get\(client, \["
         ):
             await Account.batch_get(["a1"])
         with pytest.raises(TypeError, match=r"Player\.create\(\) takes a dynamoxy\.Client first, got str"):
@@ -276,7 +278,7 @@ async def test_clearing_the_default(client: dynamoxy.Client) -> None:
     dynamoxy.set_default_client(None)
     with pytest.raises(RuntimeError, match=r"dynamoxy\.current_client\(\): no client is set"):
         dynamoxy.current_client()
-    with pytest.raises(TypeError, match="needs a client"):
+    with pytest.raises(RuntimeError, match="needs a client"):
         await Player.get("p1")
 
 

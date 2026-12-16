@@ -52,6 +52,20 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `ServiceError`) ([ADR 0038](docs/adr/0038-classify-clock-skew-limits-and-replicated-write-conflicts.md)).
 - **`query.after(cursor)` refuses cursors of another partition** with `InvalidCursorError`
   before the request ([reading data](docs/guides/reading-data.md#sealed-cursors)).
+- **A scan cursor of one segment continues only that segment**: `scan().segment(i, n).after(cursor)`
+  of another segment, another number of segments, a whole scan or a query raises
+  `InvalidCursorError` before the request. Unsealed cursors of a segment record it (they read as
+  before with `dynamoxy.query.decode_cursor()`), and sealed cursors of a segment are bound to it
+  ([ADR 0043](docs/adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
+- **Model calls without a client raise `RuntimeError`** where the classmethods (`Model.get()`,
+  `create()`, `query()`, `scan()`, `get_or_raise()`, `exists()`, `batch_get()`, `instance.create()`)
+  raised `TypeError`: instance methods and `dynamoxy.current_client()` already did, and the
+  message says to pass a client or set one with `dynamoxy.use(client)` or
+  `dynamoxy.set_default_client(client)`. Catch `RuntimeError` where you caught `TypeError` for
+  it ([ADR 0043](docs/adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
+- **`ClockSkewError.retryable` is `False`** once the client's clock skew retry (or a managed
+  batch's resend) was refused too, and so is the `UnprocessedItemsError` of such a batch:
+  retrying cannot help until the host's clock is fixed.
 - **`testing.inject_fault()` checks its arguments** and returns a `testing.Fault` handle instead
   of `None`: a misspelt operation or error, `times` below 1 or a table name without the client's
   `table_prefix` raise `ValueError` (#190).
@@ -205,8 +219,20 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   or updated is active, then delete it, where they raised `ResourceInUseError`.
 - A managed batch whose request fails with a clock skew error ends with its items unprocessed,
   where it sent the request again in every round.
+- `ClockSkewError.retryable` (and the `UnprocessedItemsError` of a batch it ended) said `True`
+  after the client's one clock skew retry had been refused too; it is `False` then, and `True`
+  only when the call ended before that retry. A managed batch whose request ran out of attempts
+  before its clock skew retry sends it again once (#328).
+- A scan cursor of one segment given to another segment read nothing (in-memory backend) or
+  whatever DynamoDB does with it; it raises `InvalidCursorError` before the request (#328).
+- `cargo doc` of the core built with a broken link; CI builds the docs with `-D warnings` (#328).
 - Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
   they were clamped to another number.
+- The public API is type-complete: `pyright --verifytypes dynamoxy` scored 82.4%, with 291
+  attributes and overrides (`Client.timeout`, `ModelSchema.codecs`, `Repository.table`,
+  `DynamoxyError.message` of subclasses, ...) whose types checkers could infer differently, and
+  now scores 100%; CI keeps it there, and checks the typing suite, the examples and the docs'
+  examples with pyright in strict mode and `mypy --strict`.
 - A cancelled or failing commit of `client.transaction()` that DynamoDB applied left the
   instances after the one being finalized on their old version (a cancellation in an `after_*`
   hook or in an update's read-back), so that their next `save()` raised `VersionConflictError`:
