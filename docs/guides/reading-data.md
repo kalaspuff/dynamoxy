@@ -231,9 +231,8 @@ next_page = await query.page_size(25).after(cursor_from_client).page()
   tenant's, say), or, in a model read, one whose key does not hold the key attributes of what
   the query reads raises `InvalidCursorError` (a `ValidationError`) before any request: answer
   it as invalid input (400). A cursor of another query of the same partition (a users listing's
-  cursor given to the projects listing of one tenant) passes these checks, and DynamoDB refuses
-  the request with `ValidationError` ("The provided starting key does not match the range key
-  predicate"): map `ValidationError`, not only `InvalidCursorError`, to invalid input. Dict-level reads leave the key attributes to DynamoDB (their key
+  cursor given to the projects listing of one tenant) raises it too, when the query runs: its
+  key is outside the query's sort key condition. Dict-level reads leave the key attributes to DynamoDB (their key
   names would take a `DescribeTable` request). Cursors longer than any key needs (65,536 characters) are refused before they are
   decoded.
 - By default, cursors are base64url JSON of the last evaluated key: URL-safe, but anyone can read
