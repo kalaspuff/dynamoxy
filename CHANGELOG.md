@@ -58,6 +58,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   instead of `base_delay` and `max_delay`: a throttled call now waits up to 7 s with the default
   four attempts, where it waited up to 0.35 s
   ([ADR 0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)).
+- Model writes that run as a transaction settle an unknown outcome by their write id, as single
+  writes do: a `create()`, `put()`, `save()` or `update()` that sets, changes or removes a
+  `unique` value (the item and its guard items in one `TransactWriteItems`) succeeds after a lost
+  response whose retries ran out, when a consistent read finds its id in the item, instead of
+  raising `WriteOutcomeUnknownError`. So does a delete of a model with `unique` fields that checks
+  no version or condition when the item is gone, a `client.transaction()` commit when an item it
+  puts or updates holds its id (such items now store a `_wid` derived from the transaction's
+  token), and a `repair_unique()` fix when its guard item is as the fix leaves it
+  ([ADR 0036](docs/adr/0036-model-transactions-settle-by-write-id.md), #290).
 - [**breaking**] Model writes (`create`, `put`, `save`, `update`, upserts, `delete`, and their
   forms in transactions and batches, and `tx.check()`) refuse a partition key value that starts with `_unique#`,
   the key space of unique values' guard items in the same table, with `ValidationError` before any
@@ -103,6 +112,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   TransactWriteArg.item"), with the `ValidationError` only as its cause, where the same value in a
   `put()` raised `ValidationError`; a model's `create()` with a unique field (a transaction) did
   too. They raise `ValidationError` now, so web APIs answer them with a 4xx, not a 500 (#304).
+- An upsert by key of a model with derived attributes (templates) whose item another writer
+  deleted between its read and its write is planned again and creates the item, instead of
+  raising `ConditionalCheckFailedError`.
 - Writes of models with unique attributes that read the item first (`put()` of an instance that
   was not loaded, `update()` and `delete()` by key) are planned again when another writer
   created the item, or changed its unique values, between the read and the write, as `update()`
