@@ -155,6 +155,28 @@ async def test_an_applied_update_of_a_unique_value_is_not_read_back_when_its_ver
     assert (await users.verify_unique()).ok
 
 
+async def test_a_cancelled_read_back_of_a_unique_update_leaves_the_instance_updated(
+    client: dynamoxy.Client, users: dynamoxy.Repository[User]
+) -> None:
+    handles = client.model(Handle)
+    h = await handles.create(Handle(handle_id="h1", handle="first"))
+    # No version to evaluate it by: the update reads the item back after its transaction.
+    remove = client.use(cancel_at("GetItem", after=False))
+    with pytest.raises(asyncio.CancelledError):
+        await handles.update(h, Handle.handle.set("second"), Handle.note.set("n"))
+    remove()
+    assert (h.handle, h.note) == ("second", "n"), "the update was applied: the instance holds it"
+    remove = client.use(cancel_at("GetItem", nth=2))  # the plan's read, then the read-back
+    with pytest.raises(asyncio.CancelledError):
+        await handles.update(Handle.key("h1"), Handle.handle.set("third"))
+    remove()
+    stored = await handles.get_or_raise("h1", consistent=True)
+    assert (stored.handle, stored.note) == ("third", "n")
+    h.note = "again"
+    await handles.save(h)
+    assert (await handles.verify_unique()).ok
+
+
 async def test_a_failed_read_back_does_not_fail_an_applied_update_of_a_unique_value() -> None:
     client = testing.memory_client(tables=(User, Handle))
     users, handles = client.model(User), client.model(Handle)

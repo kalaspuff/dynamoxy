@@ -55,6 +55,11 @@ class BatchWriter:
         self.flush_size = flush_size
         self._pending: dict[tuple[str, Any], tuple[str, str, dict[str, Any], Any]] = {}
         self._anonymous = itertools.count()
+        # The number of the last write queued for each slot that is queued or being flushed: a
+        # flush that fails puts back only the writes nothing newer replaced since (another task's
+        # put of the same key, flushed meanwhile, must not be overwritten by the older one).
+        self._queued: dict[tuple[str, Any], int] = {}
+        self._numbers = itertools.count()
         self._repositories: dict[type[Any], Repository[Any]] = {}
         self.written: int = 0
 
@@ -78,6 +83,7 @@ class BatchWriter:
     async def _queue(self, table: str, kind: str, item: dict[str, Any], identity: Any, instance: Any = None) -> None:
         self._pending.pop((table, identity), None)
         self._pending[(table, identity)] = (table, kind, item, instance)
+        self._queued[(table, identity)] = next(self._numbers)
         if len(self._pending) >= self.flush_size:
             await self.flush()
 
@@ -122,6 +128,15 @@ class BatchWriter:
         pending, self._pending = dict(self._pending), {}
         if not pending:
             return
+        taken = {slot: self._queued[slot] for slot in pending}
+        try:
+            await self._flush(pending, taken)
+        finally:
+            self._forget(taken)
+
+    async def _flush(
+        self, pending: dict[tuple[str, Any], tuple[str, str, dict[str, Any], Any]], taken: dict[tuple[str, Any], int]
+    ) -> None:
         requests: list[tuple[str, str, dict[str, Any]]] = []
         # (repository, instance, changes, stored item, hook, the request)
         finalizers: list[tuple[Repository[Any], Any, dict[str, Any], dict[str, Any] | None, HookPoint, Any]] = []
@@ -145,17 +160,17 @@ class BatchWriter:
                 requests.append((table, kind, item))
         except Exception:
             # Nothing was sent: the other writes stay queued (the exception reports this one).
-            self._requeue(pending, without=failed)
+            self._requeue(pending, taken, without=failed)
             raise
         except BaseException:  # cancelled: nothing was sent
-            self._requeue(pending)
+            self._requeue(pending, taken)
             raise
         try:
             output = await self.client.call("batch_write", "BatchWriteItem", requests=requests)
         except BaseException:
             # The call itself failed (cancelled, or refused before anything was sent): batch
             # writes are unconditional, so sending them again (the next flush) is safe.
-            self._requeue(pending)
+            self._requeue(pending, taken)
             raise
         unprocessed = output["unprocessed"]
         self.written += len(requests) - len(unprocessed)
@@ -179,11 +194,30 @@ class BatchWriter:
         if errors:
             raise errors[0]
 
-    def _requeue(self, pending: dict[tuple[str, Any], Any], without: tuple[str, Any] | None = None) -> None:
-        """Puts writes that were not made back in front of the ones queued since."""
-        restored = {slot: entry for slot, entry in pending.items() if slot != without}
+    def _requeue(
+        self,
+        pending: dict[tuple[str, Any], Any],
+        taken: dict[tuple[str, Any], int],
+        without: tuple[str, Any] | None = None,
+    ) -> None:
+        """Puts writes that were not made back in front of the ones queued since.
+
+        A write of a slot that was queued again since (and is queued still, or was flushed
+        meanwhile by another task) is not put back: the newer write replaced it.
+        """
+        restored = {
+            slot: entry
+            for slot, entry in pending.items()
+            if slot != without and self._queued.get(slot) == taken[slot] and slot not in self._pending
+        }
         restored.update(self._pending)
         self._pending = restored
+
+    def _forget(self, taken: dict[tuple[str, Any], int]) -> None:
+        """Drops the numbers of the flushed writes that are not queued (again): they are done."""
+        for slot, number in taken.items():
+            if slot not in self._pending and self._queued.get(slot) == number:
+                del self._queued[slot]
 
     async def __aenter__(self) -> Self:
         return self
