@@ -27,11 +27,13 @@ known type (the completeness score must stay 100%): what pyright reports to appl
 mode as unknown or partially unknown, and what checkers could infer differently (an attribute
 assigned without a declared type, an override of a declared attribute without one).
 
-Where ty legitimately differs from the other three, the line says so, with a link to ty's issue:
+Where ty legitimately differs from the other three, the line says so, with a description of the
+gap (and a link to ty's issue only where one already exists: nothing is filed upstream without the
+maintainer's say):
 
-* a marked line that ty accepts adds ``# ty accepts: <link>`` after the mark; the script then
+* a marked line that ty accepts adds ``# ty accepts: <description or link>`` after the mark; the script then
   requires ty to accept it, so the line is revisited when ty changes;
-* a line that ty refuses and the others accept carries ``# ty: ignore[<rule>]  # <link>``; ty
+* a line that ty refuses and the others accept carries ``# ty: ignore[<rule>]  # <description or link>``; ty
   reports the suppression once it no longer applies (``unused-ignore-comment``).
 """
 
@@ -59,7 +61,7 @@ SUITE = ROOT / "tests" / "typecheck"
 PYTHON_VERSION = "3.12"
 IGNORE = re.compile(r"#\s*type:\s*ignore\b")
 #: After a mark: ty accepts the line, a known gap of ty (followed by a link to its issue).
-TY_ACCEPTS = re.compile(r"#\s*ty accepts:\s*https://\S+")
+TY_ACCEPTS = re.compile(r"#\s*ty accepts:\s*\S")
 #: ty checks the examples too; pyrefly checks them in ``pyrefly check`` (the whole project).
 EXAMPLES = ROOT / "examples"
 #: mypy's configuration with pydantic's plugin (``plugins = ["pydantic.mypy"]``), which many
