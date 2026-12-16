@@ -1269,6 +1269,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `telemetry` | `Telemetry()` | `None` to disable OpenTelemetry spans and metrics |
 | `logging` | every event to `dynamoxy.*` loggers | Levels per kind, disabled kinds, structured fields |
 | `event_buffer` | `10000` | Very bursty hooks |
+| `hook_tasks` | `1000` | Async event hooks running at once; past it events are dropped for them (`client.events.dropped_hooks`): keep async hooks quick |
 
 ### Retries and unknown outcomes
 

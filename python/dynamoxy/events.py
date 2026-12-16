@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import fnmatch
+import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -184,10 +185,16 @@ class EventDispatcher:
     those of the current loop).
     """
 
-    def __init__(self, logging_config: LoggingConfig | None = None) -> None:
+    def __init__(self, logging_config: LoggingConfig | None = None, *, max_tasks: int = 1000) -> None:
         self.logging: LoggingConfig = logging_config if logging_config is not None else LoggingConfig()
         self._hooks: list[tuple[str, EventHook]] = []
         self._tasks: set[asyncio.Task[None]] = set()
+        # Async hook tasks running at once (Client(hook_tasks=...)): past it, events are dropped
+        # for async hooks rather than starting ever more tasks.
+        self._max_tasks = max_tasks
+        #: Events not delivered to an async hook because ``hook_tasks`` were running.
+        self.dropped_hooks: int = 0
+        self._dropping = 0  # dropped since the last report
         self._levels = _default_levels()
         self._on_change: Callable[[], None] | None = None
         # Routes by kind for the logging configuration in `_routes_logging` and the current hooks
@@ -318,14 +325,37 @@ class EventDispatcher:
                 self._hook_failed(event, hook, error, isolated=context is not None)
 
         try:
-            task = asyncio.get_running_loop().create_task(
-                run(), name=f"dynamoxy-hook-{event.kind.value}", context=context
-            )
+            loop = asyncio.get_running_loop()
         except RuntimeError:  # no running loop: run to completion now
             asyncio.run(run())
             return
+        if len(self._tasks) >= self._max_tasks:
+            self._drop(event, hook, result)
+            return
+        task = loop.create_task(run(), name=f"dynamoxy-hook-{event.kind.value}", context=context)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(self._finished)
+
+    def _drop(self, event: Event, hook: EventHook, result: Awaitable[None]) -> None:
+        """Drops ``event`` for the async ``hook``: ``hook_tasks`` of them are running."""
+        if inspect.iscoroutine(result):
+            result.close()  # never awaited, on purpose
+        self.dropped_hooks += 1
+        self._dropping += 1
+        if self._dropping == 1:
+            _logger.warning(
+                "dropping events for async hooks: %d hook tasks are running (Client(hook_tasks=...)); "
+                "first dropped: %s for %s",
+                self._max_tasks,
+                event.kind.value,
+                getattr(hook, "__qualname__", repr(hook)),
+            )
+
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if self._dropping and len(self._tasks) < self._max_tasks // 2:
+            _logger.warning("dropped %d events for async hooks while hook_tasks were running", self._dropping)
+            self._dropping = 0
 
     def _hook_failed(self, event: Event, hook: EventHook, error: Exception, *, isolated: bool = False) -> None:
         name = getattr(hook, "__qualname__", repr(hook))
