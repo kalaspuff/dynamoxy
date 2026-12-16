@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import pickle
 from collections.abc import AsyncIterator
 
 import pytest
@@ -80,6 +81,7 @@ async def test_retries_give_up(client: dynamoxy.Client) -> None:
         ("unavailable", dynamoxy.ServiceError),
         ("conflict", dynamoxy.TransactionConflictError),
         ("request_limit", dynamoxy.ThrottlingError),
+        ("replicated_write_conflict", dynamoxy.ReplicatedWriteConflictError),
     ],
 )
 async def test_retryable_errors(client: dynamoxy.Client, fault: str, expected: type[Exception]) -> None:
@@ -106,6 +108,84 @@ async def test_errors_that_are_not_retried(client: dynamoxy.Client) -> None:
     testing.inject_fault(client, error="access_denied")
     with pytest.raises(dynamoxy.AccessDeniedError):
         await client.model(Event).get("s", 1)
+
+
+SIGNATURE_EXPIRED = (
+    "Signature expired: 20261216T010000Z is now earlier than 20261216T010500Z (20261216T011000Z - 5 min.)"
+)
+
+
+async def test_clock_skew_is_retried_once_at_once(client: dynamoxy.Client) -> None:
+    # The AWS SDK corrects its clock from the refusal's Date header: one retry succeeds.
+    testing.inject_fault(client, operation="PutItem", error="InvalidSignatureException", message=SIGNATURE_EXPIRED)
+    with dynamoxy.collect() as collected:
+        await client.model(Event).put(event(1))
+    assert (collected.records[0].attempts, collected.records[0].throttles) == (2, 0)
+    # Still refused: the clock is off, which the error says (not IAM's AccessDeniedError).
+    testing.inject_fault(client, error="InvalidSignatureException", message=SIGNATURE_EXPIRED, times=3)
+    with pytest.raises(dynamoxy.ClockSkewError, match="synchronize it") as caught:
+        await client.model(Event).get("s", 1)
+    assert not isinstance(caught.value, dynamoxy.AccessDeniedError)
+    assert (caught.value.attempts, caught.value.code) == (2, "InvalidSignatureException")
+    client.store.clear_faults()  # type: ignore[union-attr]
+    # Other signature errors are access denied, and not retried.
+    testing.inject_fault(client, error="InvalidSignatureException", message="The request signature does not match")
+    with pytest.raises(dynamoxy.AccessDeniedError) as denied:
+        await client.model(Event).get("s", 1)
+    assert (denied.value.retryable, denied.value.attempts) == (False, 1)
+
+
+@pytest.mark.parametrize(
+    ("message", "retried"),
+    [
+        ("Subscriber limit exceeded: Only 10 tables can be created, updated, or deleted simultaneously", True),
+        ("Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table", False),
+    ],
+)
+async def test_limits_are_retried_when_operations_run_at_once(
+    client: dynamoxy.Client, message: str, retried: bool
+) -> None:
+    testing.inject_fault(client, operation="TagResource", error="LimitExceededException", message=message)
+    table = client.model(Event).table
+    if retried:
+        await table.tag({"team": "a"})
+        assert await table.tags() == {"team": "a"}
+        return
+    with pytest.raises(dynamoxy.LimitExceededError) as caught:
+        await table.tag({"team": "a"})
+    assert (caught.value.retryable, caught.value.attempts) == (False, 1)
+
+
+async def test_throttling_errors_carry_their_reasons(client: dynamoxy.Client) -> None:
+    table = client.table_name("events")
+    testing.inject_fault(
+        client,
+        operation="GetItem",
+        table=table,
+        error="ThrottlingException",
+        throttling_reasons=["TableReadKeyRangeThroughputExceeded"],
+        times=3,
+    )
+    with (
+        testing.capture_events(client, "request.throttled") as events,
+        pytest.raises(dynamoxy.ThrottlingError) as caught,
+    ):
+        await client.model(Event).get("s", 1)
+    arn = f"arn:aws:dynamodb:us-east-1:000000000000:table/{table}"
+    reason = dynamoxy.ThrottlingReason("TableReadKeyRangeThroughputExceeded", arn)
+    assert caught.value.reasons == (reason,)
+    assert str(caught.value).endswith("(throttling reasons: TableReadKeyRangeThroughputExceeded)")
+    assert pickle.loads(pickle.dumps(caught.value)).reasons == (reason,)
+    assert [entry.fields["reasons"] for entry in events] == [f"TableReadKeyRangeThroughputExceeded {arn}"] * 3
+    # Without reasons from DynamoDB: an empty tuple, and no field.
+    testing.inject_fault(client, operation="GetItem", error="throttling", times=3)
+    with (
+        testing.capture_events(client, "request.throttled") as events,
+        pytest.raises(dynamoxy.ThrottlingError) as caught,
+    ):
+        await client.model(Event).get("s", 1)
+    assert caught.value.reasons == ()
+    assert all("reasons" not in entry.fields for entry in events)
 
 
 async def test_faults_target_tables_and_run_out(client: dynamoxy.Client) -> None:

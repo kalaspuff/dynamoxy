@@ -65,7 +65,8 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | `VersionConflictError` | concurrent modification | reload and retry, or 409 |
 | `ConditionalCheckFailedError` | your business condition failed | depends |
 | `TransactionCanceledError` | see `.cancellation_reasons` / `.errors` | depends |
-| `ThrottlingError`, `TransportError`, `InternalServerError` | still failing after retries | 503, retry later |
+| `ThrottlingError`, `TransportError`, `InternalServerError`, `ReplicatedWriteConflictError` | still failing after retries | 503, retry later |
+| `ClockSkewError` | the host's clock is more than 5 minutes off | 503; fix the clock (NTP) |
 
 All dynamoxy errors are classes of `dynamoxy.errors` (also exported by `dynamoxy`), the module
 tracebacks name, and derive from `DynamoxyError`. They say whether retrying may help
@@ -113,9 +114,22 @@ The core retries retryable failures with exponential backoff and full jitter:
   `RequestLimitExceeded`),
 - server errors (HTTP 5xx, `InternalServerError`, `ServiceUnavailable`),
 - `TransactionConflictException` and transactions canceled only by conflicts or throttling,
+- `ReplicatedWriteConflictException`: a write to a global table with multi-Region strong
+  consistency met a write of the same item in another Region (nothing was applied),
+- `LimitExceededException` when too many control-plane operations run at once (`Only 10 tables
+  can be created, updated, or deleted simultaneously`, the account's 500 concurrent operations),
+  with the backoff and budget cost of throttling,
+- clock skew: a signature DynamoDB refused because the host's clock is more than five minutes off
+  (`InvalidSignatureException: Signature expired: ...`, or a signature error whose response's
+  `Date` is minutes away from the local clock). The AWS SDK corrects its clock from that response,
+  so the attempt is retried once, at once; a second refusal raises `ClockSkewError`, which says
+  to synchronize the clock (NTP), rather than `AccessDeniedError`,
 - timeouts and connection failures (unless `RetryPolicy(retry_timeouts=False)`).
 
-Conditional failures, validation errors and access errors are never retried. Each retry emits
+Conditional failures, validation errors and access errors are never retried, nor are the
+`LimitExceededException`s that waiting a few seconds does not fix: a table creates or deletes one
+online index at a time, which takes minutes (`ensure_tables()` waits for each index before the
+next), and quotas (tables per account, tags, throughput decreases a day) need a change. Each retry emits
 `request.retry` (and `request.throttled`); a call that gives up emits `request.gave_up`, whose
 `reason` says why: `max_attempts`, `retry_budget` (see below) or `total_timeout` (see
 [Timeouts](#timeouts)).
@@ -149,6 +163,48 @@ for a batch job that should retry every call however the others fare.
 ```python
 dynamoxy.Client(retry=dynamoxy.RetryPolicy(budget=None, throttle_max_delay=60))  # a nightly import
 ```
+
+### Why DynamoDB throttled
+
+DynamoDB says why it throttled a request: `ThrottlingError.reasons` holds a
+`dynamoxy.ThrottlingReason` for each limit it hit, with `.reason` (`<Table|Index><Read|Write><Limit>`)
+and `.resource` (the ARN of the table or index). The limit tells what to change:
+
+| Limit in `.reason` | What hit it | Usually |
+| --- | --- | --- |
+| `KeyRangeThroughputExceeded` | one partition: a hot partition key | spread the writes over more key values (write sharding), cache hot reads |
+| `ProvisionedThroughputExceeded` | the table's or index's provisioned capacity | raise it, or use auto scaling or on-demand mode |
+| `AccountLimitExceeded` | the account's per-table quota in on-demand mode | ask AWS for a higher quota |
+| `MaxOnDemandThroughputExceeded` | the table's or index's configured on-demand maximum | raise `max_read_request_units`/`max_write_request_units` |
+
+An `Index...` reason names a global secondary index: its writes are throttled when the index
+cannot keep up, which throttles the table's writes too. The reasons are also in the
+`request.throttled` events of every throttled attempt (field `reasons`: `TableWriteKeyRangeThroughputExceeded
+arn:aws:dynamodb:...:table/users`, comma-separated), in the error's message and, with
+OpenTelemetry, in the span's `dynamoxy.throttling_reasons`. They name tables and limits, never
+keys or values.
+
+<!-- example: setup
+dynamoxy.testing.inject_fault(
+    client,
+    operation="GetItem",
+    error="ThrottlingException",
+    throttling_reasons=["TableReadKeyRangeThroughputExceeded"],
+    times=4,
+)
+hot_keys: list[dynamoxy.ThrottlingReason] = []
+-->
+
+```python
+try:
+    await users.get("u1")
+except dynamoxy.ThrottlingError as error:
+    hot_keys = [reason for reason in error.reasons if reason.reason.endswith("KeyRangeThroughputExceeded")]
+```
+
+<!-- example: setup
+assert hot_keys and hot_keys[0].reason == "TableReadKeyRangeThroughputExceeded"
+-->
 
 ## Timeouts
 

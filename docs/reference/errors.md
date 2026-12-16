@@ -34,9 +34,11 @@ DynamoxyError
 │   │   └── UniqueConstraintError
 │   ├── TransactionCanceledError            .cancellation_reasons, .errors
 │   ├── TransactionConflictError, TransactionInProgressError, IdempotentParameterMismatchError
-│   ├── ThrottlingError, ResourceNotFoundError, ResourceInUseError, LimitExceededError
+│   ├── ThrottlingError                     .reasons: tuple[ThrottlingReason, ...]
+│   ├── ReplicatedWriteConflictError
+│   ├── ResourceNotFoundError, ResourceInUseError, LimitExceededError
 │   ├── ItemCollectionSizeLimitExceededError, DuplicateItemError, BackupError
-│   └── AccessDeniedError, InternalServerError
+│   └── AccessDeniedError, ClockSkewError, InternalServerError
 ├── UnprocessedItemsError                   .unprocessed, .error
 ├── TransportError
 │   └── WriteOutcomeUnknownError            .item
@@ -78,16 +80,18 @@ DynamoxyError
 | `TransactionInProgressError` | yes | A transaction with the same idempotency token is still running |
 | `IdempotentParameterMismatchError` | no | An idempotency token was reused for a different transaction |
 | `DuplicateItemError` | no | A PartiQL `INSERT` targets an existing item |
+| `ReplicatedWriteConflictError` | yes | A write to a global table with multi-Region strong consistency (MRSC) met a write of the same item in another Region (`ReplicatedWriteConflictException`) on every attempt; nothing was applied, so writes that must not apply twice are retried too |
 
 ## Capacity and resources
 
 | Error | Retryable | Raised when |
 | --- | --- | --- |
-| `ThrottlingError` | yes | DynamoDB throttled the request (`ProvisionedThroughputExceededException`, `ThrottlingException`, `RequestLimitExceeded`) on every attempt |
+| `ThrottlingError` | yes | DynamoDB throttled the request (`ProvisionedThroughputExceededException`, `ThrottlingException`, `RequestLimitExceeded`) on every attempt; `.reasons` holds a `ThrottlingReason` for each limit DynamoDB names (empty when it names none), and the message ends with them |
+| `ThrottlingReason` | — | Not an exception: `.reason`, `<Table\|Index><Read\|Write><Limit>` with the limit `KeyRangeThroughputExceeded` (a hot partition key), `ProvisionedThroughputExceeded`, `AccountLimitExceeded` or `MaxOnDemandThroughputExceeded` (`"TableWriteKeyRangeThroughputExceeded"`), and `.resource`, the ARN of the table or index (`None` when DynamoDB leaves it out) |
 | `UnprocessedItemsError` | yes, unless `.error` is not | A managed batch still had unprocessed items after `batch_max_rounds` rounds, or a request of it failed (`.error`: a retryable error in every round, or one that is not retried, which stops the batch); `.unprocessed` lists the `(kind, item_or_key)` pairs that were not done |
 | `ResourceNotFoundError` | no | The table, index or backup does not exist. For item, query, batch, transaction and `DescribeTable`/`DeleteTable` calls the message names the table (its physical name, the model and logical name with the `table_prefix` that gave it), where it was looked for (region, endpoint or the in-memory store) and what to do (create it; for `DescribeTable`, `DeleteTable` and `DescribeTimeToLive`, check its name); `.table` is the physical name when the call names one table, and `.message` stays DynamoDB's. A managed batch (`batch_put()`, `batch_get()`, `batch_writer()`) of a missing table raises `UnprocessedItemsError` with such an error in `.error` |
 | `ResourceInUseError` | no | The table exists already or is being created, updated or deleted |
-| `LimitExceededError` | no | Too many tables or concurrent control-plane operations; wait for other table changes to finish |
+| `LimitExceededError` | when operations run at once | `LimitExceededException`. Too many control-plane operations at once (`Only 10 tables can be created, updated, or deleted simultaneously`, the account's 500): retried with throttling's backoff, raised when still refused. Not retried: one online index at a time per table (`Only 1 online index can be created or deleted simultaneously per table`: wait for the index to become active, as `ensure_tables()` does), and quotas (tables per account, 50 tags, throughput decreases a day) |
 | `ItemCollectionSizeLimitExceededError` | no | An item collection of a table with local indexes exceeds 10 GB |
 | `BackupError` | no | A backup or point-in-time recovery operation failed (backup missing, PITR disabled, restore target exists) |
 
@@ -95,7 +99,8 @@ DynamoxyError
 
 | Error | Retryable | Raised when |
 | --- | --- | --- |
-| `AccessDeniedError` | no | The credentials are not allowed to perform the request (IAM) |
+| `AccessDeniedError` | no | The credentials are not allowed to perform the request (IAM), or DynamoDB refused their signature for another reason than the clock |
+| `ClockSkewError` | yes | DynamoDB refused the request's signature because the host's clock differs from DynamoDB's by more than 5 minutes (`InvalidSignatureException: Signature expired: ...` or `Signature not yet current: ...`, or a signature error whose response's `Date` is minutes off the local clock). The AWS SDK corrects its clock from the response and the attempt is retried once, at once; this error is raised when that retry is refused too. Synchronize the host's clock (NTP) |
 | `CredentialsError` | no | AWS credentials are missing or could not be loaded |
 | `InternalServerError` | yes | DynamoDB failed internally (HTTP 5xx) on every attempt |
 | `TransportError` | yes | A network failure or a timeout (`timeout`, `connect_timeout`) on every attempt. A failure to connect says so in one line with the endpoint and the cause (`GetItem failed: cannot connect to http://localhost:8000: Connection refused (os error 111)`, `DNS lookup failed: ...`, a TLS failure), not the AWS SDK's chain of errors |

@@ -1232,8 +1232,12 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `logging` | every event to `dynamoxy.*` loggers | Levels per kind, disabled kinds, structured fields |
 | `event_buffer` | `10000` | Very bursty hooks |
 
-Retries cover throttling, server errors, transaction conflicts and timeouts, with exponential
-backoff and full jitter. Conditional and validation failures are never retried. A write whose
+Retries cover throttling, server errors, transaction conflicts, replicated write conflicts of
+global tables, too many control-plane operations at once (`LimitExceededException`, with
+throttling's backoff; not the one online index a table builds at a time) and timeouts, with
+exponential backoff and full jitter; a signature refused because the host's clock is off is
+retried once, at once (the AWS SDK corrects its clock from the response). Conditional and
+validation failures are never retried. A write whose
 attempt timed out, lost its connection or got a 5xx may have been applied: it is sent again
 only when it applies once even when sent twice (transactions, puts, deletes, `SET` updates).
 Table operations check the table instead: a `create_tables()`, `delete_table()`, index or TTL
@@ -1289,7 +1293,7 @@ DynamoxyError
 ├── ItemNotFoundError
 ├── ServiceError
 │   ├── ConditionalCheckFailedError (ItemAlreadyExistsError, VersionConflictError, UniqueConstraintError)
-│   ├── TransactionCanceledError, ThrottlingError, ResourceNotFoundError, ...
+│   ├── TransactionCanceledError, ThrottlingError (.reasons), ResourceNotFoundError, ClockSkewError, ...
 ├── UnprocessedItemsError
 ├── TransportError (WriteOutcomeUnknownError)
 └── ConfigurationError, CredentialsError, ShutdownError
@@ -1306,7 +1310,9 @@ DynamoxyError
 | `ConditionalCheckFailedError` | Your `condition=` failed (`.item` is the stored item) | Business rule violated |
 | `TransactionCanceledError` | A transaction was canceled; see `.cancellation_reasons`, `.errors` | Inspect reasons |
 | `TransactionConflictError` | Concurrent transactions on the same items (retried first) | Retry later |
-| `ThrottlingError` | Throughput exceeded after every retry | Back off; raise capacity |
+| `ThrottlingError` | Throughput exceeded after every retry; `.reasons` (`ThrottlingReason`: `.reason` such as `TableWriteKeyRangeThroughputExceeded`, `.resource` the table or index ARN) says which limit | Back off; a `KeyRange` reason is a hot partition key (spread the keys), others need more capacity |
+| `ReplicatedWriteConflictError` | A write to a multi-Region strongly consistent global table met a write of the same item in another Region, after every retry; nothing was applied | Retry later; route an item's writes to one Region |
+| `LimitExceededError` | Too many control-plane operations at once (after retries), one online index at a time per table, or a quota (tables, tags) | Wait for other table changes, or raise the quota |
 | `ResourceNotFoundError` | The table or index does not exist; the message names the table (with model, logical name and `table_prefix`) and where it looked, `.table` the physical name | Create it (`ensure_tables`), or fix `region`/`endpoint_url`/`table_prefix` |
 | `ResourceInUseError` | The table exists or is being changed | Wait or skip |
 | `UnprocessedItemsError` | A batch left items unprocessed after every round, or a request of it failed (`.error`) | Retry `.unprocessed` later; check `.error` when `.retryable` is false |
@@ -1314,6 +1320,7 @@ DynamoxyError
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
 | `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`) | Read the item, then decide; never repeat an increment blindly |
 | `CredentialsError`, `AccessDeniedError` | Missing credentials or IAM permissions | Fix configuration |
+| `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first) | Synchronize the clock (NTP) |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |
 
 ## 15. Observability
@@ -1354,7 +1361,8 @@ async def report(event: dynamoxy.Event) -> None:  # sync or async; failures neve
 client = dynamoxy.Client(logging=dynamoxy.LoggingConfig(levels={"operation.*": "debug"}, disabled=("client.*",)))
 ```
 
-Useful kinds: `request.retry`, `request.throttled`, `request.gave_up`, `request.slow`,
+Useful kinds: `request.retry`, `request.throttled` (field `reasons`: DynamoDB's throttling
+reasons and the table or index each names), `request.gave_up`, `request.slow`,
 `batch.unprocessed`, `batch.incomplete`, `operation.failed`, `hook.failed`, `events.dropped`.
 `request.outcome_unknown` comes before `request.outcome_settled` when a repository then finds the
 write applied: alert on the `WriteOutcomeUnknownError`s that reach your code instead.
@@ -1366,7 +1374,8 @@ application, every call becomes a `CLIENT` span (`PutItem users`) with the datab
 conventions (`db.system.name=aws.dynamodb`, `db.operation.name`, `db.collection.name`,
 `aws.dynamodb.*`), and metrics are recorded: `db.client.operation.duration`,
 `db.client.response.returned_rows`, `dynamoxy.consumed_capacity`, `dynamoxy.request.attempts`,
-`dynamoxy.request.throttles`. Configure with `dynamoxy.Telemetry(...)` (providers, and
+`dynamoxy.request.throttles`; a span of a call that failed with `ThrottlingError` has
+`dynamoxy.throttling_reasons`. Configure with `dynamoxy.Telemetry(...)` (providers, and
 `record_expressions=True` to add expressions, never values, to spans).
 
 ### On demand
@@ -1496,6 +1505,13 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   significant digits; lists and maps nested up to 32 levels; no empty sets.
 - **Consistency**: global secondary indexes are eventually consistent (no `consistent=True` reads);
   a write is visible in a GSI shortly after it succeeds.
+- **Global tables**: guarantees hold per Region. In multi-Region eventual consistency (MREC)
+  mode, transactions are atomic only in their Region and concurrent writes in two Regions are
+  last writer wins, so unique values and versions are checked per Region: route a key's writes
+  to one home Region. Multi-Region strong consistency (MRSC) has no transactions (so no `unique`
+  fields or `client.transaction()`), no TTL and no local indexes; its
+  `ReplicatedWriteConflictException` applied nothing and is retried (`ReplicatedWriteConflictError`
+  after the last attempt).
 - **Hot partitions**: spread writes over many partition key values; a single partition serves
   about 3000 reads and 1000 writes per second.
 - **Costs**: `consumed_capacity` and `dynamoxy.collect()` show what each request costs; unique
