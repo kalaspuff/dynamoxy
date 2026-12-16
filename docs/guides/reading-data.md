@@ -381,8 +381,12 @@ mine = await users.scan().segment(worker_index, 8).all() # one segment per worke
 
 Scans read the whole table (or index) and cost accordingly. Use them for maintenance jobs,
 exports and migrations, not request paths. Repository scans only return the model's items (entity
-filter in shared tables, guard items excluded). `segments(n)` reads every segment from its start:
-continue a scan with one segment's cursor, `.segment(index, total).after(cursor)`.
+filter in shared tables, guard items excluded). `segments(n)` splits the scan into `n` segments
+and reads 16 of them at once, each to its end before the next one starts, so `n` sets how the
+table is split and `concurrency=` how many Scan requests are in flight:
+`users.scan().segments(1000, concurrency=32)`. Choose both in code or configuration, never from a
+request. `segments(n)` reads every segment from its start: continue a scan with one segment's
+cursor, `.segment(index, total).after(cursor)`.
 
 ## Counting
 
