@@ -59,6 +59,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changed
 
+- **testing:** `testing.inject_fault()` checks its arguments before it stores anything: a
+  misspelt operation (`"PutItems"`) or error shortcut, a `times` below 1, a negative `after`, a
+  table name DynamoDB would refuse or one without the client's `table_prefix` raise `ValueError`
+  with what to write (a misspelt fault used to wait forever, and `times=-1` raised
+  `OverflowError`). It returns a `testing.Fault` handle (`triggered`, `remaining`, `pending`,
+  `cancel()`) instead of `None`; `times=None` lasts until the fault is cleared, `after=N` lets N
+  matching calls through first, and `table=` takes a model class. `testing.pending_faults()`,
+  `testing.clear_faults()`, `testing.clear()` and `testing.reset()` take a client or a store.
+  `MemoryStore.inject_fault()` raises `ValueError` rather than `ValidationError` for an invalid
+  combination of arguments ([testing](docs/guides/testing.md#simulating-failures), #190).
+
 - [**breaking**] `get_or_raise`, `exists` and `batch_get` are part of the model API: a field of
   that name raises `TypeError` at class creation; keep the stored name with
   `attribute_name="exists"` (`dynamoxy.AttributeName("exists")`) under another Python name.

@@ -9,13 +9,13 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use dynamoxy_core::backend::memory::{Fault, FaultKind, MemoryBackend};
+use dynamoxy_core::backend::memory::{Fault, FaultHandle, FaultKind, MemoryBackend};
 use dynamoxy_core::events::{Event, EventKind};
 use dynamoxy_core::metrics::LATENCY_BUCKETS_MS;
 use dynamoxy_core::types::*;
 use dynamoxy_core::{Call, Client, ClientConfig, Item};
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
@@ -446,10 +446,12 @@ impl PyMemoryStore {
         Self { backend: MemoryBackend::new(region, account_id) }
     }
 
-    /// Makes the next `times` matching calls fail, return unprocessed batch items, wait, or run
-    /// and lose their response, or fail before sending (a refused connection). An error can
-    /// carry `throttling_reasons`, which name the fault's table (its ARN) when it has one.
-    #[pyo3(signature = (*, operation = None, table = None, error_code = None, message = None, unprocessed = false, latency = None, lose_response = false, refuse_connection = false, times = 1, throttling_reasons = None))]
+    /// After letting `after` matching calls through, makes the next `times` ones (every one
+    /// with `None`) fail, return unprocessed batch items, wait, or run and lose their response,
+    /// or fail before sending (a refused connection). An error can carry `throttling_reasons`,
+    /// which name the fault's table (its ARN) when it has one. Returns the fault's handle;
+    /// mistakes in the arguments raise `ValueError` and store nothing.
+    #[pyo3(signature = (*, operation = None, table = None, error_code = None, message = None, unprocessed = false, latency = None, lose_response = false, refuse_connection = false, times = Some(1), after = 0, throttling_reasons = None))]
     #[allow(clippy::too_many_arguments)]
     fn inject_fault(
         &self,
@@ -461,12 +463,26 @@ impl PyMemoryStore {
         latency: Option<f64>,
         lose_response: bool,
         refuse_connection: bool,
-        times: u32,
+        times: Option<i64>,
+        after: i64,
         throttling_reasons: Option<Vec<String>>,
-    ) -> PyResult<()> {
+    ) -> PyResult<PyFault> {
         if throttling_reasons.is_some() && error_code.is_none() {
-            return Err(ValidationError::new_err("inject_fault takes throttling_reasons only with error_code=..."));
+            return Err(PyValueError::new_err("inject_fault takes throttling_reasons only with error_code=..."));
         }
+        let times = match times {
+            None => None,
+            Some(times) => Some(u32::try_from(times).ok().filter(|times| *times >= 1).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "inject_fault: times must be at least 1 (or None for every matching call until cleared), not {times}"
+                ))
+            })?),
+        };
+        let after = u32::try_from(after).map_err(|_| {
+            PyValueError::new_err(format!(
+                "inject_fault: after must be 0 or more matching calls to let through, not {after}"
+            ))
+        })?;
         let kind = match (error_code, unprocessed, latency, lose_response, refuse_connection) {
             (Some(code), false, None, false, false) => {
                 let message = message.unwrap_or_else(|| format!("injected {code}"));
@@ -480,14 +496,26 @@ impl PyMemoryStore {
             (None, false, None, true, false) => FaultKind::LoseResponse,
             (None, false, None, false, true) => FaultKind::RefuseConnection,
             _ => {
-                return Err(ValidationError::new_err(
+                return Err(PyValueError::new_err(
                     "inject_fault needs exactly one of error_code=..., unprocessed=True, latency=..., lose_response=True \
                      or refuse_connection=True",
                 ));
             }
         };
-        self.backend.inject_fault(Fault { operation, table, kind, times });
-        Ok(())
+        let handle = self
+            .backend
+            .inject_fault(Fault { operation, table, kind, times, after })
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(PyFault { backend: self.backend.clone(), handle })
+    }
+
+    /// The faults waiting for calls, in the order they match in.
+    fn pending_faults(&self) -> Vec<PyFault> {
+        self.backend
+            .pending_faults()
+            .into_iter()
+            .map(|handle| PyFault { backend: self.backend.clone(), handle })
+            .collect()
     }
 
     /// Removes every pending fault.
@@ -554,6 +582,117 @@ impl PyMemoryStore {
         let description =
             self.backend.create_table_active(input, ttl_attribute).map_err(|error| error_in(py, error))?;
         table_output(py, description)
+    }
+}
+
+/// An injected fault of a `MemoryStore`: what it does, how many calls it affected, and whether it
+/// is still waiting for calls.
+#[pyclass(name = "Fault", module = "dynamoxy._core", frozen)]
+pub struct PyFault {
+    backend: MemoryBackend,
+    handle: FaultHandle,
+}
+
+#[pymethods]
+impl PyFault {
+    /// The operation it applies to (`None`: every operation).
+    #[getter]
+    fn operation(&self) -> Option<String> {
+        self.handle.fault().operation.clone()
+    }
+
+    /// The physical table it applies to (`None`: every table).
+    #[getter]
+    fn table(&self) -> Option<String> {
+        self.handle.fault().table.clone()
+    }
+
+    /// What it does: `"error"`, `"unprocessed"`, `"latency"`, `"lose_response"` or
+    /// `"refuse_connection"`.
+    #[getter]
+    fn kind(&self) -> &'static str {
+        match self.handle.fault().kind {
+            FaultKind::Error { .. } | FaultKind::Throttled { .. } => "error",
+            FaultKind::Unprocessed => "unprocessed",
+            FaultKind::Latency(_) => "latency",
+            FaultKind::LoseResponse => "lose_response",
+            FaultKind::RefuseConnection => "refuse_connection",
+        }
+    }
+
+    /// The DynamoDB error code of an error fault.
+    #[getter]
+    fn error_code(&self) -> Option<String> {
+        match &self.handle.fault().kind {
+            FaultKind::Error { code, .. } | FaultKind::Throttled { code, .. } => Some(code.clone()),
+            _ => None,
+        }
+    }
+
+    /// How many matching calls it affects (`None`: every one until it is cancelled or cleared).
+    #[getter]
+    fn times(&self) -> Option<u32> {
+        self.handle.fault().times
+    }
+
+    /// How many matching calls it lets through before it affects one.
+    #[getter]
+    fn after(&self) -> u32 {
+        self.handle.fault().after
+    }
+
+    /// Calls it affected so far.
+    #[getter]
+    fn triggered(&self) -> u32 {
+        self.handle.triggered()
+    }
+
+    /// Matching calls it let through so far (at most `after`).
+    #[getter]
+    fn passed(&self) -> u32 {
+        self.handle.passed()
+    }
+
+    /// Calls it will still affect (`None`: every matching call until it is cancelled or
+    /// cleared); 0 once it is no longer pending.
+    #[getter]
+    fn remaining(&self) -> Option<u32> {
+        self.handle.remaining()
+    }
+
+    /// Whether it still waits for calls: not used up, cancelled or cleared.
+    #[getter]
+    fn pending(&self) -> bool {
+        self.handle.pending()
+    }
+
+    /// Removes the fault if it is pending. Returns whether it was.
+    fn cancel(&self) -> bool {
+        self.backend.cancel_fault(&self.handle)
+    }
+
+    fn __repr__(&self) -> String {
+        let fault = self.handle.fault();
+        let mut parts = vec![format!("kind={:?}", self.kind())];
+        if let Some(code) = self.error_code() {
+            parts.push(format!("error_code={code:?}"));
+        }
+        if let Some(operation) = &fault.operation {
+            parts.push(format!("operation={operation:?}"));
+        }
+        if let Some(table) = &fault.table {
+            parts.push(format!("table={table:?}"));
+        }
+        parts.push(match fault.times {
+            Some(times) => format!("times={times}"),
+            None => "times=None".into(),
+        });
+        if fault.after > 0 {
+            parts.push(format!("after={}", fault.after));
+        }
+        parts.push(format!("triggered={}", self.handle.triggered()));
+        parts.push(format!("pending={}", if self.handle.pending() { "True" } else { "False" }));
+        format!("Fault({})", parts.join(", "))
     }
 }
 

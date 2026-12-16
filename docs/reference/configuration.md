@@ -286,13 +286,19 @@ and TTL settings and never deletes anything.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `target` | required | An in-memory client or `MemoryStore` |
-| `operation` | `None` | DynamoDB operation (`"PutItem"`); every operation when omitted |
-| `table` | `None` | Physical table name; every table when omitted. A call matches when it uses the table, also among others (a batch or transaction of several tables, a PartiQL statement on it) |
+| `operation` | `None` | DynamoDB operation (`"PutItem"`, one `dynamoxy operations` lists); every operation when omitted |
+| `table` | `None` | Physical table name, or a model class (its table's name in `target`); every table when omitted. It need not exist yet. A call matches when it uses the table, also among others (a batch or transaction of several tables, a PartiQL statement on it) |
 | `error` | `None` | `"throttling"`, `"request_limit"`, `"internal"`, `"unavailable"`, `"conflict"`, `"replicated_write_conflict"`, `"access_denied"` or any DynamoDB error code (with `message`, a clock skew error is `error="InvalidSignatureException", message="Signature expired: ..."`) |
 | `message` | `None` | Error message |
 | `unprocessed` | `False` | Batch operations return requests unprocessed: those of `table` when it is given (the others are processed), else every request |
 | `latency` | `None` | Seconds to wait before the call runs |
 | `lose_response` | `False` | The call runs, then its response is lost (a `TransportError`, which the client retries), as when a connection drops after a write was applied |
 | `refuse_connection` | `False` | The call fails before its request is sent, as when the connection is refused (a `TransportError` that sent nothing: the client retries every write, and nothing is applied) |
-| `times` | `1` | Number of calls affected |
+| `times` | `1` | Number of calls affected, at least 1; `None`: every matching call until the fault is cancelled or cleared |
+| `after` | `0` | Matching calls to let through before the fault affects one |
 | `throttling_reasons` | `None` | With `error`: the `ThrottlingReasons` of the throttling error (`["TableWriteKeyRangeThroughputExceeded"]`), which `ThrottlingError.reasons`, `request.throttled` events and spans carry; each names the ARN of `table` when it is given |
+
+It returns the `testing.Fault`: `triggered` (calls affected), `remaining`, `pending` and
+`fault.cancel()`. Mistakes (a misspelt operation or error shortcut, `times` below 1, a table name
+DynamoDB refuses or one without the client's `table_prefix`) raise `ValueError` before anything is
+stored.
