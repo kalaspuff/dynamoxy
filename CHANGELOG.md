@@ -228,6 +228,17 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `cargo doc` of the core built with a broken link; CI builds the docs with `-D warnings` (#328).
 - Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
   they were clamped to another number.
+- Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
+  five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
+  client, closed or not): instruments are created once an SDK is set.
+- `client.close()` kept the client's pooled HTTP connections open until their idle timeout (or
+  until the client was garbage-collected): they close at once now. `metrics()` answers with the
+  counters as they were at the close.
+- Concurrent `update()` calls of one item that change a unique value, or a field a key template
+  reads (an increment of a leaderboard's score with a rank rendered from it), failed with a bare
+  `ConditionalCheckFailedError` for all but two writers, although the caller gave no condition:
+  such writes read the item and plan again up to ten times, with a short random delay, and say
+  that other writers kept changing the item when they give up. So do `delete()` calls.
 
 ### Performance
 

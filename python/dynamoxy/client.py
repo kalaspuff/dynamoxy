@@ -424,6 +424,7 @@ class Client:
         self._key_attribute_cache: dict[tuple[str, str | None], tuple[str, ...]] = {}
         self._models: dict[type, Repository[Any]] = {}
         self._pump_task: asyncio.Task[None] | None = None
+        self._closed_metrics: MetricsSnapshot | None = None
         self._entered = 0
         self._closed = False
         self._closing = False
@@ -537,6 +538,11 @@ class Client:
         if core is not None:
             self._dispatch_buffered(core)
             core.close()
+            # Drop the core client, so that its HTTP connections close now rather than when the
+            # pool's idle timeout ends them (calls in progress keep it until they finish).
+            # metrics() keeps answering with the counters as they were.
+            self._closed_metrics = MetricsSnapshot.from_core(core.metrics())
+            self._core_client = None
         self._models.clear()
         self.events.emit(EventKind.CLIENT_CLOSED, "client closed")
         await self.events.drain()
@@ -1211,9 +1217,12 @@ class Client:
     # ---- observability --------------------------------------------------------------------
 
     def metrics(self) -> MetricsSnapshot:
-        """Counters kept by the core since the client connected (or :meth:`reset_metrics`)."""
+        """Counters kept by the core since the client connected (or :meth:`reset_metrics`).
+
+        After :meth:`close`, the counters as they were when it closed.
+        """
         if self._core_client is None:
-            return MetricsSnapshot(operations={}, in_flight=0, latency_buckets_ms=())
+            return self._closed_metrics or MetricsSnapshot(operations={}, in_flight=0, latency_buckets_ms=())
         return MetricsSnapshot.from_core(self._core_client.metrics())
 
     def reset_metrics(self) -> None:
