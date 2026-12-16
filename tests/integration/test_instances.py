@@ -843,7 +843,7 @@ async def test_atomic_changes_send_documented_update_actions() -> None:
         await event.increment(F("total"))  # not a field: a number by its value
         await event.increment(Event.payload["n"], 2)
         await event.add(Event.payload["tags"], {"a"})
-        with pytest.raises(TypeError, match=r"Event\.payload\.note has no known type"):
+        with pytest.raises(TypeError, match=r"Event\.payload\.<key> has no known type"):
             await event.add(Event.payload["note"], "text")
         assert updates == [  # each write also stores its id (_wid)
             "SET _wid = :v1 ADD total :v0",

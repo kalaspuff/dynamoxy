@@ -184,6 +184,12 @@ async def test_messages_name_map_members_by_position_not_by_key(client: dynamoxy
         dynamoxy._core.value_to_wire({PERSON: Decimal("1e999")})
     assert_private(caught.value, PERSON)
     assert await table.scan().all() == []
+    # Paths into a map that update methods take: the member is <key>, not the key.
+    stored = await Scores.create(client, board="b", points={PERSON: 1})
+    with pytest.raises(dynamoxy.ValidationError, match=r"Scores\.points\.<key>: ") as caught:
+        await stored.increment(Scores.points[PERSON], "x")  # type: ignore[arg-type]
+    assert_private(caught.value, PERSON)
+    assert caught.value.errors[0].path == "points.<key>"
 
 
 async def test_pydantic_messages_leave_map_keys_out(client: dynamoxy.Client) -> None:

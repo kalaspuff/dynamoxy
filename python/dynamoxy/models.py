@@ -1200,13 +1200,20 @@ def _target(instance: Any, path: Path[Any], method: str) -> tuple[str, Codec[Any
         raise TypeError(problem)
     root, *rest = path.elements
     spec = schema_of(model).attributes.get(str(root))
+    from dynamoxy.codecs import DocumentCodec, OptionalCodec
+
     codec: Codec[Any] | None = spec.codec if spec is not None else None
-    for element in rest:
-        if codec is None:
-            break
-        codec = codec.element() if isinstance(element, int) else codec.member(element)
     where = spec.name if spec is not None else str(root)
-    where += "".join(f"[{element}]" if isinstance(element, int) else f".{element}" for element in rest)
+    for element in rest:
+        if isinstance(element, int):
+            where += f"[{element}]"
+        else:
+            # A document's field is named; a map's key is data (a user id, an email), left out
+            # of the message as values are.
+            inner = codec.inner if isinstance(codec, OptionalCodec) else codec
+            where += f".{element}" if isinstance(inner, DocumentCodec) else ".<key>"
+        if codec is not None:
+            codec = codec.element() if isinstance(element, int) else codec.member(element)
     return f"{model.__name__}.{where}", codec
 
 

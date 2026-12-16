@@ -116,7 +116,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   got str`, `value.<key 0>: not a number`; `scores.<key>` for pydantic's own checks) where they
   named the map key, which is often a user id or an email address and ended up in logs, traces
   and API error bodies; attribute names of items and field names of documents are still shown,
-  and `FieldError.value` keeps the map (#303).
+  and `FieldError.value` keeps the map. Paths into maps that update methods take (`item.increment(Scores.points["ada@example.com"], ...)`) say `points.<key>` (#303).
 - A value DynamoDB cannot store (a NaN, a number out of range) in an operation of a transaction,
   a batch read or a PartiQL statement raised `TypeError` ("failed to extract field
   TransactWriteArg.item"), with the `ValidationError` only as its cause, where the same value in a
