@@ -75,6 +75,22 @@ tokio::task_local! {
     /// waits for a connection slot and a managed batch's rounds all end by it, as by
     /// `total_timeout`, whichever comes first.
     static CALL_DEADLINE: Instant;
+
+    /// Set for a call made while the client was open ([`admitted`]): `close()` refuses only the
+    /// calls made after it, also when the runtime starts a call's task after the close.
+    static ADMITTED: ();
+}
+
+/// Runs `call` (a call of a [`Client`] made while it was open) as admitted: a `close()` before
+/// the runtime starts it does not refuse it, as it does not refuse calls in progress. The
+/// requests of a managed batch it makes are admitted too.
+pub async fn admitted<F: Future>(call: F) -> F::Output {
+    ADMITTED.scope((), call).await
+}
+
+/// Whether the call this task runs was admitted ([`admitted`]).
+fn is_admitted() -> bool {
+    ADMITTED.try_with(|()| ()).is_ok()
 }
 
 /// Runs `call` (calls of a [`Client`]) with a deadline of its own: the calls end by `deadline`
@@ -960,7 +976,7 @@ impl Client {
         let mut skew_retried = false;
         let result = loop {
             // Calls in progress finish their retries after `close()`; new calls are refused.
-            if attempts == 0 && !safety.lookup && self.is_closed() {
+            if attempts == 0 && !safety.lookup && self.is_closed() && !is_admitted() {
                 break Err(Error::Shutdown);
             }
             // The time left before the deadline caps the attempt's timeout. None is left before
@@ -2079,7 +2095,12 @@ impl Client {
                 && tasks.len() < concurrency
                 && let Some(chunk) = pending.next()
             {
-                tasks.spawn(BATCH_DEADLINE.scope(deadline, send(self.clone(), chunk)));
+                let request = BATCH_DEADLINE.scope(deadline, send(self.clone(), chunk));
+                if is_admitted() {
+                    tasks.spawn(ADMITTED.scope((), request));
+                } else {
+                    tasks.spawn(request);
+                }
             }
             let Some(joined) = tasks.join_next().await else { break };
             match joined {
