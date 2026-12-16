@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from dynamoxy.errors import ValidationError
 from dynamoxy.expressions import F, or_
-from dynamoxy.query import ItemCheck, Query, Scan
+from dynamoxy.query import CollectionQuery, CollectionScan, ItemCheck
 from dynamoxy.repository import (
     guard_partition,
     index_key_attributes,
@@ -166,7 +166,7 @@ class Collection[M]:
             return {"auto_filter": or_(*parts), "checks": (check,)}
         return {"checks": (check,)}
 
-    def query(self, *, index: str | None = None, consistent: bool = False, **key_values: Any) -> Query[M]:
+    def query(self, *, index: str | None = None, consistent: bool = False, **key_values: Any) -> CollectionQuery[M]:
         """Every item of the collection's models in one partition.
 
         Give the partition key (``pk=...``) or the fields of a model's key template.
@@ -194,7 +194,7 @@ class Collection[M]:
             leftover = set(remaining) - used
             if leftover:
                 raise ValueError(f"collection query: unexpected arguments {', '.join(sorted(leftover))}")
-            return Query(
+            return CollectionQuery(
                 self.client,
                 self.table_name,
                 decode=self._decode,
@@ -212,13 +212,13 @@ class Collection[M]:
             raise refused  # invalid input, as the models' own queries raise it, whatever their order
         raise ValueError(f"collection query: cannot build the partition key from {sorted(key_values)}: {last_error}")
 
-    def scan(self, *, index: str | None = None, consistent: bool = False) -> Scan[M]:
+    def scan(self, *, index: str | None = None, consistent: bool = False) -> CollectionScan[M]:
         """Every item of the collection's models in the table.
 
         ``consistent=True`` reads with strong consistency (not on global secondary indexes).
         """
         schema, spec = self._index_spec(index)
-        return Scan(
+        return CollectionScan(
             self.client,
             self.table_name,
             decode=self._decode,

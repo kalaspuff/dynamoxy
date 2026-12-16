@@ -57,7 +57,10 @@ infer, but in their default modes, and nothing checked the API as a whole:
   and `tx.check()` take only their model's: `await user.update(Order.total.set(1))` and
   `User.scan().filter(Order.total > 1)` are refused by all four checkers. Untyped paths
   (`F("x")`) and pydantic models' (`attr(Wallet.balance)`, typed from the value's type, which
-  holds no model) keep the default and are taken anywhere. A transaction's `update()` of a key
+  holds no model) keep the default and are taken anywhere. Conditions of two unrelated models
+  combine (`&`, `|`, `and_()`, `or_()`) to a `Condition[Never]`, of no model, which only reads of
+  several models take: a collection's `query()` and `scan()` return `CollectionQuery` and
+  `CollectionScan`, whose `filter()` and `where()` take any model's conditions. A transaction's `update()` of a key
   without `model=` takes the key as `Model.key()` returns it (a mapping), a tuple or a plain value,
   so that an instance of another model never falls to that overload. The default is
   `typing_extensions.TypeVar(default=Any)` for type checkers (PEP 696 is Python 3.13 syntax; the
@@ -66,7 +69,8 @@ infer, but in their default modes, and nothing checked the API as a whole:
   `Any` at runtime (`Attr[int]` in a model's annotations). Two gaps remain: mypy reads a subclass's
   field as its base's where the context asks for it (`user.increment(Admin.level)`, since
   `type[Admin]` fits `owner: type[M]` with `M = User`), and pyrefly combines conditions of two
-  models with `&` or `and_()` as `Condition[Order | User]`; the suite records both.
+  models with `&` or `and_()` as `Condition[Order | User]`, which a read of `User` takes; the
+  suite records both.
 * Decorators return what they decorate (`client.hook()`, `client.on()`), model classes are
   `type[Any]`, and keyword options that are passed on are a `TypedDict` (`testing.ClientOptions`).
 * Where a checker misses a mistake the others refuse, the suite marks the line with

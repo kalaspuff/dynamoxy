@@ -199,8 +199,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   model's writes, filters, `where()` and transaction steps refuse another model's: `await
   user.update(Order.total.set(1))`, `condition=Order.total > 1` and `tx.update(order,
   User.visits.set(1))` type-checked and only failed at runtime. A base class's attributes and
-  untyped `F()` paths are taken; annotate conditions passed around `dynamoxy.Condition[User]` (a
-  bare `dynamoxy.Condition` stays any model's). Nothing changes at runtime ([ADR
+  untyped `F()` paths are taken, and a collection's reads (`CollectionQuery`, `CollectionScan`)
+  take any of its models' conditions; annotate conditions passed around `dynamoxy.Condition[User]`
+  (a bare `dynamoxy.Condition` stays any model's). Nothing changes at runtime ([ADR
   0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 - [**breaking**] **typing:** a `default_factory=` of `field()` or `ttl()` that takes the other
   fields' values gets them typed `dict[str, object]` (mypy, pyrefly and ty left the lambda's

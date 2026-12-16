@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from dynamoxy.codecs import Codec, DateTimeFormat
+    from dynamoxy.expressions import Condition
     from dynamoxy.schema import FieldSpec, KeyTemplate
 
 __all__ = [
@@ -148,7 +149,8 @@ class FieldPath(Path[_T, _O]):
         hidden = () if is_field_step(codec, key, encoder) else (1,)
         return Path(*self._elements, key, encoder=encoder, hidden=hidden)
 
-    def contains(self, value: Any) -> Any:
+    @override
+    def contains(self, value: Any) -> Condition[_O]:
         """``contains(path, value)``: substring, set member or list element.
 
         A member or element is validated and encoded as the field stores its elements

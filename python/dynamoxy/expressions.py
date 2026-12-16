@@ -23,7 +23,7 @@ need escaping. :class:`ExpressionBuilder` compiles everything for one request.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, overload, override
+from typing import TYPE_CHECKING, Any, Generic, Literal, Never, Protocol, TypeVar, overload, override
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -225,7 +225,7 @@ class Value(Operand):
         return f"Value({self.value!r})"
 
 
-class Size(Operand):
+class Size(Operand, Generic[_O]):  # noqa: UP046 - _O has a default (see there)
     """``size(path)``."""
 
     __slots__ = ("path",)
@@ -239,29 +239,29 @@ class Size(Operand):
     def _compare(self, operator: str, other: Any) -> Condition:
         return Compare(self, operator, _operand(other, None))
 
-    def __eq__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
+    def __eq__(self, other: object) -> Condition[_O]:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         return self._compare("=", other)
 
-    def __ne__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
+    def __ne__(self, other: object) -> Condition[_O]:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         return self._compare("<>", other)
 
-    def __lt__(self, other: int) -> Condition:
+    def __lt__(self, other: int) -> Condition[_O]:
         return self._compare("<", other)
 
-    def __le__(self, other: int) -> Condition:
+    def __le__(self, other: int) -> Condition[_O]:
         return self._compare("<=", other)
 
-    def __gt__(self, other: int) -> Condition:
+    def __gt__(self, other: int) -> Condition[_O]:
         return self._compare(">", other)
 
-    def __ge__(self, other: int) -> Condition:
+    def __ge__(self, other: int) -> Condition[_O]:
         return self._compare(">=", other)
 
     @override
     def __hash__(self) -> int:
         return object.__hash__(self)
 
-    def between(self, low: int, high: int) -> Condition:
+    def between(self, low: int, high: int) -> Condition[_O]:
         """``size(path) BETWEEN low AND high``."""
         return Between(self, Value(low), Value(high))
 
@@ -530,7 +530,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
         """``begins_with(path, prefix)`` (strings and binaries)."""
         return Function("begins_with", self, Value(prefix))
 
-    def contains(self, value: Any) -> Condition:
+    def contains(self, value: Any) -> Condition[_O]:
         """``contains(path, value)``: substring, set member or list element."""
         encoder = self._encoder.element() if self._encoder is not None else None
         operand = value if isinstance(value, Operand) else Value(encoder.encode(value) if encoder else value)
@@ -548,7 +548,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
         """``attribute_type(path, type)`` with a DynamoDB type descriptor."""
         return Function("attribute_type", self, Value(type_name))
 
-    def size(self) -> Size:
+    def size(self) -> Size[_O]:
         """``size(path)``, comparable with numbers (``User.tags.size() > 3``)."""
         return Size(self)
 
@@ -668,18 +668,30 @@ class Condition(Generic[_O]):  # noqa: UP046 - _O has a default (see there)
         raise NotImplementedError
 
     # Conditions of one model combine (with those of its subclasses and of untyped paths): the
-    # result belongs to the most specific of them. ``self``'s own type parameter is not used in the
+    # result belongs to the most specific of them. Conditions of two unrelated models combine to a
+    # ``Condition[Never]``, of no model, which only reads of several (collections) take: that
+    # overload is the reflected operator's, which checkers try once ``&``/``|`` of the left operand
+    # fails (pyright and mypy bind the left operand's model first, and would give a base model's
+    # condition ``&`` a subclass's ``Never`` too). ``self``'s own type parameter is not used in the
     # other operand, which its variance forbids.
     def __and__[X](self: Condition[X], other: Condition[X]) -> Condition[X]:
         return And((self, _as_condition(other)))
 
-    def __rand__[X](self: Condition[X], other: Condition[X]) -> Condition[X]:
+    @overload
+    def __rand__[X](self: Condition[X], other: Condition[X]) -> Condition[X]: ...
+    @overload
+    def __rand__(self, other: Condition[Any]) -> Condition[Never]: ...
+    def __rand__(self, other: Condition[Any]) -> Condition[Any]:
         return And((_as_condition(other), self))
 
     def __or__[X](self: Condition[X], other: Condition[X]) -> Condition[X]:
         return Or((self, _as_condition(other)))
 
-    def __ror__[X](self: Condition[X], other: Condition[X]) -> Condition[X]:
+    @overload
+    def __ror__[X](self: Condition[X], other: Condition[X]) -> Condition[X]: ...
+    @overload
+    def __ror__(self, other: Condition[Any]) -> Condition[Never]: ...
+    def __ror__(self, other: Condition[Any]) -> Condition[Any]:
         return Or((_as_condition(other), self))
 
     def __invert__(self) -> Condition[_O]:
@@ -865,7 +877,11 @@ def condition(
     return RawCondition(text, names or {}, values or {})
 
 
-def and_[X](*conditions: Condition[X]) -> Condition[X]:
+@overload
+def and_[X](*conditions: Condition[X]) -> Condition[X]: ...
+@overload
+def and_(*conditions: Condition[Any]) -> Condition[Never]: ...
+def and_(*conditions: Condition[Any]) -> Condition[Any]:
     """All conditions hold.
 
     Raises:
@@ -877,7 +893,11 @@ def and_[X](*conditions: Condition[X]) -> Condition[X]:
     return parts[0] if len(parts) == 1 else And(parts)
 
 
-def or_[X](*conditions: Condition[X]) -> Condition[X]:
+@overload
+def or_[X](*conditions: Condition[X]) -> Condition[X]: ...
+@overload
+def or_(*conditions: Condition[Any]) -> Condition[Never]: ...
+def or_(*conditions: Condition[Any]) -> Condition[Any]:
     """Some condition holds.
 
     Raises:
