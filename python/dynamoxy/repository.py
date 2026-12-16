@@ -288,6 +288,10 @@ class _WritePlan:
         self.guarded = guarded
         # An update's result evaluated on the item its plan read (when reading it back fails).
         self.evaluated: Callable[[], dict[str, Any]] | None = None
+        # An update of an instance: the call (actions, condition, upsert) and the version it stores
+        # (encoded; None: the model has none), by which its next update() settles it (ADR 0044).
+        self.call: tuple[tuple[UpdateAction, ...], Condition | None, bool] | None = None
+        self.new_version: Any = None
 
     def outdated(self, item: dict[str, Any] | None) -> bool:
         """Whether a failed condition of the item, which returned ``item``, means the plan is outdated.
@@ -1500,6 +1504,104 @@ class Repository[M]:
             state.pending = [*pending, *rewrites][-_PENDING_WRITES:]
             raise
 
+    def _emit_settled(self, mode: str) -> None:
+        model = self.model_class.__name__
+        self.client.events.emit(
+            EventKind.REQUEST_OUTCOME_SETTLED,
+            f"{mode}() of {model}: its earlier attempt, cancelled or failed after it was sent, was applied",
+            {"operation": mode, "table": self.table_name, "model": model},
+        )
+
+    @staticmethod
+    def _keep_pending(
+        state: ModelState | None,
+        pending: list[_WritePlan],
+        write: _WritePlan,
+        error: BaseException,
+        *,
+        kept: bool = False,
+    ) -> None:
+        """Keeps ``write`` on its instance when its outcome is unknown (ADR 0044).
+
+        An answer (a refused condition, a throttled request) says it was not applied. Writes that
+        were not applied never settle anything; the last few are kept, since a retry may fail
+        before it is sent after the first attempt was applied. ``kept``: also without a write id
+        (a delete, settled by the item being gone).
+        """
+        unknown = isinstance(error, WriteOutcomeUnknownError) or not isinstance(error, DynamoxyError)
+        if state is not None and unknown and (kept or write.write_id is not None):
+            state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
+
+    def _own_update(self, pending: list[_WritePlan], item: Any) -> _WritePlan | None:
+        """The earlier update of ``pending`` that left ``item`` stored (its write id and version), if any."""
+        if not isinstance(item, dict):
+            return None
+        version = self.schema.version_field
+        for write in reversed(pending):
+            if write.mode != "update" or write.write_id is None or item.get(WRITE_ID_ATTRIBUTE) != write.write_id:
+                continue
+            if version is None or stored_identity(item.get(version.attribute)) == stored_identity(write.new_version):
+                return write
+        return None
+
+    async def _settle_update(
+        self,
+        instance: M,
+        actions: Sequence[UpdateAction],
+        condition: Condition | None,
+        upsert: bool,
+        state: ModelState,
+        pending: list[_WritePlan],
+        earlier: _WritePlan,
+        item: dict[str, Any],
+    ) -> M:
+        """Ends ``earlier`` (an update applied, its answer lost) as if its answer had come.
+
+        The same update (actions, condition, upsert) returns the instance as the item it left,
+        with that update's ``after_update`` hooks: it is not applied twice. Another update is
+        applied on that item, as a new one; until it answers, the instance stays as it was.
+        """
+        self._emit_settled("update")
+        state.pending = None
+        adapter = self.schema.adapter
+        kept = {name: adapter.get(instance, name) for name in self.schema.fields}
+        stored, repository = state.stored, state.repository
+        self._assign_written(instance, item, "update")
+        if earlier.call is not None and self._same_update(earlier.call, (tuple(actions), condition, upsert)):
+            if earlier.after is not None:
+                await earlier.after()
+            return instance
+        try:
+            return await self.update(instance, *actions, condition=condition, upsert=upsert)
+        except BaseException:
+            for name, value in kept.items():
+                adapter.set(instance, name, value)
+            state.stored, state.repository = stored, repository
+            state.pending = [*pending, *(state.pending or ())][-_PENDING_WRITES:]
+            raise
+
+    @staticmethod
+    def _same_update(
+        first: tuple[tuple[UpdateAction, ...], Condition | None, bool],
+        second: tuple[tuple[UpdateAction, ...], Condition | None, bool],
+    ) -> bool:
+        """Whether two update() calls are the same: their actions and condition render alike."""
+
+        def rendered(call: tuple[tuple[UpdateAction, ...], Condition | None, bool]) -> Any:
+            actions, condition, upsert = call
+            builder = ExpressionBuilder()
+            expression = builder.update(list(actions))
+            condition_expression = builder.condition(as_condition(condition)) if condition is not None else None
+            return (
+                expression,
+                condition_expression,
+                dict(builder.names),
+                stored_identity(dict(builder.values)),
+                upsert,
+            )
+
+        return rendered(first) == rendered(second)
+
     def _same_values(self, stored: dict[str, Any], item: dict[str, Any], changed: Mapping[str, Any]) -> bool:
         """Whether two items of the instance hold the same values, but for those dynamoxy sets on a write."""
         managed = {WRITE_ID_ATTRIBUTE}
@@ -1656,10 +1758,12 @@ class Repository[M]:
         now = self.client._utcnow() if schema._timestamps else None
         # Automatic fields the update changes: their new value, or MISSING when DynamoDB computes it.
         automatic: dict[str, Any] = {}
+        stored_version: Any = None
         if schema.version_field is not None:
             version = new_version(version_seed)
             field = schema.version_field
-            actions_list.append(UpdateAction("SET", schema._path(field.attribute), Value(field.codec.encode(version))))
+            stored_version = field.codec.encode(version)
+            actions_list.append(UpdateAction("SET", schema._path(field.attribute), Value(stored_version)))
             automatic[field.name] = version
             if instance is not None:
                 expected = schema.adapter.get(instance, schema.version_field.name)
@@ -1785,6 +1889,12 @@ class Repository[M]:
         user_condition = as_condition(condition)
         if user_condition is not None:
             parts.append(user_condition)
+        if standalone and state is not None and state.pending and schema.version_field is None:
+            # Without a version, the condition that fails when an earlier update of the instance
+            # (cut after it was sent) was applied and nothing wrote the item since (ADR 0044).
+            earlier_ids = [w.write_id for w in state.pending if w.mode == "update" and w.write_id is not None]
+            if earlier_ids:
+                parts.append(~F(WRITE_ID_ATTRIBUTE).is_in(earlier_ids))
         # Guards of the values the instance was loaded with, and no version or caller's condition.
         stale = bool(unique_touched) and loaded is not None and expected is None and user_condition is None
         write_id = new_write_id(write_seed) if (standalone or write_seed is not None) and schema.write_ids else None
@@ -1859,6 +1969,9 @@ class Repository[M]:
             guarded=guarded,
         )
         write.evaluated = evaluated
+        if instance is not None:
+            write.call = (tuple(actions), condition, upsert)
+            write.new_version = stored_version
         return write
 
     def _after_removal(self, spec: FieldSpec) -> Any:
@@ -2123,18 +2236,35 @@ class Repository[M]:
             ValueError: ``upsert=True`` with an instance that holds only the fields a projection read
                 (``project(..., as_model=True)``), whose creation would store made-up values.
         """
+        own = target if isinstance(target, self.model_class) else None
+        instance_state = self.schema.state(own) if own is not None else None
+        pending = list(instance_state.pending or ()) if instance_state is not None else []
         write = await self._plan_update(target, actions, condition, upsert, standalone=True)
         # Another writer changed the unique values since the instance was loaded, created the item
         # since the upsert read it, or changed fields derived attributes are rendered from: the
         # update is planned again from the item as stored now. Not upserts of stale instances,
         # whose error says to refresh the instance: planned again after another writer deleted the
         # item, one would create it without the unique values that the instance had and the
-        # actions do not set.
-        write, attributes = await self._execute_replanning(
-            write,
-            lambda: self._plan_update(target, actions, condition, upsert, standalone=True, fresh=True),
-            refuse=lambda write: upsert and write.stale,
-        )
+        # actions do not set. Nor an update that finds its instance's own earlier update stored.
+        try:
+            write, attributes = await self._execute_replanning(
+                write,
+                lambda: self._plan_update(target, actions, condition, upsert, standalone=True, fresh=True),
+                refuse=lambda write: upsert and write.stale,
+                settled=lambda item: self._own_update(pending, item) is not None,
+            )
+        except (ConditionalCheckFailedError, TransactionCanceledError) as error:
+            item = getattr(error, "item", None)
+            earlier = self._own_update(pending, item)
+            if earlier is None or own is None or instance_state is None:
+                raise
+            assert item is not None
+            return await self._settle_update(own, actions, condition, upsert, instance_state, pending, earlier, item)
+        except BaseException as error:
+            self._keep_pending(instance_state, pending, write, error)
+            raise
+        if instance_state is not None:
+            instance_state.pending = None
         if attributes is None:  # executed as a transaction (unique attributes), which was applied
             instance_target = isinstance(target, self.model_class)
             if instance_target and write.expected is not None:
@@ -2263,12 +2393,34 @@ class Repository[M]:
             ConditionalCheckFailedError: ``condition`` did not hold.
             ValueError: The instance was loaded and its key changed since.
         """
+        instance_state = self.schema.state(target) if isinstance(target, self.model_class) else None
+        pending = list(instance_state.pending or ()) if instance_state is not None else []
+        earlier = next((w for w in reversed(pending) if w.mode == "delete"), None)
         write = await self._plan_delete(target, condition, standalone=True)
         # Another writer changed or deleted the item since the instance was loaded (or stored one
         # since the read found none): the delete is planned again from the item as stored now.
-        write, deleted = await self._execute_replanning(
-            write, lambda: self._plan_delete(target, condition, fresh=True, standalone=True)
-        )
+        # Not when the item is gone and an earlier delete of the instance was cut: that settles it.
+        try:
+            write, deleted = await self._execute_replanning(
+                write,
+                lambda: self._plan_delete(target, condition, fresh=True, standalone=True),
+                settled=lambda item: item is None and earlier is not None,
+            )
+        except (ConditionalCheckFailedError, TransactionCanceledError) as error:
+            if getattr(error, "item", None) is not None or earlier is None or instance_state is None:
+                raise
+            # The instance's earlier delete, cut after it was sent, was applied (ADR 0044): the
+            # item is gone, which is what this delete is for.
+            stored = instance_state.stored
+            instance_state.pending = None
+            self._emit_settled("delete")
+            await earlier.finalize(None)
+            return self._load_written(stored, "delete") if stored is not None else None
+        except BaseException as error:
+            self._keep_pending(instance_state, pending, write, error, kept=True)
+            raise
+        if instance_state is not None:
+            instance_state.pending = None
         if deleted is None and len(write.plan.operations) > 1:  # transactions return no item
             deleted = write.old
         return self._load_written(deleted, "delete") if deleted is not None else None
@@ -2278,6 +2430,7 @@ class Repository[M]:
         write: _WritePlan,
         replan: Callable[[], Awaitable[_WritePlan]],
         refuse: Callable[[_WritePlan], bool] | None = None,
+        settled: Callable[[dict[str, Any] | None], bool] | None = None,
     ) -> tuple[_WritePlan, dict[str, Any] | None]:
         """Executes ``write``, planned again from the item as stored now while it is outdated.
 
@@ -2295,6 +2448,7 @@ class Repository[M]:
                     type(error) is not ConditionalCheckFailedError
                     or not write.outdated(error.item)
                     or (refuse is not None and refuse(write))
+                    or (settled is not None and settled(error.item))
                     or replans >= _REPLANS
                 ):
                     raise

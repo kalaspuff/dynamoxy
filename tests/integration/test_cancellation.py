@@ -400,3 +400,91 @@ async def test_a_settled_create_of_values_changed_since_writes_them(client: dyna
     stored = await players.get("p1", consistent=True)
     assert stored is not None
     assert (stored.name, stored.version) == ("Bo", player.version)
+
+
+class Tally(Model, table="cancellation-tallies"):
+    """No version: an update's retry is told by the write id alone."""
+
+    tally_id: Attr[str] = partition_key()
+    hits: Attr[int] = field(default=0)
+
+
+async def test_an_update_cut_after_it_was_sent_is_settled_by_the_same_update(client: dynamoxy.Client) -> None:
+    # ADR 0044: run again, the same update() finds its earlier attempt applied, and does not
+    # apply its relative actions twice; another update applies on top of it.
+    await client.create_tables(Player, Tally)
+    players, tallies = client.model(Player), client.model(Tally)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    tally = await tallies.create(Tally(tally_id="t1"))
+    settled: list[dynamoxy.Event] = []
+    client.on("request.outcome_settled", settled.append)
+
+    async def cut_then_again[M: Model](
+        repository: dynamoxy.Repository[M], instance: M, action: dynamoxy.UpdateAction
+    ) -> None:
+        remove = client.use(cancel_at("UpdateItem", after=True))
+        with pytest.raises(asyncio.CancelledError):
+            await repository.update(instance, action)
+        remove()
+        await repository.update(instance, action)  # the same update: applied once
+
+    await cut_then_again(players, player, Player.score.add(1))
+    await cut_then_again(tallies, tally, Tally.hits.add(1))
+    assert len(settled) == 2
+    assert (player.score, tally.hits) == (1, 1)
+    stored_player, stored_tally = await players.get("p1", consistent=True), await tallies.get("t1", consistent=True)
+    assert stored_player is not None
+    assert stored_tally is not None
+    assert (stored_player.score, stored_player.version, stored_tally.hits) == (1, player.version, 1)
+    remove = client.use(cancel_at("UpdateItem", after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await players.update(player, Player.score.add(1))
+    remove()
+    await players.update(player, Player.score.add(5))  # another update: on top of the applied one
+    assert player.score == 7
+    stored_player = await players.get("p1", consistent=True)
+    assert stored_player is not None
+    assert (stored_player.score, stored_player.version) == (7, player.version)
+
+
+async def test_a_settling_update_whose_own_update_is_cut_leaves_the_instance_as_it_was(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(Player)
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    remove = client.use(cancel_at("UpdateItem", after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await players.update(player, Player.score.add(1))
+    remove()
+    before = player.to_dict()
+    remove = client.use(cancel_at("UpdateItem", nth=2, after=True))  # the second is the new update
+    with pytest.raises(asyncio.CancelledError):
+        await players.update(player, Player.score.add(5))
+    remove()
+    assert player.to_dict() == before, "the instance is as it was before the update()"
+    await players.update(player, Player.score.add(5))  # the same update, applied: settled
+    stored = await players.get("p1", consistent=True)
+    assert stored is not None
+    assert (stored.score, player.score, stored.version) == (6, 6, player.version)
+
+
+async def test_a_delete_cut_after_it_was_sent_is_settled_by_the_next_delete(client: dynamoxy.Client) -> None:
+    # ADR 0044: the item is gone, which is what the delete is for: it returns as deleted.
+    await client.create_tables(Player, User)
+    players, users = client.model(Player), client.model(User)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    user = await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
+    deleted: list[str] = []
+    client.hooks.add("after_delete", lambda instance, context: deleted.append(type(instance).__name__))
+    for repository, instance, operation in ((players, player, "DeleteItem"), (users, user, "TransactWriteItems")):
+        remove = client.use(cancel_at(operation, after=True))
+        with pytest.raises(asyncio.CancelledError):
+            await repository.delete(instance)
+        remove()
+        again = await repository.delete(instance)
+        assert again is not None
+        assert not instance.is_loaded
+    assert deleted == ["Player", "User"]
+    assert await players.get("p1", consistent=True) is None
+    assert await users.get("u1", consistent=True) is None
