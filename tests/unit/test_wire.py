@@ -282,11 +282,11 @@ class Text(str):
 
 
 def test_errors_name_where_the_value_is() -> None:
-    with pytest.raises(dynamoxy.ValidationError, match=r"^a\.b\[1\]: cannot store a value of type object"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"^a\.<key 0>\[1\]: cannot store a value of type object"):
         dynamoxy.to_wire({"a": {"b": [1, object()]}})
-    with pytest.raises(dynamoxy.ValidationError, match=r"^a\.b\[1\]: not a number"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"^a\.<key 0>\[1\]: not a number"):
         dynamoxy.from_wire({"a": {"M": {"b": {"L": [{"N": "1"}, {"N": "x"}]}}}})
-    with pytest.raises(dynamoxy.ValidationError, match=r"^a\.b: \"S\" must be text, got int"):
+    with pytest.raises(dynamoxy.ValidationError, match=r"^a\.<key 0>: \"S\" must be text, got int"):
         dynamoxy.from_wire({"a": {"M": {"b": {"S": 1}}}})
     with pytest.raises(dynamoxy.ValidationError, match=r"^item must be a mapping of typed values"):
         dynamoxy.from_wire([])  # type: ignore[arg-type]

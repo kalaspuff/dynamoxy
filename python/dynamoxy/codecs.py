@@ -134,6 +134,14 @@ class Codec[T]:
         """The codec of a map member, if known."""
         return None
 
+    def members_are_fields(self) -> bool:
+        """Whether the members of its maps are fields of a schema (documents), not keys.
+
+        Error messages show field names, and leave out map keys, which are data (user ids,
+        email addresses) as values are.
+        """
+        return False
+
     def describe(self) -> str:
         """A short description for error messages (``"str"``, ``"list[int]"``)."""
         return type(self).__name__.removesuffix("Codec").lower() or "value"
@@ -832,6 +840,15 @@ class JsonValueCodec(AnyCodec):
         return "JsonValue"
 
 
+def map_member(position: int) -> str:
+    """How error messages name a member of a map: by its position (``.<key 2>``), not its key.
+
+    Keys of maps are often data (user ids, email addresses), which messages leave out as they
+    leave out values; the error's value holds the map.
+    """
+    return f".<key {position}>"
+
+
 def _json_value(value: Any, where: str) -> Any:
     """``value`` as a plain JSON value (tuples as lists, ``str``/``int`` subclasses as plain values).
 
@@ -851,10 +868,11 @@ def _json_value(value: Any, where: str) -> Any:
         return [_json_value(element, f"{where}[{index}]") for index, element in enumerate(value)]
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
-        for key, element in value.items():
+        for position, (key, element) in enumerate(value.items()):
             if not isinstance(key, str):
                 raise ValueError(f"{prefix}map keys must be str, got {type(key).__name__}")
-            result[_plain(key)] = _json_value(element, f"{where}.{key}" if where else key)
+            # The member by position: map keys are data (user ids, emails), and messages end up in logs.
+            result[_plain(key)] = _json_value(element, f"{where}{map_member(position)}")
         return result
     raise ValueError(
         f"{prefix}a {type(value).__name__} is not a JSON value (str, int, float, bool, None, list or dict)"
@@ -955,6 +973,10 @@ class OptionalCodec[T](Codec[T | None]):
     @override
     def element(self) -> Codec[Any] | None:
         return self.inner.element()
+
+    @override
+    def members_are_fields(self) -> bool:
+        return self.inner.members_are_fields()
 
     @override
     def member(self, key: str) -> Codec[Any] | None:
@@ -1090,13 +1112,14 @@ class DictCodec[T](Codec[dict[str, T]]):
         if not isinstance(value, Mapping):
             raise _type_error("dict", value)
         result: dict[str, T] = {}
-        for key, element in value.items():
+        for position, (key, element) in enumerate(value.items()):
             if not isinstance(key, str):
                 raise ValueError(f"map keys must be str, got {type(key).__name__}")
             try:
                 result[key] = self.inner.validate(element)
             except ValueError as error:
-                raise ValueError(f".{key}: {error}") from None
+                # The member by position: map keys are data (user ids, emails), and messages end up in logs.
+                raise ValueError(f"{map_member(position)}: {error}") from None
         return result
 
     @override
@@ -1232,6 +1255,10 @@ class DocumentCodec(Codec[Any]):
         return instance
 
     @override
+    def members_are_fields(self) -> bool:
+        return True
+
+    @override
     def member(self, key: str) -> Codec[Any] | None:
         field = self._schema().fields.get(key)
         return field.codec if field is not None else None
@@ -1261,7 +1288,7 @@ class RootModelCodec(Codec[Any]):
         try:
             return self.model.model_validate(value)
         except PydanticValidationError as error:
-            raise _without_inputs(error) from None
+            raise _without_inputs(error, self.model) from None
 
     @override
     def validate(self, value: Any) -> Any:
