@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import time
 from contextvars import ContextVar, Token
@@ -15,11 +16,13 @@ from dynamoxy import _core
 from dynamoxy._core import CoreClient, MemoryStore
 from dynamoxy._utils import LoopLocal, count, seconds
 from dynamoxy.errors import (
+    AccessDeniedError,
     DynamoxyError,
     MissingTable,
     ResourceInUseError,
     ResourceNotFoundError,
     UnprocessedItemsError,
+    ValidationError,
     name_missing_table,
     unprocessed_items_error,
 )
@@ -1281,6 +1284,11 @@ async def _enable_missing_ttl(table: Table, definition: TableDefinition, *, wait
     or its process ended) leaves the table without it. A table with Time to Live on, also on
     another attribute, is left as it is (``ensure_tables()`` reports that); a table still being
     created is waited for only with ``wait``, since DynamoDB describes no Time to Live before.
+
+    It never fails the startup that skipped the table: a role without ``DescribeTimeToLive`` or
+    ``UpdateTimeToLive`` (a deploy role created the tables), or a table whose Time to Live is
+    being disabled or was changed within the hour, is logged as a warning, for ``ensure_tables()``
+    (or the deploy) to settle. Another writer enabling it meanwhile is no error.
     """
     if definition.ttl_attribute is None:
         return
@@ -1288,9 +1296,20 @@ async def _enable_missing_ttl(table: Table, definition: TableDefinition, *, wait
         if not wait:
             return
         await table.wait_until_active()
-    if not (await table.time_to_live()).enabled:
-        await table.enable_time_to_live(definition.ttl_attribute)
+    try:
+        if not (await table.time_to_live()).enabled:
+            await table.enable_time_to_live(definition.ttl_attribute)
+    except (AccessDeniedError, ValidationError) as error:
+        if isinstance(error, ValidationError) and (await table.time_to_live()).enabled:
+            return  # another writer (a replica starting together) enabled it meanwhile
+        _logger.warning(
+            "create_tables(exist_ok=True) left Time to Live of %s off (%s): run ensure_tables() to enable it",
+            table.physical_name,
+            type(error).__name__,
+        )
 
+
+_logger = logging.getLogger("dynamoxy")
 
 _SCOPED: ContextVar[Client | None] = ContextVar("dynamoxy_client", default=None)
 _default: Client | None = None

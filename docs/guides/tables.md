@@ -43,7 +43,9 @@ await client.ensure_tables(User, Order)
   `exist_ok=True` skips existing tables, also a table that another process creates at the same
   time (replicas or test workers starting together), without checking them, but enables the
   models' Time to Live on a skipped table that has none (what a `create_tables()` cancelled after
-  creating the table left off): `ensure_tables()` checks what exists.
+  creating the table left off). That needs `DescribeTimeToLive` and `UpdateTimeToLive`; a role
+  without them, or a Time to Live changed within the hour, only logs a warning, and never fails the
+  startup: `ensure_tables()` checks what exists.
 - `ensure_tables()` creates missing tables and adds missing global indexes (one at a time, as
   DynamoDB requires, waiting for each backfill) and TTL settings. With `wait=False` it waits only
   where DynamoDB needs it: for a table it created before enabling TTL, and for each index before

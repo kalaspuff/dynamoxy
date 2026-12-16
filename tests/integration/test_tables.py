@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, F, GlobalIndex, LocalIndex, Model, Projection, field, partition_key, sort_key, ttl
+import dynamoxy.table
+from dynamoxy import Attr, F, GlobalIndex, LocalIndex, Model, Projection, field, partition_key, sort_key, testing, ttl
 from tests.conftest import ClientFactory
 from tests.helpers import record_consistent_reads
 from tests.models import Customer, Event, Order, User
@@ -635,3 +637,21 @@ async def test_a_table_is_deleted_after_the_change_in_progress(
     await client.ensure_tables(Visit, wait=False)  # the last index is not waited for
     await client.delete_tables(Visit)
     assert not await client.table("visits").exists()
+
+
+@pytest.mark.parametrize("error", ["AccessDeniedException", "ValidationException"])
+async def test_create_tables_with_exist_ok_warns_when_it_cannot_enable_the_ttl(
+    error: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A role without UpdateTimeToLive, or a TTL changed within the hour, never fails the startup.
+    client = testing.memory_client()
+    table = client.table("events")
+    definition = next(iter(dynamoxy.table.definitions_for((Event,))))
+    await table.create_from(dataclasses.replace(definition, ttl_attribute=None))
+    testing.inject_fault(client, operation="UpdateTimeToLive", error=error)
+    with caplog.at_level(logging.WARNING, logger="dynamoxy"):
+        assert await client.create_tables(Event, exist_ok=True) == []
+    assert not (await table.time_to_live()).enabled
+    assert any("left Time to Live of events off" in record.getMessage() for record in caplog.records)
+    assert await client.create_tables(Event, exist_ok=True) == []
+    assert (await table.time_to_live()).enabled, "enabled once it can be"
