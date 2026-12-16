@@ -255,6 +255,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - Async event hooks still running when an `asyncio.run()` ended (an AWS Lambda invocation with a
   module-level client) were cancelled without a trace: dynamoxy logs a warning for each, and
   `await client.wait_for_hooks()` (new) waits for them.
+- Hooks of the core's events (`request.retry`, `request.throttled`, `batch.*`, ...) ran in the
+  context of whichever call delivered them next: an async hook that wrote without a client wrote
+  through another request's `dynamoxy.use()` client, and its calls were recorded in that
+  request's `collect()` block. They run in an empty context now.
+- `table.wait_until_active()`/`wait_until_deleted()` (and the waits of `create_tables()` and
+  index changes) overran their `timeout` by a slow `DescribeTable`'s whole time and retries;
+  the wait ends at the timeout.
 - The public API is type-complete: `pyright --verifytypes dynamoxy` scored 82.4%, with 291
   attributes and overrides (`Client.timeout`, `ModelSchema.codecs`, `Repository.table`,
   `DynamoxyError.message` of subclasses, ...) whose types checkers could infer differently, and
@@ -270,6 +277,30 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - A batch writer flush that was cancelled or failed before sending put its writes back in the
   queue even when another task had queued and flushed a newer write of the same key meanwhile,
   so the next flush stored the older value.
+- A cancelled or failing commit of `client.transaction()` that DynamoDB applied left the
+  instances after the one being finalized on their old version (a cancellation in an `after_*`
+  hook or in an update's read-back), so that their next `save()` raised `VersionConflictError`:
+  every instance is final before the first hook runs now, and a cancelled read-back leaves the
+  instances after it without one. A commit cancelled or failing while it plans (in a `before_*`
+  hook or a planning read) can be committed again, where it raised "committed already".
+- `update()` of a unique attribute read the item back after its transaction was applied and
+  raised that read's error (a `ThrottlingError` that says nothing was applied) or its
+  cancellation with the instance on its old version: an instance whose version was checked is
+  evaluated locally, as in a transaction, and a failed or cancelled read-back no longer fails
+  the update: the instance (or the item returned for a key) takes the update evaluated on the
+  item the plan read.
+- `repair_unique()` reported a fix whose task was cancelled as applied.
+- Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
+  five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
+  client, closed or not): instruments are created once an SDK is set.
+- `client.close()` kept the client's pooled HTTP connections open until their idle timeout (or
+  until the client was garbage-collected): they close at once now. `metrics()` answers with the
+  counters as they were at the close.
+- Concurrent `update()` calls of one item that change a unique value, or a field a key template
+  reads (an increment of a leaderboard's score with a rank rendered from it), failed with a bare
+  `ConditionalCheckFailedError` for all but two writers, although the caller gave no condition:
+  such writes read the item and plan again up to ten times, with a short random delay, and say
+  that other writers kept changing the item when they give up. So do `put()`, `save()` and `delete()`.
 
 ### Performance
 

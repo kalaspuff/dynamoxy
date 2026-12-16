@@ -1276,6 +1276,13 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   check, the dict-level API, models declared with `write_ids=False`, `create_backup()` and
   restores) the call raises `WriteOutcomeUnknownError`, never a conflict error or a retryable
   `ThrottlingError`/`InternalServerError`: read the item (`.item`), then decide.
+- A cancelled call (`asyncio.timeout()`, a disconnected client, a failed `TaskGroup` sibling)
+  raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
+  wrote nothing and can run again; cut after, it may have been applied (guards stay consistent
+  with their items), and the instance keeps its old version, so running it again may raise
+  `VersionConflictError` or `ItemAlreadyExistsError` caused by its own write: read the item
+  again and check before writing. A transaction applied before the cancellation updates every
+  instance first; its remaining `after_*` hooks do not run.
 
 ### Credentials and region
 

@@ -1,0 +1,213 @@
+"""Model writes cancelled at their await points, on every backend: what the instances and the table hold after."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import dynamoxy
+from dynamoxy import Attr, Model, field, partition_key, testing
+from tests.integration.test_unique import Current, Legacy
+from tests.models import Event, User
+
+
+class Handle(Model, table="handles"):
+    """A unique attribute without a version: updates in a transaction read the item back."""
+
+    handle_id: Attr[str] = partition_key()
+    handle: Attr[str] = field(unique=True)
+    note: Attr[str] = field(default="")
+
+
+def cancel_at(operation: str, *, nth: int = 1, after: bool = False) -> dynamoxy.Middleware:
+    """Middleware that cancels the task making the ``nth`` call of ``operation`` (before it, or after it answered)."""
+    seen = 0
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal seen
+        if request.operation == operation:
+            seen += 1
+        hit = request.operation == operation and seen == nth
+        if hit and not after:
+            asyncio.current_task().cancel()  # type: ignore[union-attr]
+            await asyncio.sleep(0)
+        response = await call_next(request)
+        if hit and after:
+            asyncio.current_task().cancel()  # type: ignore[union-attr]
+            await asyncio.sleep(0)
+        return response
+
+    return middleware
+
+
+@pytest.fixture
+async def users(client: dynamoxy.Client) -> dynamoxy.Repository[User]:
+    await client.create_tables(User, Event, Handle)
+    return client.model(User)
+
+
+async def stored_version(users: dynamoxy.Repository[User], user_id: str) -> str:
+    stored = await users.get(user_id, consistent=True)
+    assert stored is not None
+    return stored.version
+
+
+async def test_a_transaction_cancelled_in_an_after_save_hook_finalizes_every_instance(
+    client: dynamoxy.Client, users: dynamoxy.Repository[User]
+) -> None:
+    a = await users.create(User(user_id="u1", email="a@example.com", name="A"))
+    b = await users.create(User(user_id="u2", email="b@example.com", name="B"))
+
+    async def cancel_in_hook(user: User, context: dynamoxy.HookContext) -> None:
+        if user.user_id == "u1":
+            asyncio.current_task().cancel()  # type: ignore[union-attr]
+            await asyncio.sleep(0)
+
+    remove = client.hooks.add("after_save", cancel_in_hook, User)
+    a.name, b.name = "A2", "B2"
+    tx = client.transaction().save(a).save(b)
+    with pytest.raises(asyncio.CancelledError):
+        await tx.commit()
+    remove()
+    # The transaction was applied: both instances hold the versions stored, so they save again.
+    assert (a.version, b.version) == (await stored_version(users, "u1"), await stored_version(users, "u2"))
+    b.name = "B3"
+    await users.save(b)
+    assert (await users.get_or_raise("u2", consistent=True)).name == "B3"
+
+
+async def test_a_transaction_cancelled_in_a_read_back_finalizes_the_instances_after_it(
+    client: dynamoxy.Client, users: dynamoxy.Repository[User]
+) -> None:
+    handles = client.model(Handle)
+    h = await handles.create(Handle(handle_id="h1", handle="first"))
+    b = await users.create(User(user_id="u2", email="b@example.com", name="B"))
+    b.name = "B2"
+    remove = client.use(cancel_at("GetItem"))  # the read-back of h1, which has no version to evaluate it by
+    tx = client.transaction().update(h, Handle.note.set("noted")).save(b)
+    with pytest.raises(asyncio.CancelledError):
+        await tx.commit()
+    remove()
+    assert (await handles.get_or_raise("h1", consistent=True)).note == "noted"
+    assert b.version == await stored_version(users, "u2")
+    b.name = "B3"
+    await users.save(b)
+    h.note = "again"  # the instance forgot its stored copy: a save reads the guards' values again
+    await handles.save(h)
+    assert (await handles.verify_unique()).ok
+
+
+async def test_an_instance_that_fails_to_apply_after_a_commit_does_not_leave_the_others_stale(
+    client: dynamoxy.Client, users: dynamoxy.Repository[User]
+) -> None:
+    handles = client.model(Handle)
+    h = await handles.create(Handle(handle_id="h1", handle="first"))
+    b = await users.create(User(user_id="u2", email="b@example.com", name="B"))
+    saved: list[str] = []
+
+    def refuse(handle: Handle, context: dynamoxy.HookContext) -> None:
+        raise RuntimeError("after_load failed")
+
+    remove_load = client.hooks.add("after_load", refuse, Handle)  # runs when h1 is read back
+    remove_save = client.hooks.add("after_save", lambda user, context: saved.append(user.user_id), User)
+    b.name = "B2"
+    tx = client.transaction().update(h, Handle.note.set("noted")).save(b)
+    with pytest.raises(RuntimeError, match="after_load failed"):
+        await tx.commit()
+    remove_load()
+    remove_save()
+    assert b.version == await stored_version(users, "u2")
+    assert saved == ["u2"], "the other instances' after_* hooks run"
+    b.name = "B3"
+    await users.save(b)
+
+
+async def test_a_commit_cancelled_while_it_plans_can_be_committed_again(
+    client: dynamoxy.Client, users: dynamoxy.Repository[User]
+) -> None:
+    await users.create(User(user_id="u1", email="a@example.com", name="A"))
+    tx = client.transaction()
+    tx.update(User.key("u1"), User.email.set("new@example.com"))  # planned with a read of the item
+    remove = client.use(cancel_at("GetItem"))
+    with pytest.raises(asyncio.CancelledError):
+        await tx.commit()
+    remove()
+    assert (await users.get_or_raise("u1", consistent=True)).email == "a@example.com", "nothing was sent"
+    await tx.commit()
+    assert (await users.get_or_raise("u1", consistent=True)).email == "new@example.com"
+    with pytest.raises(RuntimeError, match="committed already"):
+        await tx.commit()
+
+
+async def test_an_applied_update_of_a_unique_value_is_not_read_back_when_its_version_was_checked(
+    client: dynamoxy.Client, users: dynamoxy.Repository[User]
+) -> None:
+    user = await users.create(User(user_id="u1", email="a@example.com", name="A"))
+    # A read after the transaction, which a cancellation could cut after the update was applied,
+    # leaving the instance on its old version: the version was checked, so it is evaluated locally.
+    remove = client.use(cancel_at("GetItem"))
+    await users.update(user, User.email.set("new@example.com"))
+    remove()
+    assert (user.email, user.version) == ("new@example.com", await stored_version(users, "u1"))
+    user.name = "Ada"
+    await users.save(user)
+    assert (await users.verify_unique()).ok
+
+
+async def test_a_cancelled_read_back_of_a_unique_update_leaves_the_instance_updated(
+    client: dynamoxy.Client, users: dynamoxy.Repository[User]
+) -> None:
+    handles = client.model(Handle)
+    h = await handles.create(Handle(handle_id="h1", handle="first"))
+    # No version to evaluate it by: the update reads the item back after its transaction.
+    remove = client.use(cancel_at("GetItem", after=False))
+    with pytest.raises(asyncio.CancelledError):
+        await handles.update(h, Handle.handle.set("second"), Handle.note.set("n"))
+    remove()
+    assert (h.handle, h.note) == ("second", "n"), "the update was applied: the instance holds it"
+    remove = client.use(cancel_at("GetItem", nth=2))  # the plan's read, then the read-back
+    with pytest.raises(asyncio.CancelledError):
+        await handles.update(Handle.key("h1"), Handle.handle.set("third"))
+    remove()
+    stored = await handles.get_or_raise("h1", consistent=True)
+    assert (stored.handle, stored.note) == ("third", "n")
+    h.note = "again"
+    await handles.save(h)
+    assert (await handles.verify_unique()).ok
+
+
+async def test_a_failed_read_back_does_not_fail_an_applied_update_of_a_unique_value() -> None:
+    client = testing.memory_client(tables=(User, Handle))
+    users, handles = client.model(User), client.model(Handle)
+    user = await users.create(User(user_id="u1", email="a@example.com", name="A"))
+    h = await handles.create(Handle(handle_id="h1", handle="first"))
+    testing.inject_fault(client, operation="GetItem", error="throttling", times=None)
+    await users.update(user, User.email.set("new@example.com"))
+    assert user.email == "new@example.com"
+    # An instance without a version to evaluate it by takes the update evaluated on the item read.
+    await handles.update(h, Handle.handle.set("between"), Handle.note.set("n"))
+    assert (h.handle, h.note) == ("between", "n")
+    # A key target returns the update evaluated on the item its plan read.
+    testing.clear_faults(client)
+    testing.inject_fault(client, operation="GetItem", error="throttling", times=None, after=1)
+    updated = await handles.update(Handle.key("h1"), Handle.handle.set("second"))
+    assert (updated.handle, updated.note) == ("second", "n")
+    testing.clear_faults(client)
+    stored = await users.get_or_raise("u1", consistent=True)
+    assert (stored.email, stored.version) == ("new@example.com", user.version)
+    assert (await handles.get_or_raise("h1", consistent=True)).handle == "second"
+
+
+async def test_a_repair_whose_fix_was_cancelled_does_not_report_it(client: dynamoxy.Client) -> None:
+    await client.create_tables(Legacy)
+    current = client.model(Current)
+    for user_id, email in {"u1": "a@example.com", "u2": "b@example.com"}.items():
+        await client.model(Legacy).create(Legacy(user_id=user_id, email=email))
+    remove = client.use(cancel_at("TransactWriteItems"))  # cancels the task of one fix only
+    repair = await current.repair_unique()
+    remove()
+    assert len(repair.created) == 1
+    assert len((await current.verify_unique()).missing) == 1
+    assert len((await current.repair_unique()).created) == 1
+    assert (await current.verify_unique()).ok

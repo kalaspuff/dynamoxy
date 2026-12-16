@@ -21,7 +21,12 @@ and can make the next operation meet
   ``WriteOutcomeUnknownError`` is settled by reading the table: the write was applied, or nothing
   changed. A transaction (a write with guard items, or one the test commits) that was applied must
   not leave it unknown, unless no write id can settle it (ADR 0036): it deletes items only, with a
-  version or a condition.
+  version or a condition;
+* a cancellation of the operation's task before its n-th call to DynamoDB, or after that call
+  answered (``CANCELS``). The operation raises ``CancelledError``, and the table is as before it or
+  as the operation should leave it (guards consistent either way); its instances are as they were
+  (a write cut before it was known to be applied), hold the values they had without their stored
+  copy (a transaction's read-back cut), or match their items.
 
 The normal suite runs a few examples of each machine; ``HYPOTHESIS_PROFILE=long`` (registered in
 tests/conftest.py, with ``HYPOTHESIS_MAX_EXAMPLES`` examples, 2000 by default) runs thousands.
@@ -45,7 +50,10 @@ LONG = os.environ.get("HYPOTHESIS_PROFILE") == "long"
 
 #: Writes: a read after the first one is no longer one the operation plans with.
 WRITES = frozenset({"PutItem", "UpdateItem", "DeleteItem", "TransactWriteItems", "BatchWriteItem"})
-FAULTS = ("lose_response", "lose_then_throttle", "throttling", "refuse_connection", "timeout", "conflict")
+#: Cancellations of the operation's task (asyncio.timeout(), a client disconnect): before its
+#: n-th call to DynamoDB is sent, or after it answered.
+CANCELS = tuple(f"cancel_{when}_call_{nth}" for when in ("before", "after") for nth in (1, 2, 3))
+FAULTS = ("lose_response", "lose_then_throttle", "throttling", "refuse_connection", "timeout", "conflict", *CANCELS)
 
 
 def machine_settings(examples: int) -> settings:
@@ -367,10 +375,12 @@ class InvariantMachine(RuleBasedStateMachine):
                 return response
 
             remove = self.client.use(race_after_read)
-        if fault is not None:
+        if fault is not None and fault in CANCELS:
+            remove = self.client.use(self.cancelling(fault))
+        elif fault is not None:
             self.inject(fault)
         snapshots = [self.snapshot(instance) for instance in operation.instances]
-        error: Exception | None = None
+        error: BaseException | None = None
         try:
             if operation.transaction:
                 transaction = self.client.transaction()
@@ -380,6 +390,11 @@ class InvariantMachine(RuleBasedStateMachine):
             else:
                 await operation.steps[0].run(self)
         except Exception as caught:
+            error = caught
+        except asyncio.CancelledError as caught:
+            current = asyncio.current_task()
+            assert current is not None
+            current.uncancel()
             error = caught
         finally:
             if remove is not None and not raced:
@@ -404,11 +419,36 @@ class InvariantMachine(RuleBasedStateMachine):
         else:
             await self.settle(operation, planned, error, fault=fault, snapshots=snapshots, before_items=before_items)
 
+    def cancelling(self, fault: str) -> dynamoxy.Middleware:
+        """Middleware that cancels the operation's task before its n-th call is sent, or after it answered."""
+        _, when, _, nth = fault.split("_")
+        target = int(nth)
+        calls = 0
+
+        async def cancel(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            nonlocal calls
+            calls += 1
+            hit = calls == target
+            if hit and when == "before":
+                current = asyncio.current_task()
+                assert current is not None
+                current.cancel()
+                await asyncio.sleep(0)
+            response = await call_next(request)
+            if hit and when == "after":
+                current = asyncio.current_task()
+                assert current is not None
+                current.cancel()
+                await asyncio.sleep(0)
+            return response
+
+        return cancel
+
     async def settle(
         self,
         operation: Operation,
         expected: Outcome,
-        error: Exception | None,
+        error: BaseException | None,
         *,
         before_items: dict[Any, dict[str, Any]],
         fault: str | None = None,
@@ -428,6 +468,17 @@ class InvariantMachine(RuleBasedStateMachine):
             await self.check_store(expected.after)
             self.reference = dict(expected.after)
             await self.check_written(operation, before_items, snapshots, raced=raced)
+            return
+        if isinstance(error, asyncio.CancelledError):
+            assert fault in CANCELS, f"{what} was cancelled without a cancellation: {error!r}"
+            # Cut before the write was sent, or after: applied as a whole, or not at all.
+            actual = await self.actual()
+            if isinstance(expected, Ok) and actual == expected.after:
+                self.reference = dict(expected.after)
+            else:
+                assert actual == before, f"{what}: neither applied nor unchanged after a cancellation: {actual}"
+            await self.check_store(self.reference)
+            await self.check_cancelled(operation, snapshots)
             return
         if isinstance(error, dynamoxy.WriteOutcomeUnknownError):
             assert fault is not None, f"{what}: an unknown outcome without a fault: {error!r}"
@@ -460,6 +511,23 @@ class InvariantMachine(RuleBasedStateMachine):
 
     def snapshot(self, instance: Any) -> Any:
         return (as_dict(instance), instance.is_loaded)
+
+    async def check_cancelled(self, operation: Operation, snapshots: list[Any] | None) -> None:
+        """After a cancellation: each instance is as it was, forgot its stored copy, or matches its item."""
+        if snapshots is None:
+            return
+        steps = [step for step in operation.steps if step.instance is not None]
+        for step, instance, snapshot in zip(steps, operation.instances, snapshots, strict=True):
+            if self.snapshot(instance) == snapshot or (as_dict(instance) == snapshot[0] and not instance.is_loaded):
+                continue
+            if step.kind == "delete":
+                assert not instance.is_loaded, f"{operation!r} cancelled: {instance!r} changed: {snapshot}"
+                continue
+            stored = await self.read_back(step)
+            assert stored is not None, f"{operation!r} cancelled: {instance!r} changed, and its item is gone"
+            assert as_dict(instance) == as_dict(stored), (
+                f"{operation!r} cancelled: {instance!r} is neither as it was ({snapshot}) nor its item"
+            )
 
     def check_unchanged(self, operation: Operation, snapshots: list[Any] | None, error: BaseException) -> None:
         if snapshots is None:
