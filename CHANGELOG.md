@@ -215,6 +215,29 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- A cursor of another query of the same partition (a members listing's cursor given to the
+  projects listing of one tenant, or to a query of another sort key range) was sent, and
+  DynamoDB refused it with a `ValidationError` that APIs answered as a server error. A cursor
+  whose key is outside the query's sort key condition (its `where()`, or a model query's entity
+  prefix) raises `InvalidCursorError` before any request, sealed or not (#356).
+- A model item over DynamoDB's 400 KB limit is refused before any request with
+  `ItemTooLargeError`, which names the model and the sizes: in `put()`/`create()`/`save()`,
+  transactions, `batch_put()` (nothing of it is written), `Table.batch_write()` and the batch
+  writer's `put()` (at the flush for models with a `before_save` hook) and `put_item()`, where
+  one such item used to fail its whole chunk of 25 as unprocessed without saying which (#355).
+  Updates, whose size depends on the stored item, are still DynamoDB's to refuse.
+- Empty text or binary in a key attribute of the table or of an index (a `field(default="")`
+  that keys a global index, an update's `set("")`, a template rendering `""`) was sent and
+  refused by DynamoDB; model writes refuse it with `ValidationError` before any request, with a
+  `FieldError` naming the field and the index (#354). Upserts leave the defaults they write only
+  when creating the item to DynamoDB.
+- A TTL datetime (or any datetime stored as epoch seconds or milliseconds) kept its fraction on
+  the instance while the item stored whole seconds, so a written instance differed from the item
+  read back. Native models round the value down when it is set, pydantic models when it is
+  written (#357).
+- `client.collection()` given two models of one entity type (an older shape kept for a
+  migration) decoded the entity's items with whichever came last; it raises `TypeError`, as
+  `streams.changes()` did (#359).
 - An `ItemDecodeError` for a required field whose stored value does not decode (a value its
   enum lacks) also said the item had no such attribute; it reports the decoding problem alone.
 - `Client(table_prefix=None)` was accepted and prefixed every table with `None`; a prefix that
