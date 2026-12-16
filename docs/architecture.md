@@ -255,7 +255,7 @@ These are relied upon across layers; tests cover each of them.
   unprocessed items again for up to `batch_max_rounds` rounds with backoff (keys `BatchGetItem`
   left for its 16 MB response limit at once). A request that fails with a retryable error after
   its attempts leaves its chunk unprocessed for the next round; one that fails with an error that
-  is not retried stops the batch: no other chunk is sent, the chunks in flight are awaited (never
+  is not retried, or with a clock skew error its own retry did not fix, stops the batch: no other chunk is sent, the chunks in flight are awaited (never
   aborted, so their outcome is known), and the result reports what is left with the error
   (`BatchWriteResult::error`). A batch of one chunk,
   and every batch of the in-memory backend (which applies one request at a time anyway), sends its
