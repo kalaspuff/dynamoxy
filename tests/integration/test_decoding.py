@@ -171,7 +171,7 @@ async def test_json_values_read_their_numbers_as_json_does(client: dynamoxy.Clie
     found = await hooks.scan().filter(Hook.payload["ratio"] == 0.5).all()
     assert [hook.hook_id for hook in found] == ["h1"], "conditions reach into the map"
     with pytest.raises(
-        dynamoxy.ValidationError, match=r"Hook is invalid: payload: \.<key 0>: a Decimal is not a JSON value"
+        dynamoxy.ValidationError, match=r"Hook is invalid: payload: \.<key 0>: a value of type Decimal is not a JSON"
     ):
         Hook(hook_id="h2", payload={"at": Decimal("1.5")})  # type: ignore[dict-item]
     pydantic_hooks = client.model(PydanticHook)

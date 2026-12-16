@@ -71,6 +71,7 @@ def test_invalid_retry_policies(options: dict[str, Any], message: str) -> None:
         {"batch_max_rounds": 2.0},
         {"event_buffer": "10"},
         {"retry": "fast"},
+        {"table_prefix": None},
     ],
 )
 def test_counts_and_policies_of_the_wrong_type_fail_early(options: dict[str, Any]) -> None:
