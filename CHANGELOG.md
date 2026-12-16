@@ -292,12 +292,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   the update: the instance (or the item returned for a key) takes the update evaluated on the
   item the plan read.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
-- A batch writer shared by several tasks could write an older value of a key last: when a
-  flush's items came back unprocessed (or its request was retried), another task's later flush
-  of the same key could land first. A flush now waits for an earlier one still sending the same
-  key, and leaves out writes that newer ones replaced. After its `async with` block raised, the
-  writer still flushed at `flush_size` (also the aborted block's writes) when other tasks went on
-  queueing; it now writes nothing until `flush()` or the next block, as documented.
 - Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
   five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
   client, closed or not): instruments are created once an SDK is set.
