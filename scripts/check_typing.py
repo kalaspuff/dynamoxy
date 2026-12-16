@@ -19,6 +19,11 @@ The Python blocks of the documentation (``scripts/doc_examples.py`` turns each d
 module in ``build/doc_examples``) must type-check without any error; errors there name the
 document line too.
 
+Last, ``pyright --verifytypes`` checks that every symbol of dynamoxy's public interface has a
+known type (the completeness score must stay 100%): what pyright reports to applications in strict
+mode as unknown or partially unknown, and what checkers could infer differently (an attribute
+assigned without a declared type, an override of a declared attribute without one).
+
 Where ty legitimately differs from the other three, the line says so, with a link to ty's issue:
 
 * a marked line that ty accepts adds ``# ty accepts: <link>`` after the mark; the script then
@@ -30,10 +35,15 @@ Where ty legitimately differs from the other three, the line says so, with a lin
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import sysconfig
+import tempfile
 import tokenize
+import venv
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -178,6 +188,64 @@ def ty() -> bool:
     return compare("ty", found, marked - accepted, accepted)
 
 
+def verifytypes() -> bool:
+    """Runs ``pyright --verifytypes dynamoxy`` on the package as a wheel installs it.
+
+    pyright reads the package of the environment it runs in, and only from a site directory (an
+    editable install's path, or ``--pythonpath``, is not enough): the package is copied into a
+    fresh environment, whose other imports (pydantic) come from this one through a ``.pth`` file.
+    Types of other packages are ignored (``--ignoreexternal``).
+    """
+    print("==> pyright --verifytypes dynamoxy --ignoreexternal", flush=True)
+    with tempfile.TemporaryDirectory() as directory:
+        environment = Path(directory) / "venv"
+        venv.EnvBuilder(with_pip=False).create(environment)
+        python = environment / ("Scripts" if os.name == "nt" else "bin") / "python"
+        site = Path(
+            subprocess.run(
+                [str(python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
+        shutil.copytree(ROOT / "python" / "dynamoxy", site / "dynamoxy", ignore=shutil.ignore_patterns("__pycache__"))
+        (site / "_dependencies.pth").write_text(sysconfig.get_path("purelib") + "\n")
+        path = f"{python.parent}{os.pathsep}{os.environ['PATH']}"
+        env = {**os.environ, "VIRTUAL_ENV": str(environment), "PATH": path}
+        result = subprocess.run(
+            [sys.executable, "-m", "pyright", "--verifytypes", "dynamoxy", "--ignoreexternal", "--outputjson"],
+            cwd=directory,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        print(result.stdout, result.stderr, sep="\n")
+        return False
+    completeness = report["typeCompleteness"]
+    problems = [
+        diagnostic
+        for diagnostic in report["generalDiagnostics"]
+        if diagnostic["severity"] == "error" and diagnostic["file"]
+    ]
+    problems += [
+        {"file": "", "message": f"{symbol['name']}: {diagnostic['message']}"}
+        for symbol in completeness["symbols"]
+        if not symbol["isTypeKnown"] or symbol["isTypeAmbiguous"]
+        for diagnostic in symbol["diagnostics"]
+        if diagnostic["severity"] == "error"
+    ]
+    for problem in problems:
+        print(f"{problem['file']}: {problem['message']}" if problem["file"] else problem["message"])
+    score = completeness["completenessScore"]
+    print(f"pyright --verifytypes: type completeness score {score:.1%}")
+    return not problems and score == 1 and completeness["packageRootDirectory"] != ""
+
+
 def main() -> int:
     LINES.update(doc_examples.write(DOCS))
     targets = [str(SUITE.relative_to(ROOT)), "examples", str(DOCS.relative_to(ROOT))]
@@ -226,6 +294,7 @@ def main() -> int:
         ),
         pyrefly(),
         ty(),
+        verifytypes(),
     ]
     return 0 if all(results) else 1
 

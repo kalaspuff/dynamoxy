@@ -241,7 +241,7 @@ class ItemDecodeError(ValidationError):
         super().__init__(message)
         self.model = model
         self.key = key
-        self.message = message
+        self.message: str | None = message
         self.errors: tuple[FieldError, ...] = ()
 
 
@@ -296,7 +296,7 @@ class ItemNotFoundError(DynamoxyError):
         super().__init__(message)
         self.model = model
         self.key = key
-        self.message = message
+        self.message: str | None = message
 
 
 def condition_failed(
@@ -345,7 +345,7 @@ class ItemAlreadyExistsError(ConditionalCheckFailedError):
         self.model = model
         self.key = key
         self.item = item
-        self.message = message
+        self.message: str | None = message
         _copy_service_fields(self, cause)
 
 
@@ -379,7 +379,7 @@ class VersionConflictError(ConditionalCheckFailedError):
         self.key = key
         self.expected_version = expected_version
         self.item = item
-        self.message = message
+        self.message: str | None = message
         _copy_service_fields(self, cause)
 
 
@@ -409,8 +409,8 @@ class UniqueConstraintError(ConditionalCheckFailedError):
         self.model = model
         self.field = field
         self.value = value
-        self.message = message
-        self.item = None
+        self.message: str | None = message
+        self.item: dict[str, Any] | None = None
         _copy_service_fields(self, cause)
 
 
@@ -434,7 +434,7 @@ class UnprocessedItemsError(DynamoxyError):
             ``False`` after an error that is not retried.
     """
 
-    retryable = True
+    retryable: bool = True
 
     def __init__(
         self,
@@ -444,12 +444,12 @@ class UnprocessedItemsError(DynamoxyError):
         error: DynamoxyError | None = None,
     ) -> None:
         super().__init__(message)
-        self.unprocessed = unprocessed if unprocessed is not None else []
-        self.message = message
+        self.unprocessed: list[tuple[str, dict[str, Any]]] = unprocessed if unprocessed is not None else []
+        self.message: str | None = message
         self.error = error
         if error is not None:
-            self.retryable = error.retryable
-            self.__cause__ = error
+            self.retryable: bool = error.retryable
+            self.__cause__: BaseException | None = error
 
 
 def unprocessed_items_error(
