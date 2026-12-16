@@ -17,16 +17,12 @@ optimistic locking · transactions · single-table design · tables · the dict-
 1. **Create one `dynamoxy.Client` per process and share it.** It holds the connection pool,
    retries and metrics. Create it after `fork()` (worker processes create their own) and close it
    at shutdown (`async with client:` or `await client.close()`).
-2. **Reach models through the client.** `User.create(client, ...)` (or
-   `await user.create(client)` for an instance), `User.get(client, ...)`, `User.query(client,
-   ...)` and `User.scan(client)` create, read, query and scan items; `client.model(User)` gives
-   every typed operation (a `dynamoxy.Repository[User]`). Collect the queries of an aggregate
-   in a subclass of `dynamoxy.Repository` instead of scattering raw calls. Instances a
-   repository read or wrote write themselves through it: `await user.save()`,
-   `await user.increment(User.visits)`, `await user.delete()`. The client is optional in model
-   calls: without it they use the innermost `with dynamoxy.use(client):` block, else
-   `dynamoxy.set_default_client(client)` (section 4, "A default client"). Pass it explicitly
-   where an application has several clients.
+2. **Reach models through the client.** The model's classmethods (`User.create(client, ...)`,
+   `User.get(client, ...)`, `User.query(client, ...)`, ...) cover the common calls;
+   `client.model(User)` is the model's repository with every typed operation, and a subclass of
+   `dynamoxy.Repository` collects an aggregate's queries. Instances a repository read or wrote
+   write themselves through it (`await user.save()`). The client argument is optional when a
+   default client is set (section 4, "A default client").
 3. **Pick the write that states your intent.** `create()` fails if the key exists, `save()`
    checks the version (optimistic locking), `put()` overwrites, and `update()` changes attributes
    in place without reading. Prefer `update()` with atomic actions (`User.visits.add(1)`) over
@@ -37,24 +33,24 @@ optimistic locking · transactions · single-table design · tables · the dict-
 5. **Let dynamoxy enforce invariants.** Use `unique=True` for values like emails, `version()`
    for concurrent edits, `created_at()`/`updated_at()` for timestamps, field constraints
    (`min_length`, `ge`, `pattern`, ...) and `@dynamoxy.validator` for rules across fields.
-6. **Use transactions for multi-item invariants** (`async with client.transaction() as tx:`).
-   They are atomic and all-or-nothing, with at most 100 operations, and they cost twice the
-   capacity of the same writes.
-7. **Catch specific errors.** `ItemAlreadyExistsError`, `VersionConflictError`,
-   `UniqueConstraintError` and `ItemNotFoundError` describe what went wrong;
-   `TransactionCanceledError.cancellation_reasons` explains each operation. Throttling and server
-   errors are retried for you.
+6. **Use transactions for multi-item invariants** (`async with client.transaction() as tx:`,
+   section 8).
+7. **Catch specific errors** (section 14). `ItemAlreadyExistsError`, `VersionConflictError`,
+   `UniqueConstraintError` and `ItemNotFoundError` say what went wrong; `ValidationError` is
+   raised before any request for invalid values, keys and queries. Throttling, server errors
+   and timeouts are retried for you; `WriteOutcomeUnknownError` means a write may have been
+   applied (section 13).
 8. **Paginate with cursors.** `await query.page()` returns `items` and an opaque `cursor`;
    `query.after(cursor)` continues. `all()` reads every page: use it only for bounded results.
-9. **Never put secrets or personal data in key names or events.** Keys appear in logs, metrics
-   and traces as table names and counts only; dynamoxy never logs item contents, and its error
+9. **Treat request data as untrusted** (docs/guides/security.md): decide access from the
+   session, never from a key or cursor; give a web API's client a `cursor_secret` (section 4,
+   "Pagination"); allowlist attribute names. dynamoxy logs no item contents, and its error
    messages leave out keys and values (`error.key`, `error.value` and `FieldError.value` hold
-   them: log them only when they are not personal data). The guard item of a `unique=True`
-   value has the value in its key (`_unique#User#email#ada@example.com`), which exports, backups
-   and streams carry.
+   them). A `unique=True` value is stored in its guard item's key (section 6), which exports,
+   backups and streams carry.
 10. **Test with `dynamoxy.testing.memory_client()`.** It is an in-memory DynamoDB with the same
     semantics (expressions, conditions, indexes, transactions, limits), so tests need no AWS
-    account, Docker or emulator.
+    account, Docker or emulator (section 16).
 
 ## 2. A complete program
 
@@ -238,8 +234,9 @@ Rules that are easy to miss:
 
 - Assigning a field validates it immediately (`user.age = -1` raises `ValidationError`), and so
   does the constructor. `ValidationError.errors` lists every `FieldError`.
-- Field names cannot shadow the model API (`key`, `primary_key`, `to_item`, `create`, `get`,
-  `query`, `save`, `delete`, `update`, `add`, `increment`, `decrement`, `refresh`, ...), in
+- Field names cannot shadow the model API (`key`, `primary_key`, `to_item`, `from_item`,
+  `create`, `get`, `get_or_raise`, `exists`, `batch_get`, `query`, `scan`, `save`, `delete`,
+  `update`, `add`, `increment`, `decrement`, `refresh`, ...: `TypeError` at class creation), in
   pydantic models too; native models also reserve `validate`, `copy` and `to_dict`. Name the
   field differently and keep the stored name with `attribute_name=`
   (`search_query: Attr[str] = field(attribute_name="query")`; pydantic:
@@ -296,12 +293,10 @@ class Booking(dynamoxy.Model, table="bookings"):
         ...
 ```
 
-Hook points: `before_save`, `after_save` (create, put, save, batch puts), `before_update`,
-`after_update` (updates of instances: `update()` and the instance's `add()`, `increment()`,
-`decrement()`), `before_delete`, `after_delete`, `after_load`. They run in repositories and
-transactions alike; writes by key run none. `before_update` hooks can abort, but the update only
-writes its actions, so changes they make to the instance are not stored. Client hooks apply to
-any model and receive a `HookContext` (operation, model, client):
+The other hook points are `before_update`, `before_delete` and `after_delete`. Hooks run in
+repositories and transactions alike; writes by key run none. `before_update` hooks can abort, but
+the update only writes its actions, so changes they make to the instance are not stored. Client
+hooks apply to any model and receive a `HookContext` (operation, model, client):
 
 <!-- example: setup
 client = dynamoxy.testing.memory_client()
@@ -339,17 +334,20 @@ class Event(Model, table="events"):
 ```
 
 Index projections: `Projection.all()` (default), `Projection.keys_only()`,
-`Projection.include("a", "b")` (or the fields: `Projection.include(a, b)`). Index names default to the attribute name. Items without the
-index key attributes are not in the index (sparse indexes). For models with an entity type,
-dynamoxy also projects the type attribute (`_type`) into `KEYS_ONLY`/`INCLUDE` indexes it creates.
+`Projection.include("a", "b")` (or the fields: `Projection.include(a, b)`). Index names default
+to the attribute name. Items without the index key attributes are not in the index (sparse
+indexes). For models with an entity type, dynamoxy also projects the type attribute (`_type`)
+into `KEYS_ONLY`/`INCLUDE` indexes it creates.
 
 Key templates build keys from other fields (`partition_key(template="CUSTOMER#{customer_id}")`,
-`field(template="STATUS#{status}")`). Templated fields are derived, never passed to the
-constructor, and are recomputed on every write, including `update()` of the fields they use.
-A template whose field is `None`, or a value its codec stores as no attribute, stores no
-attribute at all (the item stays out of sparse indexes keyed on it). See section 9. Templates are
-rendered, never parsed: an item must store the fields a template uses, so a table written by
-another tool, whose keys hold values no attribute does, needs plain key fields (section 9).
+`field(template="STATUS#{status}")`; section 9 shows them in a shared table). Templated fields
+are derived, never passed to the constructor, and are recomputed on every write, including
+`update()` of the fields they use. A template whose field is `None`, or a value its codec stores
+as no attribute, stores no attribute at all (the item stays out of sparse indexes keyed on it).
+Text values of the fields a key template reads must not contain the template's separators (the
+non-alphanumeric characters around its fields, such as `#`): `order_id="5#LINE#1"` would address
+another item, so it raises `ValidationError` before any request. Templates are rendered, never
+parsed: an item must store the fields a template uses (section 9, existing layouts).
 
 ### Pydantic models
 
@@ -444,19 +442,31 @@ await users.refresh(user)  # reload in place
 many = await users.batch_get(["u1", "u2", "u3"])  # any number of keys; missing ones are skipped
 ```
 
+The model's classmethods are `create`, `get`, `get_or_raise`, `exists`, `batch_get`, `query`,
+`scan`, `key` and `from_item`; they take the client first (optional with a default client), then
+the same arguments as the repository's methods of the same names, and call `client.model(User)`,
+a plain repository (code that relies on a repository subclass's overrides calls the subclass).
+Every other operation (`count`, `batch_put`, `batch_delete`, `verify_unique`, ...) is only the
+repository's (`dynamoxy.current_client().model(User)` with a default client); count a partition
+with `await Order.query(client, customer_id="c1").count()`.
+
 Keys are given positionally (partition, then sort), by key field name, or by the fields a key
 template uses: `orders.get(customer_id="c1", order_id="o1")`. Positional values are the stored
 key: for a templated key they must have the template's form (`orders.get("CUSTOMER#c1",
-"ORDER#o1")`), else `ValidationError`; pass the template's fields instead. Text values of fields
-a key template reads must not contain its separators (`#`): `ValidationError` before any request,
-since `order_id="5#LINE#1"` would address another item. `User.key("u1")` builds a stored
-key for APIs that take one. The model's data classmethods are `create`, `get`, `get_or_raise`,
-`exists`, `batch_get`, `query`, `scan`, `key` and `from_item`: the reads take the same arguments
-as the repository's methods of the same names, after the client. Every other repository method
-(`count`, `batch_put`, `batch_delete`, `verify_unique`, ...) is only the repository's,
-`client.model(User)` (or `dynamoxy.current_client().model(User)` with a default client); count
-a partition with `await Order.query(client, customer_id="c1").count()`. These names are taken:
-a field named `exists` (or any of them) declares `attribute_name="exists"` under another name.
+"ORDER#o1")`), else `ValidationError`, so pass the template's fields instead. Key values (of
+reads, queries, `User.key(...)` and writes by key) are validated like stored values: a
+normalizing validator applies (`field(validators=(str.lower,))` makes `email="Ada@Example.com"`
+find `ada@example.com`), and a value the field refuses raises `ValidationError` before any
+request; conditions (`where()`, `filter()`) compare the value as given. Pydantic models run the
+field's pydantic validators on key values and on values `update()` sets, except validators that
+take a `ValidationInfo` and model validators.
+
+Stored keys (`{"user_id": "u1"}`, `User.key("u1")`) are used as they are by the calls that take
+one: `get`, `get_or_raise` and `exists` (in place of the key values), `query(key={...})` (the
+partition and sort key of the table or an index, by attribute name), `batch_get`, `update`,
+`delete`, `batch_delete` and transaction operations. Read an item whose key predates a
+constraint or validator with `users.get({"user_id": "Ada"})`, and index entries with
+`users.query(index=User.by_email, key={"email": "Ada@Example.com"})`.
 
 ### A default client
 
@@ -483,26 +493,12 @@ dynamoxy.set_default_client(None)  # clears it
   `client.model(User).save(user)` would.
 - Concurrent tasks do not see each other's blocks; a thread sees one only through a copied
   context (`asyncio.to_thread` copies it, and `threading.Thread` does on free-threaded 3.14+).
-- Web applications: a `use()` block in the lifespan does not reach request handlers (another
-  task); call `set_default_client(client)` there and `set_default_client(None)` before the
-  client closes, or wrap requests in `use()` with a middleware.
-- Tests: wrap each test in `with dynamoxy.use(memory_client):` (section 16).
+- Web applications set the process-wide default in the lifespan (section 12): a `use()` block
+  there does not reach request handlers, which run in other tasks. Tests use a `use()` block per
+  test (section 16), never the process-wide default.
 - Repository subclasses (`UserRepository(client)`), transactions, batch writers and
-  `client.table()` keep taking the client explicitly.
-
-Key values (of `get`, `query` and index queries, `User.key(...)`, writes by key) are validated
-like stored values: a normalizing validator applies (`field(validators=(str.lower,))` makes
-`email="Ada@Example.com"` find `ada@example.com`), and a value the field refuses raises
-`ValidationError` before any request, as the constructor does; conditions (`where()`, `filter()`) compare the value as given.
-Stored keys (`{"user_id": "u1"}`, `User.key(...)`) are used as they are by the calls that take
-one: `get`, `get_or_raise` and `exists` (in place of the key values), `query(key={...})` (the
-partition and sort key of the table or an index, by attribute name), `batch_get`, `update`,
-`delete`, `batch_delete` and transaction operations. Read an item whose key predates a
-constraint or validator with `users.get({"user_id": "Ada"})`, and index entries with
-`accounts.query(index=Account.by_email, key={"email": "Ada@Example.com"})`. Pydantic models
-run the field's pydantic validators on key values and on values `update()` sets, except
-validators that take a `ValidationInfo` and model validators (a field whose `PlainValidator`
-takes one has only its type checked).
+  `client.table()` keep taking the client explicitly. Pass clients explicitly where an
+  application has several.
 
 ### Queries
 
@@ -531,31 +527,33 @@ latest = await entries.query(account_id="a1", consistent=True).all()  # strongly
 ```
 
 Query builders are immutable: every method returns a new query, so queries can be shared and
-reused. `where()` takes the one sort key condition DynamoDB allows: a comparison, `between()` or
-`begins_with()` (combine bounds with `between()`); on a templated sort key it replaces the prefix
-condition dynamoxy adds. Conditions on any other attribute go in `filter()`, and `filter()` of a
-query takes no key attribute of what it reads: both raise `ValidationError` before any request,
-saying what to write instead (and which `index=` to query when the attribute is an index's sort
-key), as do `is_in()`, `!=` or `|` in `where()`. A query by an index's partition key needs
-`index=` (`users.query(index=User.by_email, email=...)`). Entries of a `KEYS_ONLY` or `INCLUDE` global index hold only some
-attributes: model reads of one need `.hydrate()` (the full items) or `.project(...)` (dicts of the
-attributes it holds) and raise `ValueError` otherwise, before any request; `count()` and
-`exists()` need neither. Local indexes read the missing attributes from the table.
-`.project(*fields, as_model=True)` returns partial instances instead of dicts (the keys are always
-read; other fields take their defaults, and required ones stay unset, raising `AttributeError`
-when read), for aggregations that need the model's properties. They can be `update()`d,
-`delete()`d and `refresh()`ed, by the key as read; `create()`, `put()`, `save()`, upserts, batch
-and transaction writes, `copy()` and `copy.replace()` of them raise `ValueError`, since they would
-store defaults for what was not read. A query filter
-on an attribute an index does not hold (global or local), a scan filter of such a global index
-(or of a local one that counts, hydrates or projects only what it holds), and a `.project(...)`
-of one from a global index without `.hydrate()`, raise `ValueError`: DynamoDB refuses them (or
-they would never match).
+reused. What DynamoDB would refuse is refused before any request, with a message that says what
+to write instead:
 
-Reads are eventually consistent by default. `consistent=True` on `query`, `scan` and `count` (as
-on `get`) reflects every write that succeeded before the read, at twice the read cost: use it to
-read your own writes. Global secondary indexes do not support it (`ValueError` before any
-request); the table and local indexes do.
+- `where()` takes the one sort key condition DynamoDB allows: a comparison, `between()` or
+  `begins_with()` (combine bounds with `between()`); on a templated sort key it replaces the
+  prefix condition dynamoxy adds. Another attribute, `is_in()`, `!=`, `|` or a second condition
+  there raise `ValidationError` (naming the `index=` whose sort key the attribute is, if any).
+- Conditions on other attributes go in `filter()`, which takes no key attribute of what the query
+  reads (`ValidationError`). A filter only reduces what is returned, not what is read and paid.
+- A query by an index's partition key needs `index=` (`users.query(index=User.by_email,
+  email=...)`); without it the partition key is missing (`ValueError`, naming the index).
+- Entries of a `KEYS_ONLY` or `INCLUDE` global index hold only some attributes: model reads of
+  one need `.hydrate()` (the full items) or `.project(...)` (dicts of the attributes it holds);
+  `count()` and `exists()` need neither. Local indexes read the missing attributes from the
+  table. Filters on attributes an index does not hold, and projections of them from a global
+  index without `.hydrate()`, raise `ValueError` (DynamoDB refuses them, or they would never
+  match).
+- `.project(*fields, as_model=True)` returns partial instances instead of dicts (the keys are
+  always read; other fields take their defaults, and required ones stay unset, raising
+  `AttributeError` when read). They can be `update()`d, `delete()`d and `refresh()`ed by the key
+  as read; writes that store the whole item (`create()`, `put()`, `save()`, upserts, batch and
+  transaction writes) and `copy()` of them raise `ValueError`.
+
+Reads are eventually consistent by default. `consistent=True` (on `get`, `query`, `scan` and
+`count`) reflects every write that succeeded before the read, at twice the read cost: use it to
+read your own writes. Global secondary indexes do not support it (`ValidationError` before any
+request) and show a write shortly after it succeeds; the table and local indexes do.
 
 ### Pagination
 
@@ -606,7 +604,7 @@ migrations). Results, cursors and errors are the same; a read that stops early m
 async for user in users.scan().filter(User.visits > 100):  # reads the whole table
     ...
 busy = await User.scan(client).filter(User.visits > 100).all()  # the same from the model
-everyone = await users.scan().segments(4).all()  # parallel scan, 16 segments at once (concurrency=)
+everyone = await users.scan().segments(4).all()  # parallel scan: 4 segments, up to concurrency=16 at once
 part = users.scan().segment(0, 8)  # one segment of a scan spread over workers
 ```
 
@@ -662,13 +660,8 @@ fields a key template uses. Keys can be stored keys or field values
 (`devices.update({"device_id": uuid}, ...)`).
 
 `User.create(client, ...)` validates its values like the constructor (type checkers check
-them too) and writes through `client.model(User)`, a plain repository: code that relies on the
-overrides of a repository subclass calls the subclass's `create()`. The client comes first, so
-a field may be named `client`, and is optional (`await User.create(user_id="u1", ...)` with a
-default client). `await user.create(client)` writes an instance built already the same way and
-returns it, stored and bound.
-
-Every write of a repository takes `condition=`; when it does not hold,
+them too); `await user.create(client)` writes an instance built already and returns it, stored
+and bound. Every write of a repository takes `condition=`; when it does not hold,
 `ConditionalCheckFailedError` is raised with `.item` set to the stored item.
 
 `upsert=True` creates the item when it is missing, so the result must be a complete item: fields
@@ -701,12 +694,10 @@ deleted = await user.delete()  # users.delete(user)
 `add(path, value)` adds to numbers, adds set elements and appends one element to lists (creating
 missing lists). `add`, `increment` and `decrement` take nested paths too
 (`player.increment(Player.stats["wins"])`) and validate the value against the attribute before
-any I/O. New instances, `copy()` results and unpickled instances are not bound: write them with
-a repository first (`await user.create(client)`, or build and write in one call with
-`User.create(client, ...)`). Their methods use the current client (`dynamoxy.use()` or
-`set_default_client()`) as `client.model(User)` would, and raise `RuntimeError` before any I/O
-without one. Instance
-updates check the version of versioned models; update hot counters by key instead.
+any I/O. New instances, `copy()` results and unpickled instances are not bound: their methods
+use the default client (section 4) as `client.model(User)` would, and raise `RuntimeError`
+before any I/O without one; write them with a repository first (`await user.create(client)`).
+Instance writes check the version of versioned models (section 7).
 
 ### Batches
 
@@ -800,14 +791,15 @@ async def rename(user_id: str, name: str) -> User:
     raise RuntimeError("too much contention")
 ```
 
-`update()` of an instance checks the version too; `update()` of a key does not (the atomic
-actions are safe without it). A version a client sent (an HTTP `If-Match`) needs no read:
+`update()`, `delete()` and the `add()`/`increment()` of an instance check the version too;
+`update()` of a key does not (the atomic actions are safe without it). A version a client sent
+(an HTTP `If-Match`) needs no read:
 `users.update(User.key(user_id), User.name.set(name), condition=User.version == expected)`
 raises `ConditionalCheckFailedError` (`.item` is the stored item; `ItemNotFoundError` when it is
 missing). Every write, `update()` by key included, gives the item a new version and
 `updated_at`: a counter on a versioned item (comments, views) makes every editor's version
-stale and moves it in indexes sorted by `updated_at`; keep such counters in an item of their
-own. Versions are random tokens (`Attr[str]`), not counters: an instance
+stale and moves it in indexes sorted by `updated_at`, so keep hot counters in an item of their
+own and update them by key. Versions are random tokens (`Attr[str]`), not counters: an instance
 loaded before the item was replaced or deleted and created again never matches them.
 
 ## 8. Transactions
@@ -841,8 +833,9 @@ async with client.transaction() as tx:  # commits when the block ends without an
 
 Model operations behave exactly like their repository counterparts (validation, hooks, versions,
 timestamps, unique guards, derived keys). Updated instances are refreshed after the commit.
-Limits: 100 operations (guard items count), 4 MB, and one operation per item (guard items
-included: two steps that take or free one unique value raise `ValidationError` before the commit).
+A transaction is all-or-nothing and costs twice the capacity of the same writes. Limits: 100
+operations (guard items count), 4 MB, and one operation per item (guard items included: two
+steps that take or free one unique value raise `ValidationError` before the commit).
 
 ```python
 try:
@@ -861,7 +854,8 @@ except dynamoxy.TransactionCanceledError as error:
 values too.
 
 dynamoxy's own retries of a commit reuse its idempotency token, so a retried commit is applied
-once. To make *your* retries idempotent (after a timeout, say), pass
+once, and a commit that puts or updates a model item settles an unknown outcome (section 13). To
+make *your* retries idempotent (after a timeout, say), pass
 `client.transaction(token=transfer_id)` (1 to 36 characters, unique across the account, e.g. a
 UUID): an identical transaction with the same token succeeds
 without being applied again for 10 minutes, and a different one raises
@@ -943,7 +937,9 @@ class Order(Model, table="app", entity="Order"):
   out.
 - Templates render numbers as stored (`Decimal("1.50")` → `1.5`) and format datetimes with a spec
   (`{placed_at:%Y-%m}`) in UTC, so items read back render the same keys.
-- `orders.query(index=Order.by_status, status="paid")` renders the index key from the template.
+- `orders.query(index=Order.by_status, status="paid")` renders the index key from the template;
+  a value the template stores as no attribute (`None`, `""`) raises `ValidationError`, since no
+  index entry can have it.
 - Updating `status` recomputes `gsi1pk` (dynamoxy reads the item first when the template needs
   fields the update does not set, and requires them unchanged when it writes: it reads again if
   another writer changed them).
@@ -953,16 +949,16 @@ class Order(Model, table="app", entity="Order"):
   raises `TypeError` for an `Admin` instance. Document fields refuse instances of subclasses of
   their document class.
 - Reads by key see the model's own items, as queries do: where the item with a key is another
-  model's (or a guard item), `get()` returns `None`, `exists()` `False`, `batch_get()` and
-  `transact_get()` skip it,
-  and `get_or_raise()` and `refresh()` raise `ItemNotFoundError` naming the other model. A key
-  from user input needs no special case for another entity's well-known id (a settings row).
-  `from_item()` of another model's item raises `ItemDecodeError`.
+  model's (or a guard item, section 6), `get()` returns `None`, `exists()` `False`,
+  `batch_get()` and `transact_get()` skip it, and `get_or_raise()` and `refresh()` raise
+  `ItemNotFoundError` naming the other model. A key from user input needs no special case for
+  another entity's well-known id (a settings row). `from_item()` of another model's item raises
+  `ItemDecodeError`.
 - `client.create_tables(Customer, Order)` creates the shared table once, with every index.
 - Existing layouts without `_type`: `entity=dynamoxy.SortKeyPrefix("round#")` (the model's items
   are those whose sort key starts with it: queries add `begins_with`, scans filter, writes and keys
-  without the prefix, `get()`'s too, raise `ValidationError`) or `entity=dynamoxy.FieldValue("record_type", "plan")`
-  (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
+  without the prefix, `get()`'s too, raise `ValidationError`) or
+  `entity=dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
   index key, declared `field(template="plan")`). Collections, `from_item()` and
   `streams.changes()` tell items apart the same way. When the old items do not store the values
   their keys hold (`sk = "EVT#<time>#<id>"` and no `time` attribute), declare the keys as plain
@@ -973,7 +969,7 @@ class Order(Model, table="app", entity="Order"):
   `SortKeyPrefix("header")` row). Its reads by key find no item where another model claims the
   item, its queries and scans leave such items out (prefixes in a query of the table are checked
   on the client, and `count()` then transfers the keys of the items it reads), and its writes
-  raise `ValueError` for a key that another model's sort key prefix claims (an update or delete
+  raise `ValidationError` for a key that another model's sort key prefix claims (an update or delete
   by key of an item that another model claims by its entity name is applied, and then raises
   `ItemDecodeError`).
 
@@ -1187,18 +1183,17 @@ async def lifespan(app: FastAPI):
             dynamoxy.set_default_client(None)
 ```
 
-docs/guides/security.md lists what an API must do itself (access from the session, never from a
-key or cursor; bounded input; allowlisted attribute names; least-privilege IAM). Give an API's
-client a `cursor_secret` (see Pagination) so the cursors it hands out are sealed,
-and treat `InvalidCursorError` like any other invalid input. Measure what a request costs with
+An API follows docs/guides/security.md (rule 9: access from the session, bounded input,
+allowlisted attribute names, sealed cursors, least-privilege IAM). Map `ValidationError`
+(`InvalidCursorError` included) to 422, `ItemNotFoundError` to 404,
+`ConditionalCheckFailedError` (its subclasses included) to 409, retryable errors to 503 and
+`WriteOutcomeUnknownError` to 504 (section 14). Measure what a request costs with
 `dynamoxy.collect()` (section 15) and expose it in logs.
 
 Tests of such an application build it with a memory client (a factory parameter of the app, or
 a dependency override) and run its lifespan around the requests: httpx's `ASGITransport` does not
 run lifespans, so wrap it in `async with app.router.lifespan_context(app):`, or use FastAPI's
-`TestClient(app)` as a context manager. Map `ValidationError` to 422, `ItemNotFoundError` to 404,
-`ConditionalCheckFailedError` (its subclasses included) to 409, retryable errors to 503 and
-`WriteOutcomeUnknownError` to 504 (section 14).
+`TestClient(app)` as a context manager.
 
 ### Idempotent consumers
 
@@ -1211,8 +1206,7 @@ For queue consumers that may see a message twice, make the write conditional on 
 Add new fields with defaults (old items decode with the default; `X | None` and set fields read
 them as `None` and an empty set, so backfill the default with `set_if_not_exists()` if they need
 it). Upgrade old shapes in `@dynamoxy.after_load`, and rewrite items in the background with a scan
-and `save()`. `save()` keeps attributes no field declares, so instances of an older version of the
-application do not erase what a newer one wrote; drop a retired attribute with
+and `save()`, which keeps attributes no field declares (section 5); drop a retired attribute with
 `update(item, F("old").remove())`.
 Changing a field's type: items stored with the old type raise `ItemDecodeError`, so rewrite them
 first (`repository.table.scan()` returns dicts), or declare both types (`Attr[int | str]`) until
@@ -1229,12 +1223,13 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `endpoint_url` | AWS | DynamoDB Local, emulators, VPC endpoints |
 | `timeout` | `10.0` | Time limit of one attempt (seconds) |
 | `connect_timeout` | `3.1` | Connection establishment |
-| `max_connections` | `128` | Requests in flight (and HTTP connections) per client; more calls at once wait for a slot (`request.queued`). Raise it for very high concurrency per process |
+| `max_connections` | `128` | Requests in flight (and HTTP connections) per client; calls beyond it wait for a slot (`request.queued`) for at most the attempt's `timeout` (then a retryable `TransportError` that sent nothing), never past `total_timeout`. Raise it for very high concurrency per process |
 | `connection_idle_timeout` | `30.0` | Idle connections closed after this; lower it for Lambda, where a frozen environment's connections may be gone |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths; more attempts for batch jobs |
-| `RetryPolicy(total_timeout=...)` | `None` | A request budget: the time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
+| `RetryPolicy(total_timeout=...)` | `None` | The time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
 | `RetryPolicy(budget=..., throttle_base_delay=..., throttle_max_delay=...)` | `500`, `1.0`, `20.0` | The client-wide retry budget (retries stop when an outage spends it; `None` disables it) and the longer backoff after throttling and between rounds of unprocessed batch items |
-| `table_prefix`, `table_names` | none | Environments sharing an account |
+| `cursor_secret` | none | Seal cursors in web APIs (section 4, "Pagination") |
+| `table_prefix`, `table_names` | none | Environments sharing an account (section 10) |
 | `consumed_capacity` | `"TOTAL"` | `"INDEXES"` for per-index costs, `"NONE"` to skip reporting |
 | `batch_concurrency`, `batch_max_rounds` | `4`, `8` | Large batch jobs |
 | `slow_operation_threshold` | none | Emit `request.slow` events for slow calls |
@@ -1242,32 +1237,31 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `logging` | every event to `dynamoxy.*` loggers | Levels per kind, disabled kinds, structured fields |
 | `event_buffer` | `10000` | Very bursty hooks |
 
-Retries cover throttling, server errors, transaction conflicts, replicated write conflicts of
-global tables, too many control-plane operations at once (`LimitExceededException`, with
-throttling's backoff; not the one online index a table builds at a time) and timeouts, with
-exponential backoff and full jitter; a signature refused because the host's clock is off is
-retried once, at once (the AWS SDK corrects its clock from the response). Conditional and
-validation failures are never retried. A write whose
-attempt timed out, lost its connection or got a 5xx may have been applied: it is sent again
-only when it applies once even when sent twice (transactions, puts, deletes, `SET` updates).
-Table operations check the table instead: a `create_tables()`, `delete_table()`, index or TTL
-change that its own lost attempt already applied succeeds, also when that was the last attempt;
-`create_backup()` and restores are not sent again and raise `WriteOutcomeUnknownError` naming
-the backup or table to look for.
-A failure to connect (refused, DNS, TLS, no file descriptors, and a connect timeout when
-`connect_timeout` is shorter than `timeout`) sent nothing: every write is sent again after it,
-increments too, and it never leaves the outcome unknown.
-Model writes store a random write id (`_wid`) and recognise their own earlier attempt by it, so
-a timed-out `create()`, `save()` or `increment()` that was applied succeeds, applied once.
-So do writes that set, change or remove a `unique` field's value (a transaction with their
-guard items, settled by the item's id), deletes of models with `unique` fields that check no
-version or condition (settled when the item is gone), `client.transaction()` commits that put or
-update a model item, and `repair_unique()` fixes.
-Otherwise (another writer wrote in between, other deletes, transactions that only delete, the
-dict-level API, models declared with `write_ids=False`)
-the call raises `WriteOutcomeUnknownError`, never a conflict error, and so
-does a write whose attempts ran out after one that may have been applied (never a retryable
-`ThrottlingError` or `InternalServerError`).
+### Retries and unknown outcomes
+
+- Retried, with exponential backoff and full jitter: throttling, server errors, transaction
+  conflicts, replicated write conflicts of global tables, too many control-plane operations at
+  once (`LimitExceededException`, with throttling's backoff; not the one online index a table
+  builds at a time) and timeouts. A signature refused because the host's clock is off is retried
+  once, at once (the AWS SDK corrects its clock from the response). Conditional and validation
+  failures are never retried.
+- A failure to connect (refused, DNS, TLS, no file descriptors, and a connect timeout when
+  `connect_timeout` is shorter than `timeout`) sent nothing: every write is sent again after it,
+  increments too.
+- A write whose attempt timed out, lost its connection or got a 5xx may have been applied: it is
+  sent again only when it applies once even when sent twice (transactions, puts, deletes, `SET`
+  updates).
+- Model writes store a random write id (`_wid`) and settle such an outcome by reading the item:
+  a `create()`, `put()`, `save()`, `update()` or `increment()` that was applied succeeds, applied
+  once, also when it writes the guard items of `unique` fields. So do deletes of models with
+  `unique` fields that check no version or condition (settled when the item is gone),
+  `client.transaction()` commits that put or update a model item, and `repair_unique()` fixes.
+  Table operations check the table: a `create_tables()`, `delete_table()`, index or TTL change
+  that its own lost attempt applied succeeds.
+- Otherwise (another writer wrote in between, other deletes, transactions that only delete or
+  check, the dict-level API, models declared with `write_ids=False`, `create_backup()` and
+  restores) the call raises `WriteOutcomeUnknownError`, never a conflict error or a retryable
+  `ThrottlingError`/`InternalServerError`: read the item (`.item`), then decide.
 
 ### Credentials and region
 
@@ -1487,12 +1481,9 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   nothing (`refuse_connection=True`). Faults belong to the store, so every client of it
   (`client.store`) meets them; they are used in the order they were injected, and
   `client.store.clear_faults()` drops the rest. A lost response followed by throttling of every
-  retry (`times=3`) leaves a delete's (of a model without `unique` fields), a transaction of
-  deletes' or a dict-level write's outcome unknown
-  (`WriteOutcomeUnknownError`); model `create()`, `put()`, `save()`, `update()` and
-  `increment()` find their write id and succeed instead, also when they write guard items of
-  `unique` fields (one `TransactWriteItems`: inject the faults on that operation), and so do
-  `client.transaction()` commits that put or update a model item.
+  retry (`times=3`) makes an unknown outcome, which settles or raises
+  `WriteOutcomeUnknownError` as section 13 says (writes with guard items of `unique` fields are
+  one `TransactWriteItems`: inject the faults on that operation).
 - Concurrent calls (`asyncio.gather`) interleave on the memory backend as they would on DynamoDB;
   `latency=` widens a race window.
 - `testing.purge_expired(client, at=...)` (synchronous; returns the number deleted): deletes
@@ -1513,19 +1504,15 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   attributes and transactions), `PartiQL*` for statements, `DescribeTable` and the table
   management operations for `ensure_tables()`.
 - **Limits** (DynamoDB's): items up to 400 KB, together with their entries in local indexes;
-  transactions up to 100 operations and 4 MB;
-  queries and scans read up to 1 MB per page; batch writes 25 and batch gets 100 per request
+  transactions up to 100 operations and 4 MB; queries and scans read up to 1 MB per page; batch writes 25 and batch gets 100 per request
   (dynamoxy chunks them); keys up to 2048 (partition) / 1024 (sort) bytes; numbers up to 38
   significant digits; lists and maps nested up to 32 levels; no empty sets.
-- **Consistency**: global secondary indexes are eventually consistent (no `consistent=True` reads);
-  a write is visible in a GSI shortly after it succeeds.
 - **Global tables**: guarantees hold per Region. In multi-Region eventual consistency (MREC)
   mode, transactions are atomic only in their Region and concurrent writes in two Regions are
   last writer wins, so unique values and versions are checked per Region: route a key's writes
   to one home Region. Multi-Region strong consistency (MRSC) has no transactions (so no `unique`
-  fields or `client.transaction()`), no TTL and no local indexes; its
-  `ReplicatedWriteConflictException` applied nothing and is retried (`ReplicatedWriteConflictError`
-  after the last attempt).
+  fields or `client.transaction()`), no TTL and no local indexes; a replicated write conflict
+  applied nothing and is retried (`ReplicatedWriteConflictError` after the last attempt).
 - **Hot partitions**: spread writes over many partition key values; a single partition serves
   about 3000 reads and 1000 writes per second.
 - **Costs**: `consumed_capacity` and `dynamoxy.collect()` show what each request costs; unique
