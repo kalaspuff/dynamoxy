@@ -346,6 +346,10 @@ class EventDispatcher:
                     event.kind.value,
                 )
                 raise
+            except (KeyboardInterrupt, SystemExit):
+                raise  # stops the event loop, as asyncio means it to
+            except BaseException as error:  # noqa: BLE001 - not left in the task, where nobody retrieves it
+                self._hook_failed(event, hook, error, isolated=context is not None)
 
         try:
             loop = asyncio.get_running_loop()
@@ -380,7 +384,7 @@ class EventDispatcher:
             _logger.warning("dropped %d events for async hooks while hook_tasks were running", self._dropping)
             self._dropping = 0
 
-    def _hook_failed(self, event: Event, hook: EventHook, error: Exception, *, isolated: bool = False) -> None:
+    def _hook_failed(self, event: Event, hook: EventHook, error: BaseException, *, isolated: bool = False) -> None:
         name = getattr(hook, "__qualname__", repr(hook))
         if event.kind is EventKind.HOOK_FAILED:  # never recurse
             _logger.error("event hook %s failed while handling hook.failed: %r", name, error)
