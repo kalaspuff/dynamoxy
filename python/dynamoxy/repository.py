@@ -80,7 +80,17 @@ from dynamoxy.errors import (
     validation_error,
 )
 from dynamoxy.events import EventKind
-from dynamoxy.expressions import Condition, ExpressionBuilder, F, UpdateAction, Value, and_, as_condition, or_
+from dynamoxy.expressions import (
+    Condition,
+    ExpressionBuilder,
+    F,
+    IfNotExists,
+    UpdateAction,
+    Value,
+    and_,
+    as_condition,
+    or_,
+)
 from dynamoxy.query import ItemCheck, Query, QueryKeys, Scan
 from dynamoxy.schema import (
     WRITE_ID_ATTRIBUTE,
@@ -1036,6 +1046,28 @@ class Repository[M]:
             item[WRITE_ID_ATTRIBUTE] = new_write_id()
         return item, changes, expected
 
+    def _check_default(self, spec: FieldSpec, action: UpdateAction) -> None:
+        """Checks the value ``set_if_not_exists()`` would store as a value set outright is checked.
+
+        Raises:
+            ValidationError: The field refuses the value (a separator of a key template it feeds,
+                a constraint).
+        """
+        operand = action.operand
+        if not (action.kind == "SET" and isinstance(operand, IfNotExists) and isinstance(operand.default, Value)):
+            return
+        value = operand.default.value
+        if value is None:
+            return
+        decoded = spec.codec.decode(value)
+        try:
+            spec.validate(decoded)
+        except ValueError as error:
+            model = self.model_class.__name__
+            raise validation_error(
+                f"{model}.{spec.name}: {error}", [FieldError(spec.name, str(error), decoded)]
+            ) from None
+
     def _refuse_partial(self, instance: M, operation: str) -> None:
         """Refuses a write of the whole item from an instance that holds only the fields a projection read.
 
@@ -1395,6 +1427,7 @@ class Repository[M]:
                     literals[spec.name] = self._after_removal(spec)
                     removed.add(spec.name)
                 else:
+                    self._check_default(spec, action)
                     continue
                 # Values set outright must satisfy the field like a constructor argument would
                 # (arithmetic such as add() cannot be checked locally: guard it with a condition);

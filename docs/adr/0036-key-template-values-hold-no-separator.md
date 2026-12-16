@@ -39,8 +39,12 @@ from it when the template has one field. Rendering would give positional values 
   a field that a template reads must not contain them: the field's check refuses it with
   `ValidationError` (the message names the separator and the template, not the value), wherever
   values are checked: constructors and assignments of native models, every write (pydantic
-  models included), update actions, and keys built from field values. This holds for derived
-  index keys (`field(template="TEAM#{team}")`) too. Values with a format spec are checked before
+  models included), update actions (`set()` and `set_if_not_exists()`), and keys built from field
+  values. This holds for derived index keys (`field(template="TEAM#{team}")`) too. A primary key
+  field without a template of its own that a template reads (`user_id` of
+  `field(template="USER#{user_id}")`) addresses its item by its own value: keys of reads and
+  writes by key take a value with a separator, so stored items stay reachable, while writes of
+  the whole item refuse it. Values with a format spec are checked before
   formatting; other types (numbers, datetimes, UUIDs, enums) are not checked.
 - A layout whose values must hold a separator names their fields in
   `KeyTemplate("FILE#{path}", allow_separators=["path"])`, passed as `template=`, and takes on
@@ -62,4 +66,5 @@ from it when the template has one field. Rendering would give positional values 
   template, raise `ValidationError`. Applications that stored such values on purpose name the
   fields in `allow_separators`; items already stored are read as before.
 - Each check costs a scan of the value for the template's few separators, only for fields that
-  templates read, and a regular expression match per templated key given directly.
+  templates read, and a scan of each templated key given directly for the template's texts in
+  order (linear in its length: no regular expression that a crafted value could make backtrack).

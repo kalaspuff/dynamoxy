@@ -144,11 +144,14 @@ class KeyTemplate:
         self.separators: str = "".join(
             dict.fromkeys(char for literal, _, _ in parts for char in literal if not char.isalnum())
         )
-        # What a value of the key can be: the literal text, anything in place of each placeholder.
-        self._shape = re.compile(
-            "".join(re.escape(literal) + (".*" if name is not None else "") for literal, name, _ in parts),
-            re.DOTALL,
-        )
+        # What a value of the key can be: the literal texts in order, anything in place of each
+        # placeholder (the texts between placeholders; see fits()).
+        literals: list[str] = [""]
+        for literal, name, _ in parts:
+            literals[-1] += literal
+            if name is not None:
+                literals.append("")
+        self._literals: tuple[str, ...] = tuple(literals)
 
     @property
     def fields(self) -> list[str]:
@@ -176,7 +179,24 @@ class KeyTemplate:
         ``"SHOP#s1"`` fits ``"SHOP#{shop_id}"``, ``"s1"`` does not; a constant template fits only
         itself. Values that are not text are left to the field's codec.
         """
-        return not isinstance(value, str) or self._shape.fullmatch(value) is not None
+        if not isinstance(value, str):
+            return True
+        literals = self._literals
+        if len(literals) == 1:
+            return value == literals[0]
+        # Linear in the length of the value: the first text starts it, the last ends it, and each
+        # text between is found leftmost after the one before (which leaves the most room for the
+        # rest), so that no value from a request makes it backtrack.
+        first, last = literals[0], literals[-1]
+        if len(value) < len(first) + len(last) or not value.startswith(first) or not value.endswith(last):
+            return False
+        position, end = len(first), len(value) - len(last)
+        for literal in literals[1:-1]:
+            found = value.find(literal, position, end)
+            if found < 0:
+                return False
+            position = found + len(literal)
+        return True
 
     def render(self, values: Mapping[str, Any], codecs: Mapping[str, Codec[Any]]) -> str | None:
         """The key for ``values`` (Python values by field name), or ``None`` if one is missing.
@@ -1155,6 +1175,15 @@ class ModelSchema:
             (name, self.fields[name].validate if self.fields[name].outside_validator is not None else check)
             for name, check, _ in self._validated
         )
+        # A primary key field that only other templates read (`field(template="USER#{user_id}")`)
+        # addresses its item by its own value: reads and writes by key take a stored value that
+        # holds a separator, which writes of the whole item refuse (ADR 0036).
+        for spec in self._key_specs:
+            if spec.template is None and spec.separators:
+                plain = dataclasses.replace(spec, separators=())
+                self._key_checks[spec.name] = (
+                    plain.validate if plain.outside_validator is not None else _value_check(plain)
+                )
         # (name, attribute, encode, spec) in field order.
         self._encoders: tuple[tuple[str, str, Callable[[Any], Any], FieldSpec], ...] = tuple(
             (spec.name, spec.attribute, spec.codec.encode, spec) for spec in fields

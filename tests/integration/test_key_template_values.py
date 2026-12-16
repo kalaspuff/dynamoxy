@@ -194,3 +194,44 @@ async def test_stored_keys_given_directly_must_fit_their_templates(client: dynam
     with pytest.raises(dynamoxy.ValidationError, match=r"Shop\.sk: must be 'PROFILE'"):
         Shop.key(shop_id="s1", sk="X")
     assert (await shops.get_or_raise(shop_id="s1")).name == "Tea"
+
+
+class Account(Model, table="accounts-301", entity="Account"):
+    """A plain partition key that an index key template reads."""
+
+    account_id: Attr[str] = partition_key()
+    gsi1pk: Attr[str] = field(template="ACCOUNT#{account_id}")
+
+
+async def test_set_if_not_exists_is_checked_as_set_is(client: dynamoxy.Client) -> None:
+    await client.create_tables(Member)
+    member = await Member.create(client, org="a", user="b")
+    await client.model(Member).update(member, Member.team.remove())
+    with pytest.raises(dynamoxy.ValidationError, match=r"team: must not contain '#'"):
+        await client.model(Member).update(member, Member.team.set_if_not_exists("x#y"))
+    assert (await client.model(Member).get_or_raise(org="a", user="b")).team == "none"
+
+
+async def test_a_plain_key_that_a_template_reads_still_addresses_stored_items(client: dynamoxy.Client) -> None:
+    # An item stored with a separator in its plain key: reads, updates and deletes by the value
+    # address it; new writes of the value are refused, since its index key would be ambiguous.
+    await client.create_tables(Account)
+    accounts = client.model(Account)
+    await accounts.table.put({"account_id": "a#b", "gsi1pk": "ACCOUNT#a#b", "_type": "Account"})
+    assert (await accounts.get("a#b")) is not None
+    assert (await accounts.get(account_id="a#b")) is not None
+    assert Account.key("a#b") == {"account_id": "a#b"}
+    await accounts.delete("a#b")
+    assert await accounts.get("a#b") is None
+    with pytest.raises(dynamoxy.ValidationError, match=r"account_id: must not contain '#'"):
+        await Account.create(client, account_id="c#d")
+
+
+def test_fits_takes_linear_time_on_values_that_do_not_fit() -> None:
+    template = KeyTemplate("CODE#{a}#{b}#{c}#{d}#END")
+    assert template.fits("CODE#1#2#3#4#END")
+    assert template.fits("CODE#####END")
+    assert not template.fits("CODE####END")
+    assert not template.fits("CODE#" + "#" * 200_000)  # the regular expression took minutes for 800
+    assert KeyTemplate("A{a}A").fits("AA")
+    assert not KeyTemplate("AB{a}BA").fits("ABA")
