@@ -292,7 +292,10 @@ paid = await orders.query(index="by_status", status="paid").hydrate().prefetch(2
 ```
 
 Pages, cursors, limits and errors are those of a read without it; an error of a request made
-ahead is raised when the read reaches its page. When a read stops early (`break`, `first()`, a
+ahead is raised when the read reaches its page. The requests ahead (like the segments of a
+parallel scan) are made in a task beside the reader, and so their middleware runs there: when it
+cancels that task, the read raises `asyncio.CancelledError`, as it does when the same middleware
+cancels a read without `prefetch()`. When a read stops early (`break`, `first()`, a
 limit), the requests ahead are cancelled, but up to `pages` pages may have been read for
 nothing, and their read capacity is consumed. With a round trip of 5 ms and 5 ms of work per
 page, 20 pages took 340 ms one after the other and 185 ms with `prefetch()` (in memory, with
