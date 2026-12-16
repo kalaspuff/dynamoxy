@@ -240,7 +240,7 @@ def _location(annotation: Any, loc: tuple[int | str, ...]) -> str:
             continue
         if isinstance(annotation, type) and issubclass(annotation, BaseModel):
             fields = annotation.model_fields
-            name = part if part in fields else next((key for key, info in fields.items() if info.alias == part), None)
+            name = part if part in fields else next((key for key, info in fields.items() if part in _names(info)), None)
             if name is not None:
                 text += f".{part}" if text else part
                 annotation = fields[name].annotation
@@ -252,6 +252,17 @@ def _location(annotation: Any, loc: tuple[int | str, ...]) -> str:
             arguments[1] if isinstance(origin, type) and issubclass(origin, Mapping) and len(arguments) == 2 else None
         )
     return text
+
+
+def _names(info: FieldInfo) -> set[str]:
+    """The names under which pydantic may locate a field's problems: its alias and validation aliases."""
+    names = {info.alias} if isinstance(info.alias, str) else set()
+    alias = info.validation_alias
+    if isinstance(alias, str):
+        names.add(alias)
+    elif isinstance(alias, AliasChoices):
+        names.update(choice for choice in alias.choices if isinstance(choice, str))
+    return names
 
 
 def _unwrapped(annotation: Any) -> Any:

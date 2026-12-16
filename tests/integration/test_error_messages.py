@@ -203,3 +203,21 @@ async def test_pydantic_messages_leave_map_keys_out(client: dynamoxy.Client) -> 
     with pytest.raises(ValueError, match=r"^PointsRoot: \.<key>: Input should be") as refused:
         codec.validate({PERSON: "x"})
     assert PERSON not in str(refused.value)
+
+
+class Labelled(dynamoxy.PydanticModel, table="labelled-303"):
+    """Fields pydantic reads under a validation alias (``_input_keys``)."""
+
+    labelled_id: Annotated[str, dynamoxy.PartitionKey()]
+    name: dict[str, Annotated[int, pydantic.Field(gt=0)]] = pydantic.Field(
+        default_factory=dict, validation_alias=pydantic.AliasChoices("label", "name")
+    )
+
+
+async def test_pydantic_messages_name_fields_read_under_a_validation_alias(client: dynamoxy.Client) -> None:
+    await client.create_tables(Labelled)
+    labelled = client.model(Labelled)
+    await labelled.table.put({"labelled_id": "l1", "name": {PERSON: -1}})
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"label\.<key>: Input should be greater") as caught:
+        await labelled.get("l1")
+    assert_private(caught.value, PERSON)
