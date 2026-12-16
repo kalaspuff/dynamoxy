@@ -899,6 +899,8 @@ impl Client {
         let deadline = self.deadline(started);
         // Tokens the last retry took from the budget (0: no retry).
         let mut retry_cost = 0;
+        // The tokens of a retry not sent yet, given back if the call ends (or is dropped) first.
+        let mut unsent: Option<crate::retry::Refund<'_>> = None;
         // The error of the attempt before the backoff that just ended.
         let mut previous: Option<Error> = None;
         // Whether an attempt was retried after a clock skew error (only one is).
@@ -929,7 +931,12 @@ impl Client {
             // A slot for the attempt, before its timer starts; waiting for one counts in the
             // call's duration and ends at the deadline like a backoff.
             let slot = match self.slot(deadline, operation, table).await {
-                Ok(slot) => slot,
+                Ok(slot) => {
+                    if let Some(retry) = unsent.take() {
+                        retry.keep();
+                    }
+                    slot
+                }
                 Err(NoSlot::Timeout) => {
                     let max_connections = config.max_connections.unwrap_or_default();
                     if let Some(error) = last {
@@ -1102,10 +1109,10 @@ impl Client {
                     .field("attempt", attempts)
                     .field("delay_ms", delay.as_millis())
             });
-            // A call cancelled in its backoff never sends the retry: it gives the tokens back.
-            let refund = crate::retry::Refund::new(self.inner.budget.as_ref(), cost);
+            // A call cancelled in its backoff, or in the wait for a slot that follows, never sends
+            // the retry: it gives the tokens back.
+            unsent = Some(crate::retry::Refund::new(self.inner.budget.as_ref(), cost));
             tokio::time::sleep(delay).await;
-            refund.keep();
             previous = Some(error);
         };
         // A success gives the budget one token, or the last retry's tokens back.
@@ -2119,9 +2126,13 @@ impl Client {
                 break;
             }
             // Sending a failed request again is a retry: it takes tokens from the budget.
+            let mut taken_now = 0;
             if let Some(failed) = &error {
                 match self.take_retry_tokens(failed) {
-                    Some(taken) => resent = taken,
+                    Some(taken) => {
+                        resent = taken;
+                        taken_now = taken;
+                    }
                     None => {
                         reason = "retry_budget";
                         break;
@@ -2141,7 +2152,10 @@ impl Client {
                     .field("count", count)
                     .field("round", round)
             });
+            // A batch cancelled in the backoff gives back the tokens of the resend it never sent.
+            let unsent = crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now);
             tokio::time::sleep(delay).await;
+            unsent.keep();
         }
         let count = chunk.len();
         self.emit(EventKind::BatchIncomplete, || {
@@ -2274,9 +2288,13 @@ impl Client {
                 break;
             }
             // Sending a failed request again is a retry: it takes tokens from the budget.
+            let mut taken_now = 0;
             if let Some(failed) = &error {
                 match self.take_retry_tokens(failed) {
-                    Some(taken) => resent = taken,
+                    Some(taken) => {
+                        resent = taken;
+                        taken_now = taken;
+                    }
                     None => {
                         reason = "retry_budget";
                         break;
@@ -2296,7 +2314,10 @@ impl Client {
                     .field("count", count)
                     .field("round", round)
             });
+            // A batch cancelled in the backoff gives back the tokens of the resend it never sent.
+            let unsent = crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now);
             tokio::time::sleep(delay).await;
+            unsent.keep();
             round += 1;
         }
         let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();

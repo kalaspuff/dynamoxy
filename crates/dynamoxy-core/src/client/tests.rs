@@ -2006,3 +2006,48 @@ async fn a_call_cancelled_in_its_backoff_gives_back_the_tokens_of_the_retry_it_n
     assert_eq!(client.retry_budget().unwrap().available(), 100, "no retry was sent: no token is spent");
     backend.clear_faults();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_never_gets_a_slot_gives_its_tokens_back() {
+    // As above, with a budget: the put's retry waits for the slot until its timeout and is never
+    // sent, so the 14 tokens it took come back.
+    let client = client_with_table(ClientConfig {
+        max_connections: Some(1),
+        timeout: 3.0,
+        ..retry(RetryConfig { max_attempts: 3, base_delay: 0.01, max_delay: 0.01, budget: Some(100), ..config().retry })
+    })
+    .await;
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(fail_with("PutItem", "InternalServerError", "internal", 1)).unwrap();
+    backend.inject_fault(latency("GetItem", 2, 2)).unwrap();
+    let (sent, _, _) = tokio::join!(client.put_item(put("p")), client.get_item(get("a")), client.get_item(get("b")));
+    assert_eq!(sent.stats.attempts, 1);
+    assert_eq!(client.retry_budget().unwrap().available(), 100);
+
+    // Cancelled (dropped) while it waits for the slot: the same.
+    backend.inject_fault(fail_with("PutItem", "InternalServerError", "internal", 1)).unwrap();
+    backend.inject_fault(latency("GetItem", 2, 1)).unwrap();
+    let (cancelled, _) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(1), client.put_item(put("p"))),
+        client.get_item(get("a"))
+    );
+    assert!(cancelled.is_err());
+    assert_eq!(client.retry_budget().unwrap().available(), 100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_cancelled_in_its_backoff_gives_back_the_tokens_of_the_resend() {
+    let config = RetryConfig { max_attempts: 1, budget: Some(100), ..config().retry };
+    let client = client_with_table(retry(config)).await;
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(throttle("BatchWriteItem", 100)).unwrap();
+    backend.inject_fault(throttle("BatchGetItem", 100)).unwrap();
+    for _ in 0..10 {
+        let writes = client.batch_write(puts("items", "k", 10), ReturnConsumedCapacity::None);
+        assert!(tokio::time::timeout(Duration::from_micros(1), writes).await.is_err());
+        let reads = client.batch_get(keys("items", "k", 10), ReturnConsumedCapacity::None);
+        assert!(tokio::time::timeout(Duration::from_micros(1), reads).await.is_err());
+    }
+    assert_eq!(client.retry_budget().unwrap().available(), 100, "no resend was sent: no token is spent");
+    backend.clear_faults();
+}
