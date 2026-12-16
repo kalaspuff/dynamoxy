@@ -442,10 +442,11 @@ await users.refresh(user)  # reload in place
 many = await users.batch_get(["u1", "u2", "u3"])  # any number of keys; missing ones are skipped
 ```
 
-The model's classmethods are `create`, `get`, `get_or_raise`, `exists`, `batch_get`, `query`,
-`scan`, `key` and `from_item`; they take the client first (optional with a default client), then
-the same arguments as the repository's methods of the same names, and call `client.model(User)`,
-a plain repository (code that relies on a repository subclass's overrides calls the subclass).
+The model's classmethods `create`, `get`, `get_or_raise`, `exists`, `batch_get`, `query` and
+`scan` take the client first (optional with a default client), then the same arguments as the
+repository's methods of the same names, and call `client.model(User)`, a plain repository (code
+that relies on a repository subclass's overrides calls the subclass). `User.key(...)` and
+`User.from_item(item)` take no client.
 Every other operation (`count`, `batch_put`, `batch_delete`, `verify_unique`, ...) is only the
 repository's (`dynamoxy.current_client().model(User)` with a default client); count a partition
 with `await Order.query(client, customer_id="c1").count()`.
@@ -541,9 +542,9 @@ to write instead:
 - Entries of a `KEYS_ONLY` or `INCLUDE` global index hold only some attributes: model reads of
   one need `.hydrate()` (the full items) or `.project(...)` (dicts of the attributes it holds);
   `count()` and `exists()` need neither. Local indexes read the missing attributes from the
-  table. Filters on attributes an index does not hold, and projections of them from a global
-  index without `.hydrate()`, raise `ValueError` (DynamoDB refuses them, or they would never
-  match).
+  table. Query filters on attributes an index does not hold, and projections of them from a
+  global index without `.hydrate()`, raise `ValidationError` (DynamoDB refuses them); a scan
+  filter of them raises `ValueError` (it would never match).
 - `.project(*fields, as_model=True)` returns partial instances instead of dicts (the keys are
   always read; other fields take their defaults, and required ones stay unset, raising
   `AttributeError` when read). They can be `update()`d, `delete()`d and `refresh()`ed by the key
@@ -570,7 +571,7 @@ Cursors come back from clients: `after()` raises `InvalidCursorError`, a `Valida
 partition, or (model reads) one without the key attributes of what the query reads. By default a cursor is
 base64url JSON of the last key read: clients can read the key values in it and change it. In a
 web API, give the client a secret and cursors are sealed: encrypted, authenticated and bound to
-the query's table, index and partition, so they neither show keys nor continue another query:
+the operation and the query's table, index and partition, so they neither show keys nor continue another query:
 
 <!-- example: no-run: reads a secret from the environment and connects to AWS -->
 ```python
@@ -938,8 +939,8 @@ class Order(Model, table="app", entity="Order"):
 - Templates render numbers as stored (`Decimal("1.50")` → `1.5`) and format datetimes with a spec
   (`{placed_at:%Y-%m}`) in UTC, so items read back render the same keys.
 - `orders.query(index=Order.by_status, status="paid")` renders the index key from the template;
-  a value the template stores as no attribute (`None`, `""`) raises `ValidationError`, since no
-  index entry can have it.
+  `None`, or a value its codec stores as no attribute (an empty set), raises `ValidationError`,
+  since no index entry can have it.
 - Updating `status` recomputes `gsi1pk` (dynamoxy reads the item first when the template needs
   fields the update does not set, and requires them unchanged when it writes: it reads again if
   another writer changed them).
