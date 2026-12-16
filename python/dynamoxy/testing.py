@@ -32,7 +32,7 @@ from dynamoxy.client import Client, RetryPolicy
 from dynamoxy.errors import ResourceInUseError
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable
+    from collections.abc import Generator, Iterable, Sequence
 
     from dynamoxy.events import Event
 
@@ -45,6 +45,7 @@ _ERROR_CODES = {
     "unavailable": "ServiceUnavailable",
     "conflict": "TransactionConflictException",
     "access_denied": "AccessDeniedException",
+    "replicated_write_conflict": "ReplicatedWriteConflictException",
 }
 
 
@@ -136,6 +137,7 @@ def inject_fault(
     lose_response: bool = False,
     refuse_connection: bool = False,
     times: int = 1,
+    throttling_reasons: Sequence[str] | None = None,
 ) -> None:
     """Makes the next ``times`` matching calls fail, wait, lose their response or skip batch items.
 
@@ -157,6 +159,9 @@ def inject_fault(
             refused (or DNS, TLS or file descriptors fail): the client sees a ``TransportError``
             that sent nothing, so it retries every write, and nothing is applied.
         times: Number of calls affected.
+        throttling_reasons: With ``error``: the ``ThrottlingReasons`` DynamoDB gives a throttling
+            error (``["TableWriteKeyRangeThroughputExceeded"]``), which ``ThrottlingError.reasons``,
+            ``request.throttled`` events and spans carry; each names ``table``'s ARN when it is given.
     """
     code = _ERROR_CODES.get(error, error) if error is not None else None
     _store(target).inject_fault(
@@ -169,6 +174,7 @@ def inject_fault(
         lose_response=lose_response,
         refuse_connection=refuse_connection,
         times=times,
+        throttling_reasons=list(throttling_reasons) if throttling_reasons is not None else None,
     )
 
 

@@ -73,7 +73,24 @@ tokio::task_local! {
 
 /// The tokens a retry after `error` takes from the retry budget.
 fn retry_cost_of(error: &Error) -> u32 {
-    if error.kind() == Some(ErrorKind::Throttling) { THROTTLING_RETRY_COST } else { RETRY_COST }
+    if error.backs_off_as_throttling() { THROTTLING_RETRY_COST } else { RETRY_COST }
+}
+
+/// The `reasons` field of a `request.throttled` event: DynamoDB's throttling reasons, with the
+/// table or index each names (`TableWriteKeyRangeThroughputExceeded
+/// arn:aws:dynamodb:...:table/users`), comma-separated; empty (no field) when DynamoDB gave none.
+fn throttling_reasons_field(error: &Error) -> String {
+    error.as_service().map_or_else(String::new, |service| {
+        service
+            .throttling_reasons
+            .iter()
+            .map(|reason| match &reason.resource {
+                Some(resource) => format!("{} {resource}", reason.reason),
+                None => reason.reason.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
 }
 
 /// The message of `batch.incomplete`.
@@ -858,6 +875,8 @@ impl Client {
         let mut retry_cost = 0;
         // The error of the attempt before the backoff that just ended.
         let mut previous: Option<Error> = None;
+        // Whether an attempt was retried after a clock skew error (only one is).
+        let mut skew_retried = false;
         let total_timeout = config.retry.total_timeout.unwrap_or_default();
         let result = loop {
             // Calls in progress finish their retries after `close()`; new calls are refused.
@@ -931,14 +950,23 @@ impl Client {
             if error.kind() == Some(ErrorKind::Throttling) {
                 throttles += 1;
                 self.emit(EventKind::RequestThrottled, || {
-                    Event::new(EventKind::RequestThrottled, format!("{} was throttled", operation.as_str()))
-                        .field("operation", operation.as_str())
-                        .field("table", table)
-                        .field("code", error.as_service().map_or("", |service| service.code.as_str()))
-                        .field("attempt", attempts)
+                    let event =
+                        Event::new(EventKind::RequestThrottled, format!("{} was throttled", operation.as_str()))
+                            .field("operation", operation.as_str())
+                            .field("table", table)
+                            .field("code", error.as_service().map_or("", |service| service.code.as_str()))
+                            .field("attempt", attempts);
+                    let reasons = throttling_reasons_field(&error);
+                    if reasons.is_empty() { event } else { event.field("reasons", reasons) }
                 });
             }
             if !error.is_retryable() {
+                break Err(error);
+            }
+            // The SDK corrected its clock from the response: one retry, at once, fixes a clock
+            // skew error. Another one means the clock is still off.
+            let skewed = error.kind() == Some(ErrorKind::ClockSkew);
+            if skewed && std::mem::replace(&mut skew_retried, true) {
                 break Err(error);
             }
             // Also on the last attempt: one that may have been applied leaves the outcome unknown
@@ -975,9 +1003,13 @@ impl Client {
                 });
                 break Err(error);
             }
-            let throttled = error.kind() == Some(ErrorKind::Throttling);
-            let delay =
-                if throttled { throttle_backoff(&config.retry, attempts) } else { backoff(&config.retry, attempts) };
+            let delay = if skewed {
+                Duration::ZERO
+            } else if error.backs_off_as_throttling() {
+                throttle_backoff(&config.retry, attempts)
+            } else {
+                backoff(&config.retry, attempts)
+            };
             // No retry that would start past the deadline: the call ends with this attempt's error.
             if let Some(deadline) = deadline
                 && Instant::now().checked_add(delay).is_none_or(|start| start >= deadline)

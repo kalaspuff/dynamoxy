@@ -11,7 +11,8 @@
 //! │   ├── TransactionConflictError
 //! │   ├── TransactionInProgressError
 //! │   ├── IdempotentParameterMismatchError
-//! │   ├── ThrottlingError
+//! │   ├── ThrottlingError              .reasons (ThrottlingReason: reason, resource)
+//! │   ├── ReplicatedWriteConflictError
 //! │   ├── ResourceNotFoundError
 //! │   ├── ResourceInUseError
 //! │   ├── LimitExceededError
@@ -19,6 +20,7 @@
 //! │   ├── DuplicateItemError
 //! │   ├── BackupError
 //! │   ├── AccessDeniedError
+//! │   ├── ClockSkewError
 //! │   └── InternalServerError
 //! ├── TransportError                   network failures and timeouts
 //! ├── CredentialsError                 AWS credentials missing or invalid
@@ -37,9 +39,13 @@ use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyList, PyTuple, PyType};
 
 use crate::convert::item_to_py;
+
+/// `dynamoxy.errors.ThrottlingReason`, imported when a throttling error first carries reasons.
+static THROTTLING_REASON: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 create_exception!(dynamoxy.errors, DynamoxyError, PyException, "Base class of all dynamoxy errors.");
 create_exception!(dynamoxy.errors, ConfigurationError, DynamoxyError, "Invalid client configuration.");
@@ -81,7 +87,19 @@ create_exception!(
     ServiceError,
     "A client request token was reused with other parameters."
 );
-create_exception!(dynamoxy.errors, ThrottlingError, ServiceError, "DynamoDB throttled the request.");
+create_exception!(
+    dynamoxy.errors,
+    ThrottlingError,
+    ServiceError,
+    "DynamoDB throttled the request; `.reasons` says which limit of which table or index, when DynamoDB does."
+);
+create_exception!(
+    dynamoxy.errors,
+    ReplicatedWriteConflictError,
+    ServiceError,
+    "A write to a multi-Region strongly consistent global table met a write of the same item in another Region \
+     (nothing was applied)."
+);
 create_exception!(dynamoxy.errors, ResourceNotFoundError, ServiceError, "The table, index or backup does not exist.");
 create_exception!(dynamoxy.errors, ResourceInUseError, ServiceError, "The table exists already or is being changed.");
 create_exception!(
@@ -103,6 +121,12 @@ create_exception!(
     AccessDeniedError,
     ServiceError,
     "The credentials are not allowed to perform the request."
+);
+create_exception!(
+    dynamoxy.errors,
+    ClockSkewError,
+    ServiceError,
+    "DynamoDB refused the request's signature because the host's clock is more than 5 minutes off."
 );
 create_exception!(dynamoxy.errors, InternalServerError, ServiceError, "DynamoDB failed internally (retryable).");
 create_exception!(dynamoxy.errors, TransportError, DynamoxyError, "A network failure or a timeout.");
@@ -129,6 +153,8 @@ fn service_class(kind: ErrorKind) -> fn(String) -> PyErr {
         ErrorKind::TransactionInProgress => TransactionInProgressError::new_err,
         ErrorKind::IdempotentParameterMismatch => IdempotentParameterMismatchError::new_err,
         ErrorKind::Throttling => ThrottlingError::new_err,
+        ErrorKind::ReplicatedWriteConflict => ReplicatedWriteConflictError::new_err,
+        ErrorKind::ClockSkew => ClockSkewError::new_err,
         ErrorKind::ResourceNotFound => ResourceNotFoundError::new_err,
         ErrorKind::ResourceInUse => ResourceInUseError::new_err,
         ErrorKind::LimitExceeded => LimitExceededError::new_err,
@@ -195,6 +221,15 @@ fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
                 }
                 value.setattr(intern!(py, "reasons"), reasons)?;
             }
+            if !service.throttling_reasons.is_empty() {
+                let class = THROTTLING_REASON.import(py, "dynamoxy.errors", "ThrottlingReason")?;
+                let reasons = service
+                    .throttling_reasons
+                    .iter()
+                    .map(|reason| class.call1((reason.reason.as_str(), reason.resource.as_deref())))
+                    .collect::<PyResult<Vec<_>>>()?;
+                value.setattr(intern!(py, "reasons"), PyTuple::new(py, reasons)?)?;
+            }
         }
         Error::Transport { operation, message, .. } => {
             value.setattr(intern!(py, "operation"), operation)?;
@@ -230,6 +265,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("TransactionInProgressError", py.get_type::<TransactionInProgressError>()),
         ("IdempotentParameterMismatchError", py.get_type::<IdempotentParameterMismatchError>()),
         ("ThrottlingError", py.get_type::<ThrottlingError>()),
+        ("ReplicatedWriteConflictError", py.get_type::<ReplicatedWriteConflictError>()),
         ("ResourceNotFoundError", py.get_type::<ResourceNotFoundError>()),
         ("ResourceInUseError", py.get_type::<ResourceInUseError>()),
         ("LimitExceededError", py.get_type::<LimitExceededError>()),
@@ -237,6 +273,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("DuplicateItemError", py.get_type::<DuplicateItemError>()),
         ("BackupError", py.get_type::<BackupError>()),
         ("AccessDeniedError", py.get_type::<AccessDeniedError>()),
+        ("ClockSkewError", py.get_type::<ClockSkewError>()),
         ("InternalServerError", py.get_type::<InternalServerError>()),
         ("TransportError", py.get_type::<TransportError>()),
         ("WriteOutcomeUnknownError", py.get_type::<WriteOutcomeUnknownError>()),
@@ -257,6 +294,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     py.get_type::<ConditionalCheckFailedError>().setattr("item", py.None())?;
     py.get_type::<TransactionCanceledError>().setattr("reasons", PyList::empty(py))?;
     py.get_type::<ThrottlingError>().setattr("retryable", true)?;
+    py.get_type::<ThrottlingError>().setattr("reasons", PyTuple::empty(py))?;
+    py.get_type::<ReplicatedWriteConflictError>().setattr("retryable", true)?;
+    py.get_type::<ClockSkewError>().setattr("retryable", true)?;
     py.get_type::<InternalServerError>().setattr("retryable", true)?;
     py.get_type::<TransactionConflictError>().setattr("retryable", true)?;
     py.get_type::<TransportError>().setattr("retryable", true)?;
