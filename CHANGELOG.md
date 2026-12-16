@@ -215,10 +215,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
-- A TTL datetime (or any datetime stored as epoch seconds or milliseconds) kept its fraction on
-  the instance while the item stored whole seconds, so a written instance differed from the item
-  read back. Native models round the value down when it is set, pydantic models when it is
-  written (#357).
 - An `ItemDecodeError` for a required field whose stored value does not decode (a value its
   enum lacks) also said the item had no such attribute; it reports the decoding problem alone.
 - `Client(table_prefix=None)` was accepted and prefixed every table with `None`; a prefix that
