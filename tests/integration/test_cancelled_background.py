@@ -8,6 +8,7 @@ import pytest
 
 import dynamoxy
 from dynamoxy import testing
+from tests.conftest import ClientFactory
 from tests.models import Event
 
 
@@ -146,6 +147,23 @@ async def test_a_cancelled_flush_puts_back_the_writes_nothing_replaced(
     assert len(writer) == 2
     await writer.flush()
     assert [(event.seq, event.kind) for event in await events.query(stream="s").all()] == [(1, "a"), (2, "c")]
+
+
+async def test_calls_made_before_close_finish(client_factory: ClientFactory) -> None:
+    # The AWS backend starts each call's task on its runtime: a close() right after many calls
+    # were made must not refuse those the runtime had not started yet (#336).
+    client = client_factory()
+    await client.create_tables(Event)
+    events = client.model(Event)
+    calls = [asyncio.ensure_future(events.put(Event(stream="s", seq=seq, kind="a"))) for seq in range(300)]
+    await asyncio.sleep(0)
+    await client.close()
+    results = await asyncio.gather(*calls, return_exceptions=True)
+    assert [result for result in results if isinstance(result, BaseException)] == []
+    with pytest.raises(dynamoxy.ShutdownError):
+        await events.get(stream="s", seq=1)
+    reader = client_factory(store=client.store) if client.store is not None else client_factory()
+    assert len(await reader.model(Event).query(stream="s").all()) == 300
 
 
 def test_a_client_entered_in_an_earlier_event_loop_closes_in_another() -> None:

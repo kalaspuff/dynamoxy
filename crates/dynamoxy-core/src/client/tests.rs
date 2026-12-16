@@ -777,6 +777,23 @@ async fn closed_clients_refuse_calls() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn calls_made_before_close_run_though_they_start_after_it() {
+    let client = client_with_table(config()).await;
+    // The binding admits a call when it is made; the runtime may start it after a close().
+    let made = admitted(client.put_item(put("a")));
+    let managed = admitted(client.batch_write(
+        vec![("items".to_owned(), WriteRequest::Put(item([("pk", AttributeValue::s("b"))])))],
+        ReturnConsumedCapacity::None,
+    ));
+    client.close();
+    made.await.result.unwrap();
+    let result = managed.await.result.unwrap();
+    assert!(result.unprocessed.is_empty() && result.error.is_none(), "{result:?}");
+    // A call made after it is refused.
+    assert_eq!(client.put_item(put("c")).await.result.unwrap_err(), Error::Shutdown);
+}
+
+#[tokio::test(start_paused = true)]
 async fn waiting_for_tables() {
     let client = client_with_table(config()).await;
     let description = client.wait_for_table("items", true, Duration::from_secs(5)).await.unwrap();

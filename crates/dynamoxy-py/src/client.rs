@@ -825,7 +825,14 @@ impl PyCoreClient {
     where
         F: Future<Output = Deferred> + Send + 'static,
     {
-        if self.inline { future_into_py_inline(py, self.pid, fut) } else { future_into_py_in(py, self.pid, fut) }
+        // A call made while the client is open runs, also when the runtime starts it after a
+        // close() (calls in progress finish); one made after it is refused.
+        if self.client.is_closed() {
+            if self.inline { future_into_py_inline(py, self.pid, fut) } else { future_into_py_in(py, self.pid, fut) }
+        } else {
+            let fut = dynamoxy_core::admitted(fut);
+            if self.inline { future_into_py_inline(py, self.pid, fut) } else { future_into_py_in(py, self.pid, fut) }
+        }
     }
 }
 

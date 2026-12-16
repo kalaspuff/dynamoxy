@@ -509,7 +509,8 @@ class Client:
     async def close(self) -> None:
         """Waits for async hooks, delivers the remaining events and refuses further calls.
 
-        Calls in progress finish, retries included. Async hooks of this event loop that are still
+        Calls made before it finish, retries included, also those whose request had not started
+        yet; calls made after it raise ``ShutdownError``. Async hooks of this event loop that are still
         running may use the client until they finish (an ``operation.failed`` hook that writes an
         audit item, say): the client closes after them. A hook that calls ``close()`` itself is
         not waited for, and a ``close()`` while another one waits for hooks returns at once.
