@@ -1489,7 +1489,14 @@ class Repository[M]:
         stored, repository = state.stored, state.repository
         await earlier.apply(None)  # its version and timestamps, which the rewrite plans on
         try:
-            return await self._write(instance, "save" if mode == "create" else mode, condition)
+            if mode == "create":
+                # Only over the earlier write's item: a create() never replaced another writer's
+                # item, also not on a model whose save() has no condition of its own.
+                written = F(WRITE_ID_ATTRIBUTE) == earlier.write_id
+                user_condition = as_condition(condition)
+                guarded = written if user_condition is None else and_(user_condition, written)
+                return await self._write(instance, "save", guarded)
+            return await self._write(instance, mode, condition)
         except BaseException:
             for name, value in kept.items():
                 adapter.set(instance, name, value)
