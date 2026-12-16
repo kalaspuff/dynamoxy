@@ -114,8 +114,8 @@ from dynamoxy import streams
 client = dynamoxy.Client()
 
 
-async def handle(event):
-    current = None
+async def handle(event: streams.StreamEvent) -> dict[str, list[dict[str, str | None]]]:
+    current: str | None = None
     try:
         for change in streams.changes(event, Order, client=client):
             current = change.sequence_number
@@ -138,7 +138,7 @@ async def count(order: Order) -> None:
             raise  # another failure: the marker's own means the order was counted already
 
 
-def handler(event, context):
+def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[str, str | None]]]:
     return asyncio.run(handle(event))
 ```
 

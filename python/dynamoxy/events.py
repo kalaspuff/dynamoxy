@@ -184,7 +184,7 @@ class EventDispatcher:
     """
 
     def __init__(self, logging_config: LoggingConfig | None = None) -> None:
-        self.logging = logging_config if logging_config is not None else LoggingConfig()
+        self.logging: LoggingConfig = logging_config if logging_config is not None else LoggingConfig()
         self._hooks: list[tuple[str, EventHook]] = []
         self._tasks: set[asyncio.Task[None]] = set()
         self._levels = _default_levels()

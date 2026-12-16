@@ -6,6 +6,7 @@ A repository owns persistence for one aggregate. Subclass `Repository` and give 
 after your domain; services call those methods and never build queries themselves.
 
 <!-- example: setup
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -129,7 +130,7 @@ settings = Settings()
 
 ```python
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     async with dynamoxy.Client(table_prefix=settings.table_prefix) as client:
         app.state.orders = OrderRepository(client)
         yield
@@ -139,11 +140,12 @@ app = FastAPI(lifespan=lifespan)
 
 
 def orders(request: Request) -> OrderRepository:
-    return request.app.state.orders
+    repository: OrderRepository = request.app.state.orders  # app.state is untyped: declare it
+    return repository
 
 
 @app.get("/customers/{customer_id}/orders")
-async def list_orders(customer_id: str, cursor: str | None = None, repo: OrderRepository = Depends(orders)):
+async def list_orders(customer_id: str, cursor: str | None = None, repo: OrderRepository = Depends(orders)) -> dict[str, object]:
     page = await repo.query(customer_id=customer_id).descending().page_size(20).after(cursor).page()
     return {"items": [order.to_dict() for order in page.items], "cursor": page.cursor}
 ```
@@ -157,6 +159,7 @@ instead, and clear it before the client closes:
 <!-- example: new-namespace: another version of the lifespan above -->
 
 <!-- example: setup
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -177,7 +180,7 @@ settings = Settings()
 
 ```python
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     async with dynamoxy.Client(table_prefix=settings.table_prefix) as client:
         dynamoxy.set_default_client(client)
         try:
