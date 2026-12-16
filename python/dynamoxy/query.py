@@ -1248,6 +1248,7 @@ class _Reader[T]:
         limit = self._limit
         claimed = 0  # the items the segments decoded and queued: at most the limit
         segments = iter(range(total))
+        stopping = False  # set by the consumer before it cancels the workers
 
         async def worker() -> None:
             nonlocal claimed
@@ -1257,9 +1258,11 @@ class _Reader[T]:
                         break
                     await read(segment)
             except asyncio.CancelledError as error:
-                if _cancelled_itself():
+                if stopping:
                     raise  # the consumer stopped: nobody reads the queue any more
-                await queue.put(("error", error))  # a request's (a middleware's), not this task's
+                # Anything else that cancelled this task (middleware runs in it), or a request
+                # that raised another task's cancellation: the consumer raises it.
+                await queue.put(("error", error))
                 return
             except BaseException as error:  # noqa: BLE001 - forwarded to the consumer
                 await queue.put(("error", error))
@@ -1304,6 +1307,7 @@ class _Reader[T]:
                         if remaining == 0:
                             return
         finally:
+            stopping = True
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -1433,17 +1437,6 @@ class _Reader[T]:
         return await self.first() is not None
 
 
-def _cancelled_itself() -> bool:
-    """Whether the running task was cancelled, rather than a call it awaited raising ``CancelledError``.
-
-    A task that ends with another's ``CancelledError`` (a middleware that awaits a shared call
-    another task cancelled) must report it to whoever waits for the task's output, or they wait
-    for good.
-    """
-    task = asyncio.current_task()
-    return task is not None and task.cancelling() > 0
-
-
 class _ReadAhead:
     """The requests of a read made ahead of the pages its reader hands over (see ``prefetch()``).
 
@@ -1462,6 +1455,7 @@ class _ReadAhead:
         self._slots = asyncio.Semaphore(depth + 1)  # the page being read, and those ahead of it
         self._taken = False
         self._ended = False
+        self._closing = False  # set by close() before it cancels the task
         self._task = asyncio.get_running_loop().create_task(self._run(reader, start, remaining))
 
     async def _run(self, reader: _Reader[Any], start: dict[str, Any] | None, remaining: int | None) -> None:
@@ -1483,9 +1477,11 @@ class _ReadAhead:
                     growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
                 start = last
         except asyncio.CancelledError as error:
-            if _cancelled_itself():
+            if self._closing:
                 raise  # the reader stopped
-            self._outputs.put_nowait(("error", error))  # a request's (a middleware's), not this task's
+            # Anything else that cancelled this task (middleware runs in it), or a request that
+            # raised another task's cancellation: the reader raises it when it reaches this page.
+            self._outputs.put_nowait(("error", error))
             return
         except BaseException as error:  # noqa: BLE001 - raised by the reader when it reaches this page
             self._outputs.put_nowait(("error", error))
@@ -1513,6 +1509,7 @@ class _ReadAhead:
 
     async def close(self) -> None:
         """Cancels the requests ahead."""
+        self._closing = True
         self._task.cancel()
         await asyncio.gather(self._task, return_exceptions=True)
 
