@@ -130,9 +130,7 @@ async def test_empty_key_values_are_refused_before_any_request(client: dynamoxy.
         await _refused(lambda: customers.create(Customer(customer_id="c2")), index)
         await _refused(lambda: customers.batch_put([Customer(customer_id="c3")]), index)
         await _refused(lambda: customers.update(Customer.key("c1"), Customer.last_name.set("")), index)
-        await _refused(  # an upsert would create the item with the default
-            lambda: customers.update(Customer.key("c9"), Customer.tier.set("silver"), upsert=True), index
-        )
+
         await _refused(
             lambda: customers.update(Customer.key("c1"), Customer.tier.set("")),
             r"Customer\.tier_key: must not be empty: it is a key attribute of index 'by_tier'",
@@ -149,3 +147,6 @@ async def test_empty_key_values_are_refused_before_any_request(client: dynamoxy.
     with pytest.raises(dynamoxy.ValidationError) as caught:
         await customers.create(Customer(customer_id="c5"))
     assert [error.path for error in caught.value.errors] == ["last_name"]
+    # An upsert writes defaults only if it creates the item, which the request decides: an existing
+    # item keeps its values, and only a created one meets DynamoDB's refusal.
+    await customers.update(Customer.key("c1"), Customer.tier.set("silver"), upsert=True)

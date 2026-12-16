@@ -215,10 +215,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
-- Empty text or binary in a key attribute of the table or of an index (a `field(default="")`
-  that keys a global index, an update's `set("")`, a template rendering `""`) was sent and
-  refused by DynamoDB; model writes refuse it with `ValidationError` before any request, with a
-  `FieldError` naming the field and the index (#354).
 - An `ItemDecodeError` for a required field whose stored value does not decode (a value its
   enum lacks) also said the item had no such attribute; it reports the decoding problem alone.
 - `Client(table_prefix=None)` was accepted and prefixed every table with `None`; a prefix that
