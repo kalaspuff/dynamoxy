@@ -384,6 +384,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   write's id, and its next such write settles it by the stored item: a `create()` of the same
   values returns as created, and a `save()`/`put()` writes again on the version it stored,
   leaving the instance as it was until that write answers ([ADR 0044](docs/adr/0044-call-deadlines.md), #337).
+- An `update()` or `delete()` of an instance cut after it was sent raised `VersionConflictError`
+  for its own write when run again, and an unversioned update could apply its relative actions
+  twice. Its next `update()` settles it by the write id: the same update returns the item it
+  left without applying it again, another applies on top; a `delete()` that finds the item gone
+  returns as deleted ([ADR 0044](docs/adr/0044-call-deadlines.md), #337).
 
 ### Performance
 

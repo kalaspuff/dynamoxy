@@ -292,12 +292,15 @@ cancelled call leaves depends on when it was cut:
   write (`request.outcome_settled`; [ADR 0044](../adr/0044-call-deadlines.md)). Until that
   write answers, the instance stays as it was before the call: if it is cut again, the instance
   keeps its old version, and its next write settles again.
-  An `update()` or `delete()` done again can still fail on its own write
-  (`VersionConflictError` of a versioned instance, `UniqueConstraintError` for a value it took
-  itself), since an update's actions may be relative. Read the item again
-  (`await users.get(user_id, consistent=True)`, or `refresh()`), and check whether it holds what
-  you wrote before you write it again, or bound the write with `dynamoxy.deadline()` rather than
-  cancel it, which settles it. A transaction with an idempotency `token=` that you keep
+  An `update()` or `delete()` of the instance run again settles it in the same way: the same
+  update (actions and condition) finds itself applied and returns the item it left, without
+  applying its actions twice; another update applies on that item; a delete that finds the item
+  gone returns as deleted. A write of another kind after it (a `save()` after a cut `update()`),
+  or an update or delete by key, can still fail on its own write (`VersionConflictError` of a
+  versioned instance, `UniqueConstraintError` for a value it took itself), or apply an update's
+  relative actions again. Then read the item again (`await users.get(user_id, consistent=True)`,
+  or `refresh()`) and check whether it holds what you wrote before you write it again, or bound
+  the write with `dynamoxy.deadline()` rather than cancel it, which settles it. A transaction with an idempotency `token=` that you keep
   for the request can simply be sent again within ten minutes (see
   [Idempotency tokens](transactions.md#idempotency-tokens)).
 - **After a transaction was applied, in its `after_*` hooks or the read of an updated

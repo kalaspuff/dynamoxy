@@ -1312,9 +1312,10 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
   wrote nothing and can run again; cut after, it may have been applied (guards stay consistent
   with their items), and the instance keeps its old version. Running the same `create()`,
-  `put()` or `save()` of the instance again settles it (its write id stays on the instance);
-  an `update()` or `delete()` run again may raise `VersionConflictError` caused by its own
-  write: read the item again and check before writing. Bound request handlers with `with dynamoxy.deadline(seconds):`
+  `put()`, `save()`, `update()` or `delete()` of the instance again settles it (its write id
+  stays on the instance; the same update is not applied twice). A write of another kind after
+  it, or one by key, may raise `VersionConflictError` caused by its own write: read the item
+  again and check before writing. Bound request handlers with `with dynamoxy.deadline(seconds):`
   instead of `asyncio.timeout()`: a write cut at the deadline is settled by its write id. A transaction applied before the cancellation updates every
   instance first; its remaining `after_*` hooks do not run.
 
