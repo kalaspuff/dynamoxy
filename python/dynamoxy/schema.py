@@ -740,9 +740,9 @@ class ModelState:
         stored: The item as last read or written (stored form), or ``None`` for a new instance.
         repository: The repository that last read or wrote the instance (``None`` until one
             did). The instance's own ``save()``, ``delete()``, ``update()``, ... use it.
-        pending: The write id of a ``create()``, ``put()`` or ``save()`` of the instance whose
-            outcome is not known (cancelled, or failed, after it may have been sent), which its
-            next such write settles (ADR 0044).
+        pending: The planned writes (the last few) of ``create()``, ``put()`` or ``save()`` of
+            the instance whose outcome is not known (cancelled, or failed, after they may have
+            been sent), which its next such write settles (ADR 0044).
         partial: For an instance that holds only the fields a projection read
             (``project(..., as_model=True)``): the key of its item as stored, which its writes
             address (``None`` for other instances). It is not loaded, and writes of the whole item
@@ -754,7 +754,7 @@ class ModelState:
     stored: dict[str, Any] | None = None
     repository: Repository[Any] | None = None
     partial: dict[str, Any] | None = None
-    pending: str | None = None  # copies and pickles leave it out
+    pending: list[Any] | None = None  # copies and pickles leave it out
 
     @property
     def loaded(self) -> bool:

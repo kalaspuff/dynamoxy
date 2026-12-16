@@ -186,6 +186,27 @@ def _model_of_class(cls: type[Any]) -> type[Any] | None:
     return None
 
 
+#: How many unsettled writes of an instance its next write checks (ADR 0044).
+_PENDING_WRITES = 4
+
+
+def _own_write(pending: list[_WritePlan], item: Any) -> _WritePlan | None:
+    """The earlier write of ``pending`` that stored ``item`` as it is now, if any.
+
+    The item must be exactly the one that write stored, its write id included: a write of
+    another writer that keeps the id (a batch put of a loaded instance, ADR 0016) changes the
+    version or other values.
+    """
+    if not isinstance(item, dict) or not pending:
+        return None
+    written = item.get(WRITE_ID_ATTRIBUTE)
+    identity = stored_identity(item)
+    for write in reversed(pending):
+        if write.write_id == written and write.prepared is not None and identity == stored_identity(write.prepared[0]):
+            return write
+    return None
+
+
 class _Plan:
     """The native operations of one logical write, and how to explain their failures."""
 
@@ -1389,7 +1410,7 @@ class Repository[M]:
 
     async def _write(self, instance: M, mode: WriteMode, condition: Condition | None) -> M:
         state = self.schema.state(instance)
-        pending = state.pending if state is not None else None
+        pending = list(state.pending or ()) if state is not None else []
         write = await self._plan_put(instance, mode, condition, standalone=True)
         # Another writer changed the unique values since the instance was loaded: the guards are
         # planned again from the item as stored now (the write itself is unchanged).
@@ -1399,46 +1420,35 @@ class Repository[M]:
                 write, lambda: self._plan_put(instance, mode, condition, prepared=prepared, standalone=True)
             )
         except (ConditionalCheckFailedError, TransactionCanceledError) as error:
-            item = getattr(error, "item", None)
-            if pending is None or not isinstance(item, dict) or item.get(WRITE_ID_ATTRIBUTE) != pending:
+            earlier = _own_write(pending, getattr(error, "item", None))
+            if earlier is None:
                 raise
             # The conflict is this instance's own earlier write, which was applied though it was
-            # cancelled (or failed) after it was sent (ADR 0044).
+            # cancelled (or failed) after it was sent (ADR 0044): it ends now, as if its answer had
+            # come (the instance takes its version and timestamps, and its after_save hooks run).
             assert state is not None
             state.pending = None
-            self._settled_earlier(instance, item, mode)
+            model = self.model_class.__name__
+            self.client.events.emit(
+                EventKind.REQUEST_OUTCOME_SETTLED,
+                f"{mode}() of {model}: its earlier attempt, cancelled or failed after it was sent, was applied",
+                {"operation": mode, "table": self.table_name, "model": model},
+            )
+            await earlier.finalize(None)
             if mode == "create":  # the earlier attempt created it
                 return instance
-            return await self._write(instance, mode, condition)  # on the version it stored
+            return await self._write(instance, mode, condition)  # its values now, on that version
         except BaseException:
             # The write may have been sent (cancelled, or an unknown outcome): the next write of
-            # the instance settles it by this id. The id of a write that was not applied never
-            # matches a stored item.
+            # the instance settles it by the item it stores. Writes that were not applied never
+            # match (their ids are random); the last few are kept, since a retry may fail before
+            # it is sent after the first attempt was applied.
             if state is not None and write.write_id is not None:
-                state.pending = write.write_id
+                state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
             raise
         if state is not None:
             state.pending = None
         return instance
-
-    def _settled_earlier(self, instance: M, item: dict[str, Any], mode: WriteMode) -> None:
-        """Makes ``instance`` know the item its own earlier write stored (its ``pending`` id).
-
-        A ``create()`` takes the item; a ``put()``/``save()`` takes its version and stored copy
-        only, keeping the values it holds now, which it writes again on that version.
-        """
-        model = self.model_class.__name__
-        if mode == "create":
-            self._assign_written(instance, item, "PutItem")
-        else:
-            version = self.schema.version_field
-            changes = {version.name: item.get(version.attribute)} if version is not None else {}
-            self._apply(instance, changes, item)
-        self.client.events.emit(
-            EventKind.REQUEST_OUTCOME_SETTLED,
-            f"{mode}() of {model}: its earlier attempt, cancelled or failed after it was sent, was applied",
-            {"operation": mode, "table": self.table_name, "model": model},
-        )
 
     async def create(self, item: M, *, condition: Condition | None = None) -> M:
         """Writes a new item.

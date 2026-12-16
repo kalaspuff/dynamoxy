@@ -35,13 +35,16 @@ with no `WriteOutcomeUnknownError`, no settlement by write id ([ADR
   its own), so a write in a block can take up to twice its length.
 * Waiters (`table.wait_until_active()`, ...) keep their own `timeout`.
 * A `create()`, `put()` or `save()` of an instance that is cancelled, or fails, after it may
-  have been sent keeps its write id on the instance (`ModelState.pending`, not copied or
-  pickled). The instance's next one of these settles it: when its condition fails and the
-  stored item holds that id, the conflict is its own earlier write, which was applied. A
-  `create()` then takes the item and returns; a `put()`/`save()` takes the stored version and
-  writes its current values again on it (absolute values: writing them twice is idempotent).
-  `request.outcome_settled` says so. A successful write clears the id; an id of a write that
-  was not applied never matches (ids are random), so another writer's change is still a
+  have been sent stays on the instance as a pending write (`ModelState.pending`, the last four,
+  not copied or pickled). The instance's next one of these settles them: when its condition
+  fails and the stored item is exactly the item a pending write stored (its write id included),
+  the conflict is that write, which was applied. That write then ends as if its answer had
+  come: the instance takes its version and timestamps, and its `after_save` hooks run. A
+  `create()` returns then; a `put()`/`save()` writes the instance's current values again on
+  that version (absolute values: writing them twice is idempotent). `request.outcome_settled`
+  says so. A successful write clears the pending writes. A write that was not applied never
+  matches (ids are random), and neither does another writer's write that kept the id (a batch
+  put of a loaded instance, ADR 0016), whose version or values differ: both stay a
   `VersionConflictError`. `update()`, `delete()` and transactions keep the old behaviour: an
   update's actions may be relative (`ADD`), so writing them again could apply them twice.
 
