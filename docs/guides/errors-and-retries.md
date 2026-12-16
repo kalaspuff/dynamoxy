@@ -83,7 +83,9 @@ pickle because of an attribute, whichever pickler sends it. Copies (`copy.copy`,
 `copy.deepcopy`) keep every attribute.
 
 Messages are safe to log: they name models, fields and types, never keys or values, which may be
-personal data. The errors carry those as attributes, and the messages say where: `User does not
+personal data. Keys of maps are data too: a message names a map's member by its position,
+`scores: .<key 1>: expected int, got str` (pydantic's own checks say `scores.<key>`), and
+`FieldError.value` holds the map. The errors carry those as attributes, and the messages say where: `User does not
 exist (see .key)`, `User.email: the value is already used by another item (see .value)`. Log
 `error.key` yourself only when your keys are not personal data. `FieldError.value` holds the value
 that failed validation or decoding (`str()` and `repr()` leave it out).

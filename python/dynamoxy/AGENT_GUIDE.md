@@ -48,7 +48,7 @@ optimistic locking · transactions · single-table design · tables · the dict-
    `query.after(cursor)` continues. `all()` reads every page: use it only for bounded results.
 9. **Never put secrets or personal data in key names or events.** Keys appear in logs, metrics
    and traces as table names and counts only; dynamoxy never logs item contents, and its error
-   messages leave out keys and values (`error.key`, `error.value` and `FieldError.value` hold
+   messages leave out keys, values and the keys of maps (`.<key 1>` names a map's member; `error.key`, `error.value` and `FieldError.value` hold
    them: log them only when they are not personal data). The guard item of a `unique=True`
    value has the value in its key (`_unique#User#email#ada@example.com`), which exports, backups
    and streams carry.
