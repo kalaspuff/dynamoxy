@@ -41,3 +41,15 @@ async def test_close_closes_the_clients_connections(client_factory: ClientFactor
         await asyncio.sleep(0.02)
     assert open_sockets() <= before + 2, "close() left the connection pool open until its idle timeout"
     assert client.metrics().operations["PutItem"].calls == calls, "metrics() still answers after close()"
+    client.reset_metrics()
+    assert client.metrics().operations == {}, "reset_metrics() resets the counters a closed client kept"
+
+
+async def test_metrics_after_close_keep_their_counts_until_reset(client_factory: ClientFactory) -> None:
+    client = client_factory()
+    await client.create_tables(Event)
+    await client.model(Event).put(Event(stream="s", seq=1, kind="k"))
+    await client.close()
+    assert client.metrics().operations["PutItem"].calls == 1
+    client.reset_metrics()
+    assert client.metrics().operations == {}

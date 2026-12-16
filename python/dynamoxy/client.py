@@ -1247,7 +1247,8 @@ class Client:
         return MetricsSnapshot.from_core(self._core_client.metrics())
 
     def reset_metrics(self) -> None:
-        """Resets the counters of :meth:`metrics`."""
+        """Resets the counters of :meth:`metrics`, also those a closed client kept."""
+        self._closed_metrics = None
         if self._core_client is not None:
             self._core_client.reset_metrics()
 
