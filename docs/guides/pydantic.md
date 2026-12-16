@@ -6,7 +6,7 @@ Applications that already use pydantic can store pydantic models directly
 ```python
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, ClassVar
 
 from pydantic import BaseModel, Field
 
@@ -29,10 +29,12 @@ class Customer(dynamoxy.PydanticModel, table="customers"):
     version: Annotated[str | None, dynamoxy.Version()] = None
     expires_at: Annotated[datetime | None, dynamoxy.TTL()] = None
 
-    by_email = dynamoxy.GlobalIndex(partition_key="email")
+    by_email: ClassVar[dynamoxy.GlobalIndex] = dynamoxy.GlobalIndex(partition_key="email")
 ```
 
-Pydantic validates (types, `Field` constraints, validators); dynamoxy adds the table mapping and
+Indexes are class attributes annotated `ClassVar`, as pydantic expects of every class attribute
+that is not a field (the unannotated `by_email = dynamoxy.GlobalIndex(...)` works at runtime and
+with pyright, pyrefly, ty and mypy, but pydantic's mypy plugin refuses it). Pydantic validates (types, `Field` constraints, validators); dynamoxy adds the table mapping and
 persistence. Everything else works the same: repositories, transactions, unique values,
 optimistic locking, hooks, single-table design (`entity=`), indexes. The class is still a pydantic
 model: `model_dump()`, JSON schema and FastAPI request and response models work as usual, and
@@ -184,10 +186,12 @@ namespace that has it.
 ## Differences from native models
 
 - Assignments are validated: `PydanticModel` sets `validate_assignment=True` in its `model_config`.
-- Leave pydantic's mypy plugin (`plugins = ["pydantic.mypy"]`) off for modules with dynamoxy
-  models: it drops inherited fields from the constructor of a model that subclasses an existing
-  one (`Unexpected keyword argument`), and refuses index declarations without
-  `ClassVar[dynamoxy.GlobalIndex]`. mypy types the models through `dataclass_transform` without it.
+- pydantic's mypy plugin (`plugins = ["pydantic.mypy"]`) reads the models as it reads any pydantic
+  model, inherited fields included. Declare indexes `ClassVar` (the plugin refuses unannotated
+  class attributes), and set `init_typed = true` and `init_forbid_extra = true` in its
+  `[pydantic-mypy]` section: without them the plugin types constructor values as `Any` and takes
+  any keyword, where pyright, pyrefly, ty and mypy without the plugin refuse wrong values and
+  names.
 - Defaults for automatic fields must be `None`; dynamoxy fills them on write.
 - `model_config = ConfigDict(use_enum_values=True)` works: instances hold the members' values,
   which are stored as for enum fields.

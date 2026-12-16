@@ -52,6 +52,10 @@ gaps there. One difference to know when you suppress an error: ty ignores
 only honours a bare `# type: ignore`, `# type: ignore[ty:<rule>]` or its own
 `# ty: ignore[<rule>]` ([ty's suppression comments](https://docs.astral.sh/ty/suppression/)).
 
+mypy with pydantic's plugin (`plugins = ["pydantic.mypy"]`) is checked too, with the plugin's
+`init_typed` and `init_forbid_extra` set: declare indexes of pydantic models `ClassVar` there
+([pydantic models](pydantic.md#differences-from-native-models)).
+
 ## Connect
 
 ```python

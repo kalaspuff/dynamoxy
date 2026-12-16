@@ -743,7 +743,9 @@ class _Persistence:
     """Persistence methods of models (:class:`Model` and ``PydanticModel``).
 
     ``Model.create(client, ...)``, ``instance.create(client)``, ``Model.get(client, ...)``,
-    ``Model.query(client, ...)`` and ``Model.scan(client)`` go through ``client.model(Model)``.
+    ``Model.get_or_raise(client, ...)``, ``Model.exists(client, ...)``,
+    ``Model.batch_get(client, keys)``, ``Model.query(client, ...)`` and ``Model.scan(client)`` go
+    through ``client.model(Model)``.
     The client is optional: without one they use the current client, the innermost
     :func:`dynamoxy.use` scope's, else the process-wide :func:`dynamoxy.set_default_client`, and
     raise ``TypeError`` before any I/O when there is none.
@@ -818,6 +820,92 @@ class _Persistence:
         if key and isinstance(key[0], Client):
             return await key[0].model(cls).get(*key[1:], consistent=consistent, **key_values)
         return await _default_model(cls, "get").get(*key, consistent=consistent, **key_values)
+
+    @overload
+    @classmethod
+    async def get_or_raise(cls, client: Client, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self: ...
+    @overload
+    @classmethod
+    async def get_or_raise(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self: ...
+    @classmethod
+    async def get_or_raise(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self:
+        """The item with this key (``client.model(Model).get_or_raise``), given and read as for :meth:`get`.
+
+        Example::
+
+            user = await User.get_or_raise(client, "u1")
+            with dynamoxy.use(client):
+                user = await User.get_or_raise("u1")
+
+        Raises:
+            ItemNotFoundError: No item of this model has this key.
+            ValueError: The key arguments are incomplete or unexpected, before any I/O.
+            ValidationError: A key value its field refuses, or ``None``, before any I/O.
+            TypeError: No client is passed or set, or the model is not stored in a table, before
+                any I/O.
+        """
+        if key and isinstance(key[0], Client):
+            return await key[0].model(cls).get_or_raise(*key[1:], consistent=consistent, **key_values)
+        return await _default_model(cls, "get_or_raise").get_or_raise(*key, consistent=consistent, **key_values)
+
+    @overload
+    @classmethod
+    async def exists(cls, client: Client, /, *key: Any, consistent: bool = False, **key_values: Any) -> bool: ...
+    @overload
+    @classmethod
+    async def exists(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> bool: ...
+    @classmethod
+    async def exists(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> bool:
+        """Whether an item of this model has this key (``client.model(Model).exists``), given as for :meth:`get`.
+
+        Example::
+
+            taken = await User.exists(client, "u1")
+            with dynamoxy.use(client):
+                taken = await User.exists("u1")
+
+        Raises:
+            ValueError: The key arguments are incomplete or unexpected, before any I/O.
+            ValidationError: A key value its field refuses, or ``None``, before any I/O.
+            TypeError: No client is passed or set, or the model is not stored in a table, before
+                any I/O.
+        """
+        if key and isinstance(key[0], Client):
+            return await key[0].model(cls).exists(*key[1:], consistent=consistent, **key_values)
+        return await _default_model(cls, "exists").exists(*key, consistent=consistent, **key_values)
+
+    @overload
+    @classmethod
+    async def batch_get(cls, client: Client, keys: Iterable[Any], /, *, consistent: bool = False) -> list[Self]: ...
+    @overload
+    @classmethod
+    async def batch_get(cls, keys: Iterable[Any], /, *, consistent: bool = False) -> list[Self]: ...
+    @classmethod
+    async def batch_get(cls, client: Any, keys: Any = MISSING, /, *, consistent: bool = False) -> list[Self]:
+        """Reads many items by key (``client.model(Model).batch_get``): missing keys are skipped.
+
+        The instances come in the order of ``keys``, which are given as for
+        ``Repository.batch_get``: stored keys (``User.key(...)``), partition values, or
+        ``(partition, sort)`` tuples.
+
+        Example::
+
+            users = await User.batch_get(client, ["u1", "u2"])
+            with dynamoxy.use(client):
+                orders = await Order.batch_get([("c1", "o1"), ("c1", "o2")])
+
+        Raises:
+            ValidationError: A key value its field refuses, or ``None``, before any I/O.
+            TypeError: ``client`` is not a ``dynamoxy.Client``, the keys are missing, no client is
+                passed or set, or the model is not stored in a table, before any I/O.
+        """
+        if keys is MISSING:
+            client, keys = MISSING, client
+            if isinstance(keys, Client):
+                raise TypeError(
+                    f"{cls.__name__}.batch_get() takes the keys after the client: " + _usage(cls, "batch_get")
+                )
+        return await _model_on(cls, client, "batch_get").batch_get(keys, consistent=consistent)
 
     @overload
     @classmethod
@@ -1112,6 +1200,9 @@ class _Persistence:
 _USAGE = {
     "create": "`await {name}.create(client, field=value, ...)`; to write an instance, `await instance.create(client)`",
     "get": "`await {name}.get(client, <key values>)`",
+    "get_or_raise": "`await {name}.get_or_raise(client, <key values>)`",
+    "exists": "`await {name}.exists(client, <key values>)`",
+    "batch_get": "`await {name}.batch_get(client, [<key>, ...])`",
     "query": "`{name}.query(client, <partition key field>=value, ...)`",
     "scan": "`{name}.scan(client)`",
 }

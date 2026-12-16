@@ -110,6 +110,16 @@ async def model_methods(client: dynamoxy.Client) -> None:
     assert_type(await Wallet.scan(client).first(), Wallet | None)
     User.scan(client, "by_email")  # type: ignore[call-overload]
 
+    assert_type(await User.get_or_raise(client, "u1"), User)
+    assert_type(await Wallet.get_or_raise(client, "w1", consistent=True), Wallet)
+    assert_type(await User.exists(client, "u1"), bool)
+    assert_type(await Wallet.exists(client, wallet_id="w1"), bool)
+    assert_type(await User.batch_get(client, ["u1", "u2"]), list[User])
+    assert_type(await Wallet.batch_get(client, ["w1"], consistent=True), list[Wallet])
+    await User.batch_get(client)  # type: ignore[call-overload]
+    await User.batch_get(client, ["u1"], True)  # type: ignore[call-overload]
+    await User.get_or_raise(client, "u1", consistent="yes")  # type: ignore[call-overload]
+
     assert_type(await ada.increment(User.visits), User)
     await ada.increment(User.name)  # type: ignore[arg-type]
     assert_type(await ada.add(User.tags, "admin"), User)
@@ -146,6 +156,15 @@ async def model_methods_without_client(client: dynamoxy.Client) -> None:
     assert_type(User.scan(), dynamoxy.Scan[User])
     assert_type(await User.scan(index="by_email").filter(User.visits > 3).all(), list[User])
     User.scan("by_email")  # type: ignore[call-overload]
+    assert_type(await User.get_or_raise("u1"), User)
+    assert_type(await Wallet.get_or_raise(wallet_id="w1"), Wallet)
+    assert_type(await User.exists("u1", consistent=True), bool)
+    assert_type(await Wallet.exists("w1"), bool)
+    assert_type(await User.batch_get(["u1", "u2"]), list[User])
+    assert_type(await Wallet.batch_get([Wallet.key("w1")], consistent=True), list[Wallet])
+    await User.batch_get()  # type: ignore[call-overload]
+    await User.batch_get(3)  # type: ignore[call-overload]
+    await User.exists("u1", consistent="yes")  # type: ignore[call-overload]
 
     with dynamoxy.use(client) as scoped:
         assert_type(scoped, dynamoxy.Client)

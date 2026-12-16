@@ -24,7 +24,8 @@ It is authoritative for the installed version; this skill only summarizes it.
    `updated_at()`, `version()`; the Time to Live attribute is a field set with `ttl()`
    (`Attr[datetime | None] = ttl(default=None)` when items may never expire).
 3. All access goes through the model's classmethods (`Model.create(client, ...)`,
-   `Model.get(client, ...)`, `Model.query(client, ...)`, `Model.scan(client)`), the client's typed model operations
+   `Model.get(client, ...)`, `Model.get_or_raise(client, ...)`, `Model.exists(client, ...)`,
+   `Model.batch_get(client, keys)`, `Model.query(client, ...)`, `Model.scan(client)`), the client's typed model operations
    (`client.model(Model)`, a `Repository[Model]`) or a `Repository[Model]` subclass with domain
    methods. No raw DynamoDB calls in services. Instances a repository read or wrote write
    themselves through it: `await item.save()`, `await item.delete()`,
@@ -74,7 +75,8 @@ It is authoritative for the installed version; this skill only summarizes it.
 11. Keep the application type-checked: pyright (Pylance), mypy, pyrefly and ty (from 1.4) all
     infer dynamoxy's types and refuse wrong fields, values and conditions. ty ignores
     `# type: ignore[code]` with other checkers' codes; silence it with `# ty: ignore[<rule>]`.
-    Leave pydantic's mypy plugin off for modules with dynamoxy models.
+    With pydantic's mypy plugin on, declare indexes of pydantic models
+    `ClassVar[dynamoxy.GlobalIndex]` and set the plugin's `init_typed` and `init_forbid_extra`.
 
 ## Skeleton
 

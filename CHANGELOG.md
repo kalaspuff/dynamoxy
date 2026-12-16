@@ -38,9 +38,22 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   connections (hyper's default kept them for 90 s). Before, a burst of 500 calls opened 500
   connections ([ADR 0035](docs/adr/0035-bounded-connections.md),
   [deployment](docs/guides/deployment.md#connections-and-concurrency)).
+- `Model.get_or_raise(...)`, `Model.exists(...)` and `Model.batch_get(keys)` are classmethods of
+  native and pydantic models, with the optional client of `Model.get` (`await
+  User.get_or_raise("u1")` in a `dynamoxy.use()` block), where they were only the repository's
+  ([ADR 0038](docs/adr/0038-model-classmethods-for-every-read-by-key.md)).
+- pydantic's mypy plugin (`plugins = ["pydantic.mypy"]`) reads `PydanticModel` classes: the
+  constructor of a model that subclasses an existing pydantic model keeps the inherited fields,
+  and indexes declared `ClassVar[dynamoxy.GlobalIndex]` pass. `scripts/check_typing.py` runs mypy
+  with the plugin too ([pydantic models](docs/guides/pydantic.md#differences-from-native-models)).
 
 ### Changed
 
+- [**breaking**] `get_or_raise`, `exists` and `batch_get` are part of the model API: a field of
+  that name raises `TypeError` at class creation; keep the stored name with
+  `attribute_name="exists"` (`dynamoxy.AttributeName("exists")`) under another Python name.
+- The docs and examples declare indexes of pydantic models `ClassVar[dynamoxy.GlobalIndex]`,
+  the form pydantic's mypy plugin accepts; the unannotated form still works.
 - [**breaking**] Common query mistakes fail before the request with a `ValidationError` that
   names the field and says what to write instead, where DynamoDB answered with messages that named
   the wrong attribute or none: a `where()` on a field that is not the sort key (with the `index=`
