@@ -253,16 +253,28 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `DynamoxyError.message` of subclasses, ...) whose types checkers could infer differently, and
   now scores 100%; CI keeps it there, and checks the typing suite, the examples and the docs'
   examples with pyright in strict mode and `mypy --strict`.
+- `client.close()` (and the end of `async with client`) swallowed a cancellation that reached it
+  while it stopped the event pump, so `asyncio.timeout()` around it raised no `TimeoutError` and
+  a cancelled task ran on; a `close()` cancelled while it waited for hooks left the client open
+  for good, with its event pump running. It raises the cancellation now, after closing the client.
+- A parallel scan (`segments(n)`) or a `prefetch()` read whose request raised a `CancelledError`
+  that was not the reader's own (a middleware awaiting a call another task cancelled) waited
+  forever: the reader raises it now.
+- A batch writer flush that was cancelled or failed before sending put its writes back in the
+  queue even when another task had queued and flushed a newer write of the same key meanwhile,
+  so the next flush stored the older value.
 - A cancelled or failing commit of `client.transaction()` that DynamoDB applied left the
   instances after the one being finalized on their old version (a cancellation in an `after_*`
   hook or in an update's read-back), so that their next `save()` raised `VersionConflictError`:
   every instance is final before the first hook runs now, and a cancelled read-back leaves the
-  instances after it without one. A commit cancelled or failing before it sent anything (in a
-  `before_*` hook or a planning read) can be committed again, where it raised "committed already".
+  instances after it without one. A commit cancelled or failing while it plans (in a `before_*`
+  hook or a planning read) can be committed again, where it raised "committed already".
 - `update()` of a unique attribute read the item back after its transaction was applied and
   raised that read's error (a `ThrottlingError` that says nothing was applied) or its
   cancellation with the instance on its old version: an instance whose version was checked is
-  evaluated locally, as in a transaction, and a failed read-back no longer fails the update.
+  evaluated locally, as in a transaction, and a failed or cancelled read-back no longer fails
+  the update: the instance (or the item returned for a key) takes the update evaluated on the
+  item the plan read.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
 
 ### Performance
