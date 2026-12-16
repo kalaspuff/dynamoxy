@@ -1267,6 +1267,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `connection_idle_timeout` | `30.0` | Idle connections closed after this; lower it for Lambda, where a frozen environment's connections may be gone |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths; more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | The time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
+| `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left; `request.gave_up` says `reason="deadline"` |
 | `RetryPolicy(budget=..., throttle_base_delay=..., throttle_max_delay=...)` | `500`, `1.0`, `20.0` | The client-wide retry budget (retries stop when an outage spends it; `None` disables it) and the longer backoff after throttling and between rounds of unprocessed batch items |
 | `cursor_secret` | none | Seal cursors in web APIs (section 4, "Pagination") |
 | `table_prefix`, `table_names` | none | Environments sharing an account (section 10) |
@@ -1308,7 +1309,8 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   wrote nothing and can run again; cut after, it may have been applied (guards stay consistent
   with their items), and the instance keeps its old version, so running it again may raise
   `VersionConflictError` or `ItemAlreadyExistsError` caused by its own write: read the item
-  again and check before writing. A transaction applied before the cancellation updates every
+  again and check before writing. Bound request handlers with `with dynamoxy.deadline(seconds):`
+  instead of `asyncio.timeout()`: a write cut at the deadline is settled by its write id. A transaction applied before the cancellation updates every
   instance first; its remaining `after_*` hooks do not run.
 
 ### Credentials and region

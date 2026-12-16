@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from dynamoxy import _core
 from dynamoxy._utils import MISSING, stored_identity
+from dynamoxy.client import renewed_deadline
 from dynamoxy.constraints import (
     GUARD_PREFIX,
     MissingGuard,
@@ -374,7 +375,8 @@ class _WritePlan:
         item = error.item
         if item is None:
             try:
-                item = await repository._get_raw(self.key, consistent=True)
+                with renewed_deadline():  # the write may have been cut at a dynamoxy.deadline()
+                    item = await repository._get_raw(self.key, consistent=True)
             except DynamoxyError:
                 raise error from None  # the write's outcome is what matters; the read changes nothing
         if self.write_id is None:
@@ -2525,7 +2527,8 @@ class Repository[M]:
         else:
             key, owner = fix.key, fix.holder
         try:
-            guard = await self._get_raw(key, consistent=True)
+            with renewed_deadline():
+                guard = await self._get_raw(key, consistent=True)
         except DynamoxyError:
             raise error from None  # the fix's outcome is what matters; the read changes nothing
         if owner is None:

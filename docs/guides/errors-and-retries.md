@@ -245,11 +245,27 @@ one call: its rounds stop at the limit, and what is left is reported unprocessed
 dynamoxy.Client(timeout=1, retry=dynamoxy.RetryPolicy(total_timeout=2.5))  # an API with a 3 s budget
 ```
 
-Prefer it to `asyncio.timeout()` around a call. Cancelling a call cancels its remaining attempts
-at once, but a write already sent may still be applied by DynamoDB, and the caller only gets
-`TimeoutError` (or `asyncio.CancelledError`): no `WriteOutcomeUnknownError`, no settlement by write id,
-no `request.gave_up`, and no failed call in `dynamoxy.collect()`, metrics or spans. Keep
-`asyncio.timeout()` for a deadline around several calls, with a `total_timeout` within it.
+For a limit of some calls only, or one that depends on the request (the time a web request or
+a Lambda invocation has left), use `dynamoxy.deadline(seconds)` ([ADR
+0044](../adr/0044-call-deadlines.md)): every call that starts in its block, and in tasks created
+inside it, ends by the deadline as by `total_timeout` (whichever comes first), with the same
+errors and `reason="deadline"`. Blocks nest, and the earliest deadline wins. The read that
+settles a model write cut at the deadline gets the block's length again, so such a write takes
+up to twice it.
+
+```python
+async def rename(user: User, name: str, remaining: float) -> None:
+    with dynamoxy.deadline(remaining - 0.5):  # what the request has left, less time to answer
+        user.name = name
+        await user.save()
+```
+
+Prefer `total_timeout` and `dynamoxy.deadline()` to `asyncio.timeout()` around a call. Cancelling
+a call cancels its remaining attempts at once, but a write already sent may still be applied by
+DynamoDB, and the caller only gets `TimeoutError` (or `asyncio.CancelledError`): no
+`WriteOutcomeUnknownError`, no settlement by write id, no `request.gave_up`, and no failed call in
+`dynamoxy.collect()`, metrics or spans. Keep `asyncio.timeout()` for code that awaits other
+things too, set a little later than a `dynamoxy.deadline()` within it.
 
 ## Cancellation
 
@@ -271,7 +287,8 @@ cancelled call leaves depends on when it was cut:
   for a `create()`, `VersionConflictError` for a `save()`, `update()` or `delete()` of a
   versioned instance, `UniqueConstraintError` for a value it took itself. Read the item again
   (`await users.get(user_id, consistent=True)`, or `refresh()`), and check whether it holds what
-  you wrote before you write it again. A transaction with an idempotency `token=` that you keep
+  you wrote before you write it again, or bound the write with `dynamoxy.deadline()` rather than
+  cancel it, which settles it. A transaction with an idempotency `token=` that you keep
   for the request can simply be sent again within ten minutes (see
   [Idempotency tokens](transactions.md#idempotency-tokens)).
 - **After a transaction was applied, in its `after_*` hooks or the read of an updated

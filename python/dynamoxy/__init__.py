@@ -75,7 +75,16 @@ from dynamoxy.attributes import (
     version,
 )
 from dynamoxy.batch import BatchWriter
-from dynamoxy.client import Client, Credentials, RetryPolicy, current_client, set_default_client, use
+from dynamoxy.client import (
+    Client,
+    Credentials,
+    Deadline,
+    RetryPolicy,
+    current_client,
+    deadline,
+    set_default_client,
+    use,
+)
 from dynamoxy.codecs import Codec, JsonValue, UseCodec
 from dynamoxy.collection import Collection
 from dynamoxy.constraints import DuplicateValue, MissingGuard, OrphanedGuard, UniqueRepair, UniqueReport
@@ -190,6 +199,7 @@ __all__ = [
     "CreatedAt",
     "Credentials",
     "CredentialsError",
+    "Deadline",
     "Document",
     "DuplicateItemError",
     "DuplicateValue",
@@ -287,6 +297,7 @@ __all__ = [
     "condition",
     "created_at",
     "current_client",
+    "deadline",
     "field",
     "from_wire",
     "not_",
