@@ -141,3 +141,46 @@ async def test_a_close_from_a_connected_hook_in_another_thread_is_no_assertion_e
     assert client.closed
     with pytest.raises(dynamoxy.ShutdownError):
         await client.model(Event).get(stream="s", seq=1)
+
+
+async def test_a_core_client_records_the_wanted_events_before_it_is_published(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Loops of other threads use the core client once it is published: its filter comes first.
+    from dynamoxy import client as client_module
+
+    filtered: list[object] = []
+
+    class Recording:
+        def __init__(self, core: dynamoxy._core.CoreClient) -> None:
+            self.core = core
+
+        def set_event_filter(self, kinds: list[str]) -> None:
+            filtered.append(self)
+            self.core.set_event_filter(kinds)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self.core, name)
+
+    async def connect(config: Mapping[str, object]) -> object:
+        return Recording(client_module.CoreClient.memory(config, testing.MemoryStore()))
+
+    published: list[bool] = []
+
+    class Watched(dynamoxy.Client):
+        @property
+        def _core_client(self) -> object:  # pyrefly: ignore[bad-override-mutable-attribute]
+            return self.__dict__.get("_watched")
+
+        @_core_client.setter
+        def _core_client(self, core: object) -> None:
+            if core is not None:
+                published.append(core in filtered)
+            self.__dict__["_watched"] = core
+
+    monkeypatch.setattr(client_module.CoreClient, "connect", staticmethod(connect))
+    client = Watched(region="us-east-1")
+    client.on("operation.failed", lambda event: None)
+    await client.connect()
+    assert published == [True], "the filter was set before the core client was published"
+    await client.close()
