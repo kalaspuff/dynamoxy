@@ -3549,3 +3549,229 @@ async fn point_in_time_restores_read_the_history_up_to_five_minutes_ago() {
         assert!(message(&error).contains("must be within EarliestRestorableDateTime"), "{}", message(&error));
     }
 }
+
+#[tokio::test]
+async fn conditions_refuse_a_first_operand_the_remaining_operands_name_again() {
+    // DynamoDB refuses a comparison or function whose first operand, a path, is among its remaining
+    // operands, before it reads an item: measured against DynamoDB Local (LocalStack 2026.3.0) for
+    // every comparator, IN, BETWEEN, begins_with, contains and attribute_type, also inside AND/OR/NOT
+    // and with two placeholders of the same name. size(a) is no path here.
+    let backend = backend_with_table().await;
+    put(&backend, item([("pk", s("a")), ("sk", n(1)), ("a", s("x")), ("b", s("y"))])).await;
+    let refused = [
+        ("a = a", "=", "[a]"),
+        ("a <> a", "<>", "[a]"),
+        ("a < a", "<", "[a]"),
+        ("m.x >= m.x", ">=", "[m, x]"),
+        ("l[0] = l[0]", "=", "[l, [0]]"),
+        ("q = q", "=", "[q]"),
+        ("#a = #b", "=", "[a]"),
+        ("a IN (b, a)", "IN", "[a]"),
+        ("a BETWEEN b AND a", "BETWEEN", "[a]"),
+        ("begins_with(a, a)", "begins_with", "[a]"),
+        ("contains(a, a)", "contains", "[a]"),
+        ("attribute_type(a, a)", "attribute_type", "[a]"),
+        ("b = a OR NOT (a = a)", "=", "[a]"),
+    ];
+    for (expression, operator, operand) in refused {
+        let error = backend
+            .scan(ScanInput {
+                table_name: "items".into(),
+                filter_expression: Some(expression.into()),
+                expression_attribute_names: names(if expression.contains('#') {
+                    &[("#a", "a"), ("#b", "a")]
+                } else {
+                    &[]
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            message(&error),
+            format!(
+                "Invalid FilterExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: {operator}, first operand: {operand}"
+            ),
+            "{expression}"
+        );
+        let error = backend
+            .put_item(PutItemInput {
+                table_name: "items".into(),
+                item: item([("pk", s("a")), ("sk", n(1))]),
+                condition_expression: Some(expression.into()),
+                expression_attribute_names: names(if expression.contains('#') {
+                    &[("#a", "a"), ("#b", "a")]
+                } else {
+                    &[]
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), "ValidationException", "{expression}");
+        assert!(
+            message(&error).contains("Invalid ConditionExpression: The first operand must be distinct"),
+            "{expression}"
+        );
+    }
+    for expression in ["size(a) = size(a)", "a = size(a)", "size(a) = a", "m.x = m", "a = b", "a IN (b, size(a))"] {
+        backend
+            .scan(ScanInput {
+                table_name: "items".into(),
+                filter_expression: Some(expression.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{expression}: {error}"));
+    }
+}
+
+#[tokio::test]
+async fn remove_and_delete_refuse_a_path_whose_parent_is_missing() {
+    // REMOVE and DELETE of a missing attribute change nothing, but a nested path whose parent does
+    // not exist (or is no map, or no list) is invalid, also on an item that does not exist:
+    // measured against DynamoDB Local (LocalStack 2026.3.0), and MiniStack 1.6.2 answers alike.
+    let backend = backend_with_table().await;
+    let key = item([("pk", s("a")), ("sk", n(1))]);
+    let stored = item([
+        ("pk", s("a")),
+        ("sk", n(1)),
+        ("m", AttributeValue::M(item([("x", AttributeValue::M(item([("y", n(1))])))]))),
+        ("l", AttributeValue::L(vec![n(1), n(2)])),
+    ]);
+    put(&backend, stored.clone()).await;
+    let update = |expression: &str| UpdateItemInput {
+        table_name: "items".into(),
+        key: key.clone(),
+        update_expression: Some(expression.into()),
+        expression_attribute_values: if expression.contains(":s") {
+            values(&[(":s", AttributeValue::Ss(vec!["a".into()]))])
+        } else {
+            Values::default()
+        },
+        ..Default::default()
+    };
+    for expression in
+        ["REMOVE q.x", "REMOVE q[0]", "REMOVE m.q.z", "REMOVE l[5].x", "REMOVE m.x.y, q.z", "DELETE q.x :s"]
+    {
+        let error = backend.update_item(update(expression)).await.unwrap_err();
+        assert_eq!(
+            message(&error),
+            "The document path provided in the update expression is invalid for update",
+            "{expression}"
+        );
+    }
+    for expression in ["REMOVE m.x.z", "REMOVE m.q", "REMOVE l[5]", "REMOVE q", "DELETE m.q :s", "DELETE q :s"] {
+        backend.update_item(update(expression)).await.unwrap_or_else(|error| panic!("{expression}: {error}"));
+    }
+    let output =
+        backend.get_item(GetItemInput { table_name: "items".into(), key: key.clone(), ..Default::default() }).await;
+    assert_eq!(output.unwrap().item, Some(stored), "nothing changed");
+    // On an item that does not exist.
+    let missing = item([("pk", s("b")), ("sk", n(1))]);
+    let error =
+        backend.update_item(UpdateItemInput { key: missing.clone(), ..update("REMOVE q.x") }).await.unwrap_err();
+    assert_eq!(code(&error), "ValidationException");
+    let output =
+        backend.get_item(GetItemInput { table_name: "items".into(), key: missing, ..Default::default() }).await;
+    assert_eq!(output.unwrap().item, None, "no item added");
+}
+
+#[tokio::test]
+async fn paths_into_key_attributes_are_refused() {
+    // Key attributes are scalars: DynamoDB refuses a path into one (`pk.x`, `rank[0]`) in a
+    // projection, a condition, a filter or an update before it reads an item, naming a key of the
+    // table as `Key` and one of an index as `IndexKey` (measured against DynamoDB Local, LocalStack
+    // 2026.3.0; MiniStack 1.6.2 reads such paths as missing).
+    let backend = backend_with_table().await;
+    let key = item([("pk", s("a")), ("sk", n(1))]);
+    put(&backend, item([("pk", s("a")), ("sk", n(1)), ("status", s("new")), ("rank", n(2))])).await;
+    let refused = |error: Error, label: &str, name: &str| {
+        assert_eq!(
+            message(&error),
+            format!(
+                "Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: {label}: {name}"
+            )
+        );
+    };
+    let get = |projection: &str| GetItemInput {
+        table_name: "items".into(),
+        key: key.clone(),
+        projection_expression: Some(projection.into()),
+        expression_attribute_names: names(if projection.contains("#s") { &[("#s", "status")] } else { &[] }),
+        ..Default::default()
+    };
+    refused(backend.get_item(get("pk.x")).await.unwrap_err(), "Key", "pk");
+    refused(backend.get_item(get("a, sk[0]")).await.unwrap_err(), "Key", "sk");
+    refused(backend.get_item(get("#s.x")).await.unwrap_err(), "IndexKey", "status");
+    let error = backend
+        .put_item(PutItemInput {
+            table_name: "items".into(),
+            item: key.clone(),
+            condition_expression: Some("size(#r[0]) > :v".into()),
+            expression_attribute_names: names(&[("#r", "rank")]),
+            expression_attribute_values: values(&[(":v", n(1))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    refused(error, "IndexKey", "rank");
+    let error = backend
+        .update_item(UpdateItemInput {
+            table_name: "items".into(),
+            key: key.clone(),
+            update_expression: Some("SET a = pk[0]".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    refused(error, "Key", "pk");
+    let error = backend
+        .update_item(UpdateItemInput {
+            table_name: "items".into(),
+            key: key.clone(),
+            update_expression: Some("REMOVE #s.x".into()),
+            expression_attribute_names: names(&[("#s", "status")]),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    refused(error, "IndexKey", "status");
+    let error = backend
+        .scan(ScanInput {
+            table_name: "items".into(),
+            filter_expression: Some("attribute_exists(pk.x)".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    refused(error, "Key", "pk");
+    let mut query_input = query("pk = :p", values(&[(":p", s("a"))]));
+    query_input.filter_expression = Some("attribute_exists(sk[0])".into());
+    refused(backend.query(query_input).await.unwrap_err(), "Key", "sk");
+    let error = backend
+        .transact_get_items(TransactGetItemsInput {
+            transact_items: vec![TransactGet {
+                table_name: "items".into(),
+                key: key.clone(),
+                projection_expression: Some("pk.x".into()),
+                expression_attribute_names: Names::default(),
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    refused(error, "Key", "pk");
+    // A key attribute as a whole, and paths into other attributes, are read as usual.
+    backend.get_item(get("pk, #s, a.b, l[0]")).await.unwrap();
+    // The same path as first and remaining operand is refused first.
+    let error = backend
+        .scan(ScanInput {
+            table_name: "items".into(),
+            filter_expression: Some("attribute_exists(pk.x) AND a = a".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(message(&error).contains("The first operand must be distinct"), "{error}");
+}

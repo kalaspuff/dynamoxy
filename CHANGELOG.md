@@ -385,6 +385,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   exception that is not an `Exception` (other than a cancellation) left it in its task, for
   asyncio to report only when the task was collected: it is reported as `hook.failed`, like a
   hook's `Exception`.
+- The in-memory backend took three kinds of request DynamoDB refuses, so tests on it passed
+  where production fails with a `ValidationError`: a condition or filter whose first operand
+  is named again by its others (`a = a`, `a IN (b, a)`, `begins_with(a, a)`; `contains` was
+  refused already), a path into a key attribute of the table or an index (`pk.x`, `gk[0]`) in
+  a projection, condition, filter or update, and `REMOVE` or `DELETE` of a path whose parent
+  does not exist (`REMOVE a.b` without `a`, also on an item that does not exist). Found by
+  differential fuzzing against MiniStack and DynamoDB Local.
 
 ### Performance
 

@@ -6,7 +6,8 @@ use super::State;
 use super::table::{CapacityMeter, StoredKey, Table, read_units};
 use crate::error::{Error, Result, ServiceError};
 use crate::expr::{
-    Condition, ExpressionInput, UpdateExpression, apply_update, evaluate, parse_request, project, validate_update,
+    Condition, ExpressionInput, ParsedExpressions, Path, SetValue, UpdateExpression, UpdateOperand, apply_update,
+    condition_paths, evaluate, parse_request, project, validate_update,
 };
 use crate::types::{
     DeleteItemInput, GetItemInput, GetItemOutput, PutItemInput, ReturnValues, ReturnValuesOnConditionCheckFailure,
@@ -119,6 +120,66 @@ pub fn prepare_check(
     Ok(Prepared { table: table.name.clone(), key, new: None, writes: false, read_size, updated_paths: Vec::new() })
 }
 
+/// The paths an update reads: its `SET` operands.
+fn update_sources(update: &UpdateExpression) -> Vec<&Path> {
+    fn operand<'a>(value: &'a UpdateOperand, paths: &mut Vec<&'a Path>) {
+        match value {
+            UpdateOperand::Path(path) => paths.push(path),
+            UpdateOperand::Value(_) => {}
+            UpdateOperand::IfNotExists(path, fallback) => {
+                paths.push(path);
+                operand(fallback, paths);
+            }
+            UpdateOperand::ListAppend(left, right) => {
+                operand(left, paths);
+                operand(right, paths);
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    for (_, value) in &update.set {
+        match value {
+            SetValue::Operand(value) => operand(value, &mut paths),
+            SetValue::Plus(left, right) | SetValue::Minus(left, right) => {
+                operand(left, &mut paths);
+                operand(right, &mut paths);
+            }
+        }
+    }
+    paths
+}
+
+/// Refuses a path into a key attribute of the table or of one of its indexes (`pk.x`, `gk[0]`)
+/// that an update, condition, filter or projection names: key attributes are scalars, and DynamoDB
+/// refuses such paths before it reads an item (measured against DynamoDB Local, LocalStack
+/// 2026.3.0: `Key: <name>` for the table's key attributes, `IndexKey: <name>` for its indexes').
+pub fn check_key_paths(table: &Table, parsed: &ParsedExpressions) -> Result<()> {
+    let mut paths: Vec<&Path> = Vec::new();
+    if let Some(update) = &parsed.update {
+        // The table's own key attributes as targets are refused before ("Cannot update attribute").
+        paths.extend(update_sources(update));
+        paths.extend(update.paths());
+    }
+    for condition in [&parsed.condition, &parsed.filter].into_iter().flatten() {
+        paths.extend(condition_paths(condition));
+    }
+    paths.extend(parsed.projection.iter().flatten());
+    for path in paths.into_iter().filter(|path| !path.is_top_level()) {
+        let root = path.root();
+        let label = if table.key.has(root) {
+            "Key"
+        } else if table.indexes.iter().any(|index| index.key.has(root)) {
+            "IndexKey"
+        } else {
+            continue;
+        };
+        return Err(Error::validation_exception(format!(
+            "Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: {label}: {root}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates an update against the table's key (before any item is looked at).
 pub fn validate_update_for(table: &Table, update: &UpdateExpression) -> Result<()> {
     validate_update(update, &table.key.names())
@@ -210,6 +271,7 @@ pub fn get_item(state: &State, input: &GetItemInput) -> Result<GetItemOutput> {
         &input.expression_attribute_names,
         &Default::default(),
     )?;
+    check_key_paths(table, &parsed)?;
     let key = table.key.exact_key(&input.key)?;
     let found = table.items.get(&key);
     let mut meter = CapacityMeter::default();
@@ -231,6 +293,7 @@ pub fn put_item(state: &mut State, input: PutItemInput) -> Result<WriteItemOutpu
     )
     .map_err(enveloped)?;
     let table = state.table(&input.table_name)?;
+    check_key_paths(table, &parsed)?;
     let mut meter = CapacityMeter::default();
     let prepared =
         prepare_put(table, input.item, parsed.condition.as_ref(), input.return_values_on_condition_check_failure)
@@ -260,6 +323,7 @@ pub fn delete_item(state: &mut State, input: DeleteItemInput) -> Result<WriteIte
     )
     .map_err(enveloped)?;
     let table = state.table(&input.table_name)?;
+    check_key_paths(table, &parsed)?;
     let mut meter = CapacityMeter::default();
     let prepared =
         prepare_delete(table, &input.key, parsed.condition.as_ref(), input.return_values_on_condition_check_failure)
@@ -296,6 +360,7 @@ pub fn update_item(state: &mut State, input: UpdateItemInput) -> Result<WriteIte
         // a key attribute is refused bare (dynoxide-rs, src/actions/helpers.rs).
         crate::expr::validate_update(update, &[]).map_err(enveloped)?;
         validate_update_for(table, update)?;
+        check_key_paths(table, &parsed)?;
         // DynamoDB holds an update to 400 KB by what its request carries before it reads the item
         // (captured by dynoxide-rs, src/actions/update_item.rs).
         if update.request_charge() > MAX_ITEM_SIZE {

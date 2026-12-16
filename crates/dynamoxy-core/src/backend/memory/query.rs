@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::ops::Bound;
 
 use super::State;
+use super::items::check_key_paths;
 use super::table::{CapacityMeter, Index, KeyInfo, PageRead, StoredKey, Table};
 use crate::error::{Error, Result};
 use crate::expr::{
@@ -298,6 +299,7 @@ pub fn query(state: &State, input: &QueryInput) -> Result<QueryOutput> {
     )?;
     let table = state.table(&input.table_name)?;
     let target = Target::new(table, input.index_name.as_deref(), input.consistent_read)?;
+    check_key_paths(table, &parsed)?;
     let key = target.key();
     let start = match &input.exclusive_start_key {
         Some(start) => Some((start, target.start_position(start, false)?)),
@@ -590,6 +592,7 @@ pub fn scan(state: &State, input: &ScanInput) -> Result<QueryOutput> {
     )?;
     let table = state.table(&input.table_name)?;
     let target = Target::new(table, input.index_name.as_deref(), input.consistent_read)?;
+    check_key_paths(table, &parsed)?;
     if let Some(index) = target.index {
         check_index_projection(index, &table.key, parsed.projection.as_deref())?;
     }
