@@ -121,7 +121,7 @@ The core retries retryable failures with exponential backoff and full jitter:
   with the backoff and budget cost of throttling,
 - clock skew: a signature DynamoDB refused because the host's clock is more than five minutes off
   (`InvalidSignatureException: Signature expired: ...`, or a signature error whose response's
-  `Date` is minutes away from the local clock). The AWS SDK corrects its clock from that response,
+  `Date` is more than five minutes from the local clock). The AWS SDK corrects its clock from that response,
   so the attempt is retried once, at once; a second refusal raises `ClockSkewError`, which says
   to synchronize the clock (NTP), rather than `AccessDeniedError`,
 - timeouts and connection failures (unless `RetryPolicy(retry_timeouts=False)`).

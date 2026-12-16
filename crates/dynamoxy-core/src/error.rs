@@ -109,7 +109,7 @@ pub enum ErrorKind {
     /// A signature refused because the host's clock differs from DynamoDB's by more than five
     /// minutes: `InvalidSignatureException` with `Signature expired` or `Signature not yet
     /// current`, `RequestTimeTooSkewed`, or (AWS adapter) a signature error whose response's
-    /// `Date` is minutes away from the local clock. Nothing was applied; the SDK corrects its
+    /// `Date` is more than five minutes from the local clock. Nothing was applied; the SDK corrects its
     /// clock from the response, so the client retries the attempt once, at once.
     ClockSkew,
     /// `InternalServerError`, `ServiceUnavailable` and other 5xx errors.
@@ -118,16 +118,13 @@ pub enum ErrorKind {
     Other,
 }
 
-/// Codes of signature errors that clock skew causes (the SDK's list, `aws-runtime`
-/// `service_clock_skew.rs`): with a response `Date` minutes away from the local clock, the AWS
-/// adapter classifies them as [`ErrorKind::ClockSkew`].
-pub const CLOCK_SKEW_CODES: [&str; 5] = [
-    "InvalidSignatureException",
-    "SignatureDoesNotMatch",
-    "AuthFailure",
-    "RequestTimeTooSkewed",
-    "AccessDeniedException",
-];
+/// Codes of signature errors that clock skew causes: with a response `Date` more than five
+/// minutes from the local clock, the AWS adapter classifies them as [`ErrorKind::ClockSkew`].
+/// The SDK's list (`aws-runtime` `service_clock_skew.rs`) without `AccessDeniedException`: an
+/// IAM denial is not a signature error, and the local clock stays off after the SDK corrects its
+/// own, so a denial would read as skew on every later call.
+pub const CLOCK_SKEW_CODES: [&str; 4] =
+    ["InvalidSignatureException", "SignatureDoesNotMatch", "AuthFailure", "RequestTimeTooSkewed"];
 
 /// Whether a signature error's message says the request's time is too far from DynamoDB's
 /// (SigV4's `Signature expired: 20261216T010000Z is now earlier than 20261216T010500Z

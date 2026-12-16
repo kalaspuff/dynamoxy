@@ -26,9 +26,11 @@ four cases where a call failed although a retry would succeed, or dropped what t
 
 * `ErrorKind::ClockSkew`: an `InvalidSignatureException` whose message starts with `Signature
   expired` or `Signature not yet current`, `RequestTimeTooSkewed`, and, in the AWS adapter, a
-  signature error of the SDK's list (`InvalidSignatureException`, `SignatureDoesNotMatch`,
-  `AuthFailure`, `RequestTimeTooSkewed`, `AccessDeniedException`) whose response's `Date` is more
-  than four minutes from the local clock (the SDK's threshold). Such an attempt is retried once,
+  signature error (`InvalidSignatureException`, `SignatureDoesNotMatch`, `AuthFailure`,
+  `RequestTimeTooSkewed`) whose response's `Date` is more than five minutes from the local clock,
+  what SigV4 accepts. The SDK's list also has `AccessDeniedException`, and its threshold is four
+  minutes; both are left out here: the local clock stays off after the SDK corrects its own, so
+  an IAM denial, or a wrong key on a host 4 to 5 minutes off, would read as skew on every call. Such an attempt is retried once,
   at once (no backoff: the SDK already corrected its clock), and takes a non-throttling retry's
   14 tokens from the budget; a second one in the same call ends it. Python raises the new
   `ClockSkewError` (a `ServiceError`, not an `AccessDeniedError`: the fix is the clock, not IAM),

@@ -17,8 +17,10 @@ use crate::error::{CLOCK_SKEW_CODES, CancellationReason, Error, ErrorKind, Servi
 use crate::value::Item;
 
 /// A signature error whose response's `Date` is further than this from the local clock is a
-/// clock skew error (the SDK's threshold: SigV4 accepts 5 minutes).
-const SKEW_THRESHOLD: Duration = Duration::from_secs(4 * 60);
+/// clock skew error: SigV4 accepts 5 minutes, so a refusal within them is not the clock's doing.
+/// (The SDK's threshold is 4 minutes, which would take a wrong secret key on a host 4 to 5 minutes
+/// off for skew.)
+const SKEW_THRESHOLD: Duration = Duration::from_secs(5 * 60);
 
 /// Details some error codes carry.
 pub enum Extra {
@@ -328,6 +330,12 @@ mod tests {
         let error = put_answered("400 Bad Request", &format!("date: {now}\r\n"), body).await;
         assert_eq!(error.kind(), Some(ErrorKind::AccessDenied), "{error:?}");
         assert!(!error.is_retryable());
+        // An IAM denial is not a signature error, however far off the clocks are: the local
+        // clock stays off after the SDK corrects its own, so it would read as skew on every call.
+        let denied = r#"{"__type":"com.amazonaws.dynamodb.v20120810#AccessDeniedException","message":"User is not authorized to perform: dynamodb:PutItem"}"#;
+        let error = put_answered("400 Bad Request", "date: Wed, 01 Jan 2020 00:00:00 GMT\r\n", denied).await;
+        assert_eq!(error.kind(), Some(ErrorKind::AccessDenied), "{error:?}");
+        assert!(!error.is_retryable());
     }
 
     #[test]
@@ -347,6 +355,9 @@ mod tests {
         assert!(skewed(Some(&date(301)), now));
         assert!(!skewed(Some(&date(-60)), now), "a minute is no skew");
         assert!(!skewed(Some(&date(200)), now));
+        // SigV4 accepts 5 minutes: a refusal within them is not the clock's doing.
+        assert!(!skewed(Some(&date(-290)), now));
+        assert!(!skewed(Some(&date(290)), now));
         assert!(!skewed(None, now));
         assert!(!skewed(Some("not a date"), now));
     }
