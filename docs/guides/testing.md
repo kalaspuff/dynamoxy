@@ -256,7 +256,8 @@ Models declared with `write_ids=False`, deletes of other models, and deletes or 
 that check a version or a condition raise `WriteOutcomeUnknownError`:
 
 <!-- example: setup
-client = testing.memory_client(tables=(User,))  # without the faults above
+no_backoff = dynamoxy.RetryPolicy(throttle_base_delay=0, throttle_max_delay=0)
+client = testing.memory_client(tables=(User,), retry=no_backoff)  # without the faults above
 users = client.model(User)
 -->
 

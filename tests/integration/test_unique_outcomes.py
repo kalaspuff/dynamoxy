@@ -40,7 +40,9 @@ class Unmarked(Model, table="unique-outcomes-unmarked", write_ids=False):
 
 @pytest.fixture
 async def client() -> AsyncIterator[dynamoxy.Client]:
-    policy = dynamoxy.RetryPolicy(max_attempts=3, base_delay=0, max_delay=0)
+    policy = dynamoxy.RetryPolicy(
+        max_attempts=3, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0
+    )
     async with testing.memory_client(retry=policy) as client:
         await client.create_tables(User, Handle, Unmarked)
         yield client
