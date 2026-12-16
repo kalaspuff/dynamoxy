@@ -207,6 +207,17 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   where it sent the request again in every round.
 - Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
   they were clamped to another number.
+- A cancelled or failing commit of `client.transaction()` that DynamoDB applied left the
+  instances after the one being finalized on their old version (a cancellation in an `after_*`
+  hook or in an update's read-back), so that their next `save()` raised `VersionConflictError`:
+  every instance is final before the first hook runs now, and a cancelled read-back leaves the
+  instances after it without one. A commit cancelled or failing before it sent anything (in a
+  `before_*` hook or a planning read) can be committed again, where it raised "committed already".
+- `update()` of a unique attribute read the item back after its transaction was applied and
+  raised that read's error (a `ThrottlingError` that says nothing was applied) or its
+  cancellation with the instance on its old version: an instance whose version was checked is
+  evaluated locally, as in a transaction, and a failed read-back no longer fails the update.
+- `repair_unique()` reported a fix whose task was cancelled as applied.
 
 ### Performance
 

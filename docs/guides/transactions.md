@@ -99,6 +99,13 @@ values it never saw. The commit succeeded either way, so `commit()` does not rai
 that read fails or the item is gone, the instance forgets its stored copy, as if it had not been
 loaded.
 
+Every instance is updated before the first `after_*` hook runs. When the commit is cancelled
+after DynamoDB applied it (`asyncio.timeout()`, a cancelled request), the instances are final
+all the same: an instance whose read was cut forgets its stored copy, and so do the ones after
+it, which are not read; the `after_*` hooks that had not run yet do not run. A commit cancelled
+(or failing in a `before_*` hook) before it sent anything can be committed again: nothing was
+written. [Cancellation](errors-and-retries.md#cancellation) says what a cancelled write leaves.
+
 A transaction writes each instance through the repository it is bound to (when it uses the
 transaction's client), so instances stay bound to the repository that read them:
 `await account.save()` after the commit still goes through your `AccountRepository`.

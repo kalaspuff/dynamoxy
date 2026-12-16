@@ -21,6 +21,7 @@ operation per item. Transactions cost twice the capacity of the same writes.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self
@@ -311,6 +312,50 @@ class Transaction:
         self._committed = True
         if not self._steps:
             return
+        try:
+            operations, owners, plans = await self._plan()
+        except BaseException:
+            # Nothing was sent (a before_* hook or a validation raised, or the commit was cancelled
+            # while it planned): the transaction may be committed again.
+            self._committed = False
+            raise
+        if operations:
+            try:
+                await self.client.call(
+                    "transact_write_items",
+                    "TransactWriteItems",
+                    transact_items=operations,
+                    client_request_token=self._request_token,
+                )
+            except TransactionCanceledError as error:
+                self._explain(error, owners)
+                raise
+            except WriteOutcomeUnknownError as error:
+                await self._settle(error, plans)
+        # Every write was made: every instance is final before the first after_* hook runs, also
+        # when a read-back (an update that checked no version) fails or is cancelled. A cancelled
+        # one leaves the instances after it without a read-back (they forget their stored copy).
+        cancelled: BaseException | None = None
+        for plan in plans:
+            try:
+                await plan.apply(None, read=cancelled is None)
+            except asyncio.CancelledError as error:
+                cancelled = error
+        if cancelled is not None:
+            raise cancelled  # the hooks do not run
+        errors: list[Exception] = []
+        for plan in plans:
+            if plan.after is None:
+                continue
+            try:
+                await plan.after()
+            except Exception as error:  # noqa: BLE001 - raised once every hook ran
+                errors.append(error)
+        if errors:
+            raise errors[0]
+
+    async def _plan(self) -> tuple[list[dict[str, Any]], list[tuple[int, _WritePlan | None, Any]], list[_WritePlan]]:
+        """Plans every step (running ``before_*`` hooks): the operations, their owners and the plans."""
         operations: list[dict[str, Any]] = []
         owners: list[tuple[int, _WritePlan | None, Any]] = []  # per operation: (step, plan, explain)
         plans: list[_WritePlan] = []
@@ -334,28 +379,7 @@ class Transaction:
                 f"the transaction has {len(operations)} operations (guard items of unique attributes included); "
                 f"DynamoDB allows {MAX_OPERATIONS}"
             )
-        if operations:
-            try:
-                await self.client.call(
-                    "transact_write_items",
-                    "TransactWriteItems",
-                    transact_items=operations,
-                    client_request_token=self._request_token,
-                )
-            except TransactionCanceledError as error:
-                self._explain(error, owners)
-                raise
-            except WriteOutcomeUnknownError as error:
-                await self._settle(error, plans)
-        # Every write was made: each instance is finalized even when a hook of another one raises.
-        errors: list[Exception] = []
-        for plan in plans:
-            try:
-                await plan.finalize(None)
-            except Exception as error:  # noqa: BLE001 - raised once every plan is final
-                errors.append(error)
-        if errors:
-            raise errors[0]
+        return operations, owners, plans
 
     async def _settle(self, error: WriteOutcomeUnknownError, plans: list[_WritePlan]) -> None:
         """Returns when an item the transaction writes holds its write id: the transaction was applied.
