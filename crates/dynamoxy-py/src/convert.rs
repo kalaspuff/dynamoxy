@@ -49,20 +49,27 @@ fn mapping_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
 }
 
 /// Where a value is in the argument being converted, for error messages (`tags[2]`,
-/// `address.city`). Rendered only when there is an error.
+/// `address.<key 0>`). Rendered only when there is an error.
+///
+/// The members of an item are its attribute names, which messages show. Members of maps inside
+/// are named by their position (`.<key 0>`), as Python's codecs name them: map keys are often
+/// data (user ids, email addresses), which messages leave out as they leave out values.
 #[derive(Clone, Copy)]
 enum ValuePath<'a> {
+    /// A value (an expression value, a parameter): its members are map keys.
     Root(&'a str),
-    Member(&'a ValuePath<'a>, &'a str),
+    /// An item or a key: its members are attribute names.
+    Item(&'a str),
+    /// A member (its name and its position in the map).
+    Member(&'a ValuePath<'a>, &'a str, usize),
     Element(&'a ValuePath<'a>, usize),
 }
 
 impl ValuePath<'_> {
     fn is_empty(&self) -> bool {
         match self {
-            Self::Root(name) => name.is_empty(),
-            Self::Member(parent, name) => parent.is_empty() && name.is_empty(),
-            Self::Element(..) => false,
+            Self::Root(name) | Self::Item(name) => name.is_empty(),
+            Self::Member(..) | Self::Element(..) => false,
         }
     }
 }
@@ -70,9 +77,10 @@ impl ValuePath<'_> {
 impl std::fmt::Display for ValuePath<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Root(name) => f.write_str(name),
-            Self::Member(parent, name) if parent.is_empty() => f.write_str(name),
-            Self::Member(parent, name) => write!(f, "{parent}.{name}"),
+            Self::Root(name) | Self::Item(name) => f.write_str(name),
+            Self::Member(parent @ Self::Item(_), name, _) if parent.is_empty() => f.write_str(name),
+            Self::Member(parent @ Self::Item(_), name, _) => write!(f, "{parent}.{name}"),
+            Self::Member(parent, _, position) => write!(f, "{parent}.<key {position}>"),
             Self::Element(parent, index) => write!(f, "{parent}[{index}]"),
         }
     }
@@ -306,7 +314,7 @@ fn mixed_set(path: &ValuePath<'_>, value: &AttributeValue) -> PyErr {
 /// Converts the members of a map whose values are `depth` levels deep.
 fn dict_to_item(dict: &Bound<'_, PyDict>, path: &ValuePath<'_>, depth: usize) -> PyResult<Item> {
     let mut item = Item::new();
-    for (key, value) in dict.iter() {
+    for (position, (key, value)) in dict.iter().enumerate() {
         let Ok(name) = key.cast::<PyString>() else {
             return Err(ValidationError::new_err(format!(
                 "{path}: attribute names must be str, got {}",
@@ -314,7 +322,7 @@ fn dict_to_item(dict: &Bound<'_, PyDict>, path: &ValuePath<'_>, depth: usize) ->
             )));
         };
         let name = text(name, path)?;
-        let converted = to_av(&value, &ValuePath::Member(path, &name), depth)?;
+        let converted = to_av(&value, &ValuePath::Member(path, &name, position), depth)?;
         item.insert(name, converted);
     }
     Ok(item)
@@ -323,9 +331,9 @@ fn dict_to_item(dict: &Bound<'_, PyDict>, path: &ValuePath<'_>, depth: usize) ->
 /// Converts a Python mapping (an item or a key) to an [`Item`].
 pub fn py_to_item(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Item> {
     if let Ok(dict) = value.cast::<PyDict>() {
-        return dict_to_item(dict, &ValuePath::Root(""), 1);
+        return dict_to_item(dict, &ValuePath::Item(""), 1);
     }
-    match py_to_av(value, what)? {
+    match to_av(value, &ValuePath::Item(what), 1)? {
         AttributeValue::M(item) => Ok(item),
         _ => Err(ValidationError::new_err(format!(
             "{what} must be a dict of attribute values, got {}",
@@ -1025,7 +1033,7 @@ impl<'py> ToWire<'py> {
         depth: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(self.py);
-        for (key, value) in dict.iter() {
+        for (position, (key, value)) in dict.iter().enumerate() {
             let Ok(name) = key.cast::<PyString>() else {
                 return Err(ValidationError::new_err(format!(
                     "{path}: attribute names must be str, got {}",
@@ -1033,7 +1041,7 @@ impl<'py> ToWire<'py> {
                 )));
             };
             let text = checked_text(name, path)?;
-            let converted = self.python(&value, &ValuePath::Member(path, &text), depth)?;
+            let converted = self.python(&value, &ValuePath::Member(path, &text, position), depth)?;
             if name.is_exact_instance_of::<PyString>() {
                 out.set_item(name, converted)?;
             } else {
@@ -1054,11 +1062,11 @@ pub fn py_to_wire<'py>(value: &Bound<'py, PyAny>, path: &str, base64_binary: boo
 pub fn py_item_to_wire<'py>(value: &Bound<'py, PyAny>, base64_binary: bool) -> PyResult<Bound<'py, PyDict>> {
     let convert = ToWire::new(value.py(), base64_binary);
     if let Ok(dict) = value.cast::<PyDict>() {
-        return convert.python_dict(dict, &ValuePath::Root(""), 1);
+        return convert.python_dict(dict, &ValuePath::Item(""), 1);
     }
     // Other mappings in their order; members are named `item.<name>` in errors, as py_to_item names them.
     if let Some(dict) = convert.other_mapping(value)? {
-        return convert.python_dict(&dict, &ValuePath::Root("item"), 2);
+        return convert.python_dict(&dict, &ValuePath::Item("item"), 2);
     }
     convert.item(&py_to_item(value, "item")?)
 }
@@ -1106,7 +1114,7 @@ pub fn wire_value_to_py<'py>(value: &Bound<'py, PyAny>, path: &str) -> PyResult<
 
 /// Converts an item in DynamoDB's typed JSON shape to a `dict` of plain Python values, in one pass.
 pub fn wire_item_to_py<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
-    wire_item(value, &ValuePath::Root(""), 1)
+    wire_item(value, &ValuePath::Item(""), 1)
 }
 
 /// A typed value `depth` levels deep (see [`MAX_DEPTH`]) as a plain Python value: what the
@@ -1216,7 +1224,7 @@ fn wire_item<'py>(value: &Bound<'py, PyAny>, path: &ValuePath<'_>, depth: usize)
     let dict =
         as_dict(value)?.ok_or_else(|| ValidationError::new_err(format!("{what} must be a mapping of typed values")))?;
     let out = PyDict::new(value.py());
-    for (name, value) in dict.iter() {
+    for (position, (name, value)) in dict.iter().enumerate() {
         let Ok(name) = name.cast::<PyString>() else {
             return Err(ValidationError::new_err(format!(
                 "{what}: attribute names must be str, got {}",
@@ -1224,7 +1232,7 @@ fn wire_item<'py>(value: &Bound<'py, PyAny>, path: &ValuePath<'_>, depth: usize)
             )));
         };
         let text = checked_text(name, what)?;
-        let converted = wire_to_py(&value, &ValuePath::Member(path, &text), depth)?;
+        let converted = wire_to_py(&value, &ValuePath::Member(path, &text, position), depth)?;
         if name.is_exact_instance_of::<PyString>() {
             out.set_item(name, converted)?;
         } else {

@@ -583,5 +583,5 @@ def test_pydantic_errors_of_values_outside_instances_say_where() -> None:
         shelf_id: Annotated[str, dynamoxy.PartitionKey()]
         sizes: list[Annotated[int, pydantic.Field(ge=0)]] = []  # noqa: RUF012 - a field: pydantic copies its default
 
-    with pytest.raises(ValueError, match=r"^1: Input should be greater than or equal to 0$"):
+    with pytest.raises(ValueError, match=r"^\[1\]: Input should be greater than or equal to 0$"):
         schema_of(Shelf).fields["sizes"].validate([1, -1])

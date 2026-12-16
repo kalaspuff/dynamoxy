@@ -6,8 +6,11 @@ The errors keep them as attributes (``.key``, ``.value``, ``.item``, ``FieldErro
 
 from __future__ import annotations
 
+import math
 from decimal import Decimal
+from typing import Annotated
 
+import pydantic
 import pytest
 
 import dynamoxy
@@ -134,3 +137,69 @@ async def test_refused_ranges_leave_out_their_bounds(client: dynamoxy.Client) ->
     with pytest.raises(dynamoxy.ValidationError, match="BETWEEN") as caught:
         await events.table.query(F("stream") == "s", F("seq").between(99_999_001, 99_999_000)).all()
     assert_private(caught.value, "99999001", "99999000")
+
+
+class Scores(Model, table="scores-303"):
+    """Maps keyed by personal data (#303)."""
+
+    board: Attr[str] = partition_key()
+    points: Attr[dict[str, int]] = field(default_factory=dict)
+    raw: Attr[dynamoxy.JsonValue] = field(default=None)
+
+
+class PydanticScores(dynamoxy.PydanticModel, table="pydantic-scores-303"):
+    board: Annotated[str, dynamoxy.PartitionKey()]
+    points: dict[str, Annotated[int, pydantic.Field(gt=0)]] = pydantic.Field(default_factory=dict)
+    nested: list[dict[str, Annotated[int, pydantic.Field(gt=0)]]] = pydantic.Field(default_factory=list)
+
+
+class PointsRoot(pydantic.RootModel[dict[str, int]]):
+    pass
+
+
+async def test_messages_name_map_members_by_position_not_by_key(client: dynamoxy.Client) -> None:
+    await client.create_tables(Scores)
+    # Python's codecs: the member's position, and the map in FieldError.value.
+    with pytest.raises(dynamoxy.ValidationError, match=r"points: \.<key 1>: expected int, got str") as caught:
+        Scores(board="b", points={"bob@example.com": 1, PERSON: "x"})  # type: ignore[dict-item]
+    assert_private(caught.value, PERSON, "bob@example.com")
+    assert PERSON in caught.value.errors[0].value
+    with pytest.raises(dynamoxy.ValidationError, match=r"raw: \.<key 0>\[0\]\.<key 0>: DynamoDB numbers") as caught:
+        Scores(board="b", raw={PERSON: [{EMAIL: math.nan}]})
+    assert_private(caught.value, PERSON, EMAIL)
+    # The core's conversions: attribute names of items are shown, keys of maps inside them are not.
+    table = client.model(Scores).table
+    for call, match in (
+        (lambda: table.put({"board": "b", "points": {PERSON: Decimal("1e999")}}), r"points\.<key 0>: "),
+        (lambda: table.put({"board": "b", "m": {"x": [{PERSON: math.nan}]}}), r"m\.<key 0>\[0\]\.<key 0>: "),
+        (
+            lambda: table.update({"board": "b"}, F("m").set({EMAIL: {PERSON: math.inf}})),
+            r"\.<key 0>\.<key 0>: DynamoDB numbers",
+        ),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=match) as caught:
+            await call()
+        assert_private(caught.value, PERSON, EMAIL)
+    with pytest.raises(dynamoxy.ValidationError, match=r"^value\.<key 0>: ") as caught:
+        dynamoxy._core.value_to_wire({PERSON: Decimal("1e999")})
+    assert_private(caught.value, PERSON)
+    assert await table.scan().all() == []
+
+
+async def test_pydantic_messages_leave_map_keys_out(client: dynamoxy.Client) -> None:
+    await client.create_tables(PydanticScores)
+    scores = client.model(PydanticScores)
+    stored = await scores.put(PydanticScores(board="b"))
+    # Values given outside an instance (update actions) and items pydantic refuses to load.
+    with pytest.raises(dynamoxy.ValidationError, match=r"points: \.<key>: Input should be greater than 0") as caught:
+        await scores.update(stored, F("points").set({PERSON: -1}))
+    assert_private(caught.value, PERSON)
+    await scores.table.put({"board": "c", "nested": [{PERSON: -1}]})
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"nested\[0\]\.<key>: Input should be greater") as caught:
+        await scores.get("c")
+    assert_private(caught.value, PERSON)
+    # A RootModel document locates its problems in the root value.
+    codec = dynamoxy.codecs.resolve_codec(PointsRoot)
+    with pytest.raises(ValueError, match=r"^PointsRoot: \.<key>: Input should be") as refused:
+        codec.validate({PERSON: "x"})
+    assert PERSON not in str(refused.value)

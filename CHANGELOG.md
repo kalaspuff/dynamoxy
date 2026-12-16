@@ -93,6 +93,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- Error messages name the members of maps by their position (`scores: .<key 1>: expected int,
+  got str`, `value.<key 0>: not a number`; `scores.<key>` for pydantic's own checks) where they
+  named the map key, which is often a user id or an email address and ended up in logs, traces
+  and API error bodies; attribute names of items and field names of documents are still shown,
+  and `FieldError.value` keeps the map (#303).
 - Writes of models with unique attributes that read the item first (`put()` of an instance that
   was not loaded, `update()` and `delete()` by key) are planned again when another writer
   created the item, or changed its unique values, between the read and the write, as `update()`

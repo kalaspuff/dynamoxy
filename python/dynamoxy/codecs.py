@@ -832,6 +832,15 @@ class JsonValueCodec(AnyCodec):
         return "JsonValue"
 
 
+def map_member(position: int) -> str:
+    """How error messages name a member of a map: by its position (``.<key 2>``), not its key.
+
+    Keys of maps are often data (user ids, email addresses), which messages leave out as they
+    leave out values; the error's value holds the map.
+    """
+    return f".<key {position}>"
+
+
 def _json_value(value: Any, where: str) -> Any:
     """``value`` as a plain JSON value (tuples as lists, ``str``/``int`` subclasses as plain values).
 
@@ -851,10 +860,11 @@ def _json_value(value: Any, where: str) -> Any:
         return [_json_value(element, f"{where}[{index}]") for index, element in enumerate(value)]
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
-        for key, element in value.items():
+        for position, (key, element) in enumerate(value.items()):
             if not isinstance(key, str):
                 raise ValueError(f"{prefix}map keys must be str, got {type(key).__name__}")
-            result[_plain(key)] = _json_value(element, f"{where}.{key}" if where else key)
+            # The member by position: map keys are data (user ids, emails), and messages end up in logs.
+            result[_plain(key)] = _json_value(element, f"{where}{map_member(position)}")
         return result
     raise ValueError(
         f"{prefix}a {type(value).__name__} is not a JSON value (str, int, float, bool, None, list or dict)"
@@ -1090,13 +1100,14 @@ class DictCodec[T](Codec[dict[str, T]]):
         if not isinstance(value, Mapping):
             raise _type_error("dict", value)
         result: dict[str, T] = {}
-        for key, element in value.items():
+        for position, (key, element) in enumerate(value.items()):
             if not isinstance(key, str):
                 raise ValueError(f"map keys must be str, got {type(key).__name__}")
             try:
                 result[key] = self.inner.validate(element)
             except ValueError as error:
-                raise ValueError(f".{key}: {error}") from None
+                # The member by position: map keys are data (user ids, emails), and messages end up in logs.
+                raise ValueError(f"{map_member(position)}: {error}") from None
         return result
 
     @override
@@ -1261,7 +1272,7 @@ class RootModelCodec(Codec[Any]):
         try:
             return self.model.model_validate(value)
         except PydanticValidationError as error:
-            raise _without_inputs(error) from None
+            raise _without_inputs(error, self.model) from None
 
     @override
     def validate(self, value: Any) -> Any:
