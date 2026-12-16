@@ -1522,3 +1522,26 @@ async fn a_spent_retry_budget_ends_a_batch_reads_rounds_of_failed_requests() {
     assert_eq!(gave_up_reasons(&client), ["max_attempts", "max_attempts", "retry_budget"]);
     client.memory_backend().unwrap().clear_faults();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_slot_granted_past_total_timeout_starts_no_attempt() {
+    // The first call frees its slot at 0.5 s, but the clock jumps past the 1 s deadline before
+    // the waiting call runs again (a late wake-up): it sends nothing.
+    let client =
+        client_with_table(ClientConfig { max_connections: Some(1), timeout: 10.0, ..with_total_timeout(1.0, 3) }).await;
+    client.memory_backend().unwrap().inject_fault(Fault {
+        operation: Some("GetItem".into()),
+        table: None,
+        kind: FaultKind::Latency(Duration::from_millis(500)),
+        times: 1,
+    });
+    let (first, second, ()) = tokio::join!(client.get_item(get("a")), client.put_item(put("b")), async {
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+    });
+    assert!(first.result.is_ok(), "{:?}", first.result);
+    let error = second.result.unwrap_err();
+    assert!(matches!(error, Error::Transport { sent: false, .. }), "{error:?}");
+    assert_eq!(second.stats.attempts, 0);
+    assert!(stored(&client, "b").await.is_none());
+}

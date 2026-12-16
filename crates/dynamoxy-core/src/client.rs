@@ -771,6 +771,11 @@ impl Client {
         };
         // The semaphore is never closed.
         let permit = permit.map_err(|_| ())?;
+        // `timeout_at` returns a permit that was ready even when the task ran again past the
+        // deadline: no attempt starts then.
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(());
+        }
         let waited = started.elapsed();
         if waited >= QUEUED_AFTER {
             self.emit(EventKind::RequestQueued, || {
