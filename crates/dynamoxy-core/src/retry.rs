@@ -68,6 +68,34 @@ impl RetryBudget {
     }
 }
 
+/// Tokens a retry took from a budget, given back when dropped before [`Refund::keep`]: a call
+/// cancelled (dropped) while it waits to send a retry has not spent them.
+#[must_use = "dropping a Refund gives the tokens back at once"]
+pub struct Refund<'a> {
+    budget: Option<&'a RetryBudget>,
+    tokens: u32,
+}
+
+impl<'a> Refund<'a> {
+    /// Gives `tokens` back to `budget` (if any) when dropped.
+    pub fn new(budget: Option<&'a RetryBudget>, tokens: u32) -> Self {
+        Self { budget, tokens }
+    }
+
+    /// The retry is being sent: it keeps its tokens.
+    pub fn keep(mut self) {
+        self.budget = None;
+    }
+}
+
+impl Drop for Refund<'_> {
+    fn drop(&mut self) {
+        if let Some(budget) = self.budget {
+            budget.refill(self.tokens);
+        }
+    }
+}
+
 /// Like [`backoff`], but never zero (for polling loops and unprocessed batch items, where an
 /// immediate resend tends to be rejected again).
 pub fn backoff_at_least(config: &RetryConfig, retry: u32, minimum: Duration) -> Duration {

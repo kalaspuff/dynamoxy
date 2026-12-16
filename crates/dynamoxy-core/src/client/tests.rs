@@ -1990,3 +1990,19 @@ async fn throttling_reasons_reach_the_error_and_the_events() {
     let expected = format!("TableWriteKeyRangeThroughputExceeded {arn}");
     assert_eq!(reasons, [expected.clone(), expected]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_call_cancelled_in_its_backoff_gives_back_the_tokens_of_the_retry_it_never_sent() {
+    // Long delays: a backoff jittered under the timer's millisecond would send the retry first.
+    let config = RetryConfig { budget: Some(100), throttle_base_delay: 1e4, throttle_max_delay: 1e4, ..config().retry };
+    let client = client_with_table(retry(config)).await;
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(throttle("PutItem", 100)).unwrap();
+    for _ in 0..30 {
+        // Cancelled (dropped) while it waits to send its first retry.
+        let cancelled = tokio::time::timeout(Duration::from_micros(1), client.put_item(put("a"))).await;
+        assert!(cancelled.is_err());
+    }
+    assert_eq!(client.retry_budget().unwrap().available(), 100, "no retry was sent: no token is spent");
+    backend.clear_faults();
+}

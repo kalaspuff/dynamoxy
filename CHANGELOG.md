@@ -215,6 +215,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- A call cancelled while it waited to send a retry (an `asyncio.timeout()` that ended during a
+  throttling backoff) kept the retry budget's tokens for a retry it never sent, so a burst of
+  timeouts under throttling spent the budget and stopped the client's other calls from retrying;
+  it gives them back now.
 - A value DynamoDB cannot store (a NaN, a number out of range) in a transaction, a batch, a
   batch writer, a PartiQL statement or a cursor raised `TypeError` or `ValueError` where the same
   value in a `put()` raised `ValidationError`; all raise `ValidationError` now (#304).

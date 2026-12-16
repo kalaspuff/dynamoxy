@@ -159,7 +159,9 @@ all; bound it with `total_timeout` where latency matters.
 A client also has a retry budget, shared by all its calls ([ADR
 0033](../adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)): `RetryPolicy(budget=500)`
 tokens, of which a retry after throttling takes 5 and any other retry 14. A call that succeeds
-gives one back (or, after retries, its last retry's). When too few are left, calls stop retrying
+gives one back (or, after retries, its last retry's), and a call cancelled while it waits to
+send a retry (an `asyncio.timeout()` that ends during a backoff) gives back that retry's tokens,
+since it never sent it. When too few are left, calls stop retrying
 and raise their error at once (`request.gave_up` with `reason="retry_budget"`), so an outage or
 a throttled table does not get every call sent `max_attempts` times. `budget=None` disables it,
 for a batch job that should retry every call however the others fare.

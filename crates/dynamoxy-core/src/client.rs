@@ -1102,7 +1102,10 @@ impl Client {
                     .field("attempt", attempts)
                     .field("delay_ms", delay.as_millis())
             });
+            // A call cancelled in its backoff never sends the retry: it gives the tokens back.
+            let refund = crate::retry::Refund::new(self.inner.budget.as_ref(), cost);
             tokio::time::sleep(delay).await;
+            refund.keep();
             previous = Some(error);
         };
         // A success gives the budget one token, or the last retry's tokens back.
