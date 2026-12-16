@@ -445,7 +445,11 @@ many = await users.batch_get(["u1", "u2", "u3"])  # any number of keys; missing 
 ```
 
 Keys are given positionally (partition, then sort), by key field name, or by the fields a key
-template uses: `orders.get(customer_id="c1", order_id="o1")`. `User.key("u1")` builds a stored
+template uses: `orders.get(customer_id="c1", order_id="o1")`. Positional values are the stored
+key: for a templated key they must have the template's form (`orders.get("CUSTOMER#c1",
+"ORDER#o1")`), else `ValidationError`; pass the template's fields instead. Text values of fields
+a key template reads must not contain its separators (`#`): `ValidationError` before any request,
+since `order_id="5#LINE#1"` would address another item. `User.key("u1")` builds a stored
 key for APIs that take one. The model's data classmethods are `create`, `get`, `get_or_raise`,
 `exists`, `batch_get`, `query`, `scan`, `key` and `from_item`: the reads take the same arguments
 as the repository's methods of the same names, after the client. Every other repository method
