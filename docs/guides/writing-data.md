@@ -303,7 +303,8 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
   When the `async with` block raises (also with the error of such a flush), the writer writes
   nothing more, as a transaction: what is queued stays in it (`len(batch)`), also what other
   tasks queue afterwards (it no longer flushes at `flush_size`), and `await batch.flush()`
-  writes it. Entering the writer again with `async with` flushes automatically again.
+  writes it. After that `flush()`, or entering the writer again with `async with`, it flushes
+  at `flush_size` again.
 - Refused for models with unique attributes (use transactions or single writes).
 - `before_save` hooks run for batch puts; conditions and versions do not apply.
 

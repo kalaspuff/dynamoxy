@@ -205,6 +205,9 @@ async def test_a_block_that_raised_flushes_no_more_writes(
     assert await events.query(stream="s").all() == []
     await writer.flush()
     assert len(await events.query(stream="s").all()) == 5
+    await writer.put(Event(stream="u", seq=1, kind="a"))  # flush() turned automatic flushing on again
+    await writer.put(Event(stream="u", seq=2, kind="a"))
+    assert len(writer) == 0
     async with writer:  # a new block flushes automatically again
         await writer.put(Event(stream="t", seq=1, kind="a"))
         await writer.put(Event(stream="t", seq=2, kind="a"))

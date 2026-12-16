@@ -68,7 +68,7 @@ class BatchWriter:
         # of the same slot waits for it, so that an older write resent later (unprocessed, or
         # retried) does not overwrite a newer one.
         self._sending: dict[tuple[str, Any], asyncio.Event] = {}
-        # Set when an ``async with`` block raised: no automatic flush until the next block.
+        # Set when an ``async with`` block raised: no automatic flush until flush() or the next block.
         self._aborted = False
         self._repositories: dict[type[Any], Repository[Any]] = {}
         self.written: int = 0
@@ -135,6 +135,7 @@ class BatchWriter:
                 after every retry round, or their request failed (``.error``). The others were
                 made; the writes it reports are no longer queued.
         """
+        self._aborted = False  # an explicit flush() resumes flushing at flush_size after a block raised
         pending, self._pending = dict(self._pending), {}
         if not pending:
             return
