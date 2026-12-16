@@ -54,7 +54,8 @@ await client.ensure_tables(User, Order)
   the TTL attribute. It raises before it changes that table (tables handled earlier in the same
   call may already be created or changed). An index that holds more than the
   models declare is accepted. A table that another process creates at the same time is checked
-  like an existing one.
+  like an existing one, and Time to Live that another process enables at the same time is
+  accepted.
 - Indexes with a `KEYS_ONLY` or `INCLUDE` projection of models with an entity type also project
   the type attribute (`_type`), which model queries filter on.
 

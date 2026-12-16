@@ -861,6 +861,8 @@ class Table:
     async def enable_time_to_live(self, attribute: str) -> TimeToLive:
         """Enables Time to Live on ``attribute`` (epoch seconds); a no-op when already enabled on it.
 
+        Also a no-op when another writer enables it on ``attribute`` at the same time.
+
         Raises:
             ValidationError: TTL is enabled on another attribute, or was changed less than an hour
                 ago (DynamoDB allows one change of a table's TTL an hour).
@@ -900,6 +902,12 @@ class Table:
                 attribute_name=attribute,
             )
         except ValidationError as error:
+            # Another writer (a replica running ensure_tables() at the same time) may have made the
+            # same change since this call described Time to Live: DynamoDB refuses the second one
+            # ("already enabled", or one change an hour), though the table has what was asked for.
+            current = await self.time_to_live()
+            if current.enabled == enabled and (not enabled or current.attribute == attribute):
+                return current
             if "modified multiple times within a fixed interval" not in str(error):
                 raise
             action = "enable" if enabled else "disable"
