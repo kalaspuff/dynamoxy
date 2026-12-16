@@ -238,7 +238,10 @@ def field(
     repr: bool = True,
 ) -> Any: ...
 # A default or a default factory must fit the field's type (``x: Attr[int] = field(default="0")``
-# is refused): those overloads return ``Attr[T]``, which the annotation types.
+# is refused): those overloads return ``Attr[T]``, which the annotation types. A factory of the
+# other fields' values has an overload of its own, which mypy, pyrefly and ty need to type a
+# lambda's parameter (from a union of callables they leave it untyped); its values are
+# ``object``, so the factory's result is checked against the field's type, not taken as ``Any``.
 @overload
 def field[T](
     *,
@@ -261,7 +264,26 @@ def field[T](
 @overload
 def field[T](
     *,
-    default_factory: Callable[[], T] | Callable[[dict[str, Any]], T],
+    default_factory: Callable[[], T],
+    attribute_name: str | None = None,
+    codec: Codec[Any] | None = None,
+    unique: bool = False,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    pattern: str | None = None,
+    ge: Any = None,
+    gt: Any = None,
+    le: Any = None,
+    lt: Any = None,
+    validators: tuple[Callable[[Any], Any], ...] = (),
+    immutable: bool = False,
+    description: str | None = None,
+    repr: bool = True,
+) -> Attr[T]: ...
+@overload
+def field[T](
+    *,
+    default_factory: Callable[[dict[str, object]], T],
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
     unique: bool = False,
@@ -324,7 +346,7 @@ def field(
         default_factory: Creates the value when none is given (``list``, ``uuid4``, ...). A
             function of one parameter gets the values of the fields declared before it, by name
             and validated, as pydantic's ``default_factory=lambda data: ...`` does
-            (``lambda values: values["starts_at"] + timedelta(days=60)``); items without the
+            (``lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)``); items without the
             attribute read it from their stored values the same way.
         template: Derive the value from other fields (``"STATUS#{status}"``); such fields are
             not passed to the constructor and are recomputed on every write. Typical for
@@ -662,8 +684,12 @@ def version(*, init: Literal[False] = False, attribute_name: str | None = None, 
 def ttl[T](*, default: T, attribute_name: str | None = None, description: str | None = None) -> Attr[T]: ...
 @overload
 def ttl[T](
+    *, default_factory: Callable[[], T], attribute_name: str | None = None, description: str | None = None
+) -> Attr[T]: ...
+@overload
+def ttl[T](
     *,
-    default_factory: Callable[[], T] | Callable[[dict[str, Any]], T],
+    default_factory: Callable[[dict[str, object]], T],
     attribute_name: str | None = None,
     description: str | None = None,
 ) -> Attr[T]: ...
@@ -684,7 +710,7 @@ def ttl(
     ``None`` (no expiry, stored as no attribute) only when declared so:
     ``expires_at: Attr[datetime | None] = ttl(default=None)``. A default can be computed from the
     fields declared before it, as with :func:`field`
-    (``ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))``); in a field
+    (``ttl(default_factory=lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60))``); in a field
     declared without ``None`` it also fills stored items without the attribute, so that every
     item expires.
 

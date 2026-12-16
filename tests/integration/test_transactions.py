@@ -239,7 +239,7 @@ async def test_transactions_validate_before_writing(client_with_tables: dynamoxy
     with pytest.raises(dynamoxy.ValidationError, match="DynamoDB allows 100"):  # nothing was sent: planned again
         await transaction.commit()
     with pytest.raises(TypeError, match="pass model="):
-        client.transaction().delete({"stream": "x", "seq": 1})
+        client.transaction().delete({"stream": "x", "seq": 1})  # type: ignore[call-overload]
     with pytest.raises(ValueError, match="1 to 36 characters"):
         client.transaction(token="x" * 37)
     with pytest.raises(ValueError, match="1 to 36 characters"):

@@ -41,7 +41,7 @@ import dataclasses
 import pickle
 import threading
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from dynamoxy import _core
 from dynamoxy._core import (
@@ -440,11 +440,13 @@ class UnprocessedItemsError(DynamoxyError):
         self,
         message: str,
         *,
-        unprocessed: list[tuple[str, dict[str, Any]]] | None = None,
+        unprocessed: list[tuple[Literal["put", "delete", "get"], dict[str, Any]]] | None = None,
         error: DynamoxyError | None = None,
     ) -> None:
         super().__init__(message)
-        self.unprocessed: list[tuple[str, dict[str, Any]]] = unprocessed if unprocessed is not None else []
+        self.unprocessed: list[tuple[Literal["put", "delete", "get"], dict[str, Any]]] = (
+            unprocessed if unprocessed is not None else []
+        )
         self.message: str | None = message
         self.error = error
         if error is not None:
@@ -455,10 +457,15 @@ class UnprocessedItemsError(DynamoxyError):
 def unprocessed_items_error(
     what: str, unprocessed: list[tuple[str, dict[str, Any]]], error: DynamoxyError | None
 ) -> UnprocessedItemsError:
-    """The error of a managed batch that left ``unprocessed`` (``what``: ``"writes of users"``)."""
+    """The error of a managed batch that left ``unprocessed`` (``what``: ``"writes of users"``).
+
+    ``unprocessed`` pairs a kind the core or the batch named (``"put"``, ``"delete"`` or ``"get"``)
+    with the item or key.
+    """
     reason = "throttling" if error is None else str(error)
+    kinds = cast("list[tuple[Literal['put', 'delete', 'get'], dict[str, Any]]]", unprocessed)
     return UnprocessedItemsError(
-        f"{len(unprocessed)} {what} stayed unprocessed ({reason})", unprocessed=unprocessed, error=error
+        f"{len(unprocessed)} {what} stayed unprocessed ({reason})", unprocessed=kinds, error=error
     )
 
 

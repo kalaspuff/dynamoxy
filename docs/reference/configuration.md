@@ -95,7 +95,7 @@ subclasses take `datetime_format` too.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `default` | none (required) | Value used when none is given |
-| `default_factory` | `None` | Creates the value when none is given (`list`, `set`, `uuid4`, ...); a function of one parameter gets the values of the fields declared before it (`lambda values: values["starts_at"] + timedelta(days=60)`) |
+| `default_factory` | `None` | Creates the value when none is given (`list`, `set`, `uuid4`, ...); a function of one parameter gets the values of the fields declared before it, typed `dict[str, object]` (`lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)`) |
 | `template` | `None` | Derive the value from other fields (`"STATUS#{status}"`, or a `KeyTemplate`); not a constructor argument. Text values of the fields it reads must not contain its separators (`#`) unless `KeyTemplate(..., allow_separators=[...])` names them |
 | `init` | `True` | For type checkers only: templated fields pass `init=False` implicitly |
 | `attribute_name` | the field name | DynamoDB attribute name |
@@ -184,7 +184,7 @@ A random token (`Attr[str]`), new on every write, for optimistic locking.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `default` | none (required) | Often `None`, no expiry, in a field declared `X \| None`: `expires_at: Attr[datetime \| None] = ttl(default=None)`; a field declared without `None` refuses it, and reads its default for stored items without the attribute |
-| `default_factory` | `None` | Creates the value when none is given; a function of one parameter gets the values of the fields declared before it (`lambda values: values["starts_at"] + timedelta(days=60)`) |
+| `default_factory` | `None` | Creates the value when none is given; a function of one parameter gets the values of the fields declared before it, typed `dict[str, object]` (`lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)`) |
 | `attribute_name` | the field name | DynamoDB attribute name (stored as epoch seconds) |
 | `description` | `None` | Documentation of the field |
 

@@ -333,3 +333,10 @@ if not TYPE_CHECKING:
                 raise ImportError("dynamoxy.PydanticModel needs pydantic: pip install 'dynamoxy[pydantic]'") from error
             return PydanticModel
         raise AttributeError(f"module 'dynamoxy' has no attribute {name!r}")
+
+    def __dir__() -> list[str]:
+        # The public names and submodules, without the imports this module uses itself (`Any`,
+        # `TYPE_CHECKING`, `importlib`) nor private modules: what editors and REPLs complete.
+        own = {"annotations", "Any", "TYPE_CHECKING", "importlib"}
+        names = {name for name in globals() if name not in own and (not name.startswith("_") or name.startswith("__"))}
+        return sorted(names | set(__all__))

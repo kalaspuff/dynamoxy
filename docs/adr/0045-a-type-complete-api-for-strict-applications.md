@@ -37,6 +37,17 @@ infer, but in their default modes, and nothing checked the API as a whole:
   return `Attr[T]`, so the default must fit the annotation; without them, and with `template=`, they
   return `Any` as before (`dataclass_transform` needs the specifier's result to be assignable to
   the annotation).
+* A `default_factory=` that takes the other fields' values has an overload of its own, with the
+  values typed `dict[str, object]`. From a union `Callable[[], T] | Callable[[dict[str, Any]], T]`
+  mypy, pyrefly and ty leave a lambda's parameter untyped, and with `Any` values the factory's
+  result is never checked against the field: an application narrows a value with `cast()`, and a
+  factory that returns another type than the field's is refused by all four checkers.
+* Writes of model instances (`batch.put()`, `batch.delete()`, the transaction's `create()`,
+  `put()`, `save()` and `delete()`) take `Model | PydanticModel`; a key is taken only with
+  `model=`. Plain values that only fail at runtime (`batch.put(42)`, `tx.delete("u1")`) are refused.
+* Kinds that a public attribute holds are `Literal`s (`UnprocessedItemsError.unprocessed`), and
+  `dir(dynamoxy)` (a module `__dir__`) lists the public names and submodules, not the package's
+  own imports, so that editors and REPLs complete only the API.
 * Decorators return what they decorate (`client.hook()`, `client.on()`), model classes are
   `type[Any]`, and keyword options that are passed on are a `TypedDict` (`testing.ClientOptions`).
 * Where a checker misses a mistake the others refuse, the suite marks the line with

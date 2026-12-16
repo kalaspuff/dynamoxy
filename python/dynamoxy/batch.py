@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, overload
 
 from dynamoxy._utils import request_identity, stored_identity
 from dynamoxy.errors import check_item_size, unprocessed_items_error
@@ -38,7 +38,9 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from types import TracebackType
 
+    from dynamoxy._pydantic import PydanticModel
     from dynamoxy.client import Client
+    from dynamoxy.models import Model
     from dynamoxy.repository import Repository
     from dynamoxy.schema import HookPoint
 
@@ -101,7 +103,7 @@ class BatchWriter:
     def _identity(key: Mapping[str, Any]) -> Any:
         return request_identity(dict(key))
 
-    async def put(self, item: Any) -> None:
+    async def put(self, item: Model | PydanticModel) -> None:
         """Queues a model instance (validated now; hooks run at flush).
 
         Raises:
@@ -119,8 +121,12 @@ class BatchWriter:
             repository._prepare(item, "batch")  # validates it, and refuses an item over the size limit
         await self._queue(repository.table_name, "put", {}, self._identity(repository._write_key(item)), item)
 
+    @overload
+    async def delete(self, target: Model | PydanticModel) -> None: ...
+    @overload
+    async def delete(self, target: object, *, model: type[Model | PydanticModel]) -> None: ...
     async def delete(self, target: Any, *, model: type[Any] | None = None) -> None:
-        """Queues a delete by instance, or by stored key with ``model=``."""
+        """Queues a delete by instance, or by key with ``model=`` (as ``Repository.delete()`` takes it)."""
         resolved = model or type(target)
         repository = self._repository(resolved, target)
         key = repository._write_key(target)

@@ -78,7 +78,8 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   condition fail type checking; compare enum fields with their members
   (`Order.status == OrderStatus.PAID`) and annotate forwarded parameters `Condition | None`. A
   `default=` or `default_factory=` of `field()`, `partition_key()`, `sort_key()` or `ttl()` must
-  fit the field's type ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
+  fit the field's type, and a factory of the other fields' values gets them as `object`: narrow
+  them with `cast()` ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 
 ### Added
 
@@ -192,6 +193,16 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   public attributes and parameters are `type[Any]` instead of a bare `type` (mypy turned
   `client.model(error.model)` into `Repository[Never]`), and `testing.memory_client(**options)`
   is typed with `testing.ClientOptions`, so a misspelled or mistyped option is refused.
+- [**breaking**] **typing:** a `default_factory=` of `field()` or `ttl()` that takes the other
+  fields' values gets them typed `dict[str, object]` (mypy, pyrefly and ty left the lambda's
+  parameter untyped, and its result passed as `Any`): narrow a value with `cast()`
+  (`cast(datetime, values["starts_at"]) + timedelta(days=60)`), and the result is checked against
+  the field's type. `batch.put()`, `batch.delete()` and the transaction's `create()`, `put()`,
+  `save()` and `delete()` take a model instance (a key only with `model=`), so `batch.put(42)` is
+  refused. `UnprocessedItemsError.unprocessed` pairs are typed `Literal["put", "delete", "get"]`,
+  and `dir(dynamoxy)` lists the public API only, without the imports of the package itself (`Any`,
+  `TYPE_CHECKING`, `importlib`). Nothing changes at runtime ([ADR
+  0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 
 ### Security
 

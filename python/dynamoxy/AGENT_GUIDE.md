@@ -181,9 +181,11 @@ them), `ge`, `gt`, `le`, `lt`, `validators` (callables `value -> value`), `immut
 `attribute_name`, `codec`, `template`, `description`, `repr`. The constraints check the value as
 given, then the validators run in order: a validator that normalizes (`str.strip`) runs after
 `pattern`, so check the format of the normalized value in the validator. A `default_factory`
-of one parameter gets the values of the fields declared before it, as in pydantic
-(`ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))`): it runs for new
-instances without the value and for stored items without the attribute.
+of one parameter gets the values of the fields declared before it, as in pydantic, typed
+`dict[str, object]` so that type checkers check its result against the field's type: narrow a value
+with `cast()` (`ttl(default_factory=lambda values: cast(datetime, values["starts_at"]) +
+timedelta(days=60))`). It runs for new instances without the value and for stored items without
+the attribute.
 
 Automatic fields are set by dynamoxy and are not constructor arguments:
 
