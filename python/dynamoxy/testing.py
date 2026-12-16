@@ -134,6 +134,7 @@ class ClientOptions(TypedDict, total=False):
     telemetry: Telemetry | None
     logging: LoggingConfig | None
     event_buffer: int
+    hook_tasks: int
     cursor_secret: str | bytes | Sequence[str | bytes] | None
 
 
