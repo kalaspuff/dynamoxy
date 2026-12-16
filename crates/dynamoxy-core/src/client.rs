@@ -274,7 +274,8 @@ struct ChunkDone<T> {
     /// Consumed capacity of the chunk's requests.
     consumed: Vec<ConsumedCapacity>,
     /// The error of the chunk's last request, when it failed: the requests it carried are part of
-    /// `left`. After an error that is not retried, the chunk stopped there.
+    /// `left`. After an error that ends the batch (not retried, or clock skew), the chunk stopped
+    /// there.
     error: Option<Error>,
 }
 
@@ -1839,7 +1840,7 @@ impl Client {
     ///
     /// Not atomic. Every write ends made or in [`BatchWriteResult::unprocessed`]: a request that
     /// fails with a retryable error after its attempts leaves its writes unprocessed for the next
-    /// round, and one that fails with an error that ends the batch ([`ends_batch`]) stops it (requests in
+    /// round, and one that fails with an error that is not retried, or with a clock skew error, stops it (requests in
     /// flight finish, no other is sent) with [`BatchWriteResult::error`] set. The call itself only
     /// fails when a chunk's task did not finish. Requests must not contain the same key twice
     /// (DynamoDB rejects such a chunk).

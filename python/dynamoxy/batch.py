@@ -11,7 +11,7 @@
 Batches are not atomic and have no conditions. Requests for the same key are de-duplicated
 (the last one wins). Unprocessed items, and the items of a request that failed with a retryable
 error, are resent with backoff; whatever remains after every round, or after a request failed
-with an error that is not retried (which stops the flush), is raised as
+with an error that is not retried or a clock skew error (which stops the flush), is raised as
 :class:`dynamoxy.UnprocessedItemsError` (``.unprocessed``, the request's error in ``.error``),
 and only the writes that were made update their instances and run ``after_*`` hooks. A flush
 that fails before anything is sent (a ``before_*`` hook or a validation raised) keeps the
