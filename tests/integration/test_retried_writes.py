@@ -389,3 +389,114 @@ async def test_a_cut_rewrite_that_settled_an_update_keeps_the_update_when_settle
     await player.save()
     stored = await players.get_or_raise("p1", consistent=True)
     assert (stored.name, stored.badges, stored.version) == ("Bo", {"gold"}, player.version)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_write_that_settles_its_earlier_attempt_runs_its_before_hooks_once(client: dynamoxy.Client) -> None:
+    players = client.model(Player)
+    calls: list[str] = []
+    for kind in ("before_save", "before_update", "before_delete", "after_save", "after_update", "after_delete"):
+        client.hook(kind, Player)(lambda player, context, kind=kind: calls.append(kind))
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    player.name = "Bo"
+    await cut(client, "PutItem", player.save())
+    calls.clear()
+    player.name = "Cy"  # a rewrite on the version the cut save stored
+    await player.save()
+    assert calls == ["before_save", "after_save"]
+    await cut(client, "UpdateItem", player.update(Player.score.add(1)))
+    calls.clear()
+    await player.update(Player.history.append(["x"]))  # another update, applied on the item the cut one left
+    assert calls == ["before_update", "after_update"]
+    await cut(client, "UpdateItem", player.update(Player.score.add(1)))
+    calls.clear()
+    await player.delete()  # made again on the item the cut update left
+    assert calls == ["before_delete", "after_delete"]
+    assert await players.get("p1", consistent=True) is None
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_retried_save_that_moves_a_unique_value_again_frees_every_value_it_left(
+    client: dynamoxy.Client,
+) -> None:
+    users = client.model(User)
+    user = await users.create(User(user_id="u1", email="a@example.com", name="A"))
+    user.email = "b@example.com"
+    await cut(client, "TransactWriteItems", user.save())  # applied: the guard moved from a to b
+    user.email = "c@example.com"
+    await user.save()  # settles the cut save, and moves the guard from b to c
+    assert (await users.get_or_raise("u1", consistent=True)).email == "c@example.com"
+    await users.create(User(user_id="u2", email="a@example.com", name="B"))
+    await users.create(User(user_id="u3", email="b@example.com", name="C"))
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await users.create(User(user_id="u4", email="c@example.com", name="D"))
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_save_or_delete_after_a_cut_update_of_a_unique_value_keeps_the_guards_right(
+    client: dynamoxy.Client,
+) -> None:
+    users = client.model(User)
+    user = await users.create(User(user_id="u1", email="a@example.com", name="A"))
+    await cut(client, "TransactWriteItems", user.update(User.email.set("b@example.com")))
+    user.name = "Z"
+    await user.save()
+    stored = await users.get_or_raise("u1", consistent=True)
+    assert (stored.email, stored.name, user.email) == ("b@example.com", "Z", "b@example.com")
+    await users.create(User(user_id="u2", email="a@example.com", name="B"))
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await users.create(User(user_id="u3", email="b@example.com", name="C"))
+    await cut(client, "TransactWriteItems", user.update(User.email.set("c@example.com")))
+    await user.delete()
+    assert await users.get("u1", consistent=True) is None
+    await users.create(User(user_id="u3", email="b@example.com", name="C"))
+    await users.create(User(user_id="u4", email="c@example.com", name="D"))
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_write_with_a_token_of_an_instance_settles_its_own_cut_write(client: dynamoxy.Client) -> None:
+    players = client.model(Player)
+    calls: list[str] = []
+    client.hook("before_update", Player)(lambda player, context: calls.append("before_update"))
+    client.hook("before_delete", Player)(lambda player, context: calls.append("before_delete"))
+    events = settled_events(client)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    await cut(client, "UpdateItem", player.update(Player.score.add(3)))
+    # The same update with a token: the cut one was applied, and is not applied again.
+    await player.update(Player.score.add(3), token=t("same"))
+    assert ((await players.get_or_raise("p1", consistent=True)).score, player.score) == (3, 3)
+    await cut(client, "UpdateItem", player.update(Player.score.add(1)))
+    calls.clear()
+    # Another update with a token: made on the item the cut one left, its hooks run once.
+    await player.update(Player.history.append(["x"]), token=t("other"))
+    stored = await players.get_or_raise("p1", consistent=True)
+    assert (stored.score, stored.history, player.score, player.version) == (4, ["x"], 4, stored.version)
+    assert calls == ["before_update"]
+    await cut(client, "UpdateItem", player.update(Player.score.add(1)))
+    calls.clear()
+    assert await player.delete(token=t("delete")) is None
+    assert await players.get("p1", consistent=True) is None
+    assert calls == ["before_delete"]
+    # A delete with a token after a cut delete returns as deleted.
+    player = await players.create(Player(player_id="p2", name="Bo"))
+    await cut(client, "DeleteItem", player.delete())
+    assert await player.delete(token=t("del-2")) is None
+    assert len(events) == 4
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_field_assigned_while_a_cut_write_was_in_flight_is_a_change_since(client: dynamoxy.Client) -> None:
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+
+    async def rename_in_flight(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "UpdateItem":
+            player.name = "Bo"  # another task that shares the instance, while the update is sent
+        return await call_next(request)
+
+    remove = client.use(rename_in_flight)
+    await cut(client, "UpdateItem", player.update(Player.score.add(3)))
+    remove()
+    await player.save()  # settles the update, and keeps the name assigned since it was called
+    stored = await players.get_or_raise("p1", consistent=True)
+    assert (stored.name, stored.score, player.name) == ("Bo", 3, "Bo")

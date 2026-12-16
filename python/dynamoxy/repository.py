@@ -323,9 +323,36 @@ class _WritePlan:
         # The instance a write of an instance writes (also a put's or a delete's), on which a
         # transaction cut after it was sent keeps the write pending (ADR 0046).
         self.owner: Any = None
-        # An update of an instance: the instance's field values when it was called, so that a
-        # save() that settles it keeps what changed since (ADR 0046).
+        # A write of an instance: the instance's field values when it was called, so that a
+        # write that settles it keeps what changed since (ADR 0046). Copied when the write is
+        # kept pending (keep_snapshot), or at once for a write of a transaction, whose instance
+        # the application may change before the commit.
         self.snapshot: dict[str, Any] | None = None
+        # A write alone: the owner's field values when it was called (references, not copies).
+        self.called: dict[str, Any] | None = None
+
+    def keep_snapshot(self) -> None:
+        """Copies the owner's field values as :attr:`snapshot`, unless the plan has one, as it is kept pending.
+
+        A write alone keeps the values it was called with as references (:attr:`called`), and
+        deep-copies them only now, as its call ends: that spares every write that answers a deep
+        copy of its fields. A field assigned while the write was in flight (another task that
+        shares the instance, a ``before_*`` hook) keeps the value it was called with, so that the
+        assignment counts as a change since; a list, set or dict changed in place meanwhile
+        cannot be told apart, and counts as part of the write.
+        """
+        owner = self.owner
+        if self.snapshot is not None or owner is None:
+            return
+        adapter = self.repository.schema.adapter
+        called = self.called or {}
+        snapshot: dict[str, Any] = {}
+        for name in self.repository.schema.fields:
+            value = adapter.get(owner, name)
+            if name in called and called[name] is not value:
+                value = called[name]
+            snapshot[name] = _copied(value)
+        self.snapshot = snapshot
 
     def outdated(self, item: dict[str, Any] | None) -> bool:
         """Whether a failed condition of the item, which returned ``item``, means the plan is outdated.
@@ -1365,6 +1392,7 @@ class Repository[M]:
         version_seed: str | None = None,
         write_seed: str | None = None,
         repeat_guard: bool = False,
+        hooked: bool = False,
     ) -> _WritePlan:
         """Plans a put; ``prepared`` (a plan's) plans it again with the item as stored now.
 
@@ -1377,11 +1405,13 @@ class Repository[M]:
         schema = self.schema
         hooks = self.client.hooks
         fresh = prepared is not None
-        # The instance's values when the put was called (copies), for settling it later (ADR 0046).
-        snapshot = {name: _copied(schema.adapter.get(instance, name)) for name in schema.fields}
+        # The instance's values when a put of a transaction was called (copies), for settling it
+        # later (ADR 0046); a put alone takes them only if it is kept pending (_WritePlan.keep_snapshot).
+        snapshot = None if standalone else {name: _copied(schema.adapter.get(instance, name)) for name in schema.fields}
+        called = {name: schema.adapter.get(instance, name) for name in schema.fields} if standalone else None
         if prepared is None:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
-            if hooks.has("before_save", type(instance)):
+            if not hooked and hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context(mode))
             prepared = self._prepare(
                 instance, mode, standalone=standalone, version_seed=version_seed, write_seed=write_seed
@@ -1477,12 +1507,14 @@ class Repository[M]:
         )
         write.owner = instance
         write.snapshot = snapshot
+        write.called = called
         return write
 
-    async def _write(self, instance: M, mode: WriteMode, condition: Condition | None) -> M:
+    async def _write(self, instance: M, mode: WriteMode, condition: Condition | None, *, hooked: bool = False) -> M:
+        """A ``create()``, ``put()`` or ``save()``; ``hooked``: its ``before_save`` hooks ran already in this call."""
         state = self.schema.state(instance)
         pending = list(state.pending or ()) if state is not None else []
-        write = await self._plan_put(instance, mode, condition, standalone=True)
+        write = await self._plan_put(instance, mode, condition, standalone=True, hooked=hooked)
         # Another writer changed the unique values since the instance was loaded: the guards are
         # planned again from the item as stored now (the write itself is unchanged).
         prepared = write.prepared
@@ -1513,6 +1545,7 @@ class Repository[M]:
             # may fail before it is sent after the first attempt was applied.
             unknown = isinstance(error, WriteOutcomeUnknownError) or not isinstance(error, DynamoxyError)
             if state is not None and write.write_id is not None and unknown:
+                write.keep_snapshot()
                 state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
             raise
         if state is not None:
@@ -1562,8 +1595,8 @@ class Repository[M]:
                 written = F(WRITE_ID_ATTRIBUTE) == earlier.write_id
                 user_condition = as_condition(condition)
                 guarded = written if user_condition is None else and_(user_condition, written)
-                return await self._write(instance, "save", guarded)
-            return await self._write(instance, mode, condition)
+                return await self._write(instance, "save", guarded, hooked=True)
+            return await self._write(instance, mode, condition, hooked=True)
         except BaseException:
             self._restore_unsettled(instance, state, pending, kept, stored, repository)
             raise
@@ -1636,8 +1669,8 @@ class Repository[M]:
                 written = F(WRITE_ID_ATTRIBUTE) == earlier.write_id
                 user_condition = as_condition(condition)
                 guarded = written if user_condition is None else and_(user_condition, written)
-                return await self._write(instance, "save", guarded)
-            return await self._write(instance, mode, condition)
+                return await self._write(instance, "save", guarded, hooked=True)
+            return await self._write(instance, mode, condition, hooked=True)
         except BaseException:
             self._restore_unsettled(instance, state, pending, kept, stored, repository)
             raise
@@ -1700,6 +1733,7 @@ class Repository[M]:
         """
         unknown = isinstance(error, WriteOutcomeUnknownError) or not isinstance(error, DynamoxyError)
         if state is not None and unknown and (kept or write.write_id is not None):
+            write.keep_snapshot()
             state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
 
     def _own_update(self, pending: list[_WritePlan], item: Any) -> _WritePlan | None:
@@ -1724,6 +1758,8 @@ class Repository[M]:
         pending: list[_WritePlan],
         earlier: _WritePlan,
         item: dict[str, Any],
+        *,
+        token: str | None = None,
     ) -> M:
         """Ends ``earlier`` (an update applied, its answer lost) as if its answer had come.
 
@@ -1742,7 +1778,10 @@ class Repository[M]:
                 await earlier.after()
             return instance
         try:
-            return await self.update(instance, *actions, condition=condition, upsert=upsert)
+            # Its before_update hooks ran for the update that found the earlier one: one call, one run.
+            if token is not None:
+                return await self._update_with_token(instance, actions, condition, upsert, token, hooked=True)
+            return await self._update(instance, actions, condition, upsert, hooked=True)
         except BaseException:
             self._restore_unsettled(instance, state, pending, kept, stored, repository)
             raise
@@ -1830,6 +1869,7 @@ class Repository[M]:
         *,
         standalone: bool = False,
         fresh: bool = False,
+        hooked: bool = False,
         version_seed: str | None = None,
         write_seed: str | None = None,
         repeat_guard: bool = False,
@@ -1854,12 +1894,20 @@ class Repository[M]:
                 "values of the others: update it without upsert=, or read the whole item (refresh()) first"
             )
         adapter = schema.adapter
-        # Copies: a list, set or dict the application changes in place after the call is a change.
+        # In a transaction, copies (a list, set or dict the application changes in place after the
+        # call is a change); alone, taken only if the update is kept pending (see _WritePlan.keep_snapshot).
         snapshot = (
-            {name: _copied(adapter.get(instance, name)) for name in schema.fields} if instance is not None else None
+            {name: _copied(adapter.get(instance, name)) for name in schema.fields}
+            if instance is not None and not standalone
+            else None
+        )
+        called = (
+            {name: adapter.get(instance, name) for name in schema.fields}
+            if instance is not None and standalone
+            else None
         )
         hooks = self.client.hooks
-        if not fresh and instance is not None and hooks.has("before_update", type(instance)):
+        if not fresh and not hooked and instance is not None and hooks.has("before_update", type(instance)):
             await hooks.run("before_update", instance, self._context("update"))
         key = self._write_key(target)
         touched: dict[str, FieldSpec] = {}
@@ -2150,6 +2198,7 @@ class Repository[M]:
             write.new_version = stored_version
             write.owner = instance
             write.snapshot = snapshot
+            write.called = called
         return write
 
     def _after_removal(self, spec: FieldSpec) -> Any:
@@ -2425,11 +2474,35 @@ class Repository[M]:
                 minutes, and no item holds the id it derives (see ADR 0046).
         """
         if token is not None:
-            return await self._update_with_token(target, actions, condition, upsert, token)
+            own = target if isinstance(target, self.model_class) else None
+            state = self.schema.state(own) if own is not None else None
+            pending = list(state.pending or ()) if state is not None else []
+            try:
+                return await self._update_with_token(target, actions, condition, upsert, token)
+            except ConditionalCheckFailedError as error:
+                # The instance's own earlier write, cut after it was sent, was applied (ADR 0046).
+                earlier = self._own_pending(pending, error.item)
+                if earlier is None or own is None or state is None or error.item is None:
+                    raise
+                return await self._settle_update(
+                    own, actions, condition, upsert, state, pending, earlier, error.item, token=token
+                )
+        return await self._update(target, actions, condition, upsert)
+
+    async def _update(
+        self,
+        target: M | Mapping[str, Any],
+        actions: Sequence[UpdateAction],
+        condition: Condition | None,
+        upsert: bool,
+        *,
+        hooked: bool = False,
+    ) -> M:
+        """:meth:`update` without a token; ``hooked``: its ``before_update`` hooks ran already in this call."""
         own = target if isinstance(target, self.model_class) else None
         instance_state = self.schema.state(own) if own is not None else None
         pending = list(instance_state.pending or ()) if instance_state is not None else []
-        write = await self._plan_update(target, actions, condition, upsert, standalone=True)
+        write = await self._plan_update(target, actions, condition, upsert, standalone=True, hooked=hooked)
         planned = [write]  # the last is the plan that was sent (a replan stores another write id)
 
         async def replan() -> _WritePlan:
@@ -2492,7 +2565,7 @@ class Repository[M]:
             return target
         return self._load_written(attributes, "update")
 
-    async def _with_token(self, token: str, add: Callable[[Any], object]) -> None:
+    async def _with_token(self, token: str, add: Callable[[Any], object], *, hooked: bool = False) -> None:
         """Commits one write as a transaction with the idempotency ``token`` (ADR 0046).
 
         A cancellation that DynamoDB explains by the write's own condition raises that specific
@@ -2502,6 +2575,7 @@ class Repository[M]:
 
         transaction = Transaction(self.client, token=check_token(token))
         transaction._repositories[self.model_class] = self
+        transaction._hooked = hooked
         add(transaction)
         try:
             await transaction.commit()
@@ -2517,11 +2591,15 @@ class Repository[M]:
         condition: Condition | None,
         upsert: bool,
         token: str,
+        *,
+        hooked: bool = False,
     ) -> M:
         """:meth:`update` with an idempotency ``token``: a transaction of one update (ADR 0046)."""
         model = self.model_class
         await self._with_token(
-            token, lambda tx: tx.update(target, *actions, condition=condition, upsert=upsert, model=model)
+            token,
+            lambda tx: tx.update(target, *actions, condition=condition, upsert=upsert, model=model),
+            hooked=hooked,
         )
         if isinstance(target, model):
             return target
@@ -2532,7 +2610,13 @@ class Repository[M]:
         return self._load_written(item, "update")
 
     async def _plan_delete(
-        self, target: Any, condition: Condition | None, *, fresh: bool = False, standalone: bool = False
+        self,
+        target: Any,
+        condition: Condition | None,
+        *,
+        fresh: bool = False,
+        standalone: bool = False,
+        hooked: bool = False,
     ) -> _WritePlan:
         """Plans a delete; a ``fresh`` plan is made again, from the item as stored now (its hooks ran already).
 
@@ -2548,7 +2632,7 @@ class Repository[M]:
         instance = self._own(target)
         key = self._write_key(target)
         hooks = self.client.hooks
-        if not fresh and instance is not None and hooks.has("before_delete", type(instance)):
+        if not fresh and not hooked and instance is not None and hooks.has("before_delete", type(instance)):
             await hooks.run("before_delete", instance, self._context("delete"))
         parts: list[Condition] = []
         expected: Any = None
@@ -2643,12 +2727,43 @@ class Repository[M]:
             ValueError: ``token`` is empty or longer than 36 characters.
         """
         if token is not None:
-            await self._with_token(token, lambda tx: tx.delete(target, condition=condition, model=self.model_class))
+            state = self.schema.state(target) if isinstance(target, self.model_class) else None
+            pending = list(state.pending or ()) if state is not None else []
+            try:
+                await self._delete_with_token(target, condition, token)
+            except ConditionalCheckFailedError as error:
+                # The instance's own earlier put or update, cut after it was sent, was applied
+                # (ADR 0046): the delete is made again on the item it left, with the token.
+                own = self._own_pending(pending, error.item)
+                if own is not None and state is not None and error.item is not None:
+                    await self._settle_by_delete(
+                        typing.cast("M", target), condition, state, pending, error.item, token=token
+                    )
+                    return None
+                earlier = next((w for w in reversed(pending) if w.mode == "delete"), None)
+                if error.item is not None or earlier is None or state is None:
+                    raise
+                # The instance's earlier delete, cut after it was sent, was applied (ADR 0044).
+                state.pending = None
+                self._emit_settled("delete")
+                await earlier.finalize(None)
             return None
+        return await self._delete(target, condition)
+
+    async def _delete_with_token(
+        self, target: Any, condition: Condition | None, token: str, *, hooked: bool = False
+    ) -> None:
+        """:meth:`delete` with an idempotency ``token``: a transaction of one delete (ADR 0046)."""
+        await self._with_token(
+            token, lambda tx: tx.delete(target, condition=condition, model=self.model_class), hooked=hooked
+        )
+
+    async def _delete(self, target: Any, condition: Condition | None, *, hooked: bool = False) -> M | None:
+        """:meth:`delete` without a token; ``hooked``: its ``before_delete`` hooks ran already in this call."""
         instance_state = self.schema.state(target) if isinstance(target, self.model_class) else None
         pending = list(instance_state.pending or ()) if instance_state is not None else []
         earlier = next((w for w in reversed(pending) if w.mode == "delete"), None)
-        write = await self._plan_delete(target, condition, standalone=True)
+        write = await self._plan_delete(target, condition, standalone=True, hooked=hooked)
         # Another writer changed or deleted the item since the instance was loaded (or stored one
         # since the read found none): the delete is planned again from the item as stored now.
         # Not when the item is gone and an earlier delete of the instance was cut: that settles it.
@@ -2693,6 +2808,8 @@ class Repository[M]:
         state: ModelState,
         pending: list[_WritePlan],
         item: dict[str, Any],
+        *,
+        token: str | None = None,
     ) -> M | None:
         """A ``delete()`` that finds an earlier put or update of the instance applied (ADR 0046).
 
@@ -2706,7 +2823,10 @@ class Repository[M]:
         stored, repository = state.stored, state.repository
         self._assign_written(target, item, "delete")
         try:
-            return await self.delete(target, condition=condition)
+            if token is not None:
+                await self._delete_with_token(target, condition, token, hooked=True)
+                return None
+            return await self._delete(target, condition, hooked=True)
         except BaseException:
             self._restore_unsettled(target, state, pending, kept, stored, repository)
             raise

@@ -263,6 +263,18 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- A `save()`, `put()`, `create()`, `update()` or `delete()` of an instance that settles its own
+  earlier write, cut after it was sent (a timeout, `dynamoxy.deadline()`, a cancelled task), ran
+  its `before_save`, `before_update` or `before_delete` hooks twice in one call: once for the
+  write that found the earlier one applied and again for the write made on top of it. A hook
+  that counts or appends stored the change twice. They now run once per call, as the `after_*`
+  hooks already did ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)).
+- `update(token=...)` and `delete(token=...)` of an instance whose own earlier write was cut
+  after it was sent and applied raised `VersionConflictError` for that write. They now settle it
+  as the same calls without a token do: the same update returns without applying its actions
+  twice, another update or the delete is made on the item the earlier write left, with the
+  token, and a delete after a cut delete returns as deleted.
+
 - A cursor of another query of the same partition (a members listing's cursor given to the
   projects listing of one tenant, or to a query of another sort key range) was sent, and
   DynamoDB refused it with a `ValidationError` that APIs answered as a server error. A cursor
@@ -449,6 +461,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   differential fuzzing against MiniStack and DynamoDB Local.
 
 ### Performance
+
+- A model write alone (`create()`, `put()`, `save()`, `update()` of an instance) no longer
+  deep-copies the instance's fields on every call to settle it later: it copies them only when
+  the write is cut after it was sent and kept pending (writes of a transaction still copy them
+  when planned). On the in-memory backend that saves 140-220 µs per write of a model with two
+  1,000-element lists and a map of 100 lists (9-25% of the write), and about 1 µs on a small
+  model.
 
 - **testing:** The in-memory backend no longer walks the whole table for `DescribeTable` (so
   `table.exists()`, `ensure_tables()` and every waiter round), PartiQL `SELECT` pages, item

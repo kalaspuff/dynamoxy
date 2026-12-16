@@ -295,7 +295,8 @@ cancelled call leaves depends on when it was cut:
   applies on top, and a `delete()` deletes it. A `delete()` that finds the item gone after a cut
   delete returns as deleted. Until that write answers, the instance stays as it was before the
   call: if it is cut again, the instance keeps its old version, and its next write settles
-  again. This holds for the writes of a `client.transaction()` too. A transaction settles
+  again. This holds for an `update(token=...)` or `delete(token=...)` of the instance and for the
+  writes of a `client.transaction()` too. A `client.transaction()` settles
   nothing itself: a `tx.put()`/`tx.save()` of an instance whose cut `update()` was applied is
   canceled (`TransactionCanceledError`) rather than replace what the update did; write the
   instance alone first, or `refresh()` it, which ends its pending writes. A write after a cut
@@ -309,7 +310,9 @@ cancelled call leaves depends on when it was cut:
   that had not run yet do not run.
 
 A batch writer keeps the writes of a flush that was cancelled queued, and the next flush sends
-them again (batch writes are unconditional, so that is safe). An abandoned `async for` over a
+them again (batch writes are unconditional, so that is safe). Batch writes settle nothing: a
+batch put of an instance with a pending write replaces the item whatever that write did, and
+leaves the instance's pending writes as they were. An abandoned `async for` over a
 query or scan, a parallel scan or a prefetching read stops its requests.
 
 ## Retrying a request

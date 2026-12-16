@@ -93,6 +93,27 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   both pending. A
   write after a cut `delete()` is not settled: the item is gone, and the write fails or succeeds
   as it would had the delete answered.
+* An `update(token=)` or `delete(token=)` of an instance settles its pending writes as the
+  write without a token does: when its transaction is canceled on the item a pending write left,
+  the instance becomes what that write's answer would have made it, and the same update returns,
+  another one or the delete is made again on that item with the same token; a delete that finds
+  the item gone after a cut delete returns as deleted. (The first version raised
+  `VersionConflictError` for the instance's own write.) A token of a transaction DynamoDB
+  canceled is used again here; should DynamoDB keep such tokens, which is not documented, the
+  repeat raises `IdempotentParameterMismatchError`, as any retry after a canceled attempt would.
+* The call that settles a pending write and writes again on top of it runs its `before_*`
+  hooks once, before the write that found the earlier one, as it runs its `after_*` hooks once
+  (one call, one run of each hook; the first version ran the `before_*` hooks again for the
+  write on top, and a hook that counts or appends stored its change twice).
+* "The fields changed since it was called" compare with a deep copy of the instance's fields
+  taken when the write is kept pending, not on every call. A write alone keeps references to the
+  values it was called with (cheap) and copies, as its call ends, the value it was called with
+  for a field assigned while it was in flight (another task that shares the instance, a
+  `before_*` hook), so that the assignment counts as a change since, and the current value for
+  the others; a list, set or dict changed in place while the write was in flight counts as part
+  of the write. A write of a transaction copies them when it is planned, since the application
+  may change the instance before the commit. Copying on every write cost 140-220 µs per write of
+  a model with large lists and maps (9-25% of the write on the in-memory backend).
 
 ## Consequences
 
