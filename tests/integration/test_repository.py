@@ -2083,6 +2083,14 @@ async def test_parallel_scans_read_a_bounded_number_of_segments_at_once(events: 
     assert await events.scan().segments(50, concurrency=3).count() == 200
     assert peak == 3
     assert len(await events.scan().segments(30, concurrency=4).limit(7).all()) == 7
+    # A segment's error is raised as it is, by count() as by iteration (not in an ExceptionGroup).
+    with pytest.raises(dynamoxy.ValidationError):
+        await (
+            events.scan()
+            .filter(dynamoxy.condition("begins_with(#k, :v)", names={"#k": "kind"}, values={":v": 1}))
+            .segments(8)
+            .count()
+        )
     for wrong in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="concurrency must be a positive int"):
             events.scan().segments(4, concurrency=wrong)  # type: ignore[arg-type]

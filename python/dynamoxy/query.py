@@ -1225,9 +1225,14 @@ class _Reader[T]:
                     counted = await self._replace(segments=None, segment=(segment, total_segments)).count()
                     total += counted  # after the await: `total += await ...` would read total before it
 
-            async with asyncio.TaskGroup() as group:
-                for _ in range(min(total_segments, self._concurrency)):
-                    group.create_task(counter())
+            loop = asyncio.get_running_loop()
+            counters = [loop.create_task(counter()) for _ in range(min(total_segments, self._concurrency))]
+            try:
+                await asyncio.gather(*counters)  # the first error itself, as iterating raises it
+            finally:
+                for task in counters:
+                    task.cancel()
+                await asyncio.gather(*counters, return_exceptions=True)
             return min(total, self._limit) if self._limit is not None else total
         checks = self._counted_checks()
         # The keys and what the checks read, of each item (index entries are checked as the index
