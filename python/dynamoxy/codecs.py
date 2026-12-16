@@ -883,7 +883,8 @@ def _json_value(value: Any, where: str) -> Any:
             result[_plain(key)] = _json_value(element, f"{where}{map_member(position)}")
         return result
     raise ValueError(
-        f"{prefix}a {type(value).__name__} is not a JSON value (str, int, float, bool, None, list or dict)"
+        f"{prefix}a value of type {type(value).__name__} is not a JSON value "
+        "(str, int, float, bool, None, list or dict)"
     )
 
 

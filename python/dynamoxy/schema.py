@@ -1741,8 +1741,9 @@ class ModelSchema:
                 expected = self.fields[name].codec.describe()
                 errors.append(FieldError(name, f"cannot decode a stored {type(raw).__name__} as {expected}", raw))
         if len(values) < len(self._encoders):
+            undecoded = {problem.path for problem in errors}
             for name, _, _, spec in self._encoders:
-                if name in values:
+                if name in values or name in undecoded:  # present, but not decodable: reported above
                     continue
                 # None and empty sets are stored as no attribute, and read back as written; other
                 # fields read their default (items written before the field existed).

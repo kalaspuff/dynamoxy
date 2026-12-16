@@ -13,15 +13,38 @@
   and raises the cancellation.
 - A process-wide default client (`dynamoxy.set_default_client(client)`, for model calls without
   a client) is set in each worker after the fork, like the client itself, and cleared
-  (`set_default_client(None)`) where the client is closed: calls without a client then raise
-  `TypeError`, not `ShutdownError`.
+  (`set_default_client(None)`) where the client is closed: model calls without a client then raise
+  `RuntimeError` before any I/O, not `ShutdownError`.
 - Any asyncio event loop works, including [uvloop](https://github.com/MagicStack/uvloop) (which
   uvicorn picks when it is installed): dynamoxy's test suite runs on both, against the in-memory
   backend and an emulator.
 - AWS Lambda: create the client at module level and reuse it across invocations; dynamoxy
   connects lazily on first use. Connections idle for longer than `connection_idle_timeout`
   (30 s) are closed rather than reused, so the first call after a long-frozen environment opens
-  a new connection instead of failing on one the network dropped.
+  a new connection instead of failing on one the network dropped. Setting it as the default
+  client (`set_default_client()`) at module level, next to its creation, is fine there.
+- Bound a Lambda invocation (or any request with a deadline) by the time it has: an attempt
+  `timeout` of a second or two, `RetryPolicy(total_timeout=...)` below the time the caller waits
+  (API Gateway gives up after 29 s; the function's own timeout), and an `asyncio.timeout()` of
+  `context.get_remaining_time_in_millis() / 1000` minus a margin around the handler's work. A
+  write cut by that deadline may still have been applied (errors and retries, Cancellation):
+  answer it as an unknown outcome (504), not as a failure the client can retry blindly.
+- Python 3.12 and later warn (`DeprecationWarning: ... is multi-threaded, use of fork() may lead
+  to deadlocks`) when a process forks after its first dynamoxy call, which starts the runtime's
+  threads. Fork before the first call, or use the `spawn` or `forkserver` start method of
+  `multiprocessing`; either way, the child creates its own client.
+
+## Synchronous callers
+
+dynamoxy's API is async. Code without an event loop of its own (a script, a CLI, a Lambda
+handler, a WSGI view) runs its calls in one:
+
+- `asyncio.run(main())` per invocation, with one module-level client: the client works across
+  event loops in one process, so each invocation may run in a new loop.
+- For many small calls, keep one loop with `asyncio.Runner` (`runner.run(users.get("u1"))`) and
+  close it, and the client (`runner.run(client.close())`), at exit.
+- `asyncio.run()` raises inside a running loop (async code, Jupyter): there, `await` the call,
+  or run the sync code in a thread (`await asyncio.to_thread(...)`), which then has no loop.
 
 ## Connections and concurrency
 
