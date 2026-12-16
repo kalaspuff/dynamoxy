@@ -41,8 +41,11 @@ await client.ensure_tables(User, Order)
 - `create_tables()` creates each table with its key schema, every global and local index from the
   models, and Time to Live on `ttl()` fields; it waits until the tables are active.
   `exist_ok=True` skips existing tables, also a table that another process creates at the same
-  time (replicas or test workers starting together), without checking them: `ensure_tables()`
-  checks what exists.
+  time (replicas or test workers starting together), without checking them, but enables the
+  models' Time to Live on a skipped table that has none (what a `create_tables()` cancelled after
+  creating the table left off). That needs `DescribeTimeToLive` and `UpdateTimeToLive`; a role
+  without them, or a Time to Live changed within the hour, only logs a warning, and never fails the
+  startup: `ensure_tables()` checks what exists.
 - `ensure_tables()` creates missing tables and adds missing global indexes (one at a time, as
   DynamoDB requires, waiting for each backfill) and TTL settings. With `wait=False` it waits only
   where DynamoDB needs it: for a table it created before enabling TTL, and for each index before
@@ -54,7 +57,8 @@ await client.ensure_tables(User, Order)
   the TTL attribute. It raises before it changes that table (tables handled earlier in the same
   call may already be created or changed). An index that holds more than the
   models declare is accepted. A table that another process creates at the same time is checked
-  like an existing one.
+  like an existing one, and the Time to Live and indexes that another process
+  enables or adds at the same time are accepted (it waits for those indexes as for its own).
 - Indexes with a `KEYS_ONLY` or `INCLUDE` projection of models with an entity type also project
   the type attribute (`_type`), which model queries filter on.
 

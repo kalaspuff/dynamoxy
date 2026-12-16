@@ -78,6 +78,7 @@ from dynamoxy.errors import (
     VersionConflictError,
     WriteOutcomeUnknownError,
     cancellation_reasons,
+    check_item_size,
     item_too_large,
     unprocessed_items_error,
     validation_error,
@@ -1108,6 +1109,10 @@ class Repository[M]:
             derived = schema.render_derived(values)
             values.update(derived)
             changes.update(derived)
+        for name, codec in schema._epoch_fields:
+            value = values.get(name)
+            if value is not None and (stored := codec.validate(value)) is not value:
+                changes[name] = stored  # the instance holds what a read returns
         item = schema._encode_rendered(values)
         schema.check_prefix(item)
         schema.check_claims(item)
@@ -1128,6 +1133,7 @@ class Repository[M]:
         if (standalone or write_seed is not None) and schema.write_ids:
             # Replaces the id of the write that stored the loaded item.
             item[WRITE_ID_ATTRIBUTE] = new_write_id(write_seed)
+        check_item_size(item, f"a {self.model_class.__name__} item")
         return item, changes, expected
 
     def _check_default(self, spec: FieldSpec, action: UpdateAction) -> None:
@@ -1580,6 +1586,9 @@ class Repository[M]:
                     else:
                         literals[spec.name] = checked
                         actions_list[position] = UpdateAction("SET", action.path, Value(encoded))
+        schema.check_key_values(
+            {touched[name].attribute: value for name, value in literals.items() if name not in removed}
+        )
         assert schema.partition_key is not None
         parts: list[Condition] = []
         if not upsert:
@@ -1634,6 +1643,9 @@ class Repository[M]:
             if schema._derived
             else []
         )
+        # Unique derived attributes the update renders again: their guards move with them.
+        unique_derived = [spec for spec in derived_specs if spec.unique]
+        unique_touched.extend(unique_derived)
         needs_read = bool(unique_touched) and stored_old is None
         # Derived attributes are rendered from the stored item: an instance that was not loaded
         # holds values that are not necessarily the stored ones.
@@ -1671,6 +1683,9 @@ class Repository[M]:
             for spec in derived_specs:
                 assert spec.template is not None
                 rendered = spec.template.render(known, schema.codecs)
+                schema.check_key_values({spec.attribute: rendered})
+                if spec.unique:
+                    literals[spec.name] = rendered  # a template renders text, which its field holds as is
                 path = schema._path(spec.attribute)
                 actions_list.append(
                     UpdateAction("SET", path, Value(rendered)) if rendered is not None else path.remove()
@@ -2949,7 +2964,10 @@ def _rest_selection(
             checks.append(ItemCheck((attribute,), functools.partial(_lacks_entities, attribute, frozenset(names))))
         else:
             path = schema._path(attribute)
-            parts.append(~(path == names[0]) if len(names) == 1 else ~path.is_in(names))
+            # IN takes at most 100 values: a NOT IN of each 100 (a table may have more models).
+            for start in range(0, len(names), 100):
+                chunk = names[start : start + 100]
+                parts.append(~(path == chunk[0]) if len(chunk) == 1 else ~path.is_in(chunk))
     sort = schema.sort_key
     if claims.prefixes and sort is not None:
         prefixes = tuple(sorted(claims.prefixes))

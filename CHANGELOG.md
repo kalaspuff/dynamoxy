@@ -149,6 +149,16 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - Documentation: a [security guide](docs/guides/security.md) (threat model, guarantees, what
   applications must do), a [global tables](docs/guides/deployment.md#global-tables) section, and
   every Python example of the README, guides, usage guide and skill runs and type-checks in CI.
+- `with dynamoxy.deadline(seconds):` bounds the DynamoDB calls of a block (and of the tasks it
+  creates) as `RetryPolicy.total_timeout` bounds every call, whichever ends first: the time a
+  web request or a Lambda invocation has left. A call ends with the errors of `total_timeout`
+  (`WriteOutcomeUnknownError` for a write that may have been applied, settled by its write id),
+  and `request.gave_up`/`batch.incomplete` say `reason="deadline"`; unlike `asyncio.timeout()`,
+  nothing is cancelled ([ADR 0044](docs/adr/0044-call-deadlines.md), #358).
+- `Client(hook_tasks=1000)` bounds the async event hooks running at once: each event an async
+  hook matched started a task without a limit (26,667 tasks and +134 MB with a slow hook under
+  20,000 concurrent gets). Past it, events are dropped for async hooks, counted in
+  `client.events.dropped_hooks`, with a logged warning (#344).
 
 ### Changed
 
@@ -215,6 +225,29 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- A cursor of another query of the same partition (a members listing's cursor given to the
+  projects listing of one tenant, or to a query of another sort key range) was sent, and
+  DynamoDB refused it with a `ValidationError` that APIs answered as a server error. A cursor
+  whose key is outside the query's sort key condition (its `where()`, or a model query's entity
+  prefix) raises `InvalidCursorError` before any request, sealed or not (#356).
+- A model item over DynamoDB's 400 KB limit is refused before any request with
+  `ItemTooLargeError`, which names the model and the sizes: in `put()`/`create()`/`save()`,
+  transactions, `batch_put()` (nothing of it is written), `Table.batch_write()` and the batch
+  writer's `put()` (at the flush for models with a `before_save` hook) and `put_item()`, where
+  one such item used to fail its whole chunk of 25 as unprocessed without saying which (#355).
+  Updates, whose size depends on the stored item, are still DynamoDB's to refuse.
+- Empty text or binary in a key attribute of the table or of an index (a `field(default="")`
+  that keys a global index, an update's `set("")`, a template rendering `""`) was sent and
+  refused by DynamoDB; model writes refuse it with `ValidationError` before any request, with a
+  `FieldError` naming the field and the index (#354). Upserts leave the defaults they write only
+  when creating the item to DynamoDB.
+- A TTL datetime (or any datetime stored as epoch seconds or milliseconds) kept its fraction on
+  the instance while the item stored whole seconds, so a written instance differed from the item
+  read back. Native models round the value down when it is set, pydantic models when it is
+  written (#357).
+- `client.collection()` given two models of one entity type (an older shape kept for a
+  migration) decoded the entity's items with whichever came last; it raises `TypeError`, as
+  `streams.changes()` did (#359).
 - An `ItemDecodeError` for a required field whose stored value does not decode (a value its
   enum lacks) also said the item had no such attribute; it reports the decoding problem alone.
 - `Client(table_prefix=None)` was accepted and prefixed every table with `None`; a prefix that
@@ -303,6 +336,48 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `ConditionalCheckFailedError` for all but two writers, although the caller gave no condition:
   such writes read the item and plan again up to ten times, with a short random delay, and say
   that other writers kept changing the item when they give up. So do `put()`, `save()` and `delete()`.
+- Event loops of several threads whose first calls on one client ran at once each connected
+  their own core client, and the last one replaced the others: their calls went missing from
+  `metrics()`, `client.connected` fired once per loop, and `close()` left their connections
+  open. The first core client stays now, and the others are closed unused.
+- Async event hooks still running when an `asyncio.run()` ended (an AWS Lambda invocation with a
+  module-level client) were cancelled without a trace: dynamoxy logs a warning for each, and
+  `await client.wait_for_hooks()` (new) waits for them.
+- A hook added (or a model declared) in one thread while another thread routed an event or
+  matched lifecycle hooks could be left out of the cached route for good, and a model without an
+  entity in a table of more than 100 entity models failed every read with `ValueError` (DynamoDB's
+  `IN` takes at most 100 values), as did a collection of more than 100 entity models; their
+  filters now take the names 100 at a time.
+- A call cancelled while it waited to send a retry (an `asyncio.timeout()` that ended during a
+  throttling backoff, or in the wait for a `max_connections` slot after it; managed batches too)
+  kept the retry budget's tokens for a retry it never sent, so a burst of
+  timeouts under throttling spent the budget and stopped the client's other calls from retrying;
+  it gives them back now.
+- `ensure_tables()`, `create_tables()`, `enable_time_to_live()` and `disable_time_to_live()`
+  raised `ValidationError` ("TimeToLive is already enabled") when another process, such as a
+  replica starting at the same time, made the same Time to Live change between their read of it
+  and their change: a refused change that leaves the table as asked is a success. Likewise
+  `ensure_tables()` raised `ValidationError`, `LimitExceededError` or `ResourceInUseError` when
+  another process added the same missing global index meanwhile: it checks the table again,
+  waits for that index, and goes on.
+- A batch writer shared by several tasks could write an older value of a key last: when a
+  flush's items came back unprocessed (or its request was retried), another task's later flush
+  of the same key could land first. A flush now waits for an earlier one still sending the same
+  key, and leaves out writes that newer ones replaced. After its `async with` block raised, the
+  writer still flushed at `flush_size` (also the aborted block's writes) when other tasks went on
+  queueing; it now writes nothing until `flush()` or the next block, as documented.
+- `close()` on the AWS backend refused calls made before it that the runtime had not started yet
+  with `ShutdownError` (383 of 500 concurrent puts in a probe), though calls in progress finish and
+  the in-memory backend ran them all: a call is admitted when it is made (#336).
+- `create_tables(..., exist_ok=True)` never enabled the Time to Live that a `create_tables()`
+  cancelled (or ended with its process) after `CreateTable` left off: it enables the models' TTL
+  attribute on a skipped table that has none, and only logs a warning when it cannot (a role
+  without `UpdateTimeToLive`, a Time to Live changed within the hour) (#343).
+- A client entered with `async with` whose block never ended kept its event pump task, and
+  through it the client, for as long as the event loop ran (one task and about 13 KB per
+  client): the pump holds the client weakly, and a client collected without `close()` warns with
+  `ResourceWarning`. A client entered again in a new event loop started no pump there; it does
+  now (#338).
 
 ### Performance
 

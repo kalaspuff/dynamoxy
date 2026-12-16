@@ -10,18 +10,51 @@
 - Close the client at shutdown (`async with` or `await client.close()`) so buffered events reach
   hooks. dynamoxy also stops its runtime cleanly when the interpreter exits. A shutdown deadline
   (`asyncio.timeout()` around `close()`) is safe: a cancelled `close()` still closes the client,
-  and raises the cancellation.
+  and raises the cancellation. A client entered with `async with` (or `__aenter__()`) whose block
+  never ends and that is dropped without `close()` is collected with a `ResourceWarning`, and its
+  event delivery task ends; entered again in a new event loop, it delivers events there.
 - A process-wide default client (`dynamoxy.set_default_client(client)`, for model calls without
   a client) is set in each worker after the fork, like the client itself, and cleared
-  (`set_default_client(None)`) where the client is closed: calls without a client then raise
-  `TypeError`, not `ShutdownError`.
+  (`set_default_client(None)`) where the client is closed: model calls without a client then raise
+  `RuntimeError` before any I/O, not `ShutdownError`.
 - Any asyncio event loop works, including [uvloop](https://github.com/MagicStack/uvloop) (which
   uvicorn picks when it is installed): dynamoxy's test suite runs on both, against the in-memory
   backend and an emulator.
 - AWS Lambda: create the client at module level and reuse it across invocations; dynamoxy
   connects lazily on first use. Connections idle for longer than `connection_idle_timeout`
   (30 s) are closed rather than reused, so the first call after a long-frozen environment opens
-  a new connection instead of failing on one the network dropped.
+  a new connection instead of failing on one the network dropped. Setting it as the default
+  client (`set_default_client()`) at module level, next to its creation, is fine there. A
+  handler that runs `asyncio.run()` per invocation should `await client.wait_for_hooks()` before
+  it returns when the client has async event hooks: the end of `asyncio.run()` cancels hooks
+  still running (an `operation.failed` hook that writes an audit item), and dynamoxy logs a
+  warning for each.
+- Bound a Lambda invocation (or any request with a deadline) by the time it has: an attempt
+  `timeout` of a second or two, `RetryPolicy(total_timeout=...)` below the time the caller waits
+  (API Gateway gives up after 29 s; the function's own timeout), and a `dynamoxy.deadline()` of
+  `context.get_remaining_time_in_millis() / 1000` minus a margin around the handler's work. Its
+  calls end by then as `total_timeout` ends them, so a write cut by it raises
+  `WriteOutcomeUnknownError` after dynamoxy settled what it could, rather than a cancellation
+  that leaves the outcome open (errors and retries, Timeouts): answer an unknown outcome as
+  504, not as a failure the client can retry blindly.
+- Python 3.12 and later warn (`DeprecationWarning: ... is multi-threaded, use of fork() may lead
+  to deadlocks`) when a process forks after its first dynamoxy call, which starts the runtime's
+  threads. Fork before the first call, or use the `spawn` or `forkserver` start method of
+  `multiprocessing`; either way, the child creates its own client.
+- Several threads may share one client, each with its own event loop: the first calls of loops
+  that start at once connect it once.
+
+## Synchronous callers
+
+dynamoxy's API is async. Code without an event loop of its own (a script, a CLI, a Lambda
+handler, a WSGI view) runs its calls in one:
+
+- `asyncio.run(main())` per invocation, with one module-level client: the client works across
+  event loops in one process, so each invocation may run in a new loop.
+- For many small calls, keep one loop with `asyncio.Runner` (`runner.run(users.get("u1"))`) and
+  close it, and the client (`runner.run(client.close())`), at exit.
+- `asyncio.run()` raises inside a running loop (async code, Jupyter): there, `await` the call,
+  or run the sync code in a thread (`await asyncio.to_thread(...)`), which then has no loop.
 
 ## Connections and concurrency
 
@@ -187,7 +220,8 @@ replicates between Regions in one of two modes, and each changes what holds:
 - [ ] One client per process, created after fork, closed at shutdown.
 - [ ] Retry policy and timeouts fit your latency budget: `RetryPolicy(total_timeout=...)` bounds
       a call's attempts and delays together (see
-      [timeouts](errors-and-retries.md#timeouts)), rather than `asyncio.timeout()` around it.
+      [timeouts](errors-and-retries.md#timeouts)), and `dynamoxy.deadline()` bounds the calls
+      of a request, rather than `asyncio.timeout()` around them.
 - [ ] Logging of `dynamoxy.*` at `INFO` (or `WARNING`) with structured output; alerts on
       `request.gave_up` and `operation.failed`.
 - [ ] OpenTelemetry configured, if you use tracing.

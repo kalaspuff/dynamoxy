@@ -193,7 +193,11 @@ Automatic fields are set by dynamoxy and are not constructor arguments:
 | `dynamoxy.updated_at()` | `datetime` of every write |
 | `dynamoxy.version()` | `str`, a random token, new on every write; enables optimistic locking |
 
-`dynamoxy.ttl()` declares the Time to Live attribute: a `datetime` (stored as epoch seconds) or
+Items written without them (by other tools, or before the field existed) read them as `None`:
+annotate them `Attr[datetime | None]` / `Attr[str | None]` where such items exist.
+
+`dynamoxy.ttl()` declares the Time to Live attribute: a `datetime` (stored as whole epoch seconds: the value is rounded down when set, or by the
+write for pydantic models, so the instance holds what a read returns) or
 `int` after which DynamoDB deletes the item. The application sets it like any field, and its
 annotation decides whether it can be `None`, which is no expiry (no attribute):
 `expires_at: Attr[datetime | None] = ttl(default=None)` for items that may never expire, or
@@ -205,8 +209,9 @@ count, such as an idempotency record.
 
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
 (equal, but its JSON differs). Where the exponent matters, such as prices in an API, quantize in
-a property or the API's response model; `field(validators=...)` runs on construction and
-assignment, not on reads (a `PydanticModel`'s `AfterValidator` does run on reads).
+a property or the API's response model; `field(validators=...)` and constraints (`min_length`,
+`ge`, ...) run on construction and assignment, not on reads (a `PydanticModel`'s `AfterValidator`
+does run on reads): `instance.validate()` checks a read instance.
 
 Timestamp formats: `"iso"` (default, `2026-10-13T08:48:47.966937+00:00`), `"iso_z"`
 (`2026-10-13T08:48:47.966937Z`, the RFC 3339 style with a `Z` suffix), `"epoch"` and
@@ -342,7 +347,10 @@ class Event(Model, table="events"):
 Index projections: `Projection.all()` (default), `Projection.keys_only()`,
 `Projection.include("a", "b")` (or the fields: `Projection.include(a, b)`). Index names default
 to the attribute name. Items without the index key attributes are not in the index (sparse
-indexes). For models with an entity type, dynamoxy also projects the type attribute (`_type`)
+indexes). Key attributes, of the table or an index, never hold empty text or binary: writes
+refuse `""` there with `ValidationError` before any request (except the defaults an upsert
+writes only if it creates the item: DynamoDB refuses those, also a `ValidationError`), so declare an index key field
+`X | None` (`None` stores no attribute) rather than `field(default="")`. For models with an entity type, dynamoxy also projects the type attribute (`_type`)
 into `KEYS_ONLY`/`INCLUDE` indexes it creates.
 
 Key templates build keys from other fields (`partition_key(template="CUSTOMER#{customer_id}")`,
@@ -576,7 +584,8 @@ next_page = await entries.query(account_id="a1").page_size(50).after(page.cursor
 
 Cursors come back from clients: `after()` raises `InvalidCursorError`, a `ValidationError` (a
 400 in an API), before any request, for a cursor dynamoxy did not produce, one of another
-partition, or (model reads) one without the key attributes of what the query reads. By default a cursor is
+partition, one outside the query's sort key condition (another entity's listing of the
+partition), or (model reads) one without the key attributes of what the query reads. By default a cursor is
 base64url JSON of the last key read: clients can read the key values in it and change it. In a
 web API, give the client a secret and cursors are sealed: encrypted, authenticated and bound to
 the operation and the query's table, index and partition, so they neither show keys nor continue another query:
@@ -656,7 +665,7 @@ await users.update(user, User.visits.set(User.visits + 10), condition=User.visit
 await stats.update(PageStats.key("home"), PageStats.views.add(1), upsert=True)  # creates it when missing
 
 deleted = await users.delete(user)  # returns the deleted item, or None
-await users.delete("u3", condition=User.visits == 0)  # the condition fails for a missing item too
+await users.delete("u3", condition=User.visits == 0)  # missing: ConditionalCheckFailedError, .item None
 ```
 
 Update actions: `set(value or path or arithmetic)`, `set_if_not_exists(value)`, `add(n or set)`,
@@ -737,8 +746,9 @@ them, as `("put", item)` or `("delete", key)` pairs of stored dicts (match them 
 key), and `.error` holds the request's error; only the writes that were made update their
 instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
 validation raised) keeps the other writes queued; what its `UnprocessedItemsError` reports is no
-longer queued. A block that raises writes nothing more; `await batch.flush()` writes what is still
-queued.
+longer queued. A block that raises writes nothing more (also no automatic flush of what other tasks
+queue afterwards); `await batch.flush()` writes what is still queued. Tasks can share a writer: a
+flush waits for an earlier one still sending the same key, so the last write queued wins.
 
 A put (`put()`, batch puts) replaces the whole item, attributes that other writers set by
 `update()` included (a "processed" flag, a counter): send it only for new items, or with a
@@ -761,6 +771,9 @@ dynamoxy stores a guard item per unique value (`_unique#Member#email#<value>`) i
 and writes it in the same transaction as the item. Creates, saves, puts, updates and deletes
 keep the guards consistent; a taken value raises `UniqueConstraintError` (`.field`, `.value`).
 
+- Unique per tenant (or any scope): make a templated field unique,
+  `email_key: Attr[str] = field(template="EMAIL#{tenant_id}#{email}", unique=True)`; writes and
+  `update()`s of `email` render it again and move its guard.
 - Change unique values with `set(...)` or `remove()` (or `set(None)`; dynamoxy needs the new
   value). Numbers are guarded as DynamoDB stores them: `5`, `5.0` and `Decimal("5.00")` collide.
   Only strings, numbers, binary values and booleans can be unique (not sets, lists or maps).
@@ -861,19 +874,25 @@ except dynamoxy.TransactionCanceledError as error:
 
 `error.errors` holds the specific error of each failed condition (`ItemAlreadyExistsError`,
 `VersionConflictError`, `UniqueConstraintError`, `ItemNotFoundError`, else
-`ConditionalCheckFailedError` with `.item`, `None` for a missing item). Match reasons to your
+`ConditionalCheckFailedError` with `.item`, `None` for a missing item). `.item` is the stored
+item as a dict (attribute names, plain numbers, `_wid` included), not an instance: decode it with
+`client.model(Account).from_item(error.item)`. Match reasons to your
 `tx.*()` calls by `reason.step`, their position: `reason.index` counts the guard items of unique
 values too.
 
 dynamoxy's own retries of a commit reuse its idempotency token, so a retried commit is applied
-once, and a commit that puts or updates a model item settles an unknown outcome (section 13). To
-make *your* retries idempotent (after a timeout, say), pass
-`client.transaction(token=transfer_id)` (1 to 36 characters, unique across the account, e.g. a
-UUID): an identical transaction with the same token succeeds
-without being applied again for 10 minutes, and a different one raises
-`IdempotentParameterMismatchError`. Automatic fields (`created_at()`, `updated_at()`) change
-between attempts, so for such models make the transaction itself refuse duplicates, for example
-with `tx.create()` of an item keyed by the operation id.
+once, and a commit that puts or updates a model item settles an unknown outcome (section 13).
+To make *your* retries idempotent (a client repeating a request, a retry after a timeout), make
+the transaction refuse duplicates itself: `tx.create()` an item keyed by the operation id
+(`Transfer(transfer_id=...)`) in it, and treat an `ItemAlreadyExistsError` of that step as
+"applied already" (read the record to answer). `client.transaction(token=transfer_id)` (1 to 36
+characters, unique across the account) only helps for 10 minutes, and only for an identical
+transaction: automatic fields (`created_at()`, `updated_at()`) change between attempts and make
+the repeat raise `IdempotentParameterMismatchError`.
+
+Updates and deletes by key take the model: `tx.update(Account.key("a1"),
+Account.balance.add(5), model=Account)` (`model=` can be left out when the actions name the
+model's attributes), `tx.delete(Cart.key("cart-1"), model=Cart)`.
 
 Consistent multi-item reads:
 
@@ -956,7 +975,9 @@ class Order(Model, table="app", entity="Order"):
   fields the update does not set, and requires them unchanged when it writes: it reads again if
   another writer changed them).
 - `client.collection(Customer, Order).query(customer_id="c1").all()` returns both entity types,
-  decoded by `_type`.
+  decoded by `_type`. Two models of one entity type (an older shape kept for a migration) each
+  read the entity's items on their own, but a collection or `streams.changes()` given both raises
+  `TypeError`: it could not tell which decodes an item.
 - A subclass (`class Admin(Member, entity="Admin")`) has its own repository: `client.model(Member)`
   raises `TypeError` for an `Admin` instance. Document fields refuse instances of subclasses of
   their document class.
@@ -1199,9 +1220,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 An API follows docs/guides/security.md (rule 9: access from the session, bounded input,
 allowlisted attribute names, sealed cursors, least-privilege IAM). Map `ValidationError`
-(`InvalidCursorError` included) to 422, `ItemNotFoundError` to 404,
-`ConditionalCheckFailedError` (its subclasses included) to 409, retryable errors to 503 and
-`WriteOutcomeUnknownError` to 504 (section 14). Measure what a request costs with
+(`InvalidCursorError` included) to 400 (or 422, whichever your API answers invalid input with),
+`ItemNotFoundError` to 404, `ConditionalCheckFailedError` (its subclasses included) to 409,
+`TransactionCanceledError` by its first specific error when it has one (`error.errors[0]`: an
+`ItemAlreadyExistsError` of a `tx.create()` is a 409 too; it is not a
+`ConditionalCheckFailedError` itself; `.errors` is empty for conflicts and throttling, a 503 when
+`.retryable`), retryable errors to 503 and `WriteOutcomeUnknownError` to
+504 (section 14). Measure what a request costs with
 `dynamoxy.collect()` (section 15) and expose it in logs.
 
 Tests of such an application build it with a memory client (a factory parameter of the app, or
@@ -1223,8 +1248,13 @@ it). Upgrade old shapes in `@dynamoxy.after_load`, and rewrite items in the back
 and `save()`, which keeps attributes no field declares (section 5); drop a retired attribute with
 `update(item, F("old").remove())`.
 Changing a field's type: items stored with the old type raise `ItemDecodeError`, so rewrite them
-first (`repository.table.scan()` returns dicts), or declare both types (`Attr[int | str]`) until
-every item is rewritten. Changing a key or a key template is a new table.
+first, or declare both types (`Attr[int | str]`) until every item is rewritten. `after_load` runs
+only on items that decode, and a model scan raises at the first one that does not, so a
+backfill of such items scans dicts (`repository.table.scan()`), converts each, binds it with
+`repository.from_item(converted)` (keep the item's `version`: `save()` then checks it; an item
+without one is saved only while it still has none), calls `instance.validate()`, and
+`save(condition=...)`s it on the old values it converted from; a `VersionConflictError` or
+`ConditionalCheckFailedError` means a live writer changed the item: read and convert it again. Changing a key or a key template is a new table.
 Adding `unique=True` to a field with stored items (or renaming the entity type or a unique
 field's stored name): deploy the model, run `verify_unique()`, resolve its `duplicates`, then
 `repair_unique()` until `verify_unique().ok`; until then the stored values are not guarded.
@@ -1238,7 +1268,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `timeout` | `10.0` | Time limit of one attempt (seconds) |
 | `connect_timeout` | `3.1` | Connection establishment |
 | `max_connections` | `128` | Requests in flight (and HTTP connections) per client; calls beyond it wait for a slot (`request.queued`) for at most the attempt's `timeout` (then a retryable `TransportError` that sent nothing), never past `total_timeout`. Raise it for very high concurrency per process |
-| `connection_idle_timeout` | `30.0` | Idle connections closed after this; lower it for Lambda, where a frozen environment's connections may be gone |
+| `connection_idle_timeout` | `30.0` | Idle connections closed after this; lower it for Lambda, where a frozen environment's connections may be gone (and `await client.wait_for_hooks()` before each invocation's `asyncio.run()` ends, so async event hooks finish) |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths; more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | The time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
 | `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left; `request.gave_up` says `reason="deadline"` |
@@ -1251,6 +1281,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `telemetry` | `Telemetry()` | `None` to disable OpenTelemetry spans and metrics |
 | `logging` | every event to `dynamoxy.*` loggers | Levels per kind, disabled kinds, structured fields |
 | `event_buffer` | `10000` | Very bursty hooks |
+| `hook_tasks` | `1000` | Async event hooks running at once; past it events are dropped for them (`client.events.dropped_hooks`): keep async hooks quick |
 
 ### Retries and unknown outcomes
 
@@ -1334,7 +1365,7 @@ DynamoxyError
 | Error | Raised when | What to do |
 | --- | --- | --- |
 | `ValidationError` | A value or request is invalid (before any I/O for models: constructor, assignment, update actions, key values, query mistakes such as `where()` on a non-key field); `.errors` lists fields. Not a `ValueError` | Fix the input (400/422), or the query the message names |
-| `ItemTooLargeError` | A `ValidationError`: an item is over DynamoDB's 400 KB limit (with its local index entries); in transactions, in `CancellationReason.error` | Store large values elsewhere (S3) and keep a reference |
+| `ItemTooLargeError` | A `ValidationError`: an item is over DynamoDB's 400 KB limit (with its local index entries). Model writes, transactions and batches refuse a whole item over it before any request (a batch writer in `put()` for models without a `before_save` hook, else at the flush); updates and local index entries are DynamoDB's to refuse (in transactions, in `CancellationReason.error`) | Store large values elsewhere (S3) and keep a reference |
 | `ItemNotFoundError` | `get_or_raise()`, `one()`, or `update()` of a missing item | 404 or create it |
 | `ItemAlreadyExistsError` | `create()` of an existing key | Conflict; choose another key |
 | `VersionConflictError` | `save()`/`update()`/`delete()` of a stale instance | Reload, re-apply, retry |

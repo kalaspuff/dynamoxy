@@ -18,6 +18,7 @@ import functools
 import operator
 import re
 import string
+import threading
 import typing
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
@@ -869,6 +870,9 @@ _REGISTRY: dict[tuple[str, str], type[Any]] = {}
 #: The type attribute of each model of ``_REGISTRY``, by the same key: ``_type``, another
 #: ``type_attribute=``, or the attribute of ``entity=FieldValue(...)``.
 _TYPE_ATTRIBUTES: dict[tuple[str, str], str] = {}
+#: Guards _REGISTRY, _TYPE_ATTRIBUTES, _PREFIXES and _registrations: models may be declared in one
+#: thread while another reads (free-threaded Python runs them at once). Readers iterate snapshots.
+_REGISTRY_LOCK = threading.Lock()
 #: Counts the registrations of models: what depends on the other models of a table (what they
 #: claim of the items of a model without an entity, see :meth:`ModelSchema.rest_claims`) is
 #: computed again once another model registers.
@@ -882,7 +886,9 @@ def registry_generation() -> int:
 
 def models_for_table(table: str) -> dict[str, type[Any]]:
     """Models registered for a (logical) table, by entity name."""
-    return {entity: model for (name, entity), model in _REGISTRY.items() if name == table}
+    with _REGISTRY_LOCK:
+        registered = tuple(_REGISTRY.items())
+    return {entity: model for (name, entity), model in registered if name == table}
 
 
 def register_entity(table: str | None, entity: str | None, model: type[Any], type_attribute: str = "_type") -> None:
@@ -890,9 +896,10 @@ def register_entity(table: str | None, entity: str | None, model: type[Any], typ
     global _registrations
     if table is None or entity is None:
         return
-    _REGISTRY[(table, entity)] = model
-    _TYPE_ATTRIBUTES[(table, entity)] = type_attribute
-    _registrations += 1
+    with _REGISTRY_LOCK:
+        _REGISTRY[(table, entity)] = model
+        _TYPE_ATTRIBUTES[(table, entity)] = type_attribute
+        _registrations += 1
 
 
 def resolve_options(
@@ -955,13 +962,16 @@ def register_prefix(table: str | None, prefix: str | None, model: type[Any]) -> 
     global _registrations
     if table is None or prefix is None:
         return
-    _PREFIXES[(table, prefix)] = model
-    _registrations += 1
+    with _REGISTRY_LOCK:
+        _PREFIXES[(table, prefix)] = model
+        _registrations += 1
 
 
 def prefixed_models(table: str) -> dict[str, type[Any]]:
     """Models of ``entity=SortKeyPrefix(...)`` registered for a (logical) table, by prefix."""
-    return {prefix: model for (name, prefix), model in _PREFIXES.items() if name == table}
+    with _REGISTRY_LOCK:
+        registered = tuple(_PREFIXES.items())
+    return {prefix: model for (name, prefix), model in registered if name == table}
 
 
 def model_of_prefix(prefixes: Mapping[str, type[Any]], value: Any) -> type[Any] | None:
@@ -1019,11 +1029,14 @@ def table_claims(table: str, model: type[Any]) -> EntityClaims | None:
 
     See :class:`EntityClaims`.
     """
+    with _REGISTRY_LOCK:
+        registered = tuple((key, other, _TYPE_ATTRIBUTES[key]) for key, other in _REGISTRY.items())
+        prefixed = tuple(_PREFIXES.items())
     typed: dict[str, dict[str, type[Any]]] = {}
-    for key, other in _REGISTRY.items():
+    for key, other, type_attribute in registered:
         if key[0] == table and other is not model:
-            typed.setdefault(_TYPE_ATTRIBUTES[key], {})[key[1]] = other
-    prefixes = {prefix: other for (name, prefix), other in _PREFIXES.items() if name == table and other is not model}
+            typed.setdefault(type_attribute, {})[key[1]] = other
+    prefixes = {prefix: other for (name, prefix), other in prefixed if name == table and other is not model}
     return EntityClaims(typed, prefixes) if typed or prefixes else None
 
 
@@ -1138,6 +1151,15 @@ class ModelSchema:
     def _plan(self, fields: list[FieldSpec]) -> None:
         """Precomputes what every validation, encoding and decoding does (fields never change)."""
         self._key_specs: tuple[FieldSpec, ...] = tuple(self.key_fields())
+        self._key_owners_cache: dict[str, tuple[FieldSpec, str]] | None = None  # once the indexes are known
+        # Datetimes stored as epoch seconds or milliseconds (TTL attributes): writes round them down
+        # on the instance too, which pydantic models do not do on construction.
+        self._epoch_fields: tuple[tuple[str, DateTimeCodec], ...] = tuple(
+            (spec.name, codec)
+            for spec in self.fields.values()
+            for codec in [spec.codec.inner if isinstance(spec.codec, OptionalCodec) else spec.codec]
+            if isinstance(codec, DateTimeCodec) and codec.format in ("epoch", "epoch_ms")
+        )
         self._key_attributes: tuple[str, ...] = tuple(spec.attribute for spec in self._key_specs)
         self._key_attribute_set: frozenset[str] = frozenset(self._key_attributes)
         # Key fields built by a template, whose stored values given by callers must fit it.
@@ -1289,12 +1311,52 @@ class ModelSchema:
             stored in a table.
         """
         cached = self._claims
-        if cached[0] != _registrations:
+        generation = _registrations  # before computing: a model registered meanwhile computes again
+        if cached[0] != generation:
             table = self.table
             entityless = self.type_attribute is None and self.sort_key_prefix is None and self.is_table
             claims = table_claims(table, self.model) if entityless and table is not None else None
-            cached = self._claims = (_registrations, claims)
+            cached = self._claims = (generation, claims)
         return cached[1]
+
+    def _key_owners(self) -> dict[str, tuple[FieldSpec, str]]:
+        """The key attributes of the table and its indexes: (field, what it keys) by attribute name."""
+        owners = self._key_owners_cache
+        if owners is None:
+            owners = {spec.attribute: (spec, "the table") for spec in self._key_specs}
+            for index in self.indexes.values():
+                for spec in (index.partition_key, index.sort_key):
+                    if spec is not None:
+                        owners.setdefault(spec.attribute, (spec, f"index {index.name!r}"))
+            self._key_owners_cache = owners
+        return owners
+
+    def check_key_values(self, item: Mapping[str, Any]) -> None:
+        """Refuses empty text or binary in an attribute that keys the table or one of its indexes.
+
+        DynamoDB refuses such a value in a key attribute (``The AttributeValue for a key attribute
+        cannot contain an empty string value``) after the request is sent: this says so before.
+
+        Raises:
+            ValidationError: The field, and what it keys (never the value).
+        """
+        owners = self._key_owners()
+        for attribute, value in item.items():
+            if (isinstance(value, (str, bytes)) and not value) and attribute in owners:
+                spec, keyed = owners[attribute]
+                kind = "text" if isinstance(value, str) else "binary value"
+                hint = (
+                    "give it a value"
+                    if keyed == "the table"
+                    else "make the field optional: None stores no attribute, which leaves the item out of the index"
+                )
+                problem = (
+                    f"must not be empty: it is a key attribute of {keyed}, and DynamoDB refuses an empty {kind} "
+                    f"in keys ({hint})"
+                )
+                raise validation_error(
+                    f"{self.model.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem, value)]
+                )
 
     def check_claims(self, item: Mapping[str, Any]) -> None:
         """Refuses the key (or the item) of a write that would address another model's item or a guard item.
@@ -1313,6 +1375,7 @@ class ModelSchema:
                 and the prefix, or the other model and how, never the value; ``.errors`` holds the
                 :class:`FieldError`).
         """
+        self.check_key_values(item)
         partition = self.partition_key
         if partition is not None:
             value = item.get(partition.attribute)
@@ -1394,6 +1457,7 @@ class ModelSchema:
             projection=self._resolve_projection(declaration.projection, name),
             throughput=declaration.throughput,
         )
+        self._key_owners_cache = None
 
     # ---- values ---------------------------------------------------------------------------
 
@@ -1737,8 +1801,9 @@ class ModelSchema:
                 expected = self.fields[name].codec.describe()
                 errors.append(FieldError(name, f"cannot decode a stored {type(raw).__name__} as {expected}", raw))
         if len(values) < len(self._encoders):
+            undecoded = {problem.path for problem in errors}
             for name, _, _, spec in self._encoders:
-                if name in values:
+                if name in values or name in undecoded:  # present, but not decodable: reported above
                     continue
                 # None and empty sets are stored as no attribute, and read back as written; other
                 # fields read their default (items written before the field existed).

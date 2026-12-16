@@ -17,17 +17,21 @@ and only the writes that were made update their instances and run ``after_*`` ho
 that fails before anything is sent (a ``before_*`` hook or a validation raised) keeps the
 writes queued: nothing is dropped. When the ``async with`` block raises (also with the error of
 such a flush), the writer writes nothing more, as a transaction: what is queued stays in it
-(``len(batch)``), and ``await batch.flush()`` writes it. Models with unique attributes cannot
-be written in batches.
+(``len(batch)``), also what other tasks queue afterwards (no automatic flush), and
+``await batch.flush()`` writes it. Flushes of one writer by several tasks keep the last write of
+a key: a flush waits for an earlier one that is still sending the same key (resending
+unprocessed items), and leaves out a write that a newer one replaced. Models with unique
+attributes cannot be written in batches.
 """
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 from typing import TYPE_CHECKING, Any, Self
 
 from dynamoxy._utils import request_identity, stored_identity
-from dynamoxy.errors import unprocessed_items_error
+from dynamoxy.errors import check_item_size, unprocessed_items_error
 from dynamoxy.schema import bound_repository
 
 if TYPE_CHECKING:
@@ -60,6 +64,12 @@ class BatchWriter:
         # put of the same key, flushed meanwhile, must not be overwritten by the older one).
         self._queued: dict[tuple[str, Any], int] = {}
         self._numbers = itertools.count()
+        # The slots a flush is sending, with the event it sets when its request returned: a flush
+        # of the same slot waits for it, so that an older write resent later (unprocessed, or
+        # retried) does not overwrite a newer one.
+        self._sending: dict[tuple[str, Any], asyncio.Event] = {}
+        # Set when an ``async with`` block raised: no automatic flush until flush() or the next block.
+        self._aborted = False
         self._repositories: dict[type[Any], Repository[Any]] = {}
         self.written: int = 0
 
@@ -84,7 +94,7 @@ class BatchWriter:
         self._pending.pop((table, identity), None)
         self._pending[(table, identity)] = (table, kind, item, instance)
         self._queued[(table, identity)] = next(self._numbers)
-        if len(self._pending) >= self.flush_size:
+        if len(self._pending) >= self.flush_size and not self._aborted:
             await self.flush()
 
     @staticmethod
@@ -92,10 +102,21 @@ class BatchWriter:
         return request_identity(dict(key))
 
     async def put(self, item: Any) -> None:
-        """Queues a model instance (validated now; hooks run at flush)."""
+        """Queues a model instance (validated now; hooks run at flush).
+
+        Raises:
+            ItemTooLargeError: The item is over DynamoDB's 400 KB limit (models without a
+                ``before_save`` hook; for others the flush that runs the hook raises it, naming the
+                model, and keeps the other writes queued).
+        """
         repository = self._repository(type(item), item)
         repository._refuse_partial(item, "put()")
-        repository.schema.validate(item)
+        if self.client.hooks.has("before_save", type(item)):
+            # The hook runs at flush and may change the item (move a large value out): the flush
+            # checks its size then, and leaves the other writes queued.
+            repository.schema.validate(item)
+        else:
+            repository._prepare(item, "batch")  # validates it, and refuses an item over the size limit
         await self._queue(repository.table_name, "put", {}, self._identity(repository._write_key(item)), item)
 
     async def delete(self, target: Any, *, model: type[Any] | None = None) -> None:
@@ -109,6 +130,7 @@ class BatchWriter:
     async def put_item(self, table: str, item: Mapping[str, Any], *, key: Mapping[str, Any] | None = None) -> None:
         """Queues a raw item for a table (logical name). Give its ``key`` to de-duplicate."""
         physical = self.client.table_name(table)
+        check_item_size(item, f"an item of {table}")
         identity = self._identity(key) if key is not None else f"#{next(self._anonymous)}"
         await self._queue(physical, "put", dict(item), identity)
 
@@ -125,6 +147,7 @@ class BatchWriter:
                 after every retry round, or their request failed (``.error``). The others were
                 made; the writes it reports are no longer queued.
         """
+        self._aborted = False  # an explicit flush() resumes flushing at flush_size after a block raised
         pending, self._pending = dict(self._pending), {}
         if not pending:
             return
@@ -138,8 +161,11 @@ class BatchWriter:
         self, pending: dict[tuple[str, Any], tuple[str, str, dict[str, Any], Any]], taken: dict[tuple[str, Any], int]
     ) -> None:
         requests: list[tuple[str, str, dict[str, Any]]] = []
-        # (repository, instance, changes, stored item, hook, the request)
-        finalizers: list[tuple[Repository[Any], Any, dict[str, Any], dict[str, Any] | None, HookPoint, Any]] = []
+        slots: list[tuple[str, Any]] = []  # the slot of each request
+        # (repository, instance, changes, stored item, hook, the request, its slot)
+        finalizers: list[
+            tuple[Repository[Any], Any, dict[str, Any], dict[str, Any] | None, HookPoint, Any, tuple[str, Any]]
+        ] = []
         hooks = self.client.hooks
         failed: tuple[str, Any] | None = None
         try:
@@ -152,12 +178,14 @@ class BatchWriter:
                         if hooks.has("before_save", model):
                             await hooks.run("before_save", instance, repository._context("batch_put"))
                         item, changes, _ = repository._prepare(instance, "batch")
-                        finalizers.append((repository, instance, changes, item, "after_save", (table, kind, item)))
+                        request = (table, kind, item)
+                        finalizers.append((repository, instance, changes, item, "after_save", request, slot))
                     else:
                         if hooks.has("before_delete", model):
                             await hooks.run("before_delete", instance, repository._context("batch_delete"))
-                        finalizers.append((repository, instance, {}, None, "after_delete", (table, kind, item)))
+                        finalizers.append((repository, instance, {}, None, "after_delete", (table, kind, item), slot))
                 requests.append((table, kind, item))
+                slots.append(slot)
         except Exception:
             # Nothing was sent: the other writes stay queued (the exception reports this one).
             self._requeue(pending, taken, without=failed)
@@ -166,20 +194,39 @@ class BatchWriter:
             self._requeue(pending, taken)
             raise
         try:
+            live = await self._wait_for_earlier(slots, taken)
+        except BaseException:  # cancelled while waiting: nothing was sent
+            self._requeue(pending, taken)
+            raise
+        if len(live) < len(slots):  # leave out the writes newer ones replaced
+            requests = [request for request, slot in zip(requests, slots, strict=True) if slot in live]
+            finalizers = [entry for entry in finalizers if entry[6] in live]
+        if not requests:
+            return
+        sent = asyncio.Event()
+        for slot in live:
+            self._sending[slot] = sent
+        try:
             output = await self.client.call("batch_write", "BatchWriteItem", requests=requests)
         except BaseException:
             # The call itself failed (cancelled, or refused before anything was sent): batch
             # writes are unconditional, so sending them again (the next flush) is safe.
             self._requeue(pending, taken)
             raise
+        finally:
+            # Before the after_* hooks, which may flush this writer again.
+            for slot in live:
+                if self._sending.get(slot) is sent:
+                    del self._sending[slot]
+            sent.set()
         unprocessed = output["unprocessed"]
         self.written += len(requests) - len(unprocessed)
         left = {(table, kind, stored_identity(item)) for table, kind, item in unprocessed}
         done = [entry for entry in finalizers if (entry[5][0], entry[5][1], stored_identity(entry[5][2])) not in left]
-        for repository, instance, changes, item, _, _ in done:
+        for repository, instance, changes, item, _, _, _ in done:
             repository._apply(instance, changes, item)
         errors: list[BaseException] = []
-        for repository, instance, _, _, hook, _ in done:
+        for repository, instance, _, _, hook, _, _ in done:
             if hooks.has(hook, type(instance)):  # every instance is final before the first hook runs
                 operation = "batch_put" if hook == "after_save" else "batch_delete"
                 try:
@@ -193,6 +240,23 @@ class BatchWriter:
             raise error
         if errors:
             raise errors[0]
+
+    async def _wait_for_earlier(
+        self, slots: list[tuple[str, Any]], taken: dict[tuple[str, Any], int]
+    ) -> set[tuple[str, Any]]:
+        """Waits until no earlier flush is sending these slots; returns the ones still to write.
+
+        A slot queued again since this flush took it is left out: the newer write replaced it
+        (and is queued, being sent, or written). A flush that is sending a slot this one still
+        writes is earlier (else this write would have been replaced), so waiting for it keeps
+        the order in which the writes were queued.
+        """
+        while True:
+            live = {slot for slot in slots if self._queued.get(slot) == taken[slot]}
+            busy = next((self._sending[slot] for slot in live if slot in self._sending), None)
+            if busy is None:
+                return live
+            await busy.wait()
 
     def _requeue(
         self,
@@ -220,6 +284,7 @@ class BatchWriter:
                 del self._queued[slot]
 
     async def __aenter__(self) -> Self:
+        self._aborted = False
         return self
 
     async def __aexit__(
@@ -227,3 +292,5 @@ class BatchWriter:
     ) -> None:
         if exc_type is None:
             await self.flush()
+        else:
+            self._aborted = True

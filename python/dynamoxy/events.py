@@ -21,7 +21,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import fnmatch
+import inspect
 import logging
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -184,15 +186,25 @@ class EventDispatcher:
     those of the current loop).
     """
 
-    def __init__(self, logging_config: LoggingConfig | None = None) -> None:
+    def __init__(self, logging_config: LoggingConfig | None = None, *, max_tasks: int = 1000) -> None:
         self.logging: LoggingConfig = logging_config if logging_config is not None else LoggingConfig()
         self._hooks: list[tuple[str, EventHook]] = []
         self._tasks: set[asyncio.Task[None]] = set()
+        # Async hook tasks running at once (Client(hook_tasks=...)): past it, events are dropped
+        # for async hooks rather than starting ever more tasks.
+        self._max_tasks = max_tasks
+        #: Events not delivered to an async hook because ``hook_tasks`` were running.
+        self.dropped_hooks: int = 0
+        self._dropping = 0  # dropped since the last report
         self._levels = _default_levels()
         self._on_change: Callable[[], None] | None = None
         # Routes by kind for the logging configuration in `_routes_logging` and the current hooks
         # (pattern matching is the costly part; logger levels are still checked on every event).
         self._routes: dict[EventKind, _Route] = {}
+        # A route computed while a hook was added or removed (another thread's call) must not be
+        # stored: it would miss the hook until the next change. Changes bump the version.
+        self._routes_version = 0
+        self._routes_lock = threading.Lock()
         self._routes_logging: LoggingConfig | None = None
         self._routes_levels: dict[str, str] = {}
 
@@ -225,7 +237,9 @@ class EventDispatcher:
         return unsubscribe
 
     def _changed(self) -> None:
-        self._routes.clear()
+        with self._routes_lock:
+            self._routes_version += 1
+            self._routes.clear()
         if self._on_change is not None:
             self._on_change()
 
@@ -233,15 +247,21 @@ class EventDispatcher:
         config = self.logging
         # The configuration is frozen, but its `levels` mapping could still be changed in place.
         if self._routes_logging is not config or self._routes_levels != config.levels:
-            self._routes.clear()
-            self._routes_logging = config
-            self._routes_levels = dict(config.levels)
+            with self._routes_lock:
+                self._routes_version += 1
+                self._routes.clear()
+                self._routes_logging = config
+                self._routes_levels = dict(config.levels)
         route = self._routes.get(kind)
         if route is None:
+            version = self._routes_version
             hooks = tuple(hook for pattern, hook in self._hooks if fnmatch.fnmatchcase(kind.value, pattern))
-            level = self.logging.level_for(kind, self.level(kind))
+            level = config.level_for(kind, self.level(kind))
             logger = None if level is None else logging.getLogger(f"dynamoxy.{kind.value.split('.', 1)[0]}")
-            route = self._routes[kind] = _Route(hooks, logger, _LEVELS[level] if level is not None else 0)
+            route = _Route(hooks, logger, _LEVELS[level] if level is not None else 0)
+            with self._routes_lock:
+                if self._routes_version == version:
+                    self._routes[kind] = route
         return route
 
     def level(self, kind: EventKind) -> str:
@@ -316,16 +336,49 @@ class EventDispatcher:
                 await result
             except Exception as error:  # noqa: BLE001 - a failing hook must never break the library
                 self._hook_failed(event, hook, error, isolated=context is not None)
+            except asyncio.CancelledError:
+                # Nothing in dynamoxy cancels hooks: their event loop ended (asyncio.run() of a
+                # Lambda invocation) or the application cancelled the task. Not silently.
+                _logger.warning(
+                    "event hook %s for %s was cancelled before it finished (did its event loop end? "
+                    "await client.wait_for_hooks() before it does)",
+                    getattr(hook, "__qualname__", repr(hook)),
+                    event.kind.value,
+                )
+                raise
 
         try:
-            task = asyncio.get_running_loop().create_task(
-                run(), name=f"dynamoxy-hook-{event.kind.value}", context=context
-            )
+            loop = asyncio.get_running_loop()
         except RuntimeError:  # no running loop: run to completion now
             asyncio.run(run())
             return
+        if len(self._tasks) >= self._max_tasks:
+            self._drop(event, hook, result)
+            return
+        task = loop.create_task(run(), name=f"dynamoxy-hook-{event.kind.value}", context=context)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(self._finished)
+
+    def _drop(self, event: Event, hook: EventHook, result: Awaitable[None]) -> None:
+        """Drops ``event`` for the async ``hook``: ``hook_tasks`` of them are running."""
+        if inspect.iscoroutine(result):
+            result.close()  # never awaited, on purpose
+        self.dropped_hooks += 1
+        self._dropping += 1
+        if self._dropping == 1:
+            _logger.warning(
+                "dropping events for async hooks: %d hook tasks are running (Client(hook_tasks=...)); "
+                "first dropped: %s for %s",
+                self._max_tasks,
+                event.kind.value,
+                getattr(hook, "__qualname__", repr(hook)),
+            )
+
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if self._dropping and len(self._tasks) <= self._max_tasks // 2:
+            _logger.warning("dropped %d events for async hooks while hook_tasks were running", self._dropping)
+            self._dropping = 0
 
     def _hook_failed(self, event: Event, hook: EventHook, error: Exception, *, isolated: bool = False) -> None:
         name = getattr(hook, "__qualname__", repr(hook))

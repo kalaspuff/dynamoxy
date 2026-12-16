@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
+import threading
 import time
+import warnings
+import weakref
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,11 +19,13 @@ from dynamoxy import _core, _utils
 from dynamoxy._core import CoreClient, MemoryStore
 from dynamoxy._utils import LoopLocal, count, seconds
 from dynamoxy.errors import (
+    AccessDeniedError,
     DynamoxyError,
     MissingTable,
     ResourceInUseError,
     ResourceNotFoundError,
     UnprocessedItemsError,
+    ValidationError,
     name_missing_table,
     unprocessed_items_error,
 )
@@ -38,7 +44,7 @@ if TYPE_CHECKING:
     from dynamoxy.collection import Collection
     from dynamoxy.repository import Repository
     from dynamoxy.schema import HookPoint
-    from dynamoxy.table import Billing, Table
+    from dynamoxy.table import Billing, Table, TableDefinition
     from dynamoxy.transactions import Get, Transaction
 
 __all__ = [
@@ -78,6 +84,9 @@ _CAPACITY_METHODS = frozenset(
         "execute_transaction",
     }
 )
+
+
+_logger = logging.getLogger("dynamoxy")
 
 
 def _register_fork_hook() -> None:
@@ -350,6 +359,9 @@ class Client:
         telemetry: OpenTelemetry settings (``None`` disables spans and OpenTelemetry metrics).
         logging: How events are logged (default: every event to ``dynamoxy.*`` loggers).
         event_buffer: Core events buffered for hooks before new ones are dropped.
+        hook_tasks: Async event hooks running at once (one task per event and hook); past it,
+            events are dropped for async hooks (``client.events.dropped_hooks`` counts them,
+            and a warning is logged) rather than starting ever more tasks.
         store: Use this in-memory DynamoDB instead of AWS (see ``dynamoxy.testing``).
         cursor_secret: Seal the cursors of pages (``page.cursor``): encrypted and authenticated
             (AES-256-GCM-SIV under a key derived from the secret), bound to the query's table,
@@ -381,6 +393,7 @@ class Client:
         telemetry: Telemetry | None = Telemetry(),  # noqa: B008 - frozen dataclass
         logging: LoggingConfig | None = None,
         event_buffer: int = 10_000,
+        hook_tasks: int = 1000,
         store: MemoryStore | None = None,
         cursor_secret: str | bytes | Sequence[str | bytes] | None = None,
     ) -> None:
@@ -394,11 +407,14 @@ class Client:
             raise ValueError(f"endpoint_url must start with http:// or https://, got {endpoint_url!r}")
         if consumed_capacity not in ("NONE", "TOTAL", "INDEXES"):
             raise ValueError(f"consumed_capacity must be 'NONE', 'TOTAL' or 'INDEXES', got {consumed_capacity!r}")
+        if not isinstance(table_prefix, str):
+            raise TypeError(f'table_prefix must be a str ("" for none), got {type(table_prefix).__name__}')
         if retry is not None and not isinstance(retry, RetryPolicy):
             raise TypeError(f"retry must be a RetryPolicy, got {type(retry).__name__}")
         count(batch_concurrency, "batch_concurrency")
         count(batch_max_rounds, "batch_max_rounds")
         count(event_buffer, "event_buffer")
+        count(hook_tasks, "hook_tasks")
         if max_connections is not None:
             count(max_connections, "max_connections", hint=" (None removes the limit)")
         if store is not None and endpoint_url is not None:
@@ -421,19 +437,23 @@ class Client:
         self.slow_operation_threshold: float | None = seconds(slow_operation_threshold, "slow_operation_threshold")
         self.telemetry = telemetry
         self.event_buffer = event_buffer
+        self.hook_tasks = hook_tasks
         self.store = store
         # Derived keys only: the secret itself is not kept (and no repr shows the keys).
         self._cursor_keys = cursor_keys(cursor_secret) if cursor_secret is not None else ()
-        self.events: EventDispatcher = EventDispatcher(logging)
+        self.events: EventDispatcher = EventDispatcher(logging, max_tasks=hook_tasks)
         self.events.on_change(self._update_event_filter)
         self.hooks: HookRegistry = HookRegistry()
         self._middleware: list[Middleware] = []
         self._recorder = TelemetryRecorder(telemetry, region=region, endpoint=endpoint_url)
         self._core_client: CoreClient | None = None
         self._connect_lock = LoopLocal(asyncio.Lock)
+        self._connect_guard = threading.Lock()
         self._key_attribute_cache: dict[tuple[str, str | None], tuple[str, ...]] = {}
         self._models: dict[type[Any], Repository[Any]] = {}
         self._pump_task: asyncio.Task[None] | None = None
+        # Warns and stops the pump when an entered client is collected without close().
+        self._unclosed: weakref.finalize[..., Any] | None = None
         self._closed_metrics: MetricsSnapshot | None = None
         self._entered = 0
         self._closed = False
@@ -483,30 +503,62 @@ class Client:
         if core is not None:
             return core
         async with self._connect_lock.get():
-            if self._core_client is None:
-                if self.store is not None:
-                    core = CoreClient.memory(self.to_core(), self.store)
-                else:
-                    core = await CoreClient.connect(self.to_core())
-                self._core_client = core
-                self._update_event_filter()
-                self.events.emit(
-                    EventKind.CLIENT_CONNECTED,
-                    f"connected to {'the in-memory DynamoDB' if self.store is not None else 'DynamoDB'}",
-                    {"backend": core.backend, "region": self.region or "", "endpoint": self.endpoint_url or ""},
-                )
-        assert self._core_client is not None
-        return self._core_client
+            if self._closed:  # closed while this task waited for the lock
+                raise _core.ShutdownError("this dynamoxy client is closed; create a new Client")
+            current = self._core_client
+            if current is not None:  # connected by another task of this loop meanwhile
+                return current
+            if self.store is not None:
+                core = CoreClient.memory(self.to_core(), self.store)
+            else:
+                core = await CoreClient.connect(self.to_core())
+            # The lock above is one per event loop: loops of other threads may connect at the
+            # same time. The first core client stays; the others are closed unused.
+            with self._connect_guard:
+                # Not on a client that close() closed meanwhile (from another thread, or this
+                # loop while the connection was made): it would never close this core client.
+                # close() sets _closed under the same guard.
+                closed = self._closed
+                current = self._core_client
+                won = current is None and not closed
+                if won:
+                    # Loops of other threads use it once it is published: it records the events
+                    # hooks want from their first call on.
+                    core.set_event_filter([kind.value for kind in self.events.wanted()])
+                    self._core_client = core
+            if not won:
+                core.close()
+                if closed or current is None:
+                    raise _core.ShutdownError("this dynamoxy client is closed; create a new Client")
+                return current
+            core.set_event_filter([kind.value for kind in self.events.wanted()])  # hooks added meanwhile
+            self.events.emit(
+                EventKind.CLIENT_CONNECTED,
+                f"connected to {'the in-memory DynamoDB' if self.store is not None else 'DynamoDB'}",
+                {"backend": core.backend, "region": self.region or "", "endpoint": self.endpoint_url or ""},
+            )
+        # The core client installed above, not self._core_client, which a close() of another
+        # thread (or a sync hook of client.connected) may have dropped since: a call on it then
+        # gets the closed core client's ShutdownError, never an AssertionError.
+        return core
 
     def _update_event_filter(self) -> None:
-        if self._core_client is not None:
-            self._core_client.set_event_filter([kind.value for kind in self.events.wanted()])
+        core = self._core_client  # read once: close() of another thread may clear it
+        if core is not None:
+            core.set_event_filter([kind.value for kind in self.events.wanted()])
 
     async def __aenter__(self) -> Self:
         core = await self._core()
         self._entered += 1
-        if self._pump_task is None:
-            self._pump_task = asyncio.get_running_loop().create_task(self._pump(core), name="dynamoxy-events")
+        task = self._pump_task
+        if task is None or task.done() or task.get_loop().is_closed():  # also a pump its ended loop left
+            # The pump holds the client weakly: a client entered and dropped without close() is
+            # collected (with a ResourceWarning), and its pump ends.
+            task = asyncio.get_running_loop().create_task(_pump(weakref.ref(self), core), name="dynamoxy-events")
+            self._pump_task = task
+            if self._unclosed is not None:
+                self._unclosed.detach()
+            self._unclosed = weakref.finalize(self, _collected_unclosed, task)
         return self
 
     async def __aexit__(
@@ -519,7 +571,8 @@ class Client:
     async def close(self) -> None:
         """Waits for async hooks, delivers the remaining events and refuses further calls.
 
-        Calls in progress finish, retries included. Async hooks of this event loop that are still
+        Calls made before it finish, retries included, also those whose request had not started
+        yet; calls made after it raise ``ShutdownError``. Async hooks of this event loop that are still
         running may use the client until they finish (an ``operation.failed`` hook that writes an
         audit item, say): the client closes after them. A hook that calls ``close()`` itself is
         not waited for, and a ``close()`` while another one waits for hooks returns at once.
@@ -545,7 +598,11 @@ class Client:
             cancelled = error  # closed all the same: a cancelled shutdown must not leave the client open
         finally:
             self._closing = False
-        self._closed = True
+        with self._connect_guard:  # a connect of another thread installs no core client from now on
+            self._closed = True
+        if self._unclosed is not None:
+            self._unclosed.detach()
+            self._unclosed = None
         task, self._pump_task = self._pump_task, None
         if task is not None and not task.done():
             if task.get_loop() is asyncio.get_running_loop():
@@ -576,21 +633,23 @@ class Client:
             raise cancelled
         await self.events.drain()
 
+    async def wait_for_hooks(self) -> None:
+        """Waits for the async event hooks still running on this event loop (and those they start).
+
+        Await it where an event loop ends while the client lives on: at the end of each AWS
+        Lambda invocation that runs ``asyncio.run()`` with a module-level client, whose end would
+        cancel the hooks (an ``operation.failed`` hook that writes an audit item). ``close()``
+        waits for them too. Cancelling it does not cancel the hooks.
+        """
+        core = self._core_client  # read once: close() of another thread may clear it
+        if core is not None:
+            self._dispatch_buffered(core)
+        await self.events.drain()
+
     @property
     def closed(self) -> bool:
         """Whether :meth:`close` was called."""
         return self._closed
-
-    async def _pump(self, core: CoreClient) -> None:
-        # Delivers events while calls are still running (retries, batch rounds). Events are only
-        # ever taken synchronously here and in _dispatch_buffered, so their order is kept.
-        try:
-            while True:
-                await core.wait_events(1.0)
-                self._dispatch_buffered(core)
-        except asyncio.CancelledError:
-            self._dispatch_buffered(core)
-            raise
 
     def _dispatch_raw(self, raw: list[tuple[str, str, dict[str, str]]]) -> None:
         if raw:
@@ -1097,7 +1156,9 @@ class Client:
             wait: Wait until each table is active. Tables with a TTL attribute are waited for
                 anyway, since DynamoDB enables Time to Live on active tables only.
             exist_ok: Skip tables that exist instead of raising ``ResourceInUseError``, also tables
-                that another writer creates at the same time (waited for with ``wait``).
+                that another writer creates at the same time (waited for with ``wait``). A
+                skipped table without Time to Live gets the models' TTL attribute (what a
+                ``create_tables()`` cut after ``CreateTable`` left off); nothing else is checked.
             stream: Enable a DynamoDB stream with this view type (``"NEW_AND_OLD_IMAGES"``, ...).
             deletion_protection: Turn on deletion protection.
             tags: Tags for every table.
@@ -1111,6 +1172,7 @@ class Client:
         for definition in definitions_for(models):
             table = self.table(definition.name)
             if exist_ok and await table.exists():
+                await _enable_missing_ttl(table, definition, wait=wait)
                 continue
             try:
                 await table.create_from(
@@ -1127,6 +1189,7 @@ class Client:
                 # Another writer (a replica starting at the same time) created it since exists().
                 if wait:
                     await table.wait_until_active()
+                await _enable_missing_ttl(table, definition, wait=wait)
                 continue
             created.append(table.physical_name)
         return created
@@ -1273,12 +1336,45 @@ class Client:
             yield collector
 
 
+async def _enable_missing_ttl(table: Table, definition: TableDefinition, *, wait: bool) -> None:
+    """Enables the Time to Live ``definition`` declares on an existing table that has none.
+
+    For ``create_tables(exist_ok=True)``: a ``create_tables()`` cut after ``CreateTable`` (cancelled,
+    or its process ended) leaves the table without it. A table with Time to Live on, also on
+    another attribute, is left as it is (``ensure_tables()`` reports that); a table still being
+    created is waited for only with ``wait``, since DynamoDB describes no Time to Live before.
+
+    It never fails the startup that skipped the table: a role without ``DescribeTimeToLive`` or
+    ``UpdateTimeToLive`` (a deploy role created the tables), or a table whose Time to Live is
+    being disabled or was changed within the hour, is logged as a warning, for ``ensure_tables()``
+    (or the deploy) to settle. Another writer enabling it meanwhile is no error.
+    """
+    if definition.ttl_attribute is None:
+        return
+    if (await table.describe()).status == "CREATING":
+        if not wait:
+            return
+        await table.wait_until_active()
+    try:
+        if not (await table.time_to_live()).enabled:
+            await table.enable_time_to_live(definition.ttl_attribute)
+    except (AccessDeniedError, ValidationError) as error:
+        if isinstance(error, ValidationError) and (await table.time_to_live()).enabled:
+            return  # another writer (a replica starting together) enabled it meanwhile
+        _logger.warning(
+            "create_tables(exist_ok=True) left Time to Live of %s off (%s): run ensure_tables() to enable it",
+            table.physical_name,
+            type(error).__name__,
+        )
+
+
 # ---- the default client ----------------------------------------------------------------------
 #
 # Model calls without a client (``User.get("u1")``) take the innermost ``use()`` scope of the
 # current context, else the process-wide default. The process-wide default is the one piece of
 # global mutable state dynamoxy keeps on purpose (ADR 0029): one module-level reference, which
 # assignments replace atomically, also on free-threaded Python.
+
 
 _SCOPED: ContextVar[Client | None] = ContextVar("dynamoxy_client", default=None)
 _default: Client | None = None
@@ -1311,6 +1407,42 @@ class ClientScope:
         token, self._token = self._token, None
         if token is not None:
             _SCOPED.reset(token)
+
+
+async def _pump(client: weakref.ref[Client], core: CoreClient) -> None:
+    """Delivers the events of an entered client while calls are still running (retries, batch rounds).
+
+    Events are only ever taken synchronously here and in ``Client._dispatch_buffered``, so their
+    order is kept. It holds the client weakly, and ends once the client was collected.
+    """
+    try:
+        while True:
+            await core.wait_events(1.0)
+            current = client()
+            if current is None:
+                return
+            current._dispatch_buffered(core)
+            del current
+    except asyncio.CancelledError:
+        current = client()
+        if current is not None:
+            current._dispatch_buffered(core)
+        # The cancelled task keeps this frame in its traceback, and weakref.finalize keeps the task.
+        del current
+        raise
+
+
+def _collected_unclosed(task: asyncio.Task[None]) -> None:
+    """A client entered with ``async with`` was collected without ``close()``: warn, stop its pump."""
+    warnings.warn(
+        "a dynamoxy client entered with 'async with' was collected without close(): its block never "
+        "ended; close the client (await client.close()) when it is no longer used",
+        ResourceWarning,
+        stacklevel=2,
+    )
+    if not task.done():
+        with contextlib.suppress(RuntimeError):  # its event loop is closed already
+            task.get_loop().call_soon_threadsafe(task.cancel)
 
 
 def use(client: Client) -> ClientScope:

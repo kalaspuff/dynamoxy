@@ -28,6 +28,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `telemetry` | `Telemetry()` | OpenTelemetry settings; `None` disables spans and OpenTelemetry metrics |
 | `logging` | `None` | `LoggingConfig`; default: every event to the `dynamoxy.*` loggers at its default level |
 | `event_buffer` | `10000` | Core events buffered for hooks before new ones are dropped (`events.dropped`) |
+| `hook_tasks` | `1000` | Async event hooks running at once (one task per event and hook); past it, events are dropped for async hooks (`client.events.dropped_hooks`, a logged warning) |
 | `store` | `None` | A `MemoryStore`: use the in-memory DynamoDB instead of AWS (see `dynamoxy.testing`) |
 | `cursor_secret` | `None` | Seal `page.cursor` (encrypted with AES-256-GCM-SIV, bound to the operation and the query's table, index and partition; `after()` refuses other cursors): a random secret of at least 32 bytes, or a list whose first item seals and all open ([ADR 0031](../adr/0031-sealed-cursors.md)) |
 

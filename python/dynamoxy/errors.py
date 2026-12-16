@@ -73,7 +73,7 @@ from dynamoxy._core import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 __all__ = [
     "AccessDeniedError",
@@ -532,6 +532,25 @@ def item_too_large(
     _copy_service_fields(error, cause)
     error.message = message  # pyrefly: ignore[missing-attribute]
     return error
+
+
+def check_item_size(item: Mapping[str, Any], what: str) -> None:
+    """Refuses a stored item over DynamoDB's item size limit before any request.
+
+    Raises:
+        ItemTooLargeError: The item's size (attribute names and values, as DynamoDB counts
+            them) is over 400 KB. The message gives the sizes, not values.
+    """
+    size, limit = _core.item_size(item)
+    if size > limit:
+        message = (
+            f"{what} is too large: {size:,} bytes, over DynamoDB's item limit of {limit:,} bytes (400 KB, "
+            "attribute names included): keep large values elsewhere (S3) and store a reference"
+        )
+        error = ItemTooLargeError(message)
+        error.errors = ()  # pyrefly: ignore[missing-attribute]
+        error.message = message  # pyrefly: ignore[missing-attribute]
+        raise error
 
 
 def cancellation_reasons(error: TransactionCanceledError) -> list[CancellationReason]:

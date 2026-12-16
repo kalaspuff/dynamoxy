@@ -296,9 +296,15 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
   request fails before anything was sent, puts its writes back too, except those of keys
   written again since (by another task's `put()` and flush of the same writer): the newer write
   replaced them.
+  Several tasks can share one writer, and the last write of a key queued still wins: a flush
+  waits for an earlier flush that is still sending the same key (resending unprocessed items
+  after a backoff, or retrying its request), and leaves out the writes that newer ones replaced
+  (their instances stay as they were, without `after_*` hooks).
   When the `async with` block raises (also with the error of such a flush), the writer writes
-  nothing more, as a transaction: what is queued stays in it (`len(batch)`), and
-  `await batch.flush()` writes it.
+  nothing more, as a transaction: what is queued stays in it (`len(batch)`), also what other
+  tasks queue afterwards (it no longer flushes at `flush_size`), and `await batch.flush()`
+  writes it. After that `flush()`, or entering the writer again with `async with`, it flushes
+  at `flush_size` again.
 - Refused for models with unique attributes (use transactions or single writes).
 - `before_save` hooks run for batch puts; conditions and versions do not apply.
 

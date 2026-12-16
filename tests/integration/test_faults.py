@@ -846,8 +846,11 @@ async def test_blocks_that_raise_keep_their_writes_queued() -> None:
             await raising_block()
         assert len(other) == 1
         assert await client.table("notes").scan().all() == [], "a block that raises writes nothing"
-        for _, item in caught.value.unprocessed:  # written again on request
+        for _, item in caught.value.unprocessed:  # queued again: no automatic flush after the block raised
             await batch.put_item("notes", item, key={"note_id": item["note_id"]})
+        assert len(batch) == 2
+        assert await client.table("notes").scan().all() == []
+        await batch.flush()  # written on request
         await other.flush()
         assert sorted(item["note_id"] for item in await client.table("notes").scan().all()) == ["a", "b", "c"]
         assert (len(batch), len(other)) == (0, 0)
@@ -979,3 +982,33 @@ async def test_max_connections_bounds_the_requests_in_flight() -> None:
         assert asyncio.get_running_loop().time() - started >= 0.5  # 0.6 nominal; Windows' clock ticks every ~15.6 ms
         assert len(queued) == 3
         assert all(int(entry.fields["wait_ms"]) >= 100 for entry in queued)
+
+
+@pytest.mark.parametrize("first", ["put", "delete"])
+async def test_a_flush_of_a_key_waits_for_an_earlier_one_resending_it(first: str) -> None:
+    # Two tasks share a writer: the first flush's items come back unprocessed and are resent
+    # after a backoff, while the second task flushes a newer write of the same key.
+    async with testing.memory_client() as client:
+        await client.create_tables(Event)
+        events = client.model(Event)
+        await events.put(Event(stream="s", seq=1, kind="stored"))
+        testing.inject_fault(client, operation="BatchWriteItem", unprocessed=True, times=1)
+        writer = client.batch_writer(flush_size=2)
+
+        async def older() -> None:
+            if first == "put":
+                await writer.put(Event(stream="s", seq=1, kind="old"))
+            else:
+                await writer.delete(Event(stream="s", seq=1, kind="stored"))
+            await writer.put(Event(stream="s", seq=2, kind="x"))  # flushes
+
+        async def newer() -> None:
+            await asyncio.sleep(0)  # once the older flush was sent
+            await writer.put(Event(stream="s", seq=1, kind="new"))
+            await writer.put(Event(stream="s", seq=3, kind="y"))  # flushes
+
+        async with writer:
+            await asyncio.gather(older(), newer())
+        stored = await events.get(stream="s", seq=1, consistent=True)
+        assert stored is not None
+        assert stored.kind == "new", "the last write queued wins"

@@ -15,10 +15,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from dynamoxy._utils import seconds
 from dynamoxy.errors import (
+    LimitExceededError,
     ResourceInUseError,
     ResourceNotFoundError,
     ValidationError,
     _copy_service_fields,
+    check_item_size,
     unprocessed_items_error,
     validation_error,
 )
@@ -509,10 +511,14 @@ class Table:
         """Writes any number of items and deletes (managed ``BatchWriteItem``; not atomic).
 
         Raises:
+            ItemTooLargeError: A put is over DynamoDB's 400 KB item limit (named by its position,
+                ``puts[i]``): nothing is sent.
             UnprocessedItemsError: Some writes were not made: still unprocessed after every retry
                 round, or their request failed (``.error``).
         """
         requests = [(self.physical_name, "put", dict(item)) for item in puts]
+        for position, (_, _, item) in enumerate(requests):  # one such item would fail its whole chunk
+            check_item_size(item, f"puts[{position}]")
         requests += [(self.physical_name, "delete", dict(key)) for key in deletes]
         if not requests:
             return
@@ -717,7 +723,20 @@ class Table:
         for index in missing:
             if in_progress:  # DynamoDB adds one index at a time
                 await self.wait_until_active()
-            await self.add_index(index, billing=billing, wait=wait)
+            try:
+                await self.add_index(index, billing=billing, wait=wait)
+            except (ValidationError, LimitExceededError, ResourceInUseError):
+                # Another writer (a replica running ensure_tables() at the same time) may be adding
+                # this index or another one: DynamoDB refuses a second index while one is being
+                # created, and an index that exists. Check the table again as it now is (which
+                # raises when the index differs, and waits for one being created).
+                current = await self.describe()
+                if index.name not in current.indexes and current.active:
+                    raise
+                await self.sync_with(definition, wait=wait)
+                if wait:  # as if this call had added the index
+                    await self.wait_until_active()
+                return True
             in_progress = not wait
             changed = True
         return changed
@@ -861,6 +880,8 @@ class Table:
     async def enable_time_to_live(self, attribute: str) -> TimeToLive:
         """Enables Time to Live on ``attribute`` (epoch seconds); a no-op when already enabled on it.
 
+        Also a no-op when another writer enables it on ``attribute`` at the same time.
+
         Raises:
             ValidationError: TTL is enabled on another attribute, or was changed less than an hour
                 ago (DynamoDB allows one change of a table's TTL an hour).
@@ -878,7 +899,7 @@ class Table:
         return await self._update_time_to_live(True, attribute)
 
     async def disable_time_to_live(self) -> TimeToLive:
-        """Disables Time to Live (a no-op when disabled).
+        """Disables Time to Live (a no-op when disabled, also by another writer at the same time).
 
         Raises:
             ValidationError: TTL was changed less than an hour ago (DynamoDB allows one change of a
@@ -900,6 +921,12 @@ class Table:
                 attribute_name=attribute,
             )
         except ValidationError as error:
+            # Another writer (a replica running ensure_tables() at the same time) may have made the
+            # same change since this call described Time to Live: DynamoDB refuses the second one
+            # ("already enabled", or one change an hour), though the table has what was asked for.
+            current = await self.time_to_live()
+            if current.enabled == enabled and (not enabled or current.attribute == attribute):
+                return current
             if "modified multiple times within a fixed interval" not in str(error):
                 raise
             action = "enable" if enabled else "disable"

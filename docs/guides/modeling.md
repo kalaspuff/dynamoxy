@@ -250,7 +250,9 @@ class Reading(Base, table="readings"):
 - A field can still choose for itself: `created_at(format="epoch_ms")`,
   `field(codec=DateTimeCodec("iso"))` or
   `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]` (`DateTimeCodec` is in
-  `dynamoxy.codecs`). TTL attributes are always epoch seconds.
+  `dynamoxy.codecs`). TTL attributes are always whole epoch seconds: epoch datetimes are rounded down to what they
+  store when validated (native models) or written (pydantic models), so an instance equals the
+  item read back.
 - A subclass can choose another format
   (`class Legacy(Base, table="legacy", datetime_format="iso")`). It stores the fields it inherits
   in that format, and its class attributes encode values in it too (`Legacy.created_at >= moment`).
@@ -304,6 +306,12 @@ class Order(dynamoxy.Model, table="orders"):
   (dicts), and raise `ValueError` otherwise; local indexes read the missing attributes from the
   table (see [indexes and projections](reading-data.md#indexes-and-projections)).
 - Indexes are sparse: items without the index key attributes are not indexed.
+- Key attributes of the table and its indexes never hold empty text or binary, as DynamoDB
+  requires: a write (a put, a batch, a transaction, an update's `set("")`, a template that
+  renders `""`) refuses one with `ValidationError` before any request, naming the field and the
+  index. An upsert's defaults, written only if it creates the item, are DynamoDB's to refuse
+  (also a `ValidationError`, after the request). Make an index key field optional (`Attr[str | None]`) so items without a value stay out
+  of the index.
 - Fields declared without a specifier have no class attribute yet while the class body runs:
   name them as strings (`GlobalIndex(partition_key="kind")`). A field named like a builtin (`id`,
   `type`, `hash`) would otherwise pass the builtin, which raises `TypeError` when the class is

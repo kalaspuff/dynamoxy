@@ -77,6 +77,13 @@ class Collection[M]:
                 self._prefixes[schema.sort_key_prefix] = client.model(model)
             else:
                 assert schema.entity is not None
+                other = self._repositories.get(schema.entity)
+                if other is not None and other.model_class is not model:  # the same model twice is one
+                    raise TypeError(
+                        f"{other.model_class.__name__} and {model.__name__} store the same entity type, "
+                        f"{schema.entity!r}, so the collection cannot tell their items apart: give it one of them "
+                        "(a model of an older shape reads its items on its own, client.model(...))"
+                    )
                 self._repositories[schema.entity] = client.model(model)
         sorts = {schema.sort_key.attribute for schema in prefixed if schema.sort_key is not None}
         if len(sorts) > 1:
@@ -134,7 +141,9 @@ class Collection[M]:
         filterable = True
         if self.type_attribute is not None:
             path = F(self.type_attribute)
-            known = path.is_in(list(self._repositories))
+            names = list(self._repositories)
+            # IN takes at most 100 values: an OR of each 100 (a collection may have more models).
+            known = or_(*(path.is_in(names[start : start + 100]) for start in range(0, len(names), 100)))
             if query and self.type_attribute in keys:
                 filterable = False
             elif spec is None or projects_attribute(schema, spec, self.type_attribute):

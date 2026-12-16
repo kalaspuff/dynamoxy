@@ -821,23 +821,33 @@ impl PyCoreClient {
         Ok(self.client.clone())
     }
 
+    /// An awaitable for `fut`, admitted (`dynamoxy_core::admitted`) when `admit` is set.
+    fn spawn<'py, F>(&self, py: Python<'py>, admit: bool, fut: F) -> PyResult<Bound<'py, PyAny>>
+    where
+        F: Future<Output = Deferred> + Send + 'static,
+    {
+        if admit {
+            let fut = dynamoxy_core::admitted(fut);
+            if self.inline { future_into_py_inline(py, self.pid, fut) } else { future_into_py_in(py, self.pid, fut) }
+        } else if self.inline {
+            future_into_py_inline(py, self.pid, fut)
+        } else {
+            future_into_py_in(py, self.pid, fut)
+        }
+    }
+
     /// An awaitable for a call's outcome (after `client()` checked that this is the client's
     /// process).
     fn run<'py, F>(&self, py: Python<'py>, fut: F) -> PyResult<Bound<'py, PyAny>>
     where
         F: Future<Output = Deferred> + Send + 'static,
     {
+        // A call made while the client is open runs, also when the runtime starts it after a
+        // close() (calls in progress finish); one made after it is refused.
+        let admit = !self.client.is_closed();
         match self.deadline {
-            Some(deadline) => {
-                let fut = dynamoxy_core::with_deadline(deadline, fut);
-                if self.inline {
-                    future_into_py_inline(py, self.pid, fut)
-                } else {
-                    future_into_py_in(py, self.pid, fut)
-                }
-            }
-            None if self.inline => future_into_py_inline(py, self.pid, fut),
-            None => future_into_py_in(py, self.pid, fut),
+            Some(deadline) => self.spawn(py, admit, dynamoxy_core::with_deadline(deadline, fut)),
+            None => self.spawn(py, admit, fut),
         }
     }
 }
@@ -1738,10 +1748,7 @@ impl PyCoreClient {
     /// `TagResource`.
     fn tag_resource<'py>(&self, py: Python<'py>, resource_arn: String, tags: PyStrMap) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
-        future_into_py(
-            py,
-            async move { finish(client.tag_resource(&resource_arn, tags.0).await, |py, ()| Ok(py.None())) },
-        )
+        self.run(py, async move { finish(client.tag_resource(&resource_arn, tags.0).await, |py, ()| Ok(py.None())) })
     }
 
     /// `UntagResource`.
