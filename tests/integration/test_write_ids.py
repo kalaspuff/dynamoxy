@@ -1,8 +1,8 @@
 """Write ids (``_wid``) on every backend: each write that runs alone stores a new one.
 
 A write whose attempt may have been applied recognises it by its id (``test_faults.py``).
-Transactions and batches store none: their retries need none, and a transaction sent again with
-its token must be identical.
+Operations of a transaction store ids derived from its client request token, so that a transaction
+sent again with its token is identical (ADR 0036, ``test_unique_outcomes.py``); batches store none.
 """
 
 from __future__ import annotations
@@ -51,10 +51,14 @@ async def test_each_write_stores_a_new_id(users: dynamoxy.Repository[User]) -> N
     assert (await users.get_or_raise("u1")).name == "Ada L."
 
 
-async def test_transactions_and_batches_store_none(client: dynamoxy.Client, users: dynamoxy.Repository[User]) -> None:
+async def test_transactions_store_ids_and_batches_none(
+    client: dynamoxy.Client, users: dynamoxy.Repository[User]
+) -> None:
     async with client.transaction() as tx:
         tx.create(User(user_id="u2", email="grace@example.com", name="Grace"))
-    assert await stored_id(users.table, {"user_id": "u2"}) is None
+    stored = await stored_id(users.table, {"user_id": "u2"})
+    assert stored is not None
+    assert re.fullmatch(r"[0-9a-f]{16}", stored)
     events = client.model(Event)
     await events.batch_put([Event(stream="s", seq=1, kind="k")])
     assert await stored_id(events.table, {"stream": "s", "seq": 1}) is None

@@ -1965,6 +1965,38 @@ async def test_updates_of_instances_that_were_not_loaded_render_derived_keys_fro
 
 
 @pytest.mark.parametrize("model", [Player, Climber])
+async def test_upserts_render_derived_keys_again_when_the_item_is_deleted_meanwhile(
+    client: dynamoxy.Client, model: type[Player | Climber]
+) -> None:
+    # The upsert read the item to render the rank from, and another writer deleted it before it
+    # was written: its condition (the score as read) fails on no item, and the upsert is planned
+    # again, creating the item from nothing.
+    await client.create_tables(model)
+    repository: dynamoxy.Repository[Any] = client.model(model)
+    key = model.key("p1")
+    created = (
+        Player(player_id="p1", name="Ada", score=5)
+        if model is Player
+        else Climber(climber_id="p1", name="Ada", score=5)
+    )
+    await repository.create(created)
+
+    async def delete_after_the_read(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if request.operation == "GetItem":
+            remove()
+            await repository.delete(key)
+        return response
+
+    remove = client.use(delete_after_the_read)
+    updated = await repository.update(key, model.score.add(1), model.name.set_if_not_exists("Bo"), upsert=True)
+    assert (updated.score, updated.rank) == (1, "SCORE#00000001")
+    stored = await repository.table.get(key)
+    assert stored is not None
+    assert (stored["score"], stored["rank"]) == (1, "SCORE#00000001")
+
+
+@pytest.mark.parametrize("model", [Player, Climber])
 async def test_updates_render_derived_keys_from_an_item_changed_meanwhile(
     client: dynamoxy.Client, model: type[Player | Climber]
 ) -> None:

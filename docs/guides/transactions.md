@@ -135,14 +135,23 @@ except dynamoxy.TransactionCanceledError as error:
 Transactions canceled only because of conflicts with other transactions are retried
 automatically (with the same token).
 
+When a commit's attempts run out after one whose answer was lost, the outcome is unknown. If the
+transaction puts or updates a model item, `commit()` reads those items (consistently) and succeeds
+when one holds the write id the transaction stored in it: a transaction is applied whole or not
+at all. Otherwise (only deletes and checks, models with `write_ids=False`, or another writer
+wrote the items since) it raises `WriteOutcomeUnknownError`
+([ADR 0036](../adr/0036-model-transactions-settle-by-write-id.md),
+[errors and retries](errors-and-retries.md#writes-with-unknown-outcome)).
+
 ## Idempotency tokens
 
 Every commit sends a client request token (generated, or `client.transaction(token=...)`; 1 to 36
 characters, such as a UUID, and unique per logical operation across the account and region).
 DynamoDB treats a repeated request with the same token within 10 minutes as the same transaction:
 it succeeds without being applied again. A *different* transaction with a used token raises
-`IdempotentParameterMismatchError`. The version tokens of versioned models derive from the token,
-so the same transaction planned again is the same request; timestamps (`updated_at`) differ
+`IdempotentParameterMismatchError`. The version tokens of versioned models and the write ids
+(`_wid`) of the items it puts or updates derive from the token, so the same transaction planned
+again is the same request; timestamps (`updated_at`) differ
 between attempts, though, so application-level retries are best protected by conditions too, such
 as creating an item keyed by the operation id in the same transaction (see
 `examples/transactions.py`).
