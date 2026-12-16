@@ -290,8 +290,8 @@ cancelled call leaves depends on when it was cut:
   and the instance becomes what its answer would have made it (`request.outcome_settled`). Then
   a `create()` of the same values returns as created, and the same `update()` (actions and
   condition) returns without applying its actions twice; any other write is made on that item:
-  a `save()`/`put()` writes the instance's values on the version it stored (after a cut
-  `update()`, the item it left with the fields you changed since on top), another update
+  a `save()`/`put()` writes the item the earlier write left with the fields you changed since
+  you called it on top, on the version it stored, another update
   applies on top, and a `delete()` deletes it. A `delete()` that finds the item gone after a cut
   delete returns as deleted. Until that write answers, the instance stays as it was before the
   call: if it is cut again, the instance keeps its old version, and its next write settles

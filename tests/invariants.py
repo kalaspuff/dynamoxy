@@ -135,7 +135,7 @@ class Pending:
     kind: str  # put (create, put, save), update or delete
     item: dict[str, Any] | None  # the item it left stored, if it was applied (not a delete)
     call: Any = None  # an update's actions and upsert, which tell the same update again
-    snapshot: Any = None  # an update's: the instance's values when it was called (ADR 0046)
+    snapshot: Any = None  # the instance's values when the write was called (ADR 0046)
 
 
 def family(kind: str) -> str:
@@ -449,8 +449,9 @@ class InvariantMachine(RuleBasedStateMachine):
             return "nothing"
         if step.kind == "update" and match.kind == "update" and match.call == self.call_of(step):
             return "nothing"
-        if kind == "put" and match.kind == "update":
-            # As if the update had answered: its item, and what the instance changed since.
+        if kind == "put":
+            # As if the earlier write had answered: its item, and what the instance changed since
+            # it was called (for an earlier put of the same values, the instance's values).
             self.merged[id(operation)] = self.merge_values(self.value_of(current), step.values, match.snapshot)
         return "write"
 
@@ -716,7 +717,7 @@ class InvariantMachine(RuleBasedStateMachine):
                 family(step.kind),
                 applied,
                 self.call_of(step),
-                step.values if step.kind == "update" else None,
+                step.values,
             )
             held.pending = [*held.pending, entry][-PENDING_WRITES:]
 

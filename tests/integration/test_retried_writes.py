@@ -362,3 +362,30 @@ async def test_a_refreshed_instance_has_nothing_pending(client: dynamoxy.Client)
     async with client.transaction() as tx:  # holds what the update did: not canceled
         tx.put(player)
     assert (await players.get_or_raise("p1", consistent=True)).score == 5
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_eventually_consistent_refresh_keeps_the_pending_writes(client: dynamoxy.Client) -> None:
+    # Its read may predate the cut write: the next write still settles it.
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    await cut(client, "UpdateItem", player.update(Player.score.add(5)))
+    await player.refresh(consistent=False)
+    state = dynamoxy.schema_of(Player).state(player)
+    assert state is not None
+    assert state.pending
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_cut_rewrite_that_settled_an_update_keeps_the_update_when_settled(client: dynamoxy.Client) -> None:
+    # A save() settles a cut update() and its rewrite is cut too: the save after it writes the
+    # rewrite's item (the update's effect included) with what changed since, not the stale values.
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    await cut(client, "UpdateItem", player.update(Player.badges.add({"gold"})))
+    await cut(client, "PutItem", player.save(), nth=2)
+    assert player.badges == set()  # as it was before the call
+    player.name = "Bo"
+    await player.save()
+    stored = await players.get_or_raise("p1", consistent=True)
+    assert (stored.name, stored.badges, stored.version) == ("Bo", {"gold"}, player.version)

@@ -740,9 +740,9 @@ class Repository[M]:
     async def refresh(self, instance: M, *, consistent: bool = True) -> M:
         """Reloads ``instance`` in place from DynamoDB.
 
-        A loaded instance reloads the item it was loaded from, also when a key field changed. The
-        writes of the instance that were cut after they were sent are then no longer pending: the
-        instance holds what they did.
+        A loaded instance reloads the item it was loaded from, also when a key field changed. After
+        a consistent read (the default), the writes of the instance that were cut after they were
+        sent are no longer pending: the instance holds what they did.
 
         Raises:
             ItemNotFoundError: The item no longer exists, or another model's item has its key now.
@@ -756,8 +756,9 @@ class Repository[M]:
             raise self._not_found(key, item, "no longer exists")
         self._assign(instance, self._load(item), item)
         state = self.schema.state(instance)
-        if state is not None:
-            # The instance holds the item as stored now, whatever its pending writes did (ADR 0046).
+        if state is not None and consistent:
+            # The instance holds the item as stored now, whatever its pending writes did (ADR 0046);
+            # an eventually consistent read may predate them.
             state.pending = None
         return instance
 
@@ -1376,6 +1377,8 @@ class Repository[M]:
         schema = self.schema
         hooks = self.client.hooks
         fresh = prepared is not None
+        # The instance's values when the put was called (copies), for settling it later (ADR 0046).
+        snapshot = {name: _copied(schema.adapter.get(instance, name)) for name in schema.fields}
         if prepared is None:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
             if hooks.has("before_save", type(instance)):
@@ -1473,6 +1476,7 @@ class Repository[M]:
             guarded=guarded,
         )
         write.owner = instance
+        write.snapshot = snapshot
         return write
 
     async def _write(self, instance: M, mode: WriteMode, condition: Condition | None) -> M:
@@ -1547,9 +1551,10 @@ class Repository[M]:
             await earlier.finalize(None)  # the earlier attempt created it
             return instance
         adapter = self.schema.adapter
-        kept = {name: adapter.get(instance, name) for name in changed}
+        kept = {name: adapter.get(instance, name) for name in self.schema.fields}
         stored, repository = state.stored, state.repository
-        await earlier.apply(None)  # its version and timestamps, which the rewrite plans on
+        # Its item (version and timestamps, which the rewrite plans on), and the fields changed since.
+        self._become_settled(instance, earlier, stored_item, kept, mode)
         try:
             if mode == "create":
                 # Only over the earlier write's item: a create() never replaced another writer's
@@ -1560,18 +1565,48 @@ class Repository[M]:
                 return await self._write(instance, "save", guarded)
             return await self._write(instance, mode, condition)
         except BaseException:
-            for name, value in kept.items():
-                adapter.set(instance, name, value)
-            state.stored, state.repository = stored, repository
-            rewrites = state.pending or []
-            for rewrite in rewrites:
-                # Settling the rewrite later makes the instance what the earlier write made it
-                # too (created_at), and what the rewrite changed on top.
-                assert rewrite.prepared is not None
-                for name, value in changed.items():
-                    rewrite.prepared[1].setdefault(name, value)
-            state.pending = [*pending, *rewrites][-_PENDING_WRITES:]
+            self._restore_unsettled(instance, state, pending, kept, stored, repository)
             raise
+
+    def _become_settled(
+        self, instance: M, earlier: _WritePlan, item: dict[str, Any], current: dict[str, Any], mode: str
+    ) -> None:
+        """Makes ``instance`` what ``earlier``'s answer would have made it, with what changed since (ADR 0046).
+
+        The item ``earlier`` left, and on top the fields whose value differs from the instance's
+        when ``earlier`` was called (``current``: the instance's values now).
+        """
+        snapshot = earlier.snapshot or {}
+        changed = {
+            name: value for name, value in current.items() if name in snapshot and _differs(value, snapshot[name])
+        }
+        self._assign_written(instance, item, mode)
+        adapter = self.schema.adapter
+        for name, value in changed.items():
+            adapter.set(instance, name, value)
+
+    def _restore_unsettled(
+        self,
+        instance: M,
+        state: ModelState,
+        pending: list[_WritePlan],
+        kept: dict[str, Any],
+        stored: dict[str, Any] | None,
+        repository: Any,
+    ) -> None:
+        """Puts ``instance`` back as it was before a call whose settling write failed or was cut (ADR 0046).
+
+        The earlier writes stay pending, and so do the settling writes cut after they were sent;
+        those were called, as far as settling them later goes, with the instance as it was.
+        """
+        adapter = self.schema.adapter
+        for name, value in kept.items():
+            adapter.set(instance, name, value)
+        state.stored, state.repository = stored, repository
+        rewrites = state.pending or []
+        for rewrite in rewrites:
+            rewrite.snapshot = {name: _copied(value) for name, value in kept.items()}
+        state.pending = [*pending, *rewrites][-_PENDING_WRITES:]
 
     async def _settle_update_by_put(
         self,
@@ -1594,16 +1629,8 @@ class Repository[M]:
         state.pending = None
         adapter = self.schema.adapter
         kept = {name: adapter.get(instance, name) for name in self.schema.fields}
-        snapshot = earlier.snapshot or {}
-        changed = {name: value for name, value in kept.items() if name in snapshot and _differs(value, snapshot[name])}
         stored, repository = state.stored, state.repository
-        self._assign_written(instance, item, "update")
-        for name, value in changed.items():
-            adapter.set(instance, name, value)
-        # What the update left that the instance did not hold: a rewrite settled later sets it too.
-        merged = {
-            name: value for name in self.schema.fields if _differs(value := adapter.get(instance, name), kept[name])
-        }
+        self._become_settled(instance, earlier, item, kept, "update")
         try:
             if mode == "create":
                 written = F(WRITE_ID_ATTRIBUTE) == earlier.write_id
@@ -1612,15 +1639,7 @@ class Repository[M]:
                 return await self._write(instance, "save", guarded)
             return await self._write(instance, mode, condition)
         except BaseException:
-            for name, value in kept.items():
-                adapter.set(instance, name, value)
-            state.stored, state.repository = stored, repository
-            rewrites = state.pending or []
-            for rewrite in rewrites:
-                assert rewrite.prepared is not None
-                for name, value in merged.items():
-                    rewrite.prepared[1].setdefault(name, value)
-            state.pending = [*pending, *rewrites][-_PENDING_WRITES:]
+            self._restore_unsettled(instance, state, pending, kept, stored, repository)
             raise
 
     def _own_pending(self, pending: list[_WritePlan], item: Any) -> _WritePlan | None:
@@ -1725,10 +1744,7 @@ class Repository[M]:
         try:
             return await self.update(instance, *actions, condition=condition, upsert=upsert)
         except BaseException:
-            for name, value in kept.items():
-                adapter.set(instance, name, value)
-            state.stored, state.repository = stored, repository
-            state.pending = [*pending, *(state.pending or ())][-_PENDING_WRITES:]
+            self._restore_unsettled(instance, state, pending, kept, stored, repository)
             raise
 
     @staticmethod
@@ -2692,10 +2708,7 @@ class Repository[M]:
         try:
             return await self.delete(target, condition=condition)
         except BaseException:
-            for name, value in kept.items():
-                adapter.set(target, name, value)
-            state.stored, state.repository = stored, repository
-            state.pending = [*pending, *(state.pending or ())][-_PENDING_WRITES:]
+            self._restore_unsettled(target, state, pending, kept, stored, repository)
             raise
 
     async def _execute_replanning(

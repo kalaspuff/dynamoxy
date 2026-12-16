@@ -85,7 +85,12 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
     it settles them rather than replace what an update did with values that never saw it;
   * an `update()` that finds a pending `create()`/`put()`/`save()` applied applies on that item;
   * a `delete()` that finds a pending write applied is made again on that item.
-  Until the new write answers the instance stays as it was, and a cut leaves both pending. A
+  Generally, settling a pending write makes the instance what that write's answer would have
+  made it, with the fields changed since it was called on top; for a `put()`/`save()` of the
+  values the instance still holds, that is the instance's values, as ADR 0044 had it. A settling
+  write that is cut in turn counts as called with the instance as it was before the call, which
+  it is restored to. Until the new write answers the instance stays as it was, and a cut leaves
+  both pending. A
   write after a cut `delete()` is not settled: the item is gone, and the write fails or succeeds
   as it would had the delete answered.
 
@@ -110,7 +115,7 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
 * A `put()` (or unversioned `save()`) in a transaction of an instance with a pending update
   requires the same as alone, that the item holds none of the update's write ids: a transaction
   settles nothing, so it is canceled (`TransactionCanceledError`) rather than replace what the
-  update did; the instance's next write alone settles the update, and `refresh()`, after which
+  update did; the instance's next write alone settles the update, and a consistent `refresh()`, after which
   the instance holds what its cut writes did, ends its pending writes.
 * Token writes cost twice the write units, and an update by key one strongly consistent read.
 * Retrying an instance's writes in any order no longer fails on its own earlier write; only a
