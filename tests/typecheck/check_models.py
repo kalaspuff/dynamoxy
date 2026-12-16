@@ -13,7 +13,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Annotated, Any, Literal, assert_type
+from typing import Annotated, Any, Literal, assert_type, cast
 
 import pydantic
 
@@ -204,6 +204,24 @@ async def transactions(client: dynamoxy.Client, ada: User, wallet: Wallet) -> No
         assert_type(batch, dynamoxy.BatchWriter)
         await batch.put(ada)
         await batch.delete(wallet)
+        await batch.delete("u1", model=User)
+        await batch.delete(User.key("u1"), model=User)
+        await batch.put(42)  # type: ignore[arg-type]
+        await batch.put({"user_id": "u1"})  # type: ignore[arg-type]
+        await batch.delete("u1")  # type: ignore[call-overload]
+        await batch.delete("u1", model=dict)  # type: ignore[arg-type]
+
+    async with client.transaction() as tx:
+        tx.put(ada).save(wallet).delete(ada).delete("u1", model=User)
+        tx.create("u1")  # type: ignore[arg-type]
+        tx.delete("u1")  # type: ignore[call-overload]
+
+    try:
+        await client.model(User).batch_put([ada])
+    except dynamoxy.UnprocessedItemsError as error:
+        for kind, item in error.unprocessed:
+            assert_type(kind, Literal["put", "delete", "get"])
+            assert_type(item, dict[str, Any])
 
     user, other = await client.transact_get(Get(User, "u1"), Get(Wallet, "w1"))
     assert_type(user, User | None)
@@ -245,7 +263,10 @@ class Session(Model, table="typing-sessions"):
     session_id: Attr[str] = partition_key()
     starts_at: Attr[datetime]
     label: Attr[str] = field(default_factory=lambda values: f"session {values['session_id']}")
-    expires_at: Attr[datetime | None] = dynamoxy.ttl(default_factory=lambda values: values["starts_at"])
+    expires_at: Attr[datetime | None] = dynamoxy.ttl(default_factory=lambda values: cast(datetime, values["starts_at"]))
+    # A factory of the other fields' values gets them as `object`: its result is checked, not `Any`.
+    ends_at: Attr[datetime | None] = dynamoxy.ttl(default_factory=lambda values: values["starts_at"])  # type: ignore[misc, arg-type]
+    rank: Attr[int] = field(default_factory=lambda values: values["session_id"])  # type: ignore[misc, arg-type]
 
 
 def value_defaults() -> None:

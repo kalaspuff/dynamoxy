@@ -533,6 +533,10 @@ def test_star_imports_work_with_and_without_pydantic(installed: bool) -> None:
         import dynamoxy
         assert ("PydanticModel" in dir()) is {installed}
         assert ("PydanticModel" in dynamoxy.__all__) is {installed}
+        assert ("PydanticModel" in dir(dynamoxy)) is {installed}
+        assert set(dynamoxy.__all__) <= set(dir(dynamoxy))
+        assert {{"errors", "streams", "testing", "__version__"}} <= set(dir(dynamoxy))
+        assert not {{"Any", "TYPE_CHECKING", "importlib", "annotations", "_core"}} & set(dir(dynamoxy))
         assert Model is dynamoxy.Model
         if not {installed}:
             try:

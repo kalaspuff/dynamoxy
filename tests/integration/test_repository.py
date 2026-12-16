@@ -9,7 +9,7 @@ import enum
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal, cast
 
 import pydantic
 import pytest
@@ -1460,7 +1460,7 @@ class Pass(Model, table="passes"):
     starts_at: Attr[datetime]
     holder: Attr[str] = field(default="")
     expires_at: Attr[datetime | None] = dynamoxy.ttl(
-        default_factory=lambda values: values["starts_at"] + timedelta(days=60)
+        default_factory=lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)
     )
     label: Attr[str] = field(default_factory=lambda values: f"pass {values['pass_id']}")
     year: Attr[str] = field(default_factory=lambda values: f"{values['starts_at']:%Y}")
@@ -1504,7 +1504,9 @@ class Stay(Model, table="stays"):
     stay_id: Attr[str] = partition_key()
     starts_at: Attr[datetime]
     guest: Attr[str] = field(default="")
-    expires_at: Attr[datetime] = dynamoxy.ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))
+    expires_at: Attr[datetime] = dynamoxy.ttl(
+        default_factory=lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)
+    )
 
 
 class Lease(Model, table="leases"):
@@ -1560,7 +1562,7 @@ class Item(Model, table="items-defaults"):
 class Fraction(Model, table="fractions"):
     fraction_id: Attr[str] = partition_key()
     n: Attr[int] = field(default=0)
-    inverse: Attr[float] = field(default_factory=lambda values: 1 / values["n"])
+    inverse: Attr[float] = field(default_factory=lambda values: 1 / cast(float, values["n"]))
     count: Attr[int] = field(default=0)
 
 
@@ -1598,7 +1600,7 @@ async def test_upserts_compute_defaults_from_values_they_know(client: dynamoxy.C
 class Inverse(Model, table="inverses"):
     inverse_id: Attr[str] = partition_key()
     n: Attr[int] = field(default=1)
-    inverse: Attr[float] = field(default_factory=lambda values: 1 / values["n"])
+    inverse: Attr[float] = field(default_factory=lambda values: 1 / cast(float, values["n"]))
 
 
 async def test_errors_of_default_factories_say_the_write_was_applied(client: dynamoxy.Client) -> None:
