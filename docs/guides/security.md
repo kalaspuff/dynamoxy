@@ -38,7 +38,8 @@ send and expensive to handle), or code that runs in the build of the wheels (the
 - **Cursors are checked.** `after()` refuses, with `InvalidCursorError` before any request, a
   cursor longer than any key needs, one that does not decode, one of another partition, and (model
   reads) one without the key attributes of the query. With `Client(cursor_secret=...)` cursors are
-  sealed: encrypted and authenticated, bound to the query's table, index and partition
+  sealed: encrypted and authenticated, bound to the operation (query or scan) and the query's
+  table, index and partition (and a sort key value its key condition fixes)
   ([reading data](reading-data.md#sealed-cursors)).
 - **No payload logging.** Events, log records, metrics, `dynamoxy.collect()` records and
   OpenTelemetry spans carry operation names, table and index names, counts, durations, error codes

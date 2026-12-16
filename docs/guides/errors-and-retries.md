@@ -95,7 +95,7 @@ to write instead, before any request where dynamoxy can tell:
 
 | Mistake | What it raises |
 | --- | --- |
-| `where()` on an attribute that is not the sort key, `is_in()`, `!=`, `\|`, `~` or several conditions in it, `begins_with()` on a number | `ValidationError`, before the request: `Entry.query().where(): amount is not the sort key of the table (seq), and DynamoDB's key conditions take the sort key only: filter on amount with .filter()` |
+| `where()` on an attribute that is not the sort key, `is_in()`, `!=`, `\|`, `~`, a function other than `begins_with()`, a comparison with another attribute or several conditions in it, `begins_with()` on a number | `ValidationError`, before the request: `Entry.query().where(): amount is not the sort key of the table (seq), and DynamoDB's key conditions take the sort key only: filter on amount with .filter()` |
 | `filter()` of a query on a key attribute of what it reads | `ValidationError`, before the request: `... seq is the sort key of the table: put its condition in .where()` |
 | `between()` with its lower bound above its upper bound (in `where()` or `filter()`) | `ValidationError`, before the request, without the bounds |
 | `users.query(email=...)` without `index=` | `ValueError`: `User: the key needs user_id=...; email= gives the partition key of index 'by_email': query it with index=User.by_email` |
@@ -141,7 +141,7 @@ assert (await register("u3", "cy@example.com", "")).status == 400
 -->
 
 ```python
-dynamoxy.Client(retry=dynamoxy.RetryPolicy(max_attempts=8, base_delay=0.1, max_delay=10))  # batch jobs
+dynamoxy.Client(retry=dynamoxy.RetryPolicy(max_attempts=8, base_delay=0.1, max_delay=10, budget=None))  # batch jobs
 dynamoxy.Client(retry=dynamoxy.RetryPolicy.none(), timeout=0.5)                          # tight latency budgets
 ```
 
@@ -294,7 +294,8 @@ progress finish.
 Model writes settle most of these themselves. Each write that runs alone stores a random id in
 the item (`_wid`, [ADR 0016](../adr/0016-writes-store-a-write-id.md)); when the outcome is
 unknown, the repository looks at the item DynamoDB returned with the failed condition, or reads
-it when an update was not sent again. If the item holds this write's id, the write was applied:
+it with strong consistency when no answer returned it (an update not sent again, or attempts
+that ran out). If the item holds this write's id, the write was applied:
 `create()`, `put()`, `save()`, `update()` and `increment()` succeed, run their hooks once and
 emit `request.outcome_settled`.
 

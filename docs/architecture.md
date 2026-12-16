@@ -94,9 +94,11 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
 5. **Binding**: convert parameters to core types, run the future on the Tokio runtime (in-memory
    clients poll it once on the calling thread first); the result is converted to Python on the
    event loop's thread (see the concurrency model).
-6. **Core, `client.rs`**: validate, send through the backend with a per-attempt timeout; retry
-   retryable errors (throttling, 5xx, transaction conflicts, timeouts) with exponential backoff
-   and full jitter; emit events; record metrics; return the output with `OperationStats`. After
+6. **Core, `client.rs`**: validate, send through the backend with a per-attempt timeout; wait for a
+   `max_connections` slot; retry retryable errors (throttling, 5xx, transaction and replicated
+   write conflicts, concurrent-operation limits, timeouts; a clock skew error once, at once) with
+   exponential backoff and full jitter (longer after throttling), while the client's retry budget
+   and `total_timeout` allow; emit events; record metrics; return the output with `OperationStats`. After
    an attempt that may have been applied (a timeout, a lost connection, a 5xx; not a failure to
    connect, which sent nothing: `Error::Transport { sent: false }`), only writes that
    apply once even when sent twice are sent again, and an answer that attempt may have caused

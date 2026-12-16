@@ -1,6 +1,6 @@
 # 0037: Key template values hold no separator, and stored keys given directly fit their template
 
-Status: Accepted
+Status: Accepted (amends [0030](0030-refused-key-values-raise-validation-error.md))
 
 ## Context
 
