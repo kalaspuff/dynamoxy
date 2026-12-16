@@ -145,6 +145,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- `scan().segments(n)` started all `n` segments at once (up to 1,000,000 Scan requests in flight,
+  also for `count()`). It reads `concurrency=` segments at once now, 16 by default, each to its
+  end before the next one starts: `scan().segments(1000, concurrency=32)`
+  ([reading data](docs/guides/reading-data.md#scans), #302).
 - A value DynamoDB cannot store (a NaN, a number out of range) in an operation of a transaction,
   a batch read or a PartiQL statement raised `TypeError` ("failed to extract field
   TransactWriteArg.item"), with the `ValidationError` only as its cause, where the same value in a

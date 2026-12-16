@@ -606,7 +606,7 @@ migrations). Results, cursors and errors are the same; a read that stops early m
 async for user in users.scan().filter(User.visits > 100):  # reads the whole table
     ...
 busy = await User.scan(client).filter(User.visits > 100).all()  # the same from the model
-everyone = await users.scan().segments(4).all()  # parallel scan
+everyone = await users.scan().segments(4).all()  # parallel scan, 16 segments at once (concurrency=)
 part = users.scan().segment(0, 8)  # one segment of a scan spread over workers
 ```
 
