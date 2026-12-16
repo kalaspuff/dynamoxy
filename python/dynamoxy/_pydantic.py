@@ -227,8 +227,10 @@ def _location(annotation: Any, loc: tuple[int | str, ...]) -> str:
     ``("scores", "ada@example.com")`` of a ``dict[str, int]`` field reads ``scores.<key>``: map
     keys are often data (user ids, email addresses), which dynamoxy's messages leave out as they
     leave out values. The parts are followed through the annotations from ``annotation`` (a model
-    or a field's type): field names and aliases of models and indexes of sequences are shown, and
-    anything else pydantic adds (map keys, the members of unions it tried) is ``<key>``.
+    or a field's type): field names and aliases of models, indexes of sequences and tuples, and
+    the tags pydantic gives the members of unions it tried (a model's name, a discriminator's
+    value, a type) are shown; map keys, and anything after a part the annotations do not explain,
+    are ``<key>``.
     """
     text = ""
     for part in loc:
@@ -236,7 +238,15 @@ def _location(annotation: Any, loc: tuple[int | str, ...]) -> str:
         if isinstance(part, int):
             text += f"[{part}]"
             arguments = typing.get_args(annotation)
-            annotation = arguments[0] if len(arguments) == 1 or Ellipsis in arguments else None
+            if typing.get_origin(annotation) is tuple and Ellipsis not in arguments:
+                annotation = arguments[part] if part < len(arguments) else None
+            else:
+                annotation = arguments[0] if len(arguments) == 1 or Ellipsis in arguments else None
+            continue
+        if _is_union(annotation):
+            # The member pydantic tried: a tag of the schema (a class name, a discriminator's value).
+            text += f".{part}" if text else part
+            annotation = _union_member(annotation, part)
             continue
         if isinstance(annotation, type) and issubclass(annotation, BaseModel):
             fields = annotation.model_fields
@@ -252,6 +262,26 @@ def _location(annotation: Any, loc: tuple[int | str, ...]) -> str:
             arguments[1] if isinstance(origin, type) and issubclass(origin, Mapping) and len(arguments) == 2 else None
         )
     return text
+
+
+def _is_union(annotation: Any) -> bool:
+    origin = typing.get_origin(annotation)
+    return origin is typing.Union or origin is types.UnionType
+
+
+def _union_member(annotation: Any, tag: str) -> Any:
+    """The member of a union that pydantic's ``tag`` names: by class name, or by a discriminator's value."""
+    members = [_unwrapped(member) for member in typing.get_args(annotation)]
+    for member in members:
+        if getattr(member, "__name__", None) == tag:
+            return member
+    for member in members:
+        if isinstance(member, type) and issubclass(member, BaseModel):
+            for info in member.model_fields.values():
+                literal = _unwrapped(info.annotation)
+                if typing.get_origin(literal) is typing.Literal and tag in typing.get_args(literal):
+                    return member
+    return None
 
 
 def _names(info: FieldInfo) -> set[str]:

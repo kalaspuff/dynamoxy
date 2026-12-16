@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import math
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 import pydantic
 import pytest
 
 import dynamoxy
 from dynamoxy import Attr, F, Model, field, partition_key
+from dynamoxy._pydantic import _without_inputs
 from tests.models import Event, User
 
 # A key and a unique value that look like personal data.
@@ -207,6 +208,7 @@ class Person(Model, table="people-303"):
     person_id: Attr[str] = partition_key()
     address: Attr[Address | None] = field(default=None)
     notes: Attr[dict[str, Address]] = field(default_factory=dict)
+    addresses: Attr[list[Address]] = field(default_factory=list)
 
 
 def test_paths_show_the_fields_of_documents_and_hide_the_keys_of_maps() -> None:
@@ -215,6 +217,9 @@ def test_paths_show_the_fields_of_documents_and_hide_the_keys_of_maps() -> None:
     assert Person.notes[PERSON]["city"].shown() == "notes.<key>.<key>", "nothing after a map key is shown"
     assert F("address")["city"].shown() == "address.<key>", "a path without a codec knows no fields"
     assert F("items")[2].shown() == "items[2]"
+    assert Person.addresses[0]["city"].shown() == "addresses[0].city", "documents in lists keep their fields"
+    assert Person.address[PERSON].shown() == "address.<key>", "a key the document does not declare is data"
+    assert Person.address[PERSON]["x"].shown() == "address.<key>.<key>"
     with pytest.raises(ValueError, match=r"overlapping paths: address and address\.city;"):
         dynamoxy.expressions.ExpressionBuilder().update([Person.address.set(None), Person.address["city"].set("Oslo")])
 
@@ -254,3 +259,34 @@ async def test_pydantic_messages_name_fields_read_under_a_validation_alias(clien
     with pytest.raises(dynamoxy.ItemDecodeError, match=r"label\.<key>: Input should be greater") as caught:
         await labelled.get("l1")
     assert_private(caught.value, PERSON)
+
+
+class Cat(pydantic.BaseModel):
+    kind: Literal["cat"] = "cat"
+    lives: Annotated[int, pydantic.Field(gt=0)] = 9
+
+
+class Dog(pydantic.BaseModel):
+    kind: Literal["dog"] = "dog"
+    good: bool
+
+
+class Pets(dynamoxy.PydanticModel, table="pets-303"):
+    pet_id: Annotated[str, dynamoxy.PartitionKey()]
+    pet: Cat | Dog | None = None
+    tagged: Annotated[Cat | Dog, pydantic.Field(discriminator="kind")] | None = None
+    pair: tuple[Cat, int] | None = None
+    by_owner: dict[str, Cat] = pydantic.Field(default_factory=dict)
+
+
+def test_pydantic_locations_follow_unions_and_tuples() -> None:
+    # Union tags (a class name, a discriminator's value) and tuple positions are schema, not data.
+    for data, expected in (
+        ({"pet": {"lives": -1}}, "pet.Cat.lives: Input should be greater than 0; pet.Dog.good: Field required"),
+        ({"tagged": {"kind": "cat", "lives": -1}}, "tagged.cat.lives: Input should be greater than 0"),
+        ({"pair": [{"lives": -1}, 1]}, "pair[0].lives: Input should be greater than 0"),
+        ({"by_owner": {PERSON: {"lives": -1}}}, "by_owner.<key>.lives: Input should be greater than 0"),
+    ):
+        with pytest.raises(pydantic.ValidationError) as caught:
+            Pets.model_validate({"pet_id": "p", **data})
+        assert str(_without_inputs(caught.value, Pets)) == f"Pets: {expected}"

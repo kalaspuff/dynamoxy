@@ -67,6 +67,21 @@ def _members_are_fields(encoder: ValueEncoder) -> bool:
     return bool(check()) if callable(check) else False
 
 
+def _named_after(path: Path[Any], key: str | int, encoder: ValueEncoder | None) -> int:
+    """``Path._named`` of ``path`` one step further, to ``key`` (whose codec is ``encoder``).
+
+    A list index is shown, and so is a field of a document that its codec declares; a map's key,
+    or a member the codec does not know, is not, and neither is anything after it.
+    """
+    named = path._named
+    if named != len(path._elements):
+        return named  # something before is hidden already
+    if isinstance(key, int):
+        return named + 1
+    parent = path._encoder
+    return named + 1 if parent is not None and encoder is not None and _members_are_fields(parent) else named
+
+
 class ExpressionBuilder:
     """Allocates placeholders and compiles the expressions of one request.
 
@@ -311,8 +326,9 @@ class Path[T](Operand):
                 raise ValueError(f"list indexes must be non-negative integers, got {element!r}")
         self._elements: tuple[str | int, ...] = tuple(elements)
         self._encoder = encoder
-        # How many leading steps are names of the schema (the attribute, the fields of documents),
-        # which messages show; the members after them may be keys of maps (see shown()).
+        # How many leading steps are names of the schema (the attribute, the fields of documents,
+        # list indexes between them), which messages show; the members after them may be keys of
+        # maps (see shown()).
         self._named = named
 
     @property
@@ -338,16 +354,7 @@ class Path[T](Operand):
         encoder = None
         if self._encoder is not None:
             encoder = self._encoder.element() if isinstance(key, int) else self._encoder.member(key)
-        return Path(*self._elements, key, encoder=encoder, named=self._named_after(key))
-
-    def _named_after(self, key: str | int) -> int:
-        """``_named`` of the path one step further: a document's field is a name, a map's key is not."""
-        named = self._named == len(self._elements) and isinstance(key, str)
-        return (
-            self._named + 1
-            if named and self._encoder is not None and _members_are_fields(self._encoder)
-            else self._named
-        )
+        return Path(*self._elements, key, encoder=encoder, named=_named_after(self, key, encoder))
 
     @override
     def compile(self, builder: ExpressionBuilder) -> str:

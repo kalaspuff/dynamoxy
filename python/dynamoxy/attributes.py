@@ -145,7 +145,7 @@ class FieldPath[T](Path[T]):
     def __getitem__(self, key: str | int) -> Path[Any]:
         codec = self.spec.codec
         encoder = codec.element() if isinstance(key, int) else codec.member(key)
-        named = isinstance(key, str) and codec.members_are_fields()
+        named = isinstance(key, int) or (encoder is not None and codec.members_are_fields())
         return Path(*self._elements, key, encoder=encoder, named=2 if named else 1)
 
     def contains(self, value: Any) -> Any:
