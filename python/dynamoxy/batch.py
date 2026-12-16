@@ -31,7 +31,7 @@ import itertools
 from typing import TYPE_CHECKING, Any, Self
 
 from dynamoxy._utils import request_identity, stored_identity
-from dynamoxy.errors import unprocessed_items_error
+from dynamoxy.errors import check_item_size, unprocessed_items_error
 from dynamoxy.schema import bound_repository
 
 if TYPE_CHECKING:
@@ -102,10 +102,21 @@ class BatchWriter:
         return request_identity(dict(key))
 
     async def put(self, item: Any) -> None:
-        """Queues a model instance (validated now; hooks run at flush)."""
+        """Queues a model instance (validated now; hooks run at flush).
+
+        Raises:
+            ItemTooLargeError: The item is over DynamoDB's 400 KB limit (models without a
+                ``before_save`` hook; for others the flush that runs the hook raises it, naming the
+                model, and keeps the other writes queued).
+        """
         repository = self._repository(type(item), item)
         repository._refuse_partial(item, "put()")
-        repository.schema.validate(item)
+        if self.client.hooks.has("before_save", type(item)):
+            # The hook runs at flush and may change the item (move a large value out): the flush
+            # checks its size then, and leaves the other writes queued.
+            repository.schema.validate(item)
+        else:
+            repository._prepare(item, "batch")  # validates it, and refuses an item over the size limit
         await self._queue(repository.table_name, "put", {}, self._identity(repository._write_key(item)), item)
 
     async def delete(self, target: Any, *, model: type[Any] | None = None) -> None:
@@ -119,6 +130,7 @@ class BatchWriter:
     async def put_item(self, table: str, item: Mapping[str, Any], *, key: Mapping[str, Any] | None = None) -> None:
         """Queues a raw item for a table (logical name). Give its ``key`` to de-duplicate."""
         physical = self.client.table_name(table)
+        check_item_size(item, f"an item of {table}")
         identity = self._identity(key) if key is not None else f"#{next(self._anonymous)}"
         await self._queue(physical, "put", dict(item), identity)
 

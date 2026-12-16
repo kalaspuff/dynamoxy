@@ -78,6 +78,7 @@ from dynamoxy.errors import (
     VersionConflictError,
     WriteOutcomeUnknownError,
     cancellation_reasons,
+    check_item_size,
     item_too_large,
     unprocessed_items_error,
     validation_error,
@@ -1111,6 +1112,7 @@ class Repository[M]:
         if (standalone or write_seed is not None) and schema.write_ids:
             # Replaces the id of the write that stored the loaded item.
             item[WRITE_ID_ATTRIBUTE] = new_write_id(write_seed)
+        check_item_size(item, f"a {self.model_class.__name__} item")
         return item, changes, expected
 
     def _check_default(self, spec: FieldSpec, action: UpdateAction) -> None:

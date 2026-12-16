@@ -818,18 +818,32 @@ async def test_items_over_the_size_limit_raise_item_too_large_error(client: dyna
     await client.create_tables(Blob)
     blobs = client.model(Blob)
     big = "x" * 500_000
-    with pytest.raises(dynamoxy.ItemTooLargeError, match="Item size has exceeded the maximum allowed size") as caught:
-        await blobs.put(Blob(blob_id="b1", data=big))
-    assert isinstance(caught.value, dynamoxy.ValidationError), "a ValidationError, as before"
-    assert (caught.value.code, caught.value.operation) == ("ValidationException", "PutItem")
+    # Whole items over the limit are refused before any request, naming the model and sizes.
+    with dynamoxy.collect() as collected:
+        with pytest.raises(dynamoxy.ItemTooLargeError, match=r"^a Blob item is too large: 500,\d{3} bytes") as caught:
+            await blobs.put(Blob(blob_id="b1", data=big))
+        assert isinstance(caught.value, dynamoxy.ValidationError), "a ValidationError, as before"
+        with pytest.raises(dynamoxy.ItemTooLargeError, match="is too large"):
+            await client.transaction().put(Blob(blob_id="b3", data=big)).commit()
+        with pytest.raises(dynamoxy.ItemTooLargeError, match="is too large"):  # not a whole chunk unprocessed
+            await blobs.batch_put([Blob(blob_id="b4", data="small"), Blob(blob_id="b5", data=big)])
+        async with client.batch_writer() as batch:
+            await batch.put(Blob(blob_id="b6", data="small"))
+            with pytest.raises(dynamoxy.ItemTooLargeError, match="is too large"):
+                await batch.put(Blob(blob_id="b7", data=big))  # refused when queued: the caller knows which
+            with pytest.raises(dynamoxy.ItemTooLargeError, match="is too large"):
+                await batch.put_item("blobs", {"blob_id": "b8", "part": "0", "data": big})
+        with pytest.raises(dynamoxy.ItemTooLargeError, match=r"^puts\[1\] is too large"):
+            await blobs.table.batch_write(
+                puts=[{"blob_id": "b9", "part": "0"}, {"blob_id": "b10", "part": "0", "data": big}]
+            )
+    assert collected.by_operation().keys() <= {"BatchWriteItem"}, "nothing over the limit was sent"
+    assert await blobs.get("b4", "0") is None, "batch_put() refused before any request"
+    assert await blobs.get("b6", "0") is not None, "the batch writer kept the other writes"
     await blobs.put(Blob(blob_id="b2", data="small"))
+    # The size of an updated item depends on the stored one: DynamoDB says.
     with pytest.raises(dynamoxy.ItemTooLargeError, match="Item size to update has exceeded"):
         await blobs.update(Blob.key("b2", "0"), Blob.data.set(big))
-    with pytest.raises(dynamoxy.ItemTooLargeError):
-        await client.transaction().put(Blob(blob_id="b3", data=big)).commit()
-    with pytest.raises(dynamoxy.UnprocessedItemsError) as unprocessed:
-        await blobs.batch_put([Blob(blob_id="b4", data=big)])
-    assert isinstance(unprocessed.value.error, dynamoxy.ItemTooLargeError)
     if backend == "emulator":
         return  # MiniStack does not count local index entries (docs/parity, "Size limits")
     # 210 KB, and as much in the local index: DynamoDB cancels the transaction for that operation.
@@ -2126,6 +2140,55 @@ async def test_parallel_scans_read_a_bounded_number_of_segments_at_once(events: 
     for wrong in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="concurrency must be a positive int"):
             events.scan().segments(4, concurrency=wrong)  # type: ignore[arg-type]
+
+
+class OffloadedBlob(Model, table="offloaded-blobs"):
+    """A before_save hook that moves a large value out, as ItemTooLargeError advises."""
+
+    blob_id: Attr[str] = partition_key()
+    data: Attr[str] = field(default="")
+
+    @dynamoxy.before_save
+    def _offload(self) -> None:
+        if len(self.data) > 1_000:
+            self.data = f"s3://blobs/{self.blob_id}"
+
+
+async def test_the_batch_writer_checks_sizes_after_before_save_hooks(client: dynamoxy.Client) -> None:
+    await client.create_tables(OffloadedBlob)
+    async with client.batch_writer() as batch:
+        await batch.put(OffloadedBlob(blob_id="b1", data="x" * 500_000))
+    stored = await client.model(OffloadedBlob).get("b1")
+    assert stored is not None
+    assert stored.data == "s3://blobs/b1"
+
+
+class HookedBlob(Model, table="hooked-blobs"):
+    """A before_save hook that leaves the item as it is."""
+
+    blob_id: Attr[str] = partition_key()
+    data: Attr[str] = field(default="")
+
+    @dynamoxy.before_save
+    def _noop(self) -> None:
+        pass
+
+
+async def test_the_batch_writer_refuses_a_hooked_item_over_the_limit_at_the_flush(client: dynamoxy.Client) -> None:
+    await client.create_tables(HookedBlob)
+    batch = client.batch_writer()
+    await batch.put(HookedBlob(blob_id="small", data="x"))
+    await batch.put(HookedBlob(blob_id="large", data="x" * 500_000))  # the hook runs at the flush
+    with (
+        dynamoxy.collect() as collected,
+        pytest.raises(dynamoxy.ItemTooLargeError, match=r"^a HookedBlob item is too large"),
+    ):
+        await batch.flush()
+    assert collected.calls == 0, "nothing was sent"
+    assert len(batch) == 1, "the other write stays queued, the oversized one is dropped"
+    await batch.flush()
+    assert await client.model(HookedBlob).get("small") is not None
+    assert await client.model(HookedBlob).get("large") is None
 
 
 class Expiring(Model, table="expiring-357"):

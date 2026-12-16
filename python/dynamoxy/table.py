@@ -20,6 +20,7 @@ from dynamoxy.errors import (
     ResourceNotFoundError,
     ValidationError,
     _copy_service_fields,
+    check_item_size,
     unprocessed_items_error,
     validation_error,
 )
@@ -510,10 +511,14 @@ class Table:
         """Writes any number of items and deletes (managed ``BatchWriteItem``; not atomic).
 
         Raises:
+            ItemTooLargeError: A put is over DynamoDB's 400 KB item limit (named by its position,
+                ``puts[i]``): nothing is sent.
             UnprocessedItemsError: Some writes were not made: still unprocessed after every retry
                 round, or their request failed (``.error``).
         """
         requests = [(self.physical_name, "put", dict(item)) for item in puts]
+        for position, (_, _, item) in enumerate(requests):  # one such item would fail its whole chunk
+            check_item_size(item, f"puts[{position}]")
         requests += [(self.physical_name, "delete", dict(key)) for key in deletes]
         if not requests:
             return
