@@ -48,7 +48,9 @@ with no `WriteOutcomeUnknownError`, no settlement by write id ([ADR
     stored item (its version and timestamps), and the write's `after_save` hooks run.
   * Otherwise (a `put()`/`save()`, or a `create()` of values changed since) the instance's
     current values are written again, as by `save()`, on the version the earlier write stored
-    (absolute values: writing them twice is idempotent). Its `after_save` hooks run once, for
+    (absolute values: writing them twice is idempotent); a `create()`'s rewrite also requires
+    that the item still holds the earlier write's id, since a `create()` never replaces another
+    writer's item. Its `after_save` hooks run once, for
     that rewrite: one call, one hook. Until the rewrite answers, the instance stays exactly as
     it was before the call (fields, version, timestamps): a rewrite cut again (cancelled before
     or after it was sent) or refused leaves it so, with the earlier write and the rewrite

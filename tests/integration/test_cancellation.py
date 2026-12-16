@@ -400,3 +400,41 @@ async def test_a_settled_create_of_values_changed_since_writes_them(client: dyna
     stored = await players.get("p1", consistent=True)
     assert stored is not None
     assert (stored.name, stored.version) == ("Bo", player.version)
+
+
+class Note(Model, table="cancellation-notes"):
+    """No version and no unique attributes: a save() writes without a condition."""
+
+    note_id: Attr[str] = partition_key()
+    text: Attr[str] = field(default="")
+
+
+async def test_a_settled_create_of_changed_values_keeps_another_writers_item(client: dynamoxy.Client) -> None:
+    # The rewrite of a settled create() is made only over the earlier write's item: another
+    # writer's change since is not overwritten, also without a version.
+    await client.create_tables(Note)
+    notes = client.model(Note)
+    note = Note(note_id="n1", text="a")
+    remove = client.use(cancel_at("PutItem", after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await notes.create(note)
+    remove()
+    note.text = "b"
+    puts = 0
+
+    async def another_writer_first(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal puts
+        if request.operation == "PutItem":
+            puts += 1
+            if puts == 2:  # the rewrite: after the create() found its earlier write, before this
+                await notes.table.put({"note_id": "n1", "text": "theirs"})
+        return await call_next(request)
+
+    remove = client.use(another_writer_first)
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await notes.create(note)
+    remove()
+    stored = await notes.get("n1", consistent=True)
+    assert stored is not None
+    assert stored.text == "theirs"
+    assert not note.is_loaded, "the instance is as it was before the create()"
