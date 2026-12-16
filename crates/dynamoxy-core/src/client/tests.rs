@@ -2051,3 +2051,27 @@ async fn a_batch_cancelled_in_its_backoff_gives_back_the_tokens_of_the_resend() 
     assert_eq!(client.retry_budget().unwrap().available(), 100, "no resend was sent: no token is spent");
     backend.clear_faults();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_resend_that_never_gets_a_slot_gives_its_tokens_back() {
+    // One slot: the batch's request is throttled, and two gets of 2 s each take the slot in turn
+    // during the backoff, so the resend waits for it past the timeout of 3 s and is not sent.
+    let client = client_with_table(ClientConfig {
+        max_connections: Some(1),
+        timeout: 3.0,
+        ..retry(RetryConfig { max_attempts: 1, budget: Some(100), ..config().retry })
+    })
+    .await;
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(throttle("BatchWriteItem", 1)).unwrap();
+    backend.inject_fault(latency("GetItem", 2, 2)).unwrap();
+    let (batch, _, _) = tokio::join!(
+        client.batch_write(puts("items", "k", 10), ReturnConsumedCapacity::None),
+        client.get_item(get("a")),
+        client.get_item(get("b"))
+    );
+    // The next round sends it again, and its success gives that resend's tokens back.
+    assert!(batch.result.unwrap().unprocessed.is_empty());
+    assert_eq!((batch.stats.requests, batch.stats.attempts), (3, 2), "one request got no slot");
+    assert_eq!(client.retry_budget().unwrap().available(), 100, "the resend that got no slot kept no token");
+}

@@ -2083,6 +2083,8 @@ impl Client {
         let mut reason = "batch_max_rounds";
         // Tokens the resend of a failed request in this round took from the budget.
         let mut resent = 0;
+        // The tokens of a resend not sent yet, given back if the batch ends (or is dropped) first.
+        let mut unsent: Option<crate::retry::Refund<'_>> = None;
         // Whether a clock skew error the request's call did not retry was sent again.
         let mut skew_resent = false;
         let mut done = 0;
@@ -2095,6 +2097,11 @@ impl Client {
             let input =
                 BatchWriteItemInput { request_items, return_consumed_capacity, return_item_collection_metrics: false };
             let call = self.send_batch_write(&input).await;
+            if call.stats.attempts > 0
+                && let Some(resend) = unsent.take()
+            {
+                resend.keep();
+            }
             add_stats(&mut stats, &call.stats);
             match call.result {
                 Ok(output) => {
@@ -2152,10 +2159,10 @@ impl Client {
                     .field("count", count)
                     .field("round", round)
             });
-            // A batch cancelled in the backoff gives back the tokens of the resend it never sent.
-            let unsent = crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now);
+            // A batch cancelled in the backoff, or whose resend gets no slot, never sends it: it
+            // gives the tokens back.
+            unsent = Some(crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now));
             tokio::time::sleep(delay).await;
-            unsent.keep();
         }
         let count = chunk.len();
         self.emit(EventKind::BatchIncomplete, || {
@@ -2241,11 +2248,18 @@ impl Client {
         let mut reason = "batch_max_rounds";
         // Tokens the resend of a failed request in this round took from the budget.
         let mut resent = 0;
+        // The tokens of a resend not sent yet, given back if the batch ends (or is dropped) first.
+        let mut unsent: Option<crate::retry::Refund<'_>> = None;
         // Whether a clock skew error the request's call did not retry was sent again.
         let mut skew_resent = false;
         loop {
             let input = BatchGetItemInput { request_items: std::mem::take(&mut chunk), return_consumed_capacity };
             let call = self.send_batch_get(&input).await;
+            if call.stats.attempts > 0
+                && let Some(resend) = unsent.take()
+            {
+                resend.keep();
+            }
             add_stats(&mut stats, &call.stats);
             let mut returned = None;
             match call.result {
@@ -2314,10 +2328,10 @@ impl Client {
                     .field("count", count)
                     .field("round", round)
             });
-            // A batch cancelled in the backoff gives back the tokens of the resend it never sent.
-            let unsent = crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now);
+            // A batch cancelled in the backoff, or whose resend gets no slot, never sends it: it
+            // gives the tokens back.
+            unsent = Some(crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now));
             tokio::time::sleep(delay).await;
-            unsent.keep();
             round += 1;
         }
         let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();
