@@ -163,7 +163,6 @@ async fn attempts_time_out_and_timeouts_are_retried() {
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let call = client.put_item(put("a")).await;
     assert!(call.result.is_ok(), "the second attempt succeeds");
@@ -182,7 +181,6 @@ async fn attempts_time_out_and_timeouts_are_retried() {
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let call = strict.put_item(put("a")).await;
     assert!(matches!(call.result, Err(Error::OutcomeUnknown { .. })), "{:?}", call.result);
@@ -266,7 +264,6 @@ async fn a_failed_condition_after_an_attempt_that_may_have_been_applied_is_an_un
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let call = client.put_item(create("a")).await;
     assert!(matches!(call.result, Err(Error::OutcomeUnknown { .. })), "{:?}", call.result);
@@ -454,7 +451,6 @@ async fn calls_in_progress_finish_their_retries_after_close() {
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let call = tokio::spawn({
         let client = client.clone();
@@ -482,7 +478,6 @@ async fn slow_requests_emit_an_event() {
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     assert!(client.put_item(put("a")).await.result.is_ok());
     assert_eq!(kinds(&client), [EventKind::RequestSlow]);
@@ -502,7 +497,6 @@ async fn managed_batches_chunk_and_resend_unprocessed_items() {
             times: Some(2),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let writes: Vec<(String, WriteRequest)> = (0..60)
         .map(|index| ("items".to_owned(), WriteRequest::Put(item([("pk", AttributeValue::s(format!("k{index}")))]))))
@@ -579,7 +573,6 @@ async fn batches_report_items_still_unprocessed_after_the_last_round() {
             times: Some(5),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let writes = vec![("items".to_owned(), WriteRequest::Put(item([("pk", AttributeValue::s("a"))])))];
     let result = client.batch_write(writes, ReturnConsumedCapacity::None).await.result.unwrap();
@@ -696,7 +689,6 @@ async fn concurrent_chunks_in_flight_finish_when_another_fails() {
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let mut writes = puts("items", "a", 25);
     writes.extend(puts("missing", "b", 25));
@@ -717,7 +709,6 @@ async fn concurrent_chunks_in_flight_finish_when_another_fails() {
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let mut request = keys("items", "a", 100);
     request.extend(keys("missing", "b", 100));
@@ -1141,7 +1132,6 @@ async fn a_lost_last_attempt_of_a_table_operation_is_settled_by_describing_the_t
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let call = client.create_table(table_input("others", false)).await;
     assert!(unknown_message(&call).contains("describing the table to find out failed"), "{:?}", call.result);
@@ -1169,7 +1159,6 @@ async fn table_operations_in_progress_settle_after_close() {
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let call = tokio::spawn({
         let client = client.clone();
@@ -1333,7 +1322,6 @@ async fn managed_batches_end_their_rounds_at_total_timeout() {
             times: Some(100),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let started = Instant::now();
     let call = client.batch_write(puts("items", "k", 30), ReturnConsumedCapacity::None).await;
@@ -1389,7 +1377,6 @@ async fn a_call_that_succeeds_after_retries_gives_their_tokens_back() {
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let input =
         GetItemInput { table_name: "items".into(), key: item([("pk", AttributeValue::s("a"))]), ..Default::default() };
@@ -1405,7 +1392,6 @@ async fn a_call_that_succeeds_after_retries_gives_their_tokens_back() {
             times: Some(3),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     assert!(client.get_item(input).await.result.is_err());
     assert_eq!(client.retry_budget().unwrap().available(), 100 - 2 * RETRY_COST);
@@ -1445,7 +1431,6 @@ async fn throttling_backs_off_longer_than_other_errors() {
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let started = Instant::now();
     assert!(client.put_item(put("a")).await.result.is_ok());
@@ -1460,7 +1445,6 @@ async fn throttling_backs_off_longer_than_other_errors() {
             times: Some(7),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let started = Instant::now();
     let result = client.batch_write(puts("items", "u", 3), ReturnConsumedCapacity::None).await.result.unwrap();
@@ -1594,7 +1578,6 @@ async fn a_spent_retry_budget_ends_a_batchs_rounds_of_failed_requests() {
             times: Some(100),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let call = client.batch_write(puts("items", "f", 3), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
@@ -1618,7 +1601,6 @@ async fn a_spent_retry_budget_ends_a_batchs_rounds_of_failed_requests() {
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let call = client.batch_write(puts("items", "r", 3), ReturnConsumedCapacity::None).await;
     assert!(call.result.unwrap().unprocessed.is_empty());
@@ -1636,7 +1618,6 @@ async fn a_spent_retry_budget_ends_a_batchs_rounds_of_failed_requests() {
             times: Some(3),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let result = client.batch_write(puts("items", "u", 3), ReturnConsumedCapacity::None).await.result.unwrap();
     assert!(result.unprocessed.is_empty());
@@ -1693,7 +1674,6 @@ async fn a_slot_granted_past_total_timeout_starts_no_attempt() {
             times: Some(1),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let (first, second, ()) = tokio::join!(client.get_item(get("a")), client.put_item(put("b")), async {
         tokio::task::yield_now().await;
@@ -1768,7 +1748,6 @@ async fn a_clock_skew_error_is_retried_once_at_once() {
             "The request signature we calculated does not match the signature you provided.",
             1,
         ))
-        .unwrap()
         .unwrap();
     let call = client.put_item(put("a")).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::AccessDenied));
@@ -1797,7 +1776,6 @@ async fn too_many_control_plane_operations_are_retried_as_after_throttling() {
             "Subscriber limit exceeded: Only 10 tables can be created, updated, or deleted simultaneously",
             2,
         ))
-        .unwrap()
         .unwrap();
     let started = Instant::now();
     let call = client.update_time_to_live(input.clone()).await;
@@ -1813,7 +1791,6 @@ async fn too_many_control_plane_operations_are_retried_as_after_throttling() {
             "Subscriber limit exceeded: Only 10 tables can be created, updated, or deleted simultaneously",
             3,
         ))
-        .unwrap()
         .unwrap();
     let call = client.update_time_to_live(input).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::LimitExceeded));
@@ -1827,7 +1804,6 @@ async fn too_many_control_plane_operations_are_retried_as_after_throttling() {
             "Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table",
             1,
         ))
-        .unwrap()
         .unwrap();
     let call = client.update_table(UpdateTableInput { table_name: "items".into(), ..Default::default() }).await;
     let error = call.result.unwrap_err();
@@ -1882,7 +1858,6 @@ async fn throttling_reasons_reach_the_error_and_the_events() {
             times: Some(2),
             after: 0,
         })
-        .unwrap()
         .unwrap();
     let call = client.put_item(put("a")).await;
     let error = call.result.unwrap_err();
