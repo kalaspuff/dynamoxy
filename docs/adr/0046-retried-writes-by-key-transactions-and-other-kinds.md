@@ -101,6 +101,16 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   dynamoxy cannot show it from the item. Applications treat it as "done, read the item".
   Whether DynamoDB also keeps the token of a transaction it canceled is not documented; if it
   does, a retry after a canceled attempt raises it too.
+* A token names one write or one transaction, as DynamoDB's `ClientRequestToken` does: a
+  second, different write with it raises `IdempotentParameterMismatchError` and is not applied.
+  The guides tell handlers with several writes to put them in one transaction or derive one
+  token per write; that rule is what lets the error on a retry mean "applied already". Deriving
+  the request token from the key and the item was left out: two writes of one item in a request
+  would still collide, and the token the application passes would not be the one DynamoDB sees.
+* A `put()` (or unversioned `save()`) in a transaction of an instance with a pending update
+  requires the same as alone, that the item holds none of the update's write ids: a transaction
+  settles nothing, so it is canceled (`TransactionCanceledError`) rather than replace what the
+  update did; the instance's next write alone settles the update.
 * Token writes cost twice the write units, and an update by key one strongly consistent read.
 * Retrying an instance's writes in any order no longer fails on its own earlier write; only a
   write that another writer's write followed still raises its conflict.

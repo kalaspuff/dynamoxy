@@ -48,7 +48,8 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    `WriteOutcomeUnknownError` means a write may have been applied: read the item before
    repeating it. A request that may be retried (web handlers, queue consumers) passes its
    idempotency key as `token=` to `update()`, `delete()` and `client.transaction()`, so that the
-   retry is not applied twice, and bounds its calls with `dynamoxy.deadline()`.
+   retry is not applied twice (one token per write or transaction: `f"{key}:debit"`), and bounds
+   its calls with `dynamoxy.deadline()`.
 9. **Untrusted input** (1, docs/guides/security.md): access from the session, never from a key or
    cursor; `Client(cursor_secret=...)` seals a web API's cursors; allowlist attribute names; never
    format request data into `dynamoxy.condition()` or PartiQL text. Never log item contents.

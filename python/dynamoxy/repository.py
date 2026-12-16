@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import functools
 import hashlib
 import itertools
@@ -198,6 +199,14 @@ def _differs(value: Any, other: Any) -> bool:
         return bool(value != other)
     except Exception:  # noqa: BLE001 - an application's type whose comparison fails
         return True
+
+
+def _copied(value: Any) -> Any:
+    """A deep copy of a field's value (the value itself when it cannot be copied)."""
+    try:
+        return copy.deepcopy(value)
+    except Exception:  # noqa: BLE001 - an application's type that refuses to be copied
+        return value
 
 
 def _repeat_guard(write_id: str) -> Condition:
@@ -1394,10 +1403,11 @@ class Repository[M]:
         write_id = item.get(WRITE_ID_ATTRIBUTE) if stores_id else None
         if repeat_guard and write_id is not None:
             parts.append(_repeat_guard(write_id))
-        if standalone and state is not None and state.pending and stores_id:
+        if state is not None and state.pending and stores_id:
             # The condition that fails when an earlier update of the instance (cut after it was
-            # sent) was applied and nothing wrote the item since: the put then settles it, rather
-            # than replace what the update did with values that never saw it (ADR 0046). A version
+            # sent) was applied and nothing wrote the item since: the put then settles it (in a
+            # transaction, which settles nothing, the transaction is canceled), rather than
+            # replace what the update did with values that never saw it (ADR 0046). A version
             # check fails then too; a put() checks none.
             earlier_ids = [w.write_id for w in state.pending if w.mode == "update" and w.write_id is not None]
             if earlier_ids:
@@ -1822,7 +1832,10 @@ class Repository[M]:
                 "values of the others: update it without upsert=, or read the whole item (refresh()) first"
             )
         adapter = schema.adapter
-        snapshot = {name: adapter.get(instance, name) for name in schema.fields} if instance is not None else None
+        # Copies: a list, set or dict the application changes in place after the call is a change.
+        snapshot = (
+            {name: _copied(adapter.get(instance, name)) for name in schema.fields} if instance is not None else None
+        )
         hooks = self.client.hooks
         if not fresh and instance is not None and hooks.has("before_update", type(instance)):
             await hooks.run("before_update", instance, self._context("update"))

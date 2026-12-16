@@ -313,10 +313,15 @@ query or scan, a parallel scan or a prefetching read stops its requests.
 
 A web request whose write timed out (`dynamoxy.deadline()`, a gateway's timeout) or whose client
 went away is often sent again, by the client or a queue: the retry is a new request, which reads
-its instances again, so nothing of the first attempt is pending on them. Give every write that
-must not be applied twice the request's idempotency key (an `Idempotency-Key` header, a message
-id; 1 to 36 characters) as `token=`: `update()` and `delete()` (by key or of an instance) and
-`client.transaction()` take it.
+its instances again, so nothing of the first attempt is pending on them. Give a write that must
+not be applied twice a token made from the request's idempotency key (an `Idempotency-Key`
+header, a message id; 1 to 36 characters) as `token=`: `update()` and `delete()` (by key or of
+an instance) and `client.transaction()` take it. A token names one write (or one transaction),
+like DynamoDB's `ClientRequestToken` it becomes, unique across the account: a second, different
+write with a token already used is refused with `IdempotentParameterMismatchError` and not
+applied. A request that makes several writes puts them in one `client.transaction(token=key)`
+when they belong together, or gives each its own token (`f"{key}:debit"`, `f"{key}:credit"`;
+36 characters at most, so hash a longer key).
 
 <!-- example: setup
 from datetime import datetime
@@ -360,7 +365,8 @@ loaded since), dynamoxy settles it by the write id the token derives
 ([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)): the item holding
 it shows the first attempt applied, and the call returns the item as stored. If another writer
 wrote the item in between, nothing can show it, and the retry raises
-`IdempotentParameterMismatchError`: the token was used, so the write was made; read the item.
+`IdempotentParameterMismatchError`: since the token names this write only, it was made; read
+the item.
 After 10 minutes DynamoDB forgets the token, and the write id settles the retry only while
 nothing else wrote the item: don't retry with a token that old.
 

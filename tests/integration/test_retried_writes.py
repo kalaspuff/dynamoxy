@@ -323,3 +323,30 @@ async def test_a_settling_write_of_another_kind_that_is_cut_leaves_the_instance_
     await player.save()  # settles whichever is stored
     stored = await players.get_or_raise("p1", consistent=True)
     assert (stored.name, stored.score, stored.version) == ("Bo", 3, player.version)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_save_after_a_cut_update_keeps_changes_made_in_place(client: dynamoxy.Client) -> None:
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    await cut(client, "UpdateItem", player.update(Player.score.add(5)))
+    player.history.append("won")  # changed in place, after the update was called
+    player.badges.add("gold")
+    await player.save()
+    stored = await players.get_or_raise("p1", consistent=True)
+    assert (stored.score, stored.history, stored.badges) == (5, ["won"], {"gold"})
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_transaction_put_does_not_replace_a_cut_update(client: dynamoxy.Client) -> None:
+    # A transaction settles nothing: it is canceled rather than replace what the update did.
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    await cut(client, "UpdateItem", player.update(Player.score.add(5)))
+    with pytest.raises(dynamoxy.TransactionCanceledError):
+        async with client.transaction() as tx:
+            tx.put(player)
+    assert (await players.get_or_raise("p1", consistent=True)).score == 5
+    await players.put(player)  # alone, it settles the update
+    assert (await players.get_or_raise("p1", consistent=True)).score == 5
+    assert player.score == 5

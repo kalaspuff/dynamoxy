@@ -367,6 +367,10 @@ class InvariantMachine(RuleBasedStateMachine):
         """The expected outcome; ``settling`` (see :meth:`settling`) when it settles an earlier write."""
         if settling == "nothing":
             return Ok(dict(reference))
+        if settling == "canceled":
+            predicted = operation.predict(reference, versions, self.valid)
+            errors = predicted.errors if isinstance(predicted, Fails) else ()
+            return Fails((dynamoxy.TransactionCanceledError, *errors), "a put replaces a pending update")
         if settling == "write":
             # The instance's own earlier write is stored (ADR 0044): a put()/save(), or a create()
             # of values changed since, writes the instance's values again on the stored version;
@@ -415,7 +419,17 @@ class InvariantMachine(RuleBasedStateMachine):
         since the update was called, :attr:`merged`); ``None``: it finds no pending write of its own.
         """
         self.merged.pop(id(operation), None)
-        if not operation.transaction and getattr(operation.steps[0], "replayed", False):
+        if operation.transaction:
+            # A put or save of an instance whose pending update was applied (its item holds the
+            # update's write id) requires that it does not: the transaction is canceled.
+            for step, held in self.pending_holders(operation):
+                current = items.get(step.key)
+                if step.kind in ("put", "save") and any(
+                    p.kind == "update" and p.item is not None and p.item == current for p in held.pending
+                ):
+                    return "canceled"
+            return None
+        if getattr(operation.steps[0], "replayed", False):
             return "nothing"
         held = self.pending_holder(operation)
         if held is None:

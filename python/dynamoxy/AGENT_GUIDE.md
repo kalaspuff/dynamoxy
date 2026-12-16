@@ -897,7 +897,8 @@ the account): the transaction made again with that token, also from a new reques
 instances again, is applied once. A repeat that is not the same request (automatic `updated_at()`
 timestamps, a version loaded since) is settled by the write ids the token derives; when another
 writer wrote the items in between, it raises `IdempotentParameterMismatchError`, which means
-"applied already" (read the items). After 10 minutes DynamoDB forgets the token: a record
+"applied already" (read the items) as long as the token names only this transaction: another
+transaction or write with a used token raises it too, and is not applied. After 10 minutes DynamoDB forgets the token: a record
 created in the transaction (`tx.create(Transfer(transfer_id=...))`, whose `ItemAlreadyExistsError`
 says "applied already") protects repeats for good.
 
@@ -1241,13 +1242,17 @@ allowlisted attribute names, sealed cursors, least-privilege IAM). Map `Validati
 `dynamoxy.collect()` (section 15) and expose it in logs.
 
 A request the client sends again (a timeout, a dropped connection, a queue's redelivery) must
-not apply its writes twice. Pass the request's idempotency key (an `Idempotency-Key` header, a
-message id; 1 to 36 characters) as `token=` to `update()` and `delete()` (by key or of an
-instance) and to `client.transaction()`, and bound the handler with `dynamoxy.deadline()`
-rather than `asyncio.timeout()`. The retry, within 10 minutes, returns what the first attempt
-wrote instead of applying it again (ADR 0046; a write with a token is a one-operation
-transaction: twice the write units). `IdempotentParameterMismatchError` on a retry means the
-first attempt was applied and another writer wrote the item since: answer from a fresh read.
+not apply its writes twice. Pass a token made from the request's idempotency key (an
+`Idempotency-Key` header, a message id; 1 to 36 characters) as `token=` to `update()` and
+`delete()` (by key or of an instance) and to `client.transaction()`, and bound the handler with
+`dynamoxy.deadline()` rather than `asyncio.timeout()`. The retry, within 10 minutes, returns
+what the first attempt wrote instead of applying it again (ADR 0046; a write with a token is a
+one-operation transaction: twice the write units). A token names exactly one write or
+transaction (it is DynamoDB's `ClientRequestToken`): another write with the same token raises
+`IdempotentParameterMismatchError` and is not applied, so a handler with several writes puts
+them in one `client.transaction(token=key)` or gives each its own token (`f"{key}:debit"`). With
+that rule, `IdempotentParameterMismatchError` on a retry means the first attempt was applied and
+another writer wrote the item since: answer from a fresh read.
 `create()` needs no token (`ItemAlreadyExistsError` on the retry), nor does a `save()`/`put()`
 of the same values.
 
