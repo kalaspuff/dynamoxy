@@ -704,16 +704,22 @@ class AuditedPlayers(dynamoxy.Repository[Player]):
         *actions: dynamoxy.UpdateAction,
         condition: dynamoxy.Condition | None = None,
         upsert: bool = False,
+        token: str | None = None,
     ) -> Player:
         self.log.append("update")
-        return await super().update(target, *actions, condition=condition, upsert=upsert)
+        return await super().update(target, *actions, condition=condition, upsert=upsert, token=token)
 
     @override
     async def delete(
-        self, target: Player | Mapping[str, Any] | Any, /, *, condition: dynamoxy.Condition | None = None
+        self,
+        target: Player | Mapping[str, Any] | Any,
+        /,
+        *,
+        condition: dynamoxy.Condition | None = None,
+        token: str | None = None,
     ) -> Player | None:
         self.log.append("delete")
-        return await super().delete(target, condition=condition)
+        return await super().delete(target, condition=condition, token=token)
 
 
 async def test_instance_methods_use_the_repository_that_read_the_instance(client: dynamoxy.Client) -> None:
