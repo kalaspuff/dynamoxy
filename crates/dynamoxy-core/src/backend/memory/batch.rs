@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::State;
+use super::items::check_key_paths;
 use super::items::{Failure, apply, prepare_delete, prepare_put};
 use super::table::{CapacityMeter, StoredKey, read_units};
 use crate::error::{Error, Result};
@@ -52,12 +53,13 @@ pub fn batch_get_item(
         for (key, position) in positions {
             stored[position] = Some(key);
         }
-        let projection = parse_request(
+        let expressions = parse_request(
             ExpressionInput { projection: request.projection_expression.as_deref(), ..Default::default() },
             &request.expression_attribute_names,
             &Default::default(),
-        )?
-        .projection;
+        )?;
+        check_key_paths(table, &expressions)?;
+        let projection = expressions.projection;
         parsed.push((stored, projection.as_deref().map(Projector::new)));
     }
     let mut output = BatchGetItemOutput::default();

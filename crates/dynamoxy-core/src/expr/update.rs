@@ -222,14 +222,29 @@ fn assign(item: &mut Item, path: &Path, value: AttributeValue) -> Result<()> {
     }
 }
 
-/// Removes the value at `path`; missing values are ignored.
+/// Whether the container that would hold the last element of `path` exists and has its type (a
+/// map for a name, a list for an index). Top-level paths always have one: the item.
+fn has_parent(item: &mut Item, path: &Path) -> bool {
+    if path.is_top_level() {
+        return true;
+    }
+    matches!(
+        (path.0.last(), parent_mut(item, path)),
+        (Some(PathElement::Name(_)), Some(AttributeValue::M(_)))
+            | (Some(PathElement::Index(_)), Some(AttributeValue::L(_)))
+    )
+}
+
+/// Removes the value at `path`; a missing value is ignored, but not a missing parent: DynamoDB
+/// refuses `REMOVE a.b` where `a` does not exist (measured against DynamoDB Local, LocalStack
+/// 2026.3.0, and MiniStack 1.6.2), also on an item that does not exist.
 fn remove(item: &mut Item, path: &Path) -> Result<()> {
     if path.is_top_level() {
         item.remove(path.root());
         return Ok(());
     }
     let last = path.0.last().cloned();
-    let Some(parent) = parent_mut(item, path) else { return Ok(()) };
+    let parent = parent_mut(item, path).ok_or_else(invalid_path)?;
     match (last, parent) {
         (Some(PathElement::Name(name)), AttributeValue::M(map)) => {
             map.remove(&name);
@@ -283,8 +298,12 @@ fn add(item: &mut Item, path: &Path, value: &AttributeValue) -> Result<()> {
     assign(item, path, updated)
 }
 
+/// Removes the elements of `value` from the set at `path`; a missing set is ignored, but not a
+/// missing parent (as for `REMOVE`).
 fn delete(item: &mut Item, path: &Path, value: &AttributeValue) -> Result<()> {
-    let Some(existing) = resolve(item, path).cloned() else { return Ok(()) };
+    let Some(existing) = resolve(item, path).cloned() else {
+        return if has_parent(item, path) { Ok(()) } else { Err(invalid_path()) };
+    };
     let remaining = match (existing, value) {
         (AttributeValue::Ss(mut current), AttributeValue::Ss(removed)) => {
             set_difference(&mut current, removed);

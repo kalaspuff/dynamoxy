@@ -576,6 +576,14 @@ impl<'p, 'a> Parser<'p, 'a> {
                 self.expect(Token::Comma)?;
                 let argument = self.operand()?;
                 match name {
+                    "attribute_type" if matches!(&argument, Operand::Path(other) if *other == path) => {
+                        // The path itself as the type: DynamoDB Local (LocalStack 2026.3.0) names
+                        // the repeated operand before the type.
+                        return Err(self.error(format!(
+                            "The first operand must be distinct from the remaining operands for this operator or function; operator: attribute_type, first operand: {}",
+                            path.error_notation()
+                        )));
+                    }
                     "attribute_type" if matches!(argument, Operand::Path(_)) => {
                         // A path as the type: DynamoDB's message lists every type it knows, its
                         // internal ones too (measured in eu-north-1 on 2026-10-31, docs/parity).

@@ -151,11 +151,35 @@ fn literal(operand: &Operand) -> Option<&AttributeValue> {
     }
 }
 
-/// Rejects conditions DynamoDB rejects before evaluating them: literal operands of the wrong type,
-/// inverted `BETWEEN` bounds and unknown `attribute_type` names.
+/// The first operand of a comparison or function, when it is a path that one of the remaining
+/// operands names again (`a = a`, `a IN (b, a)`, `begins_with(m.x, m.x)`): DynamoDB refuses such
+/// conditions before reading any item. `size(a)` is no path here: `size(a) = a` is taken.
+fn repeated_first_operand<'a>(first: &'a Operand, rest: &[&'a Operand]) -> Option<&'a Path> {
+    let Operand::Path(path) = first else { return None };
+    rest.iter().any(|operand| matches!(operand, Operand::Path(other) if other == path)).then_some(path)
+}
+
+fn not_distinct(kind: ExpressionKind, operator: &str, path: &Path) -> Error {
+    // Measured against DynamoDB Local (LocalStack 2026.3.0) for every operator and function, and
+    // captured against DynamoDB by dynoxide-rs for contains (tests/expression_syntax_errors.rs).
+    invalid(
+        kind,
+        format!(
+            "The first operand must be distinct from the remaining operands for this operator or function; operator: {operator}, first operand: {}",
+            path.error_notation()
+        ),
+    )
+}
+
+/// Rejects conditions DynamoDB rejects before evaluating them: a first operand named again by the
+/// remaining operands, literal operands of the wrong type, inverted `BETWEEN` bounds and unknown
+/// `attribute_type` names.
 pub fn validate_condition(kind: ExpressionKind, condition: &Condition) -> Result<()> {
     match condition {
         Condition::Compare(left, comparator, right) => {
+            if let Some(path) = repeated_first_operand(left, &[right]) {
+                return Err(not_distinct(kind, comparator.as_str(), path));
+            }
             if !matches!(comparator, Comparator::Eq | Comparator::Ne) {
                 for value in [left, right].into_iter().filter_map(literal) {
                     if !value.is_key_scalar() {
@@ -165,7 +189,10 @@ pub fn validate_condition(kind: ExpressionKind, condition: &Condition) -> Result
             }
             Ok(())
         }
-        Condition::Between(_, low, high) => {
+        Condition::Between(value, low, high) => {
+            if let Some(path) = repeated_first_operand(value, &[low, high]) {
+                return Err(not_distinct(kind, "BETWEEN", path));
+            }
             for value in [low, high].into_iter().filter_map(literal) {
                 if !value.is_key_scalar() {
                     return Err(operand_type_error(kind, "BETWEEN", value));
@@ -183,7 +210,15 @@ pub fn validate_condition(kind: ExpressionKind, condition: &Condition) -> Result
             }
             Ok(())
         }
+        Condition::In(value, candidates) => {
+            let candidates: Vec<&Operand> = candidates.iter().collect();
+            match repeated_first_operand(value, &candidates) {
+                Some(path) => Err(not_distinct(kind, "IN", path)),
+                None => Ok(()),
+            }
+        }
         Condition::AttributeType(_, type_operand) => {
+            // A path as the type (itself, too) is refused as the parser reads it.
             if let Some(value) = literal(type_operand) {
                 let Some(name) = value.as_s() else {
                     return Err(operand_type_error(kind, "attribute_type", value));
@@ -199,29 +234,24 @@ pub fn validate_condition(kind: ExpressionKind, condition: &Condition) -> Result
             }
             Ok(())
         }
-        Condition::BeginsWith(_, prefix) => match literal(prefix) {
-            Some(value) if !matches!(value, AttributeValue::S(_) | AttributeValue::B(_)) => {
-                Err(operand_type_error(kind, "begins_with", value))
+        Condition::BeginsWith(path, prefix) => {
+            if matches!(prefix, Operand::Path(other) if other == path) {
+                return Err(not_distinct(kind, "begins_with", path));
             }
-            _ => Ok(()),
-        },
+            match literal(prefix) {
+                Some(value) if !matches!(value, AttributeValue::S(_) | AttributeValue::B(_)) => {
+                    Err(operand_type_error(kind, "begins_with", value))
+                }
+                _ => Ok(()),
+            }
+        }
         Condition::And(left, right) | Condition::Or(left, right) => {
             validate_condition(kind, left)?;
             validate_condition(kind, right)
         }
         Condition::Not(inner) => validate_condition(kind, inner),
-        // Captured against DynamoDB by dynoxide-rs (tests/expression_syntax_errors.rs).
-        Condition::Contains(path, Operand::Path(other)) if other == path => Err(invalid(
-            kind,
-            format!(
-                "The first operand must be distinct from the remaining operands for this operator or function; operator: contains, first operand: [{}]",
-                path.root()
-            ),
-        )),
-        Condition::In(..)
-        | Condition::AttributeExists(_)
-        | Condition::AttributeNotExists(_)
-        | Condition::Contains(..) => Ok(()),
+        Condition::Contains(path, Operand::Path(other)) if other == path => Err(not_distinct(kind, "contains", path)),
+        Condition::AttributeExists(_) | Condition::AttributeNotExists(_) | Condition::Contains(..) => Ok(()),
     }
 }
 
