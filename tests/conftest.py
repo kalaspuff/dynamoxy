@@ -21,6 +21,7 @@ import os
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -91,6 +92,25 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _claim_port() -> tuple[int, Path]:
+    """A free port that no other worker of this machine has claimed (one file per port, created exclusively).
+
+    Workers pick ports by binding port 0 and closing it again, so two of them can pick the same one before
+    either emulator binds it: the claim makes that impossible, and with it a health answer from another
+    worker's emulator. The file stays until the emulator stops.
+    """
+    claims = Path(tempfile.gettempdir()) / "dynamoxy-test-ports"
+    claims.mkdir(exist_ok=True)
+    while True:
+        port = _free_port()
+        claim = claims / str(port)
+        try:
+            claim.touch(exist_ok=False)
+        except FileExistsError:
+            continue
+        return port, claim
+
+
 class EmulatorExitedError(RuntimeError):
     """The emulator process ended before it was healthy (usually: its port was taken)."""
 
@@ -139,7 +159,7 @@ def _stop(process: subprocess.Popen[bytes]) -> None:
 START_ATTEMPTS = 4
 
 
-def _start_emulator(directory: Path) -> tuple[str, subprocess.Popen[bytes]]:
+def _start_emulator(directory: Path) -> tuple[str, subprocess.Popen[bytes], Path]:
     """Starts the emulator on a free port; a port taken between choosing and binding it means a fresh one.
 
     The port is chosen by binding port 0 and closing the socket again, so another worker's emulator
@@ -148,7 +168,7 @@ def _start_emulator(directory: Path) -> tuple[str, subprocess.Popen[bytes]]:
     """
     failure: EmulatorExitedError | None = None
     for attempt in range(START_ATTEMPTS):
-        port = _free_port()
+        port, claim = _claim_port()
         workdir = directory / f"attempt-{attempt}"
         workdir.mkdir()
         command = [part.format(port=port) for part in EMULATOR_COMMAND]
@@ -164,11 +184,13 @@ def _start_emulator(directory: Path) -> tuple[str, subprocess.Popen[bytes]]:
             _wait_healthy(url, process, log)
         except EmulatorExitedError as error:
             failure = error
+            claim.unlink(missing_ok=True)
             continue
         except BaseException:
             _stop(process)
+            claim.unlink(missing_ok=True)
             raise
-        return url, process
+        return url, process, claim
     assert failure is not None
     raise RuntimeError(f"the emulator did not start in {START_ATTEMPTS} attempts; the last one: {failure}")
 
@@ -181,11 +203,12 @@ def emulator_endpoint(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]
         return
     if shutil.which(EMULATOR_COMMAND[0]) is None:
         pytest.skip(f"{EMULATOR_COMMAND[0]} is not installed and DYNAMOXY_TEST_ENDPOINT_URL is not set")
-    url, process = _start_emulator(tmp_path_factory.mktemp("emulator"))
+    url, process, claim = _start_emulator(tmp_path_factory.mktemp("emulator"))
     try:
         yield url
     finally:
         _stop(process)
+        claim.unlink(missing_ok=True)
 
 
 @pytest.fixture(params=["memory", pytest.param("emulator", marks=pytest.mark.e2e)])
