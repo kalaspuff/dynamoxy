@@ -59,10 +59,12 @@ The instance methods (`user.save()`, `user.update(...)`, `user.add(...)`, `user.
 instances" below); `add`/`increment`/`decrement` only build the update action.
 `User.create(client, ...)` constructs the instance and calls `client.model(User).create(...)`
 ([ADR 0017](adr/0017-models-create-items-with-an-explicit-client.md)), and `user.create(client)`
-calls it with an instance built already; `User.get(client, ...)`, `User.query(client, ...)` and
-`User.scan(client)` call `client.model(User).get(...)`, `.query(...)` and `.scan(...)`
+calls it with an instance built already; `User.get(client, ...)`, `User.get_or_raise(...)`,
+`User.exists(...)`, `User.batch_get(...)`, `User.query(client, ...)` and `User.scan(client)` call
+the repository's methods of those names
 ([ADR 0018](adr/0018-models-read-items-with-an-explicit-client.md),
-[ADR 0023](adr/0023-models-scan-and-instances-create-themselves.md)). The client builds one
+[ADR 0023](adr/0023-models-scan-and-instances-create-themselves.md),
+[ADR 0038](adr/0038-model-classmethods-for-every-read-by-key.md)). The client builds one
 plain repository per model, on first use, and returns it afterwards. Called without a client,
 they take the innermost `dynamoxy.use(client)` scope (a `ContextVar` in `client.py`), else the
 process-wide `dynamoxy.set_default_client(client)` (one module-level reference, the only global
