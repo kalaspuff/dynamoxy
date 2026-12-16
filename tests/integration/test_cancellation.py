@@ -526,3 +526,46 @@ async def test_a_settled_create_of_changed_values_keeps_another_writers_item(cli
     assert stored is not None
     assert stored.text == "theirs"
     assert not note.is_loaded, "the instance is as it was before the create()"
+
+
+async def test_a_delete_cancelled_for_another_reason_is_not_settled() -> None:
+    # Only a condition that failed on no item settles a pending delete: a transaction cancelled
+    # for a conflict leaves the item (and its guards) stored.
+    client = testing.memory_client(tables=(User,), retry=dynamoxy.RetryPolicy(max_attempts=1))
+    users = client.model(User)
+    user = await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
+    remove = client.use(cancel_at("TransactWriteItems"))  # cut before it is sent
+    with pytest.raises(asyncio.CancelledError):
+        await users.delete(user)
+    remove()
+    testing.inject_fault(client, operation="TransactWriteItems", error="conflict")
+    with pytest.raises(dynamoxy.TransactionConflictError):
+        await users.delete(user)
+    assert user.is_loaded
+    assert await users.get("u1", consistent=True) is not None
+    await users.delete(user)
+    assert await users.get("u1", consistent=True) is None
+
+
+class Ranked(Model, table="cancellation-ranked"):
+    """No version, and an attribute derived from a counter: another writer's change replans an update."""
+
+    ranked_id: Attr[str] = partition_key()
+    score: Attr[int] = field(default=0)
+    rank: Attr[str] = field(template="S#{score:04d}")
+
+
+async def test_a_replanned_update_that_is_cut_is_the_one_settled(client: dynamoxy.Client) -> None:
+    await client.create_tables(Ranked)
+    ranked = client.model(Ranked)
+    instance = await ranked.create(Ranked(ranked_id="r1"))
+    await ranked.update(Ranked.key("r1"), Ranked.score.add(10))  # another writer: the plan is outdated
+    # The first UpdateItem fails on the score it rendered rank from; the second (planned again) is cut.
+    remove = client.use(cancel_at("UpdateItem", nth=2, after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await ranked.update(instance, Ranked.score.add(1))
+    remove()
+    await ranked.update(instance, Ranked.score.add(1))  # the same update: applied once
+    stored = await ranked.get("r1", consistent=True)
+    assert stored is not None
+    assert (stored.score, stored.rank, instance.score) == (11, "S#0011", 11)

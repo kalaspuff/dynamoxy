@@ -2247,6 +2247,12 @@ class Repository[M]:
         instance_state = self.schema.state(own) if own is not None else None
         pending = list(instance_state.pending or ()) if instance_state is not None else []
         write = await self._plan_update(target, actions, condition, upsert, standalone=True)
+        planned = [write]  # the last is the plan that was sent (a replan stores another write id)
+
+        async def replan() -> _WritePlan:
+            planned.append(await self._plan_update(target, actions, condition, upsert, standalone=True, fresh=True))
+            return planned[-1]
+
         # Another writer changed the unique values since the instance was loaded, created the item
         # since the upsert read it, or changed fields derived attributes are rendered from: the
         # update is planned again from the item as stored now. Not upserts of stale instances,
@@ -2256,7 +2262,7 @@ class Repository[M]:
         try:
             write, attributes = await self._execute_replanning(
                 write,
-                lambda: self._plan_update(target, actions, condition, upsert, standalone=True, fresh=True),
+                replan,
                 refuse=lambda write: upsert and write.stale,
                 settled=lambda item: self._own_update(pending, item) is not None,
             )
@@ -2268,7 +2274,7 @@ class Repository[M]:
             assert item is not None
             return await self._settle_update(own, actions, condition, upsert, instance_state, pending, earlier, item)
         except BaseException as error:
-            self._keep_pending(instance_state, pending, write, error)
+            self._keep_pending(instance_state, pending, planned[-1], error)
             raise
         if instance_state is not None:
             instance_state.pending = None
@@ -2413,8 +2419,9 @@ class Repository[M]:
                 lambda: self._plan_delete(target, condition, fresh=True, standalone=True),
                 settled=lambda item: item is None and earlier is not None,
             )
-        except (ConditionalCheckFailedError, TransactionCanceledError) as error:
-            if getattr(error, "item", None) is not None or earlier is None or instance_state is None:
+        except ConditionalCheckFailedError as error:
+            # A condition that failed on no item (not a transaction cancelled for another reason).
+            if error.item is not None or earlier is None or instance_state is None:
                 raise
             # The instance's earlier delete, cut after it was sent, was applied (ADR 0044): the
             # item is gone, which is what this delete is for.
