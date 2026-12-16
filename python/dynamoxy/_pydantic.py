@@ -326,7 +326,7 @@ class _ModelMetaclass(ModelMetaclass):
     model do, so pydantic copies the fields of the base, as it does for plain models.
     """
 
-    def __new__(mcs, *args: Any, **kwargs: Any) -> type:
+    def __new__(mcs, *args: Any, **kwargs: Any) -> type[Any]:
         token = _BUILDING.set(True)
         try:
             return super().__new__(mcs, *args, **kwargs)

@@ -89,7 +89,7 @@ async def transact_get(client: Client, gets: Sequence[Get[Any]]) -> tuple[Any, .
         return ()
     if len(gets) > MAX_OPERATIONS:
         raise ValueError(f"a transaction reads at most {MAX_OPERATIONS} items, got {len(gets)}")
-    repositories: dict[type, Repository[Any]] = {}
+    repositories: dict[type[Any], Repository[Any]] = {}
     for get in gets:
         if get.model not in repositories:
             repositories[get.model] = client.model(get.model)
@@ -120,12 +120,12 @@ class Transaction:
         self._request_token = self.token or str(uuid.uuid4())
         self._steps: list[_Step] = []
         self._committed = False
-        self._repositories: dict[type, Repository[Any]] = {}
+        self._repositories: dict[type[Any], Repository[Any]] = {}
 
     def __len__(self) -> int:
         return len(self._steps)
 
-    def _repository(self, model: type, target: Any = None) -> Repository[Any]:
+    def _repository(self, model: type[Any], target: Any = None) -> Repository[Any]:
         """The repository that plans a write: the one ``target`` is bound to, if it uses this client."""
         bound = bound_repository(target, model, self.client)
         if bound is not None:
@@ -161,7 +161,7 @@ class Transaction:
 
     # ---- model operations -------------------------------------------------------------------
 
-    def create(self, item: Any, *, condition: Condition | bool | None = None) -> Self:
+    def create(self, item: Any, *, condition: Condition | None = None) -> Self:
         """Creates an item (fails the transaction if the key exists)."""
         repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
@@ -169,7 +169,7 @@ class Transaction:
             lambda: repository._plan_put(item, "create", condition, version_seed=seed, write_seed=write_seed),
         )
 
-    def put(self, item: Any, *, condition: Condition | bool | None = None) -> Self:
+    def put(self, item: Any, *, condition: Condition | None = None) -> Self:
         """Writes an item, replacing any item with the same key."""
         repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
@@ -177,7 +177,7 @@ class Transaction:
             lambda: repository._plan_put(item, "put", condition, version_seed=seed, write_seed=write_seed),
         )
 
-    def save(self, item: Any, *, condition: Condition | bool | None = None) -> Self:
+    def save(self, item: Any, *, condition: Condition | None = None) -> Self:
         """Writes an item with optimistic locking (versioned models)."""
         repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
@@ -189,8 +189,8 @@ class Transaction:
         self,
         target: Any,
         *actions: UpdateAction,
-        condition: Condition | bool | None = None,
-        model: type | None = None,
+        condition: Condition | None = None,
+        model: type[Any] | None = None,
         upsert: bool = False,
     ) -> Self:
         """Updates an item: an instance, or a stored key.
@@ -210,7 +210,7 @@ class Transaction:
             ),
         )
 
-    def delete(self, target: Any, *, condition: Condition | bool | None = None, model: type | None = None) -> Self:
+    def delete(self, target: Any, *, condition: Condition | None = None, model: type[Any] | None = None) -> Self:
         """Deletes an item (an instance, or a stored key with ``model=``).
 
         As in DynamoDB, ``condition`` also applies when nothing is stored: a condition that does
@@ -220,7 +220,7 @@ class Transaction:
         repository = self._repository(resolved, target)
         return self._add(f"delete {resolved.__name__}", lambda: repository._plan_delete(target, condition))
 
-    def check(self, model: type, key: Mapping[str, Any] | Any, condition: Condition | bool) -> Self:
+    def check(self, model: type[Any], key: Mapping[str, Any] | Any, condition: Condition) -> Self:
         """Requires ``condition`` to hold for an item without writing it (``ConditionCheck``).
 
         Example::
@@ -249,21 +249,21 @@ class Transaction:
 
     # ---- dict-level operations ----------------------------------------------------------------
 
-    def put_item(self, table: str, item: Mapping[str, Any], *, condition: Condition | bool | None = None) -> Self:
+    def put_item(self, table: str, item: Mapping[str, Any], *, condition: Condition | None = None) -> Self:
         """Writes a raw item to a table (logical name)."""
         return self._add(f"put {table}", self._raw("put", table, {"item": dict(item)}, condition))
 
     def update_item(
-        self, table: str, key: Mapping[str, Any], *actions: UpdateAction, condition: Condition | bool | None = None
+        self, table: str, key: Mapping[str, Any], *actions: UpdateAction, condition: Condition | None = None
     ) -> Self:
         """Updates a raw item."""
         return self._add(f"update {table}", self._raw("update", table, {"key": dict(key)}, condition, actions))
 
-    def delete_item(self, table: str, key: Mapping[str, Any], *, condition: Condition | bool | None = None) -> Self:
+    def delete_item(self, table: str, key: Mapping[str, Any], *, condition: Condition | None = None) -> Self:
         """Deletes a raw item."""
         return self._add(f"delete {table}", self._raw("delete", table, {"key": dict(key)}, condition))
 
-    def check_item(self, table: str, key: Mapping[str, Any], condition: Condition | bool) -> Self:
+    def check_item(self, table: str, key: Mapping[str, Any], condition: Condition) -> Self:
         """Requires ``condition`` to hold for a raw item."""
         return self._add(f"check {table}", self._raw("condition_check", table, {"key": dict(key)}, condition))
 
@@ -272,7 +272,7 @@ class Transaction:
         kind: str,
         table: str,
         fields: dict[str, Any],
-        condition: Condition | bool | None,
+        condition: Condition | None,
         actions: Sequence[UpdateAction] = (),
     ) -> Callable[[], Awaitable[list[dict[str, Any]]]]:
         async def plan() -> list[dict[str, Any]]:
@@ -514,7 +514,7 @@ class Transaction:
             await self.commit()
 
 
-def _model_of(target: Any, actions: Sequence[UpdateAction]) -> type:
+def _model_of(target: Any, actions: Sequence[UpdateAction]) -> type[Any]:
     from dynamoxy.attributes import FieldPath
 
     if hasattr(type(target), "__dynamoxy_build_schema__") and not isinstance(target, type):

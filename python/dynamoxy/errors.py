@@ -172,7 +172,7 @@ class MissingTable:
 
     physical: str
     logical: str | None = None
-    model: type | None = None
+    model: type[Any] | None = None
 
 
 def name_missing_table(
@@ -237,7 +237,7 @@ class ItemDecodeError(ValidationError):
         key: The primary key of the item, when known.
     """
 
-    def __init__(self, message: str, *, model: type | None = None, key: dict[str, Any] | None = None) -> None:
+    def __init__(self, message: str, *, model: type[Any] | None = None, key: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.model = model
         self.key = key
@@ -274,7 +274,7 @@ class StreamRecordError(ItemDecodeError):
         self,
         message: str,
         *,
-        model: type | None = None,
+        model: type[Any] | None = None,
         key: dict[str, Any] | None = None,
         sequence_number: str | None = None,
         event_id: str | None = None,
@@ -292,7 +292,7 @@ class ItemNotFoundError(DynamoxyError):
         key: The key that was looked up.
     """
 
-    def __init__(self, message: str, *, model: type | None = None, key: dict[str, Any] | None = None) -> None:
+    def __init__(self, message: str, *, model: type[Any] | None = None, key: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.model = model
         self.key = key
@@ -336,7 +336,7 @@ class ItemAlreadyExistsError(ConditionalCheckFailedError):
         self,
         message: str,
         *,
-        model: type | None = None,
+        model: type[Any] | None = None,
         key: dict[str, Any] | None = None,
         item: dict[str, Any] | None = None,
         cause: BaseException | None = None,
@@ -368,7 +368,7 @@ class VersionConflictError(ConditionalCheckFailedError):
         self,
         message: str,
         *,
-        model: type | None = None,
+        model: type[Any] | None = None,
         key: dict[str, Any] | None = None,
         expected_version: str | None = None,
         item: dict[str, Any] | None = None,
@@ -400,7 +400,7 @@ class UniqueConstraintError(ConditionalCheckFailedError):
         self,
         message: str,
         *,
-        model: type | None = None,
+        model: type[Any] | None = None,
         field: str = "",
         value: Any = None,
         cause: BaseException | None = None,

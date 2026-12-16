@@ -201,7 +201,7 @@ class UniqueReport:
             them.
     """
 
-    model: type
+    model: type[Any]
     items: int
     guards: int
     missing: tuple[MissingGuard, ...] = ()

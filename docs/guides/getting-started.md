@@ -45,9 +45,15 @@ fields, defaults, automatic fields). On the class, attributes are typed expressi
 dynamoxy supports and is tested with four type checkers: pyright (and VS Code's Pylance, which is
 pyright), mypy, pyrefly and ty (from 1.4). Each of them infers the same types for the public API and
 refuses the same mistakes: wrong or missing constructor arguments, `User.visits > "3"`,
-`increment(User.name)`, a `Wallet` given to a `Repository[User]`. CI checks this on every change
-with a typing suite (`tests/typecheck` in the repository) and the examples. ty 1.4 has no known
-gaps there. One difference to know when you suppress an error: ty ignores
+`filter(User.visits == "3")`, `field(default="0")` for an `Attr[int]`, `increment(User.name)`, a
+`Wallet` given to a `Repository[User]`. The public API is type-complete (`pyright --verifytypes`
+scores 100%), so applications can check in strict mode (pyright's `strict`, `mypy --strict`)
+without an `Any` of dynamoxy's reaching their code. CI checks all of this on every change with a
+typing suite (`tests/typecheck` in the repository), the examples and these guides' examples, in
+strict mode. Compare enum fields with members (`Order.status == OrderStatus.PAID`): a plain string
+works at runtime, but checkers refuse it. ty 1.4 misses one mistake: a misspelled option of
+`testing.memory_client()` ([ty#5322](https://github.com/astral-sh/ty/issues/5322)). One
+difference to know when you suppress an error: ty ignores
 `# type: ignore[code]` comments that carry other checkers' codes (such as mypy's `arg-type`), and
 only honours a bare `# type: ignore`, `# type: ignore[ty:<rule>]` or its own
 `# ty: ignore[<rule>]` ([ty's suppression comments](https://docs.astral.sh/ty/suppression/)).

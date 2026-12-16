@@ -57,7 +57,7 @@ type StreamEvent = Mapping[str, Any] | Iterable[Mapping[str, Any]]
 _EVENT_NAMES = frozenset(("INSERT", "MODIFY", "REMOVE"))
 #: The principal of deletions by Time to Live.
 _TTL_PRINCIPAL = "dynamodb.amazonaws.com"
-_KEY_TYPES: dict[str, tuple[type, ...]] = {"S": (str,), "N": (int, Decimal), "B": (bytes,)}
+_KEY_TYPES: dict[str, tuple[type[Any], ...]] = {"S": (str,), "N": (int, Decimal), "B": (bytes,)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,7 +458,7 @@ class _RecordError:
         self.event_name = event_name
 
     def __call__(
-        self, problem: str, *, model: type | None = None, key: dict[str, Any] | None = None
+        self, problem: str, *, model: type[Any] | None = None, key: dict[str, Any] | None = None
     ) -> StreamRecordError:
         name = self.sequence_number or self.event_id
         label = f"stream record {name}" if name else "a stream record"
