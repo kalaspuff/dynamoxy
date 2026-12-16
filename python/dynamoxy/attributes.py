@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from dynamoxy.codecs import Codec, DateTimeFormat
-    from dynamoxy.schema import FieldSpec
+    from dynamoxy.schema import FieldSpec, KeyTemplate
 
 __all__ = [
     "TTL",
@@ -225,7 +225,7 @@ def _options(**options: Any) -> dict[str, Any]:
 @overload
 def field(
     *,
-    template: str,
+    template: str | KeyTemplate,
     init: Literal[False] = False,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
@@ -256,7 +256,7 @@ def field(
     *,
     default: Any = MISSING,
     default_factory: Callable[[], Any] | Callable[[dict[str, Any]], Any] | None = None,
-    template: str | None = None,
+    template: str | KeyTemplate | None = None,
     init: bool = True,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
@@ -285,7 +285,9 @@ def field(
             attribute read it from their stored values the same way.
         template: Derive the value from other fields (``"STATUS#{status}"``); such fields are
             not passed to the constructor and are recomputed on every write. Typical for
-            generic index keys in single-table design.
+            generic index keys in single-table design. Text values of the fields it reads must not
+            contain its separators (``#``); a :class:`dynamoxy.KeyTemplate` with
+            ``allow_separators=`` allows them.
         init: Ignored at runtime (type checkers read it); derived fields are not in ``__init__``.
         attribute_name: The DynamoDB attribute name (default: the field name).
         codec: How the value is stored (default: from the annotation, see ``dynamoxy.codecs``).
@@ -331,7 +333,7 @@ def _field(
     *,
     default: Any = MISSING,
     default_factory: Callable[[], Any] | Callable[[dict[str, Any]], Any] | None = None,
-    template: str | None = None,
+    template: str | KeyTemplate | None = None,
     init: bool = True,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
@@ -379,7 +381,7 @@ def _field(
 @overload
 def partition_key(
     *,
-    template: str,
+    template: str | KeyTemplate,
     init: Literal[False] = False,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
@@ -402,7 +404,7 @@ def partition_key(
     *,
     default: Any = MISSING,
     default_factory: Callable[[], Any] | None = None,
-    template: str | None = None,
+    template: str | KeyTemplate | None = None,
     init: bool = True,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
@@ -418,6 +420,9 @@ def partition_key(
 
         user_id: Attr[str] = partition_key()
         pk: Attr[str] = partition_key(template="USER#{user_id}")
+
+    Text values of the fields a template reads must not contain its separators (``#`` here); see
+    :class:`dynamoxy.KeyTemplate`.
     """
     attribute = _field(
         default=default,
@@ -440,7 +445,7 @@ def partition_key(
 @overload
 def sort_key(
     *,
-    template: str,
+    template: str | KeyTemplate,
     init: Literal[False] = False,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
@@ -463,7 +468,7 @@ def sort_key(
     *,
     default: Any = MISSING,
     default_factory: Callable[[], Any] | None = None,
-    template: str | None = None,
+    template: str | KeyTemplate | None = None,
     init: bool = True,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
@@ -626,7 +631,7 @@ class PartitionKey:
 
     __slots__ = ("template",)
 
-    def __init__(self, *, template: str | None = None) -> None:
+    def __init__(self, *, template: str | KeyTemplate | None = None) -> None:
         self.template = template
 
     def __repr__(self) -> str:
@@ -638,7 +643,7 @@ class SortKey:
 
     __slots__ = ("template",)
 
-    def __init__(self, *, template: str | None = None) -> None:
+    def __init__(self, *, template: str | KeyTemplate | None = None) -> None:
         self.template = template
 
     def __repr__(self) -> str:
@@ -671,7 +676,7 @@ class Template:
 
     __slots__ = ("template",)
 
-    def __init__(self, template: str) -> None:
+    def __init__(self, template: str | KeyTemplate) -> None:
         self.template = template
 
     def __repr__(self) -> str:
