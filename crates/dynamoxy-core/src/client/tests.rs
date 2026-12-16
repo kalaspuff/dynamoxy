@@ -1389,7 +1389,7 @@ fn get(key: &str) -> GetItemInput {
 
 #[tokio::test(start_paused = true)]
 async fn max_connections_bounds_the_requests_in_flight() {
-    let client = client_with_table(ClientConfig { max_connections: Some(2), ..config() }).await;
+    let client = client_with_table(ClientConfig { max_connections: Some(2), timeout: 10.0, ..config() }).await;
     kinds(&client);
     client.memory_backend().unwrap().inject_fault(latency("GetItem", 1, 5));
     let started = Instant::now();
@@ -1421,6 +1421,31 @@ async fn max_connections_bounds_the_requests_in_flight() {
     let started = Instant::now();
     let _ = tokio::join!(unbounded.get_item(get("a")), unbounded.get_item(get("b")), unbounded.get_item(get("c")));
     assert_eq!(started.elapsed(), Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_slot_ends_after_the_attempts_timeout_without_total_timeout() {
+    // Without total_timeout a saturated client still bounds a call: one slot, calls of 2 s, a
+    // timeout of 3 s. The second call waits 2 s and runs; the third waits 3 s for a slot and
+    // fails without sending anything.
+    let client = client_with_table(ClientConfig {
+        max_connections: Some(1),
+        timeout: 3.0,
+        ..retry(RetryConfig { max_attempts: 1, ..config().retry })
+    })
+    .await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(latency("GetItem", 2, 3));
+    let started = Instant::now();
+    let (first, second, third) =
+        tokio::join!(client.get_item(get("a")), client.get_item(get("b")), client.get_item(get("c")));
+    assert_eq!(started.elapsed(), Duration::from_secs(4));
+    assert!(first.result.is_ok(), "{:?}", first.result);
+    assert!(second.result.is_ok(), "{:?}", second.result);
+    let error = third.result.unwrap_err();
+    assert!(matches!(error, Error::Transport { sent: false, retryable: true, .. }), "{error:?}");
+    assert!(error.to_string().contains("max_connections slots (1) was free within timeout (3 seconds)"), "{error}");
+    assert_eq!(third.stats.attempts, 0);
 }
 
 #[tokio::test(start_paused = true)]

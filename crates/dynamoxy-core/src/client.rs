@@ -257,6 +257,15 @@ struct Inner {
     slots: Option<Arc<Semaphore>>,
 }
 
+/// What ended a wait for a slot of `max_connections` before one was free.
+#[derive(Debug, Clone, Copy)]
+enum NoSlot {
+    /// The attempt's `timeout` passed.
+    Timeout,
+    /// The call's deadline (`total_timeout`, or its managed batch's) passed.
+    Deadline,
+}
+
 /// How long an attempt may wait for a slot before `request.queued` reports the wait.
 const QUEUED_AFTER: Duration = Duration::from_millis(100);
 
@@ -767,31 +776,39 @@ impl Client {
         }
     }
 
-    /// Waits for a slot of `max_connections` (none to wait for without a limit), until
-    /// `deadline`; `Err` when the deadline passed first. A wait of [`QUEUED_AFTER`] or longer
-    /// emits `request.queued`.
+    /// Waits for a slot of `max_connections` (none to wait for without a limit), for at most the
+    /// attempt's `timeout` and until `deadline`; `Err` says which ended the wait first. A wait of
+    /// [`QUEUED_AFTER`] or longer emits `request.queued`.
     async fn slot(
         &self,
         deadline: Option<Instant>,
         operation: Operation,
         table: &str,
-    ) -> std::result::Result<Option<OwnedSemaphorePermit>, ()> {
+    ) -> std::result::Result<Option<OwnedSemaphorePermit>, NoSlot> {
         let Some(slots) = &self.inner.slots else { return Ok(None) };
         if let Ok(permit) = Arc::clone(slots).try_acquire_owned() {
             return Ok(Some(permit));
         }
         let started = Instant::now();
+        // A saturated client (every slot held by attempts that hang) must not hold a call
+        // forever: the wait ends after the attempt's own `timeout`, or at the deadline.
+        let limit = started.checked_add(self.inner.config.timeout());
+        let end = match (deadline, limit) {
+            (Some(deadline), Some(limit)) if limit < deadline => Some((limit, NoSlot::Timeout)),
+            (Some(deadline), _) => Some((deadline, NoSlot::Deadline)),
+            (None, limit) => limit.map(|limit| (limit, NoSlot::Timeout)),
+        };
         let acquire = Arc::clone(slots).acquire_owned();
-        let permit = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, acquire).await.map_err(|_| ())?,
+        let permit = match end {
+            Some((end, ended)) => tokio::time::timeout_at(end, acquire).await.map_err(|_| ended)?,
             None => acquire.await,
         };
         // The semaphore is never closed.
-        let permit = permit.map_err(|_| ())?;
+        let permit = permit.map_err(|_| NoSlot::Timeout)?;
         // `timeout_at` returns a permit that was ready even when the task ran again past the
         // deadline: no attempt starts then.
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(());
+            return Err(NoSlot::Deadline);
         }
         let waited = started.elapsed();
         if waited >= QUEUED_AFTER {
@@ -904,7 +921,37 @@ impl Client {
             // call's duration and ends at the deadline like a backoff.
             let slot = match self.slot(deadline, operation, table).await {
                 Ok(slot) => slot,
-                Err(()) => {
+                Err(NoSlot::Timeout) => {
+                    let max_connections = config.max_connections.unwrap_or_default();
+                    if let Some(error) = last {
+                        self.emit(EventKind::RequestGaveUp, || {
+                            Event::new(
+                                EventKind::RequestGaveUp,
+                                format!(
+                                    "{} failed after {attempts} attempts, no slot of the client's max_connections \
+                                     ({max_connections}) was free within timeout for the next: {error}",
+                                    operation.as_str()
+                                ),
+                            )
+                            .field("operation", operation.as_str())
+                            .field("table", table)
+                            .field("attempts", attempts)
+                            .field("reason", "max_connections")
+                        });
+                        break Err(error);
+                    }
+                    break Err(Error::Transport {
+                        operation: operation.as_str(),
+                        message: format!(
+                            "not sent: none of the client's max_connections slots ({max_connections}) was free within \
+                             timeout ({} seconds): every slot is held by a request in flight",
+                            config.timeout
+                        ),
+                        retryable: true,
+                        sent: false,
+                    });
+                }
+                Err(NoSlot::Deadline) => {
                     if let Some(error) = last {
                         self.gave_up_at_deadline(operation, table, attempts, &error);
                         break Err(error);
