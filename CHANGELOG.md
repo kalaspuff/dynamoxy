@@ -215,9 +215,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
-- `client.collection()` given two models of one entity type (an older shape kept for a
-  migration) decoded the entity's items with whichever came last; it raises `TypeError`, as
-  `streams.changes()` did (#359).
 - An `ItemDecodeError` for a required field whose stored value does not decode (a value its
   enum lacks) also said the item had no such attribute; it reports the decoding problem alone.
 - `Client(table_prefix=None)` was accepted and prefixed every table with `None`; a prefix that

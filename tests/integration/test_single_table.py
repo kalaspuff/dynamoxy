@@ -1102,6 +1102,7 @@ async def test_a_collection_refuses_two_models_of_one_entity_type(client: dynamo
     await client.model(Customer).create(Customer(customer_id="c1", name="Ada"))
     with pytest.raises(TypeError, match=r"^Customer and LegacyCustomer store the same entity type, 'Customer'"):
         client.collection(Customer, LegacyCustomer, Order)
+    client.collection(Customer, Customer, Order)  # one model given twice is one model
     # On its own, the older model reads the items of its entity type (a migration's legacy reader).
     legacy = await client.model(LegacyCustomer).get(customer_id="c1")
     assert legacy is not None

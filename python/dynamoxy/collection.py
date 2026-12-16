@@ -78,7 +78,7 @@ class Collection[M]:
             else:
                 assert schema.entity is not None
                 other = self._repositories.get(schema.entity)
-                if other is not None:
+                if other is not None and other.model_class is not model:  # the same model twice is one
                     raise TypeError(
                         f"{other.model_class.__name__} and {model.__name__} store the same entity type, "
                         f"{schema.entity!r}, so the collection cannot tell their items apart: give it one of them "
