@@ -1,0 +1,119 @@
+"""Registries and caches that threads share: what another thread changes while a call reads them."""
+
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+import dynamoxy
+from dynamoxy import Attr, Model, events, partition_key, sort_key, testing
+from dynamoxy.middleware import HookRegistry
+from dynamoxy.schema import schema_of
+
+
+def test_an_event_route_computed_while_a_hook_is_added_does_not_lose_the_hook(monkeypatch: Any) -> None:
+    dispatcher = events.EventDispatcher(dynamoxy.LoggingConfig(enabled=False))
+    calls: list[str] = []
+    dispatcher.subscribe("operation.*", lambda event: calls.append("first"))
+    level = dispatcher.level
+    added = False
+
+    def level_and_subscribe(kind: events.EventKind) -> str:
+        nonlocal added
+        if not added:  # another thread subscribes after this one matched the hooks
+            added = True
+            dispatcher.subscribe("operation.*", lambda event: calls.append("second"))
+        return level(kind)
+
+    monkeypatch.setattr(dispatcher, "level", level_and_subscribe)
+    dispatcher.emit(events.EventKind.OPERATION_SUCCEEDED, "one")
+    calls.clear()
+    dispatcher.emit(events.EventKind.OPERATION_SUCCEEDED, "two")
+    assert calls == ["first", "second"]
+
+
+def test_lifecycle_hooks_matched_while_a_hook_is_added_do_not_lose_the_hook(monkeypatch: Any) -> None:
+    registry = HookRegistry()
+
+    class Saved(Model, table="thread-safety-saved"):
+        pk: Attr[str] = partition_key()
+
+    matching = registry._matching
+    added = False
+
+    def match_and_add(point: Any, model: type[Any]) -> tuple[Any, ...]:
+        nonlocal added
+        hooks = matching(point, model)
+        if not added:  # another thread adds a hook after this one matched
+            added = True
+            registry.add("before_save", lambda instance, context: None)
+        return hooks
+
+    monkeypatch.setattr(registry, "_matching", match_and_add)
+    assert not registry.has("before_save", Saved)  # computed before the hook was added
+    assert registry.has("before_save", Saved), "the hook added meanwhile runs from the next call on"
+
+
+def test_models_declared_in_one_thread_while_another_reads_the_claims() -> None:
+    class Rest(Model, table="thread-safety-shared"):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+
+    errors: list[BaseException] = []
+    done = threading.Event()
+
+    def read() -> None:
+        try:
+            while not done.is_set():
+                schema_of(Rest).rest_claims()
+        except BaseException as error:
+            errors.append(error)
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    try:
+        for index in range(200):
+            type(Model)(
+                f"Claimed{index}",
+                (Model,),
+                {"__annotations__": {"pk": "Attr[str]", "sk": "Attr[str]"}, "pk": partition_key(), "sk": sort_key()},
+                table="thread-safety-shared",
+                entity=f"Claimed{index}",
+            )
+    finally:
+        done.set()
+        reader.join()
+    assert errors == []
+    claims = schema_of(Rest).rest_claims()
+    assert claims is not None
+    assert len(claims.typed["_type"]) == 200
+
+
+async def test_a_model_without_an_entity_reads_beside_more_than_100_entity_models() -> None:
+    class Plain(Model, table="many-models"):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+
+    models = [
+        type(Model)(
+            f"Many{index}",
+            (Model,),
+            {"__annotations__": {"pk": "Attr[str]", "sk": "Attr[str]"}, "pk": partition_key(), "sk": sort_key()},
+            table="many-models",
+            entity=f"Many{index}",
+        )
+        for index in range(150)
+    ]
+    client = testing.memory_client(tables=(Plain,))
+    await client.model(Plain).put(Plain(pk="p", sk="plain"))
+    for index in (0, 120, 149):
+        await client.model(models[index]).put(models[index](pk="p", sk=f"many{index}"))
+    assert [plain.sk for plain in await client.model(Plain).query(pk="p").all()] == ["plain"]
+    assert [plain.sk for plain in await client.model(Plain).scan().all()] == ["plain"]
+    collection = client.collection(*models)
+    assert sorted(type(item).__name__ for item in await collection.query(pk="p").all()) == [
+        "Many0",
+        "Many120",
+        "Many149",
+    ]
+    assert len(await collection.scan().all()) == 3

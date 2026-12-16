@@ -2898,7 +2898,10 @@ def _rest_selection(
             checks.append(ItemCheck((attribute,), functools.partial(_lacks_entities, attribute, frozenset(names))))
         else:
             path = schema._path(attribute)
-            parts.append(~(path == names[0]) if len(names) == 1 else ~path.is_in(names))
+            # IN takes at most 100 values: a NOT IN of each 100 (a table may have more models).
+            for start in range(0, len(names), 100):
+                chunk = names[start : start + 100]
+                parts.append(~(path == chunk[0]) if len(chunk) == 1 else ~path.is_in(chunk))
     sort = schema.sort_key
     if claims.prefixes and sort is not None:
         prefixes = tuple(sorted(claims.prefixes))

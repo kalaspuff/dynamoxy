@@ -22,6 +22,7 @@ import asyncio
 import contextvars
 import fnmatch
 import logging
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -193,6 +194,10 @@ class EventDispatcher:
         # Routes by kind for the logging configuration in `_routes_logging` and the current hooks
         # (pattern matching is the costly part; logger levels are still checked on every event).
         self._routes: dict[EventKind, _Route] = {}
+        # A route computed while a hook was added or removed (another thread's call) must not be
+        # stored: it would miss the hook until the next change. Changes bump the version.
+        self._routes_version = 0
+        self._routes_lock = threading.Lock()
         self._routes_logging: LoggingConfig | None = None
         self._routes_levels: dict[str, str] = {}
 
@@ -225,7 +230,9 @@ class EventDispatcher:
         return unsubscribe
 
     def _changed(self) -> None:
-        self._routes.clear()
+        with self._routes_lock:
+            self._routes_version += 1
+            self._routes.clear()
         if self._on_change is not None:
             self._on_change()
 
@@ -233,15 +240,21 @@ class EventDispatcher:
         config = self.logging
         # The configuration is frozen, but its `levels` mapping could still be changed in place.
         if self._routes_logging is not config or self._routes_levels != config.levels:
-            self._routes.clear()
-            self._routes_logging = config
-            self._routes_levels = dict(config.levels)
+            with self._routes_lock:
+                self._routes_version += 1
+                self._routes.clear()
+                self._routes_logging = config
+                self._routes_levels = dict(config.levels)
         route = self._routes.get(kind)
         if route is None:
+            version = self._routes_version
             hooks = tuple(hook for pattern, hook in self._hooks if fnmatch.fnmatchcase(kind.value, pattern))
-            level = self.logging.level_for(kind, self.level(kind))
+            level = config.level_for(kind, self.level(kind))
             logger = None if level is None else logging.getLogger(f"dynamoxy.{kind.value.split('.', 1)[0]}")
-            route = self._routes[kind] = _Route(hooks, logger, _LEVELS[level] if level is not None else 0)
+            route = _Route(hooks, logger, _LEVELS[level] if level is not None else 0)
+            with self._routes_lock:
+                if self._routes_version == version:
+                    self._routes[kind] = route
         return route
 
     def level(self, kind: EventKind) -> str:
