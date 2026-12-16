@@ -221,6 +221,15 @@ def test_paths_show_the_fields_of_documents_and_hide_the_keys_of_maps() -> None:
     assert Person.addresses[0]["city"].shown() == "addresses[0].city", "documents in lists keep their fields"
     assert Person.address[PERSON].shown() == "address.<key>", "a key the document does not declare is data"
     assert Person.address[PERSON]["x"].shown() == "address.<key>.<key>"
+
+
+async def test_update_errors_leave_out_keys_a_document_does_not_declare() -> None:
+    client = dynamoxy.testing.memory_client(tables=(Person,))
+    person = await Person.create(client, person_id="p", address=Address(city="Oslo"))
+    with pytest.raises(dynamoxy.ValidationError, match=r"^Person\.address\.<key>: ") as caught:
+        await person.increment(Person.address[PERSON], "x")  # type: ignore[arg-type]
+    assert_private(caught.value, PERSON)
+    assert caught.value.errors[0].path == "address.<key>"
     with pytest.raises(ValueError, match=r"overlapping paths: address and address\.city;"):
         dynamoxy.expressions.ExpressionBuilder().update([Person.address.set(None), Person.address["city"].set("Oslo")])
 
