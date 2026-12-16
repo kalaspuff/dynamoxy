@@ -45,7 +45,8 @@ optimistic locking · transactions · single-table design · tables · the dict-
 9. **Treat request data as untrusted** (docs/guides/security.md): decide access from the
    session, never from a key or cursor; give a web API's client a `cursor_secret` (section 4,
    "Pagination"); allowlist attribute names. dynamoxy logs no item contents, and its error
-   messages leave out keys and values (`error.key`, `error.value` and `FieldError.value` hold
+   messages leave out keys, values and the keys of maps (`.<key 1>` names a map's member;
+   `error.key`, `error.value` and `FieldError.value` hold
    them). A `unique=True` value is stored in its guard item's key (section 6), which exports,
    backups and streams carry.
 10. **Test with `dynamoxy.testing.memory_client()`.** It is an in-memory DynamoDB with the same

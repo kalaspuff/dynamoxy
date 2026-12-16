@@ -186,7 +186,7 @@ def test_datetime_format_of_resolved_codecs() -> None:
         (int, Decimal("NaN"), "expected int"),
         (int, Decimal("sNaN"), "expected int"),
         (list[int], [1, "2"], r"\[1\]: expected int"),
-        (dict[str, int], {"a": "b"}, r"\.a: expected int"),
+        (dict[str, int], {"a": "b"}, r"\.<key 0>: expected int"),
         (dict[str, int], {1: 1}, "map keys must be str"),
         (set[str], ["a"], "expected set"),
     ],
@@ -392,9 +392,9 @@ def test_json_values_are_stored_as_dynamodb_types_and_read_as_json() -> None:
     json_value = codecs.JsonValueCodec()
     for invalid, problem in (
         (Decimal("1.5"), r"^a Decimal is not a JSON value"),
-        ({"a": {"b": {1, 2}}}, r"a\.b: a set is not a JSON value"),
+        ({"a": {"b": {1, 2}}}, r"^\.<key 0>\.<key 0>: a set is not a JSON value"),
         ([1, b"x"], r"\[1\]: a bytes is not a JSON value"),
-        ({"at": datetime(2026, 1, 1, tzinfo=UTC)}, r"at: a datetime is not a JSON value"),
+        ({"at": datetime(2026, 1, 1, tzinfo=UTC)}, r"^\.<key 0>: a datetime is not a JSON value"),
         ({1: "x"}, r"map keys must be str, got int"),
         ([float("nan")], r"\[0\]: DynamoDB numbers cannot be NaN or infinite"),
     ):
