@@ -667,8 +667,9 @@ async def _create_from_values(model: Any, /, *args: Any, **kwargs: Any) -> Any:
         ItemAlreadyExistsError: An item with the same key exists.
         UniqueConstraintError: A unique value is taken.
         ValidationError: A value is invalid (pydantic's for ``PydanticModel``), before any I/O.
-        TypeError: Before any I/O: no client is passed or set, a value is positional or not a
-            settable field, or the model is not stored in a table.
+        TypeError: Before any I/O: a value is positional or not a settable field, or the model
+            is not stored in a table.
+        RuntimeError: Before any I/O: no client is passed, and no ``dynamoxy.use()`` scope or default client is set.
     """
     if not args:
         repository = _default_model(model, "create")
@@ -710,8 +711,9 @@ async def _create_instance(instance: Any, client: Any = MISSING, /) -> Any:
         ItemAlreadyExistsError: An item with the same key exists.
         UniqueConstraintError: A unique value is taken.
         ValidationError: The instance is invalid, before any I/O.
-        TypeError: ``client`` is not a ``dynamoxy.Client``, no client is passed or set, or the
-            model is not stored in a table, before any I/O.
+        TypeError: ``client`` is not a ``dynamoxy.Client``, or the model is not stored in a
+            table, before any I/O.
+        RuntimeError: Before any I/O: no client is passed, and no ``dynamoxy.use()`` scope or default client is set.
     """
     model = type(instance)
     if client is MISSING:
@@ -814,8 +816,8 @@ class _Persistence:
         Raises:
             ValueError: The key arguments are incomplete or unexpected, before any I/O.
             ValidationError: A key value its field refuses, or ``None``, before any I/O.
-            TypeError: No client is passed or set, or the model is not stored in a table, before
-                any I/O.
+            TypeError: The model is not stored in a table, before any I/O.
+            RuntimeError: Before any I/O: no client is passed, and no ``dynamoxy.use()`` scope or default client is set.
         """
         if key and isinstance(key[0], Client):
             return await key[0].model(cls).get(*key[1:], consistent=consistent, **key_values)
@@ -841,8 +843,8 @@ class _Persistence:
             ItemNotFoundError: No item of this model has this key.
             ValueError: The key arguments are incomplete or unexpected, before any I/O.
             ValidationError: A key value its field refuses, or ``None``, before any I/O.
-            TypeError: No client is passed or set, or the model is not stored in a table, before
-                any I/O.
+            TypeError: The model is not stored in a table, before any I/O.
+            RuntimeError: Before any I/O: no client is passed, and no ``dynamoxy.use()`` scope or default client is set.
         """
         if key and isinstance(key[0], Client):
             return await key[0].model(cls).get_or_raise(*key[1:], consistent=consistent, **key_values)
@@ -867,8 +869,8 @@ class _Persistence:
         Raises:
             ValueError: The key arguments are incomplete or unexpected, before any I/O.
             ValidationError: A key value its field refuses, or ``None``, before any I/O.
-            TypeError: No client is passed or set, or the model is not stored in a table, before
-                any I/O.
+            TypeError: The model is not stored in a table, before any I/O.
+            RuntimeError: Before any I/O: no client is passed, and no ``dynamoxy.use()`` scope or default client is set.
         """
         if key and isinstance(key[0], Client):
             return await key[0].model(cls).exists(*key[1:], consistent=consistent, **key_values)
@@ -896,8 +898,9 @@ class _Persistence:
 
         Raises:
             ValidationError: A key value its field refuses, or ``None``, before any I/O.
-            TypeError: ``client`` is not a ``dynamoxy.Client``, the keys are missing, no client is
-                passed or set, or the model is not stored in a table, before any I/O.
+            TypeError: ``client`` is not a ``dynamoxy.Client``, the keys are missing, or the model
+                is not stored in a table, before any I/O.
+            RuntimeError: Before any I/O: no client is passed, and no ``dynamoxy.use()`` scope or default client is set.
         """
         if keys is MISSING:
             client, keys = MISSING, client
@@ -963,8 +966,9 @@ class _Persistence:
         Raises:
             ValueError: The index or the key arguments are unknown or incomplete.
             ValidationError: A key value its field refuses, or ``None``.
-            TypeError: ``client`` is not a ``dynamoxy.Client``, no client is passed or set, or
-                the model is not stored in a table.
+            TypeError: ``client`` is not a ``dynamoxy.Client``, or the model is not stored in a
+                table.
+            RuntimeError: Before any I/O: no client is passed, and no ``dynamoxy.use()`` scope or default client is set.
         """
         return _model_on(cls, client, "query").query(index=index, consistent=consistent, key=key, **key_values)
 
@@ -1001,8 +1005,9 @@ class _Persistence:
         Raises:
             ValueError: The index is unknown.
             ValidationError: ``consistent=True`` targets a global secondary index.
-            TypeError: ``client`` is not a ``dynamoxy.Client``, no client is passed or set, or
-                the model is not stored in a table.
+            TypeError: ``client`` is not a ``dynamoxy.Client``, or the model is not stored in a
+                table.
+            RuntimeError: Before any I/O: no client is passed, and no ``dynamoxy.use()`` scope or default client is set.
         """
         return _model_on(cls, client, "scan").scan(index=index, consistent=consistent)
 
@@ -1219,8 +1224,9 @@ def _model_on[M](model: type[M], client: Any, method: str) -> Repository[M]:
     """``client.model(model)``, for the classmethod ``method`` of ``model`` (the current client when missing).
 
     Raises:
-        TypeError: ``client`` is not a ``dynamoxy.Client``, no client is passed or set, or the
-            model is not stored in a table.
+        TypeError: ``client`` is not a ``dynamoxy.Client``, or the model is not stored in a
+            table.
+        RuntimeError: Before any I/O: no client is passed, and no ``dynamoxy.use()`` scope or default client is set.
     """
     if client is MISSING:
         return _default_model(model, method)
@@ -1236,12 +1242,12 @@ def _default_model[M](model: type[M], method: str) -> Repository[M]:
     """``client.model(model)`` of the current client, for the classmethod ``method`` called without one.
 
     Raises:
-        TypeError: No ``dynamoxy.use()`` scope is active and no process-wide default is set, or
-            the model is not stored in a table.
+        RuntimeError: No ``dynamoxy.use()`` scope is active and no process-wide default is set.
+        TypeError: The model is not stored in a table.
     """
     client = _current_client()
     if client is None:
-        raise TypeError(
+        raise RuntimeError(
             f"{model.__name__}.{method}() needs a client: pass one ({_usage(model, method)}), or {_SET_CLIENT}"
         )
     return client.model(model)

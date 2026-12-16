@@ -240,8 +240,6 @@ def test_unsealed_segment_cursors_record_their_segment() -> None:
     assert decode_cursor(cursor) == {"pk": "a"}
     assert _decode_cursor(encode_cursor({"pk": "a"}) or "") == ({"pk": "a"}, None)
     for segment in ([3, 3], [-1, 2], [0], [0, 2_000_000], [True, 2], ["0", 2]):
-        text = base64.urlsafe_b64encode(
-            json.dumps({"key": {"pk": {"S": "a"}}, "segment": segment}).encode()
-        ).decode()
+        text = base64.urlsafe_b64encode(json.dumps({"key": {"pk": {"S": "a"}}, "segment": segment}).encode()).decode()
         with pytest.raises(dynamoxy.InvalidCursorError, match="segment"):
             _decode_cursor(text)
