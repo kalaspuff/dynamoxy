@@ -67,19 +67,15 @@ def _members_are_fields(encoder: ValueEncoder) -> bool:
     return bool(check()) if callable(check) else False
 
 
-def _named_after(path: Path[Any], key: str | int, encoder: ValueEncoder | None) -> int:
-    """``Path._named`` of ``path`` one step further, to ``key`` (whose codec is ``encoder``).
+def is_field_step(parent: ValueEncoder | None, key: str | int, encoder: ValueEncoder | None) -> bool:
+    """Whether a step to ``key`` (from a value of codec ``parent`` to one of codec ``encoder``) is shown.
 
-    A list index is shown, and so is a field of a document that its codec declares; a map's key,
-    or a member the codec does not know, is not, and neither is anything after it.
+    A list index is shown, and so is a field of a document that its codec declares (also below a
+    map's key: ``notes.<key>.city``); a map's key, or a member the codec does not know, is not.
     """
-    named = path._named
-    if named != len(path._elements):
-        return named  # something before is hidden already
     if isinstance(key, int):
-        return named + 1
-    parent = path._encoder
-    return named + 1 if parent is not None and encoder is not None and _members_are_fields(parent) else named
+        return True
+    return parent is not None and encoder is not None and _members_are_fields(parent)
 
 
 class ExpressionBuilder:
@@ -314,9 +310,11 @@ class Path[T](Operand):
         F("tags")[0].exists()
     """
 
-    __slots__ = ("_elements", "_encoder", "_named")
+    __slots__ = ("_elements", "_encoder", "_hidden")
 
-    def __init__(self, *elements: str | int, encoder: ValueEncoder | None = None, named: int = 1) -> None:
+    def __init__(
+        self, *elements: str | int, encoder: ValueEncoder | None = None, hidden: tuple[int, ...] | None = None
+    ) -> None:
         if not elements or not isinstance(elements[0], str):
             raise ValueError("a path starts with an attribute name")
         for element in elements:
@@ -326,10 +324,13 @@ class Path[T](Operand):
                 raise ValueError(f"list indexes must be non-negative integers, got {element!r}")
         self._elements: tuple[str | int, ...] = tuple(elements)
         self._encoder = encoder
-        # How many leading steps are names of the schema (the attribute, the fields of documents,
-        # list indexes between them), which messages show; the members after them may be keys of
-        # maps (see shown()).
-        self._named = named
+        # The positions of the steps that may be keys of maps, which messages leave out (see
+        # shown()); without a codec that tells, every member below the attribute.
+        self._hidden: tuple[int, ...] = (
+            hidden
+            if hidden is not None
+            else tuple(position for position, element in enumerate(elements) if position and isinstance(element, str))
+        )
 
     @property
     def elements(self) -> tuple[str | int, ...]:
@@ -354,7 +355,8 @@ class Path[T](Operand):
         encoder = None
         if self._encoder is not None:
             encoder = self._encoder.element() if isinstance(key, int) else self._encoder.member(key)
-        return Path(*self._elements, key, encoder=encoder, named=_named_after(self, key, encoder))
+        hidden = self._hidden if is_field_step(self._encoder, key, encoder) else (*self._hidden, len(self._elements))
+        return Path(*self._elements, key, encoder=encoder, hidden=hidden)
 
     @override
     def compile(self, builder: ExpressionBuilder) -> str:
@@ -372,15 +374,16 @@ class Path[T](Operand):
         The attribute and the fields of documents (``User.address.city``) are shown, and so are
         indexes of lists. Keys of maps are often data (user ids, email addresses), which messages
         leave out as they leave out values; so are members a path's codec does not know.
+        A document's fields below a map's key are shown (``notes.<key>.city``).
         """
         text = ""
         for position, element in enumerate(self._elements):
             if isinstance(element, int):
                 text += f"[{element}]"
-            elif position < self._named:
-                text += f".{element}" if text else element
-            else:
+            elif position in self._hidden:
                 text += ".<key>"
+            else:
+                text += f".{element}" if text else element
         return text
 
     def __repr__(self) -> str:

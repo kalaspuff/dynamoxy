@@ -214,7 +214,8 @@ class Person(Model, table="people-303"):
 def test_paths_show_the_fields_of_documents_and_hide_the_keys_of_maps() -> None:
     assert Person.address["city"].shown() == "address.city"
     assert Person.address["tags"][PERSON].shown() == "address.tags.<key>"
-    assert Person.notes[PERSON]["city"].shown() == "notes.<key>.<key>", "nothing after a map key is shown"
+    assert Person.notes[PERSON]["city"].shown() == "notes.<key>.city", "a document's field below a map key"
+    assert Person.notes[PERSON]["tags"][EMAIL].shown() == "notes.<key>.tags.<key>"
     assert F("address")["city"].shown() == "address.<key>", "a path without a codec knows no fields"
     assert F("items")[2].shown() == "items[2]"
     assert Person.addresses[0]["city"].shown() == "addresses[0].city", "documents in lists keep their fields"

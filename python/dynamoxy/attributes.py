@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload, override
 
 from dynamoxy._utils import MISSING
 from dynamoxy.errors import FieldError, validation_error
-from dynamoxy.expressions import Function, Operand, Path, Value
+from dynamoxy.expressions import Function, Operand, Path, Value, is_field_step
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -73,7 +73,7 @@ class FieldPath[T](Path[T]):
         self._name: str = ""
         self._elements = ("?",)
         self._encoder = None
-        self._named = 1
+        self._hidden: tuple[int, ...] = ()
         self._spec: FieldSpec | None = None
 
     def __set_name__(self, owner: type, name: str) -> None:
@@ -145,8 +145,8 @@ class FieldPath[T](Path[T]):
     def __getitem__(self, key: str | int) -> Path[Any]:
         codec = self.spec.codec
         encoder = codec.element() if isinstance(key, int) else codec.member(key)
-        named = isinstance(key, int) or (encoder is not None and codec.members_are_fields())
-        return Path(*self._elements, key, encoder=encoder, named=2 if named else 1)
+        hidden = () if is_field_step(codec, key, encoder) else (1,)
+        return Path(*self._elements, key, encoder=encoder, hidden=hidden)
 
     def contains(self, value: Any) -> Any:
         """``contains(path, value)``: substring, set member or list element.
