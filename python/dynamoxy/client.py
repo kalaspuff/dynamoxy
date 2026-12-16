@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import time
 import warnings
@@ -17,11 +18,13 @@ from dynamoxy import _core, _utils
 from dynamoxy._core import CoreClient, MemoryStore
 from dynamoxy._utils import LoopLocal, count, seconds
 from dynamoxy.errors import (
+    AccessDeniedError,
     DynamoxyError,
     MissingTable,
     ResourceInUseError,
     ResourceNotFoundError,
     UnprocessedItemsError,
+    ValidationError,
     name_missing_table,
     unprocessed_items_error,
 )
@@ -40,7 +43,7 @@ if TYPE_CHECKING:
     from dynamoxy.collection import Collection
     from dynamoxy.repository import Repository
     from dynamoxy.schema import HookPoint
-    from dynamoxy.table import Billing, Table
+    from dynamoxy.table import Billing, Table, TableDefinition
     from dynamoxy.transactions import Get, Transaction
 
 __all__ = [
@@ -80,6 +83,9 @@ _CAPACITY_METHODS = frozenset(
         "execute_transaction",
     }
 )
+
+
+_logger = logging.getLogger("dynamoxy")
 
 
 def _register_fork_hook() -> None:
@@ -1108,7 +1114,9 @@ class Client:
             wait: Wait until each table is active. Tables with a TTL attribute are waited for
                 anyway, since DynamoDB enables Time to Live on active tables only.
             exist_ok: Skip tables that exist instead of raising ``ResourceInUseError``, also tables
-                that another writer creates at the same time (waited for with ``wait``).
+                that another writer creates at the same time (waited for with ``wait``). A
+                skipped table without Time to Live gets the models' TTL attribute (what a
+                ``create_tables()`` cut after ``CreateTable`` left off); nothing else is checked.
             stream: Enable a DynamoDB stream with this view type (``"NEW_AND_OLD_IMAGES"``, ...).
             deletion_protection: Turn on deletion protection.
             tags: Tags for every table.
@@ -1122,6 +1130,7 @@ class Client:
         for definition in definitions_for(models):
             table = self.table(definition.name)
             if exist_ok and await table.exists():
+                await _enable_missing_ttl(table, definition, wait=wait)
                 continue
             try:
                 await table.create_from(
@@ -1138,6 +1147,7 @@ class Client:
                 # Another writer (a replica starting at the same time) created it since exists().
                 if wait:
                     await table.wait_until_active()
+                await _enable_missing_ttl(table, definition, wait=wait)
                 continue
             created.append(table.physical_name)
         return created
@@ -1284,12 +1294,45 @@ class Client:
             yield collector
 
 
+async def _enable_missing_ttl(table: Table, definition: TableDefinition, *, wait: bool) -> None:
+    """Enables the Time to Live ``definition`` declares on an existing table that has none.
+
+    For ``create_tables(exist_ok=True)``: a ``create_tables()`` cut after ``CreateTable`` (cancelled,
+    or its process ended) leaves the table without it. A table with Time to Live on, also on
+    another attribute, is left as it is (``ensure_tables()`` reports that); a table still being
+    created is waited for only with ``wait``, since DynamoDB describes no Time to Live before.
+
+    It never fails the startup that skipped the table: a role without ``DescribeTimeToLive`` or
+    ``UpdateTimeToLive`` (a deploy role created the tables), or a table whose Time to Live is
+    being disabled or was changed within the hour, is logged as a warning, for ``ensure_tables()``
+    (or the deploy) to settle. Another writer enabling it meanwhile is no error.
+    """
+    if definition.ttl_attribute is None:
+        return
+    if (await table.describe()).status == "CREATING":
+        if not wait:
+            return
+        await table.wait_until_active()
+    try:
+        if not (await table.time_to_live()).enabled:
+            await table.enable_time_to_live(definition.ttl_attribute)
+    except (AccessDeniedError, ValidationError) as error:
+        if isinstance(error, ValidationError) and (await table.time_to_live()).enabled:
+            return  # another writer (a replica starting together) enabled it meanwhile
+        _logger.warning(
+            "create_tables(exist_ok=True) left Time to Live of %s off (%s): run ensure_tables() to enable it",
+            table.physical_name,
+            type(error).__name__,
+        )
+
+
 # ---- the default client ----------------------------------------------------------------------
 #
 # Model calls without a client (``User.get("u1")``) take the innermost ``use()`` scope of the
 # current context, else the process-wide default. The process-wide default is the one piece of
 # global mutable state dynamoxy keeps on purpose (ADR 0029): one module-level reference, which
 # assignments replace atomically, also on free-threaded Python.
+
 
 _SCOPED: ContextVar[Client | None] = ContextVar("dynamoxy_client", default=None)
 _default: Client | None = None
