@@ -2175,9 +2175,11 @@ async def test_the_batch_writer_refuses_a_hooked_item_over_the_limit_at_the_flus
     batch = client.batch_writer()
     await batch.put(HookedBlob(blob_id="small", data="x"))
     await batch.put(HookedBlob(blob_id="large", data="x" * 500_000))  # the hook runs at the flush
-    with dynamoxy.collect() as collected:
-        with pytest.raises(dynamoxy.ItemTooLargeError, match=r"^a HookedBlob item is too large"):
-            await batch.flush()
+    with (
+        dynamoxy.collect() as collected,
+        pytest.raises(dynamoxy.ItemTooLargeError, match=r"^a HookedBlob item is too large"),
+    ):
+        await batch.flush()
     assert collected.calls == 0, "nothing was sent"
     assert len(batch) == 1, "the other write stays queued, the oversized one is dropped"
     await batch.flush()
