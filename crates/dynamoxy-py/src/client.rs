@@ -222,6 +222,32 @@ struct LocalIndexArg {
     projection: (String, Vec<String>),
 }
 
+/// `value` converted to an argument struct of a native call.
+///
+/// `#[derive(FromPyObject)]` wraps the error of a field in a `TypeError` ("failed to extract
+/// field TransactWriteArg.item"), and so does PyO3's extraction of a function's arguments: a value
+/// the core refuses inside an operation of a transaction, a batch or a PartiQL statement would
+/// raise `TypeError` where the same value in a `put_item` raises `ValidationError`. The
+/// `ValidationError` among the causes is raised instead; other errors stay as PyO3 reports them.
+fn extract_arg<'py, T>(value: &Bound<'py, PyAny>, name: &str) -> PyResult<T>
+where
+    T: pyo3::conversion::FromPyObjectOwned<'py>,
+{
+    value.extract::<T>().map_err(Into::into).map_err(|error: PyErr| {
+        let py = value.py();
+        let mut current = Some(error.clone_ref(py));
+        while let Some(cause) = current {
+            if cause.is_instance_of::<ValidationError>(py) {
+                return cause;
+            }
+            current = cause.cause(py);
+        }
+        let wrapped = PyTypeError::new_err(format!("argument '{name}': {}", error.value(py)));
+        wrapped.set_cause(py, Some(error));
+        wrapped
+    })
+}
+
 /// One statement of `batch_execute_statement` / `execute_transaction`.
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
@@ -908,9 +934,12 @@ impl PyCoreClient {
         return_consumed_capacity: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
-        let request_items: BTreeMap<String, KeysArg> = as_dict(request_items)?
-            .ok_or_else(|| PyTypeError::new_err("request_items must be a mapping of table name to keys"))?
-            .extract()?;
+        let request_items: BTreeMap<String, KeysArg> = extract_arg(
+            as_dict(request_items)?
+                .ok_or_else(|| PyTypeError::new_err("request_items must be a mapping of table name to keys"))?
+                .as_any(),
+            "request_items",
+        )?;
         let input = BatchGetItemInput {
             request_items: request_items.into_iter().map(|(table, keys)| (table, keys.into_core())).collect(),
             return_consumed_capacity: constant!(
@@ -990,10 +1019,11 @@ impl PyCoreClient {
     fn batch_get<'py>(
         &self,
         py: Python<'py>,
-        request_items: BTreeMap<String, KeysArg>,
+        request_items: &Bound<'py, PyAny>,
         return_consumed_capacity: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
+        let request_items: BTreeMap<String, KeysArg> = extract_arg(request_items, "request_items")?;
         let request_items = request_items.into_iter().map(|(table, keys)| (table, keys.into_core())).collect();
         let capacity = constant!(return_consumed_capacity, ReturnConsumedCapacity, "return_consumed_capacity")?;
         self.run(py, async move {
@@ -1061,10 +1091,11 @@ impl PyCoreClient {
     fn transact_get_items<'py>(
         &self,
         py: Python<'py>,
-        transact_items: Vec<TransactGetArg>,
+        transact_items: &Bound<'py, PyAny>,
         return_consumed_capacity: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
+        let transact_items: Vec<TransactGetArg> = extract_arg(transact_items, "transact_items")?;
         let input = TransactGetItemsInput {
             transact_items: transact_items
                 .into_iter()
@@ -1103,12 +1134,13 @@ impl PyCoreClient {
     fn transact_write_items<'py>(
         &self,
         py: Python<'py>,
-        transact_items: Vec<TransactWriteArg>,
+        transact_items: &Bound<'py, PyAny>,
         client_request_token: Option<String>,
         return_consumed_capacity: &str,
         return_item_collection_metrics: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
+        let transact_items: Vec<TransactWriteArg> = extract_arg(transact_items, "transact_items")?;
         let input = TransactWriteItemsInput {
             transact_items: transact_items
                 .into_iter()
@@ -1200,10 +1232,11 @@ impl PyCoreClient {
     fn batch_execute_statement<'py>(
         &self,
         py: Python<'py>,
-        statements: Vec<StatementArg>,
+        statements: &Bound<'py, PyAny>,
         return_consumed_capacity: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
+        let statements: Vec<StatementArg> = extract_arg(statements, "statements")?;
         let input = BatchExecuteStatementInput {
             statements: statements.into_iter().map(StatementArg::into_core).collect::<PyResult<_>>()?,
             return_consumed_capacity: constant!(
@@ -1246,11 +1279,12 @@ impl PyCoreClient {
     fn execute_transaction<'py>(
         &self,
         py: Python<'py>,
-        statements: Vec<StatementArg>,
+        statements: &Bound<'py, PyAny>,
         client_request_token: Option<String>,
         return_consumed_capacity: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
+        let statements: Vec<StatementArg> = extract_arg(statements, "statements")?;
         let input = ExecuteTransactionInput {
             transact_statements: statements.into_iter().map(StatementArg::into_core).collect::<PyResult<_>>()?,
             client_request_token,
