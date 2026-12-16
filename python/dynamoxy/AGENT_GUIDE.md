@@ -523,7 +523,11 @@ latest = await entries.query(account_id="a1", consistent=True).all()  # strongly
 Query builders are immutable: every method returns a new query, so queries can be shared and
 reused. `where()` takes the one sort key condition DynamoDB allows: a comparison, `between()` or
 `begins_with()` (combine bounds with `between()`); on a templated sort key it replaces the prefix
-condition dynamoxy adds. Entries of a `KEYS_ONLY` or `INCLUDE` global index hold only some
+condition dynamoxy adds. Conditions on any other attribute go in `filter()`, and `filter()` of a
+query takes no key attribute of what it reads: both raise `ValidationError` before any request,
+saying what to write instead (and which `index=` to query when the attribute is an index's sort
+key), as do `is_in()`, `!=` or `|` in `where()`. A query by an index's partition key needs
+`index=` (`users.query(index=User.by_email, email=...)`). Entries of a `KEYS_ONLY` or `INCLUDE` global index hold only some
 attributes: model reads of one need `.hydrate()` (the full items) or `.project(...)` (dicts of the
 attributes it holds) and raise `ValueError` otherwise, before any request; `count()` and
 `exists()` need neither. Local indexes read the missing attributes from the table.
@@ -1293,7 +1297,7 @@ DynamoxyError
 
 | Error | Raised when | What to do |
 | --- | --- | --- |
-| `ValidationError` | A value or request is invalid (before any I/O for models: constructor, assignment, update actions, key values); `.errors` lists fields. Not a `ValueError` | Fix the input (400/422) |
+| `ValidationError` | A value or request is invalid (before any I/O for models: constructor, assignment, update actions, key values, query mistakes such as `where()` on a non-key field); `.errors` lists fields. Not a `ValueError` | Fix the input (400/422), or the query the message names |
 | `ItemTooLargeError` | A `ValidationError`: an item is over DynamoDB's 400 KB limit (with its local index entries); in transactions, in `CancellationReason.error` | Store large values elsewhere (S3) and keep a reference |
 | `ItemNotFoundError` | `get_or_raise()`, `one()`, or `update()` of a missing item | 404 or create it |
 | `ItemAlreadyExistsError` | `create()` of an existing key | Conflict; choose another key |
@@ -1303,11 +1307,11 @@ DynamoxyError
 | `TransactionCanceledError` | A transaction was canceled; see `.cancellation_reasons`, `.errors` | Inspect reasons |
 | `TransactionConflictError` | Concurrent transactions on the same items (retried first) | Retry later |
 | `ThrottlingError` | Throughput exceeded after every retry | Back off; raise capacity |
-| `ResourceNotFoundError` | The table or index does not exist | Create it (`ensure_tables`) |
+| `ResourceNotFoundError` | The table or index does not exist; the message names the table (with model, logical name and `table_prefix`) and where it looked, `.table` the physical name | Create it (`ensure_tables`), or fix `region`/`endpoint_url`/`table_prefix` |
 | `ResourceInUseError` | The table exists or is being changed | Wait or skip |
 | `UnprocessedItemsError` | A batch left items unprocessed after every round, or a request of it failed (`.error`) | Retry `.unprocessed` later; check `.error` when `.retryable` is false |
 | `ItemDecodeError` | A stored item does not match its model (another type, a fraction in an `int`) | Fix the data, or declare the stored types (`int \| str`) |
-| `TransportError` | Network failure or timeout (retried first) | Retry later |
+| `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
 | `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`) | Read the item, then decide; never repeat an increment blindly |
 | `CredentialsError`, `AccessDeniedError` | Missing credentials or IAM permissions | Fix configuration |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |

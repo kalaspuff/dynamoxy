@@ -1,4 +1,4 @@
-# 0034: A client bounds its requests in flight and HTTP connections (`max_connections`)
+# 0035: A client bounds its requests in flight and HTTP connections (`max_connections`)
 
 Status: Accepted
 

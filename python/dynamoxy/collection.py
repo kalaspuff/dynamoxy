@@ -21,7 +21,13 @@ from typing import TYPE_CHECKING, Any
 from dynamoxy.errors import ValidationError
 from dynamoxy.expressions import F, or_
 from dynamoxy.query import ItemCheck, Query, Scan
-from dynamoxy.repository import guard_partition, index_key_attributes, projects_attribute, projects_every_field
+from dynamoxy.repository import (
+    guard_partition,
+    index_key_attributes,
+    key_schema,
+    projects_attribute,
+    projects_every_field,
+)
 from dynamoxy.schema import model_of_prefix, schema_of
 
 if TYPE_CHECKING:
@@ -189,6 +195,7 @@ class Collection[M]:
                 consistent=consistent,
                 key_names=index_key_attributes(schema, spec),
                 empty=guard_partition(schema, partition.attribute, value),
+                keys=key_schema(schema, spec, owner="collection query"),
                 **self._selection(schema, spec, query=True),
                 **self._completeness(spec),
             )

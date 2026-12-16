@@ -81,7 +81,7 @@ from dynamoxy.errors import (
 )
 from dynamoxy.events import EventKind
 from dynamoxy.expressions import Condition, ExpressionBuilder, F, UpdateAction, Value, and_, as_condition, or_
-from dynamoxy.query import ItemCheck, Query, Scan
+from dynamoxy.query import ItemCheck, Query, QueryKeys, Scan
 from dynamoxy.schema import (
     WRITE_ID_ATTRIBUTE,
     EntityClaims,
@@ -730,10 +730,14 @@ class Repository[M]:
             key_values = self._stored_query_key(spec, partition_spec, sort_spec, key)
             partition_value = key_values.pop(partition_spec.attribute)
             remaining: dict[str, Any] = dict(key_values)
-        elif spec is None:
-            partition_value, remaining = self._partition_value(partition_spec, key_values)
         else:
-            partition_value, remaining = self.schema.index_key(spec, key_values)
+            try:
+                if spec is None:
+                    partition_value, remaining = self._partition_value(partition_spec, key_values)
+                else:
+                    partition_value, remaining = self.schema.index_key(spec, key_values)
+            except ValueError as error:
+                raise ValueError(f"{error}{self._target_hint(spec, key_values)}") from None
         condition: Condition = F(partition_spec.attribute) == partition_value
         automatic: Condition | None = None
         explicit = False
@@ -790,6 +794,32 @@ class Repository[M]:
             empty=empty,
             **options,
         )
+
+    def _target_hint(self, spec: IndexSpec | None, key_values: Mapping[str, Any]) -> str:
+        """For key arguments that miss the partition key of what a query reads: the target they fit.
+
+        ``users.query(email=...)`` gives the partition key of the index ``by_email``, not the
+        table's: the hint says to add ``index=User.by_email`` (or to leave ``index=`` out).
+        """
+        schema = self.schema
+        targets: list[tuple[IndexSpec | None, FieldSpec | None]] = [
+            (None, schema.partition_key),
+            *((index, index.partition_key) for index in schema.indexes.values()),
+        ]
+        for target, partition in targets:
+            if target is spec or partition is None:
+                continue
+            fields = partition.template.fields if partition.template is not None else ()
+            if not ({partition.name, partition.attribute} & key_values.keys()) and not (
+                fields and all(name in key_values for name in fields)
+            ):
+                continue
+            given = ", ".join(f"{name}=" for name in (fields or (partition.name,)))
+            if target is None:
+                return f"; {given} gives the table's partition key: query the table, without index="
+            argument = index_argument(schema, target)
+            return f"; {given} gives the partition key of index {target.name!r}: query it with {argument}"
+        return ""
 
     def _stored_query_key(
         self, spec: IndexSpec | None, partition: FieldSpec, sort: FieldSpec | None, key: Mapping[str, Any]
@@ -2466,6 +2496,64 @@ def guard_partition(schema: ModelSchema, attribute: str, value: Any) -> bool:
     )
 
 
+def index_argument(schema: ModelSchema, spec: IndexSpec) -> str:
+    """How a query names an index: ``index=User.by_email`` (its class attribute), else ``index='name'``."""
+    from dynamoxy.schema import GlobalIndex, LocalIndex
+
+    for klass in schema.model.__mro__:
+        for attribute, value in vars(klass).items():
+            if isinstance(value, (GlobalIndex, LocalIndex)) and value.name == spec.name:
+                return f"index={schema.model.__name__}.{attribute}"
+    return f"index={spec.name!r}"
+
+
+def key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None = None) -> QueryKeys:
+    """The key of what a query of ``schema`` (``spec``: an index, or the table) reads, for its checks.
+
+    ``owner`` names the call in messages (a model's ``query()`` by default). Built once per
+    target and owner (the schema's indexes do not change).
+    """
+    cache: dict[tuple[str | None, str | None], QueryKeys] = schema.__dict__.setdefault("_query_keys_cache", {})
+    cache_key = (spec.name if spec is not None else None, owner)
+    cached = cache.get(cache_key)
+    if cached is None:
+        cached = cache[cache_key] = _key_schema(schema, spec, owner)
+    return cached
+
+
+def _key_schema(schema: ModelSchema, spec: IndexSpec | None, owner: str | None) -> QueryKeys:
+    partition = spec.partition_key if spec is not None else schema.partition_key
+    sort = spec.sort_key if spec is not None else schema.sort_key
+    assert partition is not None
+    model = schema.model.__name__
+    if owner is None:
+        owner = f"{model}.query({index_argument(schema, spec) if spec is not None else ''})"
+    # Targets with the same partition key whose sort key is another attribute: where() on that
+    # attribute is a query of one of them.
+    alternatives: dict[str, str] = {}
+    targets: list[tuple[IndexSpec | None, FieldSpec | None, FieldSpec | None]] = [
+        (None, schema.partition_key, schema.sort_key),
+        *((index, index.partition_key, index.sort_key) for index in schema.indexes.values()),
+    ]
+    for target, target_partition, target_sort in targets:
+        if target is spec or target_sort is None or target_partition is None:
+            continue
+        if target_partition.attribute != partition.attribute or target_sort.attribute in alternatives:
+            continue
+        alternatives[target_sort.attribute] = (
+            f"with {index_argument(schema, target)}" if target is not None else "the table (without index=)"
+        )
+    return QueryKeys(
+        owner=owner,
+        target=f"index {spec.name!r}" if spec is not None else "the table",
+        partition=partition.attribute,
+        sort=sort.attribute if sort is not None else None,
+        sort_type=sort.codec.key_type() if sort is not None else None,
+        names={spec_.attribute: spec_.name for spec_ in schema.fields.values()},
+        alternatives=alternatives,
+    )
+
+
 def index_key_attributes(schema: ModelSchema, spec: IndexSpec | None) -> tuple[str, ...]:
     """The key attributes of an index entry (table key, then index key), or of a table item."""
     names = list(schema._key_attributes)
@@ -2507,6 +2595,8 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
     """
     names = index_key_attributes(schema, spec)
     options: dict[str, Any] = {"key_names": names}
+    if query:
+        options["keys"] = key_schema(schema, spec)
     if spec is not None and not projects_every_field(schema, spec):
         # Entries of such an index are not complete items: instances decoded from them would hold
         # defaults instead of the stored values (and writing them would store the defaults).
