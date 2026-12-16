@@ -26,7 +26,7 @@ import hmac
 import json
 import re
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload, override
 
 from dynamoxy import _core
 from dynamoxy._utils import number_text, request_identity, stored_identity
@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
     from dynamoxy.client import Client
 
-__all__ = ["Query", "Scan", "cursor_keys", "decode_cursor", "encode_cursor"]
+__all__ = ["CollectionQuery", "CollectionScan", "Query", "Scan", "cursor_keys", "decode_cursor", "encode_cursor"]
 
 
 def encode_cursor(key: dict[str, Any] | None) -> str | None:
@@ -1664,6 +1664,30 @@ class Scan[T](_Reader[T]):
             TypeError: ``as_model=True`` on a read that is not of a model.
         """
         return self._with_projection(*paths, as_model=as_model)  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
+
+
+class CollectionQuery[T](Query[T]):
+    """A query of a collection (``client.collection(Customer, Order).query(...)``), of several models.
+
+    Its ``filter()`` and ``where()`` take conditions of any model, and of several combined
+    (``(Order.status == "paid") | (Customer.name == "Ada")``): a model's own query takes only its own.
+    """
+
+    if TYPE_CHECKING:  # Query's at runtime
+
+        @override
+        def filter(self, *conditions: Condition[Any]) -> Self: ...
+        @override
+        def where(self, *conditions: Condition[Any]) -> Self: ...
+
+
+class CollectionScan[T](Scan[T]):
+    """A scan of a collection, of several models: its ``filter()`` takes conditions of any model."""
+
+    if TYPE_CHECKING:  # Scan's at runtime
+
+        @override
+        def filter(self, *conditions: Condition[Any]) -> Self: ...
 
 
 def _projection_decoder(

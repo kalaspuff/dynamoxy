@@ -231,6 +231,14 @@ async def transactions(client: dynamoxy.Client, ada: User, wallet: Wallet) -> No
 async def collections(client: dynamoxy.Client) -> None:
     items = await client.collection(Customer, Order).query(customer_id="c1").all()
     assert_type(items, list[Customer | Order])
+    # A collection reads several models: its filters take conditions of any, and of several combined.
+    shop = client.collection(Customer, Order)
+    query = shop.query(customer_id="c1").where(Order.sk.begins_with("order#")).filter(Order.order_id == "o1")
+    assert_type(query, dynamoxy.query.CollectionQuery[Customer | Order])
+    assert_type(await shop.scan().filter((Order.order_id == "o1") | Customer.sk.exists()).all(), list[Customer | Order])
+    shop.scan().filter(dynamoxy.or_(Order.order_id == "o1", Customer.customer_id == "c1"))
+    # A model's own reads take no such combination.
+    Order.scan(client).filter((Order.order_id == "o1") | (Customer.customer_id == "c1"))  # type: ignore[arg-type]  # pyrefly accepts: solves the type of both as Condition[Customer | Order]
 
 
 async def errors(client: dynamoxy.Client) -> None:
@@ -451,10 +459,14 @@ async def model_owners(client: dynamoxy.Client, ada: User, admin: Admin, order: 
     # pyright, pyrefly and ty; mypy reads Admin.level as User's there, since type[Admin] fits
     # Attr.__get__'s owner: type[M] for M = User. Its update actions are refused by all four.)
     await order.update(dynamoxy.F("note").set("x"), condition=dynamoxy.F("note").not_exists())
-    # Conditions of two models do not combine (pyright and mypy refuse the & itself, ty types it
-    # Condition[User & Order], which no read or write takes).
-    User.scan(client).filter((User.visits > 1) & (Order.order_id == "o1"))  # type: ignore[operator]  # pyrefly accepts: solves the type of both as Condition[Order | User]
+    # Conditions of two models combine to a Condition[Never] (ty: Condition[User & Order]), which
+    # only reads of several models (collections) take.
+    User.scan(client).filter((User.visits > 1) & (Order.order_id == "o1"))  # type: ignore[arg-type]  # pyrefly accepts: solves the type of both as Condition[Order | User]
     User.scan(client).filter(dynamoxy.and_(User.visits > 1, Order.order_id == "o1"))  # type: ignore[arg-type]  # pyrefly accepts: solves the type of both as Condition[Order | User]
+    assert_type(User.tags.contains("a"), dynamoxy.Condition[User])
+    assert_type(User.tags.size() > 1, dynamoxy.Condition[User])
+    await ada.save(condition=Order.order_id.contains("o"))  # type: ignore[arg-type]
+    User.scan(client).filter(Order.order_id.size() > 1)  # type: ignore[arg-type]
     assert_type(dynamoxy.or_(User.visits > 1, User.name == "Ada"), dynamoxy.Condition[User])
 
     users = client.model(User)

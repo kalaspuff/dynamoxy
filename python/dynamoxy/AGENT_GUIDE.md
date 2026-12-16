@@ -106,7 +106,8 @@ members (`Order.status == OrderStatus.PAID`). `field(default=...)` and `default_
 the field's type. Paths, conditions and update actions belong to the model they are read from
 (`User.visits` is an `Attr[int, User]`, `User.visits > 3` a `Condition[User]`): a model's writes,
 filters and transaction steps refuse another model's (`await user.update(Order.total.set(1))`), and
-accept those of its base classes and untyped `F("x")` paths. Annotate a condition you pass around
+accept those of its base classes and untyped `F("x")` paths; a collection's reads take any of its
+models' conditions, also combined (`(Order.status == "paid") | Customer.name.exists()`). Annotate a condition you pass around
 `dynamoxy.Condition[User]` (a bare `dynamoxy.Condition` is any model's). Paths of pydantic models
 (`dynamoxy.attr(Wallet.balance)`) have no owner and are taken anywhere. ty 1.4 misses a misspelled option of `testing.memory_client()` (other checkers
 refuse it), and it ignores `# type: ignore[code]` with other checkers' codes (mypy's `arg-type`):
