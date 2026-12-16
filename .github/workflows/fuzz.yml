@@ -11,7 +11,10 @@ name: Fuzz
 # examples a machine every week, where the regular suite runs a few dozen, and 200 on pull
 # requests that change the machines. A failure prints the shrunk sequence of steps and a
 # `@reproduce_failure` blob: turn the sequence into a regular regression test, then fix the
-# library (CONTRIBUTING.md, Property tests).
+# library (CONTRIBUTING.md, Property tests). The same job runs the differential test of the
+# in-memory backend against MiniStack (tests/integration/test_backend_differential.py): a
+# divergence is a memory-backend bug to fix, or a MiniStack difference to list there and in
+# docs/parity.
 
 on:
   schedule:
@@ -24,6 +27,7 @@ on:
       - ".github/workflows/fuzz.yml"
       - "tests/invariants.py"
       - "tests/integration/test_*_invariants.py"
+      - "tests/integration/test_backend_differential.py"
   workflow_dispatch:
     inputs:
       seconds:
@@ -120,6 +124,7 @@ jobs:
           - test_model_invariants.py::TestMembers
           - test_model_invariants.py::TestPydanticMembers
           - test_single_table_invariants.py::TestSingleTable
+          - test_backend_differential.py::test_backends_agree
     env:
       UV_LOCKED: "1"
     steps:
@@ -133,7 +138,7 @@ jobs:
           python-version: "3.14"
           enable-cache: true
       - run: uv sync
-      - name: Run the state machine
+      - name: Run the property test
         run: uv run pytest "tests/integration/$MACHINE" -p no:logging --timeout=0 --hypothesis-show-statistics
         env:
           MACHINE: ${{ matrix.machine }}

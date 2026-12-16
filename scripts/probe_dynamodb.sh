@@ -13,7 +13,12 @@
 # hour, and the window of point-in-time restores (about 10 minutes, waiting for an index). ROUND 5
 # asks what a parallel scan does with an ExclusiveStartKey another segment returned (issue #328):
 # DynamoDB's documentation says a Scan "must specify the same segment whose previous Scan returned"
-# it, not whether it refuses another (dynamoxy refuses such cursors before the request).
+# it, not whether it refuses another (dynamoxy refuses such cursors before the request). ROUND 6
+# asks what tests/integration/test_backend_differential.py found the emulators disagreeing on:
+# comparisons of missing attributes, a condition's first operand named again, paths into key
+# attributes, REMOVE under a missing parent, an update of a key attribute whose condition fails,
+# projections that match nothing in TransactGetItems, and whether a transaction's validation
+# errors come as a whole or as cancellation reasons.
 #
 # It creates a few tables named dynamoxy-probe-<random>-*, writes to them, and deletes them at the
 # end (also when interrupted). It costs cents: on-demand tables (round 1 also has one provisioned
@@ -40,9 +45,9 @@ fi
 P="dynamoxy-probe-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
 ROUND="${1:-1}"
 case "$ROUND" in
-1 | 2 | 3 | 4 | 5) ;;
+1 | 2 | 3 | 4 | 5 | 6) ;;
 *)
-    echo "Unknown round $ROUND: give 1, 2, 3, 4 or 5." >&2
+    echo "Unknown round $ROUND: give 1, 2, 3, 4, 5 or 6." >&2
     exit 2
     ;;
 esac
@@ -693,6 +698,64 @@ BODY=1 probe seg-other "Scan segment 1 of 2 from that key (another segment)" sca
 BODY=1 probe seg-other-total "Scan segment 0 of 4 from that key (another number of segments)" scan --table-name "$P-seg" --segment 0 --total-segments 4 --limit 3 --exclusive-start-key "$START"
 BODY=1 probe seg-other-total-3 "Scan segment 3 of 4 from that key" scan --table-name "$P-seg" --segment 3 --total-segments 4 --limit 3 --exclusive-start-key "$START"
 probe seg-whole "Scan of the whole table (no segment) from that key" scan --table-name "$P-seg" --limit 3 --exclusive-start-key "$START"
+}
+
+round6() {
+create "$P-diff" --billing-mode PAY_PER_REQUEST \
+    --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=gk,AttributeType=S \
+    --key-schema AttributeName=pk,KeyType=HASH \
+    --global-secondary-indexes '[{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}}]'
+wait_active "$P-diff"
+local T="$P-diff"
+probe setup "item" put-item --table-name "$T" --item '{"pk": {"S": "x"}, "gk": {"S": "g"}, "a": {"S": "s"}, "b": {"S": "t"}, "m": {"M": {"x": {"N": "1"}}}}' >/dev/null
+
+log "## Comparisons of missing attributes (MiniStack: equal; DynamoDB Local: = false, <> true)"
+probe missing-eq "a condition q = r, both missing" put-item --table-name "$T" --item '{"pk": {"S": "y"}}' --condition-expression "q = r"
+probe missing-ne "a condition q <> r, both missing" put-item --table-name "$T" --item '{"pk": {"S": "y"}}' --condition-expression "q <> r"
+probe missing-ne-value "a condition q <> :v, q missing" put-item --table-name "$T" --item '{"pk": {"S": "y"}}' --condition-expression "q <> :v" --expression-attribute-values '{":v": {"N": "1"}}'
+
+log "## A first operand its other operands name again (DynamoDB Local refuses each; dynoxide-rs captured contains)"
+for expression in "a = a" "a < a" "m.x = m.x" "a IN (b, a)" "a BETWEEN b AND a" "begins_with(a, a)" "contains(a, a)" "attribute_type(a, a)" "size(a) = a"; do
+    probe "distinct-${expression// /_}" "a filter $expression" scan --table-name "$T" --filter-expression "$expression"
+done
+probe distinct-placeholders "a filter #x = #y, both placeholders naming a" scan --table-name "$T" --filter-expression "#x = #y" --expression-attribute-names '{"#x": "a", "#y": "a"}'
+
+log "## Paths into key attributes (DynamoDB Local: Key attributes must be scalars)"
+probe keypath-projection "GetItem projecting pk.x" get-item --table-name "$T" --key '{"pk": {"S": "x"}}' --projection-expression "pk.x"
+probe keypath-index-projection "GetItem projecting gk[0] (an index key)" get-item --table-name "$T" --key '{"pk": {"S": "x"}}' --projection-expression "gk[0]"
+probe keypath-condition "PutItem with attribute_exists(gk.x)" put-item --table-name "$T" --item '{"pk": {"S": "y"}}' --condition-expression "attribute_exists(gk.x)"
+probe keypath-update-operand "UpdateItem SET c = pk.x" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' --update-expression "SET c = pk.x"
+BODY=1 probe keypath-transaction "TransactWriteItems ConditionCheck attribute_exists(gk.x) (DynamoDB Local: ConditionalCheckFailed)" transact-write-items \
+    --transact-items "[{\"ConditionCheck\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"x\"}}, \"ConditionExpression\": \"attribute_exists(gk.x)\"}}]"
+
+log "## REMOVE and DELETE under a missing parent"
+probe remove-missing-parent "UpdateItem REMOVE q.x (no q)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' --update-expression "REMOVE q.x"
+probe remove-missing-item "UpdateItem REMOVE q.x of an item that does not exist" update-item --table-name "$T" --key '{"pk": {"S": "none"}}' --update-expression "REMOVE q.x"
+probe delete-missing-parent "UpdateItem DELETE q.x :s (no q)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' --update-expression "DELETE q.x :s" --expression-attribute-values '{":s": {"SS": ["a"]}}'
+probe remove-missing-member "UpdateItem REMOVE m.q (m a map without q)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' --update-expression "REMOVE m.q"
+probe remove-creates "UpdateItem REMOVE a of an item that does not exist, ALL_NEW (DynamoDB Local adds the key)" update-item --table-name "$T" --key '{"pk": {"S": "new"}}' --update-expression "REMOVE a" --return-values ALL_NEW
+probe remove-creates-get "GetItem of that item" get-item --table-name "$T" --key '{"pk": {"S": "new"}}' --consistent-read
+
+log "## An update of a key attribute whose condition fails (dynoxide-rs: refused first; DynamoDB Local: the condition first)"
+probe key-update-condition "UpdateItem SET pk = :v with attribute_exists(q)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET pk = :v" --condition-expression "attribute_exists(q)" --expression-attribute-values '{":v": {"S": "y"}}'
+probe same-path-projection "GetItem projecting a, a (conflict or overlap?)" get-item --table-name "$T" --key '{"pk": {"S": "x"}}' --projection-expression "a, a"
+probe same-path-update "UpdateItem SET a = :v, a = :v (conflict or overlap?)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET a = :v, a = :v" --expression-attribute-values '{":v": {"S": "y"}}'
+
+log "## TransactGetItems projecting nothing of an item (MiniStack: no Item; DynamoDB Local: an empty Item)"
+probe tget-empty-projection "TransactGetItems projecting q of the item" transact-get-items \
+    --transact-items "[{\"Get\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"x\"}}, \"ProjectionExpression\": \"q\"}}]"
+
+log "## Validation errors in transactions: as a whole, or as a cancellation reason"
+BODY=1 probe tx-index-key-type "TransactWriteItems Put of gk as a number (DynamoDB Local: reason ValidationError)" transact-write-items \
+    --transact-items "[{\"Put\": {\"TableName\": \"$T\", \"Item\": {\"pk\": {\"S\": \"z\"}, \"gk\": {\"N\": \"1\"}}}}]"
+BODY=1 probe tx-index-key-empty "TransactWriteItems Update SET gk = '' (DynamoDB Local: as a whole)" transact-write-items \
+    --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"x\"}}, \"UpdateExpression\": \"SET gk = :v\", \"ExpressionAttributeValues\": {\":v\": {\"S\": \"\"}}}}]"
+BODY=1 probe tx-remove-missing-parent "TransactWriteItems Update REMOVE q.x (DynamoDB Local: as a whole)" transact-write-items \
+    --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"x\"}}, \"UpdateExpression\": \"REMOVE q.x\"}}]"
+BODY=1 probe tx-precision "TransactWriteItems Update SET n = :a + :b beyond 38 digits (DynamoDB Local: as a whole)" transact-write-items \
+    --transact-items "[{\"Update\": {\"TableName\": \"$T\", \"Key\": {\"pk\": {\"S\": \"x\"}}, \"UpdateExpression\": \"SET n = :a + :b\", \"ExpressionAttributeValues\": {\":a\": {\"N\": \"1\"}, \":b\": {\"N\": \"1E+125\"}}}}]"
 }
 
 "round$ROUND"
