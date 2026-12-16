@@ -27,7 +27,7 @@ import dataclasses
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from decimal import Decimal
+from decimal import Context, Decimal
 from typing import Any, Literal
 
 import pytest
@@ -867,6 +867,9 @@ def short(value: Any) -> Any:
 # ---- outcomes --------------------------------------------------------------------------------
 
 
+NUMBERS = Context(prec=50, Emin=-200, Emax=200)
+
+
 def canonical(value: Any) -> Any:
     """A hashable, order-insensitive form of a value, telling DynamoDB types apart."""
     if isinstance(value, bool):
@@ -874,7 +877,8 @@ def canonical(value: Any) -> Any:
     if value is None:
         return ("NULL",)
     if isinstance(value, (int, Decimal)):
-        return ("N", str(Decimal(value).normalize()) if value else "0")
+        # At 50 digits: normalize() rounds to the context's precision (28 by default).
+        return ("N", str(Decimal(value).normalize(NUMBERS)) if value else "0")
     if isinstance(value, str):
         return ("S", value)
     if isinstance(value, bytes):
@@ -1051,14 +1055,29 @@ class Quirk:
     memory: Outcome
     ministack: Outcome
 
-    def conditions(self) -> list[tuple[str, dict[str, str]]]:
-        """Every condition and filter expression of the request, with its names."""
-        found = []
+    def stored(self, table: str, key: Mapping[str, Any]) -> dict[str, Any] | None:
+        """The item with ``key`` as stored before the request (in the in-memory backend)."""
+        wanted = canonical(dict(key))
+        for item in self.before[table]:
+            if canonical({name: item.get(name) for name in key}) == wanted:
+                return item
+        return None
+
+    def conditions(self) -> list[tuple[str, dict[str, str], list[dict[str, Any] | None]]]:
+        """Every condition and filter expression of the request, with its names and the items it
+        runs against: the stored item of a write's key (``None`` when there is none), every item
+        of the table for a filter."""
+        found: list[tuple[str, dict[str, str], list[dict[str, Any] | None]]] = []
         for part in [self.request, *self.request.get("transact_items", ())]:
             names = part.get("expression_attribute_names") or {}
-            for field in ("condition_expression", "filter_expression"):
-                if part.get(field):
-                    found.append((part[field], names))
+            table = str(part.get("table_name"))
+            if part.get("filter_expression"):
+                found.append((part["filter_expression"], names, list(self.before.get(table, []))))
+            if part.get("condition_expression"):
+                key = part.get("key")
+                if key is None:
+                    key = {name: part["item"][name] for name in TABLE_KEYS[table] if name and name in part["item"]}
+                found.append((part["condition_expression"], names, [self.stored(table, key)]))
         return found
 
 
@@ -1090,8 +1109,7 @@ def compares_missing(quirk: Quirk) -> bool:
         re.compile(rf"{operand} (?:=|<>|<=|>=|<|>) {operand}"),
         re.compile(rf"{operand} IN \(((?:{PATH}|:v\d+|size\({PATH}\))(?:, (?:{PATH}|:v\d+|size\({PATH}\)))*)\)"),
     ]
-    items = [item for table_items in quirk.before.values() for item in table_items] + [None]
-    for text, names in quirk.conditions():
+    for text, names, items in quirk.conditions():
         for pattern in patterns:
             for left, right in pattern.findall(text):
                 others = re.findall(PATH, right)
@@ -1110,22 +1128,17 @@ def adds_no_key_only_item(quirk: Quirk) -> bool:
     if quirk.operation.operation == "TransactWriteItems":
         # Its capacity counts the item MiniStack does not add.
         return any(
-            action["kind"] == "update"
-            and not any(
-                canonical(dict(action["key"])) == canonical({name: item.get(name) for name in action["key"]})
-                for item in quirk.before[table_of(action, quirk)]
-            )
+            action["kind"] == "update" and quirk.stored(str(action["table_name"]), action["key"]) is None
             for action in quirk.request["transact_items"]
         )
     if quirk.operation.operation != "UpdateItem":
         return False
     key = quirk.request["key"]
-    return quirk.memory.output["attributes"] in (canonical(key), None) and quirk.ministack.output["attributes"] is None
-
-
-def table_of(action: Mapping[str, Any], quirk: Quirk) -> str:
-    """The logical name of the table a request part names (the in-memory client has no prefix)."""
-    return str(action["table_name"])
+    return (
+        quirk.stored(str(quirk.request["table_name"]), key) is None
+        and quirk.memory.output["attributes"] in (canonical(key), None)
+        and quirk.ministack.output["attributes"] is None
+    )
 
 
 def empty_projection_as_none(quirk: Quirk) -> bool:
@@ -1153,32 +1166,137 @@ def refused_by_ministack(pattern: str) -> Case:
     return matches
 
 
-def stored_before(quirk: Quirk, table: str, key: Mapping[str, Any]) -> bool:
-    """Whether the item with ``key`` was stored before the request (in the in-memory backend)."""
-    wanted = canonical(dict(key))
-    return any(canonical({name: item.get(name) for name in key}) == wanted for item in quirk.before[table])
-
-
 def removes_under_missing_item(quirk: Quirk) -> bool:
-    """REMOVE or DELETE of a nested path of an item that does not exist: MiniStack changes nothing."""
-    if quirk.ministack.error is not None or "document path provided in the update expression is invalid" not in (
-        quirk.memory.message or ""
-    ):
+    """REMOVE or DELETE of a nested path of an item that does not exist: MiniStack changes nothing
+    (in a transaction that another action cancels, its reason for the update is None)."""
+    if "document path provided in the update expression is invalid" not in (quirk.memory.message or ""):
         return False
-    updates = [quirk.request] if quirk.operation.operation == "UpdateItem" else []
-    if quirk.operation.operation == "TransactWriteItems":
-        updates = [action for action in quirk.request["transact_items"] if action["kind"] == "update"]
-    return any(not stored_before(quirk, str(update["table_name"]), update["key"]) for update in updates)
+
+    def missing(update: Mapping[str, Any]) -> bool:
+        return update["kind"] == "update" and quirk.stored(str(update["table_name"]), update["key"]) is None
+
+    if quirk.operation.operation == "UpdateItem":
+        return (
+            quirk.ministack.error is None
+            and quirk.stored(str(quirk.request["table_name"]), quirk.request["key"]) is None
+        )
+    if quirk.operation.operation != "TransactWriteItems":
+        return False
+    actions = quirk.request["transact_items"]
+    if quirk.ministack.error is None:
+        return any(missing(action) for action in actions)
+    memory, ministack = quirk.memory.reasons, quirk.ministack.reasons
+    if memory is None or ministack is None or not len(memory) == len(ministack) == len(actions):
+        return False
+    return memory != ministack and all(
+        mine == theirs or (mine == "ValidationError" and theirs == "None" and missing(action))
+        for mine, theirs, action in zip(memory, ministack, actions, strict=True)
+    )
 
 
-def refused_by_memory(pattern: str) -> Case:
-    """The in-memory backend refused the request with a message matching ``pattern``; MiniStack took it."""
+def approximate_size(value: Any) -> int:
+    """About the bytes DynamoDB counts for a value (Developer Guide, Item sizes); close enough for
+    the sizes ``BIG`` generates, which lie at least 100 bytes from a limit."""
+    if isinstance(value, str):
+        return len(value.encode())
+    if isinstance(value, bytes):
+        return len(value)
+    if isinstance(value, bool) or value is None:
+        return 1
+    if isinstance(value, (int, Decimal)):
+        return len(Decimal(value).as_tuple().digits) // 2 + 2
+    if isinstance(value, (set, frozenset)):
+        return sum(approximate_size(element) for element in value)
+    if isinstance(value, list):
+        return 3 + sum(1 + approximate_size(element) for element in value)
+    if isinstance(value, dict):
+        return 3 + sum(len(name.encode()) + 1 + approximate_size(element) for name, element in value.items())
+    return 0
+
+
+def item_over_limit(table: str, item: Mapping[str, Any]) -> bool:
+    """Whether ``item`` exceeds 400 KB, counted with its entry in the ALL local index (docs/parity
+    'Size limits': the entry counts as the item, so 204,800 bytes are the limit there)."""
+    size = sum(len(name.encode()) + approximate_size(value) for name, value in item.items())
+    indexed = table == MAIN and isinstance(item.get("ls"), str) and item["ls"] != ""
+    return size * (2 if indexed else 1) > 409_600
+
+
+def too_large(quirk: Quirk) -> bool:
+    """The in-memory backend refused an item over 400 KB, which MiniStack took (or answered otherwise).
+
+    Puts are measured here; an update that grows an item (copying a large attribute) counts when the
+    item it updates was stored with a large attribute already.
+    """
+    if not re.search(r"Item size (to update )?has exceeded the maximum allowed size", quirk.memory.message or ""):
+        return False
+    parts = [quirk.request, *quirk.request.get("transact_items", ())]
+    batch = quirk.request.get("request_items")
+    if quirk.operation.operation == "BatchWriteItem" and batch:
+        parts = [
+            {"table_name": table, "item": item}
+            for table, writes in batch.items()
+            for kind, item in writes
+            if kind == "put"
+        ]
+    for part in parts:
+        table = str(part.get("table_name"))
+        if "item" in part and item_over_limit(table, part["item"]):
+            return True
+        if part.get("update_expression") and "key" in part:
+            stored = quirk.stored(table, part["key"])
+            if stored is not None and approximate_size(stored) > 200_000:
+                return True
+    return False
+
+
+def beyond_38_digits(quirk: Quirk) -> bool:
+    """The in-memory backend refused arithmetic whose exact result needs more than 38 significant
+    digits or lies outside 1E-130 to 1E+126, which MiniStack stored: checked over every sum and
+    difference of the request's numbers and the stored item's."""
+    if not re.search(r"more than 38 significant digits|Number overflow|Number underflow", quirk.memory.message or ""):
+        return False
+    exact = Context(prec=400, Emin=-999, Emax=999)
+    numbers: list[Decimal] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, (int, Decimal)) and not isinstance(value, bool):
+            numbers.append(Decimal(value))
+        elif isinstance(value, dict):
+            for element in value.values():
+                collect(element)
+        elif isinstance(value, (list, set, frozenset)):
+            for element in value:
+                collect(element)
+
+    for part in [quirk.request, *quirk.request.get("transact_items", ())]:
+        collect(part.get("expression_attribute_values") or {})
+        if "key" in part:
+            collect(quirk.stored(str(part.get("table_name")), part["key"]) or {})
+    for left in numbers:
+        for right in numbers:
+            for result in (exact.add(left, right), exact.subtract(left, right)):
+                if not result:
+                    continue
+                digits = len(result.normalize(exact).as_tuple().digits)
+                if digits > 38 or result.adjusted() >= 126 or result.adjusted() < -130:
+                    return True
+    return False
+
+
+def refused_by_memory(pattern: str, *, or_other_problem: bool = False) -> Case:
+    """The in-memory backend refused the request with a message matching ``pattern``; MiniStack took
+    it, or with ``or_other_problem`` refused it with a ValidationException for another problem of
+    the same request (one MiniStack does check, found where it does not look for this one)."""
     expression = re.compile(pattern)
 
     def matches(quirk: Quirk) -> bool:
+        ministack_agrees = quirk.ministack.error is None or (
+            or_other_problem and quirk.memory.code == quirk.ministack.code == "ValidationException"
+        )
         return (
             quirk.memory.error is not None
-            and quirk.ministack.error is None
+            and ministack_agrees
             and expression.search(quirk.memory.message or "") is not None
         )
 
@@ -1216,7 +1334,7 @@ QUIRKS: list[tuple[str, str, Case]] = [
     (
         "accepts an empty string or binary as a key value",
         "Developer Guide, Supported data types: key attributes cannot be empty",
-        refused_by_memory(r"key attribute cannot contain an empty (string|binary) value"),
+        refused_by_memory(r"key attribute cannot contain an empty (string|binary) value", or_other_problem=True),
     ),
     (
         "takes values of the wrong type for an expression's operators and functions",
@@ -1247,7 +1365,7 @@ QUIRKS: list[tuple[str, str, Case]] = [
     (
         "takes items over 400 KB, counted with their local index entries",
         "docs/parity 'Size limits' (#93): DynamoDB refuses them, measured to the byte",
-        refused_with(r"Item size (to update )?has exceeded the maximum allowed size"),
+        too_large,
     ),
     (
         "adds no item for an update of a missing item that leaves only its key",
@@ -1257,7 +1375,7 @@ QUIRKS: list[tuple[str, str, Case]] = [
     (
         "stores the result of arithmetic beyond 38 significant digits or DynamoDB's range",
         "Developer Guide, Supported data types (Number): up to 38 digits of precision, exceeding them is an exception",
-        refused_with(r"more than 38 significant digits|Number overflow|Number underflow"),
+        beyond_38_digits,
     ),
     (
         "takes an unknown type name in attribute_type",
