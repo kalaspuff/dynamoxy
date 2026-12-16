@@ -541,7 +541,8 @@ to write instead:
 - A query by an index's partition key needs `index=` (`users.query(index=User.by_email,
   email=...)`); without it the partition key is missing (`ValueError`, naming the index).
 - Entries of a `KEYS_ONLY` or `INCLUDE` global index hold only some attributes: model reads of
-  one need `.hydrate()` (the full items) or `.project(...)` (dicts of the attributes it holds);
+  one need `.hydrate()` (the full items) or `.project(...)` (dicts of the attributes it holds),
+  and raise `ValueError` otherwise;
   `count()` and `exists()` need neither. Local indexes read the missing attributes from the
   table. Query filters on attributes an index does not hold, and projections of them from a
   global index without `.hydrate()`, raise `ValidationError` (DynamoDB refuses them); a scan
@@ -550,7 +551,7 @@ to write instead:
   always read; other fields take their defaults, and required ones stay unset, raising
   `AttributeError` when read). They can be `update()`d, `delete()`d and `refresh()`ed by the key
   as read; writes that store the whole item (`create()`, `put()`, `save()`, upserts, batch and
-  transaction writes) and `copy()` of them raise `ValueError`.
+  transaction writes), `copy()` and `copy.replace()` of them raise `ValueError`.
 
 Reads are eventually consistent by default. `consistent=True` (on `get`, `query`, `scan` and
 `count`) reflects every write that succeeded before the read, at twice the read cost: use it to
