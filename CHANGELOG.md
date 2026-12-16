@@ -215,10 +215,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
-- A hook added (or a model declared) in one thread while another thread routed an event or
-  matched lifecycle hooks could be left out of the cached route for good, and a model without an
-  entity in a table of more than 100 entity models failed every read with `ValueError` (DynamoDB's
-  `IN` takes at most 100 values); its filter now excludes them 100 at a time.
 - An `ItemDecodeError` for a required field whose stored value does not decode (a value its
   enum lacks) also said the item had no such attribute; it reports the decoding problem alone.
 - `Client(table_prefix=None)` was accepted and prefixed every table with `None`; a prefix that
