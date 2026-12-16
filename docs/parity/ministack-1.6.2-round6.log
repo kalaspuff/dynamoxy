@@ -1,0 +1,144 @@
+# dynamoxy DynamoDB probes, round 6, 2026-12-16T20:37:18Z, region us-east-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
+tables: dynamoxy-probe-9b906c-*
+### setup: create dynamoxy-probe-9b906c-diff
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-9b906c-diff", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797453439, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-9b906c-diff", "TableId": "722033bd-0a7f-46bd-8b08-1c153aad767a", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-9b906c-diff/index/gsi"}], "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+### setup: item
+exit: 0
+
+## Comparisons of missing attributes (MiniStack: equal; DynamoDB Local: = false, <> true)
+### missing-eq: a condition q = r, both missing
+exit: 0
+
+### missing-ne: a condition q <> r, both missing
+exit: 255
+err: An error occurred (ConditionalCheckFailedException) when calling the PutItem operation: The conditional request failed
+
+### missing-ne-value: a condition q <> :v, q missing
+exit: 0
+
+## A first operand its other operands name again (DynamoDB Local refuses each; dynoxide-rs captured contains)
+### distinct-a_=_a: a filter a = a
+exit: 0
+out: {"Items": [{"pk": {"S": "x"}, "gk": {"S": "g"}, "a": {"S": "s"}, "b": {"S": "t"}, "m": {"M": {"x": {"N": "1"}}}}, {"pk": {"S": "y"}}], "Count": 2, "ScannedCount": 2, "ConsumedCapacity": null}
+
+### distinct-a_<_a: a filter a < a
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 2, "ConsumedCapacity": null}
+
+### distinct-m.x_=_m.x: a filter m.x = m.x
+exit: 0
+out: {"Items": [{"pk": {"S": "x"}, "gk": {"S": "g"}, "a": {"S": "s"}, "b": {"S": "t"}, "m": {"M": {"x": {"N": "1"}}}}, {"pk": {"S": "y"}}], "Count": 2, "ScannedCount": 2, "ConsumedCapacity": null}
+
+### distinct-a_IN_(b,_a): a filter a IN (b, a)
+exit: 0
+out: {"Items": [{"pk": {"S": "x"}, "gk": {"S": "g"}, "a": {"S": "s"}, "b": {"S": "t"}, "m": {"M": {"x": {"N": "1"}}}}, {"pk": {"S": "y"}}], "Count": 2, "ScannedCount": 2, "ConsumedCapacity": null}
+
+### distinct-a_BETWEEN_b_AND_a: a filter a BETWEEN b AND a
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 2, "ConsumedCapacity": null}
+
+### distinct-begins_with(a,_a): a filter begins_with(a, a)
+exit: 0
+out: {"Items": [{"pk": {"S": "x"}, "gk": {"S": "g"}, "a": {"S": "s"}, "b": {"S": "t"}, "m": {"M": {"x": {"N": "1"}}}}], "Count": 1, "ScannedCount": 2, "ConsumedCapacity": null}
+
+### distinct-contains(a,_a): a filter contains(a, a)
+exit: 255
+err: An error occurred (ValidationException) when calling the Scan operation: Invalid ConditionExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: contains, first operand: [a]
+
+### distinct-attribute_type(a,_a): a filter attribute_type(a, a)
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 2, "ConsumedCapacity": null}
+
+### distinct-size(a)_=_a: a filter size(a) = a
+exit: 0
+out: {"Items": [{"pk": {"S": "y"}}], "Count": 1, "ScannedCount": 2, "ConsumedCapacity": null}
+
+### distinct-placeholders: a filter #x = #y, both placeholders naming a
+exit: 0
+out: {"Items": [{"pk": {"S": "x"}, "gk": {"S": "g"}, "a": {"S": "s"}, "b": {"S": "t"}, "m": {"M": {"x": {"N": "1"}}}}, {"pk": {"S": "y"}}], "Count": 2, "ScannedCount": 2, "ConsumedCapacity": null}
+
+## Paths into key attributes (DynamoDB Local: Key attributes must be scalars)
+### keypath-projection: GetItem projecting pk.x
+exit: 0
+out: {"Item": {}}
+
+### keypath-index-projection: GetItem projecting gk[0] (an index key)
+exit: 0
+out: {"Item": {}}
+
+### keypath-condition: PutItem with attribute_exists(gk.x)
+exit: 255
+err: An error occurred (ConditionalCheckFailedException) when calling the PutItem operation: The conditional request failed
+
+### keypath-update-operand: UpdateItem SET c = pk.x
+exit: 255
+err: An error occurred (ValidationException) when calling the UpdateItem operation: The provided expression refers to an attribute that does not exist in the item
+
+### keypath-transaction: TransactWriteItems ConditionCheck attribute_exists(gk.x) (DynamoDB Local: ConditionalCheckFailed)
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
+
+## REMOVE and DELETE under a missing parent
+### remove-missing-parent: UpdateItem REMOVE q.x (no q)
+exit: 255
+err: An error occurred (ValidationException) when calling the UpdateItem operation: The document path provided in the update expression is invalid for update
+
+### remove-missing-item: UpdateItem REMOVE q.x of an item that does not exist
+exit: 0
+
+### delete-missing-parent: UpdateItem DELETE q.x :s (no q)
+exit: 255
+err: An error occurred (ValidationException) when calling the UpdateItem operation: The document path provided in the update expression is invalid for update
+
+### remove-missing-member: UpdateItem REMOVE m.q (m a map without q)
+exit: 0
+
+### remove-creates: UpdateItem REMOVE a of an item that does not exist, ALL_NEW (DynamoDB Local adds the key)
+exit: 0
+
+### remove-creates-get: GetItem of that item
+exit: 0
+
+## An update of a key attribute whose condition fails (dynoxide-rs: refused first; DynamoDB Local: the condition first)
+### key-update-condition: UpdateItem SET pk = :v with attribute_exists(q)
+exit: 255
+err: An error occurred (ConditionalCheckFailedException) when calling the UpdateItem operation: The conditional request failed
+
+### same-path-projection: GetItem projecting a, a (conflict or overlap?)
+exit: 255
+err: An error occurred (ValidationException) when calling the GetItem operation: Invalid ProjectionExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a]
+
+### same-path-update: UpdateItem SET a = :v, a = :v (conflict or overlap?)
+exit: 255
+err: An error occurred (ValidationException) when calling the UpdateItem operation: Invalid UpdateExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a]
+
+## TransactGetItems projecting nothing of an item (MiniStack: no Item; DynamoDB Local: an empty Item)
+### tget-empty-projection: TransactGetItems projecting q of the item
+exit: 0
+out: {"Responses": [{}]}
+
+## Validation errors in transactions: as a whole, or as a cancellation reason
+### tx-index-key-type: TransactWriteItems Put of gk as a number (DynamoDB Local: reason ValidationError)
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"}]}'
+
+### tx-index-key-empty: TransactWriteItems Update SET gk = '' (DynamoDB Local: as a whole)
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value.
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
+
+### tx-remove-missing-parent: TransactWriteItems Update REMOVE q.x (DynamoDB Local: as a whole)
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "The document path provided in the update expression is invalid for update"}]}'
+
+### tx-precision: TransactWriteItems Update SET n = :a + :b beyond 38 digits (DynamoDB Local: as a whole)
+exit: 0
+body: b'{}'
+
+## cleanup
+deleted dynamoxy-probe-9b906c-diff

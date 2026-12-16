@@ -26,6 +26,7 @@ here. The emulator logs were taken with AWS CLI 1.46.2.
 | [aws-eu-north-1-2026-10-31-round1.log](aws-eu-north-1-2026-10-31-round1.log), [round 2](aws-eu-north-1-2026-10-31-round2.log), [round 3](aws-eu-north-1-2026-10-31-round3.log) | DynamoDB, eu-north-1, 2026-10-31 (AWS CLI 2.37.6) |
 | [ministack-1.5.33-round1.log](ministack-1.5.33-round1.log), [round 2](ministack-1.5.33-round2.log), [round 3](ministack-1.5.33-round3.log) | MiniStack 1.5.33 (the emulator of dynamoxy's e2e tests and CI) |
 | [localstack-2026.3.0-round1.log](localstack-2026.3.0-round1.log), [round 2](localstack-2026.3.0-round2.log), [round 3](localstack-2026.3.0-round3.log) | LocalStack 2026.3.0, whose DynamoDB is DynamoDB Local 3.3.2 |
+| [ministack-1.6.2-round6.log](ministack-1.6.2-round6.log), [localstack-2026.3.0-round6.log](localstack-2026.3.0-round6.log) | Round 6 on MiniStack 1.6.2 and LocalStack 2026.3.0 (AWS CLI 1.46.3); DynamoDB's answers are not in yet |
 
 ## Probing dynamoxy itself
 
@@ -213,6 +214,53 @@ not refused (DynamoDB's answer to them was not measured).
 | `DescribeTimeToLive` of a table deleted and created again | `DISABLED` | same | keeps `ENABLED` |
 | `ReturnItemCollectionMetrics=SIZE` of `PutItem`, `BatchWriteItem`, `TransactWriteItems` (a small collection) | each returns `SizeEstimateRangeGB` `[0.0, 1.0]` | `PutItem` only | none |
 | `PutItem` of 300 KB of binary | accepted | accepted | accepted |
+
+## Differential fuzzing against MiniStack (round 6)
+
+[`tests/integration/test_backend_differential.py`](../../tests/integration/test_backend_differential.py)
+runs generated sequences of requests on the in-memory backend and on MiniStack and compares their
+answers and stored items. Where they disagreed, DynamoDB Local (in LocalStack 2026.3.0) and the
+documentation decided which is right. The in-memory backend was wrong in three cases, now fixed
+(#377): it took a condition whose first operand its other operands name again (`a = a`), paths
+into key attributes (`pk.x`), and `REMOVE` under a missing parent. Round 6 of
+`scripts/probe_dynamodb.sh` asks DynamoDB the questions of this section.
+
+MiniStack 1.6.2 differs from DynamoDB in these cases, which the test leaves out (its `QUIRKS`):
+
+| Request | DynamoDB (source) | MiniStack 1.6.2 |
+| --- | --- | --- |
+| an empty string or binary as a key value (`GetItem`, `TransactGetItems`, `BatchWriteItem`) | refused (Developer Guide, Supported data types) | accepted |
+| a value of the wrong type for an operator or function (`ADD` of a string, `list_append` of strings, `:v < :list`) | refused in the request (API reference; DynamoDB Local) | taken, or refused only as it is applied |
+| a function of an item's attribute of another type (`begins_with(n, :s)` where `n` is a number) | false (Developer Guide, Comparison operator and function reference) | `Incorrect operand type` |
+| two missing attributes compared (`q = r`, `q <> r`) | `=` false, `<>` true (DynamoDB Local; the in-memory backend) | `=` true, `<>` false |
+| `a = a`, `a IN (b, a)`, `begins_with(a, a)`, `attribute_type(a, a)` | `The first operand must be distinct from the remaining operands ...` (DynamoDB Local; dynoxide-rs captured `contains`) | evaluated (refuses `contains` only) |
+| a path into a key attribute (`pk.x`, `gk[0]`) in a projection, condition, filter or update | `Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key: pk` (`IndexKey: gk` for an index key; DynamoDB Local) | read as missing |
+| a projection naming a path twice, or a path and a path inside it, in `TransactGetItems` | refused (Developer Guide; DynamoDB Local) | `InternalError` |
+| a clause twice in an update expression (`SET a = :v SET b = :v`) | refused (Developer Guide; DynamoDB Local) | accepted |
+| `UpdateItem` of an item that does not exist, leaving only its key (`REMOVE a`) | adds the key-only item (API reference, UpdateItem; DynamoDB Local) | adds nothing |
+| `REMOVE q.x` of an item that does not exist | refused: invalid document path (DynamoDB Local) | accepted (refused for an item that exists) |
+| arithmetic beyond 38 significant digits | refused (Developer Guide, Number) | stored |
+| `TransactGetItems` whose projection matches nothing of an item | an empty item (DynamoDB Local; `GetItem` and `BatchGetItem` on every backend) | no item |
+| a query filter on a key attribute, `<>` in a key condition, a key condition value of another type, an unknown `attribute_type` name, `BETWEEN` bounds in the wrong order | refused (API reference, Query; Developer Guide) | accepted |
+| items over 400 KB with their local index entries | refused (round 1) | accepted |
+| `ConsumedCapacity` of `TransactWriteItems` and others | returned (API reference) | left out |
+
+Open questions, which round 6 asks DynamoDB:
+
+- Whether a transaction refuses a validation error as a whole (`ValidationException`) or cancels
+  with a `ValidationError` reason. DynamoDB Local cancels a put of an index key of the wrong type,
+  where the in-memory backend refuses the whole request, and refuses as a whole an update of an
+  index key to `""`, a `REMOVE` under a missing parent and arithmetic beyond 38 digits, where the
+  in-memory backend cancels; MiniStack answers each way in turn. The test leaves these out.
+- Whether an update of a key attribute (`SET pk = :v`) whose condition fails is refused as such
+  (the in-memory backend, after dynoxide-rs) or fails its condition first (DynamoDB Local and
+  MiniStack). The test leaves it out.
+- Whether DynamoDB calls two identical paths of a projection or an update "conflict" (the
+  in-memory backend) or "overlap" (DynamoDB Local and MiniStack). The test compares error
+  classes only.
+- Whether a `ConditionCheck` of `attribute_exists(gk.x)` in `TransactWriteItems` is refused like
+  the same condition of `PutItem`: DynamoDB Local cancels it with `ConditionalCheckFailed`, and
+  the in-memory backend does the same.
 
 ## The emulators
 
