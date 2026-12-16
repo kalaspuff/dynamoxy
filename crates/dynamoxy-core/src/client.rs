@@ -71,6 +71,13 @@ tokio::task_local! {
     static BATCH_DEADLINE: Option<Instant>;
 }
 
+/// Whether a request of a managed batch that failed with `error` ends the batch: an error that is
+/// not retried, or a clock skew error, which the request's own call already retried once (the
+/// host's clock is still off, and every other request would fail the same way).
+fn ends_batch(error: &Error) -> bool {
+    !error.is_retryable() || error.kind() == Some(ErrorKind::ClockSkew)
+}
+
 /// The tokens a retry after `error` takes from the retry budget.
 fn retry_cost_of(error: &Error) -> u32 {
     if error.backs_off_as_throttling() { THROTTLING_RETRY_COST } else { RETRY_COST }
@@ -210,7 +217,7 @@ no_capacity!(
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BatchWriteResult {
     /// Writes not made (normally empty): still unprocessed after `batch_max_rounds` rounds, those
-    /// of a request that failed, and, after an error that is not retried, those never sent.
+    /// of a request that failed, and, after an error that ends the batch, those never sent.
     /// Batch writes are unconditional, so sending them again is safe.
     pub unprocessed: Vec<(String, WriteRequest)>,
     /// Consumed capacity, summed per table.
@@ -225,12 +232,12 @@ pub struct BatchGetResult {
     /// Items found, per table (in no particular order).
     pub items: BTreeMap<String, Vec<Item>>,
     /// Keys not read (normally empty): still unprocessed after `batch_max_rounds` rounds, those of
-    /// a request that failed, and, after an error that is not retried, those never sent.
+    /// a request that failed, and, after an error that ends the batch, those never sent.
     pub unprocessed: BTreeMap<String, KeysAndAttributes>,
     /// Consumed capacity, summed per table.
     pub consumed_capacity: Vec<ConsumedCapacity>,
-    /// Why keys are left, when a request failed: an error that is not retried (validation, access
-    /// denied, a missing table), which stopped the batch (requests in flight finished, no other was
+    /// Why keys are left, when a request failed: an error that ends the batch (one not retried:
+    /// validation, access denied, a missing table; or clock skew), which stopped it (requests in flight finished, no other was
     /// sent), else the last retryable error (throttling, 5xx, transport) of a request that failed
     /// after its attempts in the last round. `None` when DynamoDB returned the requests
     /// unprocessed.
@@ -276,18 +283,19 @@ struct ChunkDone<T> {
     /// Consumed capacity of the chunk's requests.
     consumed: Vec<ConsumedCapacity>,
     /// The error of the chunk's last request, when it failed: the requests it carried are part of
-    /// `left`. After an error that is not retried, the chunk stopped there.
+    /// `left`. After an error that ends the batch (not retried, or clock skew), the chunk stopped
+    /// there.
     error: Option<Error>,
 }
 
 /// What one chunk of a managed batch did, with the chunk's stats.
 type ChunkOutcome<T> = (ChunkDone<T>, OperationStats);
 
-/// Keeps the error a managed batch reports: the first one that is not retried (which ends the
-/// batch), else the last retryable one.
+/// Keeps the error a managed batch reports: the first one that ends the batch ([`ends_batch`]),
+/// else the last retryable one.
 fn keep_error(kept: &mut Option<Error>, error: Option<Error>) {
     let Some(error) = error else { return };
-    if kept.as_ref().is_none_or(Error::is_retryable) {
+    if kept.as_ref().is_none_or(|kept| !ends_batch(kept)) {
         *kept = Some(error);
     }
 }
@@ -1879,7 +1887,7 @@ impl Client {
     ///
     /// Not atomic. Every write ends made or in [`BatchWriteResult::unprocessed`]: a request that
     /// fails with a retryable error after its attempts leaves its writes unprocessed for the next
-    /// round, and one that fails with an error that is not retried stops the batch (requests in
+    /// round, and one that fails with an error that is not retried, or with a clock skew error, stops it (requests in
     /// flight finish, no other is sent) with [`BatchWriteResult::error`] set. The call itself only
     /// fails when a chunk's task did not finish. Requests must not contain the same key twice
     /// (DynamoDB rejects such a chunk).
@@ -1914,7 +1922,7 @@ impl Client {
                     result.unprocessed.extend(done.left);
                     merge_capacity(&mut capacity, done.consumed);
                     keep_error(&mut result.error, done.error);
-                    result.error.as_ref().is_some_and(|error| !error.is_retryable())
+                    result.error.as_ref().is_some_and(ends_batch)
                 },
             )
             .await;
@@ -1938,7 +1946,7 @@ impl Client {
 
     /// Sends the chunks of a managed batch with `send`, `batch_concurrency` at a time (or one
     /// after the other, see [`Self::sequential_chunks`]), and passes each one's outcome to
-    /// `merge`. Once `merge` says stop (an error that is not retried), no other chunk is sent:
+    /// `merge`. Once `merge` says stop (an error that ends the batch), no other chunk is sent:
     /// the chunks in flight are awaited, so their outcome is known, and the chunks never sent are
     /// returned. Fails only when a chunk's task did not finish (it panicked or was cancelled),
     /// after the others did.
@@ -2027,11 +2035,17 @@ impl Client {
     }
 
     /// Whether a managed batch sends a chunk again in its next round after its request failed
-    /// with `error`: a retryable error, but no timeout or lost connection with `retry_timeouts`
-    /// off (nothing is sent again after one; the chunk is reported with the error, and the other
-    /// chunks go on).
-    fn resends_chunk(&self, error: &Error) -> bool {
-        error.is_retryable() && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }))
+    /// with `error` after `attempts` attempts: a retryable error, but no timeout or lost
+    /// connection with `retry_timeouts` off (nothing is sent again after one; the chunk is
+    /// reported with the error, and the other chunks go on). A clock skew error is sent again
+    /// once (`skew_resent`), and only when the request's own call did not retry it already
+    /// (`max_attempts=1`): the SDK corrected its clock from the refusal, and a second refusal
+    /// ends the batch ([`ends_batch`]).
+    fn resends_chunk(&self, error: &Error, attempts: u32, skew_resent: &mut bool) -> bool {
+        if error.kind() == Some(ErrorKind::ClockSkew) {
+            return attempts <= 1 && !std::mem::replace(skew_resent, true);
+        }
+        !ends_batch(error) && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }))
     }
 
     async fn write_chunk(
@@ -2052,6 +2066,8 @@ impl Client {
         let mut reason = "batch_max_rounds";
         // Tokens the resend of a failed request in this round took from the budget.
         let mut resent = 0;
+        // Whether a clock skew error the request's call did not retry was sent again.
+        let mut skew_resent = false;
         let mut done = 0;
         for round in 1..=rounds {
             done = round;
@@ -2074,7 +2090,7 @@ impl Client {
                     // Nothing of a request DynamoDB rejected was applied; a request that timed
                     // out may have been, and writing its items again is harmless.
                     chunk = flatten_writes(input.request_items);
-                    let resend = self.resends_chunk(&failed);
+                    let resend = self.resends_chunk(&failed, call.stats.attempts, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
                         return (ChunkDone { left: chunk, consumed, error }, stats);
@@ -2164,7 +2180,7 @@ impl Client {
                     merge_keys(&mut result.unprocessed, unprocessed);
                     merge_capacity(&mut capacity, done.consumed);
                     keep_error(&mut result.error, done.error);
-                    result.error.as_ref().is_some_and(|error| !error.is_retryable())
+                    result.error.as_ref().is_some_and(ends_batch)
                 },
             )
             .await;
@@ -2201,6 +2217,8 @@ impl Client {
         let mut reason = "batch_max_rounds";
         // Tokens the resend of a failed request in this round took from the budget.
         let mut resent = 0;
+        // Whether a clock skew error the request's call did not retry was sent again.
+        let mut skew_resent = false;
         loop {
             let input = BatchGetItemInput { request_items: std::mem::take(&mut chunk), return_consumed_capacity };
             let call = self.send_batch_get(&input).await;
@@ -2221,7 +2239,7 @@ impl Client {
                 }
                 Err(failed) => {
                     chunk = input.request_items.into_iter().filter(|(_, keys)| !keys.keys.is_empty()).collect();
-                    let resend = self.resends_chunk(&failed);
+                    let resend = self.resends_chunk(&failed, call.stats.attempts, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
                         return (ChunkDone { left: (items, chunk), consumed, error }, stats);

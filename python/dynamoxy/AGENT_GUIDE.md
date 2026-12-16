@@ -723,7 +723,7 @@ Batch writes are unconditional and not atomic, and DynamoDB allows no two writes
 in one request: `batch_put()`, `batch_delete()` and the batch writer keep the last one. They are
 refused for models with unique attributes (guard items need transactions). If items stay
 unprocessed after every retry round, or their request failed (a retryable error in every round,
-or one that is not retried, which stops the batch), `UnprocessedItemsError.unprocessed` lists
+or one that stops the batch: not retried, or a clock skew error), `UnprocessedItemsError.unprocessed` lists
 them, as `("put", item)` or `("delete", key)` pairs of stored dicts (match them to your data by
 key), and `.error` holds the request's error; only the writes that were made update their
 instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
