@@ -17,7 +17,26 @@
   uvicorn picks when it is installed): dynamoxy's test suite runs on both, against the in-memory
   backend and an emulator.
 - AWS Lambda: create the client at module level and reuse it across invocations; dynamoxy
-  connects lazily on first use.
+  connects lazily on first use. Connections idle for longer than `connection_idle_timeout`
+  (30 s) are closed rather than reused, so the first call after a long-frozen environment opens
+  a new connection instead of failing on one the network dropped.
+
+## Connections and concurrency
+
+A client has at most `max_connections` requests in flight (128 by default), and so at most that
+many HTTP connections: hyper opens a connection only when no idle one is free, and each carries
+one request at a time. More calls at once wait for a slot, in the order they came; the wait
+counts in the call's duration and in `RetryPolicy(total_timeout=...)`, and a wait of 100 ms or
+longer emits `request.queued` (`wait_ms`). Measured against an emulator, 500 concurrent calls
+opened 500 sockets without a limit, and 128 with the default.
+
+- Frequent `request.queued` events mean the process sends more at once than its limit: raise
+  `max_connections`, or spread the load over more processes. Each connection to AWS costs a TLS
+  handshake and a file descriptor.
+- Several processes on one host each have their own limit: size it so that their sum stays
+  within the host's file descriptors (`ulimit -n`).
+- `max_connections=None` removes the limit, as before; a burst then opens as many
+  connections as it has calls.
 
 ## Credentials
 

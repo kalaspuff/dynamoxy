@@ -318,6 +318,13 @@ class Client:
         credentials: Static credentials (default: the AWS credential chain).
         timeout: Time limit of one attempt of a request (seconds or ``timedelta``).
         connect_timeout: Time limit to establish a connection.
+        max_connections: Requests the client has in flight at once, and so its HTTP connections
+            (default 128; ``None``: no limit). An attempt takes a slot before its ``timeout``
+            starts and waits for one when all are taken: the wait counts in the call's duration
+            and ``total_timeout``, and one of 100 ms or longer emits ``request.queued``.
+        connection_idle_timeout: Seconds (or a ``timedelta``) an idle HTTP connection stays open
+            for the next request (default 30). A connection idle for longer is closed rather than
+            reused, as one a NAT, a load balancer or a frozen Lambda environment may have dropped.
         retry: Retry policy for throttling, server errors, conflicts and timeouts.
         table_prefix: Prefix added to every table name of models and ``client.table()``
             (``"prod-"``), to separate environments sharing an account.
@@ -349,6 +356,8 @@ class Client:
         credentials: Credentials | None = None,
         timeout: float | timedelta = 10.0,
         connect_timeout: float | timedelta = 3.1,
+        max_connections: int | None = 128,
+        connection_idle_timeout: float | timedelta = 30.0,
         retry: RetryPolicy | None = None,
         table_prefix: str = "",
         table_names: Mapping[str, str] | None = None,
@@ -377,6 +386,8 @@ class Client:
         count(batch_concurrency, "batch_concurrency")
         count(batch_max_rounds, "batch_max_rounds")
         count(event_buffer, "event_buffer")
+        if max_connections is not None:
+            count(max_connections, "max_connections", hint=" (None removes the limit)")
         if store is not None and endpoint_url is not None:
             raise ValueError("pass either store= (in-memory DynamoDB) or endpoint_url=, not both")
         _register_fork_hook()
@@ -386,6 +397,8 @@ class Client:
         self.credentials = credentials
         self.timeout = seconds(timeout, "timeout")
         self.connect_timeout = seconds(connect_timeout, "connect_timeout")
+        self.max_connections = max_connections
+        self.connection_idle_timeout = seconds(connection_idle_timeout, "connection_idle_timeout")
         self.retry = retry if retry is not None else RetryPolicy()
         self.table_prefix = table_prefix
         self.table_names = dict(table_names or {})
@@ -433,6 +446,8 @@ class Client:
             "batch_concurrency": self.batch_concurrency,
             "slow_operation_threshold": self.slow_operation_threshold or 0.0,
             "event_capacity": self.event_buffer,
+            "max_connections": self.max_connections,
+            "connection_idle_timeout": self.connection_idle_timeout,
         }
 
     # ---- lifecycle ------------------------------------------------------------------------

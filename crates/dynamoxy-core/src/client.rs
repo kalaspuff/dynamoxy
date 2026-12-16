@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -235,7 +236,12 @@ struct Inner {
     closed: AtomicBool,
     /// The retry budget (`retry.budget`), shared by every call of the client.
     budget: Option<RetryBudget>,
+    /// Slots for requests in flight (`max_connections`); an attempt holds one while it runs.
+    slots: Option<Arc<Semaphore>>,
 }
+
+/// How long an attempt may wait for a slot before `request.queued` reports the wait.
+const QUEUED_AFTER: Duration = Duration::from_millis(100);
 
 /// What one chunk of a managed batch did.
 struct ChunkDone<T> {
@@ -670,6 +676,7 @@ impl Client {
                 metrics: Metrics::default(),
                 closed: AtomicBool::new(false),
                 budget: config.retry.budget.map(RetryBudget::new),
+                slots: config.max_connections.map(|slots| Arc::new(Semaphore::new(slots.min(Semaphore::MAX_PERMITS)))),
                 config,
             }),
         })
@@ -741,6 +748,51 @@ impl Client {
             (Some(own), Some(batch)) => Some(own.min(batch)),
             (own, batch) => own.or(batch),
         }
+    }
+
+    /// Waits for a slot of `max_connections` (none to wait for without a limit), until
+    /// `deadline`; `Err` when the deadline passed first. A wait of [`QUEUED_AFTER`] or longer
+    /// emits `request.queued`.
+    async fn slot(
+        &self,
+        deadline: Option<Instant>,
+        operation: Operation,
+        table: &str,
+    ) -> std::result::Result<Option<OwnedSemaphorePermit>, ()> {
+        let Some(slots) = &self.inner.slots else { return Ok(None) };
+        if let Ok(permit) = Arc::clone(slots).try_acquire_owned() {
+            return Ok(Some(permit));
+        }
+        let started = Instant::now();
+        let acquire = Arc::clone(slots).acquire_owned();
+        let permit = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, acquire).await.map_err(|_| ())?,
+            None => acquire.await,
+        };
+        // The semaphore is never closed.
+        let permit = permit.map_err(|_| ())?;
+        // `timeout_at` returns a permit that was ready even when the task ran again past the
+        // deadline: no attempt starts then.
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(());
+        }
+        let waited = started.elapsed();
+        if waited >= QUEUED_AFTER {
+            self.emit(EventKind::RequestQueued, || {
+                Event::new(
+                    EventKind::RequestQueued,
+                    format!(
+                        "{} waited {:.0} ms for one of the client's max_connections slots",
+                        operation.as_str(),
+                        waited.as_secs_f64() * 1000.0
+                    ),
+                )
+                .field("operation", operation.as_str())
+                .field("table", table)
+                .field("wait_ms", waited.as_millis())
+            });
+        }
+        Ok(Some(permit))
     }
 
     /// Emits `request.gave_up` for a call that `total_timeout` ended after `attempts` attempts.
@@ -829,9 +881,32 @@ impl Client {
                     sent: false,
                 });
             }
+            // A slot for the attempt, before its timer starts; waiting for one counts in the
+            // call's duration and ends at the deadline like a backoff.
+            let slot = match self.slot(deadline, operation, table).await {
+                Ok(slot) => slot,
+                Err(()) => {
+                    if let Some(error) = last {
+                        self.gave_up_at_deadline(operation, table, attempts, &error);
+                        break Err(error);
+                    }
+                    break Err(Error::Transport {
+                        operation: operation.as_str(),
+                        message: format!(
+                            "not sent: total_timeout of {total_timeout} seconds passed while waiting for one of the \
+                             client's max_connections slots"
+                        ),
+                        retryable: true,
+                        sent: false,
+                    });
+                }
+            };
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
             let timeout = left.map_or(config.timeout(), |left| left.min(config.timeout()));
             attempts += 1;
-            let result = match tokio::time::timeout(timeout, attempt()).await {
+            let result = tokio::time::timeout(timeout, attempt()).await;
+            drop(slot);
+            let result = match result {
                 Ok(result) => result,
                 Err(_) if timeout < config.timeout() => Err(Error::Transport {
                     operation: operation.as_str(),

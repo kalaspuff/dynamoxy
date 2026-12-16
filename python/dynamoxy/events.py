@@ -48,6 +48,7 @@ class EventKind(StrEnum):
     REQUEST_GAVE_UP = "request.gave_up"
     REQUEST_OUTCOME_UNKNOWN = "request.outcome_unknown"
     REQUEST_SLOW = "request.slow"
+    REQUEST_QUEUED = "request.queued"
     BATCH_UNPROCESSED = "batch.unprocessed"
     BATCH_INCOMPLETE = "batch.incomplete"
     TABLE_CREATED = "table.created"

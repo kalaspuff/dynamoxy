@@ -750,3 +750,18 @@ def test_retry_policies_take_throttle_delays_and_a_budget() -> None:
         dynamoxy.RetryPolicy(budget=13)
     with pytest.raises(TypeError, match="budget must be an int"):
         dynamoxy.RetryPolicy(budget=1.5)  # type: ignore[arg-type]
+
+
+async def test_max_connections_bounds_the_requests_in_flight() -> None:
+    async with testing.memory_client(max_connections=2) as client:
+        await client.create_tables(Event)
+        events = client.model(Event)
+        testing.inject_fault(client, operation="GetItem", latency=0.2, times=5)
+        started = asyncio.get_running_loop().time()
+        with testing.capture_events(client, "request.queued") as queued:
+            found = await asyncio.gather(*(events.get("s", seq) for seq in range(5)))
+        # Two at a time: three rounds of 0.2 s, and the three calls that waited say so.
+        assert found == [None] * 5
+        assert asyncio.get_running_loop().time() - started >= 0.6
+        assert len(queued) == 3
+        assert all(int(entry.fields["wait_ms"]) >= 100 for entry in queued)
