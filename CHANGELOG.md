@@ -215,6 +215,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- `update()` (and `tx.update()`) that changed a field a unique templated attribute reads
+  (`email_key = field(template="EMAIL#{tenant_id}#{email}", unique=True)`) rendered the attribute
+  again but left its guard item behind: the new value was not reserved and the old one stayed
+  taken. The update moves the guard now, as `save()` did.
 - A value DynamoDB cannot store (a NaN, a number out of range) in a transaction, a batch, a
   batch writer, a PartiQL statement or a cursor raised `TypeError` or `ValueError` where the same
   value in a `put()` raised `ValidationError`; all raise `ValidationError` now (#304).
