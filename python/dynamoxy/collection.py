@@ -77,6 +77,13 @@ class Collection[M]:
                 self._prefixes[schema.sort_key_prefix] = client.model(model)
             else:
                 assert schema.entity is not None
+                other = self._repositories.get(schema.entity)
+                if other is not None and other.model_class is not model:  # the same model twice is one
+                    raise TypeError(
+                        f"{other.model_class.__name__} and {model.__name__} store the same entity type, "
+                        f"{schema.entity!r}, so the collection cannot tell their items apart: give it one of them "
+                        "(a model of an older shape reads its items on its own, client.model(...))"
+                    )
                 self._repositories[schema.entity] = client.model(model)
         sorts = {schema.sort_key.attribute for schema in prefixed if schema.sort_key is not None}
         if len(sorts) > 1:

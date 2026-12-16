@@ -581,7 +581,8 @@ next_page = await entries.query(account_id="a1").page_size(50).after(page.cursor
 
 Cursors come back from clients: `after()` raises `InvalidCursorError`, a `ValidationError` (a
 400 in an API), before any request, for a cursor dynamoxy did not produce, one of another
-partition, or (model reads) one without the key attributes of what the query reads. By default a cursor is
+partition, one outside the query's sort key condition (another entity's listing of the
+partition), or (model reads) one without the key attributes of what the query reads. By default a cursor is
 base64url JSON of the last key read: clients can read the key values in it and change it. In a
 web API, give the client a secret and cursors are sealed: encrypted, authenticated and bound to
 the operation and the query's table, index and partition, so they neither show keys nor continue another query:
@@ -742,8 +743,9 @@ them, as `("put", item)` or `("delete", key)` pairs of stored dicts (match them 
 key), and `.error` holds the request's error; only the writes that were made update their
 instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
 validation raised) keeps the other writes queued; what its `UnprocessedItemsError` reports is no
-longer queued. A block that raises writes nothing more; `await batch.flush()` writes what is still
-queued.
+longer queued. A block that raises writes nothing more (also no automatic flush of what other tasks
+queue afterwards); `await batch.flush()` writes what is still queued. Tasks can share a writer: a
+flush waits for an earlier one still sending the same key, so the last write queued wins.
 
 A put (`put()`, batch puts) replaces the whole item, attributes that other writers set by
 `update()` included (a "processed" flag, a counter): send it only for new items, or with a
@@ -970,7 +972,9 @@ class Order(Model, table="app", entity="Order"):
   fields the update does not set, and requires them unchanged when it writes: it reads again if
   another writer changed them).
 - `client.collection(Customer, Order).query(customer_id="c1").all()` returns both entity types,
-  decoded by `_type`.
+  decoded by `_type`. Two models of one entity type (an older shape kept for a migration) each
+  read the entity's items on their own, but a collection or `streams.changes()` given both raises
+  `TypeError`: it could not tell which decodes an item.
 - A subclass (`class Admin(Member, entity="Admin")`) has its own repository: `client.model(Member)`
   raises `TypeError` for an `Admin` instance. Document fields refuse instances of subclasses of
   their document class.
@@ -1264,6 +1268,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `connection_idle_timeout` | `30.0` | Idle connections closed after this; lower it for Lambda, where a frozen environment's connections may be gone (and `await client.wait_for_hooks()` before each invocation's `asyncio.run()` ends, so async event hooks finish) |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths; more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | The time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
+| `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left; `request.gave_up` says `reason="deadline"` |
 | `RetryPolicy(budget=..., throttle_base_delay=..., throttle_max_delay=...)` | `500`, `1.0`, `20.0` | The client-wide retry budget (retries stop when an outage spends it; `None` disables it) and the longer backoff after throttling and between rounds of unprocessed batch items |
 | `cursor_secret` | none | Seal cursors in web APIs (section 4, "Pagination") |
 | `table_prefix`, `table_names` | none | Environments sharing an account (section 10) |
@@ -1305,7 +1310,8 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   wrote nothing and can run again; cut after, it may have been applied (guards stay consistent
   with their items), and the instance keeps its old version, so running it again may raise
   `VersionConflictError` or `ItemAlreadyExistsError` caused by its own write: read the item
-  again and check before writing. A transaction applied before the cancellation updates every
+  again and check before writing. Bound request handlers with `with dynamoxy.deadline(seconds):`
+  instead of `asyncio.timeout()`: a write cut at the deadline is settled by its write id. A transaction applied before the cancellation updates every
   instance first; its remaining `after_*` hooks do not run.
 
 ### Credentials and region

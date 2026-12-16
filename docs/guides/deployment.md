@@ -31,10 +31,12 @@
   warning for each.
 - Bound a Lambda invocation (or any request with a deadline) by the time it has: an attempt
   `timeout` of a second or two, `RetryPolicy(total_timeout=...)` below the time the caller waits
-  (API Gateway gives up after 29 s; the function's own timeout), and an `asyncio.timeout()` of
-  `context.get_remaining_time_in_millis() / 1000` minus a margin around the handler's work. A
-  write cut by that deadline may still have been applied (errors and retries, Cancellation):
-  answer it as an unknown outcome (504), not as a failure the client can retry blindly.
+  (API Gateway gives up after 29 s; the function's own timeout), and a `dynamoxy.deadline()` of
+  `context.get_remaining_time_in_millis() / 1000` minus a margin around the handler's work. Its
+  calls end by then as `total_timeout` ends them, so a write cut by it raises
+  `WriteOutcomeUnknownError` after dynamoxy settled what it could, rather than a cancellation
+  that leaves the outcome open (errors and retries, Timeouts): answer an unknown outcome as
+  504, not as a failure the client can retry blindly.
 - Python 3.12 and later warn (`DeprecationWarning: ... is multi-threaded, use of fork() may lead
   to deadlocks`) when a process forks after its first dynamoxy call, which starts the runtime's
   threads. Fork before the first call, or use the `spawn` or `forkserver` start method of
@@ -218,7 +220,8 @@ replicates between Regions in one of two modes, and each changes what holds:
 - [ ] One client per process, created after fork, closed at shutdown.
 - [ ] Retry policy and timeouts fit your latency budget: `RetryPolicy(total_timeout=...)` bounds
       a call's attempts and delays together (see
-      [timeouts](errors-and-retries.md#timeouts)), rather than `asyncio.timeout()` around it.
+      [timeouts](errors-and-retries.md#timeouts)), and `dynamoxy.deadline()` bounds the calls
+      of a request, rather than `asyncio.timeout()` around them.
 - [ ] Logging of `dynamoxy.*` at `INFO` (or `WARNING`) with structured output; alerts on
       `request.gave_up` and `operation.failed`.
 - [ ] OpenTelemetry configured, if you use tracing.
