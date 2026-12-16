@@ -125,7 +125,8 @@ The core retries retryable failures with exponential backoff and full jitter:
   (`InvalidSignatureException: Signature expired: ...`, or a signature error whose response's
   `Date` is more than five minutes from the local clock). The AWS SDK corrects its clock from that response,
   so the attempt is retried once, at once; a second refusal raises `ClockSkewError`, which says
-  to synchronize the clock (NTP), rather than `AccessDeniedError`,
+  to synchronize the clock (NTP), rather than `AccessDeniedError` (a managed batch then ends
+  with its items unprocessed, rather than sending them again in new rounds),
 - timeouts and connection failures (unless `RetryPolicy(retry_timeouts=False)`).
 
 Conditional failures, validation errors and access errors are never retried, nor are the
@@ -379,8 +380,8 @@ items with that `TransportError` in `.error`.
 Managed batches retry unprocessed items for `batch_max_rounds` rounds. A chunk whose request
 fails with a retryable error (throttling, 5xx, a lost connection) after its attempts is sent
 again in the next round, while the other chunks go on. A request that fails with an error that
-is not retried (validation, access denied, a missing table) stops the batch: no other chunk is
-sent, and the requests in flight finish. Either way, if items remain, `UnprocessedItemsError`
+is not retried (validation, access denied, a missing table), or with a clock skew error its own
+retry did not fix, stops the batch: no other chunk is sent, and the requests in flight finish. Either way, if items remain, `UnprocessedItemsError`
 is raised: `.unprocessed` lists the `(kind, item_or_key)` pairs that were not done (everything
 else was), and `.error` (also `__cause__`) holds the request's error, `None` when DynamoDB
 returned the items unprocessed. `.retryable` follows that error. Nothing is silently dropped,
