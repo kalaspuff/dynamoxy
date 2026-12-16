@@ -45,6 +45,7 @@ from hypothesis.stateful import RuleBasedStateMachine
 
 import dynamoxy
 from dynamoxy import PydanticModel, testing
+from dynamoxy.schema import schema_of
 
 LONG = os.environ.get("HYPOTHESIS_PROFILE") == "long"
 
@@ -52,6 +53,8 @@ LONG = os.environ.get("HYPOTHESIS_PROFILE") == "long"
 WRITES = frozenset({"PutItem", "UpdateItem", "DeleteItem", "TransactWriteItems", "BatchWriteItem"})
 #: Cancellations of the operation's task (asyncio.timeout(), a client disconnect): before its
 #: n-th call to DynamoDB is sent, or after it answered.
+#: How many writes of unknown outcome an instance keeps (``repository._PENDING_WRITES``).
+PENDING_WRITES = 4
 CANCELS = tuple(f"cancel_{when}_call_{nth}" for when in ("before", "after") for nth in (1, 2, 3))
 FAULTS = ("lose_response", "lose_then_throttle", "throttling", "refuse_connection", "timeout", "conflict", *CANCELS)
 
@@ -131,6 +134,10 @@ class Held:
 
     label: str
     instance: Any
+    # Its create/put/save writes whose outcome is unknown (cancelled after it was planned, or an
+    # unknown outcome), the last PENDING_WRITES: the item the write stored if it was applied, else
+    # None. Its next create/put/save that finds one of these items stored settles it (ADR 0044).
+    pending: list[dict[str, Any] | None] = dataclasses.field(default_factory=list)
 
     @property
     def partial(self) -> bool:
@@ -280,6 +287,7 @@ class InvariantMachine(RuleBasedStateMachine):
         self.race_items: dict[Any, dict[str, Any]] = {}  # the items after the race
         self.fault: str | None = None
         self.counter = 0
+        self.cancel_planned = False  # whether the last cancellation came once the write was planned
 
     def teardown(self) -> None:
         try:
@@ -335,15 +343,45 @@ class InvariantMachine(RuleBasedStateMachine):
     def attempt(self, operation: Operation) -> None:
         self.run(self._attempt(operation))
 
-    def predict(self, operation: Operation, reference: Reference, versions: Versions) -> Outcome:
+    def predict(
+        self, operation: Operation, reference: Reference, versions: Versions, *, settling: bool = False
+    ) -> Outcome:
+        if settling:
+            # The instance's own earlier write is stored (ADR 0044): a create() of the values it
+            # stored returns as created and writes nothing; otherwise (a put()/save(), or a create()
+            # of values changed since) the instance's values are written again on the stored version.
+            step = operation.steps[0]
+            if step.kind == "create" and step.values == reference.get(step.key):
+                return Ok(dict(reference))
+            return dataclasses.replace(step, kind="put").predict(reference, versions)
         return operation.predict(reference, versions, self.valid)
+
+    @staticmethod
+    def pending_holder(operation: Operation) -> Held | None:
+        """The held instance of a create, put or save alone: such writes keep their unknown outcomes."""
+        if operation.transaction or len(operation.steps) != 1:
+            return None
+        step = operation.steps[0]
+        if step.kind not in ("create", "put", "save") or step.held is None:
+            return None
+        return step.held if schema_of(type(step.held.instance)).write_ids else None
+
+    def settling(self, operation: Operation, items: Mapping[Any, dict[str, Any]]) -> bool:
+        """Whether the operation finds one of its instance's pending writes stored, exactly."""
+        held = self.pending_holder(operation)
+        if held is None:
+            return False
+        current = items.get(operation.steps[0].key)
+        return current is not None and any(entry == current for entry in held.pending if entry is not None)
 
     async def _attempt(self, operation: Operation) -> None:
         before_items, _ = await self.items()
         race, fault = self.race, self.fault
         self.race = self.fault = None
         initial = self.reference
-        planned = self.predict(operation, initial, self.versions_of(before_items))
+        self.cancel_planned = False
+        settling = self.settling(operation, before_items)
+        planned = self.predict(operation, initial, self.versions_of(before_items), settling=settling)
         raced = written = False
         remove: Callable[[], None] | None = None
 
@@ -361,7 +399,10 @@ class InvariantMachine(RuleBasedStateMachine):
                     remove()
                     race_operation = Operation([race])
                     race_before, _ = await self.items()
-                    expected = self.predict(race_operation, self.reference, self.versions_of(race_before))
+                    race_settling = self.settling(race_operation, race_before)
+                    expected = self.predict(
+                        race_operation, self.reference, self.versions_of(race_before), settling=race_settling
+                    )
                     race_snapshots = [self.snapshot(instance) for instance in race_operation.instances]
                     race_error: Exception | None = None
                     try:
@@ -369,7 +410,12 @@ class InvariantMachine(RuleBasedStateMachine):
                     except Exception as caught:
                         race_error = caught
                     await self.settle(
-                        race_operation, expected, race_error, before_items=race_before, snapshots=race_snapshots
+                        race_operation,
+                        expected,
+                        race_error,
+                        before_items=race_before,
+                        snapshots=race_snapshots,
+                        settled=race_settling,
                     )
                     self.race_items, _ = await self.items()
                 return response
@@ -406,7 +452,8 @@ class InvariantMachine(RuleBasedStateMachine):
             # The operation read before the other writer wrote: it may fail as the state it read
             # says it should (changing nothing), and otherwise must act on the state after it.
             before_items = self.race_items
-            expected = self.predict(operation, self.reference, self.versions_of(before_items))
+            settling = self.settling(operation, before_items)
+            expected = self.predict(operation, self.reference, self.versions_of(before_items), settling=settling)
             also = planned.errors if isinstance(planned, Fails) else ()
             # Nothing to write in the state it read (a delete of a missing item): it may also
             # have happened before the other writer's write.
@@ -414,27 +461,50 @@ class InvariantMachine(RuleBasedStateMachine):
             if nothing and await self.actual() == self.reference:
                 expected = Ok(self.reference)
             await self.settle(
-                operation, expected, error, raced=True, snapshots=snapshots, also=also, before_items=before_items
+                operation,
+                expected,
+                error,
+                raced=True,
+                snapshots=snapshots,
+                also=also,
+                before_items=before_items,
+                settled=settling,
             )
         else:
-            await self.settle(operation, planned, error, fault=fault, snapshots=snapshots, before_items=before_items)
+            await self.settle(
+                operation,
+                planned,
+                error,
+                fault=fault,
+                snapshots=snapshots,
+                before_items=before_items,
+                settled=settling,
+            )
 
     def cancelling(self, fault: str) -> dynamoxy.Middleware:
-        """Middleware that cancels the operation's task before its n-th call is sent, or after it answered."""
+        """Middleware that cancels the operation's task before its n-th call is sent, or after it answered.
+
+        It notes in ``cancel_planned`` whether the write was planned when it cancelled it: its
+        request (or an earlier one) was a write, not a read the planning made first.
+        """
         _, when, _, nth = fault.split("_")
         target = int(nth)
         calls = 0
+        wrote = False
 
         async def cancel(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-            nonlocal calls
+            nonlocal calls, wrote
             calls += 1
             hit = calls == target
+            if hit:
+                self.cancel_planned = wrote or request.operation in WRITES
             if hit and when == "before":
                 current = asyncio.current_task()
                 assert current is not None
                 current.cancel()
                 await asyncio.sleep(0)
             response = await call_next(request)
+            wrote = wrote or request.operation in WRITES
             if hit and when == "after":
                 current = asyncio.current_task()
                 assert current is not None
@@ -455,9 +525,16 @@ class InvariantMachine(RuleBasedStateMachine):
         raced: bool = False,
         snapshots: list[Any] | None = None,
         also: tuple[type[BaseException], ...] = (),
+        settled: bool = False,
     ) -> None:
-        """Checks what ``operation`` did against ``expected``, and moves the reference on."""
+        """Checks what ``operation`` did against ``expected``, and moves the reference on.
+
+        ``settled``: the operation found its instance's own earlier write stored (ADR 0044).
+        """
         before = self.reference
+        holder = self.pending_holder(operation)
+        if settled:
+            event(f"{operation.kind} settled its earlier write: {type(error).__name__ if error else 'ok'}")
         what = f"{operation!r} (fault={fault}, raced={raced})"
         event(
             f"{operation.kind}{' raced' if raced else ''}{' fault' if fault else ''}: "
@@ -467,7 +544,9 @@ class InvariantMachine(RuleBasedStateMachine):
             assert isinstance(expected, Ok), f"{what} succeeded, but should fail: {getattr(expected, 'why', '')}"
             await self.check_store(expected.after)
             self.reference = dict(expected.after)
-            await self.check_written(operation, before_items, snapshots, raced=raced)
+            await self.check_written(operation, before_items, snapshots, raced=raced, settled=settled)
+            if holder is not None:
+                holder.pending = []
             return
         if isinstance(error, asyncio.CancelledError):
             assert fault in CANCELS, f"{what} was cancelled without a cancellation: {error!r}"
@@ -479,6 +558,8 @@ class InvariantMachine(RuleBasedStateMachine):
                 assert actual == before, f"{what}: neither applied nor unchanged after a cancellation: {actual}"
             await self.check_store(self.reference)
             await self.check_cancelled(operation, snapshots)
+            if holder is not None and self.cancel_planned:
+                await self.keep_pending(holder, operation, before_items)
             return
         if isinstance(error, dynamoxy.WriteOutcomeUnknownError):
             assert fault is not None, f"{what}: an unknown outcome without a fault: {error!r}"
@@ -491,6 +572,8 @@ class InvariantMachine(RuleBasedStateMachine):
                 assert actual == before, f"{what}: neither applied nor unchanged after {error!r}: {actual}"
             await self.check_store(self.reference)
             self.check_unchanged(operation, snapshots, error)
+            if holder is not None:
+                await self.keep_pending(holder, operation, before_items)
             return
         allowed: tuple[type[BaseException], ...] = (expected.errors if isinstance(expected, Fails) else ()) + also
         for step in operation.steps:
@@ -508,6 +591,13 @@ class InvariantMachine(RuleBasedStateMachine):
             raise AssertionError(f"{what} raised {error!r}; expected: {why}") from error
         await self.check_store(before)
         self.check_unchanged(operation, snapshots, error)
+
+    async def keep_pending(self, held: Held, operation: Operation, before_items: Mapping[Any, dict[str, Any]]) -> None:
+        """A write of ``held`` whose outcome is unknown: its next create/put/save settles it if it was applied."""
+        key = operation.steps[0].key
+        items, _ = await self.items()
+        applied = items.get(key) if items.get(key) != before_items.get(key) else None
+        held.pending = [*held.pending, applied][-PENDING_WRITES:]
 
     def snapshot(self, instance: Any) -> Any:
         return (as_dict(instance), instance.is_loaded)
@@ -544,8 +634,12 @@ class InvariantMachine(RuleBasedStateMachine):
         snapshots: list[Any] | None,
         *,
         raced: bool = False,
+        settled: bool = False,
     ) -> None:
-        """After a success: instances match their items, versions changed and timestamps moved on."""
+        """After a success: instances match their items, versions changed and timestamps moved on.
+
+        A ``settled`` create wrote nothing: its earlier write, applied, created the item.
+        """
         items, _ = await self.items()
         instances = iter(zip(operation.instances, snapshots or [], strict=True))
         for step in operation.steps:
@@ -556,7 +650,9 @@ class InvariantMachine(RuleBasedStateMachine):
                 # process) may store a later one first, as DynamoDB keeps no time of its own.
                 if not raced:
                     assert after["created_at"] <= after["updated_at"], f"{step!r}: created after it was updated"
-                if before is not None:
+                if before is not None and settled and step.kind == "create" and step.values == self.value_of(before):
+                    assert after == before, f"{step!r} settled its earlier write, and wrote nothing"
+                elif before is not None:
                     assert after["version"] != before["version"], f"{step!r} did not change the version"
                     if not raced:
                         assert after["updated_at"] >= before["updated_at"], f"{step!r} moved updated_at back"

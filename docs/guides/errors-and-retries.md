@@ -282,10 +282,19 @@ cancelled call leaves depends on when it was cut:
   request, commit a new transaction (with the same `token=` to make it the same request).
 - **After a write was sent**: DynamoDB may have applied it, and nothing tells which. The table
   is consistent either way: an item and its unique guards are written in one transaction, so a
-  guard never stays without its item, nor an item without its guards. But the instance still
-  holds its old version, so doing it again can fail on its own write: `ItemAlreadyExistsError`
-  for a `create()`, `VersionConflictError` for a `save()`, `update()` or `delete()` of a
-  versioned instance, `UniqueConstraintError` for a value it took itself. Read the item again
+  guard never stays without its item, nor an item without its guards. The instance still holds
+  its old version, but a `create()`, `put()` or `save()` keeps its write id on the instance, and
+  the instance's next one of these settles it: if the stored item is exactly the item that write
+  stored (its id included; another writer's write that kept the id is still a conflict), the earlier
+  write was applied, so a `create()` of the same values returns as created, and a `save()`/`put()`
+  (or a `create()` of values changed since) writes the instance's values again on the version
+  it stored, rather than raise `ItemAlreadyExistsError` or `VersionConflictError` for its own
+  write (`request.outcome_settled`; [ADR 0044](../adr/0044-call-deadlines.md)). Until that
+  write answers, the instance stays as it was before the call: if it is cut again, the instance
+  keeps its old version, and its next write settles again.
+  An `update()` or `delete()` done again can still fail on its own write
+  (`VersionConflictError` of a versioned instance, `UniqueConstraintError` for a value it took
+  itself), since an update's actions may be relative. Read the item again
   (`await users.get(user_id, consistent=True)`, or `refresh()`), and check whether it holds what
   you wrote before you write it again, or bound the write with `dynamoxy.deadline()` rather than
   cancel it, which settles it. A transaction with an idempotency `token=` that you keep
