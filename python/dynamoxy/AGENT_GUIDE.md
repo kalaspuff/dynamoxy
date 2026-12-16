@@ -1208,9 +1208,10 @@ An API follows docs/guides/security.md (rule 9: access from the session, bounded
 allowlisted attribute names, sealed cursors, least-privilege IAM). Map `ValidationError`
 (`InvalidCursorError` included) to 400 (or 422, whichever your API answers invalid input with),
 `ItemNotFoundError` to 404, `ConditionalCheckFailedError` (its subclasses included) to 409,
-`TransactionCanceledError` by its first specific error (`error.errors[0]`: an
+`TransactionCanceledError` by its first specific error when it has one (`error.errors[0]`: an
 `ItemAlreadyExistsError` of a `tx.create()` is a 409 too; it is not a
-`ConditionalCheckFailedError` itself), retryable errors to 503 and `WriteOutcomeUnknownError` to
+`ConditionalCheckFailedError` itself; `.errors` is empty for conflicts and throttling, a 503 when
+`.retryable`), retryable errors to 503 and `WriteOutcomeUnknownError` to
 504 (section 14). Measure what a request costs with
 `dynamoxy.collect()` (section 15) and expose it in logs.
 
