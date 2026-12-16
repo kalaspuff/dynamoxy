@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any, ClassVar
 
 import pytest
 
@@ -150,3 +150,31 @@ async def test_empty_key_values_are_refused_before_any_request(client: dynamoxy.
     # An upsert writes defaults only if it creates the item, which the request decides: an existing
     # item keeps its values, and only a created one meets DynamoDB's refusal.
     await customers.update(Customer.key("c1"), Customer.tier.set("silver"), upsert=True)
+
+
+class Blob(Model, table="blobs-354"):
+    """A binary table key."""
+
+    digest: Attr[bytes] = partition_key()
+
+
+class PydanticCustomer(dynamoxy.PydanticModel, table="pydantic-customers-354"):
+    customer_id: Annotated[str, dynamoxy.PartitionKey()]
+    last_name: str = ""
+
+    by_last_name: ClassVar[dynamoxy.GlobalIndex] = dynamoxy.GlobalIndex(partition_key="last_name")
+
+
+async def test_empty_binary_and_pydantic_key_values_are_refused(client: dynamoxy.Client) -> None:
+    await client.create_tables(Blob, PydanticCustomer)
+    with dynamoxy.collect() as collected:
+        await _refused(
+            lambda: client.model(Blob).create(Blob(digest=b"")),
+            r"Blob\.digest: must not be empty: it is a key attribute of the table, and DynamoDB refuses an empty "
+            "binary value",
+        )
+        await _refused(
+            lambda: client.model(PydanticCustomer).create(PydanticCustomer(customer_id="c1")),
+            r"PydanticCustomer\.last_name: must not be empty: it is a key attribute of index 'by_last_name'",
+        )
+    assert collected.calls == 0
