@@ -61,6 +61,12 @@ class ValueEncoder(Protocol):
         ...
 
 
+def _members_are_fields(encoder: ValueEncoder) -> bool:
+    """Whether ``encoder``'s map members are fields (a codec of documents; see ``Codec.members_are_fields``)."""
+    check = getattr(encoder, "members_are_fields", None)
+    return bool(check()) if callable(check) else False
+
+
 class ExpressionBuilder:
     """Allocates placeholders and compiles the expressions of one request.
 
@@ -293,9 +299,9 @@ class Path[T](Operand):
         F("tags")[0].exists()
     """
 
-    __slots__ = ("_elements", "_encoder")
+    __slots__ = ("_elements", "_encoder", "_named")
 
-    def __init__(self, *elements: str | int, encoder: ValueEncoder | None = None) -> None:
+    def __init__(self, *elements: str | int, encoder: ValueEncoder | None = None, named: int = 1) -> None:
         if not elements or not isinstance(elements[0], str):
             raise ValueError("a path starts with an attribute name")
         for element in elements:
@@ -305,6 +311,9 @@ class Path[T](Operand):
                 raise ValueError(f"list indexes must be non-negative integers, got {element!r}")
         self._elements: tuple[str | int, ...] = tuple(elements)
         self._encoder = encoder
+        # How many leading steps are names of the schema (the attribute, the fields of documents),
+        # which messages show; the members after them may be keys of maps (see shown()).
+        self._named = named
 
     @property
     def elements(self) -> tuple[str | int, ...]:
@@ -329,7 +338,16 @@ class Path[T](Operand):
         encoder = None
         if self._encoder is not None:
             encoder = self._encoder.element() if isinstance(key, int) else self._encoder.member(key)
-        return Path(*self._elements, key, encoder=encoder)
+        return Path(*self._elements, key, encoder=encoder, named=self._named_after(key))
+
+    def _named_after(self, key: str | int) -> int:
+        """``_named`` of the path one step further: a document's field is a name, a map's key is not."""
+        named = self._named == len(self._elements) and isinstance(key, str)
+        return (
+            self._named + 1
+            if named and self._encoder is not None and _members_are_fields(self._encoder)
+            else self._named
+        )
 
     @override
     def compile(self, builder: ExpressionBuilder) -> str:
@@ -342,13 +360,21 @@ class Path[T](Operand):
         return text
 
     def shown(self) -> str:
-        """The path as error messages show it: the attribute name, and ``<key>`` for each member inside.
+        """The path as error messages show it: names of the schema, and ``<key>`` for each map member.
 
-        Keys of maps are often data (user ids, email addresses), which messages leave out as they
-        leave out values; indexes of lists stay.
+        The attribute and the fields of documents (``User.address.city``) are shown, and so are
+        indexes of lists. Keys of maps are often data (user ids, email addresses), which messages
+        leave out as they leave out values; so are members a path's codec does not know.
         """
-        root, *rest = self._elements
-        return str(root) + "".join(f"[{element}]" if isinstance(element, int) else ".<key>" for element in rest)
+        text = ""
+        for position, element in enumerate(self._elements):
+            if isinstance(element, int):
+                text += f"[{element}]"
+            elif position < self._named:
+                text += f".{element}" if text else element
+            else:
+                text += ".<key>"
+        return text
 
     def __repr__(self) -> str:
         return f"Path({str(self)!r})"

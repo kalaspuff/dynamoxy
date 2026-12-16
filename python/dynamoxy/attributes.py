@@ -73,6 +73,7 @@ class FieldPath[T](Path[T]):
         self._name: str = ""
         self._elements = ("?",)
         self._encoder = None
+        self._named = 1
         self._spec: FieldSpec | None = None
 
     def __set_name__(self, owner: type, name: str) -> None:
@@ -144,7 +145,8 @@ class FieldPath[T](Path[T]):
     def __getitem__(self, key: str | int) -> Path[Any]:
         codec = self.spec.codec
         encoder = codec.element() if isinstance(key, int) else codec.member(key)
-        return Path(*self._elements, key, encoder=encoder)
+        named = isinstance(key, str) and codec.members_are_fields()
+        return Path(*self._elements, key, encoder=encoder, named=2 if named else 1)
 
     def contains(self, value: Any) -> Any:
         """``contains(path, value)``: substring, set member or list element.

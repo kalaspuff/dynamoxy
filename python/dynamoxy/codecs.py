@@ -134,6 +134,14 @@ class Codec[T]:
         """The codec of a map member, if known."""
         return None
 
+    def members_are_fields(self) -> bool:
+        """Whether the members of its maps are fields of a schema (documents), not keys.
+
+        Error messages show field names, and leave out map keys, which are data (user ids,
+        email addresses) as values are.
+        """
+        return False
+
     def describe(self) -> str:
         """A short description for error messages (``"str"``, ``"list[int]"``)."""
         return type(self).__name__.removesuffix("Codec").lower() or "value"
@@ -967,6 +975,10 @@ class OptionalCodec[T](Codec[T | None]):
         return self.inner.element()
 
     @override
+    def members_are_fields(self) -> bool:
+        return self.inner.members_are_fields()
+
+    @override
     def member(self, key: str) -> Codec[Any] | None:
         return self.inner.member(key)
 
@@ -1241,6 +1253,10 @@ class DocumentCodec(Codec[Any]):
         if any(name not in declared for name in value):
             instance.__dict__[_UNDECLARED] = {name: member for name, member in value.items() if name not in declared}
         return instance
+
+    @override
+    def members_are_fields(self) -> bool:
+        return True
 
     @override
     def member(self, key: str) -> Codec[Any] | None:

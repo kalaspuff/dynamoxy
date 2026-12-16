@@ -193,6 +193,30 @@ async def test_messages_name_map_members_by_position_not_by_key(client: dynamoxy
     with pytest.raises(ValueError, match=r"overlapping paths: points and points\.<key>;") as overlapping:
         await stored.update(Scores.points.set({}), Scores.points[PERSON].increment(1))
     assert PERSON not in str(overlapping.value)
+    with pytest.raises(ValueError, match=r"not paths into them \(points\.<key>\)") as projected:
+        client.model(Scores).scan().project(Scores.points[PERSON], as_model=True)
+    assert PERSON not in str(projected.value)
+
+
+class Address(dynamoxy.Document):
+    city: Attr[str]
+    tags: Attr[dict[str, str]] = field(default_factory=dict)
+
+
+class Person(Model, table="people-303"):
+    person_id: Attr[str] = partition_key()
+    address: Attr[Address | None] = field(default=None)
+    notes: Attr[dict[str, Address]] = field(default_factory=dict)
+
+
+def test_paths_show_the_fields_of_documents_and_hide_the_keys_of_maps() -> None:
+    assert Person.address["city"].shown() == "address.city"
+    assert Person.address["tags"][PERSON].shown() == "address.tags.<key>"
+    assert Person.notes[PERSON]["city"].shown() == "notes.<key>.<key>", "nothing after a map key is shown"
+    assert F("address")["city"].shown() == "address.<key>", "a path without a codec knows no fields"
+    assert F("items")[2].shown() == "items[2]"
+    with pytest.raises(ValueError, match=r"overlapping paths: address and address\.city;"):
+        dynamoxy.expressions.ExpressionBuilder().update([Person.address.set(None), Person.address["city"].set("Oslo")])
 
 
 async def test_pydantic_messages_leave_map_keys_out(client: dynamoxy.Client) -> None:
