@@ -447,6 +447,8 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     # Decimal attributes also accept ints (``Account.balance >= 100``); the overloads say so. A
     # value of another type matches no overload, and the comparison falls back to the other
     # operand's ``__eq__``: a ``bool``, which ``filter()``, ``condition=`` and ``&``/``|`` refuse.
+    # ``== None`` and ``!= None`` are conditions of every model field, also one that cannot be
+    # ``None``: they ask whether the item has the attribute (items another writer stored without it).
     # (No overload takes the values of a StrEnum attribute's members: written for ``Path[E]`` with
     # ``E: StrEnum``, mypy, pyrefly and ty match it for any ``Attr``, ignoring the bound.)
 
@@ -455,7 +457,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
         self: Path[Decimal, _O] | Path[Decimal | None, _O], other: Decimal | int | Operand | None
     ) -> Condition[_O]: ...
     @overload
-    def __eq__(self, other: _T | Operand) -> Condition[_O]: ...
+    def __eq__(self, other: _T | Operand | None) -> Condition[_O]: ...
     def __eq__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         operand = self._value(other)
         if self._stores_nothing(operand):
@@ -468,7 +470,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
         self: Path[Decimal, _O] | Path[Decimal | None, _O], other: Decimal | int | Operand | None
     ) -> Condition[_O]: ...
     @overload
-    def __ne__(self, other: _T | Operand) -> Condition[_O]: ...
+    def __ne__(self, other: _T | Operand | None) -> Condition[_O]: ...
     def __ne__(self, other: object) -> Condition:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         operand = self._value(other)
         if self._stores_nothing(operand):

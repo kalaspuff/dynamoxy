@@ -389,6 +389,10 @@ async def condition_types(client: dynamoxy.Client) -> None:
     assert_type(Ticket.status == Status.OPEN, dynamoxy.Condition[Ticket])
     assert_type(await Ticket.scan(client).filter(Ticket.status != Status.CLOSED).all(), list[Ticket])
     Ticket.scan(client).filter(Ticket.status == "open")  # type: ignore[arg-type]
+    # `== None` asks whether the item has the attribute, also of a field that cannot be None.
+    assert_type(Ticket.priority == None, dynamoxy.Condition[Ticket])  # noqa: E711
+    assert_type(Ticket.closed_by != None, dynamoxy.Condition[Ticket])  # noqa: E711
+    await Ticket.scan(client).filter(Ticket.status == None).all()  # noqa: E711
 
 
 async def decorators(client: dynamoxy.Client, user: User, event: dynamoxy.Event) -> None:
@@ -424,7 +428,7 @@ async def error_models(client: dynamoxy.Client) -> None:
 
 def memory_clients() -> None:
     assert_type(testing.memory_client(tables=(User,), table_prefix="test-"), dynamoxy.Client)
-    testing.memory_client(retyr=dynamoxy.RetryPolicy.none())  # type: ignore[call-arg]  # ty accepts: https://github.com/astral-sh/ty/issues/5322
+    testing.memory_client(retyr=dynamoxy.RetryPolicy.none())  # type: ignore[call-arg]
     testing.memory_client(timeout="ten")  # type: ignore[arg-type]
 
 

@@ -29,7 +29,7 @@ import difflib
 import re
 import time
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack
+from typing import TYPE_CHECKING, Any, Literal, Unpack
 
 from dynamoxy._core import Fault, MemoryStore, operation_names
 from dynamoxy.client import Client, RetryPolicy
@@ -38,9 +38,13 @@ from dynamoxy.errors import ResourceInUseError
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable, Mapping, Sequence
 
+    from typing_extensions import TypedDict
+
     from dynamoxy.client import Credentials
     from dynamoxy.events import Event, LoggingConfig
     from dynamoxy.telemetry import Telemetry
+else:
+    from dynamoxy._utils import ClosedTypedDict as TypedDict
 
 __all__ = [
     "ClientOptions",
@@ -110,10 +114,11 @@ _KNOWN_CODES = frozenset(
 _TABLE_NAME = re.compile(r"[A-Za-z0-9_.-]{3,255}")
 
 
-class ClientOptions(TypedDict, total=False):
+class ClientOptions(TypedDict, total=False, closed=True):
     """The options of :class:`dynamoxy.Client` that :func:`memory_client` passes on (all but ``store``).
 
-    A type for ``**options``: checkers refuse a misspelled option or a value of the wrong type.
+    A type for ``**options``: checkers refuse a misspelled option or a value of the wrong type. It
+    is closed (PEP 728): no other key is allowed, which ty also refuses only then.
     """
 
     region: str | None
