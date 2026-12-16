@@ -7,7 +7,7 @@ import sys
 import textwrap
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 from uuid import uuid4
 
 import pytest
@@ -566,9 +566,9 @@ class Paged(Model, table="paged"):
     paged_id: Attr[str] = partition_key()
     pages: Attr[int] = field(default=1)
     need: Attr[str]
-    doubled: Attr[int] = field(default_factory=lambda values: values["pages"] * 2)
-    shout: Attr[str] = field(default_factory=lambda values: values["need"].upper())
-    quad: Attr[int] = field(default_factory=lambda values: values["doubled"] * 2)
+    doubled: Attr[int] = field(default_factory=lambda values: cast(int, values["pages"]) * 2)
+    shout: Attr[str] = field(default_factory=lambda values: cast(str, values["need"]).upper())
+    quad: Attr[int] = field(default_factory=lambda values: cast(int, values["doubled"]) * 2)
 
 
 def test_partial_instances_compute_defaults_from_the_values_they_read() -> None:
@@ -612,7 +612,9 @@ class Session(Model, table="sessions"):
 
     session_id: Attr[str] = partition_key()
     starts_at: Attr[datetime]
-    expires_at: Attr[datetime | None] = ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))
+    expires_at: Attr[datetime | None] = ttl(
+        default_factory=lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)
+    )
     label: Attr[str] = field(default_factory=lambda values: f"session {values['session_id']}", max_length=12)
     seen: Attr[list[str]] = field(default_factory=list)
 
@@ -640,9 +642,11 @@ class Booking(Model, table="bookings"):
 
     booking_id: Attr[str] = partition_key()
     name: Attr[str]
-    slug: Attr[str] = field(default_factory=lambda values: values["name"].lower())
+    slug: Attr[str] = field(default_factory=lambda values: cast(str, values["name"]).lower())
     starts_at: Attr[datetime]
-    expires_at: Attr[datetime] = ttl(default_factory=lambda values: values["starts_at"] + timedelta(days=60))
+    expires_at: Attr[datetime] = ttl(
+        default_factory=lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)
+    )
 
 
 class Lease(Model, table="leases"):
@@ -689,7 +693,7 @@ def test_ttl_fields_follow_their_annotation_like_other_fields() -> None:
 class Ratio(Model, table="ratios"):
     ratio_id: Attr[str] = partition_key()
     n: Attr[int] = field(default=1)
-    inverse: Attr[float] = field(default_factory=lambda values: 1 / values["n"])
+    inverse: Attr[float] = field(default_factory=lambda values: 1 / cast(float, values["n"]))
 
 
 def test_errors_of_default_factories_on_reads_are_decode_errors() -> None:

@@ -33,6 +33,7 @@
 <!-- example: setup
 from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import cast
 
 import dynamoxy
 from dynamoxy import Attr, field, partition_key, sort_key
@@ -127,14 +128,16 @@ sets read back as written ([ADR 0019](../adr/0019-missing-attributes-read-as-non
 A mutable default (`field(default=[])`, a document) is copied for each instance, as in pydantic;
 `default_factory=` works too. A factory of one parameter gets the values of the fields declared
 before it, by name and validated, as pydantic's `default_factory=lambda data: ...` does, so a
-default can follow other fields:
+default can follow other fields. The values are typed `dict[str, object]`, so that type checkers
+check what the factory returns against the field's type: say what type a value has with `cast()`
+(it is the field's, validated):
 
 ```python
 class Session(dynamoxy.Model, table="sessions"):
     session_id: Attr[str] = partition_key()
     starts_at: Attr[datetime]
     expires_at: Attr[datetime | None] = dynamoxy.ttl(
-        default_factory=lambda values: values["starts_at"] + timedelta(days=60)
+        default_factory=lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)
     )
 ```
 

@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, overload
 
 from dynamoxy._utils import request_identity
 from dynamoxy.client import renewed_deadline
@@ -46,7 +46,9 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from types import TracebackType
 
+    from dynamoxy._pydantic import PydanticModel
     from dynamoxy.client import Client
+    from dynamoxy.models import Model
     from dynamoxy.repository import Repository, _WritePlan
 
 __all__ = ["Get", "Transaction", "transact_get"]
@@ -163,7 +165,7 @@ class Transaction:
 
     # ---- model operations -------------------------------------------------------------------
 
-    def create(self, item: Any, *, condition: Condition | None = None) -> Self:
+    def create(self, item: Model | PydanticModel, *, condition: Condition | None = None) -> Self:
         """Creates an item (fails the transaction if the key exists)."""
         repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
@@ -171,7 +173,7 @@ class Transaction:
             lambda: repository._plan_put(item, "create", condition, version_seed=seed, write_seed=write_seed),
         )
 
-    def put(self, item: Any, *, condition: Condition | None = None) -> Self:
+    def put(self, item: Model | PydanticModel, *, condition: Condition | None = None) -> Self:
         """Writes an item, replacing any item with the same key."""
         repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
@@ -179,7 +181,7 @@ class Transaction:
             lambda: repository._plan_put(item, "put", condition, version_seed=seed, write_seed=write_seed),
         )
 
-    def save(self, item: Any, *, condition: Condition | None = None) -> Self:
+    def save(self, item: Model | PydanticModel, *, condition: Condition | None = None) -> Self:
         """Writes an item with optimistic locking (versioned models)."""
         repository, seed, write_seed = self._repository(type(item), item), self._version_seed(), self._write_seed()
         return self._add(
@@ -212,6 +214,12 @@ class Transaction:
             ),
         )
 
+    @overload
+    def delete(self, target: Model | PydanticModel, *, condition: Condition | None = None) -> Self: ...
+    @overload
+    def delete(
+        self, target: object, *, condition: Condition | None = None, model: type[Model | PydanticModel]
+    ) -> Self: ...
     def delete(self, target: Any, *, condition: Condition | None = None, model: type[Any] | None = None) -> Self:
         """Deletes an item (an instance, or a stored key with ``model=``).
 
