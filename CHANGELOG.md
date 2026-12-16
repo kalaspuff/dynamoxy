@@ -221,6 +221,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `before_save` hook) and `put_item()`, where one such item used to fail its whole chunk of 25 as unprocessed without
   saying which (#355). Updates, whose size depends on the stored item, are still DynamoDB's to
   refuse.
+- An `ItemDecodeError` for a required field whose stored value does not decode (a value its
+  enum lacks) also said the item had no such attribute; it reports the decoding problem alone.
+- `Client(table_prefix=None)` was accepted and prefixed every table with `None`; a prefix that
+  is not a `str` raises `TypeError`. A value that is not JSON in a JSON field is reported as "a
+  value of type X" (it read "a object").
 - `update()` (and `tx.update()`) that changed a field a unique templated attribute reads
   (`email_key = field(template="EMAIL#{tenant_id}#{email}", unique=True)`) rendered the attribute
   again but left its guard item behind: the new value was not reserved and the old one stayed
