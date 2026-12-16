@@ -492,7 +492,10 @@ impl PyMemoryStore {
                 }
             }
             (None, true, None, false, false) => FaultKind::Unprocessed,
-            (None, false, Some(seconds), false, false) => FaultKind::Latency(duration(seconds, "latency")?),
+            (None, false, Some(seconds), false, false) => FaultKind::Latency(
+                duration(seconds, "latency")
+                    .map_err(|error| PyValueError::new_err(format!("inject_fault: {error}")))?,
+            ),
             (None, false, None, true, false) => FaultKind::LoseResponse,
             (None, false, None, false, true) => FaultKind::RefuseConnection,
             _ => {

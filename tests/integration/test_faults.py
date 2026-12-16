@@ -276,6 +276,8 @@ async def test_faults_name_a_model_or_a_physical_table() -> None:
         ({"error": "throttling", "throttling_reasons": "TableReadKeyRangeThroughputExceeded"}, TypeError, "a list"),
         ({"error": "throttling", "latency": 1}, ValueError, "exactly one of"),
         ({}, ValueError, "exactly one of"),
+        ({"latency": -1}, ValueError, "latency"),
+        ({"latency": float("nan")}, ValueError, "latency"),
     ],
 )
 async def test_fault_mistakes_are_refused_before_anything_is_stored(
