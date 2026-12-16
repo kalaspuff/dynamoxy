@@ -343,11 +343,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   key, and leaves out writes that newer ones replaced. After its `async with` block raised, the
   writer still flushed at `flush_size` (also the aborted block's writes) when other tasks went on
   queueing; it now writes nothing until `flush()` or the next block, as documented.
-- A `create()`, `put()` or `save()` cancelled (or failed) after it was sent left the instance on its
-  old version, so running it again raised `ItemAlreadyExistsError`/`VersionConflictError` for its
-  own write. The instance keeps the write's id, and its next such write settles it by the stored
-  item: an applied `create()` returns as created, and a `save()`/`put()` writes again on the
-  version it stored ([ADR 0044](docs/adr/0044-call-deadlines.md), #337).
 - `close()` on the AWS backend refused calls made before it that the runtime had not started yet
   with `ShutdownError` (383 of 500 concurrent puts in a probe), though calls in progress finish and
   the in-memory backend ran them all: a call is admitted when it is made (#336).
