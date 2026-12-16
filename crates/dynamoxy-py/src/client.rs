@@ -807,6 +807,8 @@ pub struct PyCoreClient {
     /// Poll calls once on the calling thread before handing them to the runtime (in-memory
     /// backend: most calls finish without a thread hop).
     inline: bool,
+    /// The deadline of the calls made through this handle (`with_deadline()`).
+    deadline: Option<tokio::time::Instant>,
 }
 
 impl PyCoreClient {
@@ -825,7 +827,18 @@ impl PyCoreClient {
     where
         F: Future<Output = Deferred> + Send + 'static,
     {
-        if self.inline { future_into_py_inline(py, self.pid, fut) } else { future_into_py_in(py, self.pid, fut) }
+        match self.deadline {
+            Some(deadline) => {
+                let fut = dynamoxy_core::with_deadline(deadline, fut);
+                if self.inline {
+                    future_into_py_inline(py, self.pid, fut)
+                } else {
+                    future_into_py_in(py, self.pid, fut)
+                }
+            }
+            None if self.inline => future_into_py_inline(py, self.pid, fut),
+            None => future_into_py_in(py, self.pid, fut),
+        }
     }
 }
 
@@ -841,7 +854,7 @@ impl PyCoreClient {
     fn memory(config: &Bound<'_, PyAny>, store: Option<&PyMemoryStore>) -> PyResult<Self> {
         let config = parse_config(config)?;
         let client = Client::memory(config, store.map(|store| store.backend.clone())).map_err(to_py_err)?;
-        Ok(Self { client, pid: std::process::id(), inline: true })
+        Ok(Self { client, pid: std::process::id(), inline: true, deadline: None })
     }
 
     /// Connects to DynamoDB through the AWS SDK (awaitable, returns a `CoreClient`).
@@ -851,9 +864,24 @@ impl PyCoreClient {
         config.validate().map_err(to_py_err)?;
         future_into_py(py, async move {
             match Client::connect(config).await {
-                Ok(client) => Deferred::value(PyCoreClient { client, pid: std::process::id(), inline: false }),
+                Ok(client) => {
+                    Deferred::value(PyCoreClient { client, pid: std::process::id(), inline: false, deadline: None })
+                }
                 Err(error) => Deferred::new(move |py| Err(error_in(py, error))),
             }
+        })
+    }
+
+    /// The same client, whose calls end within `seconds` from now (as by `total_timeout`,
+    /// whichever comes first): the deadline of a `dynamoxy.deadline()` block.
+    fn with_deadline(&self, seconds: f64) -> PyResult<Self> {
+        let left = duration(seconds, "deadline")?;
+        let now = tokio::time::Instant::now();
+        Ok(Self {
+            client: self.client()?,
+            pid: self.pid,
+            inline: self.inline,
+            deadline: Some(now.checked_add(left).unwrap_or(now + dynamoxy_core::config::MAX_DURATION)),
         })
     }
 

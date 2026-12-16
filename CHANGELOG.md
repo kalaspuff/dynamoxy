@@ -82,6 +82,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Added
 
+- `with dynamoxy.deadline(seconds):` bounds the DynamoDB calls of a block (and of the tasks it
+  creates) as `RetryPolicy.total_timeout` bounds every call, whichever ends first: the time a
+  web request or a Lambda invocation has left. A call ends with the errors of `total_timeout`
+  (`WriteOutcomeUnknownError` for a write that may have been applied, settled by its write id),
+  and `request.gave_up`/`batch.incomplete` say `reason="deadline"`; unlike `asyncio.timeout()`,
+  nothing is cancelled ([ADR 0044](docs/adr/0044-call-deadlines.md), #358).
 - One clock for tests of the in-memory backend: `testing.set_time(client, at)` and
   `testing.advance_time(client, seconds)` set and move the store's clock, which Time to Live
   purges, transaction token lifetimes, point-in-time recovery and creation times read and, while

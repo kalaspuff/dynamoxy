@@ -1269,6 +1269,69 @@ async fn total_timeout_caps_the_last_attempt_and_ends_the_retries() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_call_deadline_ends_a_call_as_total_timeout_does() {
+    // total_timeout of 10 seconds, a call deadline of 2.5: the deadline ends the call.
+    let client = client_with_table(with_total_timeout(10.0, 10)).await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(latency("GetItem", 5, 10)).unwrap();
+    let get = || GetItemInput {
+        table_name: "items".into(),
+        key: item([("pk", AttributeValue::s("a"))]),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let call = with_deadline(started + Duration::from_millis(2500), client.get_item(get())).await;
+    assert_eq!(started.elapsed(), Duration::from_millis(2500));
+    assert_eq!(call.stats.attempts, 3);
+    let error = call.result.unwrap_err();
+    assert!(error.to_string().contains("left of the call's deadline"), "{error}");
+    assert_eq!(gave_up_reasons(&client), ["deadline"]);
+
+    // An earlier total_timeout wins.
+    let client = client_with_table(with_total_timeout(0.5, 10)).await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(latency("GetItem", 5, 10)).unwrap();
+    let started = Instant::now();
+    let call = with_deadline(started + Duration::from_secs(5), client.get_item(get())).await;
+    assert_eq!(started.elapsed(), Duration::from_millis(500));
+    assert!(call.result.unwrap_err().to_string().contains("total_timeout (0.5 seconds)"));
+    assert_eq!(gave_up_reasons(&client), ["total_timeout"]);
+
+    // A deadline that passed already: nothing is sent.
+    let client = client_with_table(config()).await;
+    let call = with_deadline(Instant::now(), client.put_item(put("a"))).await;
+    assert_eq!(call.stats.attempts, 0);
+    let error = call.result.unwrap_err();
+    assert!(matches!(error, Error::Transport { sent: false, retryable: true, .. }), "{error:?}");
+    assert!(error.to_string().contains("not sent: the call's deadline passed"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_deadline_ends_the_rounds_of_a_managed_batch() {
+    let client = client_with_table(config()).await;
+    kinds(&client);
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("BatchWriteItem".into()),
+            table: None,
+            kind: FaultKind::Unprocessed,
+            times: None,
+            after: 0,
+        })
+        .unwrap();
+    let requests = vec![("items".to_owned(), WriteRequest::Put(item([("pk", AttributeValue::s("a"))])))];
+    let started = Instant::now();
+    let call =
+        with_deadline(started + Duration::from_millis(50), client.batch_write(requests, ReturnConsumedCapacity::None))
+            .await;
+    assert!(started.elapsed() <= Duration::from_millis(50), "{:?}", started.elapsed());
+    assert_eq!(call.result.unwrap().unprocessed.len(), 1);
+    assert_eq!(gave_up_reasons(&client), ["deadline"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_write_cut_by_total_timeout_has_an_unknown_outcome() {
     // The attempt that total_timeout ends may have been applied: an increment is not sent again
     // and its outcome is unknown, whatever attempts are left.
