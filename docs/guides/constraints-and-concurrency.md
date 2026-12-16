@@ -22,6 +22,26 @@ class User(dynamoxy.Model, table="users"):
     handle: Attr[str | None] = field(default=None, unique=True)
 ```
 
+**Unique within a scope.** A unique value is unique across the model's items. To make it
+unique per tenant (or per organization, per account), make a templated field of the scope and
+the value unique:
+
+```python
+from dynamoxy import sort_key
+
+
+class TenantUser(dynamoxy.Model, table="tenant_users"):
+    tenant_id: Attr[str] = partition_key()
+    user_id: Attr[str] = sort_key()
+    email: Attr[str]
+    # "ada@example.com" once per tenant; `email` itself is not unique.
+    email_key: Attr[str] = field(template="EMAIL#{tenant_id}#{email}", unique=True)
+```
+
+Every write renders the field again, `update()` of `email` too (`TenantUser.email.set(...)`),
+and moves its guard with it. Its text values must not contain the template's separators (`#`):
+such an email raises `ValidationError` (see the single-table design guide, Key templates).
+
 **How it works.** For each unique value, dynamoxy stores a *guard item* in the same table, keyed
 by the value (`pk = "_unique#User#email#ada@example.com"`; `sk = "_unique"` when the table has a
 sort key). Reads of the model never return guard items: scans leave them out, reads by key find
