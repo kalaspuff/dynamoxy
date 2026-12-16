@@ -40,7 +40,7 @@ class TenantUser(dynamoxy.Model, table="tenant_users"):
 
 Every write renders the field again, `update()` of `email` too (`TenantUser.email.set(...)`),
 and moves its guard with it. Its text values must not contain the template's separators (`#`):
-such an email raises `ValidationError` (see the modeling guide, Key templates).
+such an email raises `ValidationError` (see the single-table design guide, Key templates).
 
 **How it works.** For each unique value, dynamoxy stores a *guard item* in the same table, keyed
 by the value (`pk = "_unique#User#email#ada@example.com"`; `sk = "_unique"` when the table has a
