@@ -29,18 +29,21 @@ import difflib
 import re
 import time
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack
 
 from dynamoxy._core import Fault, MemoryStore, operation_names
 from dynamoxy.client import Client, RetryPolicy
 from dynamoxy.errors import ResourceInUseError
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable, Sequence
+    from collections.abc import Generator, Iterable, Mapping, Sequence
 
-    from dynamoxy.events import Event
+    from dynamoxy.client import Credentials
+    from dynamoxy.events import Event, LoggingConfig
+    from dynamoxy.telemetry import Telemetry
 
 __all__ = [
+    "ClientOptions",
     "Fault",
     "MemoryStore",
     "advance_time",
@@ -107,7 +110,36 @@ _KNOWN_CODES = frozenset(
 _TABLE_NAME = re.compile(r"[A-Za-z0-9_.-]{3,255}")
 
 
-def memory_client(*, store: MemoryStore | None = None, tables: Iterable[type] = (), **options: Any) -> Client:
+class ClientOptions(TypedDict, total=False):
+    """The options of :class:`dynamoxy.Client` that :func:`memory_client` passes on (all but ``store``).
+
+    A type for ``**options``: checkers refuse a misspelled option or a value of the wrong type.
+    """
+
+    region: str | None
+    endpoint_url: str | None
+    profile: str | None
+    credentials: Credentials | None
+    timeout: float | timedelta
+    connect_timeout: float | timedelta
+    max_connections: int | None
+    connection_idle_timeout: float | timedelta
+    retry: RetryPolicy | None
+    table_prefix: str
+    table_names: Mapping[str, str] | None
+    consumed_capacity: Literal["NONE", "TOTAL", "INDEXES"]
+    batch_concurrency: int
+    batch_max_rounds: int
+    slow_operation_threshold: float | timedelta | None
+    telemetry: Telemetry | None
+    logging: LoggingConfig | None
+    event_buffer: int
+    cursor_secret: str | bytes | Sequence[str | bytes] | None
+
+
+def memory_client(
+    *, store: MemoryStore | None = None, tables: Iterable[type[Any]] = (), **options: Unpack[ClientOptions]
+) -> Client:
     """A client backed by an in-memory DynamoDB (a new :class:`MemoryStore` unless given).
 
     ``tables`` are model classes whose tables the client gets at once, without awaiting, as
@@ -132,7 +164,7 @@ def memory_client(*, store: MemoryStore | None = None, tables: Iterable[type] = 
     return client
 
 
-def create_tables(target: Client | MemoryStore, *models: type, exist_ok: bool = False) -> list[str]:
+def create_tables(target: Client | MemoryStore, *models: type[Any], exist_ok: bool = False) -> list[str]:
     """Creates the tables of ``models`` in an in-memory store at once, without awaiting.
 
     As ``await client.create_tables(*models)`` does (models sharing a table are merged, and Time
@@ -187,7 +219,7 @@ def inject_fault(
     target: Client | MemoryStore,
     *,
     operation: str | None = None,
-    table: str | type | None = None,
+    table: str | type[Any] | None = None,
     error: str | None = None,
     message: str | None = None,
     unprocessed: bool = False,
@@ -307,7 +339,7 @@ def _error_code(error: str | None) -> str | None:
     )
 
 
-def _fault_table(target: Client | MemoryStore, table: str | type | None) -> str | None:
+def _fault_table(target: Client | MemoryStore, table: str | type[Any] | None) -> str | None:
     if table is None:
         return None
     if isinstance(table, type):

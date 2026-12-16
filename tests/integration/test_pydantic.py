@@ -193,7 +193,7 @@ async def test_models_may_use_enum_values(client: dynamoxy.Client) -> None:
     await paints.update(loaded, dynamoxy.attr(Paint.finishes).append([Finish.GLOSS]))
     assert (await paints.get_or_raise("p1")).finishes == ["matte", "gloss"]
     assert [paint.paint_id for paint in await paints.query(index=Paint.by_finish, finish="gloss").all()] == ["p1"]
-    assert await paints.scan().filter(dynamoxy.attr(Paint.finish) == "gloss").count() == 1
+    assert await paints.scan().filter(dynamoxy.attr(Paint.finish) == Finish.GLOSS).count() == 1
 
 
 class Shipment(dynamoxy.PydanticModel, table="shipments"):

@@ -69,14 +69,14 @@ class FieldPath[T](Path[T]):
     def __init__(self, **options: Any) -> None:
         # The attribute name is only known in __set_name__.
         self._options = options
-        self._owner: type | None = None
+        self._owner: type[Any] | None = None
         self._name: str = ""
         self._elements = ("?",)
         self._encoder = None
         self._hidden: tuple[int, ...] = ()
         self._spec: FieldSpec | None = None
 
-    def __set_name__(self, owner: type, name: str) -> None:
+    def __set_name__(self, owner: type[Any], name: str) -> None:
         self._owner = owner
         self._name = name
         self._elements = (self._options.get("attribute_name") or name,)
@@ -87,7 +87,7 @@ class FieldPath[T](Path[T]):
         return self._name
 
     @property
-    def model(self) -> type:
+    def model(self) -> type[Any]:
         """The model class the path belongs to (for an inherited field, the subclass)."""
         if self._owner is None:
             raise TypeError("this attribute is not declared on a model class")
@@ -236,11 +236,49 @@ def field(
     description: str | None = None,
     repr: bool = True,
 ) -> Any: ...
+# A default or a default factory must fit the field's type (``x: Attr[int] = field(default="0")``
+# is refused): those overloads return ``Attr[T]``, which the annotation types.
+@overload
+def field[T](
+    *,
+    default: T,
+    attribute_name: str | None = None,
+    codec: Codec[Any] | None = None,
+    unique: bool = False,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    pattern: str | None = None,
+    ge: Any = None,
+    gt: Any = None,
+    le: Any = None,
+    lt: Any = None,
+    validators: tuple[Callable[[Any], Any], ...] = (),
+    immutable: bool = False,
+    description: str | None = None,
+    repr: bool = True,
+) -> Attr[T]: ...
+@overload
+def field[T](
+    *,
+    default_factory: Callable[[], T] | Callable[[dict[str, Any]], T],
+    attribute_name: str | None = None,
+    codec: Codec[Any] | None = None,
+    unique: bool = False,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    pattern: str | None = None,
+    ge: Any = None,
+    gt: Any = None,
+    le: Any = None,
+    lt: Any = None,
+    validators: tuple[Callable[[Any], Any], ...] = (),
+    immutable: bool = False,
+    description: str | None = None,
+    repr: bool = True,
+) -> Attr[T]: ...
 @overload
 def field(
     *,
-    default: Any = ...,
-    default_factory: Callable[[], Any] | Callable[[dict[str, Any]], Any] | None = None,
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
     unique: bool = False,

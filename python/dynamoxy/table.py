@@ -119,7 +119,7 @@ class TableDefinition:
     sort_key: KeyAttribute | None = None
     indexes: tuple[IndexDefinition, ...] = ()
     ttl_attribute: str | None = None
-    models: tuple[type, ...] = ()
+    models: tuple[type[Any], ...] = ()
 
     def attribute_definitions(self) -> list[tuple[str, str]]:
         """Types of every key attribute of the table and its indexes."""
@@ -139,7 +139,7 @@ def _key(spec: Any) -> KeyAttribute:
     return (spec.attribute, kind)
 
 
-def _merge(table: str, current: Any, new: Any, what: str, models: Sequence[type]) -> Any:
+def _merge(table: str, current: Any, new: Any, what: str, models: Sequence[type[Any]]) -> Any:
     if current is not None and new is not None and current != new:
         names = ", ".join(model.__name__ for model in models)
         raise TypeError(f"models sharing table {table!r} ({names}) disagree about {what}: {current} vs {new}")
@@ -180,14 +180,14 @@ def create_table_params(
     return params
 
 
-def definitions_for(models: Iterable[type]) -> list[TableDefinition]:
+def definitions_for(models: Iterable[type[Any]]) -> list[TableDefinition]:
     """Table definitions for models; models sharing a table are merged.
 
     Raises:
         TypeError: Models of one table disagree about keys, an index or the TTL attribute, or a
             model has no table.
     """
-    by_table: dict[str, list[type]] = {}
+    by_table: dict[str, list[type[Any]]] = {}
     for model in models:
         schema = schema_of(model)
         if not schema.is_table or schema.table is None:
@@ -356,7 +356,7 @@ class Table:
         return output["item"]
 
     async def put(
-        self, item: Mapping[str, Any], *, condition: Condition | bool | None = None, return_old: bool = False
+        self, item: Mapping[str, Any], *, condition: Condition | None = None, return_old: bool = False
     ) -> dict[str, Any] | None:
         """Writes an item (replacing any item with the same key).
 
@@ -384,7 +384,7 @@ class Table:
         self,
         key: Mapping[str, Any],
         *actions: UpdateAction,
-        condition: Condition | bool | None = None,
+        condition: Condition | None = None,
         return_values: Literal["NONE", "ALL_OLD", "UPDATED_OLD", "ALL_NEW", "UPDATED_NEW"] = "ALL_NEW",
     ) -> dict[str, Any] | None:
         """Updates (or creates) the item with ``key``: ``table.update(key, F("n").add(1))``.
@@ -409,7 +409,7 @@ class Table:
         return output["attributes"]
 
     async def delete(
-        self, key: Mapping[str, Any], *, condition: Condition | bool | None = None, return_old: bool = False
+        self, key: Mapping[str, Any], *, condition: Condition | None = None, return_old: bool = False
     ) -> dict[str, Any] | None:
         """Deletes the item with ``key`` (no error if it does not exist).
 
@@ -431,7 +431,7 @@ class Table:
         return output["attributes"]
 
     def query(
-        self, *key_condition: Condition | bool, index: str | None = None, consistent: bool = False
+        self, *key_condition: Condition, index: str | None = None, consistent: bool = False
     ) -> Query[dict[str, Any]]:
         """A query: partition key equality, optionally a sort key condition.
 

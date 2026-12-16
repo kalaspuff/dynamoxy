@@ -12,12 +12,13 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from enum import StrEnum
 from typing import Annotated, Any, Literal, assert_type
 
 import pydantic
 
 import dynamoxy
-from dynamoxy import Attr, Get, Model, PydanticModel, Repository, field, partition_key, sort_key, version
+from dynamoxy import Attr, Get, Model, PydanticModel, Repository, field, partition_key, sort_key, testing, version
 
 
 class User(Model, table="typing-users"):
@@ -312,3 +313,78 @@ async def query_builders(client: dynamoxy.Client) -> None:
     assert_type(dynamoxy.attr(Wallet.balance).is_in([1, 2]), dynamoxy.Condition)
     _ = Account.opened > "yesterday"  # type: ignore[operator]
     Account.query(client, account_id="a1").where(Account.opened > datetime.now()).limit("3")  # type: ignore[arg-type]
+
+
+class Status(StrEnum):
+    OPEN = "open"
+    CLOSED = "closed"
+
+
+class Ticket(Model, table="typing-tickets"):
+    ticket_id: Attr[str] = partition_key()
+    status: Attr[Status] = field(default=Status.OPEN)
+    priority: Attr[int] = field(default=0)
+    ratio: Attr[float] = field(default=0)  # an int default fits a float field
+    closed_by: Attr[str | None] = field(default=None)
+    labels: Attr[list[str]] = field(default_factory=list)
+    title: Attr[str] = field(default_factory=lambda values: f"ticket {values['ticket_id']}")
+    owner: Attr[str] = field(unique=True)
+
+
+class WrongDefaults(Model, table="typing-wrong-defaults"):
+    wrong_id: Attr[str] = partition_key()
+    count: Attr[int] = field(default="0")  # type: ignore[arg-type]
+    names: Attr[list[str]] = field(default_factory=dict)  # type: ignore[arg-type]
+    status: Attr[Status] = field(default="open")  # type: ignore[arg-type]
+
+
+async def condition_types(client: dynamoxy.Client) -> None:
+    # A comparison with a value of another type is no condition (Python falls back to bool):
+    # filter(), where(), condition= and & | refuse it.
+    assert_type(Ticket.priority == 3, dynamoxy.Condition)
+    Ticket.scan(client).filter(Ticket.priority == "3")  # type: ignore[arg-type]
+    Ticket.scan(client).filter(Ticket.priority != "3")  # type: ignore[arg-type]
+    _ = (Ticket.priority > 1) & (Ticket.priority == "3")  # type: ignore[operator]
+    ticket = Ticket(ticket_id="t1", owner="ada")
+    await ticket.save(condition=Ticket.closed_by == 3)  # type: ignore[arg-type]
+    # A StrEnum attribute takes its members (their values work at runtime, untyped).
+    assert_type(Ticket.status == Status.OPEN, dynamoxy.Condition)
+    assert_type(await Ticket.scan(client).filter(Ticket.status != Status.CLOSED).all(), list[Ticket])
+    Ticket.scan(client).filter(Ticket.status == "open")  # type: ignore[arg-type]
+
+
+async def decorators(client: dynamoxy.Client, user: User, event: dynamoxy.Event) -> None:
+    @client.hook("after_save", User)
+    async def audit(saved: User, context: dynamoxy.HookContext) -> None: ...
+
+    @client.hook("before_save")
+    def normalize(saved: User, context: dynamoxy.HookContext) -> None: ...
+
+    @client.on("operation.failed")
+    async def report(failed: dynamoxy.Event) -> None: ...
+
+    @client.on("request.*")
+    def count(seen: dynamoxy.Event) -> None: ...
+
+    assert_type(await audit(user, client.hook_context("put", User)), None)
+    assert_type(normalize(user, client.hook_context("put", User)), None)
+    assert_type(await report(event), None)
+    assert_type(count(event), None)
+    client.hook("after_save")(lambda: None)  # type: ignore[type-var]
+    unsubscribe = client.on("request.retry", count)
+    assert_type(unsubscribe(), None)
+
+
+async def error_models(client: dynamoxy.Client) -> None:
+    try:
+        await User.get_or_raise(client, "u1")
+    except dynamoxy.ItemNotFoundError as error:
+        assert_type(error.model, type[Any] | None)
+        if error.model is not None:
+            assert_type(client.model(error.model), Repository[Any])
+
+
+def memory_clients() -> None:
+    assert_type(testing.memory_client(tables=(User,), table_prefix="test-"), dynamoxy.Client)
+    testing.memory_client(retyr=dynamoxy.RetryPolicy.none())  # type: ignore[call-arg]  # ty accepts: https://github.com/astral-sh/ty/issues/5322
+    testing.memory_client(timeout="ten")  # type: ignore[arg-type]
