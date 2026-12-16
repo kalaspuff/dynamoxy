@@ -762,6 +762,9 @@ dynamoxy stores a guard item per unique value (`_unique#Member#email#<value>`) i
 and writes it in the same transaction as the item. Creates, saves, puts, updates and deletes
 keep the guards consistent; a taken value raises `UniqueConstraintError` (`.field`, `.value`).
 
+- Unique per tenant (or any scope): make a templated field unique,
+  `email_key: Attr[str] = field(template="EMAIL#{tenant_id}#{email}", unique=True)`; writes and
+  `update()`s of `email` render it again and move its guard.
 - Change unique values with `set(...)` or `remove()` (or `set(None)`; dynamoxy needs the new
   value). Numbers are guarded as DynamoDB stores them: `5`, `5.0` and `Decimal("5.00")` collide.
   Only strings, numbers, binary values and booleans can be unique (not sets, lists or maps).
