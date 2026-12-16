@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::table::{Index, KeyInfo, Pitr, TTL_CHANGE_INTERVAL, Table};
-use super::{Backup, State, now, random_hex};
+use super::{Backup, State, random_hex};
 use crate::error::{Error, Result, ServiceError};
 use crate::types::{
     AttributeDefinition, BackupDescription, BackupDetails, BackupStatus, BackupType, BackupTypeFilter, BillingMode,
@@ -204,7 +204,7 @@ pub fn create_table(state: &mut State, input: CreateTableInput) -> Result<TableD
     if state.tables.contains_key(&input.table_name) {
         return Err(ServiceError::resource_in_use(format!("Table already exists: {}", input.table_name)).into());
     }
-    let created = now();
+    let created = state.clock.now();
     let arn = format!("arn:aws:dynamodb:{}:{}:table/{}", state.region, state.account_id, input.table_name);
     let stream_enabled = input.stream_specification.is_some_and(|stream| stream.enabled);
     let table = Table {
@@ -494,7 +494,7 @@ pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableD
         }
     }
     if let Some(stream) = input.stream_specification {
-        table.stream_label = stream.enabled.then(|| stream_label(now()));
+        table.stream_label = stream.enabled.then(|| stream_label(state.clock.now()));
         table.stream_specification = Some(stream);
     }
     if let Some(sse) = input.sse_specification {
@@ -542,7 +542,7 @@ pub fn update_time_to_live(state: &mut State, input: &UpdateTimeToLiveInput) -> 
         (None, false) => return Err(invalid("TimeToLive is already disabled")),
         _ => {}
     }
-    let current = now();
+    let current = state.clock.now();
     if table.ttl_changed_at.is_some_and(|changed| current - changed < TTL_CHANGE_INTERVAL) {
         // DynamoDB allows one change an hour (API reference); its message, as MiniStack 1.6.1 has it.
         return Err(invalid("Time to live has been modified multiple times within a fixed interval"));
@@ -608,8 +608,7 @@ pub fn list_tags(state: &mut State, arn: &str) -> Result<ListTagsOutput> {
     Ok(ListTagsOutput { tags: table.tags.clone(), next_token: None })
 }
 
-fn continuous_backups(table: &Table) -> ContinuousBackupsDescription {
-    let current = now();
+fn continuous_backups(table: &Table, current: f64) -> ContinuousBackupsDescription {
     ContinuousBackupsDescription {
         continuous_backups_status: ContinuousBackupsStatus::Enabled,
         point_in_time_recovery_status: if table.pitr.is_some() {
@@ -628,7 +627,7 @@ pub fn describe_continuous_backups(state: &State, table_name: &str) -> Result<Co
     let table = state.tables.get(table_name).ok_or_else(|| {
         Error::from(ServiceError::new("TableNotFoundException", format!("Table not found: {table_name}")))
     })?;
-    Ok(continuous_backups(table))
+    Ok(continuous_backups(table, state.clock.now()))
 }
 
 /// `UpdateContinuousBackups`.
@@ -638,6 +637,7 @@ pub fn update_continuous_backups(
     enabled: bool,
     recovery_period_in_days: Option<i64>,
 ) -> Result<ContinuousBackupsDescription> {
+    let current = state.clock.now();
     let table = state.tables.get_mut(table_name).ok_or_else(|| {
         Error::from(ServiceError::new("TableNotFoundException", format!("Table not found: {table_name}")))
     })?;
@@ -652,10 +652,10 @@ pub fn update_continuous_backups(
     match (&mut table.pitr, enabled) {
         // Enabled again: a new period, the history kept.
         (Some(pitr), true) => pitr.days = days,
-        (None, true) => table.pitr = Some(Pitr::new(days, now(), table.items.clone())),
+        (None, true) => table.pitr = Some(Pitr::new(days, current, table.items.clone())),
         (_, false) => table.pitr = None,
     }
-    Ok(continuous_backups(table))
+    Ok(continuous_backups(table, current))
 }
 
 fn backup_description(backup: &Backup) -> BackupDescription {
@@ -675,7 +675,7 @@ pub fn create_backup(state: &mut State, table_name: &str, backup_name: &str) -> 
     let table = state.tables.get(table_name).ok_or_else(|| {
         Error::from(ServiceError::new("TableNotFoundException", format!("Table not found: {table_name}")))
     })?;
-    let created = now();
+    let created = state.clock.now();
     let details = BackupDetails {
         backup_arn: format!("{}/backup/{:013}-{}", table.arn, (created * 1000.0) as i64, random_hex(8)),
         backup_name: backup_name.to_owned(),
@@ -763,7 +763,7 @@ fn restore(
     table.name = target_name.to_owned();
     table.arn = format!("arn:aws:dynamodb:{}:{}:table/{target_name}", state.region, state.account_id);
     table.id = format!("{}-{}-{}-{}-{}", random_hex(8), random_hex(4), random_hex(4), random_hex(4), random_hex(12));
-    table.created = now();
+    table.created = state.clock.now();
     table.tags = BTreeMap::new();
     table.ttl_attribute = None;
     table.ttl_changed_at = None;
@@ -822,7 +822,7 @@ pub fn restore_table_to_point_in_time(
     if !input.use_latest_restorable_time && input.restore_date_time.is_none() {
         return Err(invalid("Either RestoreDateTime or UseLatestRestorableTime must be specified"));
     }
-    let current = now();
+    let current = state.clock.now();
     let (earliest, latest) = (pitr.earliest(current), pitr.latest(current));
     let at = match input.restore_date_time {
         Some(at) if !input.use_latest_restorable_time => at,
@@ -847,7 +847,7 @@ pub fn restore_table_to_point_in_time(
     source.pitr = None;
     source.clear_items();
     for (key, item) in items {
-        source.write(&key, Some(item));
+        source.write(&key, Some(item), current);
     }
     restore(state, source, &input.target_table_name, input.overrides)
 }

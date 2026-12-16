@@ -27,7 +27,8 @@ from __future__ import annotations
 import contextlib
 import difflib
 import re
-from datetime import datetime
+import time
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from dynamoxy._core import Fault, MemoryStore, operation_names
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
 __all__ = [
     "Fault",
     "MemoryStore",
+    "advance_time",
     "capture_events",
     "clear",
     "clear_faults",
@@ -51,6 +53,8 @@ __all__ = [
     "pending_faults",
     "purge_expired",
     "reset",
+    "set_time",
+    "store_time",
 ]
 
 _ERROR_CODES = {
@@ -364,25 +368,80 @@ def clear_faults(target: Client | MemoryStore) -> None:
 def clear(target: Client | MemoryStore) -> None:
     """Deletes every item of every table, and every backup, idempotency token and pending fault.
 
-    The tables keep their keys, indexes and settings, so tests can share them and start empty.
+    The store's clock returns to the system clock (:func:`set_time`). The tables keep their keys,
+    indexes and settings, so tests can share them and start empty.
     """
     _store(target).clear()
 
 
 def reset(target: Client | MemoryStore) -> None:
-    """Deletes every table, backup, idempotency token and pending fault of the store."""
+    """Deletes every table, backup, idempotency token and pending fault of the store.
+
+    Its clock returns to the system clock (:func:`set_time`).
+    """
     _store(target).reset()
 
 
 def purge_expired(target: Client | MemoryStore, at: datetime | float | None = None) -> int:
     """Deletes expired items, as DynamoDB eventually does.
 
-    Items whose TTL attribute is at or before ``at`` (default: now), in tables with TTL enabled.
-    Like DynamoDB, it leaves items whose TTL is more than five years before ``at`` (``0``, or a
-    date decades ago): those are never considered for expiry. Returns how many were deleted.
+    Items whose TTL attribute is at or before ``at``, in tables with TTL enabled. ``at`` defaults
+    to the store's clock when a test set it (:func:`set_time`, :func:`advance_time`), else to
+    Python's ``time.time()``, so that it follows time-machine or freezegun as the timestamps of
+    models do. Like DynamoDB, it leaves items whose TTL is more than five years before ``at``
+    (``0``, or a date decades ago): those are never considered for expiry. Returns how many were
+    deleted.
     """
-    moment = at.timestamp() if isinstance(at, datetime) else at
-    return _store(target).purge_expired(moment)
+    store = _store(target)
+    if at is None:
+        moment = None if store.time_controlled else time.time()
+    else:
+        moment = at.timestamp() if isinstance(at, datetime) else at
+    return store.purge_expired(moment)
+
+
+def set_time(target: Client | MemoryStore, at: datetime | float | None) -> None:
+    """Sets the in-memory store's clock to ``at``, where it stands until it is set again or moved.
+
+    The memory backend reads it for every time it keeps (Time to Live purges, the ten minutes an
+    idempotency token of a transaction lasts, point-in-time recovery, creation times), and the
+    models of clients of the store take their ``created_at()``/``updated_at()`` timestamps from
+    it, so one clock rules the test. ``None`` returns the store to the system clock.
+
+    Example::
+
+        testing.set_time(client, datetime(2030, 1, 1, tzinfo=UTC))
+        await users.create(user)  # created_at: 2030-01-01
+        testing.advance_time(client, timedelta(days=31))
+        testing.purge_expired(client)  # what expired by 2030-02-01
+
+    Raises:
+        ValueError: ``at`` is a naive ``datetime``.
+    """
+    if isinstance(at, datetime):
+        if at.tzinfo is None:
+            raise ValueError(
+                "set_time: naive datetimes are ambiguous; use timezone-aware values such as datetime.now(UTC)"
+            )
+        at = at.timestamp()
+    _store(target).set_time(at)
+
+
+def advance_time(target: Client | MemoryStore, seconds: float | timedelta) -> None:
+    """Moves the in-memory store's clock forward (backward when negative).
+
+    A clock set with :func:`set_time` stands still at its new time; the system clock moved by
+    ``seconds`` keeps running. A transaction repeated with its token after
+    ``advance_time(client, timedelta(minutes=10))`` is a new transaction, as in DynamoDB.
+    """
+    if isinstance(seconds, timedelta):
+        seconds = seconds.total_seconds()
+    _store(target).advance_time(seconds)
+
+
+def store_time(target: Client | MemoryStore) -> datetime:
+    """The in-memory store's current time (its clock: the system clock unless a test set it)."""
+    return datetime.fromtimestamp(_store(target).time(), UTC)
 
 
 @contextlib.contextmanager

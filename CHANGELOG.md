@@ -61,6 +61,14 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Added
 
+- One clock for tests of the in-memory backend: `testing.set_time(client, at)` and
+  `testing.advance_time(client, seconds)` set and move the store's clock, which Time to Live
+  purges, transaction token lifetimes, point-in-time recovery and creation times read and, while
+  it is set, models' `created_at()`/`updated_at()` timestamps too; `testing.store_time()` reads it.
+  `testing.purge_expired()` without `at=` purges by Python's `time.time()` unless the store's clock
+  is set, so it follows time-machine and freezegun
+  ([ADR 0042](docs/adr/0042-one-clock-for-tests-of-the-memory-backend.md),
+  [testing](docs/guides/testing.md#controlling-time), #192).
 - `Client(cursor_secret=...)` seals the cursors of pages: encrypted and authenticated with
   AES-256-GCM-SIV and bound to the operation, table, index and partition, so API clients can
   neither read the key values in a cursor nor forge one or take it to another query; a list of

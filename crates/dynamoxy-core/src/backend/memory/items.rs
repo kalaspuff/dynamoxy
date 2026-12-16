@@ -155,11 +155,12 @@ pub fn prepare_update(
 /// Applies a prepared write and records its capacity. Returns the item it replaced or deleted
 /// (condition checks write nothing and return `None`).
 pub fn apply(state: &mut State, prepared: Prepared, meter: &mut CapacityMeter, multiplier: f64) -> Option<Item> {
+    let at = state.clock.now();
     let table = state.tables.get_mut(&prepared.table)?;
     if !prepared.writes {
         return None;
     }
-    let old = table.write(&prepared.key, prepared.new);
+    let old = table.write(&prepared.key, prepared.new, at);
     let table = &*table;
     meter.write(table, old.as_ref(), table.items.get(&prepared.key), multiplier);
     old

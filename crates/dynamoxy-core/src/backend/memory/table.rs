@@ -651,11 +651,12 @@ impl Table {
         Ok(key)
     }
 
-    /// Replaces (or with `None` deletes) the item at `key`, keeping the indexes current.
-    /// Returns the previous item.
-    pub fn write(&mut self, key: &StoredKey, item: Option<Item>) -> Option<Item> {
+    /// Replaces (or with `None` deletes) the item at `key` at the time `at` (seconds since the
+    /// Unix epoch, for point-in-time recovery), keeping the indexes current. Returns the previous
+    /// item.
+    pub fn write(&mut self, key: &StoredKey, item: Option<Item>, at: f64) -> Option<Item> {
         if let Some(pitr) = &mut self.pitr {
-            pitr.record(super::now(), key.clone(), item.clone());
+            pitr.record(at, key.clone(), item.clone());
         }
         let old = self.items.remove(key);
         if let Some(old) = &old {

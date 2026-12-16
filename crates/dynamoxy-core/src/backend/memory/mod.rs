@@ -48,9 +48,32 @@ use crate::types::{
 };
 use crate::value::AttributeValue;
 
-/// Seconds since the Unix epoch.
-pub(crate) fn now() -> f64 {
+/// Seconds since the Unix epoch, by the system clock.
+pub(crate) fn system_now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+/// The backend's clock: the system clock, moved by an offset, or a time a test set. Every time
+/// the backend reads (Time to Live, idempotency tokens, point-in-time recovery, creation times)
+/// comes from it, so a test can move it instead of waiting.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Clock {
+    /// A time a test set: the clock stands still at it.
+    frozen: Option<f64>,
+    /// Seconds a test moved the running clock by.
+    offset: f64,
+}
+
+impl Clock {
+    /// Seconds since the Unix epoch.
+    pub(crate) fn now(&self) -> f64 {
+        self.frozen.unwrap_or_else(|| system_now() + self.offset)
+    }
+
+    /// Whether a test set or moved the clock.
+    fn controlled(&self) -> bool {
+        self.frozen.is_some() || self.offset != 0.0
+    }
 }
 
 /// `length` random lowercase hex digits (ids and ARNs).
@@ -297,6 +320,7 @@ pub(crate) struct State {
     backups: BTreeMap<String, Backup>,
     tokens: Tokens,
     faults: Vec<PendingFault>,
+    clock: Clock,
     region: String,
     account_id: String,
 }
@@ -336,6 +360,7 @@ impl MemoryBackend {
                 backups: BTreeMap::new(),
                 tokens: Tokens::default(),
                 faults: Vec::new(),
+                clock: Clock::default(),
                 region: region.to_owned(),
                 account_id: account_id.to_owned(),
             })),
@@ -373,22 +398,49 @@ impl MemoryBackend {
         true
     }
 
+    /// Sets the backend's clock to `at` (seconds since the Unix epoch), where it stands until it
+    /// is set again or moved; `None` returns it to the system clock.
+    pub fn set_time(&self, at: Option<f64>) {
+        self.state.lock().clock = Clock { frozen: at, offset: 0.0 };
+    }
+
+    /// Moves the backend's clock `seconds` forward (backward when negative): a clock set with
+    /// [`Self::set_time`] stays still at its new time, the system clock keeps running.
+    pub fn advance_time(&self, seconds: f64) {
+        let clock = &mut self.state.lock().clock;
+        match &mut clock.frozen {
+            Some(at) => *at += seconds,
+            None => clock.offset += seconds,
+        }
+    }
+
+    /// The backend's current time (seconds since the Unix epoch).
+    pub fn time(&self) -> f64 {
+        self.state.lock().clock.now()
+    }
+
+    /// Whether a test set or moved the backend's clock (else it is the system clock).
+    pub fn time_controlled(&self) -> bool {
+        self.state.lock().clock.controlled()
+    }
+
     /// Removes every pending fault.
     pub fn clear_faults(&self) {
         self.state.lock().clear_faults();
     }
 
     /// Deletes items whose TTL attribute (a number of seconds since the Unix epoch) is at or
-    /// before `at` (default: now), in tables with TTL enabled. Returns how many were deleted.
+    /// before `at` (default: the backend's clock), in tables with TTL enabled. Returns how many were deleted.
     ///
     /// DynamoDB deletes expired items in the background, typically within a few days; tests call
     /// this to make that happen deterministically. Like DynamoDB, it leaves items whose TTL is
     /// more than five years before `at` (`0`, or a date decades ago): "the TTL can't be more than
     /// five years in the past" to be considered for expiry.
     pub fn purge_expired(&self, at: Option<f64>) -> usize {
-        let at = at.unwrap_or_else(now);
-        let oldest = at - TTL_MAX_AGE;
         let mut state = self.state.lock();
+        let current = state.clock.now();
+        let at = at.unwrap_or(current);
+        let oldest = at - TTL_MAX_AGE;
         let mut deleted = 0;
         for table in state.tables.values_mut() {
             let Some(attribute) = table.ttl_attribute.clone() else { continue };
@@ -404,27 +456,36 @@ impl MemoryBackend {
                 .map(|(key, _)| key.clone())
                 .collect();
             for key in expired {
-                table.write(&key, None);
+                table.write(&key, None, current);
                 deleted += 1;
             }
         }
         deleted
     }
 
-    /// Deletes every item of every table, and every backup, idempotency token and pending fault.
+    /// Deletes every item of every table, and every backup, idempotency token and pending fault,
+    /// and returns the clock to the system clock.
     /// The tables keep their keys, indexes, capacity, Time to Live and other settings, so tests can
     /// share them and start from empty tables.
     pub fn clear(&self) {
         let mut state = self.state.lock();
+        // Back to the system clock: times a test's clock stamped in its future are forgotten, so
+        // the next test does not wait for them (an hour after a TTL change, a recovery period).
+        let now = system_now();
         for table in state.tables.values_mut() {
             table.clear_items();
+            if table.ttl_changed_at.is_some_and(|changed| changed > now) {
+                table.ttl_changed_at = None;
+            }
             if let Some(pitr) = &mut table.pitr {
                 pitr.forget();
+                pitr.since = pitr.since.min(now);
             }
         }
         state.backups.clear();
         state.tokens.clear();
         state.clear_faults();
+        state.clock = Clock::default();
     }
 
     /// Creates a table at once: `ACTIVE` with its indexes, and with Time to Live enabled on
@@ -453,13 +514,15 @@ impl MemoryBackend {
         change(self.state.lock().tables.get_mut(name).expect("the table exists"));
     }
 
-    /// Deletes every table and backup.
+    /// Deletes every table, backup, idempotency token and pending fault, and returns the clock to
+    /// the system clock.
     pub fn reset(&self) {
         let mut state = self.state.lock();
         state.tables.clear();
         state.backups.clear();
         state.tokens.clear();
         state.clear_faults();
+        state.clock = Clock::default();
     }
 
     /// Applies a matching fault: fails or sleeps now, or returns what to do once the operation ran.

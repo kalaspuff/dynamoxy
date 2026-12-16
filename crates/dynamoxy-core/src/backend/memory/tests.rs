@@ -832,6 +832,82 @@ async fn transaction_tokens_are_idempotent() {
 }
 
 #[tokio::test]
+async fn the_clock_a_test_sets_is_the_clock_of_every_time_the_backend_reads() {
+    let backend = backend_with_table().await;
+    assert!(!backend.time_controlled());
+    let at = 1_900_000_000.0;
+    backend.set_time(Some(at));
+    assert!(backend.time_controlled());
+    assert_eq!(backend.time(), at, "a set clock stands still");
+
+    // Idempotency tokens last ten minutes of the backend's clock.
+    let input = TransactWriteItemsInput {
+        transact_items: vec![TransactWriteItem::Update {
+            target: TransactTarget {
+                table_name: "items".into(),
+                expression_attribute_values: values(&[(":one", n(1))]),
+                ..Default::default()
+            },
+            key: item([("pk", s("counter")), ("sk", n(0))]),
+            update_expression: "ADD hits :one".into(),
+        }],
+        client_request_token: Some("token-1".into()),
+        ..Default::default()
+    };
+    let hits = || async {
+        let key = item([("pk", s("counter")), ("sk", n(0))]);
+        backend
+            .get_item(GetItemInput { table_name: "items".into(), key, ..Default::default() })
+            .await
+            .unwrap()
+            .item
+            .unwrap()["hits"]
+            .clone()
+    };
+    backend.transact_write_items(input.clone()).await.unwrap();
+    backend.advance_time(599.0);
+    backend.transact_write_items(input.clone()).await.unwrap();
+    assert_eq!(hits().await, n(1), "a replay within ten minutes");
+    backend.advance_time(1.0);
+    backend.transact_write_items(input).await.unwrap();
+    assert_eq!(hits().await, n(2), "after ten minutes the token is a new transaction");
+
+    // Time to Live: purge_expired() deletes what expired by the backend's clock.
+    let ttl = UpdateTimeToLiveInput { table_name: "items".into(), enabled: true, attribute_name: "expires".into() };
+    backend.update_time_to_live(ttl).await.unwrap();
+    let now = backend.time() as i64;
+    put(&backend, item([("pk", s("soon")), ("sk", n(1)), ("expires", n(now + 60))])).await;
+    assert_eq!(backend.purge_expired(None), 0);
+    backend.advance_time(60.0);
+    assert_eq!(backend.purge_expired(None), 1);
+
+    // Creation times; and back to the system clock.
+    let description = backend.create_table(table_input("later")).await.unwrap();
+    assert_eq!(description.creation_date_time, Some(at + 660.0));
+    backend.set_time(None);
+    assert!(!backend.time_controlled());
+    assert!((backend.time() - super::system_now()).abs() < 5.0);
+    // A running clock moved forward keeps running.
+    backend.advance_time(3600.0);
+    assert!((backend.time() - super::system_now() - 3600.0).abs() < 5.0);
+    // clear() and reset() return the next test to the system clock, and forget what a clock in
+    // the future stamped: the next test can change Time to Live and restore at once.
+    backend.set_time(Some(at));
+    backend.update_continuous_backups("items", true, None).await.unwrap();
+    backend.clear();
+    assert!(!backend.time_controlled());
+    // Time to Live was enabled above, at the set clock's time.
+    let disable =
+        UpdateTimeToLiveInput { table_name: "items".into(), enabled: false, attribute_name: "expires".into() };
+    backend.update_time_to_live(disable).await.unwrap();
+    let backups = backend.describe_continuous_backups("items").await.unwrap();
+    assert!(backups.earliest_restorable_date_time.unwrap() <= super::system_now());
+    backend.advance_time(60.0);
+    backend.reset();
+    assert!(!backend.time_controlled());
+}
+
+#[tokio::test]
 async fn transaction_tokens_compare_binary_values() {
     let backend = backend_with_table().await;
     let input = |bytes: &[u8]| TransactWriteItemsInput {
@@ -3442,7 +3518,7 @@ async fn point_in_time_restores_read_the_history_up_to_five_minutes_ago() {
     put(&backend, item([("pk", s("just-now")), ("sk", n(1))])).await;
     let state = backend.describe_continuous_backups("items").await.unwrap();
     let (earliest, latest) = (state.earliest_restorable_date_time.unwrap(), state.latest_restorable_date_time.unwrap());
-    let now = super::now();
+    let now = backend.time();
     assert!((now - 302.0..=now - 299.0).contains(&latest), "{latest} vs {now}");
     assert!((now - 602.0..=now - 599.0).contains(&earliest), "{earliest} vs {now}");
 

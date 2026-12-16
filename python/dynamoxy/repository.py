@@ -1047,7 +1047,7 @@ class Repository[M]:
         values = schema.values(instance)
         changes: dict[str, Any] = {}
         if schema._timestamps:
-            now = utcnow()
+            now = self.client._utcnow()
             if schema.created_at_field is not None and values.get(schema.created_at_field.name) is None:
                 changes[schema.created_at_field.name] = now
             if schema.updated_at_field is not None:
@@ -1505,7 +1505,7 @@ class Repository[M]:
         if not upsert:
             parts.append(schema._path(schema.partition_key.attribute).exists())
         expected: Any = None
-        now = utcnow() if schema._timestamps else None
+        now = self.client._utcnow() if schema._timestamps else None
         # Automatic fields the update changes: their new value, or MISSING when DynamoDB computes it.
         automatic: dict[str, Any] = {}
         if schema.version_field is not None:

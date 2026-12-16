@@ -8,6 +8,7 @@ import os
 import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 from dynamoxy import _core
@@ -644,6 +645,13 @@ class Client:
         return HookContext(operation=operation, model=model, client=self)
 
     # ---- calls ----------------------------------------------------------------------------
+
+    def _utcnow(self) -> datetime:
+        """The time of automatic timestamps: the in-memory store's clock when a test set it."""
+        store = self.store
+        if store is not None and store.time_controlled:
+            return datetime.fromtimestamp(store.time(), UTC)
+        return datetime.now(UTC)
 
     def table_name(self, logical: str) -> str:
         """The physical name of a logical table name (``table_names``, else ``table_prefix``)."""
