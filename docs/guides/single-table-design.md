@@ -225,7 +225,7 @@ contain them: `order_id="5#LINE#1"` would render the sort key of another item (a
 and a write would replace it. Such a value raises `ValidationError` before any request, wherever
 the field's values are checked: the constructor, every write, update actions and keys built from
 field values. Its `.errors` hold a `FieldError` for the field, and the message names the separator,
-not the value ([ADR 0036](../adr/0036-key-template-values-hold-no-separator.md)). Numbers,
+not the value ([ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)). Numbers,
 datetimes, UUIDs and enum members are not checked; characters the template does not use (`@`,
 `-`, `/`) are values like any other.
 

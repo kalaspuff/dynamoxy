@@ -125,7 +125,7 @@ assert await list_articles("a1", ["title"]) == []
   given positionally that their template cannot have rendered. A template that must take them
   names the fields in `KeyTemplate(..., allow_separators=[...])` and then tells values apart
   itself ([single-table design](single-table-design.md#separators-in-values),
-  [ADR 0036](../adr/0036-key-template-values-hold-no-separator.md)).
+  [ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)).
 - **Keep secrets and personal data out of keys and unique fields where you can.** Keys and guard
   keys (which hold unique values as they are) appear in table exports, backups, streams and
   CloudWatch Contributor Insights. Model `repr()` shows field values, as dataclasses do: mark

@@ -1,4 +1,4 @@
-# 0036: Key template values hold no separator, and stored keys given directly fit their template
+# 0037: Key template values hold no separator, and stored keys given directly fit their template
 
 Status: Accepted
 

@@ -79,7 +79,7 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
     EventKind.REQUEST_OUTCOME_SETTLED: (
         "info",
         "A repository found that a write with an unknown outcome was applied by an earlier attempt (its write id "
-        "is stored), and completed the call.",
+        "is stored, or the item a delete removes with its guards is gone), and completed the call.",
     ),
 }
 

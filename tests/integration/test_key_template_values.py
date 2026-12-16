@@ -1,4 +1,4 @@
-"""Values that key templates read (ADR 0036): separators in values, and stored keys given directly."""
+"""Values that key templates read (ADR 0037): separators in values, and stored keys given directly."""
 
 from __future__ import annotations
 
@@ -154,7 +154,7 @@ async def test_pydantic_models_refuse_separators_on_writes_and_keys(client: dyna
 
 
 async def test_items_stored_with_a_separator_in_a_value_still_read(client: dynamoxy.Client) -> None:
-    # Items written before ADR 0036 (or by another writer) read as before.
+    # Items written before ADR 0037 (or by another writer) read as before.
     await client.create_tables(Basket)
     raw = client.model(Basket).table
     item = {"pk": "CUSTOMER#c1", "sk": "BASKET#a#b", "_type": "Basket", "customer_id": "c1", "basket_id": "a#b"}

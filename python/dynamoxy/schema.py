@@ -1177,7 +1177,7 @@ class ModelSchema:
         )
         # A primary key field that only other templates read (`field(template="USER#{user_id}")`)
         # addresses its item by its own value: reads and writes by key take a stored value that
-        # holds a separator, which writes of the whole item refuse (ADR 0036).
+        # holds a separator, which writes of the whole item refuse (ADR 0037).
         for spec in self._key_specs:
             if spec.template is None and spec.separators:
                 plain = dataclasses.replace(spec, separators=())
