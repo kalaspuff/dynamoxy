@@ -487,15 +487,17 @@ class Client:
                 with self._connect_guard:
                     # Not on a client that close() closed meanwhile (from another thread, or this
                     # loop while the connection was made): it would never close this core client.
-                    won = self._core_client is None and not self._closed
+                    # close() sets _closed under the same guard.
+                    closed = self._closed
+                    current = self._core_client
+                    won = current is None and not closed
                     if won:
                         self._core_client = core
                 if not won:
                     core.close()
-                    if self._closed:
+                    if closed or current is None:
                         raise _core.ShutdownError("this dynamoxy client is closed; create a new Client")
-                    assert self._core_client is not None
-                    return self._core_client
+                    return current
                 self._update_event_filter()
                 self.events.emit(
                     EventKind.CLIENT_CONNECTED,
@@ -552,7 +554,8 @@ class Client:
             cancelled = error  # closed all the same: a cancelled shutdown must not leave the client open
         finally:
             self._closing = False
-        self._closed = True
+        with self._connect_guard:  # a connect of another thread installs no core client from now on
+            self._closed = True
         task, self._pump_task = self._pump_task, None
         if task is not None and not task.done():
             if task.get_loop() is asyncio.get_running_loop():
