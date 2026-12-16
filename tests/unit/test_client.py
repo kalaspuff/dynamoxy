@@ -656,9 +656,10 @@ async def test_only_create_table_conflicts_count_as_tables_created_meanwhile(cal
             await create
 
 
-async def test_async_hooks_are_bounded_by_hook_tasks(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("bound", [5, 1])
+async def test_async_hooks_are_bounded_by_hook_tasks(caplog: pytest.LogCaptureFixture, bound: int) -> None:
     # #344: one task per event and async hook, without a limit, grew without bound.
-    client = testing.memory_client(tables=(Event,), hook_tasks=5)
+    client = testing.memory_client(tables=(Event,), hook_tasks=bound)
     release = asyncio.Event()
     started: list[str] = []
 
@@ -671,15 +672,15 @@ async def test_async_hooks_are_bounded_by_hook_tasks(caplog: pytest.LogCaptureFi
     with caplog.at_level(logging.WARNING, logger="dynamoxy"):
         await asyncio.gather(*(events.get(stream="s", seq=seq) for seq in range(20)))
         await asyncio.sleep(0)
-        assert len(started) == 5, "5 hook tasks run at once"
-        assert client.events.dropped_hooks == 15
-        assert len(client.events.pending()) == 5
+        assert len(started) == bound, "hook_tasks run at once"
+        assert client.events.dropped_hooks == 20 - bound
+        assert len(client.events.pending()) == bound
         release.set()
         await client.events.drain()
     messages = [record.getMessage() for record in caplog.records]
-    assert any("dropping events for async hooks: 5 hook tasks are running" in message for message in messages)
-    assert any("dropped 15 events for async hooks" in message for message in messages)
+    assert any(f"dropping events for async hooks: {bound} hook tasks are running" in message for message in messages)
+    assert any(f"dropped {20 - bound} events for async hooks" in message for message in messages)
     await events.get(stream="s", seq=1)
     await client.events.drain()
-    assert len(started) == 6, "below the bound again: delivered"
+    assert len(started) == bound + 1, "below the bound again: delivered"
     await client.close()

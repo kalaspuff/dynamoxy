@@ -353,7 +353,7 @@ class EventDispatcher:
 
     def _finished(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)
-        if self._dropping and len(self._tasks) < self._max_tasks // 2:
+        if self._dropping and len(self._tasks) <= self._max_tasks // 2:
             _logger.warning("dropped %d events for async hooks while hook_tasks were running", self._dropping)
             self._dropping = 0
 
