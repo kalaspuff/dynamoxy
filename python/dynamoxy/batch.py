@@ -56,7 +56,7 @@ class BatchWriter:
         self._pending: dict[tuple[str, Any], tuple[str, str, dict[str, Any], Any]] = {}
         self._anonymous = itertools.count()
         self._repositories: dict[type, Repository[Any]] = {}
-        self.written = 0
+        self.written: int = 0
 
     def __len__(self) -> int:
         return len(self._pending)

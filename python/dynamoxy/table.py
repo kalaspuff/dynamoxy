@@ -327,7 +327,7 @@ class Table:
     def __init__(self, client: Client, name: str) -> None:
         self.client = client
         self.name = name
-        self.physical_name = client.table_name(name)
+        self.physical_name: str = client.table_name(name)
 
     def __repr__(self) -> str:
         return f"<dynamoxy.Table {self.physical_name!r}>"

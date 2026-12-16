@@ -163,7 +163,9 @@ class FieldPath[T](Path[T]):
         owner = self._owner.__name__ if self._owner is not None else "?"
         return f"<attribute {owner}.{self._name}>"
 
-    __hash__ = Path.__hash__
+    @override
+    def __hash__(self) -> int:
+        return Path.__hash__(self)
 
     @overload
     def __get__(self, instance: None, owner: type[Any]) -> Self: ...
@@ -634,7 +636,7 @@ class PartitionKey:
     __slots__ = ("template",)
 
     def __init__(self, *, template: str | KeyTemplate | None = None) -> None:
-        self.template = template
+        self.template: str | KeyTemplate | None = template
 
     def __repr__(self) -> str:
         return f"PartitionKey(template={self.template!r})"
@@ -646,7 +648,7 @@ class SortKey:
     __slots__ = ("template",)
 
     def __init__(self, *, template: str | KeyTemplate | None = None) -> None:
-        self.template = template
+        self.template: str | KeyTemplate | None = template
 
     def __repr__(self) -> str:
         return f"SortKey(template={self.template!r})"
@@ -667,7 +669,7 @@ class AttributeName:
     __slots__ = ("name",)
 
     def __init__(self, name: str) -> None:
-        self.name = name
+        self.name: str = name
 
     def __repr__(self) -> str:
         return f"AttributeName({self.name!r})"
@@ -679,7 +681,7 @@ class Template:
     __slots__ = ("template",)
 
     def __init__(self, template: str | KeyTemplate) -> None:
-        self.template = template
+        self.template: str | KeyTemplate = template
 
     def __repr__(self) -> str:
         return f"Template({self.template!r})"

@@ -368,7 +368,7 @@ class _IndexDeclaration:
         elif projection == "KEYS_ONLY":
             self.projection = Projection.keys_only()
         elif isinstance(projection, Projection):
-            self.projection = projection
+            self.projection: Projection = projection
         else:
             raise ValueError(f"projection must be a Projection, 'ALL' or 'KEYS_ONLY', got {projection!r}")
         self.throughput = throughput
@@ -452,7 +452,7 @@ class GlobalIndex(_IndexDeclaration):
         throughput: Capacity, for provisioned tables.
     """
 
-    kind = "global"
+    kind: ClassVar[Literal["global", "local"]] = "global"
 
     def __init__(
         self,
@@ -480,7 +480,7 @@ class LocalIndex(_IndexDeclaration):
         projection: Copied attributes (default ``Projection.all()``).
     """
 
-    kind = "local"
+    kind: ClassVar[Literal["global", "local"]] = "local"
 
     def __init__(
         self,
@@ -989,8 +989,8 @@ class EntityClaims:
     __slots__ = ("prefixes", "typed")
 
     def __init__(self, typed: dict[str, dict[str, type]], prefixes: dict[str, type]) -> None:
-        self.typed = typed
-        self.prefixes = prefixes
+        self.typed: dict[str, dict[str, type]] = typed
+        self.prefixes: dict[str, type] = prefixes
 
     def owner(self, item: Mapping[str, Any], sort_attribute: str | None) -> tuple[type, str] | None:
         """The model that claims ``item`` (or a key), and how, for messages; ``None`` where none does.
@@ -1050,10 +1050,10 @@ class ModelSchema:
                 other = self.attributes[spec.attribute]
                 raise TypeError(f"{model.__name__}: {other.name} and {spec.name} are both stored as {spec.attribute!r}")
             self.attributes[spec.attribute] = spec
-        self.table = options.table
-        self.entity = options.entity
-        self.type_attribute = options.type_attribute
-        self.sort_key_prefix = options.sort_key_prefix
+        self.table: str | None = options.table
+        self.entity: str | None = options.entity
+        self.type_attribute: str | None = options.type_attribute
+        self.sort_key_prefix: str | None = options.sort_key_prefix
         # What the other models of the table claim, for a model without an entity, and the
         # registry generation it was computed for (see rest_claims()).
         self._claims: tuple[int, EntityClaims | None] = (-1, None)
@@ -1067,9 +1067,9 @@ class ModelSchema:
             self._check_entity_field(self.attributes[self.type_attribute])
         partitions = [spec for spec in fields if spec.role == "partition"]
         sorts = [spec for spec in fields if spec.role == "sort"]
-        self.is_table = self.table is not None and not options.abstract
+        self.is_table: bool = self.table is not None and not options.abstract
         # Items of the table store the id of the write that stored them (documents are not items).
-        self.write_ids = options.write_ids and self.is_table
+        self.write_ids: bool = options.write_ids and self.is_table
         if self.write_ids and WRITE_ID_ATTRIBUTE in self.attributes:
             raise TypeError(
                 f"{model.__name__}: a field is stored as {WRITE_ID_ATTRIBUTE!r}, the attribute of write ids; "
@@ -1110,7 +1110,7 @@ class ModelSchema:
                 f"{model.__name__}: entity=SortKeyPrefix({self.sort_key_prefix!r}) tells items apart by their sort "
                 "key, which the model needs, stored as text"
             )
-        self.unique_fields = [spec for spec in fields if spec.unique]
+        self.unique_fields: list[FieldSpec] = [spec for spec in fields if spec.unique]
         for spec in self.unique_fields:
             if spec.role is not None:
                 raise TypeError(f"{model.__name__}.{spec.name}: key attributes are unique already; remove unique=True")
@@ -1121,14 +1121,14 @@ class ModelSchema:
                     f"{model.__name__}.{spec.name}: only strings, numbers, binary values and booleans can be "
                     f"unique, not {spec.codec.describe()}; remove unique=True"
                 )
-        self.version_field = self._single(fields, "version")
-        self.created_at_field = self._single(fields, "created_at")
-        self.updated_at_field = self._single(fields, "updated_at")
-        self.ttl_field = self._single(fields, "ttl")
+        self.version_field: FieldSpec | None = self._single(fields, "version")
+        self.created_at_field: FieldSpec | None = self._single(fields, "created_at")
+        self.updated_at_field: FieldSpec | None = self._single(fields, "updated_at")
+        self.ttl_field: FieldSpec | None = self._single(fields, "ttl")
         self.indexes: dict[str, IndexSpec] = {}
         for declaration in index_declarations:
             self._add_index(declaration)
-        self.codecs = {spec.name: spec.codec for spec in fields}
+        self.codecs: dict[str, Codec[Any]] = {spec.name: spec.codec for spec in fields}
         self._plan(fields)
 
     def _plan(self, fields: list[FieldSpec]) -> None:

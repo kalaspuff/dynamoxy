@@ -111,6 +111,7 @@ if TYPE_CHECKING:
 
     from dynamoxy.client import Client
     from dynamoxy.schema import GlobalIndex, HookPoint, LocalIndex
+    from dynamoxy.table import Table
 
 __all__ = ["Repository"]
 
@@ -403,8 +404,8 @@ class Repository[M]:
         self.client = client
         self.model_class: type[M] = resolved
         self.schema: ModelSchema = schema
-        self.table = client.table(schema.table)
-        self.table_name = self.table.physical_name
+        self.table: Table = client.table(schema.table)
+        self.table_name: str = self.table.physical_name
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.model_class.__name__} @ {self.table_name}>"

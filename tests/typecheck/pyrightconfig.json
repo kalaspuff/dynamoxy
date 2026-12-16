@@ -2,5 +2,11 @@
   "include": [".", "../../examples", "../../build/doc_examples"],
   "extraPaths": ["../.."],
   "pythonVersion": "3.12",
-  "reportUnnecessaryTypeIgnoreComment": "error"
+  "typeCheckingMode": "strict",
+  "reportUnnecessaryTypeIgnoreComment": "error",
+  "reportUnusedImport": "none",
+  "reportUnusedVariable": "none",
+  "reportUnusedFunction": "none",
+  "reportUnusedClass": "none",
+  "reportDuplicateImport": "none"
 }

@@ -228,6 +228,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `cargo doc` of the core built with a broken link; CI builds the docs with `-D warnings` (#328).
 - Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
   they were clamped to another number.
+- The public API is type-complete: `pyright --verifytypes dynamoxy` scored 82.4%, with 291
+  attributes and overrides (`Client.timeout`, `ModelSchema.codecs`, `Repository.table`,
+  `DynamoxyError.message` of subclasses, ...) whose types checkers could infer differently, and
+  now scores 100%; CI keeps it there, and checks the typing suite, the examples and the docs'
+  examples with pyright in strict mode and `mypy --strict`.
 - Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
   five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
   client, closed or not): instruments are created once an SDK is set.

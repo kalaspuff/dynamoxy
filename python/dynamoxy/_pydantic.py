@@ -581,7 +581,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
     ``dynamoxy.set_default_client(client)`` supply it.
     """
 
-    model_config = ConfigDict(ignored_types=(_IndexDeclaration,), validate_assignment=True)
+    model_config: ClassVar[ConfigDict] = ConfigDict(ignored_types=(_IndexDeclaration,), validate_assignment=True)
 
     __dynamoxy_options__: ClassVar[ModelOptions] = ModelOptions(abstract=True)
 
