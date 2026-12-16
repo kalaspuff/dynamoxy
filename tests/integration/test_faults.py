@@ -204,10 +204,11 @@ async def test_fault_handles_count_the_calls_they_affect(client: dynamoxy.Client
         "PutItem",
     )
     assert (fault.triggered, fault.remaining, fault.pending) == (0, 2, True)
-    assert testing.pending_faults(client)[0].triggered == 0
+    assert testing.pending_faults(client) == [fault], "handles of one fault are equal"
+    assert len({fault, *testing.pending_faults(client)}) == 1
     await client.model(Event).put(event(1))
     assert (fault.triggered, fault.remaining, fault.pending) == (2, 0, False)
-    assert testing.pending_faults(client) == []
+    assert fault not in testing.pending_faults(client)
     assert "triggered=2" in repr(fault)
 
 
@@ -266,7 +267,7 @@ async def test_faults_name_a_model_or_a_physical_table() -> None:
         ),
         ({"operation": "Frobnicate", "error": "throttling"}, ValueError, r"unknown operation 'Frobnicate'\. Use"),
         ({"error": "throttle"}, ValueError, r"unknown error 'throttle'; did you mean 'throttling'\?"),
-        ({"error": "ThrottlingExeption"}, ValueError, r"did you mean 'ThrottlingException'\?"),
+        ({"error": "Throttling Exception"}, ValueError, r"did you mean 'ThrottlingException'\?"),
         ({"error": "throttling", "times": 0}, ValueError, r"times must be at least 1 .*not 0"),
         ({"error": "throttling", "times": -1}, ValueError, r"times must be at least 1 .*not -1"),
         ({"error": "throttling", "times": 1.5}, TypeError, r"times takes an int, not float"),
@@ -285,11 +286,12 @@ async def test_fault_mistakes_are_refused_before_anything_is_stored(
     assert testing.pending_faults(client) == []
 
 
-async def test_other_error_codes_are_taken_as_they_are(client: dynamoxy.Client) -> None:
-    fault = testing.inject_fault(client, operation="GetItem", error="SomeNewException")
+@pytest.mark.parametrize("code", ["SomeNewException", "GlobalTableNotFoundException"])
+async def test_other_error_codes_are_taken_as_they_are(client: dynamoxy.Client, code: str) -> None:
+    fault = testing.inject_fault(client, operation="GetItem", error=code)
     with pytest.raises(dynamoxy.ServiceError) as caught:
         await client.model(Event).get("s", 1)
-    assert caught.value.code == "SomeNewException"
+    assert caught.value.code == code
     assert fault.triggered == 1
 
 

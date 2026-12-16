@@ -243,6 +243,16 @@ pub struct FaultHandle {
 }
 
 impl FaultHandle {
+    /// Whether `other` is a handle of the same injected fault.
+    pub fn same_fault(&self, other: &FaultHandle) -> bool {
+        Arc::ptr_eq(&self.progress, &other.progress)
+    }
+
+    /// A number that identifies the injected fault among the pending ones (for hashing).
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.progress) as usize
+    }
+
     /// The fault.
     pub fn fault(&self) -> &Fault {
         &self.fault

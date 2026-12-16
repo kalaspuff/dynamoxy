@@ -59,7 +59,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changed
 
-- **testing:** `testing.inject_fault()` checks its arguments before it stores anything: a
+- [**breaking**] **testing:** `testing.inject_fault()` checks its arguments before it stores anything: a
   misspelt operation (`"PutItems"`) or error shortcut, a `times` below 1, a negative `after`, a
   table name DynamoDB would refuse or one without the client's `table_prefix` raise `ValueError`
   with what to write (a misspelt fault used to wait forever, and `times=-1` raised

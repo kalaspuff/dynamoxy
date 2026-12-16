@@ -671,6 +671,16 @@ impl PyFault {
         self.backend.cancel_fault(&self.handle)
     }
 
+    /// Handles are equal when they are handles of the same injected fault (`inject_fault`'s
+    /// and `pending_faults`'), whatever its progress.
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other.cast::<PyFault>().is_ok_and(|other| self.handle.same_fault(&other.get().handle))
+    }
+
+    fn __hash__(&self) -> u64 {
+        self.handle.id() as u64
+    }
+
     fn __repr__(&self) -> String {
         let fault = self.handle.fault();
         let mut parts = vec![format!("kind={:?}", self.kind())];

@@ -291,10 +291,10 @@ def _error_code(error: str | None) -> str | None:
         return _ERROR_CODES[error]
     if error in _KNOWN_CODES:
         return error
-    # Another DynamoDB error code (CamelCase) is taken as it is, unless it is a misspelt known one;
-    # anything else is a misspelt shortcut.
+    # Any other DynamoDB error code (CamelCase) is taken as it is: DynamoDB has codes that differ
+    # from known ones by little (GlobalTableNotFoundException). Anything else is a misspelt shortcut.
     choices = [*_ERROR_CODES, *_KNOWN_CODES]
-    if re.fullmatch(r"[A-Z][A-Za-z0-9]+", error) and not difflib.get_close_matches(error, _KNOWN_CODES, cutoff=0.85):
+    if re.fullmatch(r"[A-Z][A-Za-z0-9]+", error):
         return error
     shortcuts = ", ".join(repr(name) for name in _ERROR_CODES)
     raise ValueError(
