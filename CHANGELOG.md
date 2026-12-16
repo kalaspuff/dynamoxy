@@ -257,13 +257,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `cargo doc` of the core built with a broken link; CI builds the docs with `-D warnings` (#328).
 - Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
   they were clamped to another number.
-- Event loops of several threads whose first calls on one client ran at once each connected
-  their own core client, and the last one replaced the others: their calls went missing from
-  `metrics()`, `client.connected` fired once per loop, and `close()` left their connections
-  open. The first core client stays now, and the others are closed unused.
-- Async event hooks still running when an `asyncio.run()` ended (an AWS Lambda invocation with a
-  module-level client) were cancelled without a trace: dynamoxy logs a warning for each, and
-  `await client.wait_for_hooks()` (new) waits for them.
 - Hooks of the core's events (`request.retry`, `request.throttled`, `batch.*`, ...) ran in the
   context of whichever call delivered them next: an async hook that wrote without a client wrote
   through another request's `dynamoxy.use()` client, and its calls were recorded in that
