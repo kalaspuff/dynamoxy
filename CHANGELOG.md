@@ -52,6 +52,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `ServiceError`) ([ADR 0038](docs/adr/0038-classify-clock-skew-limits-and-replicated-write-conflicts.md)).
 - **`query.after(cursor)` refuses cursors of another partition** with `InvalidCursorError`
   before the request ([reading data](docs/guides/reading-data.md#sealed-cursors)).
+- **`testing.inject_fault()` checks its arguments** and returns a `testing.Fault` handle instead
+  of `None`: a misspelt operation or error, `times` below 1 or a table name without the client's
+  `table_prefix` raise `ValueError` (#190).
 - **The in-memory backend follows DynamoDB's table rules** (one TTL change an hour, no
   `DeleteTable` while an index is being created, point-in-time restores within the window):
   tests that toggle TTL twice or restore to "now" need to change.
@@ -120,6 +123,16 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Changed
 
+- [**breaking**] **testing:** `testing.inject_fault()` checks its arguments before it stores anything: a
+  misspelt operation (`"PutItems"`) or error shortcut, a `times` below 1, a negative `after`, a
+  table name DynamoDB would refuse or one without the client's `table_prefix` raise `ValueError`
+  with what to write (a misspelt fault used to wait forever, and `times=-1` raised
+  `OverflowError`). It returns a `testing.Fault` handle (`triggered`, `remaining`, `pending`,
+  `cancel()`) instead of `None`; `times=None` lasts until the fault is cleared, `after=N` lets N
+  matching calls through first, and `table=` takes a model class. `testing.pending_faults()`,
+  `testing.clear_faults()`, `testing.clear()` and `testing.reset()` take a client or a store.
+  `MemoryStore.inject_fault()` raises `ValueError` rather than `ValidationError` for an invalid
+  combination of arguments ([testing](docs/guides/testing.md#simulating-failures), #190).
 - `scan().segments(n)` reads `concurrency=` segments at once (16 by default), each to its end,
   where it started all `n` at once (up to 1,000,000 requests in flight)
   ([reading data](docs/guides/reading-data.md#scans), #302).

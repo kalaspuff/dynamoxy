@@ -178,6 +178,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     errors::register(m)?;
     m.add_class::<client::PyCoreClient>()?;
     m.add_class::<client::PyMemoryStore>()?;
+    m.add_class::<client::PyFault>()?;
     m.add_function(wrap_pyfunction!(event_kinds, m)?)?;
     m.add_function(wrap_pyfunction!(operation_names, m)?)?;
     m.add_function(wrap_pyfunction!(to_wire, m)?)?;
