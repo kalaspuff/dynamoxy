@@ -215,11 +215,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
-- A call cancelled while it waited to send a retry (an `asyncio.timeout()` that ended during a
-  throttling backoff, or in the wait for a `max_connections` slot after it; managed batches too)
-  kept the retry budget's tokens for a retry it never sent, so a burst of
-  timeouts under throttling spent the budget and stopped the client's other calls from retrying;
-  it gives them back now.
 - An `ItemDecodeError` for a required field whose stored value does not decode (a value its
   enum lacks) also said the item had no such attribute; it reports the decoding problem alone.
 - `Client(table_prefix=None)` was accepted and prefixed every table with `None`; a prefix that
