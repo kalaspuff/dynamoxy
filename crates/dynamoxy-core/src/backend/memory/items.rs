@@ -360,13 +360,14 @@ pub fn update_item(state: &mut State, input: UpdateItemInput) -> Result<WriteIte
         // a key attribute is refused bare (dynoxide-rs, src/actions/helpers.rs).
         crate::expr::validate_update(update, &[]).map_err(enveloped)?;
         validate_update_for(table, update)?;
-        check_key_paths(table, &parsed)?;
         // DynamoDB holds an update to 400 KB by what its request carries before it reads the item
         // (captured by dynoxide-rs, src/actions/update_item.rs).
         if update.request_charge() > MAX_ITEM_SIZE {
             return Err(Error::validation_exception(crate::error::UPDATE_SIZE_MESSAGE));
         }
     }
+    // Also for an update that has a condition and no update expression.
+    check_key_paths(table, &parsed)?;
     let mut meter = CapacityMeter::default();
     let prepared = prepare_update(
         table,

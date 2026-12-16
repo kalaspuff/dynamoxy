@@ -3737,6 +3737,17 @@ async fn paths_into_key_attributes_are_refused() {
         .await
         .unwrap_err();
     refused(error, "IndexKey", "status");
+    // A condition of an update without an update expression.
+    let error = backend
+        .update_item(UpdateItemInput {
+            table_name: "items".into(),
+            key: key.clone(),
+            condition_expression: Some("attribute_exists(pk.x)".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    refused(error, "Key", "pk");
     let error = backend
         .scan(ScanInput {
             table_name: "items".into(),
