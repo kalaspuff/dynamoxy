@@ -1273,9 +1273,14 @@ def beyond_38_digits(quirk: Quirk) -> bool:
         collect(part.get("expression_attribute_values") or {})
         if "key" in part:
             collect(quirk.stored(str(part.get("table_name")), part["key"]) or {})
-    # Pairs of different occurrences only: a lone number at the limit is no arithmetic past it.
+    # Pairs of different occurrences only, since a lone number at the limit is no arithmetic past
+    # it, unless an update names an operand twice (SET #n0 = #n0 + #n0).
+    repeated = False
+    for part in [quirk.request, *quirk.request.get("transact_items", ())]:
+        operands = re.findall(r"[#:][\w.#\[\]]++(?!\s*=)", part.get("update_expression") or "")
+        repeated = repeated or len(operands) != len(set(operands))
     for first, left in enumerate(numbers):
-        for right in numbers[first + 1 :]:
+        for right in numbers[first if repeated else first + 1 :]:
             for result in (exact.add(left, right), exact.subtract(left, right), exact.subtract(right, left)):
                 if not result:
                     continue
