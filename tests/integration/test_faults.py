@@ -976,6 +976,6 @@ async def test_max_connections_bounds_the_requests_in_flight() -> None:
             found = await asyncio.gather(*(events.get("s", seq) for seq in range(5)))
         # Two at a time: three rounds of 0.2 s, and the three calls that waited say so.
         assert found == [None] * 5
-        assert asyncio.get_running_loop().time() - started >= 0.6
+        assert asyncio.get_running_loop().time() - started >= 0.5  # 0.6 nominal; Windows' clock ticks every ~15.6 ms
         assert len(queued) == 3
         assert all(int(entry.fields["wait_ms"]) >= 100 for entry in queued)
