@@ -147,7 +147,7 @@ same way. So a plain fixture, a cached factory or a FastAPI dependency can build
 datastore without an event loop of its own.
 
 `store.clear()` deletes every item of every table, and every backup, idempotency token and
-pending fault, and keeps the tables with their indexes and settings; `store.reset()` deletes the
+pending fault, returns the store's clock to the system clock, and keeps the tables with their indexes and settings; `store.reset()` deletes the
 tables too. A test suite can create the tables once and empty them for each test:
 
 <!-- example: new-namespace: another version of the client fixture -->

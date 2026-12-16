@@ -890,6 +890,13 @@ async fn the_clock_a_test_sets_is_the_clock_of_every_time_the_backend_reads() {
     // A running clock moved forward keeps running.
     backend.advance_time(3600.0);
     assert!((backend.time() - super::system_now() - 3600.0).abs() < 5.0);
+    // clear() and reset() return the next test to the system clock.
+    backend.set_time(Some(at));
+    backend.clear();
+    assert!(!backend.time_controlled());
+    backend.advance_time(60.0);
+    backend.reset();
+    assert!(!backend.time_controlled());
 }
 
 #[tokio::test]

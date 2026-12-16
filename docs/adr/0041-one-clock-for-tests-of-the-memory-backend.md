@@ -22,7 +22,8 @@ ruled out (docs/architecture.md), and patching libraries do not reach `SystemTim
   history, the hourly Time to Live limit, creation and backup times, stream labels. By default it is
   the system clock; `set_time(at)` stops it at `at`, `advance_time(seconds)` moves it (a stopped
   clock stays stopped, a running one keeps running with the offset), `set_time(None)` returns it to
-  the system clock.
+  the system clock, and so do `clear()` and `reset()`, so a test that sets it leaves no stopped
+  clock to the next test sharing the store.
 * Python exposes it as `MemoryStore.set_time()`, `advance_time()`, `time()` and
   `time_controlled`, and as `testing.set_time(target, at)`, `testing.advance_time(target, seconds)`
   and `testing.store_time(target)` for clients and stores.

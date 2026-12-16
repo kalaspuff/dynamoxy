@@ -337,7 +337,8 @@ impl MemoryBackend {
         deleted
     }
 
-    /// Deletes every item of every table, and every backup, idempotency token and pending fault.
+    /// Deletes every item of every table, and every backup, idempotency token and pending fault,
+    /// and returns the clock to the system clock.
     /// The tables keep their keys, indexes, capacity, Time to Live and other settings, so tests can
     /// share them and start from empty tables.
     pub fn clear(&self) {
@@ -354,6 +355,7 @@ impl MemoryBackend {
         state.backups.clear();
         state.tokens.clear();
         state.faults.clear();
+        state.clock = Clock::default();
     }
 
     /// Creates a table at once: `ACTIVE` with its indexes, and with Time to Live enabled on
@@ -382,13 +384,15 @@ impl MemoryBackend {
         change(self.state.lock().tables.get_mut(name).expect("the table exists"));
     }
 
-    /// Deletes every table and backup.
+    /// Deletes every table, backup, idempotency token and pending fault, and returns the clock to
+    /// the system clock.
     pub fn reset(&self) {
         let mut state = self.state.lock();
         state.tables.clear();
         state.backups.clear();
         state.tokens.clear();
         state.faults.clear();
+        state.clock = Clock::default();
     }
 
     /// Applies a matching fault: fails or sleeps now, or returns what to do once the operation ran.

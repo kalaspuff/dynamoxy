@@ -31,7 +31,11 @@ async def test_models_take_their_timestamps_from_a_set_clock() -> None:
         testing.advance_time(client, timedelta(hours=1))
         updated = await users.update(User.key("u1"), User.visits.add(1))
         assert updated.updated_at == AT + timedelta(hours=2)
-        # Back to the system clock.
+        # clear() returns the next test sharing the store to the system clock.
+        assert client.store is not None
+        client.store.clear()
+        assert not client.store.time_controlled
+        testing.set_time(client, AT)
         testing.set_time(client, None)
         assert abs(testing.store_time(client) - datetime.now(UTC)) < timedelta(seconds=5)
 

@@ -536,13 +536,14 @@ impl PyMemoryStore {
         py.detach(|| self.backend.purge_expired(at))
     }
 
-    /// Deletes every table and backup.
+    /// Deletes every table, backup, idempotency token and pending fault, and returns the clock to
+    /// the system clock.
     fn reset(&self) {
         self.backend.reset();
     }
 
-    /// Deletes every item of every table, and every backup, idempotency token and pending fault;
-    /// the tables keep their keys, indexes and settings.
+    /// Deletes every item of every table, and every backup, idempotency token and pending fault,
+    /// and returns the clock to the system clock; the tables keep their keys, indexes and settings.
     fn clear(&self) {
         self.backend.clear();
     }
