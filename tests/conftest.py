@@ -21,11 +21,13 @@ import os
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -90,18 +92,107 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _wait_healthy(url: str, process: subprocess.Popen[bytes], timeout: float = 60.0) -> None:
+def _claim_port() -> tuple[int, Path]:
+    """A free port that no other worker of this machine has claimed (one file per port, created exclusively).
+
+    Workers pick ports by binding port 0 and closing it again, so two of them can pick the same one before
+    either emulator binds it: the claim makes that impossible, and with it a health answer from another
+    worker's emulator. The file stays until the emulator stops.
+    """
+    claims = Path(tempfile.gettempdir()) / "dynamoxy-test-ports"
+    claims.mkdir(exist_ok=True)
+    while True:
+        port = _free_port()
+        claim = claims / str(port)
+        try:
+            claim.touch(exist_ok=False)
+        except FileExistsError:
+            continue
+        return port, claim
+
+
+class EmulatorExitedError(RuntimeError):
+    """The emulator process ended before it was healthy (usually: its port was taken)."""
+
+
+def _log_tail(log: Path, lines: int = 40) -> str:
+    try:
+        text = log.read_text(errors="replace")
+    except OSError as error:
+        return f"(the log could not be read: {error})"
+    return "\n".join(text.splitlines()[-lines:]) or "(the log is empty)"
+
+
+def _wait_healthy(url: str, process: subprocess.Popen[bytes], log: Path, timeout: float = 60.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            raise RuntimeError(f"the emulator exited with code {process.returncode}")
+            raise EmulatorExitedError(
+                f"the emulator exited with code {process.returncode}; its log ends:\n{_log_tail(log)}"
+            )
         try:
             with urllib.request.urlopen(f"{url}{HEALTH_PATH}", timeout=2) as response:
-                if response.status == 200:
+                healthy = response.status == 200
+            if healthy:
+                # A 200 may come from another worker's emulator on the same port, while ours is about to
+                # exit because the port is taken: it must still be running a moment after the answer.
+                time.sleep(0.5)
+                if process.poll() is None:
                     return
+                continue
         except OSError:
             time.sleep(0.2)
-    raise RuntimeError(f"the emulator at {url} did not become healthy within {timeout} seconds")
+    raise RuntimeError(
+        f"the emulator at {url} did not become healthy within {timeout} seconds; its log ends:\n{_log_tail(log)}"
+    )
+
+
+def _stop(process: subprocess.Popen[bytes]) -> None:
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+START_ATTEMPTS = 4
+
+
+def _start_emulator(directory: Path) -> tuple[str, subprocess.Popen[bytes], Path]:
+    """Starts the emulator on a free port; a port taken between choosing and binding it means a fresh one.
+
+    The port is chosen by binding port 0 and closing the socket again, so another worker's emulator
+    (or an outgoing connection) can take it before the emulator binds it, and the emulator exits.
+    Each attempt has its own log and state directories, so workers never share files either.
+    """
+    failure: EmulatorExitedError | None = None
+    for attempt in range(START_ATTEMPTS):
+        port, claim = _claim_port()
+        workdir = directory / f"attempt-{attempt}"
+        workdir.mkdir()
+        command = [part.format(port=port) for part in EMULATOR_COMMAND]
+        env = {**os.environ, **{key: value.format(port=port) for key, value in EMULATOR_ENV.items()}}
+        # MiniStack keeps state and S3 data under /tmp by default.
+        env.setdefault("STATE_DIR", str(workdir / "state"))
+        env.setdefault("S3_DATA_DIR", str(workdir / "s3"))
+        log = workdir / "emulator.log"
+        with log.open("wb") as output:
+            process = subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)
+        url = f"http://127.0.0.1:{port}"
+        try:
+            _wait_healthy(url, process, log)
+        except EmulatorExitedError as error:
+            failure = error
+            claim.unlink(missing_ok=True)
+            continue
+        except BaseException:
+            _stop(process)
+            claim.unlink(missing_ok=True)
+            raise
+        return url, process, claim
+    assert failure is not None
+    raise RuntimeError(f"the emulator did not start in {START_ATTEMPTS} attempts; the last one: {failure}")
 
 
 @pytest.fixture(scope="session")
@@ -112,23 +203,12 @@ def emulator_endpoint(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]
         return
     if shutil.which(EMULATOR_COMMAND[0]) is None:
         pytest.skip(f"{EMULATOR_COMMAND[0]} is not installed and DYNAMOXY_TEST_ENDPOINT_URL is not set")
-    port = _free_port()
-    command = [part.format(port=port) for part in EMULATOR_COMMAND]
-    env = {**os.environ, **{key: value.format(port=port) for key, value in EMULATOR_ENV.items()}}
-    log = tmp_path_factory.mktemp("emulator") / "emulator.log"
-    with log.open("wb") as output:
-        process = subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)
-    url = f"http://127.0.0.1:{port}"
+    url, process, claim = _start_emulator(tmp_path_factory.mktemp("emulator"))
     try:
-        _wait_healthy(url, process)
         yield url
     finally:
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        _stop(process)
+        claim.unlink(missing_ok=True)
 
 
 @pytest.fixture(params=["memory", pytest.param("emulator", marks=pytest.mark.e2e)])
