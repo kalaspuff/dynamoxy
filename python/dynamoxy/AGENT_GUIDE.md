@@ -98,9 +98,14 @@ point it at an emulator with `dynamoxy.Client(endpoint_url="http://localhost:456
 
 dynamoxy is tested with pyright (Pylance), mypy, pyrefly and ty (from 1.4): all four infer the
 same types for models, repositories, queries, transactions and streams, and refuse the same
-mistakes, so run the application's checker over code that uses dynamoxy. ty 1.4 has no known gaps
-there, but it ignores `# type: ignore[code]` with other checkers' codes (mypy's `arg-type`): use a
-bare `# type: ignore` or `# ty: ignore[<rule>]` where ty must be silenced too.
+mistakes, so run the application's checker over code that uses dynamoxy, in strict mode too
+(pyright's `strict`, `mypy --strict`): no `Any` or unknown type of dynamoxy's reaches it. A
+comparison with a value of another type than the field's (`User.visits == "3"`) is a `bool` for
+checkers, which `filter()`, `where()`, `condition=` and `&`/`|` refuse; compare enum fields with
+members (`Order.status == OrderStatus.PAID`). `field(default=...)` and `default_factory=` must fit
+the field's type. ty 1.4 misses a misspelled option of `testing.memory_client()` (other checkers
+refuse it), and it ignores `# type: ignore[code]` with other checkers' codes (mypy's `arg-type`):
+use a bare `# type: ignore` or `# ty: ignore[<rule>]` where ty must be silenced too.
 
 ### Fields
 
@@ -1271,6 +1276,13 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   check, the dict-level API, models declared with `write_ids=False`, `create_backup()` and
   restores) the call raises `WriteOutcomeUnknownError`, never a conflict error or a retryable
   `ThrottlingError`/`InternalServerError`: read the item (`.item`), then decide.
+- A cancelled call (`asyncio.timeout()`, a disconnected client, a failed `TaskGroup` sibling)
+  raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
+  wrote nothing and can run again; cut after, it may have been applied (guards stay consistent
+  with their items), and the instance keeps its old version, so running it again may raise
+  `VersionConflictError` or `ItemAlreadyExistsError` caused by its own write: read the item
+  again and check before writing. A transaction applied before the cancellation updates every
+  instance first; its remaining `after_*` hooks do not run.
 
 ### Credentials and region
 

@@ -230,6 +230,13 @@ These are relied upon across layers; tests cover each of them.
     counts, codes and durations; `Credentials` hide secrets in `repr`; spans record expressions
     only on request and never values. Error messages name models, fields and types, never keys
     or values: errors carry those as attributes (`.key`, `.value`, `.item`, `FieldError.value`).
+15. **Cancellation is safe at every await.** A cancelled call raises its cancellation (never
+    swallows it: `asyncio.timeout()` and `TaskGroup` depend on it) and leaves no task, slot,
+    lock or scope behind. Instances change only once their write is known to be applied, and
+    every instance of an applied write is final before the first await after it (`after_*`
+    hooks, read-backs: `_WritePlan.apply` before `.after`). What is not sent yet can be sent
+    again (`commit()`, batch writers requeue). `tests/integration/test_cancellation.py` cancels
+    the operations at their await points.
 
 ## Concurrency model
 

@@ -166,7 +166,7 @@ def new_write_id(seed: str | None = None) -> str:
     return hashlib.sha256(f"wid#{seed}".encode()).hexdigest()[:16]
 
 
-def _model_of_class(cls: type) -> type[Any] | None:
+def _model_of_class(cls: type[Any]) -> type[Any] | None:
     """The model of a repository class, inherited too.
 
     It is the class's ``model``, or ``Model`` of a ``Repository[Model]`` base (also of a generic
@@ -207,7 +207,8 @@ class _WritePlan:
         mode: str,
         key: dict[str, Any],
         expected: Any,
-        finalize: Any,
+        apply: Any,
+        after: Any = None,
         *,
         upsert: bool = False,
         instance: Any = None,
@@ -225,7 +226,12 @@ class _WritePlan:
         self.mode = mode
         self.key = key
         self.expected = expected
-        self.finalize = finalize
+        # apply(attributes, read=True): makes the instance the item the write left (attributes: what
+        # it returned; None in a transaction, when an update may read the item back unless not
+        # `read`). after(): runs the after_* hooks. Separate, so that a transaction makes every
+        # instance final before the first hook (or read-back) can be cancelled or fail.
+        self.apply = apply
+        self.after = after
         self.upsert = upsert
         self.instance = instance
         self.old = old
@@ -256,6 +262,8 @@ class _WritePlan:
         # guard conditions require still, as read or loaded: a failure that returns an item with
         # others, or none, means that another writer changed or deleted the item since.
         self.guarded = guarded
+        # An update's result evaluated on the item its plan read (when reading it back fails).
+        self.evaluated: Callable[[], dict[str, Any]] | None = None
 
     def outdated(self, item: dict[str, Any] | None) -> bool:
         """Whether a failed condition of the item, which returned ``item``, means the plan is outdated.
@@ -288,6 +296,12 @@ class _WritePlan:
             item is None
             or any(stored_identity(item.get(name)) != stored_identity(value) for name, value in guarded.items())
         )
+
+    async def finalize(self, attributes: dict[str, Any] | None) -> None:
+        """Makes the instance the item the write left, then runs the ``after_*`` hooks."""
+        await self.apply(attributes)
+        if self.after is not None:
+            await self.after()
 
     async def execute(self) -> dict[str, Any] | None:
         """Runs the plan alone.
@@ -1269,7 +1283,7 @@ class Repository[M]:
         self,
         instance: M,
         mode: WriteMode,
-        condition: Condition | bool | None,
+        condition: Condition | None,
         *,
         prepared: tuple[dict[str, Any], dict[str, Any], str | None] | None = None,
         standalone: bool = False,
@@ -1346,8 +1360,10 @@ class Repository[M]:
         if schema.unique_fields:
             self._plan_guards(plan, old, item, key, schema.unique_fields)
 
-        async def finalize(_: dict[str, Any] | None) -> None:
+        async def apply(_: dict[str, Any] | None, read: bool = True) -> None:
             self._apply(instance, changes, item)
+
+        async def after() -> None:
             if hooks.has("after_save", type(instance)):
                 await hooks.run("after_save", instance, self._context(mode))
 
@@ -1359,7 +1375,8 @@ class Repository[M]:
             mode,
             key,
             expected,
-            finalize,
+            apply,
+            after,
             prepared=prepared,
             stale=stale,
             absent=absent,
@@ -1368,7 +1385,7 @@ class Repository[M]:
             guarded=guarded,
         )
 
-    async def _write(self, instance: M, mode: WriteMode, condition: Condition | bool | None) -> M:
+    async def _write(self, instance: M, mode: WriteMode, condition: Condition | None) -> M:
         write = await self._plan_put(instance, mode, condition, standalone=True)
         # Another writer changed the unique values since the instance was loaded: the guards are
         # planned again from the item as stored now (the write itself is unchanged).
@@ -1378,7 +1395,7 @@ class Repository[M]:
         )
         return instance
 
-    async def create(self, item: M, *, condition: Condition | bool | None = None) -> M:
+    async def create(self, item: M, *, condition: Condition | None = None) -> M:
         """Writes a new item.
 
         Raises:
@@ -1390,7 +1407,7 @@ class Repository[M]:
         """
         return await self._write(item, "create", condition)
 
-    async def put(self, item: M, *, condition: Condition | bool | None = None) -> M:
+    async def put(self, item: M, *, condition: Condition | None = None) -> M:
         """Writes an item, replacing any stored item with the same key.
 
         Raises:
@@ -1402,7 +1419,7 @@ class Repository[M]:
         """
         return await self._write(item, "put", condition)
 
-    async def save(self, item: M, *, condition: Condition | bool | None = None) -> M:
+    async def save(self, item: M, *, condition: Condition | None = None) -> M:
         """Writes an item with optimistic locking (models with a ``version()`` field).
 
         Raises:
@@ -1419,7 +1436,7 @@ class Repository[M]:
         self,
         target: Any,
         actions: Sequence[UpdateAction],
-        condition: Condition | bool | None,
+        condition: Condition | None,
         upsert: bool,
         *,
         standalone: bool = False,
@@ -1672,7 +1689,7 @@ class Repository[M]:
             }
             self._plan_guards(plan, stored_old or {}, new_values, key, unique_touched)
 
-        async def finalize(attributes: dict[str, Any] | None) -> None:
+        async def apply(attributes: dict[str, Any] | None, read: bool = True) -> None:
             if instance is None:
                 return
             if attributes is None:  # in a transaction, which returns nothing
@@ -1683,20 +1700,27 @@ class Repository[M]:
                 # a save() of it would pass the version check and replace the other writer's values.
                 exact = expected is not None
                 attributes = await self._refreshed_after_commit(
-                    stored_old, instance, actions_list, key, rendered_update, exact=exact
+                    stored_old, instance, actions_list, key, rendered_update, exact=exact, read=read
                 )
             if attributes is not None:
                 self._assign_written(instance, attributes, "update")
-            if hooks.has("after_update", type(instance)):
+
+        async def after() -> None:
+            if instance is not None and hooks.has("after_update", type(instance)):
                 await hooks.run("after_update", instance, self._context("update"))
 
-        return _WritePlan(
+        def evaluated() -> dict[str, Any]:
+            # The update evaluated on the item the plan read (the key alone: none was stored).
+            return self._evaluate(stored_old if stored_old is not None else dict(key), actions_list, rendered_update)
+
+        write = _WritePlan(
             self,
             plan,
             "update",
             key,
             expected,
-            finalize,
+            apply,
+            after,
             upsert=upsert,
             instance=instance,
             stale=stale,
@@ -1705,6 +1729,8 @@ class Repository[M]:
             rendered_from=rendered_from or None,
             guarded=guarded,
         )
+        write.evaluated = evaluated
+        return write
 
     def _after_removal(self, spec: FieldSpec) -> Any:
         """What ``spec`` reads back once an update removed its attribute (``None`` when it would not decode).
@@ -1883,6 +1909,7 @@ class Repository[M]:
         rendered: _RenderedUpdate | None = None,
         *,
         exact: bool = True,
+        read: bool = True,
     ) -> dict[str, Any] | None:
         """The item an update in a committed transaction left, to refresh ``instance`` with.
 
@@ -1891,7 +1918,8 @@ class Repository[M]:
         attribute the instance read as missing), or that would not be ``exact`` (a versioned
         model's update that checked no version), the item as stored now. The transaction was
         applied, so nothing here raises: when the item cannot be read (or is gone), the instance
-        forgets its stored copy, as if it had not been loaded, and ``None`` is returned.
+        forgets its stored copy, as if it had not been loaded, and ``None`` is returned; also when
+        the read is cancelled (the cancellation is raised then) or not wanted (``read=False``).
         """
         state = self.schema.state(instance)
         if exact and (state is None or not state.partial):  # a partial instance's values are not the item's
@@ -1899,12 +1927,15 @@ class Repository[M]:
                 return self._updated_locally(stored, instance, actions, rendered)
             except DynamoxyError:
                 pass
+        current = None
         try:
-            current = await self._get_raw(key)
+            if read:
+                current = await self._get_raw(key)
         except Exception:  # noqa: BLE001 - the commit succeeded: the refresh may not fail it
             current = None
-        if current is None and state is not None:
-            state.stored = None
+        finally:  # also when cancelled
+            if current is None and state is not None:
+                state.stored = None
         return current
 
     def _evaluate(
@@ -1930,7 +1961,7 @@ class Repository[M]:
         target: M | Mapping[str, Any],
         /,
         *actions: UpdateAction,
-        condition: Condition | bool | None = None,
+        condition: Condition | None = None,
         upsert: bool = False,
     ) -> M:
         """Changes attributes in place and returns the new state.
@@ -1975,8 +2006,28 @@ class Repository[M]:
             lambda: self._plan_update(target, actions, condition, upsert, standalone=True, fresh=True),
             refuse=lambda write: upsert and write.stale,
         )
-        if attributes is None:  # executed as a transaction (unique attributes): read the result
-            attributes = await self._get_raw(write.key)
+        if attributes is None:  # executed as a transaction (unique attributes), which was applied
+            instance_target = isinstance(target, self.model_class)
+            if instance_target and write.expected is not None:
+                # Its version was checked: evaluated locally, as in client.transaction().
+                await write.finalize(None)
+                return target
+            # Read the item back. The update was applied, so a failed read does not fail it: the
+            # update evaluated on the item the plan read stands in (also when another writer
+            # deleted the item since, or the read is cancelled, which is raised after).
+            cancelled: asyncio.CancelledError | None = None
+            try:
+                attributes = await self._get_raw(write.key)
+            except asyncio.CancelledError as error:
+                cancelled, attributes = error, None
+            except Exception:  # noqa: BLE001 - the transaction was applied
+                attributes = None
+            if attributes is None and write.evaluated is not None:
+                attributes = write.evaluated()
+            if cancelled is not None:
+                if attributes is not None and instance_target:
+                    await write.apply(attributes)  # no read: it returns at once
+                raise cancelled
             if attributes is None:
                 raise ItemNotFoundError(
                     f"{self.model_class.__name__} does not exist (see .key)", model=self.model_class, key=write.key
@@ -1987,7 +2038,7 @@ class Repository[M]:
         return self._load_written(attributes, "update")
 
     async def _plan_delete(
-        self, target: Any, condition: Condition | bool | None, *, fresh: bool = False, standalone: bool = False
+        self, target: Any, condition: Condition | None, *, fresh: bool = False, standalone: bool = False
     ) -> _WritePlan:
         """Plans a delete; a ``fresh`` plan is made again, from the item as stored now (its hooks ran already).
 
@@ -2048,17 +2099,19 @@ class Repository[M]:
         if old is not None:
             self._plan_guards(plan, old, None, key, schema.unique_fields)
 
-        async def finalize(_: dict[str, Any] | None) -> None:
+        async def apply(_: dict[str, Any] | None, read: bool = True) -> None:
             if instance is not None:
                 state = schema.state(instance)
                 if state is not None:
                     state.stored = None
                     state.repository = self  # stays bound
-                if hooks.has("after_delete", type(instance)):
-                    await hooks.run("after_delete", instance, self._context("delete"))
+
+        async def after() -> None:
+            if instance is not None and hooks.has("after_delete", type(instance)):
+                await hooks.run("after_delete", instance, self._context("delete"))
 
         write = _WritePlan(
-            self, plan, "delete", key, expected, finalize, old=old, stale=stale, absent=absent, guarded=guarded
+            self, plan, "delete", key, expected, apply, after, old=old, stale=stale, absent=absent, guarded=guarded
         )
         write.checks_absence_only = absent and len(parts) == 1
         # Its conditions require only that the item holds the unique values it read: when another
@@ -2068,9 +2121,7 @@ class Repository[M]:
         write.settles_when_gone = old is not None and only_guards and len(plan.operations) > 1
         return write
 
-    async def delete(
-        self, target: M | Mapping[str, Any] | Any, /, *, condition: Condition | bool | None = None
-    ) -> M | None:
+    async def delete(self, target: M | Mapping[str, Any] | Any, /, *, condition: Condition | None = None) -> M | None:
         """Deletes an item and returns it (``None`` when nothing was stored under the key).
 
         ``target`` is an instance (its version is checked for versioned models), a stored key,
@@ -2337,7 +2388,8 @@ class Repository[M]:
                 "to repair the rest; nothing was written"
             )
         fixes: list[MissingGuard | OrphanedGuard] = [*report.missing, *report.orphaned]
-        applied: list[bool] = [True] * len(fixes)
+        # A fix that did not run (cancelled, or after a failure) was not applied.
+        applied: list[bool] = [dry_run] * len(fixes)
         if not dry_run:
             limit = asyncio.Semaphore(16)
             errors: list[Exception] = []

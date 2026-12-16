@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import warnings
 from datetime import UTC, datetime, timedelta
@@ -33,6 +34,17 @@ from tests.models import Customer, Event, LineItem, Order, User
 def test_invalid_options_fail_early(options: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         dynamoxy.Client(**options)
+
+
+def test_memory_client_options_are_the_clients() -> None:
+    # testing.ClientOptions types memory_client(**options): every Client option but store, typed alike.
+    parameters = inspect.signature(dynamoxy.Client.__init__).parameters
+    expected = {name: parameter.annotation for name, parameter in parameters.items() if name not in ("self", "store")}
+    # Strings, or ForwardRefs of them in a TypedDict on Python 3.14+.
+    options = {
+        name: getattr(value, "__forward_arg__", value) for name, value in testing.ClientOptions.__annotations__.items()
+    }
+    assert options == expected
 
 
 @pytest.mark.parametrize(

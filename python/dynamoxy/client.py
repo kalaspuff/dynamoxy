@@ -422,7 +422,7 @@ class Client:
         self._core_client: CoreClient | None = None
         self._connect_lock = LoopLocal(asyncio.Lock)
         self._key_attribute_cache: dict[tuple[str, str | None], tuple[str, ...]] = {}
-        self._models: dict[type, Repository[Any]] = {}
+        self._models: dict[type[Any], Repository[Any]] = {}
         self._pump_task: asyncio.Task[None] | None = None
         self._closed_metrics: MetricsSnapshot | None = None
         self._entered = 0
@@ -513,10 +513,15 @@ class Client:
         running may use the client until they finish (an ``operation.failed`` hook that writes an
         audit item, say): the client closes after them. A hook that calls ``close()`` itself is
         not waited for, and a ``close()`` while another one waits for hooks returns at once.
+
+        A ``close()`` that is cancelled (``asyncio.timeout()``, a cancelled task) closes the
+        client all the same, without waiting for the hooks any longer, and then raises the
+        cancellation.
         """
         if self._closed or self._closing:
             return
         self._closing = True
+        cancelled: asyncio.CancelledError | None = None
         try:
             # Deliver what the core buffered, and wait for the hooks it starts, until none is left.
             while True:
@@ -526,14 +531,26 @@ class Client:
                 if not pending:
                     break
                 await asyncio.wait(pending)
+        except asyncio.CancelledError as error:
+            cancelled = error  # closed all the same: a cancelled shutdown must not leave the client open
         finally:
             self._closing = False
         self._closed = True
         task, self._pump_task = self._pump_task, None
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        if task is not None and not task.done():
+            if task.get_loop() is asyncio.get_running_loop():
+                task.cancel()
+                try:
+                    # wait() raises the caller's cancellation, never the pump's (suppressing
+                    # CancelledError here swallowed the caller's, which asyncio.timeout() relies on).
+                    await asyncio.wait([task])
+                except asyncio.CancelledError as error:
+                    cancelled = cancelled or error
+            else:
+                # The pump of another event loop (entered in an earlier asyncio.run()): a closed
+                # loop cannot take the cancellation, and nothing here can wait for it.
+                with contextlib.suppress(RuntimeError):
+                    task.get_loop().call_soon_threadsafe(task.cancel)
         core = self._core_client
         if core is not None:
             self._dispatch_buffered(core)
@@ -545,6 +562,8 @@ class Client:
             self._core_client = None
         self._models.clear()
         self.events.emit(EventKind.CLIENT_CLOSED, "client closed")
+        if cancelled is not None:
+            raise cancelled
         await self.events.drain()
 
     @property
@@ -589,7 +608,7 @@ class Client:
     # ---- extension points -----------------------------------------------------------------
 
     @overload
-    def on(self, pattern: str | EventKind) -> Callable[[EventHook], EventHook]: ...
+    def on[H: EventHook](self, pattern: str | EventKind) -> Callable[[H], H]: ...
     @overload
     def on(self, pattern: str | EventKind, hook: EventHook) -> Callable[[], None]: ...
     def on(self, pattern: str | EventKind, hook: EventHook | None = None) -> Any:
@@ -626,7 +645,9 @@ class Client:
 
         return remove
 
-    def hook(self, point: HookPoint, model: type | None = None) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def hook[F: Callable[[Any, HookContext], object]](
+        self, point: HookPoint, model: type[Any] | None = None
+    ) -> Callable[[F], F]:
         """Decorator registering a lifecycle hook for ``model`` (or every model).
 
         Points: ``before_save``, ``after_save``, ``before_update``, ``after_update``,
@@ -640,13 +661,13 @@ class Client:
                 user.email = user.email.lower()
         """
 
-        def decorator(function: Callable[..., Any]) -> Callable[..., Any]:
+        def decorator(function: F) -> F:
             self.hooks.add(point, function, model)
             return function
 
         return decorator
 
-    def hook_context(self, operation: str, model: type) -> HookContext:
+    def hook_context(self, operation: str, model: type[Any]) -> HookContext:
         """The context passed to client-level hooks."""
         return HookContext(operation=operation, model=model, client=self)
 
@@ -669,7 +690,7 @@ class Client:
         operation: str,
         *,
         table: str | None = None,
-        model: type | None = None,
+        model: type[Any] | None = None,
         **params: Any,
     ) -> Any:
         """Performs one native call through middleware, telemetry and events.
@@ -702,7 +723,7 @@ class Client:
         return Response(output=output, stats=CallStats.from_core(stats))
 
     async def _perform(
-        self, method: str, operation: str, table: str | None, model: type | None, params: dict[str, Any]
+        self, method: str, operation: str, table: str | None, model: type[Any] | None, params: dict[str, Any]
     ) -> tuple[Any, tuple[int, int, int, float]]:
         core = self._core_client
         if core is None or self._closed:
@@ -731,7 +752,7 @@ class Client:
         method: str,
         operation: str,
         table: str | None,
-        model: type | None,
+        model: type[Any] | None,
         params: dict[str, Any],
     ) -> tuple[Any, tuple[int, int, int, float]]:
         started = time.perf_counter()
@@ -754,7 +775,7 @@ class Client:
         return output, stats
 
     def _name_batch_error(
-        self, output: Any, operation: str, table: str | None, model: type | None, params: Any
+        self, output: Any, operation: str, table: str | None, model: type[Any] | None, params: Any
     ) -> None:
         """Names the missing table in the error a managed batch returns with what it left (``output["error"]``)."""
         error = output.get("error") if isinstance(output, dict) else None
@@ -762,7 +783,7 @@ class Client:
             self._name_missing_table(error, operation, table, model, params)
 
     def _name_missing_table(
-        self, error: ResourceNotFoundError, operation: str, table: str | None, model: type | None, params: Any
+        self, error: ResourceNotFoundError, operation: str, table: str | None, model: type[Any] | None, params: Any
     ) -> None:
         """Names the table that does not exist in the error of an item, query or table call (see ``errors``)."""
         if operation not in _TABLE_OPERATIONS or getattr(error, "table", None) is not None:
@@ -799,7 +820,7 @@ class Client:
         core: CoreClient,
         operation: str,
         table: str | None,
-        model: type | None,
+        model: type[Any] | None,
         params: dict[str, Any],
         output: Any,
         stats: tuple[int, int, int, float],
@@ -826,7 +847,7 @@ class Client:
         core: CoreClient,
         operation: str,
         table: str | None,
-        model: type | None,
+        model: type[Any] | None,
         started: float,
         error: DynamoxyError,
     ) -> None:
@@ -1044,7 +1065,7 @@ class Client:
 
     async def create_tables(
         self,
-        *models: type,
+        *models: type[Any],
         billing: Billing | None = None,
         wait: bool = True,
         exist_ok: bool = False,
@@ -1096,7 +1117,7 @@ class Client:
             created.append(table.physical_name)
         return created
 
-    async def ensure_tables(self, *models: type, billing: Billing | None = None, wait: bool = True) -> list[str]:
+    async def ensure_tables(self, *models: type[Any], billing: Billing | None = None, wait: bool = True) -> list[str]:
         """Creates missing tables, global secondary indexes and TTL settings.
 
         Indexes are added one at a time, as DynamoDB requires. Never deletes anything. A table
@@ -1134,7 +1155,7 @@ class Client:
                 changed.append(table.physical_name)
         return changed
 
-    async def delete_tables(self, *models: type, wait: bool = True, missing_ok: bool = True) -> None:
+    async def delete_tables(self, *models: type[Any], wait: bool = True, missing_ok: bool = True) -> None:
         """Deletes the tables of ``models``."""
         from dynamoxy.table import definitions_for
 
@@ -1383,7 +1404,7 @@ def _incomplete(method: str, output: Any, stats: tuple[int, int, int, float]) ->
 def _success_record(
     operation: str,
     table: str | None,
-    model: type | None,
+    model: type[Any] | None,
     params: Mapping[str, Any],
     output: Any,
     stats: tuple[int, int, int, float],
@@ -1407,7 +1428,7 @@ def _success_record(
 
 
 def _failure_record(
-    operation: str, table: str | None, model: type | None, started: float, error: DynamoxyError
+    operation: str, table: str | None, model: type[Any] | None, started: float, error: DynamoxyError
 ) -> OperationRecord:
     return OperationRecord(
         operation=operation,

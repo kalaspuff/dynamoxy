@@ -72,6 +72,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - **The in-memory backend follows DynamoDB's table rules** (one TTL change an hour, no
   `DeleteTable` while an index is being created, point-in-time restores within the window):
   tests that toggle TTL twice or restore to "now" need to change.
+- **Stricter annotations** (nothing changes at runtime): conditions are typed `Condition`, not
+  `Condition | bool`, so a comparison with a value of another type than the field's
+  (`User.visits == "3"`, an enum field compared with a plain string) and a `bool` passed as a
+  condition fail type checking; compare enum fields with their members
+  (`Order.status == OrderStatus.PAID`) and annotate forwarded parameters `Condition | None`. A
+  `default=` or `default_factory=` of `field()`, `partition_key()`, `sort_key()` or `ttl()` must
+  fit the field's type ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 
 ### Added
 
@@ -162,6 +169,19 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   with positional arguments says that fields are keyword arguments.
 - The usage guide (`dynamoxy guide`) and the skill for applications state each rule once, with
   this release's features where an agent looks for them.
+- [**breaking**] **typing:** `filter()`, `where()`, `condition=`, `tx.check()`,
+  `and_()`/`or_()`/`not_()` and `&`/`|` of conditions take a `Condition` and no longer a `bool` in
+  their annotations: a comparison with a value of another type than the field's (`User.visits ==
+  "3"`, or a plain string for an enum field) falls back to `bool` for type checkers, and passed
+  silently until it raised at runtime. Compare enum fields with their members. `field(default=...)`
+  and `default_factory=` (also of `partition_key()`, `sort_key()` and `ttl()`) must fit the field's
+  type (`count: Attr[int] = field(default="0")` is refused). Nothing changes at runtime ([ADR
+  0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
+- **typing:** `client.hook()` and `client.on()` used as decorators return the decorated function
+  with its own type (it was `Callable[..., Any]`, or the `EventHook` union), model classes in
+  public attributes and parameters are `type[Any]` instead of a bare `type` (mypy turned
+  `client.model(error.model)` into `Repository[Never]`), and `testing.memory_client(**options)`
+  is typed with `testing.ClientOptions`, so a misspelled or mistyped option is refused.
 
 ### Security
 
@@ -233,6 +253,29 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `DynamoxyError.message` of subclasses, ...) whose types checkers could infer differently, and
   now scores 100%; CI keeps it there, and checks the typing suite, the examples and the docs'
   examples with pyright in strict mode and `mypy --strict`.
+- `client.close()` (and the end of `async with client`) swallowed a cancellation that reached it
+  while it stopped the event pump, so `asyncio.timeout()` around it raised no `TimeoutError` and
+  a cancelled task ran on; a `close()` cancelled while it waited for hooks left the client open
+  for good, with its event pump running. It raises the cancellation now, after closing the client.
+- A parallel scan (`segments(n)`) or a `prefetch()` read whose request raised a `CancelledError`
+  that was not the reader's own (a middleware awaiting a call another task cancelled) waited
+  forever: the reader raises it now.
+- A batch writer flush that was cancelled or failed before sending put its writes back in the
+  queue even when another task had queued and flushed a newer write of the same key meanwhile,
+  so the next flush stored the older value.
+- A cancelled or failing commit of `client.transaction()` that DynamoDB applied left the
+  instances after the one being finalized on their old version (a cancellation in an `after_*`
+  hook or in an update's read-back), so that their next `save()` raised `VersionConflictError`:
+  every instance is final before the first hook runs now, and a cancelled read-back leaves the
+  instances after it without one. A commit cancelled or failing while it plans (in a `before_*`
+  hook or a planning read) can be committed again, where it raised "committed already".
+- `update()` of a unique attribute read the item back after its transaction was applied and
+  raised that read's error (a `ThrottlingError` that says nothing was applied) or its
+  cancellation with the instance on its old version: an instance whose version was checked is
+  evaluated locally, as in a transaction, and a failed or cancelled read-back no longer fails
+  the update: the instance (or the item returned for a key) takes the update evaluated on the
+  item the plan read.
+- `repair_unique()` reported a fix whose task was cancelled as applied.
 - Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
   five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
   client, closed or not): instruments are created once an SDK is set.

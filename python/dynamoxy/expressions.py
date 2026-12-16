@@ -421,7 +421,11 @@ class Path[T](Operand):
 
     # ---- conditions ---------------------------------------------------------------------
 
-    # Decimal attributes also accept ints (``Account.balance >= 100``); the overloads say so.
+    # Decimal attributes also accept ints (``Account.balance >= 100``); the overloads say so. A
+    # value of another type matches no overload, and the comparison falls back to the other
+    # operand's ``__eq__``: a ``bool``, which ``filter()``, ``condition=`` and ``&``/``|`` refuse.
+    # (No overload takes the values of a StrEnum attribute's members: written for ``Path[E]`` with
+    # ``E: StrEnum``, mypy, pyrefly and ty match it for any ``Attr``, ignoring the bound.)
 
     @overload
     def __eq__(  # type: ignore[override]
@@ -634,16 +638,16 @@ class Condition:
         """Renders the condition."""
         raise NotImplementedError
 
-    def __and__(self, other: Condition | bool) -> Condition:
+    def __and__(self, other: Condition) -> Condition:
         return And((self, _as_condition(other)))
 
-    def __rand__(self, other: Condition | bool) -> Condition:
+    def __rand__(self, other: Condition) -> Condition:
         return And((_as_condition(other), self))
 
-    def __or__(self, other: Condition | bool) -> Condition:
+    def __or__(self, other: Condition) -> Condition:
         return Or((self, _as_condition(other)))
 
-    def __ror__(self, other: Condition | bool) -> Condition:
+    def __ror__(self, other: Condition) -> Condition:
         return Or((_as_condition(other), self))
 
     def __invert__(self) -> Condition:
@@ -669,8 +673,12 @@ def _as_condition(value: object) -> Condition:
     )
 
 
-def as_condition(value: Condition | bool | None) -> Condition | None:
-    """Checks a ``condition=`` / ``filter=`` argument (``bool`` only appears in annotations)."""
+def as_condition(value: Condition | None) -> Condition | None:
+    """Checks a ``condition=`` / ``filter=`` argument.
+
+    A ``bool`` (a comparison of plain values, or with a value of another type than the field's,
+    which type checkers refuse too) raises ``TypeError``.
+    """
     if value is None:
         return None
     return _as_condition(value)
@@ -825,7 +833,7 @@ def condition(
     return RawCondition(text, names or {}, values or {})
 
 
-def and_(*conditions: Condition | bool) -> Condition:
+def and_(*conditions: Condition) -> Condition:
     """All conditions hold.
 
     Raises:
@@ -837,7 +845,7 @@ def and_(*conditions: Condition | bool) -> Condition:
     return parts[0] if len(parts) == 1 else And(parts)
 
 
-def or_(*conditions: Condition | bool) -> Condition:
+def or_(*conditions: Condition) -> Condition:
     """Some condition holds.
 
     Raises:
@@ -849,7 +857,7 @@ def or_(*conditions: Condition | bool) -> Condition:
     return parts[0] if len(parts) == 1 else Or(parts)
 
 
-def not_(inner: Condition | bool) -> Condition:
+def not_(inner: Condition) -> Condition:
     """The condition does not hold."""
     return Not(_as_condition(inner))
 

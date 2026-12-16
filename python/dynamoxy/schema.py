@@ -372,9 +372,9 @@ class _IndexDeclaration:
         else:
             raise ValueError(f"projection must be a Projection, 'ALL' or 'KEYS_ONLY', got {projection!r}")
         self.throughput = throughput
-        self.owner: type | None = None
+        self.owner: type[Any] | None = None
 
-    def __set_name__(self, owner: type, name: str) -> None:
+    def __set_name__(self, owner: type[Any], name: str) -> None:
         if self.name is None:
             self.name = name
         self.owner = owner
@@ -547,7 +547,7 @@ class Constraints:
 
 
 # Classes of default values that never change, so that instances can share them (and MISSING).
-_SHARED_DEFAULTS: frozenset[type] = frozenset(
+_SHARED_DEFAULTS: frozenset[type[Any]] = frozenset(
     {type(None), type(MISSING), bool, int, float, str, bytes, Decimal, datetime, date, time, timedelta, UUID}
 )
 
@@ -861,7 +861,7 @@ class ModelOptions:
 WRITE_ID_ATTRIBUTE = "_wid"
 
 
-_REGISTRY: dict[tuple[str, str], type] = {}
+_REGISTRY: dict[tuple[str, str], type[Any]] = {}
 #: The type attribute of each model of ``_REGISTRY``, by the same key: ``_type``, another
 #: ``type_attribute=``, or the attribute of ``entity=FieldValue(...)``.
 _TYPE_ATTRIBUTES: dict[tuple[str, str], str] = {}
@@ -876,12 +876,12 @@ def registry_generation() -> int:
     return _registrations
 
 
-def models_for_table(table: str) -> dict[str, type]:
+def models_for_table(table: str) -> dict[str, type[Any]]:
     """Models registered for a (logical) table, by entity name."""
     return {entity: model for (name, entity), model in _REGISTRY.items() if name == table}
 
 
-def register_entity(table: str | None, entity: str | None, model: type, type_attribute: str = "_type") -> None:
+def register_entity(table: str | None, entity: str | None, model: type[Any], type_attribute: str = "_type") -> None:
     """Registers a model under its table and entity name (for decoding mixed collections)."""
     global _registrations
     if table is None or entity is None:
@@ -892,7 +892,7 @@ def register_entity(table: str | None, entity: str | None, model: type, type_att
 
 
 def resolve_options(
-    model: type,
+    model: type[Any],
     inherited: ModelOptions,
     *,
     table: str | None,
@@ -935,7 +935,7 @@ def resolve_options(
     )
 
 
-def register_model(options: ModelOptions, model: type) -> None:
+def register_model(options: ModelOptions, model: type[Any]) -> None:
     """Registers a model class that is stored in a table under its entity name or sort key prefix."""
     if options.abstract:
         return
@@ -943,10 +943,10 @@ def register_model(options: ModelOptions, model: type) -> None:
     register_prefix(options.table, options.sort_key_prefix, model)
 
 
-_PREFIXES: dict[tuple[str, str], type] = {}
+_PREFIXES: dict[tuple[str, str], type[Any]] = {}
 
 
-def register_prefix(table: str | None, prefix: str | None, model: type) -> None:
+def register_prefix(table: str | None, prefix: str | None, model: type[Any]) -> None:
     """Registers a model of ``entity=SortKeyPrefix(prefix)`` under its table."""
     global _registrations
     if table is None or prefix is None:
@@ -955,12 +955,12 @@ def register_prefix(table: str | None, prefix: str | None, model: type) -> None:
     _registrations += 1
 
 
-def prefixed_models(table: str) -> dict[str, type]:
+def prefixed_models(table: str) -> dict[str, type[Any]]:
     """Models of ``entity=SortKeyPrefix(...)`` registered for a (logical) table, by prefix."""
     return {prefix: model for (name, prefix), model in _PREFIXES.items() if name == table}
 
 
-def model_of_prefix(prefixes: Mapping[str, type], value: Any) -> type | None:
+def model_of_prefix(prefixes: Mapping[str, type[Any]], value: Any) -> type[Any] | None:
     """The model whose prefix starts the sort key ``value`` (the longest one), or ``None``."""
     prefix = prefix_of(prefixes, value)
     return prefixes[prefix] if prefix is not None else None
@@ -988,11 +988,11 @@ class EntityClaims:
 
     __slots__ = ("prefixes", "typed")
 
-    def __init__(self, typed: dict[str, dict[str, type]], prefixes: dict[str, type]) -> None:
-        self.typed: dict[str, dict[str, type]] = typed
-        self.prefixes: dict[str, type] = prefixes
+    def __init__(self, typed: dict[str, dict[str, type[Any]]], prefixes: dict[str, type[Any]]) -> None:
+        self.typed: dict[str, dict[str, type[Any]]] = typed
+        self.prefixes: dict[str, type[Any]] = prefixes
 
-    def owner(self, item: Mapping[str, Any], sort_attribute: str | None) -> tuple[type, str] | None:
+    def owner(self, item: Mapping[str, Any], sort_attribute: str | None) -> tuple[type[Any], str] | None:
         """The model that claims ``item`` (or a key), and how, for messages; ``None`` where none does.
 
         ``sort_attribute`` is the table's sort key, whose prefixes tell the items of
@@ -1010,12 +1010,12 @@ class EntityClaims:
         return None
 
 
-def table_claims(table: str, model: type) -> EntityClaims | None:
+def table_claims(table: str, model: type[Any]) -> EntityClaims | None:
     """What the models of ``table`` other than ``model`` claim of its items (``None``: nothing).
 
     See :class:`EntityClaims`.
     """
-    typed: dict[str, dict[str, type]] = {}
+    typed: dict[str, dict[str, type[Any]]] = {}
     for key, other in _REGISTRY.items():
         if key[0] == table and other is not model:
             typed.setdefault(_TYPE_ATTRIBUTES[key], {})[key[1]] = other
@@ -1028,7 +1028,7 @@ class ModelSchema:
 
     def __init__(
         self,
-        model: type,
+        model: type[Any],
         *,
         options: ModelOptions,
         fields: list[FieldSpec],
@@ -2213,7 +2213,7 @@ def schema_of(model: type[Any]) -> ModelSchema:
     return schema
 
 
-def bound_repository(target: Any, model: type, client: Client) -> Repository[Any] | None:
+def bound_repository(target: Any, model: type[Any], client: Client) -> Repository[Any] | None:
     """The repository an instance of ``model`` is bound to, when it belongs to ``client``.
 
     Transactions and batch writers write instances through it, so an instance stays bound to
@@ -2228,7 +2228,7 @@ def bound_repository(target: Any, model: type, client: Client) -> Repository[Any
     return repository
 
 
-def resolve_annotations(model: type) -> dict[str, Any]:
+def resolve_annotations(model: type[Any]) -> dict[str, Any]:
     """Type hints of a class with ``Annotated`` metadata (resolving string annotations).
 
     Raises:
@@ -2244,7 +2244,7 @@ def resolve_annotations(model: type) -> dict[str, Any]:
 
 
 def make_field(
-    model: type,
+    model: type[Any],
     name: str,
     annotation: Any,
     *,
@@ -2339,10 +2339,10 @@ def _ttl_codec(codec: Codec[Any], where: str) -> Codec[Any]:
 #: Base classes of models that declare no hooks or validators (``Document``, ``Model``,
 #: ``BaseModel``, ...): :func:`collect_hooks` skips their attributes. The modules that define them
 #: add them.
-LIBRARY_BASES: set[type] = {object}
+LIBRARY_BASES: set[type[Any]] = {object}
 
 
-def collect_hooks(model: type) -> tuple[list[Callable[[Any], None]], dict[HookPoint, list[Callable[..., Any]]]]:
+def collect_hooks(model: type[Any]) -> tuple[list[Callable[[Any], None]], dict[HookPoint, list[Callable[..., Any]]]]:
     """Validators and lifecycle hooks declared on a model class (and its bases)."""
     import inspect
 

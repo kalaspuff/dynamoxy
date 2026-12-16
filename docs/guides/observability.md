@@ -75,7 +75,9 @@ Hooks may be sync or async and match kinds or globs (a typo raises `ValueError`)
 never affects the operation; it emits `hook.failed`. Events of a call reach hooks before the call
 returns, however many there are; async hooks run as tasks. `close()` waits for those of the current event loop before it
 closes the client, so they may still use it (an `operation.failed` hook that writes an audit
-item); a hook that calls `close()` itself is not waited for. The core records only
+item); a hook that calls `close()` itself is not waited for. A `close()` that is cancelled
+(an `asyncio.timeout()` around it, a cancelled shutdown task) stops waiting for them, closes
+the client all the same and raises the cancellation. The core records only
 event kinds that logging or a hook wants, so unused kinds cost nothing.
 
 ## OpenTelemetry

@@ -721,7 +721,9 @@ class AnyCodec(Codec[Any]):
         ValueError: ``numbers`` is neither, or is given with ``allowed``.
     """
 
-    def __init__(self, allowed: tuple[type, ...] = (), *, numbers: Literal["decimal", "float"] = "decimal") -> None:
+    def __init__(
+        self, allowed: tuple[type[Any], ...] = (), *, numbers: Literal["decimal", "float"] = "decimal"
+    ) -> None:
         if numbers not in ("decimal", "float"):
             raise ValueError(f"numbers must be 'decimal' or 'float', got {numbers!r}")
         if allowed and numbers != "decimal":
@@ -907,7 +909,7 @@ def _encodes_unchanged(codec: Codec[Any]) -> bool:
 
 
 #: The function that the ``decode`` of these codec classes is (exact types: a cheaper call).
-_CONVERSIONS: dict[type, Callable[[Any], Any]] = {
+_CONVERSIONS: dict[type[Any], Callable[[Any], Any]] = {
     StrCodec: _decode_str,
     IntCodec: _decode_int,
     FloatCodec: _decode_float,
@@ -933,7 +935,7 @@ def _decoder(codec: Codec[Any]) -> Callable[[Any], Any]:
 
 #: The type of stored values each built-in codec class decodes to themselves (exact types), so
 #: decoding skips the call for them.
-_UNCHANGED: dict[type, type] = {StrCodec: str, IntCodec: int, BoolCodec: bool, DecimalCodec: Decimal}
+_UNCHANGED: dict[type[Any], type[Any]] = {StrCodec: str, IntCodec: int, BoolCodec: bool, DecimalCodec: Decimal}
 
 
 def _element_decoding(codec: Codec[Any]) -> tuple[Callable[[Any], Any] | None, type | None]:
@@ -1204,7 +1206,7 @@ class DocumentCodec(Codec[Any]):
 
     dynamo_type: ClassVar[str | None] = "M"
 
-    def __init__(self, model: type) -> None:
+    def __init__(self, model: type[Any]) -> None:
         self.model = model
         # Native documents and models refuse instances of subclasses, which they would store
         # without the subclass's fields. Pydantic models store them as the declared class, as
@@ -1320,7 +1322,7 @@ class RootModelCodec(Codec[Any]):
         return self.inner.key_type()
 
 
-def _is_root_model(annotation: type) -> bool:
+def _is_root_model(annotation: type[Any]) -> bool:
     return bool(getattr(annotation, "__pydantic_root_model__", False)) and _is_model(annotation)
 
 
@@ -1340,7 +1342,7 @@ class UseCodec:
         return f"UseCodec({self.codec!r})"
 
 
-_SCALARS: dict[type, Callable[[], Codec[Any]]] = {
+_SCALARS: dict[type[Any], Callable[[], Codec[Any]]] = {
     str: StrCodec,
     int: IntCodec,
     float: FloatCodec,
