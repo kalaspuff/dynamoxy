@@ -73,6 +73,9 @@ _CAPACITY_METHODS = frozenset(
 )
 
 
+_logger = logging.getLogger("dynamoxy")
+
+
 def _register_fork_hook() -> None:
     global _FORK_HOOK_REGISTERED
     if not _FORK_HOOK_REGISTERED and hasattr(os, "register_at_fork"):
@@ -1269,14 +1272,6 @@ class Client:
             yield collector
 
 
-# ---- the default client ----------------------------------------------------------------------
-#
-# Model calls without a client (``User.get("u1")``) take the innermost ``use()`` scope of the
-# current context, else the process-wide default. The process-wide default is the one piece of
-# global mutable state dynamoxy keeps on purpose (ADR 0029): one module-level reference, which
-# assignments replace atomically, also on free-threaded Python.
-
-
 async def _enable_missing_ttl(table: Table, definition: TableDefinition, *, wait: bool) -> None:
     """Enables the Time to Live ``definition`` declares on an existing table that has none.
 
@@ -1309,7 +1304,13 @@ async def _enable_missing_ttl(table: Table, definition: TableDefinition, *, wait
         )
 
 
-_logger = logging.getLogger("dynamoxy")
+# ---- the default client ----------------------------------------------------------------------
+#
+# Model calls without a client (``User.get("u1")``) take the innermost ``use()`` scope of the
+# current context, else the process-wide default. The process-wide default is the one piece of
+# global mutable state dynamoxy keeps on purpose (ADR 0029): one module-level reference, which
+# assignments replace atomically, also on free-threaded Python.
+
 
 _SCOPED: ContextVar[Client | None] = ContextVar("dynamoxy_client", default=None)
 _default: Client | None = None
