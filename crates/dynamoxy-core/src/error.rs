@@ -401,10 +401,21 @@ impl ServiceError {
 
     /// Whether a retry after this error waits as after throttling (`throttle_base_delay`,
     /// `throttle_max_delay`) and takes a throttling retry's tokens from the retry budget:
-    /// throttling, and too many control-plane operations at once (the SDKs count
-    /// `LimitExceededException` as throttling).
+    /// throttling, a retryable canceled transaction one of whose operations was throttled, and
+    /// too many control-plane operations at once (the SDKs count `LimitExceededException` as
+    /// throttling).
     pub fn backs_off_as_throttling(&self) -> bool {
-        self.kind == ErrorKind::Throttling || (self.kind == ErrorKind::LimitExceeded && self.is_retryable())
+        match self.kind {
+            ErrorKind::Throttling => true,
+            ErrorKind::LimitExceeded => self.is_retryable(),
+            ErrorKind::TransactionCanceled => {
+                self.is_retryable()
+                    && self.cancellation_reasons.iter().any(|reason| {
+                        matches!(reason.code.as_str(), "ThrottlingError" | "ProvisionedThroughputExceeded")
+                    })
+            }
+            _ => false,
+        }
     }
 }
 
@@ -623,6 +634,14 @@ mod tests {
             ServiceError::transaction_canceled(vec![reason("ConditionalCheckFailed"), reason("ThrottlingError")]);
         assert!(!condition.is_retryable());
         assert!(transient.message.contains("[None, TransactionConflict]"));
+        // A conflict retries after base_delay; an operation that was throttled after the
+        // throttling backoff, at a throttling retry's cost.
+        assert!(!transient.backs_off_as_throttling());
+        for code in ["ThrottlingError", "ProvisionedThroughputExceeded"] {
+            let throttled = ServiceError::transaction_canceled(vec![reason("TransactionConflict"), reason(code)]);
+            assert!(throttled.is_retryable() && throttled.backs_off_as_throttling(), "{code}");
+        }
+        assert!(!condition.backs_off_as_throttling());
     }
 
     #[test]

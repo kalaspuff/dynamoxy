@@ -320,8 +320,10 @@ class Client:
         connect_timeout: Time limit to establish a connection.
         max_connections: Requests the client has in flight at once, and so its HTTP connections
             (default 128; ``None``: no limit). An attempt takes a slot before its ``timeout``
-            starts and waits for one when all are taken: the wait counts in the call's duration
-            and ``total_timeout``, and one of 100 ms or longer emits ``request.queued``.
+            starts and waits for one when all are taken, for at most ``timeout`` (then the call
+            raises a retryable ``TransportError`` that sent nothing, or the error of the attempt
+            before) and never past ``total_timeout``; a wait of 100 ms or longer emits
+            ``request.queued``.
         connection_idle_timeout: Seconds (or a ``timedelta``) an idle HTTP connection stays open
             for the next request (default 30). A connection idle for longer is closed rather than
             reused, as one a NAT, a load balancer or a frozen Lambda environment may have dropped.
