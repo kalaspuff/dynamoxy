@@ -190,8 +190,9 @@ These are relied upon across layers; tests cover each of them.
 2. **No hidden I/O on import or construction.** Importing does nothing; a `Client` connects on
    first use or in `async with`. `pydantic` and `opentelemetry` are imported only when used.
 3. **Everything is bounded.** The event buffer (`event_buffer`), batch concurrency
-   (`batch_concurrency`), unprocessed-item rounds (`batch_max_rounds`) and retries
-   (`RetryPolicy`) have limits. Overflow and exhaustion are reported (`events.dropped`,
+   (`batch_concurrency`), unprocessed-item rounds (`batch_max_rounds`), retries
+   (`RetryPolicy`: attempts, `total_timeout`, the retry `budget`) and requests in flight and
+   HTTP connections (`max_connections`) have limits. Overflow and exhaustion are reported (`events.dropped`,
    `batch.incomplete`, `request.gave_up`, `UnprocessedItemsError`), never silent.
 4. **Nothing is silently dropped.** Every batch item ends written or reported in
    `UnprocessedItemsError.unprocessed`, also when a chunk's request fails (a batch never fails

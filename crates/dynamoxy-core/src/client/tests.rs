@@ -1383,6 +1383,62 @@ async fn throttling_backs_off_longer_than_other_errors() {
     assert!(started.elapsed() > Duration::from_millis(500), "{:?}", started.elapsed());
 }
 
+fn get(key: &str) -> GetItemInput {
+    GetItemInput { table_name: "items".into(), key: item([("pk", AttributeValue::s(key))]), ..Default::default() }
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_connections_bounds_the_requests_in_flight() {
+    let client = client_with_table(ClientConfig { max_connections: Some(2), ..config() }).await;
+    kinds(&client);
+    client.memory_backend().unwrap().inject_fault(latency("GetItem", 1, 5));
+    let started = Instant::now();
+    // Five calls of a second each, two at a time: three seconds, and no attempt timed out
+    // (an attempt's timer starts when it has a slot).
+    let calls = tokio::join!(
+        client.get_item(get("a")),
+        client.get_item(get("b")),
+        client.get_item(get("c")),
+        client.get_item(get("d")),
+        client.get_item(get("e")),
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    for call in [calls.0, calls.1, calls.2, calls.3, calls.4] {
+        assert!(call.result.is_ok(), "{:?}", call.result);
+        assert_eq!(call.stats.attempts, 1);
+    }
+    let events = client.events().drain(1000);
+    let waits: Vec<&str> = events
+        .iter()
+        .filter(|event| event.kind == EventKind::RequestQueued)
+        .filter_map(|event| event.fields.iter().find(|(name, _)| *name == "wait_ms").map(|(_, value)| value.as_str()))
+        .collect();
+    assert_eq!(waits, ["1000", "1000", "2000"]);
+
+    // Without a limit, all five run at once.
+    let unbounded = client_with_table(ClientConfig { max_connections: None, ..config() }).await;
+    unbounded.memory_backend().unwrap().inject_fault(latency("GetItem", 1, 3));
+    let started = Instant::now();
+    let _ = tokio::join!(unbounded.get_item(get("a")), unbounded.get_item(get("b")), unbounded.get_item(get("c")));
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_a_slot_ends_at_total_timeout() {
+    let client =
+        client_with_table(ClientConfig { max_connections: Some(1), timeout: 10.0, ..with_total_timeout(1.0, 3) }).await;
+    client.memory_backend().unwrap().inject_fault(latency("GetItem", 5, 1));
+    let started = Instant::now();
+    let (first, second) = tokio::join!(client.get_item(get("a")), client.get_item(get("b")));
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert!(matches!(&first.result, Err(Error::Transport { sent: true, .. })), "{:?}", first.result);
+    // The second call never got a slot: nothing was sent.
+    let error = second.result.unwrap_err();
+    assert!(matches!(error, Error::Transport { sent: false, retryable: true, .. }), "{error:?}");
+    assert!(error.to_string().contains("max_connections"), "{error}");
+    assert_eq!(second.stats.attempts, 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_spent_retry_budget_ends_a_batchs_rounds_of_failed_requests() {
     // One attempt per request, 14 tokens: the failed request is sent again once (a retry that
@@ -1465,4 +1521,27 @@ async fn a_spent_retry_budget_ends_a_batch_reads_rounds_of_failed_requests() {
     assert_eq!(client.retry_budget().unwrap().available(), 0);
     assert_eq!(gave_up_reasons(&client), ["max_attempts", "max_attempts", "retry_budget"]);
     client.memory_backend().unwrap().clear_faults();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slot_granted_past_total_timeout_starts_no_attempt() {
+    // The first call frees its slot at 0.5 s, but the clock jumps past the 1 s deadline before
+    // the waiting call runs again (a late wake-up): it sends nothing.
+    let client =
+        client_with_table(ClientConfig { max_connections: Some(1), timeout: 10.0, ..with_total_timeout(1.0, 3) }).await;
+    client.memory_backend().unwrap().inject_fault(Fault {
+        operation: Some("GetItem".into()),
+        table: None,
+        kind: FaultKind::Latency(Duration::from_millis(500)),
+        times: 1,
+    });
+    let (first, second, ()) = tokio::join!(client.get_item(get("a")), client.put_item(put("b")), async {
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+    });
+    assert!(first.result.is_ok(), "{:?}", first.result);
+    let error = second.result.unwrap_err();
+    assert!(matches!(error, Error::Transport { sent: false, .. }), "{error:?}");
+    assert_eq!(second.stats.attempts, 0);
+    assert!(stored(&client, "b").await.is_none());
 }

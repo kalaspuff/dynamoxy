@@ -37,7 +37,7 @@ JSON formatters can emit structured logs.
 
 | Category | Kinds | Why you care |
 | --- | --- | --- |
-| `request` | `retry`, `throttled`, `gave_up`, `slow` | capacity problems, latency |
+| `request` | `retry`, `throttled`, `gave_up`, `slow`, `queued` | capacity problems, latency, a client at its `max_connections` |
 | `batch` | `unprocessed`, `incomplete` | throttled batch jobs |
 | `table` | `created`, `updated`, `deleted` | schema changes made by the application |
 | `operation` | `succeeded` (debug), `failed` | every call, with duration, attempts and capacity |

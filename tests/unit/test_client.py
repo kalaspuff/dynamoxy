@@ -85,6 +85,21 @@ def test_retry_policies_validate_counts_and_convert_durations() -> None:
         dynamoxy.RetryPolicy(base_delay=timedelta(seconds=10), max_delay=timedelta(seconds=1))
 
 
+def test_connection_options_reach_the_core() -> None:
+    core = dynamoxy.Client(region="eu-west-1").to_core()
+    assert (core["max_connections"], core["connection_idle_timeout"]) == (128, 30.0)
+    core = dynamoxy.Client(
+        region="eu-west-1", max_connections=None, connection_idle_timeout=timedelta(minutes=1)
+    ).to_core()
+    assert (core["max_connections"], core["connection_idle_timeout"]) == (None, 60.0)
+    with pytest.raises(ValueError, match=r"max_connections must be at least 1 \(None removes the limit\)"):
+        dynamoxy.Client(max_connections=0)
+    with pytest.raises(TypeError, match="max_connections must be an int"):
+        dynamoxy.Client(max_connections=1.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="connection_idle_timeout must be a positive"):
+        dynamoxy.Client(connection_idle_timeout=0)
+
+
 async def test_huge_durations_mean_no_limit() -> None:
     # Durations past what the core's clock can add (about 1.8e19 seconds) panicked in the core.
     retry = dynamoxy.RetryPolicy(max_attempts=2, base_delay=1e300, max_delay=1e300)
