@@ -174,9 +174,9 @@ async def test_collections_read_consistently(app: dynamoxy.Client) -> None:
     assert sent == [("Query", True), ("Scan", True)]
     refused = "index 'gsi1' is a global secondary index, which does not support consistent reads"
     with dynamoxy.collect() as usage:
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             view.query(index="gsi1", status=OrderStatus.NEW, consistent=True)
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             view.scan(index="gsi1", consistent=True)
     assert usage.calls == 0
 
@@ -419,7 +419,8 @@ async def test_templates_store_no_attribute_from_inputs_stored_as_none(client: d
     assert [ticket.assignee_status for ticket in await tickets.scan(index=Ticket.by_assignee).all()] == ["ada#open"]
     found = await tickets.query(index=Ticket.by_assignee, assignee="ada", status="open").all()
     assert [ticket.ticket_id for ticket in found] == ["t2"]
-    with pytest.raises(ValueError, match=r"Ticket\.assignee_status: no item has this key \(assignee stored as no"):
+    refused = r"Ticket\.assignee_status: no item has this key \(assignee stored as no"
+    with pytest.raises(dynamoxy.ValidationError, match=refused):
         tickets.query(index=Ticket.by_assignee, assignee="", status="open")
 
 
@@ -974,26 +975,26 @@ async def test_a_model_without_an_entity_writes_no_item_that_another_model_claim
     replies = client.model(Reply)
     header = r"^Reply: an item with this key is another model's, ThreadHeader \(its sort key starts with 'header'\)"
     tag = r"another model's, ThreadTag \(its sort key starts with 'tag#'\)"
-    with pytest.raises(ValueError, match=header):
+    with pytest.raises(dynamoxy.ValidationError, match=header):
         await Reply.create(client, thread="t", sk="header", body="x")
-    with pytest.raises(ValueError, match=tag):
+    with pytest.raises(dynamoxy.ValidationError, match=tag):
         await replies.put(Reply(thread="t", sk="tag#x", body="x"))
-    with pytest.raises(ValueError, match=tag):
+    with pytest.raises(dynamoxy.ValidationError, match=tag):
         await replies.update(Reply.key("t", "tag#x"), Reply.body.set("x"), upsert=True)
-    with pytest.raises(ValueError, match=header):
+    with pytest.raises(dynamoxy.ValidationError, match=header):
         await replies.update(Reply.key("t", "header"), Reply.body.set("x"))
-    with pytest.raises(ValueError, match=header):
+    with pytest.raises(dynamoxy.ValidationError, match=header):
         await replies.delete(Reply.key("t", "header"))
-    with pytest.raises(ValueError, match=tag):
+    with pytest.raises(dynamoxy.ValidationError, match=tag):
         await replies.batch_put([Reply(thread="t", sk="tag#y", body="x")])
-    with pytest.raises(ValueError, match=header):
+    with pytest.raises(dynamoxy.ValidationError, match=header):
         await replies.batch_delete([Reply.key("t", "header")])
-    with pytest.raises(ValueError, match=header):
+    with pytest.raises(dynamoxy.ValidationError, match=header):
         await client.transaction().put(Reply(thread="t", sk="header", body="x")).commit()
     async with client.batch_writer() as batch:
-        with pytest.raises(ValueError, match=tag):
+        with pytest.raises(dynamoxy.ValidationError, match=tag):
             await batch.put(Reply(thread="t", sk="tag#z", body="x"))
-        with pytest.raises(ValueError, match=header):
+        with pytest.raises(dynamoxy.ValidationError, match=header):
             await batch.delete(Reply.key("t", "header"), model=Reply)
     assert await client.table("threads").scan().all() == [], "nothing was written"
     # Keys that no other model claims are written as before, also the lock's id.

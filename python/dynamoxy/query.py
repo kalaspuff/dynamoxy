@@ -29,7 +29,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload
 
 from dynamoxy import _core
-from dynamoxy._utils import number_text, stored_identity
+from dynamoxy._utils import number_text, request_identity, stored_identity
 from dynamoxy.errors import DynamoxyError, FieldError, InvalidCursorError, ValidationError, validation_error
 from dynamoxy.expressions import (
     And,
@@ -720,8 +720,8 @@ class _Reader[T]:
         """Strongly consistent reads (twice the read cost), like ``consistent=True``.
 
         Raises:
-            ValueError: The query or scan reads a global secondary index (eventually consistent
-                only).
+            ValidationError: The query or scan reads a global secondary index (eventually
+                consistent only), as DynamoDB would answer.
         """
         self._check_consistent(consistent)
         return self._replace(consistent=consistent)
@@ -729,10 +729,11 @@ class _Reader[T]:
     def _check_consistent(self, consistent: bool) -> None:
         if consistent and self._global_index:
             owner = f"{self._model.__name__} index" if self._model is not None else "index"
-            raise ValueError(
-                f"{owner} {self._index!r} is a global secondary index, which does not support consistent reads: "
+            problem = (
+                f"{self._index!r} is a global secondary index, which does not support consistent reads: "
                 "remove consistent=True, or read the table or a local index"
             )
+            raise validation_error(f"{owner} {problem}", [FieldError("consistent", problem)])
 
     def after(self, cursor: str | dict[str, Any] | None) -> Self:
         """Continues after a cursor (``page.cursor``) or a raw ``LastEvaluatedKey``.
@@ -748,7 +749,7 @@ class _Reader[T]:
         else:
             start = cursor
         if start is not None and any(
-            name not in start or stored_identity(start[name]) != stored_identity(value)
+            name not in start or request_identity(start[name]) != stored_identity(value)
             for name, value in _equalities(self._key_condition)
         ):
             raise _cursor_error(

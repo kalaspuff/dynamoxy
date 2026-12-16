@@ -559,7 +559,7 @@ class Repository[M]:
         refused once the write returns it (:meth:`_load_written`), as for models with an entity.
 
         Raises:
-            ValueError: The model has no entity, and another model's sort key prefix claims the
+            ValidationError: The model has no entity, and another model's sort key prefix claims the
                 key: an item written there would be that model's (see
                 :meth:`ModelSchema.check_claims`).
         """
@@ -748,9 +748,10 @@ class Repository[M]:
             orders.query(customer_id="c1", consistent=True)  # reflects every write that succeeded
 
         Raises:
-            ValueError: The index or the key arguments are unknown or incomplete, ``key`` holds
-                a value that is not a stored key value, or ``consistent=True`` targets a global
-                secondary index.
+            ValueError: The index or the key arguments are unknown or incomplete, or ``key`` holds
+                a value that is not a stored key value.
+            ValidationError: A key value is refused, or ``consistent=True`` targets a global
+                secondary index (DynamoDB's answer, before the request).
         """
         spec = self._index(index)
         partition_spec = spec.partition_key if spec is not None else self.schema.partition_key
@@ -957,8 +958,8 @@ class Repository[M]:
         ``consistent=True`` reads with strong consistency (not on global secondary indexes).
 
         Raises:
-            ValueError: The index is unknown, or ``consistent=True`` targets a global secondary
-                index.
+            ValueError: The index is unknown.
+            ValidationError: ``consistent=True`` targets a global secondary index.
         """
         spec = self._index(index)
         return Scan(

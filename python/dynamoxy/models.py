@@ -999,8 +999,8 @@ class _Persistence:
                 ...
 
         Raises:
-            ValueError: The index is unknown, or ``consistent=True`` targets a global secondary
-                index.
+            ValueError: The index is unknown.
+            ValidationError: ``consistent=True`` targets a global secondary index.
             TypeError: ``client`` is not a ``dynamoxy.Client``, no client is passed or set, or
                 the model is not stored in a table.
         """

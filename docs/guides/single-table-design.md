@@ -174,7 +174,7 @@ assert [reply.body for reply in replies] == ["Hello"]
   key condition says "does not begin with"). The items left out still consume read capacity, and
   `count()` of such a query transfers the keys of the items it reads. On an index that does not
   hold another model's type attribute, only `hydrate()` tells that model's entries apart.
-- Writes refuse a key that another model's sort key prefix claims, with `ValueError` before any
+- Writes refuse a key that another model's sort key prefix claims, with `ValidationError` before any
   request (`Reply.create(client, thread="t", sk="header", body="...")`): the item would be a
   `Header`, which reads of `Reply` leave out. A key holds no type attribute, so a write by key
   cannot tell an item that another model claims by its entity name or `FieldValue`: as for models
@@ -271,7 +271,7 @@ Models that should not appear in an index simply have no such fields (sparse ind
 stays out of it too while a field the template uses is `None`, or a value its codec stores as
 no attribute (an empty set, or `""` with a codec that stores it as nothing): the derived
 attribute is then not stored at all, on writes and updates alike, and a query of the index with
-such a value raises `ValueError` before any request, since no item can have that key.
+such a value raises `ValidationError` before any request, since no item can have that key.
 
 An index with a `KEYS_ONLY` or `INCLUDE` projection of a model with an entity type also holds
 the type attribute when dynamoxy creates it, so that queries can filter on it (DynamoDB refuses

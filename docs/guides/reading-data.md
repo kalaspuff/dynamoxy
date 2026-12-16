@@ -140,7 +140,7 @@ total = await orders.count(customer_id="c1", consistent=True)
 ```
 
 Global secondary indexes are only eventually consistent: `consistent=True` on one raises
-`ValueError` before any request. The table and local secondary indexes support it, and
+`ValidationError` before any request, as DynamoDB would. The table and local secondary indexes support it, and
 `.hydrate()` reads the full items consistently when its query is consistent.
 
 ## Queries

@@ -78,7 +78,7 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
     EventKind.EVENTS_DROPPED: ("warning", "Core events were dropped because the event buffer was full."),
     EventKind.REQUEST_OUTCOME_SETTLED: (
         "info",
-        "A repository found that a write with an unknown outcome was applied by an earlier attempt (its write id "
+        "A model write or a transaction commit found that a write with an unknown outcome was applied by an earlier attempt (its write id "
         "is stored, or the item a delete removes with its guards is gone), and completed the call.",
     ),
 }

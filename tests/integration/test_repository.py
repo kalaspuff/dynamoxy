@@ -1164,13 +1164,13 @@ async def test_consistent_reads_of_global_indexes_fail_before_any_io(client: dyn
     events = client.model(Event)
     refused = r"^Event index 'by_kind' is a global secondary index, which does not support consistent reads: remove"
     with dynamoxy.collect() as usage:
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             events.query(index=Event.by_kind, kind="k", consistent=True)
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             events.query(index=Event.by_kind, kind="k").consistent()
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             events.scan(index="by_kind", consistent=True)
-        with pytest.raises(ValueError, match=refused):
+        with pytest.raises(dynamoxy.ValidationError, match=refused):
             await events.count(index=Event.by_kind, kind="k", consistent=True)
         events.query(index=Event.by_kind, kind="k").consistent(False)
     assert usage.calls == 0
