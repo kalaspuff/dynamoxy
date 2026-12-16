@@ -1273,9 +1273,10 @@ def beyond_38_digits(quirk: Quirk) -> bool:
         collect(part.get("expression_attribute_values") or {})
         if "key" in part:
             collect(quirk.stored(str(part.get("table_name")), part["key"]) or {})
-    for left in numbers:
-        for right in numbers:
-            for result in (exact.add(left, right), exact.subtract(left, right)):
+    # Pairs of different occurrences only: a lone number at the limit is no arithmetic past it.
+    for first, left in enumerate(numbers):
+        for right in numbers[first + 1 :]:
+            for result in (exact.add(left, right), exact.subtract(left, right), exact.subtract(right, left)):
                 if not result:
                     continue
                 digits = len(result.normalize(exact).as_tuple().digits)
@@ -1450,13 +1451,16 @@ def ministack_quirk(quirk: Quirk) -> str | None:
     return None
 
 
-def ministack_store_quirk(operation: Operation, key: Mapping[str, Any], memory: Any, ministack: Any) -> str | None:
-    """The documented reason MiniStack stores the item an operation touched otherwise, or ``None``."""
-    if (
-        operation.operation in ("UpdateItem", "TransactWriteItems")
-        and memory == canonical(dict(key))
-        and ministack is None
-    ):
+def ministack_store_quirk(quirk: Quirk, table: str, key: Mapping[str, Any], memory: Any, ministack: Any) -> str | None:
+    """The documented reason MiniStack stores the item at ``key`` of ``table`` (its full name)
+    otherwise after the step ``quirk`` holds, or ``None``."""
+    updates = [quirk.request] if quirk.operation.operation == "UpdateItem" else []
+    if quirk.operation.operation == "TransactWriteItems":
+        updates = [action for action in quirk.request["transact_items"] if action["kind"] == "update"]
+    updated = any(
+        update["table_name"] == table and canonical(dict(update["key"])) == canonical(dict(key)) for update in updates
+    )
+    if updated and quirk.stored(table, key) is None and memory == canonical(dict(key)) and ministack is None:
         # API reference, UpdateItem: "Edits an existing item's attributes, or adds a new item to the
         # table if it does not already exist": also when the update only removes attributes.
         return "adds no item for an update of a missing item that leaves only its key"
@@ -1578,8 +1582,9 @@ async def run_example(backends: Backends, steps: list[Operation]) -> None:
             event(f"MiniStack returns no consumed capacity of {operation.operation}")
         note(f"step {number}: {operation!r}\n  memory:    {memory}\n  ministack: {ministack}")
         event(f"{operation.operation}: {memory.error or 'ok'}")
+        step = Quirk(operation, operation.params(backends.memory), before, memory, ministack)
         if memory.comparable() != ministack.comparable():
-            quirk = ministack_quirk(Quirk(operation, operation.params(backends.memory), before, memory, ministack))
+            quirk = ministack_quirk(step)
             if quirk is not None:
                 event(f"MiniStack {quirk}")
                 if operation.operation in WRITES:
@@ -1595,7 +1600,9 @@ async def run_example(backends: Backends, steps: list[Operation]) -> None:
             stored_memory = await get(backends.memory, table, key)
             stored_ministack = await get(backends.ministack, table, key)
             if stored_memory != stored_ministack and (
-                quirk := ministack_store_quirk(operation, key, stored_memory, stored_ministack)
+                quirk := ministack_store_quirk(
+                    step, backends.memory.table_name(table), key, stored_memory, stored_ministack
+                )
             ):
                 event(f"MiniStack {quirk}")
                 return
