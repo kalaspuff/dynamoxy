@@ -132,8 +132,9 @@ except dynamoxy.TransactionCanceledError as error:
   `tx.put_item()` carries the whole item, not a key).
 - `error.errors` lists those specific errors.
 
-Transactions canceled only because of conflicts with other transactions are retried
-automatically (with the same token).
+Transactions canceled only because of conflicts with other transactions, or because an
+operation was throttled, are retried automatically (with the same token); after throttling with
+the throttling backoff.
 
 When a commit's attempts run out after one whose answer was lost, the outcome is unknown. If the
 transaction puts or updates a model item, `commit()` reads those items (consistently) and succeeds

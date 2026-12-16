@@ -1,6 +1,6 @@
 # 0035: A client bounds its requests in flight and HTTP connections (`max_connections`)
 
-Status: Accepted (amends [0002](0002-aws-sdk-transport-own-retries.md): dynamoxy builds the SDK's HTTP client and its pool)
+Status: Accepted (amends [0002](0002-aws-sdk-transport-own-retries.md): dynamoxy builds the SDK's HTTP client and its pool), amended by [0040](0040-how-long-a-call-takes-with-the-defaults.md)
 
 ## Context
 
