@@ -1,7 +1,7 @@
 # 0028: A model without an entity reads the items no other model of its table claims
 
 Status: Accepted (amends [0024](0024-stream-records-decode-into-model-changes.md) and
-[0027](0027-reads-by-key-find-the-models-own-items.md))
+[0027](0027-reads-by-key-find-the-models-own-items.md)), amended by [0041](0041-the-last-refused-keys-raise-validation-error.md)
 
 ## Context
 

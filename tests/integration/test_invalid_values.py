@@ -75,3 +75,35 @@ async def test_values_of_transactions_and_batches_raise_validation_error(client:
     ):
         await _refused(call, numbers)
     assert await table.scan().all() == [], "nothing was written"
+
+
+async def test_keys_with_numbers_out_of_range_raise_validation_error(client: dynamoxy.Client) -> None:
+    # Keys that nothing validated before dynamoxy compares them (one operation per item in a
+    # transaction, a batch writer's pending items, a cursor's partition) raise ValidationError,
+    # as the request would, not ValueError.
+    await client.create_tables(Profile)
+    table = client.model(Profile).table
+    name = table.physical_name
+    out_of_range = "cannot store this number"
+
+    async def tx_delete() -> None:
+        async with client.transaction() as tx:
+            tx.delete_item(name, {"profile_id": HUGE})
+
+    async def tx_check() -> None:
+        async with client.transaction() as tx:
+            tx.check_item(name, {"profile_id": HUGE}, dynamoxy.F("n").exists())
+
+    async def tx_update() -> None:
+        async with client.transaction() as tx:
+            tx.update_item(name, {"profile_id": HUGE}, dynamoxy.F("n").set(1))
+
+    async def batch_delete() -> None:
+        async with client.batch_writer() as batch:
+            await batch.delete_item(name, {"profile_id": HUGE})
+
+    async def cursor() -> None:
+        await Profile.query(client, profile_id="p1").after({"profile_id": HUGE}).all()
+
+    for call in (tx_delete, tx_check, tx_update, batch_delete, cursor):
+        await _refused(call, out_of_range)
