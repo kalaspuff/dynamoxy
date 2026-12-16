@@ -1,0 +1,106 @@
+# 0046: Retried writes by key and transactions settle by an idempotency token; writes of one instance settle each other's
+
+Status: Accepted (amends [0044](0044-call-deadlines.md))
+
+## Context
+
+A web request that times out (`dynamoxy.deadline()`, `total_timeout`, a cancelled task) and is
+retried is the common case in production. Since ADR 0044 an instance's `create()`, `put()`,
+`save()`, `update()` or `delete()` cut after it was sent stays pending on the instance, and its
+next write of the same kind settles it. Three cases were left (issue #337):
+
+* Updates and deletes by key (`users.update(User.key("u1"), ...)`, `users.delete(key)`) have no
+  instance to keep the pending write on, and a retried request usually loads a new instance
+  anyway: what the first attempt kept in memory is gone.
+* `client.transaction()` commits cut after they were sent: their instances were not settled by a
+  later write. A transaction sent again with the same `token=` is idempotent for 10 minutes, but
+  only when it is the same request: automatic timestamps (`updated_at()`) and a version loaded
+  since make the repeat another request, which DynamoDB refuses with
+  `IdempotentParameterMismatchError`; after 10 minutes it is applied again.
+* A `save()` after a cut `update()`, or an `update()`/`delete()` after a cut `save()`, raised
+  `VersionConflictError` for the instance's own write.
+
+## Options
+
+1. **A write id of the application's, stored in the item** (`write_id=`): the write stores it
+   (or an id derived from it) in `_wid` and requires that the item does not hold it yet, so that
+   a repeat fails its condition and is settled. Cheap (one write), and it works however late the
+   repeat comes, but only while nothing else wrote the item: a counter that other requests
+   increment meanwhile holds another id, and the repeat is applied twice, which is the case that
+   matters most (payments, stock counts). Keeping several ids per item would change the stored
+   format of every item.
+2. **DynamoDB's `ClientRequestToken`**: the write runs as a transaction of one operation with the
+   application's token. DynamoDB applies a token once for 10 minutes whatever other writers do
+   meanwhile, and answers a repeat while the first is in flight with
+   `TransactionInProgressException` (retried). It costs twice the write units, returns no item
+   (an update by key reads it back), and only an identical request is answered as the same.
+3. **An error that tells the application to re-read** (a specific `RetriedWriteError`): honest,
+   but it leaves the hard part (was my increment applied?) to every application, which is what
+   the issue asks dynamoxy to stop doing.
+4. **A marker item per token** in the table (written in the same transaction): exact for any
+   time, but it puts foreign items into the application's table, which scans, exports and
+   key schemas of other types (number partition keys) do not expect.
+
+## Decision
+
+Option 2, with option 1's write id as the settlement of what DynamoDB answers differently, and
+the instance's pending writes of ADR 0044 extended to transactions and to writes of other kinds.
+
+* `repository.update(target, ..., token=...)` and `repository.delete(target, token=...)` (also
+  `instance.update(..., token=)` and `instance.delete(token=)`) take an idempotency key of the
+  application's, 1 to 36 characters, such as the id of the request that asked for the write. The
+  write runs as `client.transaction(token=token)` with that one operation: a failed condition
+  raises the error the write alone raises (`ItemNotFoundError`, `VersionConflictError`,
+  `ConditionalCheckFailedError`, `UniqueConstraintError`); an update by key reads the item back
+  (consistently) and returns it, raising `ItemNotFoundError` when another writer deleted it
+  since; a delete returns `None`, since a transaction returns no item. Like any transaction, it
+  does not plan again when another writer changes the unique values it read: its condition fails,
+  and the caller retries. `create()`, `put()` and `save()` take no token: an instance's own
+  pending writes settle them, a `create()` is idempotent by its condition, and a transaction with
+  a token is there for the rest.
+* A transaction with a token settles a repeat that DynamoDB does not answer as the same request.
+  Its writes store ids derived from the token and their position (ADR 0036), and its puts and
+  updates also require that the item does not hold that id yet:
+  * `IdempotentParameterMismatchError`: the transaction succeeds when an item it puts or updates
+    holds the id the token derives for it (read consistently), or, for a transaction of deletes
+    only, when every item it deletes is gone. Otherwise the error stands: the token was used for
+    another write, or the items were written since, and nothing tells which.
+  * A cancellation whose failed condition returned an item that holds the id this transaction
+    derived for it (a repeat after the 10 minutes, when nothing wrote the item since): the
+    transaction succeeds.
+  * Settled, its instances become their items as stored now (an instance whose item no longer
+    holds its id forgets its stored copy) and its `after_*` hooks run. A repeat answered as the
+    same request returns as applied, as before.
+* A transaction whose commit is cut once its request may have been sent (cancelled, or
+  `WriteOutcomeUnknownError` that its write ids did not settle) keeps each instance's write
+  pending on the instance, as a write alone does. The instance's next write settles it by the
+  rules of ADR 0044. A commit that succeeds clears its instances' pending writes.
+* Writes of an instance settle each other's, whatever their kind (the latest pending write that
+  left the item as it is now):
+  * a `create()`, `put()` or `save()` that finds a pending `update()` applied makes the instance
+    what the update's answer would have made it (the item it left) with the fields changed since
+    the update was called on top, and writes that on the version the update stored (a `create()`
+    only over the update's item). A `put()` (and a `save()` of a model without a version) of an
+    instance with pending updates requires that the item holds none of their write ids, so that
+    it settles them rather than replace what an update did with values that never saw it;
+  * an `update()` that finds a pending `create()`/`put()`/`save()` applied applies on that item;
+  * a `delete()` that finds a pending write applied is made again on that item.
+  Until the new write answers the instance stays as it was, and a cut leaves both pending. A
+  write after a cut `delete()` is not settled: the item is gone, and the write fails or succeeds
+  as it would had the delete answered.
+
+## Consequences
+
+* A web handler makes its writes safe to retry by passing the request's idempotency key (an
+  `Idempotency-Key` header, a message id) as `token=` to updates and deletes by key and to
+  `client.transaction()`. Within 10 minutes a retry is never applied twice, whatever other
+  writers did meanwhile; after that, only while nothing else wrote the items.
+* A retry within 10 minutes after another writer wrote the item, whose request differs (models
+  with `updated_at()`), raises `IdempotentParameterMismatchError`: the write was applied (DynamoDB
+  keeps the token only of a transaction that succeeded, as the in-memory backend does too), but
+  dynamoxy cannot show it from the item. Applications treat it as "done, read the item".
+  Whether DynamoDB also keeps the token of a transaction it canceled is not documented; if it
+  does, a retry after a canceled attempt raises it too.
+* Token writes cost twice the write units, and an update by key one strongly consistent read.
+* Retrying an instance's writes in any order no longer fails on its own earlier write; only a
+  write that another writer's write followed still raises its conflict.

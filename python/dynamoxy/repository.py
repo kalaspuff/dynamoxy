@@ -1579,20 +1579,14 @@ class Repository[M]:
         adapter = self.schema.adapter
         kept = {name: adapter.get(instance, name) for name in self.schema.fields}
         snapshot = earlier.snapshot or {}
-        changed = {
-            name: value
-            for name, value in kept.items()
-            if name in snapshot and _differs(value, snapshot[name])
-        }
+        changed = {name: value for name, value in kept.items() if name in snapshot and _differs(value, snapshot[name])}
         stored, repository = state.stored, state.repository
         self._assign_written(instance, item, "update")
         for name, value in changed.items():
             adapter.set(instance, name, value)
         # What the update left that the instance did not hold: a rewrite settled later sets it too.
         merged = {
-            name: value
-            for name in self.schema.fields
-            if _differs(value := adapter.get(instance, name), kept[name])
+            name: value for name in self.schema.fields if _differs(value := adapter.get(instance, name), kept[name])
         }
         try:
             if mode == "create":
@@ -2477,7 +2471,7 @@ class Repository[M]:
         try:
             await transaction.commit()
         except TransactionCanceledError as error:
-            if len(error.errors) == 1:
+            if error.errors:  # the first one, as the write alone raises it
                 raise error.errors[0] from error
             raise
 

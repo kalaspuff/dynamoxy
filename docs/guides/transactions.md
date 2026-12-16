@@ -166,12 +166,24 @@ DynamoDB treats a repeated request with the same token within 10 minutes as the 
 it succeeds without being applied again. A *different* transaction with a used token raises
 `IdempotentParameterMismatchError`. The version tokens of versioned models and the write ids
 (`_wid`) of the items it puts or updates derive from the token, so the same transaction planned
-again is the same request; timestamps (`updated_at`) differ
-between attempts, though, so application-level retries are best protected by conditions too, such
-as creating an item keyed by the operation id in the same transaction (`tx.create(Transfer(transfer_id=...))`:
-a repeat fails with `ItemAlreadyExistsError` in `error.errors`, whenever it comes). Don't use a token again after the 10 minutes: DynamoDB applies the
-transaction again, and since the write ids are the same, an unknown outcome of the second commit
-can be settled by the items the first one wrote, although the second was not applied.
+again is the same request. A repeat that is not the same request (an `updated_at()` timestamp, a
+version loaded since: the retry of a web request reads its instances again) is settled by those
+write ids: when an item holds the id the token derives for it, the earlier transaction was
+applied, and `commit()` succeeds, its instances becoming their items as stored
+([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)). When another
+writer wrote the items in between, nothing shows it, and the repeat raises
+`IdempotentParameterMismatchError` (the token was used: read the items). After 10 minutes
+DynamoDB forgets the token; the transaction's puts and updates also require that their item does
+not hold the id yet, so a repeat then succeeds without being applied while nothing else wrote the
+items, and is applied again otherwise. For a guarantee that lasts, create an item keyed by the
+operation id in the same transaction (`tx.create(Transfer(transfer_id=...))`: a repeat fails with
+`ItemAlreadyExistsError` in `error.errors`, whenever it comes). `update()` and `delete()` alone
+take a token too (`users.update(key, ..., token=request_id)`: a transaction of one operation,
+see [Retrying a request](errors-and-retries.md#retrying-a-request)).
+
+A commit cut after its request was sent (cancelled, or `WriteOutcomeUnknownError`) keeps each
+instance's write pending on the instance: the instance's next write settles it, as after a
+write of its own ([errors and retries](errors-and-retries.md#cancellation)).
 
 ## Limits and costs
 

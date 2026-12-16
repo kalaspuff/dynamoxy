@@ -513,7 +513,14 @@ class Transaction:
         holds its id (another writer wrote it since, or deleted it) forgets its stored copy.
         """
         if read:
-            await self._settle(error, plans)
+            try:
+                await self._settle(error, plans)
+            except DynamoxyError:
+                # A transaction of deletes stores no write id: planned again once its items are
+                # gone (no guard items to delete), it is another request, applied when they are.
+                if not plans or any(plan.mode != "delete" for plan in plans) or not await self._all_gone(plans):
+                    raise
+                self._emit_settled(plans[0])
         else:
             self._emit_settled(plans[0] if plans else None)
         items: dict[int, dict[str, Any] | None] = {}
@@ -527,6 +534,18 @@ class Transaction:
                 item = None
             items[position] = item if item is not None and item.get(WRITE_ID_ATTRIBUTE) == plan.write_id else None
         return items
+
+    @staticmethod
+    async def _all_gone(plans: list[_WritePlan]) -> bool:
+        """Whether a consistent read finds none of the items ``plans`` delete."""
+        for plan in plans:
+            try:
+                with renewed_deadline():
+                    if await plan.repository._get_raw(plan.key, consistent=True) is not None:
+                        return False
+            except DynamoxyError:
+                return False
+        return True
 
     def _emit_settled(self, plan: _WritePlan | None) -> None:
         self.client.events.emit(

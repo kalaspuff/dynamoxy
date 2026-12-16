@@ -1,6 +1,6 @@
 # 0044: A deadline for the calls of a block, `dynamoxy.deadline()`, and cancelled writes settled by the next one
 
-Status: Accepted
+Status: Accepted, amended by [0046](0046-retried-writes-by-key-transactions-and-other-kinds.md) (writes by key, transactions, writes of other kinds)
 
 ## Context
 

@@ -133,6 +133,15 @@ async def test_a_conditional_delete_by_key_with_a_token_succeeds_when_retried(cl
     await cut(client, "TransactWriteItems", players.delete(Player.key("p1"), condition=condition, token=t("req-1")))
     assert await players.delete(Player.key("p1"), condition=condition, token=t("req-1")) is None
     assert await players.get("p1", consistent=True) is None
+    # A unique model's delete deletes guard items too: the retry, planned on the missing item,
+    # is another request, settled by the item being gone.
+    users = client.model(User)
+    await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
+    user_condition = User.name == "Ada"
+    token = t("req-u")
+    await cut(client, "TransactWriteItems", users.delete(User.key("u1"), condition=user_condition, token=token))
+    assert await users.delete(User.key("u1"), condition=user_condition, token=token) is None
+    assert await users.get("u1", consistent=True) is None
     # Without the token, the retry fails on the item its first attempt deleted.
     await players.create(Player(player_id="p2", name="Ada"))
     await cut(client, "DeleteItem", players.delete(Player.key("p2"), condition=condition))

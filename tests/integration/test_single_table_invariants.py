@@ -19,7 +19,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Awaitable
 from datetime import datetime
-from typing import Any
+from typing import Any, override
 
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, invariant, rule
@@ -402,6 +402,13 @@ class SingleTableMachine(InvariantMachine):
         return await self.client.model(MODELS[step.model]).get(consistent=True, **step.field_values())
 
     # ---- rules: instances ---------------------------------------------------------------------
+
+    @override
+    def merge_values(self, stored: Any, now: Any, then: Any) -> Any:
+        if now is None or then is None:
+            return now
+        changed = {name: value for (name, value), (_, was) in zip(now.fields, then.fields, strict=True) if value != was}
+        return stored.replace(**changed)
 
     def instance_step(self, kind: str, held: Held, **options: Any) -> Step:
         instance = held.instance
