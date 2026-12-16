@@ -282,7 +282,8 @@ cancelled call leaves depends on when it was cut:
   is consistent either way: an item and its unique guards are written in one transaction, so a
   guard never stays without its item, nor an item without its guards. The instance still holds
   its old version, but a `create()`, `put()` or `save()` keeps its write id on the instance, and
-  the instance's next one of these settles it: if the stored item holds that id, the earlier
+  the instance's next one of these settles it: if the stored item is exactly the item that write
+  stored (its id included; another writer's write that kept the id is still a conflict), the earlier
   write was applied, so a `create()` returns as created and a `save()`/`put()` writes again on
   the version it stored, rather than raise `ItemAlreadyExistsError` or `VersionConflictError`
   for its own write (`request.outcome_settled`; [ADR 0044](../adr/0044-call-deadlines.md)).
