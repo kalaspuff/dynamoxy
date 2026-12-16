@@ -95,7 +95,12 @@ class BatchWriter:
         """Queues a model instance (validated now; hooks run at flush)."""
         repository = self._repository(type(item), item)
         repository._refuse_partial(item, "put()")
-        repository._prepare(item, "batch")  # validates it, and refuses an item over the size limit
+        if self.client.hooks.has("before_save", type(item)):
+            # The hook runs at flush and may change the item (move a large value out): the flush
+            # checks its size then, and leaves the other writes queued.
+            repository.schema.validate(item)
+        else:
+            repository._prepare(item, "batch")  # validates it, and refuses an item over the size limit
         await self._queue(repository.table_name, "put", {}, self._identity(repository._write_key(item)), item)
 
     async def delete(self, target: Any, *, model: type[Any] | None = None) -> None:

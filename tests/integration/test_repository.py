@@ -2136,3 +2136,24 @@ async def test_parallel_scans_read_a_bounded_number_of_segments_at_once(events: 
     for wrong in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="concurrency must be a positive int"):
             events.scan().segments(4, concurrency=wrong)  # type: ignore[arg-type]
+
+
+class OffloadedBlob(Model, table="offloaded-blobs"):
+    """A before_save hook that moves a large value out, as ItemTooLargeError advises."""
+
+    blob_id: Attr[str] = partition_key()
+    data: Attr[str] = field(default="")
+
+    @dynamoxy.before_save
+    def _offload(self) -> None:
+        if len(self.data) > 1_000:
+            self.data = f"s3://blobs/{self.blob_id}"
+
+
+async def test_the_batch_writer_checks_sizes_after_before_save_hooks(client: dynamoxy.Client) -> None:
+    await client.create_tables(OffloadedBlob)
+    async with client.batch_writer() as batch:
+        await batch.put(OffloadedBlob(blob_id="b1", data="x" * 500_000))
+    stored = await client.model(OffloadedBlob).get("b1")
+    assert stored is not None
+    assert stored.data == "s3://blobs/b1"
