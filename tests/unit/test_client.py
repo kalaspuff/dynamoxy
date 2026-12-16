@@ -27,6 +27,7 @@ from tests.models import Customer, Event, LineItem, Order, User
         ({"batch_concurrency": 0}, "batch_concurrency"),
         ({"batch_max_rounds": 0}, "batch_max_rounds"),
         ({"event_buffer": 0}, "event_buffer"),
+        ({"hook_tasks": 0}, "hook_tasks"),
         ({"timeout": -1}, "timeout"),
         ({"store": dynamoxy.MemoryStore(), "endpoint_url": "http://localhost:8000"}, "not both"),
     ],
@@ -653,3 +654,33 @@ async def test_only_create_table_conflicts_count_as_tables_created_meanwhile(cal
         create = client.create_tables(Event, exist_ok=True) if call == "create_tables" else client.ensure_tables(Event)
         with pytest.raises(dynamoxy.ResourceInUseError, match="UpdateTimeToLive"):
             await create
+
+
+@pytest.mark.parametrize("bound", [5, 1])
+async def test_async_hooks_are_bounded_by_hook_tasks(caplog: pytest.LogCaptureFixture, bound: int) -> None:
+    # #344: one task per event and async hook, without a limit, grew without bound.
+    client = testing.memory_client(tables=(Event,), hook_tasks=bound)
+    release = asyncio.Event()
+    started: list[str] = []
+
+    @client.on("operation.succeeded")
+    async def slow(event: dynamoxy.Event) -> None:
+        started.append(event.fields["operation"])
+        await release.wait()
+
+    events = client.model(Event)
+    with caplog.at_level(logging.WARNING, logger="dynamoxy"):
+        await asyncio.gather(*(events.get(stream="s", seq=seq) for seq in range(20)))
+        await asyncio.sleep(0)
+        assert len(started) == bound, "hook_tasks run at once"
+        assert client.events.dropped_hooks == 20 - bound
+        assert len(client.events.pending()) == bound
+        release.set()
+        await client.events.drain()
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(f"dropping events for async hooks: {bound} hook tasks are running" in message for message in messages)
+    assert any(f"dropped {20 - bound} events for async hooks" in message for message in messages)
+    await events.get(stream="s", seq=1)
+    await client.events.drain()
+    assert len(started) == bound + 1, "below the bound again: delivered"
+    await client.close()
