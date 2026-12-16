@@ -1292,7 +1292,7 @@ impl Client {
         call!(self, TransactWriteItems, table.as_deref(), transact_write_items(input); Safety::transaction())
     }
 
-    /// `ExecuteStatement` (PartiQL). Writes are classified like item writes ([`partiql::effect`]).
+    /// `ExecuteStatement` (PartiQL). Writes are classified like item writes, by the statement's effect.
     pub async fn execute_statement(&self, input: ExecuteStatementInput) -> Call<ExecuteStatementOutput> {
         let safety = match partiql::effect(&input.statement, &input.parameters) {
             Effect::Read => Safety::resendable(),
