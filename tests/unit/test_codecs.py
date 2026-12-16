@@ -391,10 +391,10 @@ def test_json_values_are_stored_as_dynamodb_types_and_read_as_json() -> None:
     assert payload.decode({"ratio": Decimal("0.5"), "rows": [{"x": 1}]}) == {"ratio": 0.5, "rows": [{"x": 1}]}
     json_value = codecs.JsonValueCodec()
     for invalid, problem in (
-        (Decimal("1.5"), r"^a Decimal is not a JSON value"),
-        ({"a": {"b": {1, 2}}}, r"^\.<key 0>\.<key 0>: a set is not a JSON value"),
-        ([1, b"x"], r"\[1\]: a bytes is not a JSON value"),
-        ({"at": datetime(2026, 1, 1, tzinfo=UTC)}, r"^\.<key 0>: a datetime is not a JSON value"),
+        (Decimal("1.5"), r"^a value of type Decimal is not a JSON value"),
+        ({"a": {"b": {1, 2}}}, r"^\.<key 0>\.<key 0>: a value of type set is not a JSON value"),
+        ([1, b"x"], r"\[1\]: a value of type bytes is not a JSON value"),
+        ({"at": datetime(2026, 1, 1, tzinfo=UTC)}, r"^\.<key 0>: a value of type datetime is not a JSON value"),
         ({1: "x"}, r"map keys must be str, got int"),
         ([float("nan")], r"\[0\]: DynamoDB numbers cannot be NaN or infinite"),
     ):
@@ -521,3 +521,22 @@ def test_models_refuse_numbers_outside_dynamodbs_range_from_requests() -> None:
         with pytest.raises(dynamoxy.ValidationError, match="outside DynamoDB's number range"):
             Price(sku="a", **value)
     assert time.perf_counter() - started < 1
+
+
+class Tier(enum.StrEnum):
+    GOLD = "gold"
+
+
+class TieredCustomer(dynamoxy.Model, table="decode-customers"):
+    customer_id: dynamoxy.Attr[str] = dynamoxy.partition_key()
+    tier: dynamoxy.Attr[Tier]
+    tier_key: dynamoxy.Attr[str] = dynamoxy.field(template="TIER#{tier}")
+
+
+def test_a_required_field_that_does_not_decode_is_not_also_reported_missing() -> None:
+    with pytest.raises(dynamoxy.ItemDecodeError) as caught:
+        TieredCustomer.from_item({"customer_id": "c1", "tier": "copper", "tier_key": "TIER#copper"})
+    assert [(error.path, error.message) for error in caught.value.errors] == [
+        ("tier", "cannot decode a stored str as Tier")
+    ]
+    assert "has no" not in str(caught.value)
