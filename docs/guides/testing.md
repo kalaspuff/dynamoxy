@@ -310,7 +310,7 @@ What fault tests should know:
   delays too (as `no_backoff` above does), or a throttled retry waits seconds.
 - `latency=` delays a request before the backend applies it: a call cancelled (or cut by a
   timeout) during the latency applied nothing. To test a caller that gives up after the write
-  was applied, cancel it in middleware after `call_next()` (see Middleware in the observability
+  was applied, cancel it in middleware once the call it wraps returns (see Middleware in the observability
   guide).
 - The memory backend sends the chunks of a managed batch one after another, so a fault with
   `times=` meets the first chunks first; on DynamoDB they go in parallel
@@ -428,7 +428,7 @@ memory_only = pytest.mark.skipif(ENDPOINT is not None, reason="faults need the m
 
 
 @pytest.fixture
-async def client() -> AsyncIterator[dynamoxy.Client]:
+async def db_client() -> AsyncIterator[dynamoxy.Client]:
     if ENDPOINT is None:
         async with testing.memory_client(tables=(User,)) as memory:
             yield memory
