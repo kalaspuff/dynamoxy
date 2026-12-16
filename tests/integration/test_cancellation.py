@@ -9,7 +9,7 @@ import pytest
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key, testing
 from tests.integration.test_unique import Current, Legacy
-from tests.models import Event, User
+from tests.models import Event, Player, User
 
 
 class Handle(Model, table="handles"):
@@ -211,3 +211,230 @@ async def test_a_repair_whose_fix_was_cancelled_does_not_report_it(client: dynam
     assert len((await current.verify_unique()).missing) == 1
     assert len((await current.repair_unique()).created) == 1
     assert (await current.verify_unique()).ok
+
+
+@pytest.mark.parametrize("operation", ["PutItem", "TransactWriteItems"])
+async def test_a_save_cancelled_after_it_was_applied_is_settled_by_the_next_save(
+    client: dynamoxy.Client, operation: str
+) -> None:
+    # A versioned model written alone (PutItem) or with guard items (TransactWriteItems): the
+    # instance keeps its old version after the cancellation, and its next save() finds its own
+    # write in the stored item rather than raising VersionConflictError (ADR 0044).
+    await client.create_tables(Player, User)
+    settled: list[dynamoxy.Event] = []
+    client.on("request.outcome_settled", settled.append)
+    if operation == "PutItem":
+        instance: Player | User = await client.model(Player).create(Player(player_id="p1", name="Ada"))
+    else:
+        instance = await client.model(User).create(User(user_id="u1", email="a@example.com", name="Ada"))
+    old = instance.version
+    instance.name = "Bo"
+    if isinstance(instance, User):
+        instance.email = "b@example.com"  # a new unique value: the item and its guards together
+    remove = client.use(cancel_at(operation, after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await instance.save()
+    remove()
+    assert instance.version == old, "the instance does not know that its write was applied"
+    instance.name = "Cy"
+    await instance.save()  # no VersionConflictError on its own write
+    assert [event.fields["operation"] for event in settled] == ["save"]
+    if isinstance(instance, Player):
+        stored: Player | User | None = await client.model(Player).get("p1", consistent=True)
+    else:
+        stored = await client.model(User).get("u1", consistent=True)
+    assert stored is not None
+    assert (stored.name, stored.version) == ("Cy", instance.version)
+    instance.name = "Di"
+    await instance.save()  # settled: an ordinary save again
+    assert len(settled) == 1
+
+
+async def test_a_create_cancelled_after_it_was_applied_is_settled_by_the_next_create(client: dynamoxy.Client) -> None:
+    await client.create_tables(Player)
+    players = client.model(Player)
+    player = Player(player_id="p1", name="Ada")
+    remove = client.use(cancel_at("PutItem", after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await players.create(player)
+    remove()
+    assert not player.is_loaded
+    await players.create(player)  # the earlier attempt created it: no ItemAlreadyExistsError
+    assert player.is_loaded
+    stored = await players.get("p1", consistent=True)
+    assert stored is not None
+    assert stored.version == player.version
+    other = Player(player_id="p1", name="Bo")
+    with pytest.raises(dynamoxy.ItemAlreadyExistsError):
+        await players.create(other)  # another instance's create still conflicts
+
+
+async def test_a_save_cancelled_before_it_was_sent_is_an_ordinary_conflict_later(client: dynamoxy.Client) -> None:
+    await client.create_tables(Player)
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    other = await players.get("p1", consistent=True)
+    assert other is not None
+    remove = client.use(cancel_at("PutItem"))
+    player.name = "Bo"
+    with pytest.raises(asyncio.CancelledError):
+        await player.save()  # not sent
+    remove()
+    other.name = "Cy"
+    await other.save()
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await player.save()  # another writer's change: its pending id is not in the item
+
+
+async def test_a_settled_create_runs_its_after_save_hooks_and_keeps_its_timestamps(client: dynamoxy.Client) -> None:
+    await client.create_tables(User)
+    users = client.model(User)
+    saved: list[str] = []
+    client.hooks.add("after_save", lambda user, context: saved.append(user.name), User)
+    user = User(user_id="u1", email="a@example.com", name="Ada")
+    remove = client.use(cancel_at("TransactWriteItems", after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await users.save(user)  # a new instance: stamps created_at
+    remove()
+    assert saved == [], "cancelled before its answer"
+    first = await users.get("u1", consistent=True)
+    assert first is not None
+    # A retry cut again before its request is sent (the item it read holds the same unique
+    # values, so it is a PutItem): the applied first attempt still settles the third.
+    remove = client.use(cancel_at("PutItem"))
+    with pytest.raises(asyncio.CancelledError):
+        await users.save(user)
+    remove()
+    user.name = "Bo"
+    await users.save(user)
+    assert saved == ["Bo"], "one save(), one after_save: the rewrite's, with the values it wrote"
+    assert user.created_at == first.created_at, "created_at is the one the first attempt stored"
+    stored = await users.get("u1", consistent=True)
+    assert stored is not None
+    assert (stored.name, stored.created_at, stored.version) == ("Bo", first.created_at, user.version)
+
+    created = User(user_id="u2", email="c@example.com", name="Cy")
+    remove = client.use(cancel_at("TransactWriteItems", after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await users.create(created)
+    remove()
+    await users.create(created)
+    assert saved[-1] == "Cy", "a settled create() runs its after_save hooks"
+    assert created.is_loaded
+
+
+async def test_another_writers_batch_put_that_keeps_the_write_id_is_still_a_conflict(client: dynamoxy.Client) -> None:
+    # A batch put of a loaded instance keeps the item's write id (ADR 0016): the stored item is
+    # not this instance's write, though it holds the id of its cancelled save.
+    await client.create_tables(Player)
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    player.name = "Bo"
+    remove = client.use(cancel_at("PutItem", after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await player.save()
+    remove()
+    other = await players.get("p1", consistent=True)
+    assert other is not None
+    other.name = "Cy"
+    await players.batch_put([other])
+    player.name = "Di"
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await player.save()
+    stored = await players.get("p1", consistent=True)
+    assert stored is not None
+    assert stored.name == "Cy"
+
+
+@pytest.mark.parametrize("cut", ["after", "before"])
+async def test_a_settling_save_whose_rewrite_is_cut_leaves_the_instance_as_it_was(
+    client: dynamoxy.Client, cut: str
+) -> None:
+    # ADR 0044: a save() that settles an earlier applied write writes the instance's values again
+    # on that write's version. Cut while it does (after the rewrite was sent, or before), the
+    # instance stays exactly as it was before the save(), and its next save() settles again.
+    await client.create_tables(Player)
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    player.name = "Bo"
+    remove = client.use(cancel_at("PutItem", after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await players.save(player)  # applied, its answer lost
+    remove()
+    player.name = "Cy"
+    before = (player.to_dict(), player.is_loaded)
+    settled: list[dynamoxy.Event] = []
+    client.on("request.outcome_settled", settled.append)
+    # The first PutItem fails its version condition (the earlier write's item), the second is the rewrite.
+    remove = client.use(cancel_at("PutItem", nth=2, after=cut == "after"))
+    with pytest.raises(asyncio.CancelledError):
+        await players.save(player)
+    remove()
+    assert len(settled) == 1, "the earlier write settled"
+    assert (player.to_dict(), player.is_loaded) == before, "the instance is as it was before the save()"
+    stored = await players.get("p1", consistent=True)
+    assert stored is not None
+    assert stored.name == ("Cy" if cut == "after" else "Bo")
+    await players.save(player)  # settles again: the rewrite (applied) or the earlier write
+    assert len(settled) == 2
+    stored = await players.get("p1", consistent=True)
+    assert stored is not None
+    assert (stored.name, stored.version, stored.updated_at) == ("Cy", player.version, player.updated_at)
+
+
+async def test_a_settled_create_of_values_changed_since_writes_them(client: dynamoxy.Client) -> None:
+    # ADR 0044: the earlier create() was applied; the instance changed since, and create() is
+    # asked to store what it holds now: it writes those values on the stored version, once.
+    await client.create_tables(Player)
+    players = client.model(Player)
+    saved: list[str] = []
+    client.hooks.add("after_save", lambda player, context: saved.append(player.name), Player)
+    player = Player(player_id="p1", name="Ada")
+    remove = client.use(cancel_at("PutItem", after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await players.create(player)
+    remove()
+    player.name = "Bo"
+    await players.create(player)
+    assert saved == ["Bo"]
+    stored = await players.get("p1", consistent=True)
+    assert stored is not None
+    assert (stored.name, stored.version) == ("Bo", player.version)
+
+
+class Note(Model, table="cancellation-notes"):
+    """No version and no unique attributes: a save() writes without a condition."""
+
+    note_id: Attr[str] = partition_key()
+    text: Attr[str] = field(default="")
+
+
+async def test_a_settled_create_of_changed_values_keeps_another_writers_item(client: dynamoxy.Client) -> None:
+    # The rewrite of a settled create() is made only over the earlier write's item: another
+    # writer's change since is not overwritten, also without a version.
+    await client.create_tables(Note)
+    notes = client.model(Note)
+    note = Note(note_id="n1", text="a")
+    remove = client.use(cancel_at("PutItem", after=True))
+    with pytest.raises(asyncio.CancelledError):
+        await notes.create(note)
+    remove()
+    note.text = "b"
+    puts = 0
+
+    async def another_writer_first(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal puts
+        if request.operation == "PutItem":
+            puts += 1
+            if puts == 2:  # the rewrite: after the create() found its earlier write, before this
+                await notes.table.put({"note_id": "n1", "text": "theirs"})
+        return await call_next(request)
+
+    remove = client.use(another_writer_first)
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await notes.create(note)
+    remove()
+    stored = await notes.get("n1", consistent=True)
+    assert stored is not None
+    assert stored.text == "theirs"
+    assert not note.is_loaded, "the instance is as it was before the create()"
