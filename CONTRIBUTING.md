@@ -36,8 +36,10 @@ fix the library; when the failure is DynamoDB's own behaviour, adjust the invari
 native level (conditions, updates, return values, queries and scans of every index projection,
 batches, transactions, numbers, sizes and nesting at DynamoDB's limits), runs each on the
 in-memory backend and on MiniStack, and compares their answers and the stored items. It runs 100
-examples in the regular suite and thousands in the Fuzz workflow (`::test_backends_agree` with the
-command above). When the backends disagree, find out which one is right: the DynamoDB
+examples in the regular suite, derandomized (the same examples each run, so that it cannot fail an
+unrelated pull request at random), and thousands of random ones in the Fuzz workflow
+(`::test_backends_agree` with the command above). Add each failure the Fuzz workflow finds to the
+test's `EXAMPLES_FOUND`, which every run tries first. When the backends disagree, find out which one is right: the DynamoDB
 documentation, [docs/parity](docs/parity/README.md), and DynamoDB Local (LocalStack, which
 docs/parity shows how to run) settle most cases. Fix the in-memory backend with a rule test in
 `backend/memory/tests.rs`, or add the case to the test's `QUIRKS` with its source and to

@@ -239,10 +239,11 @@ MiniStack 1.6.2 differs from DynamoDB in these cases, which the test leaves out 
 | a clause twice in an update expression (`SET a = :v SET b = :v`) | refused (Developer Guide; DynamoDB Local) | accepted |
 | `UpdateItem` of an item that does not exist, leaving only its key (`REMOVE a`) | adds the key-only item (API reference, UpdateItem; DynamoDB Local) | adds nothing |
 | `REMOVE q.x` of an item that does not exist | refused: invalid document path (DynamoDB Local) | accepted (refused for an item that exists) |
-| arithmetic beyond 38 significant digits | refused (Developer Guide, Number) | stored |
+| arithmetic beyond 38 significant digits (also with a key attribute of an item the update creates: `1E+125 + sk`) | refused (Developer Guide, Number) | stored |
+| `contains(b, :v)` of a binary value in a binary attribute that holds it (`b'\x01'` in `b'\x01\x02'`, or `b''`) | true (API reference, Condition expressions; DynamoDB Local) | false |
 | `TransactGetItems` whose projection matches nothing of an item | an empty item (DynamoDB Local; `GetItem` and `BatchGetItem` on every backend) | no item |
 | a query filter on a key attribute, `<>` in a key condition, a key condition value of another type, an unknown `attribute_type` name, `BETWEEN` bounds in the wrong order | refused (API reference, Query; Developer Guide) | accepted |
-| items over 400 KB with their local index entries | refused (round 1) | accepted |
+| items over 400 KB with their local index entries (each entry the attributes it holds, so 409,552 bytes with a 50-byte `INCLUDE` entry are too many) | refused (round 1) | accepted |
 | `ConsumedCapacity` of `TransactWriteItems` and others | returned (API reference) | left out |
 
 Open questions, which round 6 asks DynamoDB:
@@ -251,7 +252,9 @@ Open questions, which round 6 asks DynamoDB:
   with a `ValidationError` reason. DynamoDB Local cancels a put of an index key of the wrong type,
   where the in-memory backend refuses the whole request, and refuses as a whole an update of an
   index key to `""`, a `REMOVE` under a missing parent and arithmetic beyond 38 digits, where the
-  in-memory backend cancels; MiniStack answers each way in turn. The test leaves these out.
+  in-memory backend cancels; MiniStack answers each way in turn, and refuses the update of an index
+key to `""` as a whole also when the update's condition fails, where the in-memory backend cancels
+with `ConditionalCheckFailed` (#381). The test leaves these out.
 - Whether an update of a key attribute (`SET pk = :v`) whose condition fails is refused as such
   (the in-memory backend, after dynoxide-rs) or fails its condition first (DynamoDB Local and
   MiniStack). The test leaves it out.

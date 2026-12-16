@@ -16,8 +16,10 @@ names the case, with its source, and the example goes on after a read, or ends a
 (MiniStack's table no longer follows DynamoDB's). docs/parity/README.md lists them, and the
 questions nothing settles yet, which round 6 of scripts/probe_dynamodb.sh asks DynamoDB.
 
-The normal suite runs ``EXAMPLES`` examples; ``HYPOTHESIS_PROFILE=long`` (tests/conftest.py) runs
-``HYPOTHESIS_MAX_EXAMPLES`` (the property-tests job of .github/workflows/fuzz.yml runs it weekly).
+The normal suite runs ``EXAMPLES`` examples, derandomized: the same ones every run, so that it
+cannot fail an unrelated pull request at random. ``HYPOTHESIS_PROFILE=long`` (tests/conftest.py)
+runs ``HYPOTHESIS_MAX_EXAMPLES`` random ones (the property-tests job of .github/workflows/fuzz.yml
+runs it weekly); add what it finds to ``EXAMPLES_FOUND``, which every run tries first.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ from decimal import Context, Decimal
 from typing import Any, Literal
 
 import pytest
-from hypothesis import HealthCheck, event, given, note, settings
+from hypothesis import HealthCheck, event, example, given, note, settings
 from hypothesis import strategies as st
 
 import dynamoxy
@@ -1054,6 +1056,9 @@ class Quirk:
     before: dict[str, list[dict[str, Any]]]
     memory: Outcome
     ministack: Outcome
+    #: MiniStack's items after the request, per table, where a case needs them (an item MiniStack
+    #: stored that the in-memory backend refused as too large).
+    after: dict[str, list[dict[str, Any]]] = dataclasses.field(default_factory=dict)
 
     def stored(self, table: str, key: Mapping[str, Any]) -> dict[str, Any] | None:
         """The item with ``key`` as stored before the request (in the in-memory backend)."""
@@ -1194,41 +1199,61 @@ def removes_under_missing_item(quirk: Quirk) -> bool:
     )
 
 
-def approximate_size(value: Any) -> int:
-    """About the bytes DynamoDB counts for a value (Developer Guide, Item sizes); close enough for
-    the sizes ``BIG`` generates, which lie at least 100 bytes from a limit."""
+def value_size(value: Any) -> int:
+    """The bytes DynamoDB counts for a value (Developer Guide, "Item sizes and formats"; value/size.rs):
+    a number 1 byte per two significant digits plus 1, lists and maps 3 bytes plus 1 per element."""
     if isinstance(value, str):
         return len(value.encode())
-    if isinstance(value, bytes):
+    if isinstance(value, (bytes, bytearray)):
         return len(value)
     if isinstance(value, bool) or value is None:
         return 1
     if isinstance(value, (int, Decimal)):
-        return len(Decimal(value).as_tuple().digits) // 2 + 2
+        return -(-significant_digits(Decimal(value)) // 2) + 1
     if isinstance(value, (set, frozenset)):
-        return sum(approximate_size(element) for element in value)
+        return sum(value_size(element) for element in value)
     if isinstance(value, list):
-        return 3 + sum(1 + approximate_size(element) for element in value)
+        return 3 + sum(1 + value_size(element) for element in value)
     if isinstance(value, dict):
-        return 3 + sum(len(name.encode()) + 1 + approximate_size(element) for name, element in value.items())
+        return 3 + sum(len(name.encode()) + 1 + value_size(element) for name, element in value.items())
     return 0
 
 
+def significant_digits(number: Decimal) -> int:
+    return max(1, len(number.normalize(NUMBERS).as_tuple().digits)) if number else 1
+
+
+def item_size(item: Mapping[str, Any]) -> int:
+    return sum(len(name.encode()) + value_size(value) for name, value in item.items())
+
+
 def item_over_limit(table: str, item: Mapping[str, Any]) -> bool:
-    """Whether ``item`` exceeds 400 KB, counted with its entry in the ALL local index (docs/parity
-    'Size limits': the entry counts as the item, so 204,800 bytes are the limit there)."""
-    size = sum(len(name.encode()) + approximate_size(value) for name, value in item.items())
-    indexed = table == MAIN and isinstance(item.get("ls"), str) and item["ls"] != ""
-    return size * (2 if indexed else 1) > 409_600
+    """Whether ``item`` exceeds 400 KB counted with its local index entries, each the attributes
+    it holds (docs/parity "Size limits", measured on DynamoDB: 204,800 bytes are the limit of an
+    item an ``ALL`` local index holds, and a ``KEYS_ONLY`` entry adds its keys)."""
+    size = item_size(item)
+    if table == MAIN:
+        for index, (_, sort, projection) in INDEXES.items():
+            if not index.startswith("lsi") or sort is None or sort not in item:
+                continue
+            if projection == "ALL":
+                size += item_size(item)
+            else:
+                held = {"pk", "sk", sort, *INCLUDED.get(index, ())}
+                size += item_size({name: value for name, value in item.items() if name in held})
+    return size > 409_600
+
+
+SIZE_REFUSAL = r"Item size (to update )?has exceeded the maximum allowed size"
 
 
 def too_large(quirk: Quirk) -> bool:
-    """The in-memory backend refused an item over 400 KB, which MiniStack took (or answered otherwise).
+    """The in-memory backend refused an item over 400 KB, which MiniStack stored (or answered otherwise).
 
-    Puts are measured here; an update that grows an item (copying a large attribute) counts when the
-    item it updates was stored with a large attribute already.
+    Measured exactly: the items a request puts, and the items MiniStack holds after it at the keys
+    the request wrote (what an update made of them).
     """
-    if not re.search(r"Item size (to update )?has exceeded the maximum allowed size", quirk.memory.message or ""):
+    if not re.search(SIZE_REFUSAL, quirk.memory.message or ""):
         return False
     parts = [quirk.request, *quirk.request.get("transact_items", ())]
     batch = quirk.request.get("request_items")
@@ -1239,13 +1264,12 @@ def too_large(quirk: Quirk) -> bool:
             for kind, item in writes
             if kind == "put"
         ]
-    for part in parts:
-        table = str(part.get("table_name"))
-        if "item" in part and item_over_limit(table, part["item"]):
-            return True
-        if part.get("update_expression") and "key" in part:
-            stored = quirk.stored(table, part["key"])
-            if stored is not None and approximate_size(stored) > 200_000:
+    if any("item" in part and item_over_limit(str(part.get("table_name")), part["item"]) for part in parts):
+        return True
+    for table, key in quirk.operation.touches:
+        wanted = canonical(dict(key))
+        for item in quirk.after.get(table, ()):
+            if canonical({name: item.get(name) for name in key}) == wanted and item_over_limit(table, item):
                 return True
     return False
 
@@ -1272,7 +1296,10 @@ def beyond_38_digits(quirk: Quirk) -> bool:
     for part in [quirk.request, *quirk.request.get("transact_items", ())]:
         collect(part.get("expression_attribute_values") or {})
         if "key" in part:
-            collect(quirk.stored(str(part.get("table_name")), part["key"]) or {})
+            # An update expression reads the key's attributes also of an item it creates.
+            collect(part["key"])
+            stored = quirk.stored(str(part.get("table_name")), part["key"]) or {}
+            collect({name: value for name, value in stored.items() if name not in part["key"]})
     # Pairs of different occurrences only, since a lone number at the limit is no arithmetic past
     # it, unless an update names an operand twice (SET #n0 = #n0 + #n0).
     repeated = False
@@ -1328,6 +1355,57 @@ def validation_placed_otherwise(quirk: Quirk) -> bool:
     whole = [side for side in sides if side.error == "ValidationError"]
     reasons = [side for side in sides if side.reasons is not None and set(side.reasons) <= {"None", "ValidationError"}]
     return len(whole) == 1 and len(reasons) == 1 and whole[0] is not reasons[0]
+
+
+def binary_contains(quirk: Quirk) -> bool:
+    """A condition or filter ``contains(path, :v)`` of a binary value in a stored binary that holds
+    it: MiniStack finds it false (also b'\\x01' in b'\\x01\\x02'), DynamoDB Local true."""
+    for part in [quirk.request, *quirk.request.get("transact_items", ())]:
+        values = part.get("expression_attribute_values") or {}
+        names = part.get("expression_attribute_names") or {}
+        table = str(part.get("table_name"))
+        for field, items in (("filter_expression", None), ("condition_expression", "key")):
+            text = part.get(field) or ""
+            for path, value in re.findall(rf"contains\(({PATH}), (:v\d+)\)", text):
+                operand = values.get(value)
+                if not isinstance(operand, bytes):
+                    continue
+                if items is None:
+                    candidates = list(quirk.before.get(table, []))
+                else:
+                    key = part.get("key") or {
+                        name: part["item"][name] for name in TABLE_KEYS[table] if name and name in part.get("item", {})
+                    }
+                    candidates = [quirk.stored(table, key)]
+                for item in candidates:
+                    stored = resolve(item, path, names)
+                    if isinstance(stored, bytes) and operand in stored:
+                        return True
+    return False
+
+
+INDEX_KEYS = {name for partition, sort, _ in INDEXES.values() for name in (partition, sort) if name} - {"pk"}
+
+
+def empty_index_key_refused_first(quirk: Quirk) -> bool:
+    """A transaction with an update that sets an index key to an empty value: MiniStack refuses it
+    as a whole before anything else, the in-memory backend cancels it (with the reasons it finds
+    first, such as a failing condition)."""
+    if quirk.operation.operation != "TransactWriteItems" or quirk.memory.reasons is None:
+        return False
+    if quirk.ministack.error != "ValidationError" or "update a secondary index key" not in (
+        quirk.ministack.message or ""
+    ):
+        return False
+    for action in quirk.request["transact_items"]:
+        names = action.get("expression_attribute_names") or {}
+        values = action.get("expression_attribute_values") or {}
+        targets = re.findall(r"(#n\d+)\s*=\s*(:v\d+)", action.get("update_expression") or "")
+        if action["kind"] == "update" and any(
+            names.get(name) in INDEX_KEYS and values.get(value) in ("", b"") for name, value in targets
+        ):
+            return True
+    return False
 
 
 #: Where MiniStack 1.6 answers otherwise than DynamoDB: (what MiniStack does, what shows that
@@ -1436,6 +1514,18 @@ QUIRKS: list[tuple[str, str, Case]] = [
         "open: DynamoDB Local cancels a put of an index key of the wrong type with a reason, but refuses an update "
         "of an index key to '' or of a path it cannot follow as a whole; round 6 of scripts/probe_dynamodb.sh",
         validation_placed_otherwise,
+    ),
+    (
+        "finds no binary value contains() another (contains(b'\\x01\\x02', b'\\x01') is false)",
+        "API reference, Condition expressions: contains(path, operand) is true where a binary path holds the "
+        "operand; DynamoDB Local finds it true, as the in-memory backend does",
+        binary_contains,
+    ),
+    (
+        "refuses a transaction that updates an index key to '' as a whole, before its conditions",
+        "open (#381): DynamoDB Local refuses it as a whole too, the in-memory backend cancels it; round 6 of "
+        "scripts/probe_dynamodb.sh asks DynamoDB",
+        empty_index_key_refused_first,
     ),
     (
         "compares two missing attributes as equal (a = b holds, a <> b does not)",
@@ -1588,6 +1678,8 @@ async def run_example(backends: Backends, steps: list[Operation]) -> None:
         note(f"step {number}: {operation!r}\n  memory:    {memory}\n  ministack: {ministack}")
         event(f"{operation.operation}: {memory.error or 'ok'}")
         step = Quirk(operation, operation.params(backends.memory), before, memory, ministack)
+        if memory.comparable() != ministack.comparable() and re.search(SIZE_REFUSAL, memory.message or ""):
+            step.after = await raw_items(backends.ministack)
         if memory.comparable() != ministack.comparable():
             quirk = ministack_quirk(step)
             if quirk is not None:
@@ -1651,8 +1743,107 @@ def backends(emulator_endpoint: str, emulator_kind: str) -> Any:
             runner.run(memory.close())
 
 
+def fixed(operation: str, table: str | None, touches: list[tuple[str, dict[str, Any]]], **params: Any) -> Operation:
+    """A request of an explicit example; ``table_name`` (and each transaction item's ``table``)
+    names the table as in ``TABLE_KEYS``, given the client's prefix when it runs."""
+
+    def render(client: dynamoxy.Client) -> dict[str, Any]:
+        rendered = dict(params)
+        if table is not None:
+            rendered["table_name"] = client.table_name(table)
+        if "transact_items" in params:
+            rendered["transact_items"] = [
+                {key: value for key, value in item.items() if key != "table"}
+                | {"table_name": client.table_name(item["table"])}
+                for item in params["transact_items"]
+            ]
+        return rendered
+
+    return Operation(operation, table, render, touches, describe(operation, table, **params))
+
+
+#: Examples that failed CI runs once (each a MiniStack difference the quirks missed at first).
+EXAMPLES_FOUND = [
+    # A transaction updating an index key to "" with a failing condition (#381): MiniStack refuses
+    # it as a whole, the in-memory backend cancels it.
+    [
+        fixed(
+            "TransactWriteItems",
+            None,
+            [(MAIN, {"pk": "p0", "sk": 0})],
+            transact_items=[
+                {
+                    "kind": "update",
+                    "table": MAIN,
+                    "key": {"pk": "p0", "sk": 0},
+                    "update_expression": "SET #n0 = :v0",
+                    "condition_expression": "#n1 = :v1",
+                    "expression_attribute_names": {"#n0": "gk", "#n1": "a"},
+                    "expression_attribute_values": {":v0": "", ":v1": ""},
+                    "return_values_on_condition_check_failure": "NONE",
+                }
+            ],
+            return_consumed_capacity="TOTAL",
+        )
+    ],
+    # 1E+125 + sk (of the key, also for an item the update creates) needs 126 significant digits.
+    [
+        fixed(
+            "UpdateItem",
+            MAIN,
+            [(MAIN, {"pk": "p0", "sk": 1})],
+            key={"pk": "p0", "sk": 1},
+            update_expression="SET #n0 = :v0 + #n1",
+            expression_attribute_names={"#n0": "a", "#n1": "sk"},
+            expression_attribute_values={":v0": Decimal("1E+125")},
+            return_values="NONE",
+        )
+    ],
+    # contains() of a binary value in a binary key (found by a long run).
+    [
+        fixed("PutItem", BIN, [(BIN, {"pk": b"\x01", "sk": "a"})], item={"pk": b"\x01", "sk": "a"}),
+        fixed(
+            "DeleteItem",
+            BIN,
+            [(BIN, {"pk": b"\x01", "sk": "a"})],
+            key={"pk": b"\x01", "sk": "a"},
+            condition_expression="contains(#n0, :v0)",
+            expression_attribute_names={"#n0": "pk"},
+            expression_attribute_values={":v0": b""},
+        ),
+    ],
+    # 409,552 bytes, and 50 more of its entry in the INCLUDE local index: over 409,600.
+    [
+        fixed(
+            "PutItem",
+            MAIN,
+            [(MAIN, {"pk": "p0", "sk": 0})],
+            item={
+                "pk": "p0",
+                "sk": 0,
+                "ln": 0,
+                "a": "",
+                "b": [{"x": "aa", "y": 0, "a": Decimal("9.9999999999999999999999999999999999999E+125")}],
+                "z": "z" * 409_500,
+            },
+            return_values="NONE",
+        )
+    ],
+]
+
+
+def with_examples[T](test: T) -> T:
+    for steps in EXAMPLES_FOUND:
+        test = example(steps=steps)(test)  # type: ignore[assignment]
+    return test
+
+
 @settings(
     max_examples=settings().max_examples if LONG else EXAMPLES,
+    # The normal suite runs the same examples each time, so that it cannot fail a pull request at
+    # random; the weekly long run explores (and its failures become EXAMPLES_FOUND).
+    derandomize=not LONG,
+    database=None if not LONG else settings().database,
     deadline=None,
     suppress_health_check=[
         # The fixture's clients and tables serve every example: each starts by emptying them.
@@ -1662,6 +1853,7 @@ def backends(emulator_endpoint: str, emulator_kind: str) -> Any:
         HealthCheck.large_base_example,
     ],
 )
+@with_examples
 @given(steps=st.lists(operations, min_size=2, max_size=10))
 def test_backends_agree(backends: Backends, steps: list[Operation]) -> None:
     """Every operation of a generated sequence answers the same on the in-memory backend and MiniStack."""
