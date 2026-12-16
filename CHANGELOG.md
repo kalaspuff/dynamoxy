@@ -228,6 +228,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `cargo doc` of the core built with a broken link; CI builds the docs with `-D warnings` (#328).
 - Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
   they were clamped to another number.
+- The public API is type-complete: `pyright --verifytypes dynamoxy` scored 82.4%, with 291
+  attributes and overrides (`Client.timeout`, `ModelSchema.codecs`, `Repository.table`,
+  `DynamoxyError.message` of subclasses, ...) whose types checkers could infer differently, and
+  now scores 100%; CI keeps it there, and checks the typing suite, the examples and the docs'
+  examples with pyright in strict mode and `mypy --strict`.
 - `client.close()` (and the end of `async with client`) swallowed a cancellation that reached it
   while it stopped the event pump, so `asyncio.timeout()` around it raised no `TimeoutError` and
   a cancelled task ran on; a `close()` cancelled while it waited for hooks left the client open

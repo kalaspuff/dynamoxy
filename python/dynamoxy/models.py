@@ -400,7 +400,7 @@ class Document:
         schema = schema_of(type(self))
         return all(self.__dict__.get(name) == other.__dict__.get(name) for name in schema.fields)
 
-    __hash__ = None  # type: ignore[assignment]  # models are mutable
+    __hash__: ClassVar[None] = None  # type: ignore[assignment]  # models are mutable
 
     def to_dict(self) -> dict[str, Any]:
         """The field values by Python name (nested documents become dicts too)."""

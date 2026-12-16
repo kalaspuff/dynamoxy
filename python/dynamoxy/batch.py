@@ -61,7 +61,7 @@ class BatchWriter:
         self._queued: dict[tuple[str, Any], int] = {}
         self._numbers = itertools.count()
         self._repositories: dict[type, Repository[Any]] = {}
-        self.written = 0
+        self.written: int = 0
 
     def __len__(self) -> int:
         return len(self._pending)

@@ -307,8 +307,8 @@ class ItemCheck:
     __slots__ = ("attributes", "test")
 
     def __init__(self, attributes: tuple[str, ...], test: Callable[[dict[str, Any]], bool]) -> None:
-        self.attributes = attributes
-        self.test = test
+        self.attributes: tuple[str, ...] = attributes
+        self.test: Callable[[dict[str, Any]], bool] = test
 
     def __call__(self, item: dict[str, Any]) -> bool:
         return self.test(item)
@@ -346,13 +346,13 @@ class QueryKeys:
         names: Mapping[str, str],
         alternatives: Mapping[str, str],
     ) -> None:
-        self.owner = owner
-        self.target = target
-        self.partition = partition
-        self.sort = sort
-        self.sort_type = sort_type
-        self.names = dict(names)
-        self.alternatives = dict(alternatives)
+        self.owner: str = owner
+        self.target: str = target
+        self.partition: str = partition
+        self.sort: str | None = sort
+        self.sort_type: str | None = sort_type
+        self.names: dict[str, str] = dict(names)
+        self.alternatives: dict[str, str] = dict(alternatives)
 
     def name(self, attribute: str) -> str:
         """The field name of an attribute (the attribute name when no field stores it)."""

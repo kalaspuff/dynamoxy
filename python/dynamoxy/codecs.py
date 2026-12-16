@@ -225,7 +225,7 @@ def _plain(value: Any) -> Any:
 class StrCodec(Codec[str]):
     """``str`` as ``S``."""
 
-    dynamo_type = "S"
+    dynamo_type: ClassVar[str | None] = "S"
 
     @override
     def validate(self, value: Any) -> str:
@@ -247,7 +247,7 @@ class StrCodec(Codec[str]):
 class IntCodec(Codec[int]):
     """``int`` as ``N``."""
 
-    dynamo_type = "N"
+    dynamo_type: ClassVar[str | None] = "N"
 
     @override
     def validate(self, value: Any) -> int:
@@ -271,7 +271,7 @@ class IntCodec(Codec[int]):
 class FloatCodec(Codec[float]):
     """``float`` as ``N`` (NaN and infinity cannot be stored)."""
 
-    dynamo_type = "N"
+    dynamo_type: ClassVar[str | None] = "N"
 
     @override
     def validate(self, value: Any) -> float:
@@ -294,7 +294,7 @@ class FloatCodec(Codec[float]):
 class DecimalCodec(Codec[Decimal]):
     """``Decimal`` as ``N`` (exact; up to 38 significant digits)."""
 
-    dynamo_type = "N"
+    dynamo_type: ClassVar[str | None] = "N"
 
     @override
     def validate(self, value: Any) -> Decimal:
@@ -336,7 +336,7 @@ class DecimalCodec(Codec[Decimal]):
 class BoolCodec(Codec[bool]):
     """``bool`` as ``BOOL``."""
 
-    dynamo_type = "BOOL"
+    dynamo_type: ClassVar[str | None] = "BOOL"
 
     @override
     def validate(self, value: Any) -> bool:
@@ -356,7 +356,7 @@ class BoolCodec(Codec[bool]):
 class BytesCodec(Codec[bytes]):
     """``bytes`` as ``B``."""
 
-    dynamo_type = "B"
+    dynamo_type: ClassVar[str | None] = "B"
 
     @override
     def validate(self, value: Any) -> bytes:
@@ -471,7 +471,7 @@ class DateTimeCodec(Codec[datetime]):
 class DateCodec(Codec[date]):
     """``date`` as ``YYYY-MM-DD`` (``S``)."""
 
-    dynamo_type = "S"
+    dynamo_type: ClassVar[str | None] = "S"
 
     @override
     def validate(self, value: Any) -> date:
@@ -497,7 +497,7 @@ class DateCodec(Codec[date]):
 class TimedeltaCodec(Codec[timedelta]):
     """``timedelta`` as seconds (``N``)."""
 
-    dynamo_type = "N"
+    dynamo_type: ClassVar[str | None] = "N"
 
     @override
     def validate(self, value: Any) -> timedelta:
@@ -525,7 +525,7 @@ class TimedeltaCodec(Codec[timedelta]):
 class UUIDCodec(Codec[uuid.UUID]):
     """``UUID`` as its canonical text (``S``)."""
 
-    dynamo_type = "S"
+    dynamo_type: ClassVar[str | None] = "S"
 
     @override
     def validate(self, value: Any) -> uuid.UUID:
@@ -627,7 +627,7 @@ class LiteralCodec(Codec[Any]):
     """
 
     def __init__(self, values: Sequence[Any]) -> None:
-        self.values = tuple(values)
+        self.values: tuple[Any, ...] = tuple(values)
         stored: list[Any] = []
         for value in self.values:
             plain = _literal_stored(value)
@@ -994,7 +994,7 @@ class OptionalCodec[T](Codec[T | None]):
 class ListCodec[T](Codec[list[T]]):
     """``list[X]`` (or ``tuple[X, ...]`` with ``as_tuple``) as ``L``."""
 
-    dynamo_type = "L"
+    dynamo_type: ClassVar[str | None] = "L"
 
     def __init__(self, inner: Codec[T], *, as_tuple: bool = False) -> None:
         self.inner = inner
@@ -1101,7 +1101,7 @@ class SetCodec[T](Codec[set[T]]):
 class DictCodec[T](Codec[dict[str, T]]):
     """``dict[str, X]`` as ``M``."""
 
-    dynamo_type = "M"
+    dynamo_type: ClassVar[str | None] = "M"
 
     def __init__(self, inner: Codec[T]) -> None:
         self.inner = inner
@@ -1160,7 +1160,7 @@ class JsonCodec(Codec[Any]):
     Useful for deep or schemaless structures (no 32-level nesting limit, floats stay floats).
     """
 
-    dynamo_type = "S"
+    dynamo_type: ClassVar[str | None] = "S"
 
     def __init__(self, *, dumps: Callable[[Any], str] | None = None, loads: Callable[[str], Any] | None = None) -> None:
         self._dumps = dumps or (lambda value: json.dumps(value, separators=(",", ":"), sort_keys=True))
@@ -1202,7 +1202,7 @@ _UNDECLARED = "__dynamoxy_undeclared__"
 class DocumentCodec(Codec[Any]):
     """A nested model (``dynamoxy.Document``, ``dynamoxy.Model`` or a pydantic model) as ``M``."""
 
-    dynamo_type = "M"
+    dynamo_type: ClassVar[str | None] = "M"
 
     def __init__(self, model: type) -> None:
         self.model = model
@@ -1334,7 +1334,7 @@ class UseCodec:
     __slots__ = ("codec",)
 
     def __init__(self, codec: Codec[Any]) -> None:
-        self.codec = codec
+        self.codec: Codec[Any] = codec
 
     def __repr__(self) -> str:
         return f"UseCodec({self.codec!r})"
