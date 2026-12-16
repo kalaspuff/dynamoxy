@@ -118,9 +118,27 @@ impl StoredKey {
         Self { hash: self.hash, partition: self.partition.clone(), sort: Some(KeyValue(sort)) }
     }
 
-    /// The parallel scan segment of this key.
+    /// The parallel scan segment of this key: segments split the hash space into equal ranges,
+    /// so each segment is one contiguous run of keys (DynamoDB does not document how items map to
+    /// segments, only that each item lands in exactly one).
+    #[cfg(test)]
     pub fn segment(&self, total_segments: u32) -> u32 {
-        (self.hash % u64::from(total_segments.max(1))) as u32
+        ((u128::from(self.hash) * u128::from(total_segments.max(1))) >> 64) as u32
+    }
+
+    /// The first hash of parallel scan segment `segment` of `total_segments`, and the first hash
+    /// after it (`None`: the segment runs to the end of the hash space).
+    pub fn segment_hashes(segment: u32, total_segments: u32) -> (u64, Option<u64>) {
+        let total = u128::from(total_segments.max(1));
+        // The smallest hash h with h * total >> 64 >= s: ceil(s * 2^64 / total).
+        let first = |segment: u32| (u128::from(segment) << 64).div_ceil(total);
+        let end = first(segment + 1);
+        (first(segment) as u64, u64::try_from(end).ok())
+    }
+
+    /// The smallest key with hash `hash` (a bound for ranges of hashes).
+    pub fn first_with_hash(hash: u64) -> Self {
+        Self { hash, ..Self::min() }
     }
 }
 
@@ -264,6 +282,8 @@ pub struct Index {
     pub projection: Projection,
     /// Entries: index key, then table key.
     pub entries: BTreeSet<(StoredKey, StoredKey)>,
+    /// Size of the entries (the attributes each holds), kept current by [`Table::write`].
+    pub size_bytes: usize,
     /// State (global indexes).
     pub status: IndexStatus,
     /// Capacity.
@@ -326,12 +346,46 @@ impl Index {
         Ok(())
     }
 
-    /// The attributes of `item` copied into this index.
-    pub fn project(&self, item: &Item, table_key: &KeyInfo) -> Item {
-        self.projected(item, table_key).into_owned()
+    /// The size of the entry of `item` in this index ([`Self::projected`]'s size, without
+    /// copying the attributes).
+    pub fn projected_size(&self, item: &Item, table_key: &KeyInfo) -> usize {
+        match self.projection.projection_type {
+            ProjectionType::All => item_size(item),
+            ProjectionType::KeysOnly | ProjectionType::Include => item
+                .iter()
+                .filter(|(name, _)| self.holds(name, table_key))
+                .map(|(name, value)| name.len() + value_size(value))
+                .sum(),
+        }
     }
 
-    /// [`Self::project`], borrowing the item when the index copies every attribute.
+    /// Adds the entry of `item` at `table_key_value` (an item without the index key attributes
+    /// has none), keeping [`Self::size_bytes`] current.
+    pub fn insert(&mut self, item: &Item, table_key_value: &StoredKey, table_key: &KeyInfo) {
+        if let Some(entry) = self.entry_key(item)
+            && self.entries.insert((entry, table_key_value.clone()))
+        {
+            self.size_bytes += self.projected_size(item, table_key);
+        }
+    }
+
+    /// Removes the entry of `item`, the item stored at `table_key_value`, if the index holds one.
+    pub fn remove(&mut self, item: &Item, table_key_value: &StoredKey, table_key: &KeyInfo) {
+        if let Some(entry) = self.entry_key(item)
+            && self.entries.remove(&(entry, table_key_value.clone()))
+        {
+            self.size_bytes -= self.projected_size(item, table_key);
+        }
+    }
+
+    /// Removes every entry.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.size_bytes = 0;
+    }
+
+    /// The attributes of `item` copied into this index, borrowing the item when the index copies
+    /// every attribute.
     pub fn projected<'a>(&self, item: &'a Item, table_key: &KeyInfo) -> Cow<'a, Item> {
         match self.projection.projection_type {
             ProjectionType::All => Cow::Borrowed(item),
@@ -362,25 +416,14 @@ impl Index {
     }
 
     /// Describes the index.
-    pub fn describe(
-        &self,
-        table_arn: &str,
-        items: &BTreeMap<StoredKey, Item>,
-        table_key: &KeyInfo,
-    ) -> IndexDescription {
-        let size: usize = self
-            .entries
-            .iter()
-            .filter_map(|(_, table_key_value)| items.get(table_key_value))
-            .map(|item| item_size(&self.projected(item, table_key)))
-            .sum();
+    pub fn describe(&self, table_arn: &str) -> IndexDescription {
         IndexDescription {
             index_name: self.name.clone(),
             key_schema: self.key.schema(),
             projection: self.projection.clone(),
             index_status: self.global.then_some(self.status),
             item_count: self.entries.len() as i64,
-            index_size_bytes: size as i64,
+            index_size_bytes: self.size_bytes as i64,
             index_arn: Some(format!("{table_arn}/index/{}", self.name)),
             provisioned_throughput: self.provisioned_throughput,
             backfilling: self.global && self.status == IndexStatus::Creating,
@@ -403,8 +446,11 @@ pub struct Table {
     pub key: KeyInfo,
     /// Key attribute types (table and indexes).
     pub attribute_definitions: Vec<AttributeDefinition>,
-    /// Items by key.
+    /// Items by key. Change them with [`Table::write`] and [`Table::clear_items`], which keep
+    /// the indexes and sizes current.
     pub items: BTreeMap<StoredKey, Item>,
+    /// Size of the items, kept current by [`Table::write`].
+    pub size_bytes: usize,
     /// Secondary indexes (global and local).
     pub indexes: Vec<Index>,
     /// Billing mode.
@@ -611,28 +657,30 @@ impl Table {
         if let Some(pitr) = &mut self.pitr {
             pitr.record(super::now(), key.clone(), item.clone());
         }
-        let old = match item {
-            Some(item) => {
-                for index in &mut self.indexes {
-                    if let Some(entry) = index.entry_key(&item) {
-                        index.entries.insert((entry, key.clone()));
-                    }
-                }
-                self.items.insert(key.clone(), item)
-            }
-            None => self.items.remove(key),
-        };
+        let old = self.items.remove(key);
         if let Some(old) = &old {
-            let new = self.items.get(key);
+            self.size_bytes -= item_size(old);
             for index in &mut self.indexes {
-                if let Some(entry) = index.entry_key(old)
-                    && new.and_then(|new| index.entry_key(new)).as_ref() != Some(&entry)
-                {
-                    index.entries.remove(&(entry, key.clone()));
-                }
+                index.remove(old, key, &self.key);
             }
         }
+        if let Some(item) = item {
+            self.size_bytes += item_size(&item);
+            for index in &mut self.indexes {
+                index.insert(&item, key, &self.key);
+            }
+            self.items.insert(key.clone(), item);
+        }
         old
+    }
+
+    /// Deletes every item (and index entry), without recording the deletes anywhere.
+    pub fn clear_items(&mut self) {
+        self.items.clear();
+        self.size_bytes = 0;
+        for index in &mut self.indexes {
+            index.clear();
+        }
     }
 
     /// Item collection metrics for the partition of `item` (tables with local secondary indexes).
@@ -642,12 +690,7 @@ impl Table {
         }
         let partition = item.get(&self.key.partition.name)?.clone();
         let key = StoredKey::new(partition.clone(), None);
-        let size: usize = self
-            .items
-            .iter()
-            .filter(|(stored, _)| stored.hash == key.hash && stored.partition == key.partition)
-            .map(|(_, item)| item_size(item))
-            .sum();
+        let size: usize = self.items.range(&key..=&key.partition_end()).map(|(_, item)| item_size(item)).sum();
         // Whole gigabytes around the size: [0.0, 1.0] for a small collection, as DynamoDB reports
         // it (measured in eu-north-1 on 2026-10-31, docs/parity).
         let lower = (size as f64 / (1024.0 * 1024.0 * 1024.0)).floor();
@@ -659,7 +702,6 @@ impl Table {
 
     /// Describes the table with `status`.
     pub fn describe(&self, status: TableStatus) -> TableDescription {
-        let size: usize = self.items.values().map(item_size).sum();
         let (global, local): (Vec<&Index>, Vec<&Index>) = self.indexes.iter().partition(|index| index.global);
         TableDescription {
             table_name: self.name.clone(),
@@ -670,18 +712,12 @@ impl Table {
             key_schema: self.key.schema(),
             attribute_definitions: self.attribute_definitions.clone(),
             item_count: self.items.len() as i64,
-            table_size_bytes: size as i64,
+            table_size_bytes: self.size_bytes as i64,
             billing_mode: self.billing_mode,
             provisioned_throughput: self.provisioned_throughput,
             on_demand_throughput: self.on_demand_throughput,
-            global_secondary_indexes: global
-                .into_iter()
-                .map(|index| index.describe(&self.arn, &self.items, &self.key))
-                .collect(),
-            local_secondary_indexes: local
-                .into_iter()
-                .map(|index| index.describe(&self.arn, &self.items, &self.key))
-                .collect(),
+            global_secondary_indexes: global.into_iter().map(|index| index.describe(&self.arn)).collect(),
+            local_secondary_indexes: local.into_iter().map(|index| index.describe(&self.arn)).collect(),
             stream_specification: self.stream_specification,
             latest_stream_arn: self.stream_label.as_ref().map(|label| format!("{}/stream/{label}", self.arn)),
             latest_stream_label: self.stream_label.clone(),

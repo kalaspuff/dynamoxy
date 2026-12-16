@@ -1,6 +1,6 @@
 # 0035: A client bounds its requests in flight and HTTP connections (`max_connections`)
 
-Status: Accepted
+Status: Accepted, amended by [0040](0040-how-long-a-call-takes-with-the-defaults.md)
 
 ## Context
 
