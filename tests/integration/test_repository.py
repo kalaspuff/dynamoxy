@@ -833,6 +833,10 @@ async def test_items_over_the_size_limit_raise_item_too_large_error(client: dyna
                 await batch.put(Blob(blob_id="b7", data=big))  # refused when queued: the caller knows which
             with pytest.raises(dynamoxy.ItemTooLargeError, match="is too large"):
                 await batch.put_item("blobs", {"blob_id": "b8", "part": "0", "data": big})
+        with pytest.raises(dynamoxy.ItemTooLargeError, match=r"^puts\[1\] is too large"):
+            await blobs.table.batch_write(
+                puts=[{"blob_id": "b9", "part": "0"}, {"blob_id": "b10", "part": "0", "data": big}]
+            )
     assert collected.by_operation().keys() <= {"BatchWriteItem"}, "nothing over the limit was sent"
     assert await blobs.get("b4", "0") is None, "batch_put() refused before any request"
     assert await blobs.get("b6", "0") is not None, "the batch writer kept the other writes"
