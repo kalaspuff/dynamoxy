@@ -276,10 +276,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   the update: the instance (or the item returned for a key) takes the update evaluated on the
   item the plan read.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
-- `ensure_tables()`, `create_tables()` and `enable_time_to_live()` raised `ValidationError`
-  ("TimeToLive is already enabled") when another process, such as a replica starting at the same
-  time, enabled the same Time to Live between their read of it and their change: a refused change
-  that leaves the table as asked is a success.
+- `ensure_tables()`, `create_tables()`, `enable_time_to_live()` and `disable_time_to_live()`
+  raised `ValidationError` ("TimeToLive is already enabled") when another process, such as a
+  replica starting at the same time, made the same Time to Live change between their read of it
+  and their change: a refused change that leaves the table as asked is a success. Likewise
+  `ensure_tables()` raised `ValidationError`, `LimitExceededError` or `ResourceInUseError` when
+  another process added the same missing global index meanwhile: it checks the table again,
+  waits for that index, and goes on.
 
 ### Performance
 

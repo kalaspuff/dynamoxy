@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from dynamoxy._utils import seconds
 from dynamoxy.errors import (
+    LimitExceededError,
     ResourceInUseError,
     ResourceNotFoundError,
     ValidationError,
@@ -717,7 +718,20 @@ class Table:
         for index in missing:
             if in_progress:  # DynamoDB adds one index at a time
                 await self.wait_until_active()
-            await self.add_index(index, billing=billing, wait=wait)
+            try:
+                await self.add_index(index, billing=billing, wait=wait)
+            except (ValidationError, LimitExceededError, ResourceInUseError):
+                # Another writer (a replica running ensure_tables() at the same time) may be adding
+                # this index or another one: DynamoDB refuses a second index while one is being
+                # created, and an index that exists. Check the table again as it now is (which
+                # raises when the index differs, and waits for one being created).
+                current = await self.describe()
+                if index.name not in current.indexes and current.active:
+                    raise
+                await self.sync_with(definition, wait=wait)
+                if wait:  # as if this call had added the index
+                    await self.wait_until_active()
+                return True
             in_progress = not wait
             changed = True
         return changed
@@ -880,7 +894,7 @@ class Table:
         return await self._update_time_to_live(True, attribute)
 
     async def disable_time_to_live(self) -> TimeToLive:
-        """Disables Time to Live (a no-op when disabled).
+        """Disables Time to Live (a no-op when disabled, also by another writer at the same time).
 
         Raises:
             ValidationError: TTL was changed less than an hour ago (DynamoDB allows one change of a
