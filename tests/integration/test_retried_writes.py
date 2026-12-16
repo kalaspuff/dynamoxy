@@ -451,3 +451,34 @@ async def test_a_save_or_delete_after_a_cut_update_of_a_unique_value_keeps_the_g
     assert await users.get("u1", consistent=True) is None
     await users.create(User(user_id="u3", email="b@example.com", name="C"))
     await users.create(User(user_id="u4", email="c@example.com", name="D"))
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_write_with_a_token_of_an_instance_settles_its_own_cut_write(client: dynamoxy.Client) -> None:
+    players = client.model(Player)
+    calls: list[str] = []
+    client.hook("before_update", Player)(lambda player, context: calls.append("before_update"))
+    client.hook("before_delete", Player)(lambda player, context: calls.append("before_delete"))
+    events = settled_events(client)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+    await cut(client, "UpdateItem", player.update(Player.score.add(3)))
+    # The same update with a token: the cut one was applied, and is not applied again.
+    await player.update(Player.score.add(3), token=t("same"))
+    assert ((await players.get_or_raise("p1", consistent=True)).score, player.score) == (3, 3)
+    await cut(client, "UpdateItem", player.update(Player.score.add(1)))
+    calls.clear()
+    # Another update with a token: made on the item the cut one left, its hooks run once.
+    await player.update(Player.history.append(["x"]), token=t("other"))
+    stored = await players.get_or_raise("p1", consistent=True)
+    assert (stored.score, stored.history, player.score, player.version) == (4, ["x"], 4, stored.version)
+    assert calls == ["before_update"]
+    await cut(client, "UpdateItem", player.update(Player.score.add(1)))
+    calls.clear()
+    assert await player.delete(token=t("delete")) is None
+    assert await players.get("p1", consistent=True) is None
+    assert calls == ["before_delete"]
+    # A delete with a token after a cut delete returns as deleted.
+    player = await players.create(Player(player_id="p2", name="Bo"))
+    await cut(client, "DeleteItem", player.delete())
+    assert await player.delete(token=t("del-2")) is None
+    assert len(events) == 4

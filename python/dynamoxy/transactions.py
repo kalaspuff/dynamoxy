@@ -127,6 +127,9 @@ class Transaction:
         self._steps: list[_Step] = []
         self._committed = False
         self._repositories: dict[type[Any], Repository[Any]] = {}
+        # A write of one instance with a token that settles its earlier write: the call ran the
+        # before_* hooks already (ADR 0046), so its updates and deletes do not run them again.
+        self._hooked = False
 
     def __len__(self) -> int:
         return len(self._steps)
@@ -247,7 +250,14 @@ class Transaction:
         return self._add(
             f"update {resolved.__name__}",
             lambda: repository._plan_update(
-                target, actions, condition, upsert, version_seed=seed, write_seed=write_seed, repeat_guard=guard
+                target,
+                actions,
+                condition,
+                upsert,
+                version_seed=seed,
+                write_seed=write_seed,
+                repeat_guard=guard,
+                hooked=self._hooked,
             ),
         )
 
@@ -265,7 +275,9 @@ class Transaction:
         """
         resolved = model or _model_of(target, ())
         repository = self._repository(resolved, target)
-        return self._add(f"delete {resolved.__name__}", lambda: repository._plan_delete(target, condition))
+        return self._add(
+            f"delete {resolved.__name__}", lambda: repository._plan_delete(target, condition, hooked=self._hooked)
+        )
 
     def check[M](self, model: type[M], key: Mapping[str, Any] | Any, condition: Condition[M]) -> Self:
         """Requires ``condition`` to hold for an item without writing it (``ConditionCheck``).

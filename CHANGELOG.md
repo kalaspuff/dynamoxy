@@ -269,6 +269,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   write that found the earlier one applied and again for the write made on top of it. A hook
   that counts or appends stored the change twice. They now run once per call, as the `after_*`
   hooks already did ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)).
+- `update(token=...)` and `delete(token=...)` of an instance whose own earlier write was cut
+  after it was sent and applied raised `VersionConflictError` for that write. They now settle it
+  as the same calls without a token do: the same update returns without applying its actions
+  twice, another update or the delete is made on the item the earlier write left, with the
+  token, and a delete after a cut delete returns as deleted.
 
 - A cursor of another query of the same partition (a members listing's cursor given to the
   projects listing of one tenant, or to a query of another sort key range) was sent, and

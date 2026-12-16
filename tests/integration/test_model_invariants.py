@@ -384,9 +384,9 @@ class Step:
                 case "save":
                     return scoped(instance.save())
                 case "update":
-                    return scoped(instance.update(*actions_built, upsert=self.upsert))
+                    return scoped(instance.update(*actions_built, upsert=self.upsert, token=self.token))
                 case "delete":
-                    return scoped(instance.delete(condition=condition))
+                    return scoped(instance.delete(condition=condition, token=self.token))
         match self.kind:
             case "create":
                 return repository.create(instance)
@@ -397,7 +397,7 @@ class Step:
             case "update":
                 return repository.update(target, *actions_built, upsert=self.upsert, token=self.token)
             case "delete":
-                return repository.delete(target, condition=condition)
+                return repository.delete(target, condition=condition, token=self.token)
         raise AssertionError(self.kind)
 
     def add_to(self, transaction: dynamoxy.Transaction, machine: MemberMachine) -> None:
@@ -578,9 +578,12 @@ class MemberMachine(InvariantMachine):
     def save(self, held: Held, style: str) -> None:
         self.attempt(Operation([self.instance_step("save", held, style=style)]))
 
-    @rule(held=held, chosen=action_lists, style=st.sampled_from(("repository", "instance")))
-    def update(self, held: Held, chosen: list[Action], style: str) -> None:
-        self.attempt(Operation([self.instance_step("update", held, chosen=tuple(chosen), style=style)]))
+    @rule(held=held, chosen=action_lists, style=st.sampled_from(("repository", "instance")), token=st.booleans())
+    def update(self, held: Held, chosen: list[Action], style: str, token: bool) -> None:
+        """An update of an instance, maybe with a new idempotency token (it settles the same, ADR 0046)."""
+        new_token = self.label("token") if token else None
+        step = self.instance_step("update", held, chosen=tuple(chosen), style=style, token=new_token)
+        self.attempt(Operation([step]))
 
     @rule(member_id=st.sampled_from(IDS), chosen=action_lists)
     def update_by_key(self, member_id: str, chosen: list[Action]) -> None:
@@ -590,9 +593,11 @@ class MemberMachine(InvariantMachine):
     def upsert_by_key(self, member_id: str, chosen: list[Action]) -> None:
         self.attempt(Operation([Step("update", member_id, chosen=tuple(chosen), upsert=True)]))
 
-    @rule(held=held, style=st.sampled_from(("repository", "instance")))
-    def delete(self, held: Held, style: str) -> None:
-        self.attempt(Operation([self.instance_step("delete", held, style=style)]))
+    @rule(held=held, style=st.sampled_from(("repository", "instance")), token=st.booleans())
+    def delete(self, held: Held, style: str, token: bool) -> None:
+        """A delete of an instance, maybe with a new idempotency token (it settles the same, ADR 0046)."""
+        new_token = self.label("token") if token else None
+        self.attempt(Operation([self.instance_step("delete", held, style=style, token=new_token)]))
 
     @rule(member_id=st.sampled_from(IDS), name=st.none() | st.sampled_from(NAMES))
     def delete_by_key(self, member_id: str, name: str | None) -> None:

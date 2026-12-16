@@ -1746,6 +1746,8 @@ class Repository[M]:
         pending: list[_WritePlan],
         earlier: _WritePlan,
         item: dict[str, Any],
+        *,
+        token: str | None = None,
     ) -> M:
         """Ends ``earlier`` (an update applied, its answer lost) as if its answer had come.
 
@@ -1765,6 +1767,8 @@ class Repository[M]:
             return instance
         try:
             # Its before_update hooks ran for the update that found the earlier one: one call, one run.
+            if token is not None:
+                return await self._update_with_token(instance, actions, condition, upsert, token, hooked=True)
             return await self._update(instance, actions, condition, upsert, hooked=True)
         except BaseException:
             self._restore_unsettled(instance, state, pending, kept, stored, repository)
@@ -2452,7 +2456,19 @@ class Repository[M]:
                 minutes, and no item holds the id it derives (see ADR 0046).
         """
         if token is not None:
-            return await self._update_with_token(target, actions, condition, upsert, token)
+            own = target if isinstance(target, self.model_class) else None
+            state = self.schema.state(own) if own is not None else None
+            pending = list(state.pending or ()) if state is not None else []
+            try:
+                return await self._update_with_token(target, actions, condition, upsert, token)
+            except ConditionalCheckFailedError as error:
+                # The instance's own earlier write, cut after it was sent, was applied (ADR 0046).
+                earlier = self._own_pending(pending, error.item)
+                if earlier is None or own is None or state is None or error.item is None:
+                    raise
+                return await self._settle_update(
+                    own, actions, condition, upsert, state, pending, earlier, error.item, token=token
+                )
         return await self._update(target, actions, condition, upsert)
 
     async def _update(
@@ -2531,7 +2547,7 @@ class Repository[M]:
             return target
         return self._load_written(attributes, "update")
 
-    async def _with_token(self, token: str, add: Callable[[Any], object]) -> None:
+    async def _with_token(self, token: str, add: Callable[[Any], object], *, hooked: bool = False) -> None:
         """Commits one write as a transaction with the idempotency ``token`` (ADR 0046).
 
         A cancellation that DynamoDB explains by the write's own condition raises that specific
@@ -2541,6 +2557,7 @@ class Repository[M]:
 
         transaction = Transaction(self.client, token=check_token(token))
         transaction._repositories[self.model_class] = self
+        transaction._hooked = hooked
         add(transaction)
         try:
             await transaction.commit()
@@ -2556,11 +2573,15 @@ class Repository[M]:
         condition: Condition | None,
         upsert: bool,
         token: str,
+        *,
+        hooked: bool = False,
     ) -> M:
         """:meth:`update` with an idempotency ``token``: a transaction of one update (ADR 0046)."""
         model = self.model_class
         await self._with_token(
-            token, lambda tx: tx.update(target, *actions, condition=condition, upsert=upsert, model=model)
+            token,
+            lambda tx: tx.update(target, *actions, condition=condition, upsert=upsert, model=model),
+            hooked=hooked,
         )
         if isinstance(target, model):
             return target
@@ -2688,9 +2709,36 @@ class Repository[M]:
             ValueError: ``token`` is empty or longer than 36 characters.
         """
         if token is not None:
-            await self._with_token(token, lambda tx: tx.delete(target, condition=condition, model=self.model_class))
+            state = self.schema.state(target) if isinstance(target, self.model_class) else None
+            pending = list(state.pending or ()) if state is not None else []
+            try:
+                await self._delete_with_token(target, condition, token)
+            except ConditionalCheckFailedError as error:
+                # The instance's own earlier put or update, cut after it was sent, was applied
+                # (ADR 0046): the delete is made again on the item it left, with the token.
+                own = self._own_pending(pending, error.item)
+                if own is not None and state is not None and error.item is not None:
+                    await self._settle_by_delete(
+                        typing.cast("M", target), condition, state, pending, error.item, token=token
+                    )
+                    return None
+                earlier = next((w for w in reversed(pending) if w.mode == "delete"), None)
+                if error.item is not None or earlier is None or state is None:
+                    raise
+                # The instance's earlier delete, cut after it was sent, was applied (ADR 0044).
+                state.pending = None
+                self._emit_settled("delete")
+                await earlier.finalize(None)
             return None
         return await self._delete(target, condition)
+
+    async def _delete_with_token(
+        self, target: Any, condition: Condition | None, token: str, *, hooked: bool = False
+    ) -> None:
+        """:meth:`delete` with an idempotency ``token``: a transaction of one delete (ADR 0046)."""
+        await self._with_token(
+            token, lambda tx: tx.delete(target, condition=condition, model=self.model_class), hooked=hooked
+        )
 
     async def _delete(self, target: Any, condition: Condition | None, *, hooked: bool = False) -> M | None:
         """:meth:`delete` without a token; ``hooked``: its ``before_delete`` hooks ran already in this call."""
@@ -2742,6 +2790,8 @@ class Repository[M]:
         state: ModelState,
         pending: list[_WritePlan],
         item: dict[str, Any],
+        *,
+        token: str | None = None,
     ) -> M | None:
         """A ``delete()`` that finds an earlier put or update of the instance applied (ADR 0046).
 
@@ -2755,6 +2805,9 @@ class Repository[M]:
         stored, repository = state.stored, state.repository
         self._assign_written(target, item, "delete")
         try:
+            if token is not None:
+                await self._delete_with_token(target, condition, token, hooked=True)
+                return None
             return await self._delete(target, condition, hooked=True)
         except BaseException:
             self._restore_unsettled(target, state, pending, kept, stored, repository)

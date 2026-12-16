@@ -93,6 +93,14 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   both pending. A
   write after a cut `delete()` is not settled: the item is gone, and the write fails or succeeds
   as it would had the delete answered.
+* An `update(token=)` or `delete(token=)` of an instance settles its pending writes as the
+  write without a token does: when its transaction is canceled on the item a pending write left,
+  the instance becomes what that write's answer would have made it, and the same update returns,
+  another one or the delete is made again on that item with the same token; a delete that finds
+  the item gone after a cut delete returns as deleted. (The first version raised
+  `VersionConflictError` for the instance's own write.) A token of a transaction DynamoDB
+  canceled is used again here; should DynamoDB keep such tokens, which is not documented, the
+  repeat raises `IdempotentParameterMismatchError`, as any retry after a canceled attempt would.
 * The call that settles a pending write and writes again on top of it runs its `before_*`
   hooks once, before the write that found the earlier one, as it runs its `after_*` hooks once
   (one call, one run of each hook; the first version ran the `before_*` hooks again for the
