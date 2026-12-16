@@ -1779,12 +1779,18 @@ async fn partiql_selects_of_an_index_refuse_attributes_it_does_not_hold() {
 #[tokio::test(start_paused = true)]
 async fn faults_inject_errors_unprocessed_batches_and_latency() {
     let backend = backend_with_table().await;
-    backend.inject_fault(Fault {
-        operation: Some("PutItem".into()),
-        table: None,
-        kind: FaultKind::Error { code: "ProvisionedThroughputExceededException".into(), message: "slow down".into() },
-        times: 1,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("PutItem".into()),
+            table: None,
+            kind: FaultKind::Error {
+                code: "ProvisionedThroughputExceededException".into(),
+                message: "slow down".into(),
+            },
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let error = backend
         .put_item(PutItemInput {
             table_name: "items".into(),
@@ -1796,12 +1802,15 @@ async fn faults_inject_errors_unprocessed_batches_and_latency() {
     assert!(error.is_retryable());
     put(&backend, item([("pk", s("a")), ("sk", n(1))])).await;
 
-    backend.inject_fault(Fault {
-        operation: Some("BatchWriteItem".into()),
-        table: None,
-        kind: FaultKind::Unprocessed,
-        times: 1,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("BatchWriteItem".into()),
+            table: None,
+            kind: FaultKind::Unprocessed,
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let input = BatchWriteItemInput {
         request_items: BTreeMap::from([(
             "items".into(),
@@ -1812,22 +1821,80 @@ async fn faults_inject_errors_unprocessed_batches_and_latency() {
     let output = backend.batch_write_item(input).await.unwrap();
     assert_eq!(output.unprocessed_items["items"].len(), 1);
 
-    backend.inject_fault(Fault {
-        operation: None,
-        table: Some("items".into()),
-        kind: FaultKind::Latency(Duration::from_secs(3)),
-        times: 1,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: None,
+            table: Some("items".into()),
+            kind: FaultKind::Latency(Duration::from_secs(3)),
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let started = tokio::time::Instant::now();
     backend.describe_table("items").await.unwrap();
     assert!(started.elapsed() >= Duration::from_secs(3));
 }
 
 #[tokio::test]
+async fn fault_handles_count_calls_and_faults_are_checked() {
+    let backend = backend_with_table().await;
+    let get =
+        || GetItemInput { table_name: "items".into(), key: item([("pk", s("a")), ("sk", n(1))]), ..Default::default() };
+    let throttling =
+        FaultKind::Error { code: "ProvisionedThroughputExceededException".into(), message: "slow down".into() };
+    // A misspelt operation and a count of 0 are refused, and nothing is stored.
+    let misspelt = Fault { operation: Some("GetItems".into()), ..Fault::new(throttling.clone()) };
+    let error = backend.inject_fault(misspelt).unwrap_err();
+    assert!(error.to_string().contains("unknown operation \"GetItems\""), "{error}");
+    let never = Fault { times: Some(0), ..Fault::new(throttling.clone()) };
+    assert!(backend.inject_fault(never).unwrap_err().to_string().contains("at least 1"));
+    assert!(backend.pending_faults().is_empty());
+
+    // `after` lets matching calls through, then `times` calls fail; other operations are not counted.
+    let fault = Fault { operation: Some("GetItem".into()), times: Some(2), after: 1, ..Fault::new(throttling.clone()) };
+    let handle = backend.inject_fault(fault).unwrap();
+    assert_eq!((handle.triggered(), handle.remaining(), handle.pending()), (0, Some(2), true));
+    put(&backend, item([("pk", s("a")), ("sk", n(1))])).await;
+    assert!(backend.get_item(get()).await.is_ok());
+    assert_eq!((handle.passed(), handle.triggered()), (1, 0));
+    assert!(backend.get_item(get()).await.is_err());
+    assert!(backend.get_item(get()).await.is_err());
+    assert!(backend.get_item(get()).await.is_ok());
+    assert_eq!((handle.triggered(), handle.remaining(), handle.pending()), (2, Some(0), false));
+    assert!(backend.pending_faults().is_empty());
+
+    // `times: None` affects every matching call until it is cancelled.
+    let handle = backend.inject_fault(Fault { times: None, ..Fault::new(throttling.clone()) }).unwrap();
+    for _ in 0..5 {
+        assert!(backend.get_item(get()).await.is_err());
+    }
+    assert_eq!((handle.triggered(), handle.remaining()), (5, None));
+    assert_eq!(backend.pending_faults().len(), 1);
+    assert!(backend.cancel_fault(&handle));
+    assert!(!backend.cancel_fault(&handle), "cancelled already");
+    assert_eq!((handle.pending(), handle.remaining()), (false, Some(0)));
+    assert!(backend.get_item(get()).await.is_ok());
+
+    // Clearing them leaves their handles not pending.
+    let first = backend.inject_fault(Fault::new(throttling.clone())).unwrap();
+    let second =
+        backend.inject_fault(Fault { table: Some("items".into()), ..Fault::new(FaultKind::Unprocessed) }).unwrap();
+    let pending = backend.pending_faults();
+    assert_eq!(
+        pending.iter().map(|handle| handle.fault().clone()).collect::<Vec<_>>(),
+        [first.fault().clone(), second.fault().clone()]
+    );
+    backend.clear_faults();
+    assert!(!first.pending() && !second.pending());
+    assert!(backend.get_item(get()).await.is_ok());
+}
+
+#[tokio::test]
 async fn faults_for_a_table_apply_to_calls_that_use_it_among_others() {
     let backend = backend_with_table().await;
     backend.create_table(table_input("other")).await.unwrap();
-    let fault = |kind: FaultKind| Fault { operation: None, table: Some("other".into()), kind, times: 1 };
+    let fault =
+        |kind: FaultKind| Fault { operation: None, table: Some("other".into()), kind, times: Some(1), after: 0 };
     let writes = || BatchWriteItemInput {
         request_items: BTreeMap::from([
             ("items".into(), vec![WriteRequest::Put(item([("pk", s("a")), ("sk", n(1))]))]),
@@ -1836,7 +1903,7 @@ async fn faults_for_a_table_apply_to_calls_that_use_it_among_others() {
         ..Default::default()
     };
     // Only the requests of the fault's table come back unprocessed; the others are written.
-    backend.inject_fault(fault(FaultKind::Unprocessed));
+    backend.inject_fault(fault(FaultKind::Unprocessed)).unwrap();
     let output = backend.batch_write_item(writes()).await.unwrap();
     assert_eq!(output.unprocessed_items.keys().collect::<Vec<_>>(), ["other"]);
     let scan = |table: &str| ScanInput { table_name: table.into(), ..Default::default() };
@@ -1844,7 +1911,7 @@ async fn faults_for_a_table_apply_to_calls_that_use_it_among_others() {
         (backend.scan(scan("items")).await.unwrap().count, backend.scan(scan("other")).await.unwrap().count),
         (1, 0)
     );
-    backend.inject_fault(fault(FaultKind::Unprocessed));
+    backend.inject_fault(fault(FaultKind::Unprocessed)).unwrap();
     let reads = BatchGetItemInput {
         request_items: BTreeMap::from([
             (
@@ -1864,9 +1931,9 @@ async fn faults_for_a_table_apply_to_calls_that_use_it_among_others() {
 
     // Errors fire for the second table of a batch, a transaction and a PartiQL statement.
     let throttle = || fault(FaultKind::Error { code: "ThrottlingException".into(), message: "slow down".into() });
-    backend.inject_fault(throttle());
+    backend.inject_fault(throttle()).unwrap();
     assert_eq!(code(&backend.batch_write_item(writes()).await.unwrap_err()), "ThrottlingException");
-    backend.inject_fault(throttle());
+    backend.inject_fault(throttle()).unwrap();
     let transaction = TransactWriteItemsInput {
         transact_items: ["items", "other"]
             .into_iter()
@@ -1878,10 +1945,10 @@ async fn faults_for_a_table_apply_to_calls_that_use_it_among_others() {
         ..Default::default()
     };
     assert_eq!(code(&backend.transact_write_items(transaction).await.unwrap_err()), "ThrottlingException");
-    backend.inject_fault(throttle());
+    backend.inject_fault(throttle()).unwrap();
     let select = ExecuteStatementInput { statement: "SELECT * FROM other".into(), ..Default::default() };
     assert_eq!(code(&backend.execute_statement(select.clone()).await.unwrap_err()), "ThrottlingException");
-    backend.inject_fault(throttle());
+    backend.inject_fault(throttle()).unwrap();
     let unrelated = ExecuteStatementInput { statement: "SELECT * FROM items".into(), ..Default::default() };
     backend.execute_statement(unrelated).await.unwrap();
     assert_eq!(code(&backend.execute_statement(select).await.unwrap_err()), "ThrottlingException", "still pending");
@@ -3311,7 +3378,9 @@ async fn clear_empties_the_tables_and_keeps_their_definitions() {
         .await
         .unwrap();
     backend.create_backup("items", "before").await.unwrap();
-    backend.inject_fault(Fault { operation: None, table: None, kind: FaultKind::Unprocessed, times: 5 });
+    backend
+        .inject_fault(Fault { operation: None, table: None, kind: FaultKind::Unprocessed, times: Some(5), after: 0 })
+        .unwrap();
     backend.clear();
     let description = backend.describe_table("items").await.unwrap();
     assert_eq!(description.table_status, TableStatus::Active);

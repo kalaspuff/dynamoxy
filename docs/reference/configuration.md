@@ -18,7 +18,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `connect_timeout` | `3.1` | Time limit to establish a connection |
 | `max_connections` | `128` | Requests the client has in flight at once, and so its HTTP connections; an attempt waits for a slot before its `timeout` starts, for at most `timeout` (then a retryable `TransportError` that sent nothing) and never past `total_timeout`; one of 100 ms or longer emits `request.queued`. `None`: no limit ([ADR 0035](../adr/0035-bounded-connections.md)) |
 | `connection_idle_timeout` | `30.0` | Seconds an idle HTTP connection stays open for the next request before it is closed |
-| `retry` | `RetryPolicy()` | How throttling, server errors, transaction conflicts and timeouts are retried |
+| `retry` | `RetryPolicy()` | How throttling, server errors, transaction and replicated write conflicts, concurrent-operation limits, clock skew and timeouts are retried, and the client's retry budget |
 | `table_prefix` | `""` | Prefix added to every logical table name (`"prod-"`) |
 | `table_names` | `None` | Explicit physical names for logical table names (overrides the prefix) |
 | `consumed_capacity` | `"TOTAL"` | Capacity reporting requested from DynamoDB: `"TOTAL"`, `"INDEXES"` or `"NONE"` |
@@ -29,7 +29,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `logging` | `None` | `LoggingConfig`; default: every event to the `dynamoxy.*` loggers at its default level |
 | `event_buffer` | `10000` | Core events buffered for hooks before new ones are dropped (`events.dropped`) |
 | `store` | `None` | A `MemoryStore`: use the in-memory DynamoDB instead of AWS (see `dynamoxy.testing`) |
-| `cursor_secret` | `None` | Seal `page.cursor` (encrypted with AES-256-GCM-SIV, bound to the query's table, index and partition; `after()` refuses other cursors): a random secret of at least 32 bytes, or a list whose first item seals and all open ([ADR 0031](../adr/0031-sealed-cursors.md)) |
+| `cursor_secret` | `None` | Seal `page.cursor` (encrypted with AES-256-GCM-SIV, bound to the operation and the query's table, index and partition; `after()` refuses other cursors): a random secret of at least 32 bytes, or a list whose first item seals and all open ([ADR 0031](../adr/0031-sealed-cursors.md)) |
 
 ## `RetryPolicy(...)`
 
@@ -286,13 +286,19 @@ and TTL settings and never deletes anything.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `target` | required | An in-memory client or `MemoryStore` |
-| `operation` | `None` | DynamoDB operation (`"PutItem"`); every operation when omitted |
-| `table` | `None` | Physical table name; every table when omitted. A call matches when it uses the table, also among others (a batch or transaction of several tables, a PartiQL statement on it) |
+| `operation` | `None` | DynamoDB operation (`"PutItem"`, one `dynamoxy operations` lists); every operation when omitted |
+| `table` | `None` | Physical table name, or a model class (its table's name in `target`); every table when omitted. It need not exist yet. A call matches when it uses the table, also among others (a batch or transaction of several tables, a PartiQL statement on it) |
 | `error` | `None` | `"throttling"`, `"request_limit"`, `"internal"`, `"unavailable"`, `"conflict"`, `"replicated_write_conflict"`, `"access_denied"` or any DynamoDB error code (with `message`, a clock skew error is `error="InvalidSignatureException", message="Signature expired: ..."`) |
 | `message` | `None` | Error message |
 | `unprocessed` | `False` | Batch operations return requests unprocessed: those of `table` when it is given (the others are processed), else every request |
 | `latency` | `None` | Seconds to wait before the call runs |
 | `lose_response` | `False` | The call runs, then its response is lost (a `TransportError`, which the client retries), as when a connection drops after a write was applied |
 | `refuse_connection` | `False` | The call fails before its request is sent, as when the connection is refused (a `TransportError` that sent nothing: the client retries every write, and nothing is applied) |
-| `times` | `1` | Number of calls affected |
+| `times` | `1` | Number of calls affected, at least 1; `None`: every matching call until the fault is cancelled or cleared |
+| `after` | `0` | Matching calls to let through before the fault affects one |
 | `throttling_reasons` | `None` | With `error`: the `ThrottlingReasons` of the throttling error (`["TableWriteKeyRangeThroughputExceeded"]`), which `ThrottlingError.reasons`, `request.throttled` events and spans carry; each names the ARN of `table` when it is given |
+
+It returns the `testing.Fault`: `triggered` (calls affected), `remaining`, `pending` and
+`fault.cancel()`. Mistakes (a misspelt operation or error shortcut, `times` below 1, a table name
+DynamoDB refuses or one without the client's `table_prefix`) raise `ValueError` before anything is
+stored.

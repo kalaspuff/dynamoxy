@@ -170,7 +170,8 @@ take prefixes and bounds, which constraints and validators are not made for. Pyd
 run the field's pydantic validators on key values (see the [pydantic guide](pydantic.md)).
 
 A stored key, a dict of the key attributes with their stored values (`User.key("u1")`,
-`{"user_id": "u1"}`), is used as it is. `get()`, `get_or_raise()` and `exists()` take one in
+`{"user_id": "u1"}`), is used as it is (a key built by a template must still have the
+template's form, [ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)). `get()`, `get_or_raise()` and `exists()` take one in
 place of the key values, `query()` takes the partition (and sort) key of the table or an index as
 stored with `key=`, and `batch_get()`, `update()`, `delete()`, `batch_delete()` and the
 `update()`, `delete()` and `check()` of transactions take one too, so they reach an item whose
@@ -356,7 +357,7 @@ after the model's own and suit cross-cutting concerns such as auditing.
 ## Names to avoid
 
 Field names cannot shadow the model API: `key`, `primary_key`, `is_loaded`, `to_item`,
-`from_item`, `create`, `get`, `query`, `scan` and the instance methods `save`, `delete`,
+`from_item`, `create`, `get`, `get_or_raise`, `exists`, `batch_get`, `query`, `scan` and the instance methods `save`, `delete`,
 `update`, `add`, `increment`, `decrement`, `refresh`, in native and
 [pydantic](pydantic.md#existing-models) models alike. Native models also reserve `validate`, `copy` and `to_dict`; in pydantic models,
 pydantic's own names (`copy`, `validate`, ...) follow pydantic's rules. Use another Python name

@@ -56,7 +56,8 @@ fn throttle(operation: &str, times: u32) -> Fault {
         operation: Some(operation.into()),
         table: None,
         kind: FaultKind::Error { code: "ProvisionedThroughputExceededException".into(), message: "slow down".into() },
-        times,
+        times: Some(times),
+        after: 0,
     }
 }
 
@@ -66,12 +67,18 @@ fn put(key: &str) -> PutItemInput {
 
 /// The next call of `operation` runs, and its response is lost.
 fn lose(operation: &str) -> Fault {
-    Fault { operation: Some(operation.into()), table: None, kind: FaultKind::LoseResponse, times: 1 }
+    Fault { operation: Some(operation.into()), table: None, kind: FaultKind::LoseResponse, times: Some(1), after: 0 }
 }
 
 /// The next `times` calls of `operation` fail before sending anything (a refused connection).
 fn refuse(operation: &str, times: u32) -> Fault {
-    Fault { operation: Some(operation.into()), table: None, kind: FaultKind::RefuseConnection, times }
+    Fault {
+        operation: Some(operation.into()),
+        table: None,
+        kind: FaultKind::RefuseConnection,
+        times: Some(times),
+        after: 0,
+    }
 }
 
 async fn stored(client: &Client, key: &str) -> Option<Item> {
@@ -109,7 +116,7 @@ fn kinds(client: &Client) -> Vec<EventKind> {
 async fn throttled_requests_are_retried_with_events_and_metrics() {
     let client = client_with_table(config()).await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 2));
+    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 2)).unwrap();
     let call = client.put_item(put("a")).await;
     assert!(call.result.is_ok());
     assert_eq!((call.stats.attempts, call.stats.throttles), (3, 2));
@@ -127,7 +134,7 @@ async fn throttled_requests_are_retried_with_events_and_metrics() {
 async fn retries_stop_at_max_attempts() {
     let client = client_with_table(config()).await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 10));
+    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 10)).unwrap();
     let call = client.put_item(put("a")).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Throttling));
     assert_eq!(call.stats.attempts, 3);
@@ -148,12 +155,15 @@ async fn non_retryable_errors_fail_at_once() {
 async fn attempts_time_out_and_timeouts_are_retried() {
     let client = client_with_table(config()).await;
     let backend = client.memory_backend().unwrap();
-    backend.inject_fault(Fault {
-        operation: Some("PutItem".into()),
-        table: None,
-        kind: FaultKind::Latency(Duration::from_secs(5)),
-        times: 1,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("PutItem".into()),
+            table: None,
+            kind: FaultKind::Latency(Duration::from_secs(5)),
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let call = client.put_item(put("a")).await;
     assert!(call.result.is_ok(), "the second attempt succeeds");
     assert_eq!(call.stats.attempts, 2);
@@ -161,12 +171,17 @@ async fn attempts_time_out_and_timeouts_are_retried() {
     let strict =
         client_with_table(ClientConfig { retry: RetryConfig { retry_timeouts: false, ..config().retry }, ..config() })
             .await;
-    strict.memory_backend().unwrap().inject_fault(Fault {
-        operation: Some("PutItem".into()),
-        table: None,
-        kind: FaultKind::Latency(Duration::from_secs(5)),
-        times: 1,
-    });
+    strict
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("PutItem".into()),
+            table: None,
+            kind: FaultKind::Latency(Duration::from_secs(5)),
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let call = strict.put_item(put("a")).await;
     assert!(matches!(call.result, Err(Error::OutcomeUnknown { .. })), "{:?}", call.result);
     assert_eq!(call.stats.attempts, 1);
@@ -183,20 +198,20 @@ async fn without_retries_of_timeouts_writes_that_may_have_been_applied_are_unkno
 
     // An increment, a SET and a put whose responses were lost: each was applied, and none is
     // sent again or reported as retryable.
-    backend.inject_fault(lose("UpdateItem"));
+    backend.inject_fault(lose("UpdateItem")).unwrap();
     let call = client.update_item(update("a", "ADD n :v", AttributeValue::n(1))).await;
     assert!(matches!(call.result, Err(Error::OutcomeUnknown { .. })), "{:?}", call.result);
     assert!(!call.result.as_ref().unwrap_err().is_retryable());
     assert_eq!(call.stats.attempts, 1);
     assert_eq!(stored(&client, "a").await.unwrap().get("n"), Some(&AttributeValue::n(1)));
 
-    backend.inject_fault(lose("UpdateItem"));
+    backend.inject_fault(lose("UpdateItem")).unwrap();
     let call = client.update_item(update("a", "SET s = :v", AttributeValue::s("x"))).await;
     assert!(matches!(call.result, Err(Error::OutcomeUnknown { .. })), "{:?}", call.result);
     assert_eq!(call.stats.attempts, 1);
     assert_eq!(stored(&client, "a").await.unwrap().get("s"), Some(&AttributeValue::s("x")));
 
-    backend.inject_fault(lose("PutItem"));
+    backend.inject_fault(lose("PutItem")).unwrap();
     let call = client.put_item(put("b")).await;
     assert!(matches!(call.result, Err(Error::OutcomeUnknown { .. })), "{:?}", call.result);
     assert_eq!(call.stats.attempts, 1);
@@ -204,7 +219,7 @@ async fn without_retries_of_timeouts_writes_that_may_have_been_applied_are_unkno
     assert_eq!(kinds(&client), [EventKind::RequestOutcomeUnknown; 3]);
 
     // Reads keep their retryable transport error.
-    backend.inject_fault(lose("GetItem"));
+    backend.inject_fault(lose("GetItem")).unwrap();
     let input =
         GetItemInput { table_name: "items".into(), key: item([("pk", AttributeValue::s("a"))]), ..Default::default() };
     let call = client.get_item(input).await;
@@ -224,7 +239,7 @@ async fn a_failed_condition_after_an_attempt_that_may_have_been_applied_is_an_un
     };
     // The first attempt creates the item and its response is lost; the second one finds the item
     // the first one created.
-    backend.inject_fault(lose("PutItem"));
+    backend.inject_fault(lose("PutItem")).unwrap();
     kinds(&client);
     let call = client.put_item(create("a")).await;
     assert_eq!(unknown_item(&call), Some(item([("pk", AttributeValue::s("a"))])));
@@ -235,18 +250,21 @@ async fn a_failed_condition_after_an_attempt_that_may_have_been_applied_is_an_un
     // Without a lost response, and after throttling (which applies nothing), the failure stands.
     let call = client.put_item(create("a")).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::ConditionalCheckFailed));
-    backend.inject_fault(throttle("PutItem", 1));
+    backend.inject_fault(throttle("PutItem", 1)).unwrap();
     let call = client.put_item(create("a")).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::ConditionalCheckFailed));
     assert_eq!(call.stats.attempts, 2);
 
     // A 5xx may have been applied too ("the operation may have succeeded or failed").
-    backend.inject_fault(Fault {
-        operation: Some("PutItem".into()),
-        table: None,
-        kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
-        times: 1,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("PutItem".into()),
+            table: None,
+            kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let call = client.put_item(create("a")).await;
     assert!(matches!(call.result, Err(Error::OutcomeUnknown { .. })), "{:?}", call.result);
 }
@@ -263,13 +281,13 @@ async fn updates_that_would_apply_twice_are_not_sent_again() {
         .await
         .result
         .unwrap();
-    backend.inject_fault(lose("UpdateItem"));
+    backend.inject_fault(lose("UpdateItem")).unwrap();
     let call = client.update_item(update("a", "ADD n :v", AttributeValue::n(1))).await;
     assert_eq!(unknown_item(&call), None);
     assert_eq!(call.stats.attempts, 1, "not sent again");
     assert_eq!(stored(&client, "a").await.unwrap()["n"], AttributeValue::n(1), "applied once");
 
-    backend.inject_fault(lose("UpdateItem"));
+    backend.inject_fault(lose("UpdateItem")).unwrap();
     let call = client.update_item(update("a", "SET label = :v", AttributeValue::s("x"))).await;
     assert!(call.result.is_ok(), "an idempotent update is sent again");
     assert_eq!(call.stats.attempts, 2);
@@ -283,19 +301,19 @@ async fn old_values_after_an_attempt_that_may_have_been_applied_are_unknown() {
     client.put_item(PutItemInput { item: versioned(1), ..put("b") }).await.result.unwrap();
 
     // The second attempt returns, as the old item, what the first one wrote.
-    backend.inject_fault(lose("PutItem"));
+    backend.inject_fault(lose("PutItem")).unwrap();
     let call =
         client.put_item(PutItemInput { item: versioned(2), return_values: ReturnValues::AllOld, ..put("b") }).await;
     assert_eq!(unknown_item(&call), Some(versioned(2)));
 
     // New values are the same however often an idempotent update was applied.
-    backend.inject_fault(lose("UpdateItem"));
+    backend.inject_fault(lose("UpdateItem")).unwrap();
     let new =
         UpdateItemInput { return_values: ReturnValues::AllNew, ..update("b", "SET v = :v", AttributeValue::n(3)) };
     assert_eq!(client.update_item(new).await.result.unwrap().attributes, Some(versioned(3)));
 
     // The first attempt deleted the item: the second one finds nothing to return.
-    backend.inject_fault(lose("DeleteItem"));
+    backend.inject_fault(lose("DeleteItem")).unwrap();
     let delete = DeleteItemInput {
         table_name: "items".into(),
         key: item([("pk", AttributeValue::s("b"))]),
@@ -310,7 +328,7 @@ async fn old_values_after_an_attempt_that_may_have_been_applied_are_unknown() {
 #[tokio::test(start_paused = true)]
 async fn transactions_are_sent_again_with_their_token() {
     let client = client_with_table(config()).await;
-    client.memory_backend().unwrap().inject_fault(lose("TransactWriteItems"));
+    client.memory_backend().unwrap().inject_fault(lose("TransactWriteItems")).unwrap();
     let target = TransactTarget {
         table_name: "items".into(),
         condition_expression: Some("attribute_not_exists(pk)".into()),
@@ -331,22 +349,22 @@ async fn partiql_writes_follow_the_same_rules() {
     let backend = client.memory_backend().unwrap();
     let statement = |text: &str| ExecuteStatementInput { statement: text.into(), ..Default::default() };
 
-    backend.inject_fault(lose("ExecuteStatement"));
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
     let call = client.execute_statement(statement("INSERT INTO items VALUE {'pk': 'p', 'n': 0}")).await;
     unknown_item(&call);
     assert_eq!(call.stats.attempts, 2, "an INSERT is sent again; its DuplicateItem settles nothing");
 
-    backend.inject_fault(lose("ExecuteStatement"));
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
     let call = client.execute_statement(statement("UPDATE items SET n = n + 1 WHERE pk = 'p'")).await;
     unknown_item(&call);
     assert_eq!(call.stats.attempts, 1);
     assert_eq!(stored(&client, "p").await.unwrap()["n"], AttributeValue::n(1));
 
-    backend.inject_fault(lose("ExecuteStatement"));
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
     let call = client.execute_statement(statement("SELECT * FROM items WHERE pk = 'p'")).await;
     assert_eq!(call.result.unwrap().items.len(), 1);
 
-    backend.inject_fault(lose("BatchExecuteStatement"));
+    backend.inject_fault(lose("BatchExecuteStatement")).unwrap();
     let insert =
         ParameterizedStatement { statement: "INSERT INTO items VALUE {'pk': 'q'}".into(), ..Default::default() };
     let call = client
@@ -361,7 +379,8 @@ fn fail(operation: &str, code: &str, times: u32) -> Fault {
         operation: Some(operation.into()),
         table: None,
         kind: FaultKind::Error { code: code.into(), message: "injected".into() },
-        times,
+        times: Some(times),
+        after: 0,
     }
 }
 
@@ -372,8 +391,8 @@ async fn writes_that_run_out_of_attempts_after_one_that_may_have_been_applied_ar
     let create = PutItemInput { condition_expression: Some("attribute_not_exists(pk)".into()), ..put("a") };
 
     // The first attempt creates the item and its response is lost; the others are throttled.
-    backend.inject_fault(lose("PutItem"));
-    backend.inject_fault(throttle("PutItem", 2));
+    backend.inject_fault(lose("PutItem")).unwrap();
+    backend.inject_fault(throttle("PutItem", 2)).unwrap();
     kinds(&client);
     let call = client.put_item(create.clone()).await;
     assert_eq!(unknown_item(&call), None);
@@ -383,8 +402,8 @@ async fn writes_that_run_out_of_attempts_after_one_that_may_have_been_applied_ar
 
     // A transaction whose first attempt is still being applied (DynamoDB answers the same token
     // with TransactionInProgressException) is applied, whatever the later attempts say.
-    backend.inject_fault(lose("TransactWriteItems"));
-    backend.inject_fault(fail("TransactWriteItems", "TransactionInProgressException", 2));
+    backend.inject_fault(lose("TransactWriteItems")).unwrap();
+    backend.inject_fault(fail("TransactWriteItems", "TransactionInProgressException", 2)).unwrap();
     let target = TransactTarget { table_name: "items".into(), ..Default::default() };
     let input = TransactWriteItemsInput {
         transact_items: vec![TransactWriteItem::Put { target, item: item([("pk", AttributeValue::s("t"))]) }],
@@ -397,23 +416,23 @@ async fn writes_that_run_out_of_attempts_after_one_that_may_have_been_applied_ar
     // The last attempt may have been applied too: a 5xx on an update that is not sent again is
     // unknown whichever attempt gets it, also without retries.
     let add = || update("a", "ADD n :v", AttributeValue::n(1));
-    backend.inject_fault(throttle("UpdateItem", 2));
-    backend.inject_fault(fail("UpdateItem", "InternalServerError", 1));
+    backend.inject_fault(throttle("UpdateItem", 2)).unwrap();
+    backend.inject_fault(fail("UpdateItem", "InternalServerError", 1)).unwrap();
     let call = client.update_item(add()).await;
     assert!(matches!(call.result, Err(Error::OutcomeUnknown { .. })), "{:?}", call.result);
     assert_eq!(call.stats.attempts, 3);
     let once =
         client_with_table(ClientConfig { retry: RetryConfig { max_attempts: 1, ..config().retry }, ..config() }).await;
-    once.memory_backend().unwrap().inject_fault(fail("UpdateItem", "InternalServerError", 1));
+    once.memory_backend().unwrap().inject_fault(fail("UpdateItem", "InternalServerError", 1)).unwrap();
     let call = once.update_item(add()).await;
     assert!(matches!(call.result, Err(Error::OutcomeUnknown { .. })), "{:?}", call.result);
 
     // Throttling alone applies nothing, and reads have no outcome to lose.
-    backend.inject_fault(throttle("PutItem", 3));
+    backend.inject_fault(throttle("PutItem", 3)).unwrap();
     let call = client.put_item(put("b")).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Throttling));
-    backend.inject_fault(lose("GetItem"));
-    backend.inject_fault(throttle("GetItem", 2));
+    backend.inject_fault(lose("GetItem")).unwrap();
+    backend.inject_fault(throttle("GetItem", 2)).unwrap();
     let call = client.get_item(GetItemInput { table_name: "items".into(), key: put("a").item, ..Default::default() });
     assert_eq!(call.await.result.unwrap_err().kind(), Some(ErrorKind::Throttling));
 }
@@ -422,12 +441,17 @@ async fn writes_that_run_out_of_attempts_after_one_that_may_have_been_applied_ar
 async fn calls_in_progress_finish_their_retries_after_close() {
     let client = client_with_table(config()).await;
     // The first attempt takes longer than the timeout; the client is closed meanwhile.
-    client.memory_backend().unwrap().inject_fault(Fault {
-        operation: Some("PutItem".into()),
-        table: None,
-        kind: FaultKind::Latency(Duration::from_secs(5)),
-        times: 1,
-    });
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("PutItem".into()),
+            table: None,
+            kind: FaultKind::Latency(Duration::from_secs(5)),
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let call = tokio::spawn({
         let client = client.clone();
         async move { client.put_item(put("a")).await }
@@ -444,12 +468,17 @@ async fn calls_in_progress_finish_their_retries_after_close() {
 async fn slow_requests_emit_an_event() {
     let client = client_with_table(ClientConfig { slow_operation_threshold: 0.5, ..config() }).await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(Fault {
-        operation: Some("PutItem".into()),
-        table: None,
-        kind: FaultKind::Latency(Duration::from_millis(700)),
-        times: 1,
-    });
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("PutItem".into()),
+            table: None,
+            kind: FaultKind::Latency(Duration::from_millis(700)),
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     assert!(client.put_item(put("a")).await.result.is_ok());
     assert_eq!(kinds(&client), [EventKind::RequestSlow]);
 }
@@ -458,12 +487,17 @@ async fn slow_requests_emit_an_event() {
 async fn managed_batches_chunk_and_resend_unprocessed_items() {
     let client = client_with_table(ClientConfig { batch_concurrency: 2, ..config() }).await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(Fault {
-        operation: Some("BatchWriteItem".into()),
-        table: None,
-        kind: FaultKind::Unprocessed,
-        times: 2,
-    });
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("BatchWriteItem".into()),
+            table: None,
+            kind: FaultKind::Unprocessed,
+            times: Some(2),
+            after: 0,
+        })
+        .unwrap();
     let writes: Vec<(String, WriteRequest)> = (0..60)
         .map(|index| ("items".to_owned(), WriteRequest::Put(item([("pk", AttributeValue::s(format!("k{index}")))]))))
         .collect();
@@ -529,12 +563,17 @@ fn batch_get_chunks_keep_key_order_and_each_tables_settings() {
 async fn batches_report_items_still_unprocessed_after_the_last_round() {
     let client = client_with_table(ClientConfig { batch_max_rounds: 2, ..config() }).await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(Fault {
-        operation: Some("BatchWriteItem".into()),
-        table: None,
-        kind: FaultKind::Unprocessed,
-        times: 5,
-    });
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("BatchWriteItem".into()),
+            table: None,
+            kind: FaultKind::Unprocessed,
+            times: Some(5),
+            after: 0,
+        })
+        .unwrap();
     let writes = vec![("items".to_owned(), WriteRequest::Put(item([("pk", AttributeValue::s("a"))])))];
     let result = client.batch_write(writes, ReturnConsumedCapacity::None).await.result.unwrap();
     assert_eq!(result.unprocessed.len(), 1);
@@ -565,7 +604,7 @@ async fn a_batch_request_that_fails_after_its_attempts_is_sent_again_in_the_next
     let client = client_with_table(config()).await;
     kinds(&client);
     // Every attempt (3) of the first chunk's request is throttled.
-    client.memory_backend().unwrap().inject_fault(throttle("BatchWriteItem", 3));
+    client.memory_backend().unwrap().inject_fault(throttle("BatchWriteItem", 3)).unwrap();
     let call = client.batch_write(puts("items", "k", 60), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert_eq!(result, BatchWriteResult::default());
@@ -575,7 +614,7 @@ async fn a_batch_request_that_fails_after_its_attempts_is_sent_again_in_the_next
     assert!(stored(&client, "k59").await.is_some());
     assert_eq!(kinds(&client).iter().filter(|kind| **kind == EventKind::BatchUnprocessed).count(), 1);
 
-    client.memory_backend().unwrap().inject_fault(throttle("BatchGetItem", 3));
+    client.memory_backend().unwrap().inject_fault(throttle("BatchGetItem", 3)).unwrap();
     let call = client.batch_get(keys("items", "k", 150), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert_eq!(result.items["items"].len(), 60);
@@ -589,7 +628,7 @@ async fn a_batch_reports_the_writes_of_a_request_that_failed_in_every_round_and_
     let client = client_with_table(ClientConfig { batch_max_rounds: 2, ..config() }).await;
     create_table(&client, "other").await;
     let memory = client.memory_backend().unwrap();
-    memory.inject_fault(Fault { table: Some("other".into()), ..throttle("BatchWriteItem", 6) });
+    memory.inject_fault(Fault { table: Some("other".into()), ..throttle("BatchWriteItem", 6) }).unwrap();
     let mut writes = puts("items", "a", 25);
     writes.extend(puts("other", "b", 25));
     writes.extend(puts("items", "c", 10));
@@ -599,7 +638,7 @@ async fn a_batch_reports_the_writes_of_a_request_that_failed_in_every_round_and_
     assert!(stored(&client, "a0").await.is_some());
     assert!(stored(&client, "c9").await.is_some(), "the chunk after the failed one is written");
 
-    memory.inject_fault(Fault { table: Some("other".into()), ..throttle("BatchGetItem", 6) });
+    memory.inject_fault(Fault { table: Some("other".into()), ..throttle("BatchGetItem", 6) }).unwrap();
     let mut request = keys("items", "a", 100);
     request.extend(keys("other", "b", 5));
     let result = client.batch_get(request, ReturnConsumedCapacity::None).await.result.unwrap();
@@ -642,12 +681,15 @@ async fn concurrent_chunks_in_flight_finish_when_another_fails() {
     let client =
         Client::with_backend(Arc::new(memory.clone()), ClientConfig { batch_concurrency: 2, ..config() }).unwrap();
     create_table(&client, "items").await;
-    memory.inject_fault(Fault {
-        operation: Some("BatchWriteItem".into()),
-        table: Some("items".into()),
-        kind: FaultKind::Latency(Duration::from_secs(5)),
-        times: 1,
-    });
+    memory
+        .inject_fault(Fault {
+            operation: Some("BatchWriteItem".into()),
+            table: Some("items".into()),
+            kind: FaultKind::Latency(Duration::from_secs(5)),
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let mut writes = puts("items", "a", 25);
     writes.extend(puts("missing", "b", 25));
     writes.extend(puts("items", "c", 10));
@@ -659,12 +701,15 @@ async fn concurrent_chunks_in_flight_finish_when_another_fails() {
     assert!(stored(&client, "a0").await.is_some(), "the slow chunk in flight finished");
     assert!(stored(&client, "c0").await.is_none(), "no chunk is sent after the failure");
 
-    memory.inject_fault(Fault {
-        operation: Some("BatchGetItem".into()),
-        table: Some("items".into()),
-        kind: FaultKind::Latency(Duration::from_secs(5)),
-        times: 1,
-    });
+    memory
+        .inject_fault(Fault {
+            operation: Some("BatchGetItem".into()),
+            table: Some("items".into()),
+            kind: FaultKind::Latency(Duration::from_secs(5)),
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let mut request = keys("items", "a", 100);
     request.extend(keys("missing", "b", 100));
     request.extend(keys("other", "c", 3));
@@ -680,7 +725,7 @@ async fn batches_send_nothing_again_after_a_timeout_without_retry_timeouts() {
     let client = client_with_table(ClientConfig { retry, ..config() }).await;
     create_table(&client, "other").await;
     let memory = client.memory_backend().unwrap();
-    memory.inject_fault(Fault { table: Some("other".into()), ..lose("BatchWriteItem") });
+    memory.inject_fault(Fault { table: Some("other".into()), ..lose("BatchWriteItem") }).unwrap();
     let mut writes = puts("other", "b", 25);
     writes.extend(puts("items", "a", 10));
     let call = client.batch_write(writes, ReturnConsumedCapacity::None).await;
@@ -690,7 +735,7 @@ async fn batches_send_nothing_again_after_a_timeout_without_retry_timeouts() {
     assert!(matches!(result.error, Some(Error::Transport { retryable: true, .. })));
     assert!(stored(&client, "a9").await.is_some(), "the other chunks go on");
 
-    memory.inject_fault(Fault { table: Some("other".into()), ..lose("BatchGetItem") });
+    memory.inject_fault(Fault { table: Some("other".into()), ..lose("BatchGetItem") }).unwrap();
     let mut request = keys("items", "a", 100);
     request.extend(keys("other", "b", 10));
     let call = client.batch_get(request, ReturnConsumedCapacity::None).await;
@@ -804,14 +849,14 @@ async fn writes_that_were_never_sent_are_sent_again() {
 
     // An increment would apply twice if an attempt that reached DynamoDB were sent again; one
     // that never left the process is safe to send again, and applies once.
-    backend.inject_fault(refuse("UpdateItem", 2));
+    backend.inject_fault(refuse("UpdateItem", 2)).unwrap();
     let call = client.update_item(update("a", "ADD n :v", AttributeValue::n(1))).await;
     assert!(call.result.is_ok(), "{:?}", call.result);
     assert_eq!(call.stats.attempts, 3);
     assert_eq!(stored(&client, "a").await.unwrap()["n"], AttributeValue::n(1));
 
     // A failed condition after such attempts is the write's own answer, not an unknown outcome.
-    backend.inject_fault(refuse("PutItem", 1));
+    backend.inject_fault(refuse("PutItem", 1)).unwrap();
     let call = client
         .put_item(PutItemInput { condition_expression: Some("attribute_not_exists(pk)".into()), ..put("a") })
         .await;
@@ -820,7 +865,7 @@ async fn writes_that_were_never_sent_are_sent_again() {
     // When every attempt fails to connect, the write was not applied: the last attempt's
     // transport error, retryable, and no unknown outcome.
     kinds(&client);
-    backend.inject_fault(refuse("UpdateItem", 3));
+    backend.inject_fault(refuse("UpdateItem", 3)).unwrap();
     let call = client.update_item(update("a", "ADD n :v", AttributeValue::n(1))).await;
     let error = call.result.unwrap_err();
     assert!(matches!(error, Error::Transport { sent: false, .. }), "{error:?}");
@@ -830,8 +875,8 @@ async fn writes_that_were_never_sent_are_sent_again() {
     assert_eq!(stored(&client, "a").await.unwrap()["n"], AttributeValue::n(1));
 
     // An attempt that was sent before them still leaves the outcome unknown.
-    backend.inject_fault(lose("PutItem"));
-    backend.inject_fault(refuse("PutItem", 1));
+    backend.inject_fault(lose("PutItem")).unwrap();
+    backend.inject_fault(refuse("PutItem", 1)).unwrap();
     let call = client
         .put_item(PutItemInput { condition_expression: Some("attribute_not_exists(pk)".into()), ..put("b") })
         .await;
@@ -906,7 +951,7 @@ async fn active_client(tables: &[CreateTableInput]) -> Client {
 async fn a_table_an_attempt_created_settles_a_lost_create_table_response() {
     let client = active_client(&[]).await;
     let backend = client.memory_backend().unwrap();
-    backend.inject_fault(lose("CreateTable"));
+    backend.inject_fault(lose("CreateTable")).unwrap();
     let call = client.create_table(table_input("counters", true)).await;
     let description = call.result.unwrap();
     assert_eq!(description.table_name, "counters");
@@ -914,7 +959,7 @@ async fn a_table_an_attempt_created_settles_a_lost_create_table_response() {
     assert!(kinds(&client).contains(&EventKind::TableCreated));
 
     // Another table of that name was not created by the call: its refusal stands.
-    backend.inject_fault(lose("CreateTable"));
+    backend.inject_fault(lose("CreateTable")).unwrap();
     let call = client.create_table(table_input("counters", false)).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::ResourceInUse));
 
@@ -923,8 +968,8 @@ async fn a_table_an_attempt_created_settles_a_lost_create_table_response() {
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::ResourceInUse));
 
     // When the table cannot be described, nobody knows whose it is.
-    backend.inject_fault(lose("CreateTable"));
-    backend.inject_fault(fail("DescribeTable", "AccessDeniedException", 1));
+    backend.inject_fault(lose("CreateTable")).unwrap();
+    backend.inject_fault(fail("DescribeTable", "AccessDeniedException", 1)).unwrap();
     let call = client.create_table(table_input("tallies", false)).await;
     assert!(unknown_message(&call).contains("describing the table to find out failed"), "{:?}", call.result);
     assert!(kinds(&client).contains(&EventKind::RequestOutcomeUnknown));
@@ -933,7 +978,7 @@ async fn a_table_an_attempt_created_settles_a_lost_create_table_response() {
 #[tokio::test(start_paused = true)]
 async fn a_table_gone_after_a_lost_delete_table_response_was_deleted() {
     let client = active_client(&[table_input("old", false)]).await;
-    client.memory_backend().unwrap().inject_fault(lose("DeleteTable"));
+    client.memory_backend().unwrap().inject_fault(lose("DeleteTable")).unwrap();
     let call = client.delete_table("old").await;
     let description = call.result.unwrap();
     assert_eq!((description.table_name.as_str(), description.table_status), ("old", TableStatus::Deleting));
@@ -946,7 +991,7 @@ async fn an_update_table_an_attempt_applied_is_settled_by_describing_the_table()
     let client = active_client(&[table_input("things", true)]).await;
     let backend = client.memory_backend().unwrap();
     // The first attempt adds the index; the next one is refused while it is being created.
-    backend.inject_fault(lose("UpdateTable"));
+    backend.inject_fault(lose("UpdateTable")).unwrap();
     let call = client.update_table(add_index("things", "by_h", "h")).await;
     let description = call.result.unwrap();
     assert!(description.global_secondary_indexes.iter().any(|index| index.index_name == "by_h"));
@@ -954,7 +999,7 @@ async fn an_update_table_an_attempt_applied_is_settled_by_describing_the_table()
     client.wait_for_table("things", true, Duration::from_secs(5)).await.unwrap();
 
     // The first attempt deletes the index; the next one does not find it.
-    backend.inject_fault(lose("UpdateTable"));
+    backend.inject_fault(lose("UpdateTable")).unwrap();
     let delete = UpdateTableInput {
         table_name: "things".into(),
         global_secondary_index_updates: vec![crate::types::GlobalSecondaryIndexUpdate::Delete {
@@ -965,13 +1010,13 @@ async fn an_update_table_an_attempt_applied_is_settled_by_describing_the_table()
     assert!(client.update_table(delete).await.result.is_ok());
 
     // An index of that name with another key was not the call's: the refusal stands.
-    backend.inject_fault(lose("UpdateTable"));
+    backend.inject_fault(lose("UpdateTable")).unwrap();
     let call = client.update_table(add_index("things", "by_g", "h")).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Validation));
 
     // While the table is still changing, a refusal may be the earlier attempt's doing.
     client.update_table(add_index("things", "by_i", "i")).await.result.unwrap();
-    backend.inject_fault(lose("UpdateTable"));
+    backend.inject_fault(lose("UpdateTable")).unwrap();
     let call = client.update_table(add_index("things", "by_j", "j")).await;
     assert!(unknown_message(&call).contains("still changing"), "{:?}", call.result);
 }
@@ -985,19 +1030,19 @@ async fn a_lost_update_time_to_live_response_is_settled_by_describing_time_to_li
         enabled,
         attribute_name: attribute.into(),
     };
-    backend.inject_fault(lose("UpdateTimeToLive"));
+    backend.inject_fault(lose("UpdateTimeToLive")).unwrap();
     let call = client.update_time_to_live(ttl(true, "expires")).await;
     assert_eq!(call.result.unwrap().status, TimeToLiveStatus::Enabled);
     assert_eq!(call.stats.attempts, 2);
 
     // Enabled on another attribute: not the call's doing.
-    backend.inject_fault(lose("UpdateTimeToLive"));
+    backend.inject_fault(lose("UpdateTimeToLive")).unwrap();
     let call = client.update_time_to_live(ttl(true, "other")).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Validation));
 
     // An hour later (DynamoDB allows one change of Time to Live an hour).
     backend.with_table("things", |table| table.ttl_changed_at = Some(0.0));
-    backend.inject_fault(lose("UpdateTimeToLive"));
+    backend.inject_fault(lose("UpdateTimeToLive")).unwrap();
     let call = client.update_time_to_live(ttl(false, "expires")).await;
     assert_eq!(call.result.unwrap().status, TimeToLiveStatus::Disabled);
 }
@@ -1006,7 +1051,7 @@ async fn a_lost_update_time_to_live_response_is_settled_by_describing_time_to_li
 async fn backups_and_restores_are_not_sent_again_after_an_attempt_that_may_have_been_applied() {
     let client = active_client(&[table_input("things", false)]).await;
     let backend = client.memory_backend().unwrap();
-    backend.inject_fault(lose("CreateBackup"));
+    backend.inject_fault(lose("CreateBackup")).unwrap();
     let call = client.create_backup("things", "nightly").await;
     assert!(unknown_message(&call).contains("look for backup nightly in the backups of table things"));
     assert_eq!(call.stats.attempts, 1);
@@ -1018,7 +1063,7 @@ async fn backups_and_restores_are_not_sent_again_after_an_attempt_that_may_have_
     assert_eq!(listed.backups.len(), 1, "one backup");
     let arn = listed.backups[0].details.backup_arn.clone();
 
-    backend.inject_fault(lose("RestoreTableFromBackup"));
+    backend.inject_fault(lose("RestoreTableFromBackup")).unwrap();
     let restore = RestoreTableFromBackupInput {
         target_table_name: "copy".into(),
         backup_arn: arn.clone(),
@@ -1030,14 +1075,14 @@ async fn backups_and_restores_are_not_sent_again_after_an_attempt_that_may_have_
 
     // A backup gone after a lost response may have been deleted by the call: its description
     // is gone too.
-    backend.inject_fault(lose("DeleteBackup"));
+    backend.inject_fault(lose("DeleteBackup")).unwrap();
     let call = client.delete_backup(&arn).await;
     assert!(unknown_message(&call).contains("no longer exists"));
     assert_eq!(call.stats.attempts, 2);
 
     // Tags apply once however often they are sent.
     let arn = client.describe_table("things").await.result.unwrap().table_arn.unwrap();
-    backend.inject_fault(lose("TagResource"));
+    backend.inject_fault(lose("TagResource")).unwrap();
     let tags = BTreeMap::from([("team".to_owned(), "data".to_owned())]);
     assert!(client.tag_resource(&arn, tags.clone()).await.result.is_ok());
     assert_eq!(client.list_tags_of_resource(&arn).await.result.unwrap().tags, tags);
@@ -1049,49 +1094,52 @@ async fn a_lost_last_attempt_of_a_table_operation_is_settled_by_describing_the_t
     let config = ClientConfig { retry: RetryConfig { max_attempts: 1, ..config().retry }, ..config() };
     let client = Client::memory(config, None).unwrap();
     let backend = client.memory_backend().unwrap();
-    backend.inject_fault(lose("CreateTable"));
+    backend.inject_fault(lose("CreateTable")).unwrap();
     let call = client.create_table(table_input("things", true)).await;
     assert_eq!(call.result.unwrap().table_name, "things");
     client.wait_for_table("things", true, Duration::from_secs(5)).await.unwrap();
 
     // The lost attempt was refused (another table of that name): nothing to settle, and sending
     // it again is safe.
-    backend.inject_fault(lose("CreateTable"));
+    backend.inject_fault(lose("CreateTable")).unwrap();
     let call = client.create_table(table_input("things", false)).await;
     assert!(matches!(call.result, Err(Error::Transport { retryable: true, .. })), "{:?}", call.result);
 
-    backend.inject_fault(lose("UpdateTable"));
+    backend.inject_fault(lose("UpdateTable")).unwrap();
     assert!(client.update_table(add_index("things", "by_h", "h")).await.result.is_ok());
     client.wait_for_table("things", true, Duration::from_secs(5)).await.unwrap();
 
-    backend.inject_fault(lose("UpdateTimeToLive"));
+    backend.inject_fault(lose("UpdateTimeToLive")).unwrap();
     let ttl = UpdateTimeToLiveInput { table_name: "things".into(), enabled: true, attribute_name: "expires".into() };
     assert_eq!(client.update_time_to_live(ttl).await.result.unwrap().status, TimeToLiveStatus::Enabled);
 
     let backup = client.create_backup("things", "nightly").await.result.unwrap();
-    backend.inject_fault(lose("DeleteBackup"));
+    backend.inject_fault(lose("DeleteBackup")).unwrap();
     let call = client.delete_backup(&backup.backup_arn).await;
     assert!(unknown_message(&call).contains("no longer exists"), "{:?}", call.result);
 
-    backend.inject_fault(lose("DeleteTable"));
+    backend.inject_fault(lose("DeleteTable")).unwrap();
     let call = client.delete_table("things").await;
     assert_eq!(call.result.unwrap().table_status, TableStatus::Deleting);
 
     // No table after a lost CreateTable is no proof that nothing was created (DescribeTable is
     // eventually consistent): the outcome is unknown.
-    backend.inject_fault(Fault {
-        operation: Some("CreateTable".into()),
-        table: None,
-        kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
-        times: 1,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("CreateTable".into()),
+            table: None,
+            kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let call = client.create_table(table_input("others", false)).await;
     assert!(unknown_message(&call).contains("describing the table to find out failed"), "{:?}", call.result);
 
     // A lost UpdateTimeToLive that applied nothing: the retryable error stands.
     client.create_table(table_input("others", false)).await.result.unwrap();
     client.wait_for_table("others", true, Duration::from_secs(5)).await.unwrap();
-    backend.inject_fault(fail("UpdateTimeToLive", "InternalServerError", 1));
+    backend.inject_fault(fail("UpdateTimeToLive", "InternalServerError", 1)).unwrap();
     let ttl = UpdateTimeToLiveInput { table_name: "others".into(), enabled: true, attribute_name: "expires".into() };
     assert_eq!(client.update_time_to_live(ttl).await.result.unwrap_err().kind(), Some(ErrorKind::Internal));
 }
@@ -1102,13 +1150,16 @@ async fn table_operations_in_progress_settle_after_close() {
     let backend = client.memory_backend().unwrap();
     // The first attempt creates the table and its response is lost; the second one times out
     // (applying nothing) while the client closes; the third finds the table.
-    backend.inject_fault(lose("CreateTable"));
-    backend.inject_fault(Fault {
-        operation: Some("CreateTable".into()),
-        table: None,
-        kind: FaultKind::Latency(Duration::from_secs(5)),
-        times: 1,
-    });
+    backend.inject_fault(lose("CreateTable")).unwrap();
+    backend
+        .inject_fault(Fault {
+            operation: Some("CreateTable".into()),
+            table: None,
+            kind: FaultKind::Latency(Duration::from_secs(5)),
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let call = tokio::spawn({
         let client = client.clone();
         async move { client.create_table(table_input("things", false)).await }
@@ -1126,7 +1177,8 @@ fn latency(operation: &str, seconds: u64, times: u32) -> Fault {
         operation: Some(operation.into()),
         table: None,
         kind: FaultKind::Latency(Duration::from_secs(seconds)),
-        times,
+        times: Some(times),
+        after: 0,
     }
 }
 
@@ -1153,7 +1205,7 @@ async fn total_timeout_caps_the_last_attempt_and_ends_the_retries() {
     // left, and no fourth, though max_attempts allows ten.
     let client = client_with_table(with_total_timeout(2.5, 10)).await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(latency("GetItem", 5, 10));
+    client.memory_backend().unwrap().inject_fault(latency("GetItem", 5, 10)).unwrap();
     let started = Instant::now();
     let input =
         GetItemInput { table_name: "items".into(), key: item([("pk", AttributeValue::s("a"))]), ..Default::default() };
@@ -1169,7 +1221,7 @@ async fn total_timeout_caps_the_last_attempt_and_ends_the_retries() {
     // Without it, the attempts run out first.
     let client = client_with_table(config()).await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 10));
+    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 10)).unwrap();
     assert_eq!(client.put_item(put("a")).await.stats.attempts, 3);
     assert_eq!(gave_up_reasons(&client), ["max_attempts"]);
 }
@@ -1180,7 +1232,7 @@ async fn a_write_cut_by_total_timeout_has_an_unknown_outcome() {
     // and its outcome is unknown, whatever attempts are left.
     let client = client_with_table(with_total_timeout(0.5, 10)).await;
     client.put_item(put("a")).await.result.unwrap();
-    client.memory_backend().unwrap().inject_fault(latency("UpdateItem", 5, 1));
+    client.memory_backend().unwrap().inject_fault(latency("UpdateItem", 5, 1)).unwrap();
     let started = Instant::now();
     let call = client.update_item(update("a", "ADD n :v", AttributeValue::n(1))).await;
     assert_eq!(started.elapsed(), Duration::from_millis(500));
@@ -1188,7 +1240,7 @@ async fn a_write_cut_by_total_timeout_has_an_unknown_outcome() {
     assert_eq!(call.stats.attempts, 1);
 
     // A transaction, sent again with its token, ends the same way when no time is left.
-    client.memory_backend().unwrap().inject_fault(latency("TransactWriteItems", 5, 10));
+    client.memory_backend().unwrap().inject_fault(latency("TransactWriteItems", 5, 10)).unwrap();
     let input = TransactWriteItemsInput {
         transact_items: vec![TransactWriteItem::Put {
             target: TransactTarget { table_name: "items".into(), ..Default::default() },
@@ -1219,7 +1271,7 @@ async fn throttled_calls_stop_retrying_at_total_timeout() {
     // it; the call then ends there with its last error, and never later.
     for _ in 0..300 {
         kinds(&client);
-        client.memory_backend().unwrap().inject_fault(throttle("PutItem", 1000));
+        client.memory_backend().unwrap().inject_fault(throttle("PutItem", 1000)).unwrap();
         let started = Instant::now();
         let call = client.put_item(put("a")).await;
         assert!(started.elapsed() <= Duration::from_millis(200), "{:?}", started.elapsed());
@@ -1246,7 +1298,7 @@ async fn a_backoff_that_ends_past_total_timeout_raises_the_last_error() {
     })
     .await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 1000));
+    client.memory_backend().unwrap().inject_fault(throttle("PutItem", 1000)).unwrap();
     let (call, ()) =
         tokio::join!(client.put_item(put("a")), async { tokio::time::advance(Duration::from_secs(1)).await });
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Throttling));
@@ -1260,12 +1312,17 @@ async fn managed_batches_end_their_rounds_at_total_timeout() {
     // Rounds wait at least 10 ms each: with 15 ms in all, the second round is the last.
     let client = client_with_table(ClientConfig { batch_max_rounds: 8, ..with_total_timeout(0.015, 4) }).await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(Fault {
-        operation: Some("BatchWriteItem".into()),
-        table: None,
-        kind: FaultKind::Unprocessed,
-        times: 100,
-    });
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("BatchWriteItem".into()),
+            table: None,
+            kind: FaultKind::Unprocessed,
+            times: Some(100),
+            after: 0,
+        })
+        .unwrap();
     let started = Instant::now();
     let call = client.batch_write(puts("items", "k", 30), ReturnConsumedCapacity::None).await;
     assert!(started.elapsed() <= Duration::from_millis(15), "{:?}", started.elapsed());
@@ -1286,7 +1343,7 @@ async fn a_spent_retry_budget_stops_retries_until_successes_refill_it() {
     let client = client_with_table(retry(RetryConfig { max_attempts: 10, budget: Some(20), ..config().retry })).await;
     kinds(&client);
     let backend = client.memory_backend().unwrap();
-    backend.inject_fault(throttle("PutItem", 100));
+    backend.inject_fault(throttle("PutItem", 100)).unwrap();
     let call = client.put_item(put("a")).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::Throttling));
     assert_eq!(call.stats.attempts, 5);
@@ -1302,7 +1359,7 @@ async fn a_spent_retry_budget_stops_retries_until_successes_refill_it() {
         client.put_item(put("a")).await.result.unwrap();
     }
     assert_eq!(client.retry_budget().unwrap().available(), 5);
-    backend.inject_fault(throttle("PutItem", 100));
+    backend.inject_fault(throttle("PutItem", 100)).unwrap();
     assert_eq!(client.put_item(put("a")).await.stats.attempts, 2);
     backend.clear_faults();
 }
@@ -1312,31 +1369,37 @@ async fn a_call_that_succeeds_after_retries_gives_their_tokens_back() {
     let client = client_with_table(retry(RetryConfig { budget: Some(100), ..config().retry })).await;
     let backend = client.memory_backend().unwrap();
     // A 5xx retry takes 14 tokens, and the success gives them back.
-    backend.inject_fault(Fault {
-        operation: Some("GetItem".into()),
-        table: None,
-        kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
-        times: 1,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("GetItem".into()),
+            table: None,
+            kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let input =
         GetItemInput { table_name: "items".into(), key: item([("pk", AttributeValue::s("a"))]), ..Default::default() };
     let call = client.get_item(input.clone()).await;
     assert_eq!(call.stats.attempts, 2);
     assert_eq!(client.retry_budget().unwrap().available(), 100);
     // A call that fails after its retries keeps them.
-    backend.inject_fault(Fault {
-        operation: Some("GetItem".into()),
-        table: None,
-        kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
-        times: 3,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("GetItem".into()),
+            table: None,
+            kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
+            times: Some(3),
+            after: 0,
+        })
+        .unwrap();
     assert!(client.get_item(input).await.result.is_err());
     assert_eq!(client.retry_budget().unwrap().available(), 100 - 2 * RETRY_COST);
 
     // Without a budget, every call retries up to max_attempts.
     let unbounded = client_with_table(retry(RetryConfig { budget: None, max_attempts: 50, ..config().retry })).await;
     assert!(unbounded.retry_budget().is_none());
-    unbounded.memory_backend().unwrap().inject_fault(throttle("PutItem", 49));
+    unbounded.memory_backend().unwrap().inject_fault(throttle("PutItem", 49)).unwrap();
     assert_eq!(unbounded.put_item(put("a")).await.stats.attempts, 50);
 }
 
@@ -1354,29 +1417,35 @@ async fn throttling_backs_off_longer_than_other_errors() {
     let client = client_with_table(retry(delays)).await;
     let backend = client.memory_backend().unwrap();
     // Twenty delays of up to a second each (about ten in all).
-    backend.inject_fault(throttle("PutItem", 20));
+    backend.inject_fault(throttle("PutItem", 20)).unwrap();
     let started = Instant::now();
     assert!(client.put_item(put("a")).await.result.is_ok());
     let throttled = started.elapsed();
     assert!(throttled > Duration::from_secs(2) && throttled <= Duration::from_secs(20), "{throttled:?}");
     // Other errors keep base_delay and max_delay (here none).
-    backend.inject_fault(Fault {
-        operation: Some("PutItem".into()),
-        table: None,
-        kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
-        times: 1,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("PutItem".into()),
+            table: None,
+            kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let started = Instant::now();
     assert!(client.put_item(put("a")).await.result.is_ok());
     assert_eq!(started.elapsed(), Duration::ZERO);
 
     // Rounds of unprocessed batch items wait like throttled requests.
-    backend.inject_fault(Fault {
-        operation: Some("BatchWriteItem".into()),
-        table: None,
-        kind: FaultKind::Unprocessed,
-        times: 7,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("BatchWriteItem".into()),
+            table: None,
+            kind: FaultKind::Unprocessed,
+            times: Some(7),
+            after: 0,
+        })
+        .unwrap();
     let started = Instant::now();
     let result = client.batch_write(puts("items", "u", 3), ReturnConsumedCapacity::None).await.result.unwrap();
     assert!(result.unprocessed.is_empty());
@@ -1391,7 +1460,7 @@ fn get(key: &str) -> GetItemInput {
 async fn max_connections_bounds_the_requests_in_flight() {
     let client = client_with_table(ClientConfig { max_connections: Some(2), timeout: 10.0, ..config() }).await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(latency("GetItem", 1, 5));
+    client.memory_backend().unwrap().inject_fault(latency("GetItem", 1, 5)).unwrap();
     let started = Instant::now();
     // Five calls of a second each, two at a time: three seconds, and no attempt timed out
     // (an attempt's timer starts when it has a slot).
@@ -1417,7 +1486,7 @@ async fn max_connections_bounds_the_requests_in_flight() {
 
     // Without a limit, all five run at once.
     let unbounded = client_with_table(ClientConfig { max_connections: None, ..config() }).await;
-    unbounded.memory_backend().unwrap().inject_fault(latency("GetItem", 1, 3));
+    unbounded.memory_backend().unwrap().inject_fault(latency("GetItem", 1, 3)).unwrap();
     let started = Instant::now();
     let _ = tokio::join!(unbounded.get_item(get("a")), unbounded.get_item(get("b")), unbounded.get_item(get("c")));
     assert_eq!(started.elapsed(), Duration::from_secs(1));
@@ -1435,7 +1504,7 @@ async fn a_wait_for_a_slot_ends_after_the_attempts_timeout_without_total_timeout
     })
     .await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(latency("GetItem", 2, 3));
+    client.memory_backend().unwrap().inject_fault(latency("GetItem", 2, 3)).unwrap();
     let started = Instant::now();
     let (first, second, third) =
         tokio::join!(client.get_item(get("a")), client.get_item(get("b")), client.get_item(get("c")));
@@ -1461,8 +1530,8 @@ async fn a_retry_that_gets_no_slot_within_its_timeout_ends_with_the_error_it_ret
     .await;
     kinds(&client);
     let backend = client.memory_backend().unwrap();
-    backend.inject_fault(fail_with("PutItem", "InternalServerError", "internal", 1));
-    backend.inject_fault(latency("GetItem", 2, 2));
+    backend.inject_fault(fail_with("PutItem", "InternalServerError", "internal", 1)).unwrap();
+    backend.inject_fault(latency("GetItem", 2, 2)).unwrap();
     let (put, first, second) =
         tokio::join!(client.put_item(put("p")), client.get_item(get("a")), client.get_item(get("b")));
     assert!(first.result.is_ok() && second.result.is_ok(), "{:?} {:?}", first.result, second.result);
@@ -1477,7 +1546,7 @@ async fn a_retry_that_gets_no_slot_within_its_timeout_ends_with_the_error_it_ret
 async fn a_wait_for_a_slot_ends_at_total_timeout() {
     let client =
         client_with_table(ClientConfig { max_connections: Some(1), timeout: 10.0, ..with_total_timeout(1.0, 3) }).await;
-    client.memory_backend().unwrap().inject_fault(latency("GetItem", 5, 1));
+    client.memory_backend().unwrap().inject_fault(latency("GetItem", 5, 1)).unwrap();
     let started = Instant::now();
     let (first, second) = tokio::join!(client.get_item(get("a")), client.get_item(get("b")));
     assert_eq!(started.elapsed(), Duration::from_secs(1));
@@ -1499,12 +1568,17 @@ async fn a_spent_retry_budget_ends_a_batchs_rounds_of_failed_requests() {
     })
     .await;
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(Fault {
-        operation: Some("BatchWriteItem".into()),
-        table: None,
-        kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
-        times: 100,
-    });
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("BatchWriteItem".into()),
+            table: None,
+            kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
+            times: Some(100),
+            after: 0,
+        })
+        .unwrap();
     let call = client.batch_write(puts("items", "f", 3), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert_eq!(result.unprocessed.len(), 3);
@@ -1517,24 +1591,34 @@ async fn a_spent_retry_budget_ends_a_batchs_rounds_of_failed_requests() {
 
     // A resend that succeeds gives its tokens back, as a call that succeeds after a retry does.
     client.retry_budget().unwrap().refill(100);
-    client.memory_backend().unwrap().inject_fault(Fault {
-        operation: Some("BatchWriteItem".into()),
-        table: None,
-        kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
-        times: 1,
-    });
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("BatchWriteItem".into()),
+            table: None,
+            kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let call = client.batch_write(puts("items", "r", 3), ReturnConsumedCapacity::None).await;
     assert!(call.result.unwrap().unprocessed.is_empty());
     assert_eq!(call.stats.requests, 2);
     assert_eq!(client.retry_budget().unwrap().available(), 14);
 
     // Unprocessed items are answers, not failures: their rounds take no tokens.
-    client.memory_backend().unwrap().inject_fault(Fault {
-        operation: Some("BatchWriteItem".into()),
-        table: None,
-        kind: FaultKind::Unprocessed,
-        times: 3,
-    });
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("BatchWriteItem".into()),
+            table: None,
+            kind: FaultKind::Unprocessed,
+            times: Some(3),
+            after: 0,
+        })
+        .unwrap();
     let result = client.batch_write(puts("items", "u", 3), ReturnConsumedCapacity::None).await.result.unwrap();
     assert!(result.unprocessed.is_empty());
 }
@@ -1550,10 +1634,11 @@ async fn a_spent_retry_budget_ends_a_batch_reads_rounds_of_failed_requests() {
         operation: Some("BatchGetItem".into()),
         table: None,
         kind: FaultKind::Error { code: "InternalServerError".into(), message: "internal".into() },
-        times,
+        times: Some(times),
+        after: 0,
     };
     // A resend that succeeds gives its tokens back.
-    client.memory_backend().unwrap().inject_fault(internal(1));
+    client.memory_backend().unwrap().inject_fault(internal(1)).unwrap();
     let call = client.batch_get(keys("items", "k", 3), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert!(result.unprocessed.is_empty() && result.error.is_none());
@@ -1562,7 +1647,7 @@ async fn a_spent_retry_budget_ends_a_batch_reads_rounds_of_failed_requests() {
 
     // With the budget spent, the batch stops and reports the keys unprocessed.
     kinds(&client);
-    client.memory_backend().unwrap().inject_fault(internal(100));
+    client.memory_backend().unwrap().inject_fault(internal(100)).unwrap();
     let call = client.batch_get(keys("items", "k", 3), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert_eq!(result.unprocessed.values().map(|keys| keys.keys.len()).sum::<usize>(), 3);
@@ -1579,12 +1664,17 @@ async fn a_slot_granted_past_total_timeout_starts_no_attempt() {
     // the waiting call runs again (a late wake-up): it sends nothing.
     let client =
         client_with_table(ClientConfig { max_connections: Some(1), timeout: 10.0, ..with_total_timeout(1.0, 3) }).await;
-    client.memory_backend().unwrap().inject_fault(Fault {
-        operation: Some("GetItem".into()),
-        table: None,
-        kind: FaultKind::Latency(Duration::from_millis(500)),
-        times: 1,
-    });
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("GetItem".into()),
+            table: None,
+            kind: FaultKind::Latency(Duration::from_millis(500)),
+            times: Some(1),
+            after: 0,
+        })
+        .unwrap();
     let (first, second, ()) = tokio::join!(client.get_item(get("a")), client.put_item(put("b")), async {
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -1602,7 +1692,8 @@ fn fail_with(operation: &str, code: &str, message: &str, times: u32) -> Fault {
         operation: Some(operation.into()),
         table: None,
         kind: FaultKind::Error { code: code.into(), message: message.into() },
-        times,
+        times: Some(times),
+        after: 0,
     }
 }
 
@@ -1620,7 +1711,7 @@ async fn a_clock_skew_error_ends_a_managed_batch() {
     .await;
     kinds(&client);
     let backend = client.memory_backend().unwrap();
-    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100)).unwrap();
     // Two chunks of writes: the first fails, the second is never sent.
     let call = client.batch_write(puts("items", "s", 30), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
@@ -1630,7 +1721,7 @@ async fn a_clock_skew_error_ends_a_managed_batch() {
     backend.clear_faults();
 
     // Reads alike: two chunks of keys, one request.
-    backend.inject_fault(fail_with("BatchGetItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
+    backend.inject_fault(fail_with("BatchGetItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100)).unwrap();
     let call = client.batch_get(keys("items", "k", 150), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert_eq!(result.unprocessed["items"].keys.len(), 150);
@@ -1654,14 +1745,14 @@ async fn a_clock_skew_error_its_call_did_not_retry_is_sent_again_once_in_a_batch
     })
     .await;
     let backend = client.memory_backend().unwrap();
-    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1));
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1)).unwrap();
     let call = client.batch_write(puts("items", "o", 3), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert!(result.unprocessed.is_empty() && result.error.is_none(), "{result:?}");
     assert_eq!(call.stats.requests, 2);
 
     // Refused again: the clock is still off, and the batch ends.
-    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100));
+    backend.inject_fault(fail_with("BatchWriteItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 100)).unwrap();
     let call = client.batch_write(puts("items", "t", 3), ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert_eq!(result.unprocessed.len(), 3);
@@ -1676,7 +1767,7 @@ async fn a_clock_skew_error_is_retried_once_at_once() {
     kinds(&client);
     let backend = client.memory_backend().unwrap();
     // The SDK corrected its clock from the refusal's Date: the next attempt is signed right.
-    backend.inject_fault(fail_with("PutItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1));
+    backend.inject_fault(fail_with("PutItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1)).unwrap();
     let started = Instant::now();
     let call = client.put_item(put("a")).await;
     assert!(call.result.is_ok(), "{:?}", call.result);
@@ -1686,7 +1777,7 @@ async fn a_clock_skew_error_is_retried_once_at_once() {
     assert_eq!(client.retry_budget().unwrap().available(), 100, "the success gave the retry's tokens back");
 
     // A second refusal in the same call: the clock is still off, and the call says so.
-    backend.inject_fault(fail_with("PutItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 5));
+    backend.inject_fault(fail_with("PutItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 5)).unwrap();
     let call = client.put_item(put("a")).await;
     let error = call.result.unwrap_err();
     assert_eq!(error.kind(), Some(ErrorKind::ClockSkew));
@@ -1705,18 +1796,20 @@ async fn a_clock_skew_error_is_retried_once_at_once() {
         .await
         .result
         .unwrap();
-    backend.inject_fault(fail_with("UpdateItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1));
+    backend.inject_fault(fail_with("UpdateItem", "InvalidSignatureException", SIGNATURE_EXPIRED, 1)).unwrap();
     let call = client.update_item(update("n", "ADD n :v", AttributeValue::n(1))).await;
     assert!(call.result.is_ok(), "{:?}", call.result);
     assert_eq!(stored(&client, "n").await.unwrap()["n"], AttributeValue::n(1));
 
     // Other signature errors stay access denied, and are not retried.
-    backend.inject_fault(fail_with(
-        "PutItem",
-        "InvalidSignatureException",
-        "The request signature we calculated does not match the signature you provided.",
-        1,
-    ));
+    backend
+        .inject_fault(fail_with(
+            "PutItem",
+            "InvalidSignatureException",
+            "The request signature we calculated does not match the signature you provided.",
+            1,
+        ))
+        .unwrap();
     let call = client.put_item(put("a")).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::AccessDenied));
     assert_eq!(call.stats.attempts, 1);
@@ -1737,12 +1830,14 @@ async fn too_many_control_plane_operations_are_retried_as_after_throttling() {
     client.wait_for_table("items", true, Duration::from_secs(5)).await.unwrap();
     let backend = client.memory_backend().unwrap();
     let input = UpdateTimeToLiveInput { table_name: "items".into(), attribute_name: "expires".into(), enabled: true };
-    backend.inject_fault(fail_with(
-        "UpdateTimeToLive",
-        "LimitExceededException",
-        "Subscriber limit exceeded: Only 10 tables can be created, updated, or deleted simultaneously",
-        2,
-    ));
+    backend
+        .inject_fault(fail_with(
+            "UpdateTimeToLive",
+            "LimitExceededException",
+            "Subscriber limit exceeded: Only 10 tables can be created, updated, or deleted simultaneously",
+            2,
+        ))
+        .unwrap();
     let started = Instant::now();
     let call = client.update_time_to_live(input.clone()).await;
     assert!(call.result.is_ok(), "{:?}", call.result);
@@ -1750,23 +1845,27 @@ async fn too_many_control_plane_operations_are_retried_as_after_throttling() {
     assert!(started.elapsed() > Duration::ZERO, "throttling's backoff, not base_delay's (0)");
     // Two retries of a throttling retry's 5 tokens; the success gives the last one's back.
     assert_eq!(client.retry_budget().unwrap().available(), 100 - THROTTLING_RETRY_COST);
-    backend.inject_fault(fail_with(
-        "UpdateTimeToLive",
-        "LimitExceededException",
-        "Subscriber limit exceeded: Only 10 tables can be created, updated, or deleted simultaneously",
-        3,
-    ));
+    backend
+        .inject_fault(fail_with(
+            "UpdateTimeToLive",
+            "LimitExceededException",
+            "Subscriber limit exceeded: Only 10 tables can be created, updated, or deleted simultaneously",
+            3,
+        ))
+        .unwrap();
     let call = client.update_time_to_live(input).await;
     assert_eq!(call.result.unwrap_err().kind(), Some(ErrorKind::LimitExceeded));
     assert_eq!(client.retry_budget().unwrap().available(), 100 - 3 * THROTTLING_RETRY_COST);
 
     // One index at a time takes minutes (ensure_tables() waits for it): not retried.
-    backend.inject_fault(fail_with(
-        "UpdateTable",
-        "LimitExceededException",
-        "Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table",
-        1,
-    ));
+    backend
+        .inject_fault(fail_with(
+            "UpdateTable",
+            "LimitExceededException",
+            "Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table",
+            1,
+        ))
+        .unwrap();
     let call = client.update_table(UpdateTableInput { table_name: "items".into(), ..Default::default() }).await;
     let error = call.result.unwrap_err();
     assert_eq!(error.kind(), Some(ErrorKind::LimitExceeded));
@@ -1788,13 +1887,13 @@ async fn replicated_write_conflicts_are_retried_and_applied_nothing() {
         .unwrap();
     let conflict = "Conflict with a write of the item in another Region";
     // A write that would apply twice is sent again: the conflict applied nothing.
-    backend.inject_fault(fail_with("UpdateItem", "ReplicatedWriteConflictException", conflict, 1));
+    backend.inject_fault(fail_with("UpdateItem", "ReplicatedWriteConflictException", conflict, 1)).unwrap();
     let call = client.update_item(update("a", "ADD n :v", AttributeValue::n(1))).await;
     assert!(call.result.is_ok(), "{:?}", call.result);
     assert_eq!(call.stats.attempts, 2);
     assert_eq!(stored(&client, "a").await.unwrap()["n"], AttributeValue::n(1), "applied once");
 
-    backend.inject_fault(fail_with("UpdateItem", "ReplicatedWriteConflictException", conflict, 3));
+    backend.inject_fault(fail_with("UpdateItem", "ReplicatedWriteConflictException", conflict, 3)).unwrap();
     let call = client.update_item(update("a", "ADD n :v", AttributeValue::n(1))).await;
     let error = call.result.unwrap_err();
     assert_eq!(error.kind(), Some(ErrorKind::ReplicatedWriteConflict));
@@ -1808,16 +1907,19 @@ async fn throttling_reasons_reach_the_error_and_the_events() {
     let client = client_with_table(retry(RetryConfig { max_attempts: 2, ..config().retry })).await;
     kinds(&client);
     let backend = client.memory_backend().unwrap();
-    backend.inject_fault(Fault {
-        operation: Some("PutItem".into()),
-        table: Some("items".into()),
-        kind: FaultKind::Throttled {
-            code: "ThrottlingException".into(),
-            message: "Throughput exceeds the current capacity for one or more partitions.".into(),
-            reasons: vec!["TableWriteKeyRangeThroughputExceeded".into()],
-        },
-        times: 2,
-    });
+    backend
+        .inject_fault(Fault {
+            operation: Some("PutItem".into()),
+            table: Some("items".into()),
+            kind: FaultKind::Throttled {
+                code: "ThrottlingException".into(),
+                message: "Throughput exceeds the current capacity for one or more partitions.".into(),
+                reasons: vec!["TableWriteKeyRangeThroughputExceeded".into()],
+            },
+            times: Some(2),
+            after: 0,
+        })
+        .unwrap();
     let call = client.put_item(put("a")).await;
     let error = call.result.unwrap_err();
     let service = error.as_service().unwrap();

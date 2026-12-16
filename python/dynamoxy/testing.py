@@ -14,21 +14,24 @@ transactions, indexes, paging, capacity), no network, deterministic and fast.
             with pytest.raises(dynamoxy.UniqueConstraintError):
                 await users.create(User(user_id="u2", email="a@example.com", name="Bob"))
 
-Simulate failures with :func:`inject_fault` (throttling, unprocessed batch items, latency) and
-Time to Live deletion with :func:`purge_expired`. Several clients can share one
-:class:`MemoryStore`; :func:`create_tables` (or ``memory_client(tables=...)``) creates tables
-without awaiting, and ``store.clear()`` empties every table while keeping its definition, so
-tests can share the tables and start empty (``store.reset()`` deletes the tables too).
+Simulate failures with :func:`inject_fault` (throttling, unprocessed batch items, latency),
+which returns a :class:`Fault` that counts the calls it affected, and Time to Live deletion with
+:func:`purge_expired`. Several clients can share one :class:`MemoryStore`; :func:`create_tables`
+(or ``memory_client(tables=...)``) creates tables without awaiting, and :func:`clear` empties
+every table while keeping its definition, so tests can share the tables and start empty
+(:func:`reset` deletes the tables too).
 """
 
 from __future__ import annotations
 
 import contextlib
+import difflib
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from dynamoxy._core import MemoryStore
+from dynamoxy._core import Fault, MemoryStore, operation_names
 from dynamoxy.client import Client, RetryPolicy
 from dynamoxy.errors import ResourceInUseError
 
@@ -38,13 +41,18 @@ if TYPE_CHECKING:
     from dynamoxy.events import Event
 
 __all__ = [
+    "Fault",
     "MemoryStore",
     "advance_time",
     "capture_events",
+    "clear",
+    "clear_faults",
     "create_tables",
     "inject_fault",
     "memory_client",
+    "pending_faults",
     "purge_expired",
+    "reset",
     "set_time",
     "store_time",
 ]
@@ -58,6 +66,45 @@ _ERROR_CODES = {
     "access_denied": "AccessDeniedException",
     "replicated_write_conflict": "ReplicatedWriteConflictException",
 }
+
+# DynamoDB's error codes (its API reference's common and operation errors, and those the AWS SDK
+# reports): a code close to one of them but not one is a misspelling.
+_KNOWN_CODES = frozenset(
+    {
+        *_ERROR_CODES.values(),
+        "AccessDeniedException",
+        "BackupInUseException",
+        "BackupNotFoundException",
+        "ConditionalCheckFailedException",
+        "ContinuousBackupsUnavailableException",
+        "DuplicateItemException",
+        "ExpiredTokenException",
+        "IdempotentParameterMismatchException",
+        "IncompleteSignatureException",
+        "InternalFailure",
+        "InvalidRestoreTimeException",
+        "InvalidSignatureException",
+        "ItemCollectionSizeLimitExceededException",
+        "LimitExceededException",
+        "MissingAuthenticationTokenException",
+        "PointInTimeRecoveryUnavailableException",
+        "ResourceInUseException",
+        "ResourceNotFoundException",
+        "SerializationException",
+        "ServiceUnavailableException",
+        "TableAlreadyExistsException",
+        "TableInUseException",
+        "TableNotFoundException",
+        "ThrottlingException",
+        "TransactionCanceledException",
+        "TransactionInProgressException",
+        "UnrecognizedClientException",
+        "ValidationException",
+    }
+)
+
+# DynamoDB's rule for table names.
+_TABLE_NAME = re.compile(r"[A-Za-z0-9_.-]{3,255}")
 
 
 def memory_client(*, store: MemoryStore | None = None, tables: Iterable[type] = (), **options: Any) -> Client:
@@ -140,24 +187,38 @@ def inject_fault(
     target: Client | MemoryStore,
     *,
     operation: str | None = None,
-    table: str | None = None,
+    table: str | type | None = None,
     error: str | None = None,
     message: str | None = None,
     unprocessed: bool = False,
     latency: float | None = None,
     lose_response: bool = False,
     refuse_connection: bool = False,
-    times: int = 1,
+    times: int | None = 1,
+    after: int = 0,
     throttling_reasons: Sequence[str] | None = None,
-) -> None:
+) -> Fault:
     """Makes the next ``times`` matching calls fail, wait, lose their response or skip batch items.
+
+    The arguments are checked before anything is stored: a misspelt operation or error, a count
+    below 1 or a table name DynamoDB would refuse raises ``ValueError`` with what to write, so a
+    fault never waits for a call that cannot come. Faults belong to the store (every client
+    sharing it meets them) and match in the order they were injected.
+
+    Example::
+
+        fault = testing.inject_fault(client, operation="PutItem", error="throttling", times=2)
+        await users.put(user)  # retried twice, then written
+        assert fault.triggered == 2 and not fault.pending
 
     Args:
         target: An in-memory client or store.
         operation: DynamoDB operation (``"PutItem"``); every operation when omitted.
-        table: Physical table name; every table when omitted. A call matches when it uses the
-            table among others (a batch or transaction of several tables, a PartiQL statement
-            on it); ``unprocessed=True`` then returns only that table's requests unprocessed.
+            ``dynamoxy operations`` lists them.
+        table: Physical table name, or a model class (its table's name in ``target``); every
+            table when omitted. A call matches when it uses the table among others (a batch or
+            transaction of several tables, a PartiQL statement on it); ``unprocessed=True`` then
+            returns only that table's requests unprocessed. The table need not exist yet.
         error: A shortcut (``"throttling"``, ``"internal"``, ``"conflict"``, ...) or any
             DynamoDB error code.
         message: Error message.
@@ -169,15 +230,32 @@ def inject_fault(
         refuse_connection: The call fails before its request is sent, as when the connection is
             refused (or DNS, TLS or file descriptors fail): the client sees a ``TransportError``
             that sent nothing, so it retries every write, and nothing is applied.
-        times: Number of calls affected.
+        times: Number of calls affected, at least 1; ``None`` for every matching call until the
+            fault is cancelled or cleared.
+        after: Matching calls to let through first (a failure in the middle of a sequence).
         throttling_reasons: With ``error``: the ``ThrottlingReasons`` DynamoDB gives a throttling
             error (``["TableWriteKeyRangeThroughputExceeded"]``), which ``ThrottlingError.reasons``,
             ``request.throttled`` events and spans carry; each names ``table``'s ARN when it is given.
+
+    Returns:
+        The fault: ``triggered`` counts the calls it affected, ``pending`` tells whether it still
+        waits for calls, and ``cancel()`` removes it.
+
+    Raises:
+        ValueError: An argument names something that does not exist or cannot match.
+        TypeError: An argument has the wrong type, or ``target`` is not an in-memory client or store.
     """
-    code = _ERROR_CODES.get(error, error) if error is not None else None
-    _store(target).inject_fault(
+    store = _store(target)
+    _check_operation(operation)
+    code = _error_code(error)
+    table_name = _fault_table(target, table)
+    _check_count("times", times, minimum=1, optional=True)
+    _check_count("after", after, minimum=0, optional=False)
+    if isinstance(throttling_reasons, str):
+        raise TypeError("inject_fault: throttling_reasons takes a list of reasons, not one string")
+    return store.inject_fault(
         operation=operation,
-        table=table,
+        table=table_name,
         error_code=code,
         message=message,
         unprocessed=unprocessed,
@@ -185,8 +263,123 @@ def inject_fault(
         lose_response=lose_response,
         refuse_connection=refuse_connection,
         times=times,
+        after=after,
         throttling_reasons=list(throttling_reasons) if throttling_reasons is not None else None,
     )
+
+
+def _suggest(value: str, choices: Iterable[str]) -> str:
+    close = difflib.get_close_matches(value, list(choices), n=1, cutoff=0.75)
+    return f"; did you mean {close[0]!r}?" if close else "."
+
+
+def _check_operation(operation: str | None) -> None:
+    if operation is None:
+        return
+    if not isinstance(operation, str):
+        raise TypeError(f"inject_fault: operation takes a DynamoDB operation name, not {type(operation).__name__}")
+    names = operation_names()
+    if operation not in names:
+        raise ValueError(
+            f"inject_fault: unknown operation {operation!r}{_suggest(operation, names)} "
+            "Use a DynamoDB operation name such as 'PutItem' ('dynamoxy operations' lists them)."
+        )
+
+
+def _error_code(error: str | None) -> str | None:
+    if error is None:
+        return None
+    if not isinstance(error, str):
+        raise TypeError(f"inject_fault: error takes a shortcut or a DynamoDB error code, not {type(error).__name__}")
+    if error in _ERROR_CODES:
+        return _ERROR_CODES[error]
+    if error in _KNOWN_CODES:
+        return error
+    # Any other DynamoDB error code (CamelCase) is taken as it is: DynamoDB has codes that differ
+    # from known ones by little (GlobalTableNotFoundException). Anything else is a misspelt shortcut.
+    choices = [*_ERROR_CODES, *_KNOWN_CODES]
+    if re.fullmatch(r"[A-Z][A-Za-z0-9]+", error):
+        return error
+    shortcuts = ", ".join(repr(name) for name in _ERROR_CODES)
+    raise ValueError(
+        f"inject_fault: unknown error {error!r}{_suggest(error, choices)} "
+        f"Use a shortcut ({shortcuts}) or a DynamoDB error code such as 'ValidationException'."
+    )
+
+
+def _fault_table(target: Client | MemoryStore, table: str | type | None) -> str | None:
+    if table is None:
+        return None
+    if isinstance(table, type):
+        from dynamoxy.table import definitions_for
+
+        definitions = definitions_for((table,))
+        if not definitions:
+            raise TypeError(f"inject_fault: table takes a table name or a model class, not {table.__name__}")
+        logical = definitions[0].name
+        return target.table(logical).physical_name if isinstance(target, Client) else logical
+    if not isinstance(table, str):
+        raise TypeError(f"inject_fault: table takes a table name or a model class, not {type(table).__name__}")
+    if not _TABLE_NAME.fullmatch(table):
+        raise ValueError(
+            f"inject_fault: {table!r} is not a DynamoDB table name (3 to 255 letters, digits, '_', '-' and '.')"
+        )
+    if (
+        isinstance(target, Client)
+        and target.table_prefix
+        and not table.startswith(target.table_prefix)
+        and table not in target.table_names.values()
+    ):
+        raise ValueError(
+            f"inject_fault: table {table!r} lacks the client's table_prefix {target.table_prefix!r}, so no call "
+            f"of the client uses it: pass the physical name, client.table_name({table!r}), or the model class"
+        )
+    return table
+
+
+def _check_count(name: str, value: int | None, *, minimum: int, optional: bool) -> None:
+    if value is None and optional:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"inject_fault: {name} takes an int, not {type(value).__name__}")
+    if value < minimum:
+        what = (
+            "at least 1 (or None for every matching call until cleared)"
+            if optional
+            else "0 or more matching calls to let through"
+        )
+        raise ValueError(f"inject_fault: {name} must be {what}, not {value}")
+
+
+def pending_faults(target: Client | MemoryStore) -> list[Fault]:
+    """The faults of the store that still wait for calls, in the order they match in.
+
+    A test can check that nothing is left over (``assert not testing.pending_faults(client)``),
+    since leftovers fire in later tests that share the store.
+    """
+    return _store(target).pending_faults()
+
+
+def clear_faults(target: Client | MemoryStore) -> None:
+    """Removes every pending fault of the store (their :class:`Fault` handles stop being pending)."""
+    _store(target).clear_faults()
+
+
+def clear(target: Client | MemoryStore) -> None:
+    """Deletes every item of every table, and every backup, idempotency token and pending fault.
+
+    The store's clock returns to the system clock (:func:`set_time`). The tables keep their keys,
+    indexes and settings, so tests can share them and start empty.
+    """
+    _store(target).clear()
+
+
+def reset(target: Client | MemoryStore) -> None:
+    """Deletes every table, backup, idempotency token and pending fault of the store.
+
+    Its clock returns to the system clock (:func:`set_time`).
+    """
+    _store(target).reset()
 
 
 def purge_expired(target: Client | MemoryStore, at: datetime | float | None = None) -> int:

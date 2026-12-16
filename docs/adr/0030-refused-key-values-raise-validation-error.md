@@ -1,6 +1,6 @@
 # 0030: Key values a field refuses raise `ValidationError`
 
-Status: Accepted, amended by [0034](0034-query-mistakes-raise-dynamodbs-error-before-the-request.md) and [0041](0041-the-last-refused-keys-raise-validation-error.md)
+Status: Accepted, amended by [0034](0034-query-mistakes-raise-dynamodbs-error-before-the-request.md), [0037](0037-key-template-values-hold-no-separator.md) and [0041](0041-the-last-refused-keys-raise-validation-error.md)
 
 ## Context
 

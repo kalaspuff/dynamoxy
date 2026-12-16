@@ -456,7 +456,7 @@ async def test_batches_that_leave_items_unprocessed_are_recorded_as_failures() -
         (record,) = collected.records
         assert (record.error, record.items, record.requests, collected.errors) == ("UnprocessedItemsError", 0, 2, 1)
         assert [event.fields["operation"] for event in failures] == ["BatchWriteItem"]
-        client.store.clear_faults()  # type: ignore[union-attr]
+        testing.clear_faults(client)
         testing.inject_fault(client, operation="BatchGetItem", unprocessed=True, times=100)
         with dynamoxy.collect() as reads, pytest.raises(dynamoxy.UnprocessedItemsError):
             await client.model(Event).batch_get([("s", 1)])
