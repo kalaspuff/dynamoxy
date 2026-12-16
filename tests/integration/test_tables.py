@@ -307,7 +307,7 @@ async def test_indexes_added_by_another_writer_meanwhile_are_existing_indexes(
     missing = [index for index in definition.indexes if index.kind == "global"]
     assert missing
     await table.create_from(
-        dataclasses.replace(definition, indexes=[i for i in definition.indexes if i not in missing])
+        dataclasses.replace(definition, indexes=tuple(i for i in definition.indexes if i not in missing))
     )
 
     async def race(request: dynamoxy.Request, call_next: Any) -> Any:
