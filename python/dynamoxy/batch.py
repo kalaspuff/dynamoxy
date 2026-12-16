@@ -92,7 +92,13 @@ class BatchWriter:
         return request_identity(dict(key))
 
     async def put(self, item: Any) -> None:
-        """Queues a model instance (validated now; hooks run at flush)."""
+        """Queues a model instance (validated now; hooks run at flush).
+
+        Raises:
+            ItemTooLargeError: The item is over DynamoDB's 400 KB limit (models without a
+                ``before_save`` hook; for others the flush that runs the hook raises it, naming the
+                model, and keeps the other writes queued).
+        """
         repository = self._repository(type(item), item)
         repository._refuse_partial(item, "put()")
         if self.client.hooks.has("before_save", type(item)):

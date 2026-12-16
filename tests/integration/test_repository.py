@@ -2157,3 +2157,29 @@ async def test_the_batch_writer_checks_sizes_after_before_save_hooks(client: dyn
     stored = await client.model(OffloadedBlob).get("b1")
     assert stored is not None
     assert stored.data == "s3://blobs/b1"
+
+
+class HookedBlob(Model, table="hooked-blobs"):
+    """A before_save hook that leaves the item as it is."""
+
+    blob_id: Attr[str] = partition_key()
+    data: Attr[str] = field(default="")
+
+    @dynamoxy.before_save
+    def _noop(self) -> None:
+        pass
+
+
+async def test_the_batch_writer_refuses_a_hooked_item_over_the_limit_at_the_flush(client: dynamoxy.Client) -> None:
+    await client.create_tables(HookedBlob)
+    batch = client.batch_writer()
+    await batch.put(HookedBlob(blob_id="small", data="x"))
+    await batch.put(HookedBlob(blob_id="large", data="x" * 500_000))  # the hook runs at the flush
+    with dynamoxy.collect() as collected:
+        with pytest.raises(dynamoxy.ItemTooLargeError, match=r"^a HookedBlob item is too large"):
+            await batch.flush()
+    assert collected.calls == 0, "nothing was sent"
+    assert len(batch) == 1, "the other write stays queued, the oversized one is dropped"
+    await batch.flush()
+    assert await client.model(HookedBlob).get("small") is not None
+    assert await client.model(HookedBlob).get("large") is None
