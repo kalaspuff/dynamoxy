@@ -328,21 +328,31 @@ class _WritePlan:
         # kept pending (keep_snapshot), or at once for a write of a transaction, whose instance
         # the application may change before the commit.
         self.snapshot: dict[str, Any] | None = None
+        # A write alone: the owner's field values when it was called (references, not copies).
+        self.called: dict[str, Any] | None = None
 
     def keep_snapshot(self) -> None:
         """Copies the owner's field values as :attr:`snapshot`, unless the plan has one, as it is kept pending.
 
-        A write alone is kept pending only when its call ends (cancelled, or its outcome
-        unknown), before the application can change the instance again: its values then are the
-        ones it was called with, but for what its ``before_*`` hooks changed (stored by a put, and
-        dropped by the answer of an update, as settling it drops them). Copying them only then
-        spares every write that answers a deep copy of its fields.
+        A write alone keeps the values it was called with as references (:attr:`called`), and
+        deep-copies them only now, as its call ends: that spares every write that answers a deep
+        copy of its fields. A field assigned while the write was in flight (another task that
+        shares the instance, a ``before_*`` hook) keeps the value it was called with, so that the
+        assignment counts as a change since; a list, set or dict changed in place meanwhile
+        cannot be told apart, and counts as part of the write.
         """
         owner = self.owner
         if self.snapshot is not None or owner is None:
             return
-        schema = self.repository.schema
-        self.snapshot = {name: _copied(schema.adapter.get(owner, name)) for name in schema.fields}
+        adapter = self.repository.schema.adapter
+        called = self.called or {}
+        snapshot: dict[str, Any] = {}
+        for name in self.repository.schema.fields:
+            value = adapter.get(owner, name)
+            if name in called and called[name] is not value:
+                value = called[name]
+            snapshot[name] = _copied(value)
+        self.snapshot = snapshot
 
     def outdated(self, item: dict[str, Any] | None) -> bool:
         """Whether a failed condition of the item, which returned ``item``, means the plan is outdated.
@@ -1398,6 +1408,7 @@ class Repository[M]:
         # The instance's values when a put of a transaction was called (copies), for settling it
         # later (ADR 0046); a put alone takes them only if it is kept pending (_WritePlan.keep_snapshot).
         snapshot = None if standalone else {name: _copied(schema.adapter.get(instance, name)) for name in schema.fields}
+        called = {name: schema.adapter.get(instance, name) for name in schema.fields} if standalone else None
         if prepared is None:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
             if not hooked and hooks.has("before_save", type(instance)):
@@ -1496,6 +1507,7 @@ class Repository[M]:
         )
         write.owner = instance
         write.snapshot = snapshot
+        write.called = called
         return write
 
     async def _write(self, instance: M, mode: WriteMode, condition: Condition | None, *, hooked: bool = False) -> M:
@@ -1889,6 +1901,11 @@ class Repository[M]:
             if instance is not None and not standalone
             else None
         )
+        called = (
+            {name: adapter.get(instance, name) for name in schema.fields}
+            if instance is not None and standalone
+            else None
+        )
         hooks = self.client.hooks
         if not fresh and not hooked and instance is not None and hooks.has("before_update", type(instance)):
             await hooks.run("before_update", instance, self._context("update"))
@@ -2181,6 +2198,7 @@ class Repository[M]:
             write.new_version = stored_version
             write.owner = instance
             write.snapshot = snapshot
+            write.called = called
         return write
 
     def _after_removal(self, spec: FieldSpec) -> Any:

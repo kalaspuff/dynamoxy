@@ -482,3 +482,21 @@ async def test_a_write_with_a_token_of_an_instance_settles_its_own_cut_write(cli
     await cut(client, "DeleteItem", player.delete())
     assert await player.delete(token=t("del-2")) is None
     assert len(events) == 4
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_field_assigned_while_a_cut_write_was_in_flight_is_a_change_since(client: dynamoxy.Client) -> None:
+    players = client.model(Player)
+    player = await players.create(Player(player_id="p1", name="Ada"))
+
+    async def rename_in_flight(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "UpdateItem":
+            player.name = "Bo"  # another task that shares the instance, while the update is sent
+        return await call_next(request)
+
+    remove = client.use(rename_in_flight)
+    await cut(client, "UpdateItem", player.update(Player.score.add(3)))
+    remove()
+    await player.save()  # settles the update, and keeps the name assigned since it was called
+    stored = await players.get_or_raise("p1", consistent=True)
+    assert (stored.name, stored.score, player.name) == ("Bo", 3, "Bo")
