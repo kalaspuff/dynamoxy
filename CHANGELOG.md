@@ -74,6 +74,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- An upsert by key of a model with derived attributes (templates) whose item another writer
+  deleted between its read and its write is planned again and creates the item, instead of
+  raising `ConditionalCheckFailedError`.
 - Writes of models with unique attributes that read the item first (`put()` of an instance that
   was not loaded, `update()` and `delete()` by key) are planned again when another writer
   created the item, or changed its unique values, between the read and the write, as `update()`
