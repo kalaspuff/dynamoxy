@@ -505,6 +505,7 @@ class Repository[M]:
             if target.keys() == schema._key_attribute_set and all(
                 _is_stored_key_value(spec, target[spec.attribute]) for spec in schema._key_specs
             ):
+                schema.check_templates(target)
                 schema.check_prefix(target)
                 return dict(target)
             # Field values (a UUID, a datetime, ... where the attribute has the field's name).
@@ -848,6 +849,7 @@ class Repository[M]:
                     f"{model}.query(key=...): {name!r} must hold its stored value ({field.codec.key_type()}), not "
                     f"{type(value).__name__}: give field values as keyword arguments instead"
                 )
+            self.schema._check_template(field, value)
         table_sort = self.schema.sort_key
         if table_sort is not None and table_sort.attribute in key:
             self.schema.check_prefix(key)  # another entity's item otherwise

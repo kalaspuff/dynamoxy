@@ -41,6 +41,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Changed
 
+- [**breaking**] Text values of fields that key templates read must not contain the templates'
+  separators (`#` in `"ORDER#{order_id}"`): `order_id="5#LINE#1"` rendered the key of another
+  entity's item, and a `put()` replaced it. Such values raise `ValidationError` before any request
+  (constructors, writes, update actions and keys built from field values); items already stored
+  read as before, and `KeyTemplate("FILE#{path}", allow_separators=["path"])` allows them for a
+  layout that needs them. A key value given positionally or by the key field's name, the stored
+  key, must fit its template: `Shop.key("s1")` for `"SHOP#{shop_id}"` raises `ValidationError`
+  naming `shop_id=...`, where it built a key that no item of the model has
+  ([ADR 0036](docs/adr/0036-key-template-values-hold-no-separator.md),
+  [single-table design](docs/guides/single-table-design.md#separators-in-values)).
 - [**breaking**] Common query mistakes fail before the request with a `ValidationError` that
   names the field and says what to write instead, where DynamoDB answered with messages that named
   the wrong attribute or none: a `where()` on a field that is not the sort key (with the `index=`

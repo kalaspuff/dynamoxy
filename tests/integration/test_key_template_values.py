@@ -1,0 +1,196 @@
+"""Values that key templates read (ADR 0036): separators in values, and stored keys given directly."""
+
+from __future__ import annotations
+
+import enum
+import inspect
+from collections.abc import Callable
+from typing import Annotated
+
+import pytest
+from pydantic import Field
+
+import dynamoxy
+from dynamoxy import Attr, KeyTemplate, Model, PartitionKey, PydanticModel, SortKey, field, partition_key, sort_key
+from dynamoxy.schema import schema_of
+
+
+class Basket(Model, table="baskets-301", entity="Basket"):
+    pk: Attr[str] = partition_key(template="CUSTOMER#{customer_id}")
+    sk: Attr[str] = sort_key(template="BASKET#{basket_id}")
+    customer_id: Attr[str]
+    basket_id: Attr[str]
+    note: Attr[str] = field(default="")
+
+
+class Slot(Model, table="baskets-301", entity="Slot"):
+    pk: Attr[str] = partition_key(template="CUSTOMER#{customer_id}")
+    sk: Attr[str] = sort_key(template="BASKET#{basket_id}#SLOT#{n}")
+    customer_id: Attr[str]
+    basket_id: Attr[str]
+    n: Attr[int]
+    product: Attr[str] = field(default="")
+
+
+class Member(Model, table="members-301", entity="Member"):
+    """A partition template with two fields, and a derived index key."""
+
+    pk: Attr[str] = partition_key(template="ORG#{org}#USER#{user}")
+    sk: Attr[str] = sort_key(template="PROFILE")
+    org: Attr[str]
+    user: Attr[str]
+    team: Attr[str] = field(default="none")
+    gsi1pk: Attr[str] = field(template="TEAM#{team}")
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+
+
+class File(Model, table="files-301", entity="File"):
+    """A layout whose values hold the separator, allowed for one field."""
+
+    pk: Attr[str] = partition_key(template=KeyTemplate("DRIVE#{drive}", allow_separators=["drive"]))
+    sk: Attr[str] = sort_key(template=KeyTemplate("FILE#{path}#{color}", allow_separators=["path"]))
+    drive: Attr[str]
+    path: Attr[str]
+    color: Attr[Color] = field(default=Color.RED)
+
+
+class Shop(Model, table="baskets-301", entity="Shop"):
+    pk: Attr[str] = partition_key(template="SHOP#{shop_id}")
+    sk: Attr[str] = sort_key(template="PROFILE")
+    shop_id: Attr[str]
+    name: Attr[str] = field(default="")
+
+
+class Store(PydanticModel, table="baskets-301", entity="Store"):
+    pk: Annotated[str, PartitionKey(template="STORE#{store_id}")] = Field(default="", init=False)
+    sk: Annotated[str, SortKey(template="ITEM#{item_id}")] = Field(default="", init=False)
+    store_id: str
+    item_id: str
+
+
+async def _run(call: Callable[[], object]) -> None:
+    result = call()
+    if inspect.isawaitable(result):
+        await result
+
+
+SEPARATOR = r"must not contain '#', which separates the values of the key template"
+
+
+async def test_a_value_holding_the_separator_cannot_address_another_entitys_item(client: dynamoxy.Client) -> None:
+    await client.create_tables(Basket, Member)
+    slot = await Slot.create(client, customer_id="c1", basket_id="5", n=1, product="tea")
+    assert slot.sk == "BASKET#5#SLOT#1"
+    # Basket(basket_id="5#SLOT#1") would render the slot's key, and a put would replace the slot.
+    with pytest.raises(dynamoxy.ValidationError, match=rf"basket_id: {SEPARATOR} 'BASKET#{{basket_id}}'") as caught:
+        Basket(customer_id="c1", basket_id="5#SLOT#1")
+    assert caught.value.errors[0].path == "basket_id"
+    assert "5#SLOT#1" not in str(caught.value), "the message names the separator, not the value"
+    basket = Basket(customer_id="c1", basket_id="5")
+    with pytest.raises(dynamoxy.ValidationError, match=SEPARATOR):
+        basket.basket_id = "5#SLOT#1"
+    # Keys built from field values, of reads and writes alike.
+    for call in (
+        lambda: Basket.key(customer_id="c1", basket_id="5#SLOT#1"),
+        lambda: client.model(Basket).get(customer_id="c1", basket_id="5#SLOT#1"),
+        lambda: client.model(Basket).delete(Basket.key(customer_id="c1#x", basket_id="5")),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=SEPARATOR):
+            await _run(call)
+    stored = await Slot.get(client, customer_id="c1", basket_id="5", n=1)
+    assert stored is not None
+    assert stored.product == "tea"
+    # Two fields of one partition template: (a, b#USER#c) and (a#USER#b, c) would be one key.
+    with pytest.raises(dynamoxy.ValidationError, match=r"user: must not contain '#'"):
+        await Member.create(client, org="a", user="b#USER#c")
+    with pytest.raises(dynamoxy.ValidationError, match=r"org: must not contain '#'"):
+        await Member.create(client, org="a#USER#b", user="c")
+    # A derived index key reads the field too: updates of it are checked as writes are.
+    member = await Member.create(client, org="a", user="b")
+    with pytest.raises(dynamoxy.ValidationError, match=r"team: must not contain '#'.*'TEAM#\{team\}'"):
+        await client.model(Member).update(member, Member.team.set("x#y"))
+    assert (await client.model(Member).get_or_raise(org="a", user="b")).team == "none"
+
+
+async def test_allowed_separators_enums_and_other_characters(client: dynamoxy.Client) -> None:
+    await client.create_tables(File, Basket)
+    file = await File.create(client, drive="d#1", path="docs#2026#plan.md")
+    assert (file.pk, file.sk) == ("DRIVE#d#1", "FILE#docs#2026#plan.md#red")
+    assert await File.get(client, drive="d#1", path="docs#2026#plan.md", color=Color.RED) == file
+    # Characters the template does not use are values like any other.
+    basket = await Basket.create(client, customer_id="ada@example.com", basket_id="2026-12-16/a b")
+    assert basket.sk == "BASKET#2026-12-16/a b"
+    assert repr(schema_of(File).fields["sk"].template) == (
+        "KeyTemplate('FILE#{path}#{color}', allow_separators=['path'])"
+    )
+
+
+def test_allow_separators_names_fields_of_the_template() -> None:
+    with pytest.raises(ValueError, match=r"allow_separators names nope, which it does not read"):
+        KeyTemplate("FILE#{path}", allow_separators=["nope"])
+    with pytest.raises(ValueError, match=r"allow_separators is a list of field names, not a str"):
+        KeyTemplate("FILE#{path}", allow_separators="path")
+    assert KeyTemplate("ORG#{org}-{user}::{x}").separators == "#-:"
+    assert KeyTemplate("PROFILE").fits("PROFILE")
+    assert not KeyTemplate("PROFILE").fits("PROFILE2")
+    template = KeyTemplate("A#{a}#B#{b}")
+    assert template.fits("A#1#B#")
+    assert template.fits("A#x\ny#B#2")
+    assert not template.fits("A#1")
+    assert not template.fits("1#B#2")
+
+
+async def test_pydantic_models_refuse_separators_on_writes_and_keys(client: dynamoxy.Client) -> None:
+    await client.create_tables(Store)
+    store = Store(store_id="s1", item_id="i#2")
+    with pytest.raises(dynamoxy.ValidationError, match=r"item_id: must not contain '#'"):
+        await client.model(Store).put(store)
+    with pytest.raises(dynamoxy.ValidationError, match=r"item_id: must not contain '#'"):
+        Store.key(store_id="s1", item_id="i#2")
+    assert await client.model(Store).get(store_id="s1", item_id="i2") is None
+
+
+async def test_items_stored_with_a_separator_in_a_value_still_read(client: dynamoxy.Client) -> None:
+    # Items written before ADR 0036 (or by another writer) read as before.
+    await client.create_tables(Basket)
+    raw = client.model(Basket).table
+    item = {"pk": "CUSTOMER#c1", "sk": "BASKET#a#b", "_type": "Basket", "customer_id": "c1", "basket_id": "a#b"}
+    await raw.put(item)
+    found = await Basket.query(client, customer_id="c1").all()
+    assert [basket.basket_id for basket in found] == ["a#b"]
+    assert await Basket.get(client, "CUSTOMER#c1", "BASKET#a#b") == found[0]
+    with pytest.raises(dynamoxy.ValidationError, match=SEPARATOR):
+        await client.model(Basket).save(found[0])  # writing the value again is refused
+
+
+async def test_stored_keys_given_directly_must_fit_their_templates(client: dynamoxy.Client) -> None:
+    await client.create_tables(Shop)
+    shops = client.model(Shop)
+    shop = await shops.create(Shop(shop_id="s1", name="Tea"))
+    # The stored key, or the fields of its template.
+    assert Shop.key("SHOP#s1", "PROFILE") == Shop.key(shop_id="s1") == {"pk": "SHOP#s1", "sk": "PROFILE"}
+    assert await shops.get("SHOP#s1", "PROFILE") == shop
+    assert await shops.get(shop_id="s1") == shop
+    # A field value where the stored key belongs addresses no item the model writes: refused.
+    template = r"Shop\.pk: does not have the form of its template 'SHOP#\{shop_id\}'.*pass shop_id=\.\.\."
+    for call in (
+        lambda: Shop.key("s1"),
+        lambda: Shop.key(pk="s1"),
+        lambda: shops.get("s1", "PROFILE"),
+        lambda: shops.exists("s1"),
+        lambda: shops.delete({"pk": "s1", "sk": "PROFILE"}),
+        lambda: shops.update({"pk": "s1", "sk": "PROFILE"}, Shop.name.set("x")),
+        lambda: Shop.query(client, pk="s1"),
+        lambda: Shop.query(client, key={"pk": "s1"}),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=template) as caught:
+            await _run(call)
+        assert caught.value.errors[0].path == "pk"
+    with pytest.raises(dynamoxy.ValidationError, match=r"Shop\.sk: must be 'PROFILE', the template's value"):
+        Shop.key("SHOP#s1", "X")
+    with pytest.raises(dynamoxy.ValidationError, match=r"Shop\.sk: must be 'PROFILE'"):
+        Shop.key(shop_id="s1", sk="X")
+    assert (await shops.get_or_raise(shop_id="s1")).name == "Tea"

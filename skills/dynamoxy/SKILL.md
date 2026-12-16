@@ -55,7 +55,11 @@ It is authoritative for the installed version; this skill only summarizes it.
    `immutable=True` fields of loaded instances cannot change: write a copy as a new item.
    `Model.field.set(None)` removes an attribute. `None` and empty sets are stored as no
    attribute, which reads back as `None` or an empty set whatever the field's default (a
-   `set[X] | None` field reads an empty set back as `None`).
+   `set[X] | None` field reads an empty set back as `None`). Key templates
+   (`partition_key(template="USER#{user_id}")`) refuse text values that hold their separators
+   (`#`) with `ValidationError`, and positional key values are stored keys, which must fit the
+   template (`orders.get("CUSTOMER#c1", "ORDER#o1")`); prefer the template's fields
+   (`orders.get(customer_id="c1", order_id="o1")`).
 8. Catch specific errors: `ItemNotFoundError`, `ItemAlreadyExistsError`, `UniqueConstraintError`,
    `VersionConflictError`, `ConditionalCheckFailedError`, `TransactionCanceledError`
    (`.cancellation_reasons`), `ValidationError` (`.errors`), and `WriteOutcomeUnknownError` for

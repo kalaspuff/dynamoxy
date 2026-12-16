@@ -217,8 +217,40 @@ sort key condition per query:
 `orders.query(customer_id="c1").where(Order.sk.begins_with("ORDER#2026-05"))`. The entity type
 still keeps other models out (`Order.sk >= "ORDER#2026"` would reach the profile otherwise).
 
-Template values must not contain the separators you rely on: validate them (`pattern=`) when
-they come from users.
+### Separators in values
+
+The characters of a template's own text that are not letters or digits (`#` in
+`"ORDER#{order_id}"`) are its separators, and the text values of the fields it reads must not
+contain them: `order_id="5#LINE#1"` would render the sort key of another item (a line of order 5),
+and a write would replace it. Such a value raises `ValidationError` before any request, wherever
+the field's values are checked: the constructor, every write, update actions and keys built from
+field values. Its `.errors` hold a `FieldError` for the field, and the message names the separator,
+not the value ([ADR 0036](../adr/0036-key-template-values-hold-no-separator.md)). Numbers,
+datetimes, UUIDs and enum members are not checked; characters the template does not use (`@`,
+`-`, `/`) are values like any other.
+
+A layout whose values must hold a separator names their fields in a `dynamoxy.KeyTemplate`, and
+takes on telling the values apart (here the path is the last value of its key):
+
+```python
+class StoredFile(dynamoxy.Model, table="app", entity="StoredFile"):
+    pk: Attr[str] = partition_key(template="DRIVE#{drive_id}")
+    sk: Attr[str] = sort_key(template=dynamoxy.KeyTemplate("FILE#{path}", allow_separators=["path"]))
+    drive_id: Attr[str]
+    path: Attr[str]
+```
+
+Items stored before with such values (or by another writer) read as before: queries return them,
+and reads by their stored key find them. Writing the value again is refused, as a new one is.
+
+### Stored keys
+
+A key value given positionally, or by the key field's name, is the key as stored:
+`orders.get("CUSTOMER#c1", "ORDER#o1")`. It must have the template's form, its text in order
+with anything in place of each field, and a constant template must be given as itself: a field
+value where the stored key belongs, as in `orders.get("c1", "o1")`, raises `ValidationError`
+before any request, naming the fields to pass instead (`customer_id=...`). It would address an
+item that no write of the model stores.
 
 ## Generic indexes
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import builtins
 import copy
+import dataclasses
 import enum
 import functools
 import operator
@@ -97,9 +98,25 @@ class KeyTemplate:
     datetimes, the value of enums), or with a format spec: ``{created_at:%Y-%m}``, ``{n:08d}``.
     The text before the first placeholder (``"USER#"``) is the template's :attr:`prefix`, which
     queries use to select the items of one entity type in a shared partition.
+
+    The characters of the literal text that are not letters or digits (``#`` here) are the
+    template's :attr:`separators`. A text value of a field the template reads must not contain
+    them: ``order_id="5#LINE#1"`` would render ``"ORDER#5#LINE#1"``, the key of another item. Such
+    values are refused with :class:`dynamoxy.ValidationError` wherever the field's values are
+    checked (constructors, writes, updates and keys), before any request. A layout whose values must
+    hold a separator names their fields in ``allow_separators``
+    (``KeyTemplate("FILE#{path}", allow_separators=["path"])``) and takes on telling the values apart.
+
+    Args:
+        template: The template, with placeholders naming fields (``{user_id}``) and an optional
+            format spec (``{created_at:%Y-%m}``).
+        allow_separators: Fields whose values may contain the template's separators.
+
+    Raises:
+        ValueError: The template is not valid, or ``allow_separators`` names a field it does not read.
     """
 
-    def __init__(self, template: str) -> None:
+    def __init__(self, template: str, *, allow_separators: Iterable[str] = ()) -> None:
         if not isinstance(template, str) or not template:
             raise ValueError("a key template is a non-empty string such as 'USER#{user_id}'")
         try:
@@ -115,6 +132,23 @@ class KeyTemplate:
             parts.append((literal, field_name, spec or ""))
         self.template = template
         self._parts = parts
+        if isinstance(allow_separators, str):
+            raise ValueError(f"key template {template!r}: allow_separators is a list of field names, not a str")
+        allowed = frozenset(allow_separators)
+        unknown = sorted(allowed - set(self.fields))
+        if unknown:
+            raise ValueError(
+                f"key template {template!r}: allow_separators names {', '.join(unknown)}, which it does not read"
+            )
+        self.allow_separators: frozenset[str] = allowed
+        self.separators: str = "".join(
+            dict.fromkeys(char for literal, _, _ in parts for char in literal if not char.isalnum())
+        )
+        # What a value of the key can be: the literal text, anything in place of each placeholder.
+        self._shape = re.compile(
+            "".join(re.escape(literal) + (".*" if name is not None else "") for literal, name, _ in parts),
+            re.DOTALL,
+        )
 
     @property
     def fields(self) -> list[str]:
@@ -135,6 +169,14 @@ class KeyTemplate:
     def is_constant(self) -> bool:
         """Whether the template has no placeholders (``"PROFILE"``)."""
         return not self.fields
+
+    def fits(self, value: Any) -> bool:
+        """Whether a stored key value (text) has the template's form: its literal text, in order.
+
+        ``"SHOP#s1"`` fits ``"SHOP#{shop_id}"``, ``"s1"`` does not; a constant template fits only
+        itself. Values that are not text are left to the field's codec.
+        """
+        return not isinstance(value, str) or self._shape.fullmatch(value) is not None
 
     def render(self, values: Mapping[str, Any], codecs: Mapping[str, Codec[Any]]) -> str | None:
         """The key for ``values`` (Python values by field name), or ``None`` if one is missing.
@@ -194,6 +236,8 @@ class KeyTemplate:
         return problems
 
     def __repr__(self) -> str:
+        if self.allow_separators:
+            return f"KeyTemplate({self.template!r}, allow_separators={sorted(self.allow_separators)!r})"
         return f"KeyTemplate({self.template!r})"
 
 
@@ -515,6 +559,9 @@ class FieldSpec:
         repr: Shown in ``repr()``.
         description: Documentation.
         path: The class attribute (expression path) of the field.
+        separators: For a field that key templates read: ``(characters, template)`` of each
+            template whose separators its text values must not contain (see :class:`KeyTemplate`).
+            The model's schema sets it.
     """
 
     name: str
@@ -535,6 +582,7 @@ class FieldSpec:
     repr: bool = True
     description: str | None = None
     path: FieldPath[Any] | None = None
+    separators: tuple[tuple[str, str], ...] = ()
 
     @property
     def has_default(self) -> bool:
@@ -626,6 +674,16 @@ class FieldSpec:
             raise ValueError(problem)
         for validator in self.validators:
             value = validator(value)
+        if self.separators and isinstance(value, str) and not isinstance(value, enum.Enum):
+            for characters, template in self.separators:
+                found = [char for char in characters if char in value]
+                if found:
+                    # The message names the separator, not the value (values may be personal data).
+                    raise ValueError(
+                        f"must not contain {', '.join(map(repr, found))}, which separates the values of the key "
+                        f"template {template!r}: a value holding it could render another item's key (a template "
+                        "whose values must hold it names the field in KeyTemplate(..., allow_separators=...))"
+                    )
         return value
 
 
@@ -964,6 +1022,7 @@ class ModelSchema:
         self.adapter = adapter
         self.validators = validators
         self.hooks = hooks
+        fields = _with_separators(fields)
         self.fields: dict[str, FieldSpec] = {spec.name: spec for spec in fields}
         self.attributes: dict[str, FieldSpec] = {}
         for spec in fields:
@@ -1057,6 +1116,8 @@ class ModelSchema:
         self._key_specs: tuple[FieldSpec, ...] = tuple(self.key_fields())
         self._key_attributes: tuple[str, ...] = tuple(spec.attribute for spec in self._key_specs)
         self._key_attribute_set: frozenset[str] = frozenset(self._key_attributes)
+        # Key fields built by a template, whose stored values given by callers must fit it.
+        self._templated_keys: tuple[FieldSpec, ...] = tuple(spec for spec in self._key_specs if spec.template)
         # The fields a key template uses: part of the key, so updates cannot change them.
         self._key_template_fields: frozenset[str] = frozenset(
             name for spec in self._key_specs if spec.template is not None for name in spec.template.fields
@@ -1785,13 +1846,48 @@ class ModelSchema:
                 f"{self.model.__name__}.{spec.name}: {error}", [FieldError(spec.name, str(error), value)]
             ) from None
 
+    def check_templates(self, key: Mapping[str, Any]) -> None:
+        """Refuses a stored key (or key values) that its fields' key templates cannot have rendered.
+
+        A positional key value, or one given by the key field's name, is the key as stored
+        (``"SHOP#s1"``). A value without the template's form (``"s1"`` for ``"SHOP#{shop_id}"``,
+        anything but ``"PROFILE"`` for a constant template) addresses no item that the model
+        writes: refused, naming the fields to give instead.
+
+        Raises:
+            ValidationError: A value does not fit its template (the message names the template
+                and the fields, not the value; ``.errors`` holds the :class:`FieldError`).
+        """
+        for spec in self._templated_keys:
+            if spec.attribute in key:
+                self._check_template(spec, key[spec.attribute])
+
+    def _check_template(self, spec: FieldSpec, value: Any) -> None:
+        template = spec.template
+        # Index keys are left to the query: a value that no item of the model has reads nothing.
+        if template is None or spec.role is None or template.fits(value):
+            return
+        if template.is_constant:
+            problem = (
+                f"must be {template.template!r}, the template's value (leave it out of the key, or pass the stored key)"
+            )
+        else:
+            names = ", ".join(f"{name}=..." for name in dict.fromkeys(template.fields))
+            problem = (
+                f"does not have the form of its template {template.template!r}: a key value given positionally "
+                f"or as {spec.name}= is the stored key; pass {names} to build it from the template"
+            )
+        raise validation_error(f"{self.model.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem, value)])
+
     def _key_value(self, spec: FieldSpec, kwargs: dict[str, Any], positional: list[Any], used: set[str]) -> Any:
         if spec.name in kwargs:
             used.add(spec.name)
             value = kwargs[spec.name]
+            self._check_template(spec, value)
         elif spec.attribute in kwargs and spec.attribute != spec.name:
             used.add(spec.attribute)
             value = kwargs[spec.attribute]
+            self._check_template(spec, value)
         elif spec.template is not None and all(name in kwargs for name in spec.template.fields):
             components = {name: self._checked_key(self.fields[name], kwargs[name]) for name in spec.template.fields}
             used.update(spec.template.fields)
@@ -1806,6 +1902,7 @@ class ModelSchema:
                 raise ValueError(f"{self.model.__name__}.{spec.name}: no item has this key ({missing}): {why}")
         elif positional:
             value = positional.pop(0)
+            self._check_template(spec, value)
         else:
             needs = f"{spec.name}=..."
             if spec.template is not None and spec.template.fields:
@@ -1835,6 +1932,8 @@ class ModelSchema:
                 spec.attribute: spec.codec.encode(checked(spec, value))
                 for spec, value in zip(self._key_specs, args, strict=True)
             }
+            if self._templated_keys:
+                self.check_templates(key)
             self.check_prefix(key)
             return key
         positional = list(args)
@@ -1881,6 +1980,24 @@ def _float_key(value: Any) -> Any:
     return Decimal(number_text(value)) if type(value) is float else value
 
 
+def _with_separators(fields: list[FieldSpec]) -> list[FieldSpec]:
+    """``fields`` with the separators of the key templates that read each one (``FieldSpec.separators``)."""
+    separators: dict[str, list[tuple[str, str]]] = {}
+    for spec in fields:
+        template = spec.template
+        if template is None or not template.separators:
+            continue
+        for name in dict.fromkeys(template.fields):
+            if name not in template.allow_separators:
+                separators.setdefault(name, []).append((template.separators, template.template))
+    if not separators:
+        return fields
+    return [
+        dataclasses.replace(spec, separators=tuple(separators[spec.name])) if spec.name in separators else spec
+        for spec in fields
+    ]
+
+
 def _value_check(spec: FieldSpec) -> Callable[[Any], Any]:
     """:meth:`FieldSpec.check` for values that are not ``None``.
 
@@ -1896,7 +2013,7 @@ def _value_check(spec: FieldSpec) -> Callable[[Any], Any]:
         constraints.le,
         constraints.lt,
     )
-    if spec.validators or any(bound is not None for bound in bounded):
+    if spec.validators or spec.separators or any(bound is not None for bound in bounded):
         return spec.check
     return spec.codec.validate
 
