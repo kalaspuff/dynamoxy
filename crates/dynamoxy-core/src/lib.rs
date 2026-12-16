@@ -26,7 +26,7 @@ pub use client::{BatchGetResult, BatchWriteResult, Call, Client, OperationStats}
 pub use config::{ClientConfig, RetryConfig};
 pub use error::{
     CancellationReason, Error, ErrorKind, ITEM_SIZE_MESSAGE, ITEM_SIZE_MESSAGES, Result, ServiceError,
-    UPDATE_SIZE_MESSAGE, is_item_size_message,
+    ThrottlingReason, UPDATE_SIZE_MESSAGE, is_item_size_message,
 };
 pub use value::{AttributeValue, Item, Number};
 

@@ -135,6 +135,17 @@ pub enum FaultKind {
         /// Message.
         message: String,
     },
+    /// Fail with a throttling error (`code`, e.g. `ThrottlingException`) whose `ThrottlingReasons`
+    /// are `reasons` (`TableWriteKeyRangeThroughputExceeded`, ...), each naming the fault's
+    /// table (its ARN) when it has one.
+    Throttled {
+        /// Error code.
+        code: String,
+        /// Message.
+        message: String,
+        /// Throttling reasons.
+        reasons: Vec<String>,
+    },
     /// `BatchGetItem` / `BatchWriteItem` return requests unprocessed, and do not write them: those of
     /// the fault's table when it has one (the others are processed), else every request.
     Unprocessed,
@@ -345,11 +356,20 @@ impl MemoryBackend {
                 if fault.times == 0 {
                     state.faults.remove(position);
                 }
-                triggered
+                let arn = triggered.1.as_ref().and_then(|name| state.tables.get(name)).map(|table| table.arn.clone());
+                (triggered, arn)
             })
         };
-        let Some((kind, table)) = triggered else { return Ok(Triggered::default()) };
+        let Some(((kind, table), arn)) = triggered else { return Ok(Triggered::default()) };
         match kind {
+            FaultKind::Throttled { code, message, reasons } => {
+                let mut error = ServiceError::new(code, message).with_operation(operation);
+                error.throttling_reasons = reasons
+                    .into_iter()
+                    .map(|reason| crate::error::ThrottlingReason { reason, resource: arn.clone() })
+                    .collect();
+                Err(error.into())
+            }
             FaultKind::Error { code, message } => {
                 let mut error = ServiceError::new(code, message).with_operation(operation);
                 if error.kind.is_retryable() {

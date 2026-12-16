@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from dynamoxy._core import ThrottlingError
+
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping
 
@@ -351,6 +353,8 @@ class TelemetryRecorder:
             request_id = getattr(error, "request_id", None)
             if request_id:
                 span.set_attribute("aws.request_id", request_id)
+            if isinstance(error, ThrottlingError) and error.reasons:
+                span.set_attribute("dynamoxy.throttling_reasons", [reason.reason for reason in error.reasons])
             span.record_exception(error)
             span.set_status(self._otel.Status(self._otel.StatusCode.ERROR, str(error)[:500]))
 

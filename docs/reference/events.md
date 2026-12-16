@@ -11,7 +11,7 @@ Log records carry the event as `record.dynamoxy`. Change levels or disable kinds
 | Kind | Logger | Default level | Emitted by | Description |
 | --- | --- | --- | --- | --- |
 | `request.retry` | `dynamoxy.request` | info | core | A request failed with a retryable error and will be retried after a delay. |
-| `request.throttled` | `dynamoxy.request` | warning | core | DynamoDB throttled a request (ProvisionedThroughputExceeded, ThrottlingException, RequestLimitExceeded). |
+| `request.throttled` | `dynamoxy.request` | warning | core | DynamoDB throttled a request (ProvisionedThroughputExceeded, ThrottlingException, RequestLimitExceeded); `reasons` names its ThrottlingReasons and their tables or indexes, when DynamoDB gives them. |
 | `request.gave_up` | `dynamoxy.request` | error | core | A request still failed with a retryable error and gives up: after its last attempt, when the next would start past total_timeout, or when the client's retry budget has too few tokens for another (field reason: max_attempts, total_timeout or retry_budget). |
 | `request.outcome_unknown` | `dynamoxy.request` | warning | core | A write may have been applied (an attempt timed out, lost its connection or got a 5xx), and no answer settled whether it was: it was not sent again, or the next attempt's answer may be the earlier attempt's doing. |
 | `request.slow` | `dynamoxy.request` | warning | core | A request took longer than slow_operation_threshold. |
