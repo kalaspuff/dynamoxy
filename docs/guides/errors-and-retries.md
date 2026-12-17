@@ -376,6 +376,14 @@ the item.
 After 10 minutes DynamoDB forgets the token, and the write id settles the retry only while
 nothing else wrote the item: don't retry with a token that old.
 
+A token cannot tell a changed payload from a retry when the write id settles it: the same key sent
+with another amount to the same item returns the item the first request wrote, and applies
+nothing. `IdempotentParameterMismatchError` comes when the item shows no such write (another
+writer wrote it since, or the key names another item or a transaction). A handler can treat both
+alike: answer from a fresh read (`await accounts.get_or_raise(id, consistent=True)`), and refuse
+a request whose key was used with another body (409) by storing a hash of the body with the key
+where that matters.
+
 Several writes that must happen together, or a write with a record of it, go in a transaction
 with the token:
 

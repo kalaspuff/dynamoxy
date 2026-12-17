@@ -1252,7 +1252,9 @@ transaction (it is DynamoDB's `ClientRequestToken`): another write with the same
 `IdempotentParameterMismatchError` and is not applied, so a handler with several writes puts
 them in one `client.transaction(token=key)` or gives each its own token (`f"{key}:debit"`). With
 that rule, `IdempotentParameterMismatchError` on a retry means the first attempt was applied and
-another writer wrote the item since: answer from a fresh read.
+another writer wrote the item since: answer from a fresh read. The same key with another amount to
+the same item is not refused while the item still holds the first write's id: it returns the first
+result and applies nothing, so compare a hash of the body with the key's first use if that matters.
 `create()` needs no token (`ItemAlreadyExistsError` on the retry), nor does a `save()`/`put()`
 of the same values.
 
