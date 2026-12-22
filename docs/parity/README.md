@@ -10,16 +10,21 @@ needs them.
 
 [`scripts/probe_dynamodb.sh`](../../scripts/probe_dynamodb.sh) asks DynamoDB with the AWS CLI. It
 creates tables named `dynamoxy-probe-<random>-*`, logs every request and answer (account ids
-masked), and deletes the tables at the end. A maintainer with a test account runs it:
+masked), and deletes the tables at the end, also when interrupted. A maintainer with a test
+account runs it:
 
 ```bash
-AWS_PROFILE=<test-account-profile> AWS_REGION=eu-north-1 bash scripts/probe_dynamodb.sh 1   # or 2, 3
+AWS_PROFILE=<test-account-profile> AWS_REGION=eu-north-1 bash scripts/probe_dynamodb.sh 7   # or 1 to 6
 ```
 
 `DYNAMODB_PROBE_ENDPOINT=<url>` sends the same requests to an emulator. Round 1 asks the
 questions issues #84 to #106 left open; round 2 asks what round 1 left open; round 3 asks where
-LocalStack and dynamoxy's tests disagree. Write new rounds for new questions, and keep their logs
-here. The emulator logs were taken with AWS CLI 1.46.2.
+LocalStack and dynamoxy's tests disagree; round 4 what MiniStack 1.6 began to refuse; round 5
+parallel scans' cursors; round 6 what the differential test below found; round 7 what round 6
+left open. Write a new round for new questions, with every open question in it, try it against
+MiniStack, merge it, and then ask the maintainer directly to run it (the exact command, what it
+creates and costs, how long it takes, which log to send back), never through a GitHub issue. Keep
+the logs here. The emulator logs were taken with AWS CLI 1.46.2 (rounds 1 to 3) and 1.46.3.
 
 | Log | Target |
 | --- | --- |
@@ -27,6 +32,7 @@ here. The emulator logs were taken with AWS CLI 1.46.2.
 | [ministack-1.5.33-round1.log](ministack-1.5.33-round1.log), [round 2](ministack-1.5.33-round2.log), [round 3](ministack-1.5.33-round3.log) | MiniStack 1.5.33 (the emulator of dynamoxy's e2e tests and CI) |
 | [localstack-2026.3.0-round1.log](localstack-2026.3.0-round1.log), [round 2](localstack-2026.3.0-round2.log), [round 3](localstack-2026.3.0-round3.log) | LocalStack 2026.3.0, whose DynamoDB is DynamoDB Local 3.3.2 |
 | [ministack-1.6.2-round6.log](ministack-1.6.2-round6.log), [localstack-2026.3.0-round6.log](localstack-2026.3.0-round6.log) | Round 6 on MiniStack 1.6.2 and LocalStack 2026.3.0 (AWS CLI 1.46.3); DynamoDB's answers are not in yet |
+| [ministack-1.6.2-round4.log](ministack-1.6.2-round4.log), [round 5](ministack-1.6.2-round5.log), [round 7](ministack-1.6.2-round7.log) | Rounds 4, 5 and 7 on MiniStack 1.6.2; DynamoDB's answers are not in yet |
 
 ## Probing dynamoxy itself
 

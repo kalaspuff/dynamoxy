@@ -151,8 +151,11 @@ protocol issue), fix, keep the test.
   comment) when the documentation says otherwise.
 * [docs/parity](docs/parity/README.md) keeps DynamoDB's answers measured against the service, and
   MiniStack's and LocalStack's, with the probe script that asked them. Look there before guessing
-  a message or a limit; when neither it nor the documentation settles a question, add a round of
-  probes for a maintainer to run against AWS.
+  a message or a limit; when neither it nor the documentation settles a question, add the
+  question to the next round of `scripts/probe_dynamodb.sh` (one round holds every open question).
+  Merge that round into main, then ask the maintainer directly (`fctl ask`, or whoever started
+  your session) to run it, with the exact command, the commit, what it creates and roughly costs,
+  how long it takes and which log to send back. Never open a GitHub issue to get probes run.
 * `DYNAMOXY_TEST_EVENT_LOOP=uvloop uv run pytest ...` runs every async test on uvloop's event loop
   (CI does for `tests/unit/test_runtime.py` and `tests/integration` on Linux, Python 3.15);
   `tests/unit/test_runtime.py` also runs its loop scenarios on both loops by itself.
