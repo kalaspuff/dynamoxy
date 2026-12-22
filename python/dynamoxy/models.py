@@ -34,8 +34,8 @@ instance that a repository read or wrote remembers that repository and can persi
 through it::
 
     user = await User.create(client, user_id="u1", email="ada@example.com", name="Ada")
-    same = await User.get(client, "u1")
-    found = await User.query(client, index=User.by_email, email="ada@example.com").first()
+    same = await User.get(client, User.user_id.eq("u1"))
+    found = await User.query(client, User.email.eq("ada@example.com"), index=User.by_email).first()
     user.name = "Ada Lovelace"
     await user.save()  # users.save(user), where users = client.model(User)
     await user.increment(User.visits)  # users.update(user, User.visits.increment())
@@ -45,7 +45,7 @@ The client is optional: without one, model calls use the innermost ``dynamoxy.us
 scope of the current context, else the process-wide ``dynamoxy.set_default_client(client)``::
 
     with dynamoxy.use(client):
-        user = await User.get("u1")
+        user = await User.get(User.user_id.eq("u1"))
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ import types
 from collections.abc import Hashable
 from collections.abc import Set as AbstractSet
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Self, dataclass_transform, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Never, Self, dataclass_transform, overload
 
 from dynamoxy._utils import MISSING
 from dynamoxy.attributes import (
@@ -75,7 +75,7 @@ from dynamoxy.attributes import (
 from dynamoxy.client import Client
 from dynamoxy.client import _current as _current_client
 from dynamoxy.errors import FieldError, ValidationError, validation_error
-from dynamoxy.expressions import Arithmetic, IfNotExists, ListAppend, Path, UpdateAction, Value
+from dynamoxy.expressions import Arithmetic, IfNotExists, KeyValue, ListAppend, Path, UpdateAction, Value
 from dynamoxy.schema import (
     _SHARED_DEFAULTS,
     LIBRARY_BASES,
@@ -790,18 +790,21 @@ class _Persistence:
 
     @overload
     @classmethod
-    async def get(cls, client: Client, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self | None: ...
+    async def get(
+        cls, client: Client, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False
+    ) -> Self | None: ...
     @overload
     @classmethod
-    async def get(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self | None: ...
+    async def get(cls, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False) -> Self | None: ...
     @classmethod
     async def get(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self | None:
         """The item with this key, or ``None`` (``client.model(Model).get``).
 
-        The key is given as for ``Repository.get``: positional partition (and sort) values, key
-        field names, the fields their templates use, or one stored key (``{"user_id": "Ada"}``,
-        used as it is). ``consistent=True`` reads with strong
-        consistency. The instance returned is bound to ``client.model(Model)``, so its
+        The key is given as for ``Repository.get``: a value for each key field, or for each field
+        their templates use (``User.user_id.eq("u1")``), or one stored key (``{"user_id": "Ada"}``,
+        used as it is). Plain values and keyword arguments (``User.get("u1")``) are deprecated.
+        ``consistent=True`` reads with strong consistency. The instance returned is bound to
+        ``client.model(Model)``, so its
         ``save()``, ``update()``, ``delete()``, ... work.
 
         The client is optional: a first positional argument that is a ``dynamoxy.Client`` is
@@ -810,10 +813,10 @@ class _Persistence:
 
         Example::
 
-            user = await User.get(client, "u1")
-            order = await Order.get(client, customer_id="c1", order_id="o1", consistent=True)
+            user = await User.get(client, User.user_id.eq("u1"))
+            order = await Order.get(client, Order.customer_id.eq("c1"), Order.order_id.eq("o1"), consistent=True)
             with dynamoxy.use(client):
-                user = await User.get("u1")
+                user = await User.get(User.user_id.eq("u1"))
 
         Raises:
             ValueError: The key arguments are incomplete or unexpected, before any I/O.
@@ -827,19 +830,21 @@ class _Persistence:
 
     @overload
     @classmethod
-    async def get_or_raise(cls, client: Client, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self: ...
+    async def get_or_raise(
+        cls, client: Client, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False
+    ) -> Self: ...
     @overload
     @classmethod
-    async def get_or_raise(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self: ...
+    async def get_or_raise(cls, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False) -> Self: ...
     @classmethod
     async def get_or_raise(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self:
         """The item with this key (``client.model(Model).get_or_raise``), given and read as for :meth:`get`.
 
         Example::
 
-            user = await User.get_or_raise(client, "u1")
+            user = await User.get_or_raise(client, User.user_id.eq("u1"))
             with dynamoxy.use(client):
-                user = await User.get_or_raise("u1")
+                user = await User.get_or_raise(User.user_id.eq("u1"))
 
         Raises:
             ItemNotFoundError: No item of this model has this key.
@@ -854,19 +859,21 @@ class _Persistence:
 
     @overload
     @classmethod
-    async def exists(cls, client: Client, /, *key: Any, consistent: bool = False, **key_values: Any) -> bool: ...
+    async def exists(
+        cls, client: Client, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False
+    ) -> bool: ...
     @overload
     @classmethod
-    async def exists(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> bool: ...
+    async def exists(cls, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False) -> bool: ...
     @classmethod
     async def exists(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> bool:
         """Whether an item of this model has this key (``client.model(Model).exists``), given as for :meth:`get`.
 
         Example::
 
-            taken = await User.exists(client, "u1")
+            taken = await User.exists(client, User.user_id.eq("u1"))
             with dynamoxy.use(client):
-                taken = await User.exists("u1")
+                taken = await User.exists(User.user_id.eq("u1"))
 
         Raises:
             ValueError: The key arguments are incomplete or unexpected, before any I/O.
@@ -880,23 +887,36 @@ class _Persistence:
 
     @overload
     @classmethod
-    async def batch_get(cls, client: Client, keys: Iterable[Any], /, *, consistent: bool = False) -> list[Self]: ...
+    async def batch_get(
+        cls,
+        client: Client,
+        keys: Iterable[KeyValue[Self] | tuple[KeyValue[Self], ...] | Mapping[str, Any]],
+        /,
+        *,
+        consistent: bool = False,
+    ) -> list[Self]: ...
     @overload
     @classmethod
-    async def batch_get(cls, keys: Iterable[Any], /, *, consistent: bool = False) -> list[Self]: ...
+    async def batch_get(
+        cls,
+        keys: Iterable[KeyValue[Self] | tuple[KeyValue[Self], ...] | Mapping[str, Any]],
+        /,
+        *,
+        consistent: bool = False,
+    ) -> list[Self]: ...
     @classmethod
     async def batch_get(cls, client: Any, keys: Any = MISSING, /, *, consistent: bool = False) -> list[Self]:
         """Reads many items by key (``client.model(Model).batch_get``): missing keys are skipped.
 
         The instances come in the order of ``keys``, which are given as for
-        ``Repository.batch_get``: stored keys (``User.key(...)``), partition values, or
-        ``(partition, sort)`` tuples.
+        ``Repository.batch_get``: values of the key field (``User.user_id.eq("u1")``), tuples of
+        them for keys of several fields, or stored keys (``User.key(...)``).
 
         Example::
 
-            users = await User.batch_get(client, ["u1", "u2"])
+            users = await User.batch_get(client, [User.user_id.eq(user_id) for user_id in ("u1", "u2")])
             with dynamoxy.use(client):
-                orders = await Order.batch_get([("c1", "o1"), ("c1", "o2")])
+                orders = await Order.batch_get([(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))])
 
         Raises:
             ValidationError: A key value its field refuses, or ``None``, before any I/O.
@@ -918,29 +938,26 @@ class _Persistence:
         cls,
         client: Client,
         /,
-        *,
+        *values: KeyValue[Self],
         index: str | GlobalIndex | LocalIndex | None = None,
         consistent: bool = False,
-        key: Mapping[str, Any] | Any = None,
-        **key_values: Any,
+        key: Mapping[str, Any] | None = None,
     ) -> Query[Self]: ...
     @overload
     @classmethod
     def query(
         cls,
         /,
-        *,
+        *values: KeyValue[Self],
         index: str | GlobalIndex | LocalIndex | None = None,
         consistent: bool = False,
-        key: Mapping[str, Any] | Any = None,
-        **key_values: Any,
+        key: Mapping[str, Any] | None = None,
     ) -> Query[Self]: ...
     @classmethod
     def query(
         cls,
-        client: Any = MISSING,
         /,
-        *,
+        *values: Any,
         index: str | GlobalIndex | LocalIndex | None = None,
         consistent: bool = False,
         key: Mapping[str, Any] | Any = None,  # also the value of a key attribute stored as "key"
@@ -948,8 +965,9 @@ class _Persistence:
     ) -> Query[Self]:
         """Items of one partition of the table or of an index (``client.model(Model).query``).
 
-        ``key_values`` give the partition (and sort) key as field values; ``key`` gives them as
-        stored, by attribute name, used as they are (see ``Repository.query``).
+        ``values`` give the partition (and sort) key as values of fields
+        (``Order.customer_id.eq("c1")``); ``key`` gives them as stored, by attribute name, used as
+        they are (see ``Repository.query``). Keyword arguments (``customer_id="c1"``) are deprecated.
 
         It returns the immutable :class:`dynamoxy.Query` of ``Repository.query``, and reads
         nothing yet: refine it with ``where()``, ``filter()``, ``descending()``, ``limit()``, ...
@@ -960,10 +978,10 @@ class _Persistence:
 
         Example::
 
-            recent = await Order.query(client, customer_id="c1").descending().limit(10).all()
-            ada = await User.query(client, index=User.by_email, email="ada@example.com").first()
+            recent = await Order.query(client, Order.customer_id.eq("c1")).descending().limit(10).all()
+            ada = await User.query(client, User.email.eq("ada@example.com"), index=User.by_email).first()
             with dynamoxy.use(client):
-                recent = await Order.query(customer_id="c1").descending().limit(10).all()
+                recent = await Order.query(Order.customer_id.eq("c1")).descending().limit(10).all()
 
         Raises:
             ValueError: The index or the key arguments are unknown or incomplete.
@@ -972,7 +990,11 @@ class _Persistence:
                 table.
             RuntimeError: Before any I/O: no client is passed, and no ``dynamoxy.use()`` scope or default client is set.
         """
-        return _model_on(cls, client, "query").query(index=index, consistent=consistent, key=key, **key_values)
+        client: Any = MISSING
+        if values and type(values[0]) is not KeyValue:
+            client, values = values[0], values[1:]
+        repository = _model_on(cls, client, "query")
+        return repository.query(*values, index=index, consistent=consistent, key=key, **key_values)
 
     @overload
     @classmethod
@@ -1021,7 +1043,7 @@ class _Persistence:
 
         Example::
 
-            customer = await customers.get_or_raise("c1")
+            customer = await customers.get_or_raise(Customer.customer_id.eq("c1"))
             customer.name = "Ada"
             await customer.save()
 
@@ -1257,11 +1279,11 @@ class _Persistence:
 #: How the classmethods of models are called, for the messages of wrong calls.
 _USAGE = {
     "create": "`await {name}.create(client, field=value, ...)`; to write an instance, `await instance.create(client)`",
-    "get": "`await {name}.get(client, <key values>)`",
-    "get_or_raise": "`await {name}.get_or_raise(client, <key values>)`",
-    "exists": "`await {name}.exists(client, <key values>)`",
+    "get": "`await {name}.get(client, {name}.<key field>.eq(value), ...)`",
+    "get_or_raise": "`await {name}.get_or_raise(client, {name}.<key field>.eq(value), ...)`",
+    "exists": "`await {name}.exists(client, {name}.<key field>.eq(value), ...)`",
     "batch_get": "`await {name}.batch_get(client, [<key>, ...])`",
-    "query": "`{name}.query(client, <partition key field>=value, ...)`",
+    "query": "`{name}.query(client, {name}.<partition key field>.eq(value), ...)`",
     "scan": "`{name}.scan(client)`",
 }
 
@@ -1530,14 +1552,18 @@ class Model(Document, _Persistence):
         return schema.loaded_key(self) or schema.key_of(self)
 
     @classmethod
-    def key(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        """A stored primary key from values: ``User.key("u1")``, ``Order.key(customer_id="c", order_id="o")``.
+    def key(cls, *key: KeyValue[Self], **key_values: Never) -> dict[str, Any]:
+        """A stored primary key: ``User.key(User.user_id.eq("u1"))``.
+
+        Give a value for each key field, or for each field their templates use
+        (``Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))``). Plain values and
+        keyword arguments (``User.key("u1")``) are deprecated.
 
         Raises:
             ValueError: Arguments are missing or unexpected.
             ValidationError: A value its field refuses, or ``None``.
         """
-        return schema_of(cls).key_from(args, kwargs)
+        return schema_of(cls).read_key(key, key_values, "key")
 
     @property
     def is_loaded(self) -> bool:

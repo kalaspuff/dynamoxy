@@ -5,7 +5,7 @@
     async with client.transaction() as tx:
         tx.create(order)
         tx.update(account, Account.balance.add(-order.total), condition=Account.balance >= order.total)
-        tx.check(Inventory, Inventory.key(sku="A1"), Inventory.stock > 0)
+        tx.check(Inventory, Inventory.sku.eq("A1"), Inventory.stock > 0)
         tx.delete(cart)
 
 The transaction commits when the block ends without an exception. Model writes behave exactly
@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Self, overload
+from typing import TYPE_CHECKING, Any, Never, Self, overload
 
 from dynamoxy._utils import request_identity
 from dynamoxy.client import renewed_deadline
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
     from dynamoxy._pydantic import PydanticModel
     from dynamoxy.client import Client
+    from dynamoxy.expressions import KeyValue
     from dynamoxy.models import Model
     from dynamoxy.repository import Repository, _WritePlan
 
@@ -73,17 +74,17 @@ def check_token(token: str | None) -> str | None:
 
 
 class Get[M]:
-    """One read of :meth:`dynamoxy.Client.transact_get`: ``Get(User, "u1")``.
+    """One read of :meth:`dynamoxy.Client.transact_get`: ``Get(User, User.user_id.eq("u1"))``.
 
     Args:
         model: The model class.
-        key: Positional key values (partition, then sort).
-        key_values: Key fields or the fields their templates use.
+        key: A value for each key field, or for each field their templates use.
+        key_values: Deprecated, as plain values in ``key`` are: the key by field name.
     """
 
-    def __init__(self, model: type[M], *key: Any, **key_values: Any) -> None:
+    def __init__(self, model: type[M], *key: KeyValue[M], **key_values: Never) -> None:
         self.model = model
-        self.key: dict[str, Any] = schema_of(model).key_from(key, key_values)
+        self.key: dict[str, Any] = schema_of(model).read_key(key, key_values, "Get")
 
     def __repr__(self) -> str:
         return f"Get({self.model.__name__}, {self.key})"
@@ -223,7 +224,7 @@ class Transaction:
     @overload
     def update[M](
         self,
-        target: Mapping[str, Any] | tuple[Any, ...] | str | int | Decimal | bytes,
+        target: KeyValue[M] | Mapping[str, Any] | tuple[Any, ...] | str | int | Decimal | bytes,
         *actions: UpdateAction[M],
         condition: Condition[M] | None = None,
         upsert: bool = False,
@@ -284,7 +285,7 @@ class Transaction:
 
         Example::
 
-            tx.check(Account, Account.key("a1"), Account.status == "open")
+            tx.check(Account, Account.account_id.eq("a1"), Account.status == "open")
         """
         repository = self._repository(model)
         checked = as_condition(condition)

@@ -61,9 +61,9 @@ async with client.transaction() as tx:
     tx.create(order)                                   # fails the transaction if the key exists
     tx.save(customer)                                  # optimistic locking
     tx.update(account, Account.balance.add(-order.total), condition=Account.balance >= order.total)
-    tx.update(Inventory.key("sku-1"), Inventory.stock.add(-1), model=Inventory)
+    tx.update(Inventory.sku.eq("sku-1"), Inventory.stock.add(-1), model=Inventory)
     tx.delete(cart)
-    tx.check(Coupon, Coupon.key(code), Coupon.redeemed == False)  # noqa: E712 - an expression
+    tx.check(Coupon, Coupon.code.eq(code), Coupon.redeemed == False)  # noqa: E712 - an expression
 ```
 
 The transaction commits when the block ends without an exception; an exception in the block
@@ -210,9 +210,9 @@ await User.create(client, user_id="u1")
 
 ```python
 user, stored_order, missing = await client.transact_get(
-    dynamoxy.Get(User, "u1"),
-    dynamoxy.Get(Order, customer_id="c1", order_id="o1"),
-    dynamoxy.Get(Order, customer_id="c1", order_id="nope"),
+    dynamoxy.Get(User, User.user_id.eq("u1")),
+    dynamoxy.Get(Order, Order.customer_id.eq("c1"), Order.order_id.eq("o1")),
+    dynamoxy.Get(Order, Order.customer_id.eq("c1"), Order.order_id.eq("nope")),
 )
 ```
 

@@ -32,7 +32,7 @@ import types
 import typing
 from collections.abc import Mapping
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload, override
+from typing import TYPE_CHECKING, Any, ClassVar, Never, Self, cast, overload, override
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, PydanticUndefinedAnnotation, RootModel
 from pydantic import ValidationError as PydanticValidationError
@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from pydantic_core import CoreSchema
 
     from dynamoxy.codecs import DateTimeFormat
+    from dynamoxy.expressions import KeyValue
     from dynamoxy.repository import Repository
 
 __all__ = ["PydanticModel", "build_plain_schema"]
@@ -711,9 +712,9 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
         return schema.loaded_key(self) or schema.key_of(self)
 
     @classmethod
-    def key(cls, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    def key(cls, *key: KeyValue[Self], **key_values: Never) -> dict[str, Any]:
         """A stored primary key from values (see :meth:`dynamoxy.Model.key`)."""
-        return schema_of(cls).key_from(args, kwargs)
+        return schema_of(cls).read_key(key, key_values, "key")
 
     @property
     def is_loaded(self) -> bool:

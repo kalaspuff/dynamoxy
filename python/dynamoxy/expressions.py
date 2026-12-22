@@ -49,6 +49,7 @@ __all__ = [
     "Condition",
     "ExpressionBuilder",
     "F",
+    "KeyValue",
     "Operand",
     "Path",
     "UpdateAction",
@@ -442,6 +443,23 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     def __sub__(self, other: Any) -> Operand:
         return Arithmetic(self, "-", self._value(other))
 
+    # ---- key values ---------------------------------------------------------------------
+
+    @overload
+    def eq(self: Path[Decimal, _O] | Path[Decimal | None, _O], value: Decimal | int) -> KeyValue[_O]: ...
+    @overload
+    def eq(self, value: _T) -> KeyValue[_O]: ...
+    def eq(self, value: Any) -> KeyValue[Any]:
+        """The value of a key field, for reads by key: ``User.get(client, User.user_id.eq("u1"))``.
+
+        Reads by key take one for each field of the key: the key fields themselves, or the fields
+        their templates use (``Order.get(client, Order.customer_id.eq("c1"), Order.order_id.eq("o1"))``).
+        Type checkers refuse a misspelled field, a value of another type and another model's
+        field; the read checks the value like the field's values on writes. In ``filter()``,
+        ``where()`` and ``condition=``, compare with ``==`` instead, which gives a condition.
+        """
+        return KeyValue(self, value)
+
     # ---- conditions ---------------------------------------------------------------------
 
     # Decimal attributes also accept ints (``Account.balance >= 100``); the overloads say so. A
@@ -643,6 +661,24 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     def prepend(self, values: _T) -> UpdateAction[_O]:
         """``SET path = list_append(values, path)`` (the list must exist)."""
         return UpdateAction("SET", self, ListAppend(self._value(values), self))
+
+
+class KeyValue(Generic[_O]):  # noqa: UP046 - _O has a default (see there)
+    """The value of one key field, made by ``eq()``: ``User.user_id.eq("u1")``.
+
+    Reads by key (``get()``, ``get_or_raise()``, ``exists()``, ``key()``, ``query()``,
+    ``batch_get()``, :class:`dynamoxy.Get`, ...) take them in any order. ``KeyValue[User]`` is a key
+    value of ``User``'s: annotate parameters that pass one on with it.
+    """
+
+    __slots__ = ("path", "value")
+
+    def __init__(self, path: Path[Any], value: Any) -> None:
+        self.path: Path[Any] = path
+        self.value: Any = value
+
+    def __repr__(self) -> str:
+        return f"<key value of {self.path!r}>"  # never the value, which may be personal data
 
 
 def F(name: str, *elements: str | int) -> Path[Any]:  # noqa: N802 - mirrors common query-builder APIs
@@ -1001,11 +1037,12 @@ def attribute_roots(condition: Condition) -> set[str] | None:
     return roots
 
 
-def attr[T](value: T) -> Path[T]:
+def attr[T](value: T) -> Path[T, object]:
     """Types an attribute of a pydantic (or plain-annotated) model as a path.
 
     At runtime ``User.age`` already is a path; type checkers see the annotated type (``int``).
-    ``attr(User.age)`` gives them ``Path[int]``, so comparisons and updates type-check::
+    ``attr(User.age)`` gives them a ``Path[int]`` of any model's (``object``: checkers see no model
+    in the value's type), so comparisons, key values and updates type-check::
 
         repo.query(...).filter(dynamoxy.attr(User.age) >= 18)
 

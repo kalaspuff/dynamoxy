@@ -74,23 +74,31 @@ async def test_an_update_by_key_with_a_token_is_applied_once_when_retried(client
     events = settled_events(client)
     # A versioned model with updated_at: the retry is another request (a later timestamp), which
     # DynamoDB refuses for the token; the item holding the token's write id settles it.
-    await cut(client, "TransactWriteItems", players.update(Player.key("p1"), Player.score.add(5), token=t("req-1")))
-    player = await players.update(Player.key("p1"), Player.score.add(5), token=t("req-1"))
+    await cut(
+        client,
+        "TransactWriteItems",
+        players.update(Player.key(Player.player_id.eq("p1")), Player.score.add(5), token=t("req-1")),
+    )
+    player = await players.update(Player.key(Player.player_id.eq("p1")), Player.score.add(5), token=t("req-1"))
     assert player.score == 5
     # No timestamps: the same request again, which DynamoDB answers without applying it.
     action = Counter.log.append(["a"])
     await cut(
-        client, "TransactWriteItems", counters.update(Counter.key("c1"), Counter.hits.add(1), action, token=t("req-2"))
+        client,
+        "TransactWriteItems",
+        counters.update(Counter.key(Counter.counter_id.eq("c1")), Counter.hits.add(1), action, token=t("req-2")),
     )
-    counter = await counters.update(Counter.key("c1"), Counter.hits.add(1), action, token=t("req-2"))
+    counter = await counters.update(
+        Counter.key(Counter.counter_id.eq("c1")), Counter.hits.add(1), action, token=t("req-2")
+    )
     assert (counter.hits, counter.log) == (1, ["a"])
-    stored_player = await players.get_or_raise("p1", consistent=True)
-    stored_counter = await counters.get_or_raise("c1", consistent=True)
+    stored_player = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
+    stored_counter = await counters.get_or_raise(Counter.counter_id.eq("c1"), consistent=True)
     assert (stored_player.score, stored_player.version) == (5, player.version)
     assert (stored_counter.hits, stored_counter.log) == (1, ["a"])
     assert len(events) >= 1  # the mismatch was settled by the write id (an identical repeat emits nothing)
     # Another token is another update.
-    again = await players.update(Player.key("p1"), Player.score.add(5), token=t("req-3"))
+    again = await players.update(Player.key(Player.player_id.eq("p1")), Player.score.add(5), token=t("req-3"))
     assert again.score == 10
 
 
@@ -98,12 +106,12 @@ async def test_an_update_by_key_with_a_token_is_applied_once_when_retried(client
 async def test_an_update_by_key_with_a_token_that_answered_is_not_applied_again(client: dynamoxy.Client) -> None:
     counters = client.model(Counter)
     await counters.create(Counter(counter_id="c1"))
-    await counters.update(Counter.key("c1"), Counter.hits.add(1), token=t("req-1"))
-    again = await counters.update(Counter.key("c1"), Counter.hits.add(1), token=t("req-1"))
+    await counters.update(Counter.key(Counter.counter_id.eq("c1")), Counter.hits.add(1), token=t("req-1"))
+    again = await counters.update(Counter.key(Counter.counter_id.eq("c1")), Counter.hits.add(1), token=t("req-1"))
     assert again.hits == 1
     # Another writer wrote the item since: the same request is still not applied again.
-    await counters.update(Counter.key("c1"), Counter.hits.add(10))
-    third = await counters.update(Counter.key("c1"), Counter.hits.add(1), token=t("req-1"))
+    await counters.update(Counter.key(Counter.counter_id.eq("c1")), Counter.hits.add(10))
+    third = await counters.update(Counter.key(Counter.counter_id.eq("c1")), Counter.hits.add(1), token=t("req-1"))
     assert third.hits == 11
 
 
@@ -111,16 +119,22 @@ async def test_an_update_by_key_with_a_token_that_answered_is_not_applied_again(
 async def test_an_update_by_key_with_a_token_keeps_its_errors(client: dynamoxy.Client) -> None:
     players = client.model(Player)
     with pytest.raises(dynamoxy.ItemNotFoundError):
-        await players.update(Player.key("nobody"), Player.score.add(1), token=t("req-1"))
+        await players.update(Player.key(Player.player_id.eq("nobody")), Player.score.add(1), token=t("req-1"))
     await players.create(Player(player_id="p1", name="Ada"))
     with pytest.raises(dynamoxy.ConditionalCheckFailedError):
-        await players.update(Player.key("p1"), Player.score.add(1), condition=Player.name == "Bo", token=t("req-2"))
+        await players.update(
+            Player.key(Player.player_id.eq("p1")), Player.score.add(1), condition=Player.name == "Bo", token=t("req-2")
+        )
     with pytest.raises(ValueError, match="1 to 36 characters"):
-        await players.update(Player.key("p1"), Player.score.add(1), token="")
+        await players.update(Player.key(Player.player_id.eq("p1")), Player.score.add(1), token="")
     with pytest.raises(ValueError, match="1 to 36 characters"):
-        await players.delete(Player.key("p1"), token="x" * 37)
+        await players.delete(Player.key(Player.player_id.eq("p1")), token="x" * 37)
     created = await players.update(
-        Player.key("p2"), Player.name.set_if_not_exists("Bo"), Player.score.add(2), upsert=True, token=t("req-3")
+        Player.key(Player.player_id.eq("p2")),
+        Player.name.set_if_not_exists("Bo"),
+        Player.score.add(2),
+        upsert=True,
+        token=t("req-3"),
     )
     assert (created.name, created.score) == ("Bo", 2)
 
@@ -130,23 +144,31 @@ async def test_a_conditional_delete_by_key_with_a_token_succeeds_when_retried(cl
     players = client.model(Player)
     await players.create(Player(player_id="p1", name="Ada"))
     condition = Player.name == "Ada"
-    await cut(client, "TransactWriteItems", players.delete(Player.key("p1"), condition=condition, token=t("req-1")))
-    assert await players.delete(Player.key("p1"), condition=condition, token=t("req-1")) is None
-    assert await players.get("p1", consistent=True) is None
+    await cut(
+        client,
+        "TransactWriteItems",
+        players.delete(Player.key(Player.player_id.eq("p1")), condition=condition, token=t("req-1")),
+    )
+    assert await players.delete(Player.key(Player.player_id.eq("p1")), condition=condition, token=t("req-1")) is None
+    assert await players.get(Player.player_id.eq("p1"), consistent=True) is None
     # A unique model's delete deletes guard items too: the retry, planned on the missing item,
     # is another request, settled by the item being gone.
     users = client.model(User)
     await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
     user_condition = User.name == "Ada"
     token = t("req-u")
-    await cut(client, "TransactWriteItems", users.delete(User.key("u1"), condition=user_condition, token=token))
-    assert await users.delete(User.key("u1"), condition=user_condition, token=token) is None
-    assert await users.get("u1", consistent=True) is None
+    await cut(
+        client,
+        "TransactWriteItems",
+        users.delete(User.key(User.user_id.eq("u1")), condition=user_condition, token=token),
+    )
+    assert await users.delete(User.key(User.user_id.eq("u1")), condition=user_condition, token=token) is None
+    assert await users.get(User.user_id.eq("u1"), consistent=True) is None
     # Without the token, the retry fails on the item its first attempt deleted.
     await players.create(Player(player_id="p2", name="Ada"))
-    await cut(client, "DeleteItem", players.delete(Player.key("p2"), condition=condition))
+    await cut(client, "DeleteItem", players.delete(Player.key(Player.player_id.eq("p2")), condition=condition))
     with pytest.raises(dynamoxy.ConditionalCheckFailedError):
-        await players.delete(Player.key("p2"), condition=condition)
+        await players.delete(Player.key(Player.player_id.eq("p2")), condition=condition)
 
 
 @pytest.mark.usefixtures("tables")
@@ -155,12 +177,12 @@ async def test_an_instance_update_with_a_token_loaded_again_is_not_applied_twice
     # and its update with the same token is settled rather than applied on top.
     players = client.model(Player)
     await players.create(Player(player_id="p1", name="Ada"))
-    first = await players.get_or_raise("p1")
+    first = await players.get_or_raise(Player.player_id.eq("p1"))
     await cut(client, "TransactWriteItems", first.update(Player.score.add(3), token=t("req-1")))
-    second = await players.get_or_raise("p1", consistent=True)
+    second = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert second.score == 3  # the first attempt was applied
     await second.update(Player.score.add(3), token=t("req-1"))
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert (second.score, stored.score, stored.version) == (3, 3, second.version)
 
 
@@ -172,16 +194,22 @@ async def test_a_token_repeated_after_ten_minutes_is_refused_by_its_write_id() -
         await players.create(Player(player_id="p1", name="Ada"))
         await counters.create(Counter(counter_id="c1"))
         testing.set_time(client, 1_000_000)
-        await players.update(Player.key("p1"), Player.score.add(1), token=t("req-1"))
-        await counters.update(Counter.key("c1"), Counter.hits.add(1), token=t("req-2"))
+        await players.update(Player.key(Player.player_id.eq("p1")), Player.score.add(1), token=t("req-1"))
+        await counters.update(Counter.key(Counter.counter_id.eq("c1")), Counter.hits.add(1), token=t("req-2"))
         testing.advance_time(client, 11 * 60)
         events = settled_events(client)
-        assert (await players.update(Player.key("p1"), Player.score.add(1), token=t("req-1"))).score == 1
-        assert (await counters.update(Counter.key("c1"), Counter.hits.add(1), token=t("req-2"))).hits == 1
+        assert (
+            await players.update(Player.key(Player.player_id.eq("p1")), Player.score.add(1), token=t("req-1"))
+        ).score == 1
+        assert (
+            await counters.update(Counter.key(Counter.counter_id.eq("c1")), Counter.hits.add(1), token=t("req-2"))
+        ).hits == 1
         assert len(events) == 2
         # Once another writer wrote the item, the repeat is a new update (the guide says so).
-        await counters.update(Counter.key("c1"), Counter.hits.add(10))
-        assert (await counters.update(Counter.key("c1"), Counter.hits.add(1), token=t("req-2"))).hits == 12
+        await counters.update(Counter.key(Counter.counter_id.eq("c1")), Counter.hits.add(10))
+        assert (
+            await counters.update(Counter.key(Counter.counter_id.eq("c1")), Counter.hits.add(1), token=t("req-2"))
+        ).hits == 12
 
 
 @pytest.mark.usefixtures("tables")
@@ -189,10 +217,10 @@ async def test_a_token_used_for_another_write_is_refused(client: dynamoxy.Client
     counters = client.model(Counter)
     await counters.create(Counter(counter_id="c1"))
     await counters.create(Counter(counter_id="c2"))
-    await counters.update(Counter.key("c1"), Counter.hits.add(1), token=t("req-1"))
+    await counters.update(Counter.key(Counter.counter_id.eq("c1")), Counter.hits.add(1), token=t("req-1"))
     with pytest.raises(dynamoxy.IdempotentParameterMismatchError):
-        await counters.update(Counter.key("c2"), Counter.hits.add(1), token=t("req-1"))
-    assert (await counters.get_or_raise("c2", consistent=True)).hits == 0
+        await counters.update(Counter.key(Counter.counter_id.eq("c2")), Counter.hits.add(1), token=t("req-1"))
+    assert (await counters.get_or_raise(Counter.counter_id.eq("c2"), consistent=True)).hits == 0
 
 
 # ---- transactions --------------------------------------------------------------------------------
@@ -204,7 +232,7 @@ async def test_a_transaction_with_a_token_made_again_is_applied_once(client: dyn
     await players.create(Player(player_id="p1", name="Ada"))
 
     async def pay(token: str) -> None:
-        player = await players.get_or_raise("p1", consistent=True)  # each attempt reads again
+        player = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)  # each attempt reads again
         async with client.transaction(token=token) as tx:
             tx.create(Transfer(transfer_id=token, amount=Decimal(10)))
             tx.update(player, Player.coins.add(-10))
@@ -213,22 +241,22 @@ async def test_a_transaction_with_a_token_made_again_is_applied_once(client: dyn
     await cut(client, "TransactWriteItems", pay(token))
     await pay(token)  # another request (version, timestamp): settled by the write ids
     await pay(token)
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert stored.coins == -10
-    assert (await transfers.get_or_raise(token, consistent=True)).amount == 10
+    assert (await transfers.get_or_raise(Transfer.transfer_id.eq(token), consistent=True)).amount == 10
 
 
 @pytest.mark.usefixtures("tables")
 async def test_a_settled_transaction_leaves_its_instances_as_stored(client: dynamoxy.Client) -> None:
     players = client.model(Player)
     await players.create(Player(player_id="p1", name="Ada"))
-    first = await players.get_or_raise("p1", consistent=True)
+    first = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     async with client.transaction(token=t("tx-1")) as tx:
         tx.update(first, Player.score.add(2))
-    second = await players.get_or_raise("p1", consistent=True)
+    second = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     async with client.transaction(token=t("tx-1")) as tx:  # the same token, on the instance as now stored
         tx.update(second, Player.score.add(2))
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert (stored.score, second.score, second.version) == (2, 2, stored.version)
     second.name = "Bo"
     await second.save()  # its version is the stored one
@@ -249,10 +277,13 @@ async def test_a_transaction_cut_after_it_was_sent_is_settled_by_its_instances_n
     await player.save()  # settles the transaction's save of it, and writes it again
     await players.update(other, Player.score.add(4))  # the same update: not applied twice
     assert await users.delete(user) is not None  # the item is gone: deleted
-    stored, stored_other = await players.get_or_raise("p1", consistent=True), await players.get_or_raise("p2")
+    stored, stored_other = (
+        await players.get_or_raise(Player.player_id.eq("p1"), consistent=True),
+        await players.get_or_raise(Player.player_id.eq("p2")),
+    )
     assert (stored.name, stored.version) == ("Ada2", player.version)
     assert (stored_other.score, other.score, stored_other.version) == (4, 4, other.version)
-    assert await users.get("u1", consistent=True) is None
+    assert await users.get(User.user_id.eq("u1"), consistent=True) is None
     assert len(events) == 3
 
 
@@ -268,17 +299,17 @@ async def test_a_save_after_a_cut_update_keeps_the_update_and_the_changes_since(
     await cut(client, "UpdateItem", players.update(player, Player.score.add(3)))
     player.name = "Bo"  # changed after the update was called
     await player.save()
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert (stored.name, stored.score, stored.version) == ("Bo", 3, player.version)
     assert (player.name, player.score) == ("Bo", 3)
     # No version: the put requires that the update's write id is not stored, and settles it.
     await cut(client, "UpdateItem", counters.update(counter, Counter.hits.add(1), Counter.log.append(["x"])))
     await counter.save()
-    stored_counter = await counters.get_or_raise("c1", consistent=True)
+    stored_counter = await counters.get_or_raise(Counter.counter_id.eq("c1"), consistent=True)
     assert (stored_counter.hits, stored_counter.log, counter.hits) == (1, ["x"], 1)
     await cut(client, "UpdateItem", counters.update(counter, Counter.hits.add(1)))
     await counters.put(counter)
-    assert (await counters.get_or_raise("c1", consistent=True)).hits == 2
+    assert (await counters.get_or_raise(Counter.counter_id.eq("c1"), consistent=True)).hits == 2
     assert len(events) == 3
 
 
@@ -289,7 +320,7 @@ async def test_an_update_after_a_cut_save_applies_once_on_top(client: dynamoxy.C
     player.name = "Bo"
     await cut(client, "PutItem", player.save())
     await player.update(Player.score.add(2))
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert (stored.name, stored.score, stored.version) == ("Bo", 2, player.version)
 
 
@@ -302,11 +333,11 @@ async def test_a_delete_after_a_cut_write_of_another_kind_deletes(client: dynamo
     deleted = await player.delete()
     assert deleted is not None
     assert deleted.score == 2
-    assert await players.get("p1", consistent=True) is None
+    assert await players.get(Player.player_id.eq("p1"), consistent=True) is None
     user.name = "Bo"
     await cut(client, "PutItem", user.save())
     assert await user.delete() is not None
-    assert await users.get("u1", consistent=True) is None
+    assert await users.get(User.user_id.eq("u1"), consistent=True) is None
 
 
 @pytest.mark.usefixtures("tables")
@@ -321,7 +352,7 @@ async def test_a_settling_write_of_another_kind_that_is_cut_leaves_the_instance_
     await cut(client, "PutItem", player.save(), nth=2)  # the rewrite is cut
     assert player.to_dict() == before
     await player.save()  # settles whichever is stored
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert (stored.name, stored.score, stored.version) == ("Bo", 3, player.version)
 
 
@@ -333,7 +364,7 @@ async def test_a_save_after_a_cut_update_keeps_changes_made_in_place(client: dyn
     player.history.append("won")  # changed in place, after the update was called
     player.badges.add("gold")
     await player.save()
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert (stored.score, stored.history, stored.badges) == (5, ["won"], {"gold"})
 
 
@@ -346,9 +377,9 @@ async def test_a_transaction_put_does_not_replace_a_cut_update(client: dynamoxy.
     with pytest.raises(dynamoxy.TransactionCanceledError):
         async with client.transaction() as tx:
             tx.put(player)
-    assert (await players.get_or_raise("p1", consistent=True)).score == 5
+    assert (await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)).score == 5
     await players.put(player)  # alone, it settles the update
-    assert (await players.get_or_raise("p1", consistent=True)).score == 5
+    assert (await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)).score == 5
     assert player.score == 5
 
 
@@ -361,7 +392,7 @@ async def test_a_refreshed_instance_has_nothing_pending(client: dynamoxy.Client)
     assert player.score == 5
     async with client.transaction() as tx:  # holds what the update did: not canceled
         tx.put(player)
-    assert (await players.get_or_raise("p1", consistent=True)).score == 5
+    assert (await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)).score == 5
 
 
 @pytest.mark.usefixtures("tables")
@@ -387,7 +418,7 @@ async def test_a_cut_rewrite_that_settled_an_update_keeps_the_update_when_settle
     assert player.badges == set()  # as it was before the call
     player.name = "Bo"
     await player.save()
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert (stored.name, stored.badges, stored.version) == ("Bo", {"gold"}, player.version)
 
 
@@ -412,7 +443,7 @@ async def test_a_write_that_settles_its_earlier_attempt_runs_its_before_hooks_on
     calls.clear()
     await player.delete()  # made again on the item the cut update left
     assert calls == ["before_delete", "after_delete"]
-    assert await players.get("p1", consistent=True) is None
+    assert await players.get(Player.player_id.eq("p1"), consistent=True) is None
 
 
 @pytest.mark.usefixtures("tables")
@@ -425,7 +456,7 @@ async def test_a_retried_save_that_moves_a_unique_value_again_frees_every_value_
     await cut(client, "TransactWriteItems", user.save())  # applied: the guard moved from a to b
     user.email = "c@example.com"
     await user.save()  # settles the cut save, and moves the guard from b to c
-    assert (await users.get_or_raise("u1", consistent=True)).email == "c@example.com"
+    assert (await users.get_or_raise(User.user_id.eq("u1"), consistent=True)).email == "c@example.com"
     await users.create(User(user_id="u2", email="a@example.com", name="B"))
     await users.create(User(user_id="u3", email="b@example.com", name="C"))
     with pytest.raises(dynamoxy.UniqueConstraintError):
@@ -441,14 +472,14 @@ async def test_a_save_or_delete_after_a_cut_update_of_a_unique_value_keeps_the_g
     await cut(client, "TransactWriteItems", user.update(User.email.set("b@example.com")))
     user.name = "Z"
     await user.save()
-    stored = await users.get_or_raise("u1", consistent=True)
+    stored = await users.get_or_raise(User.user_id.eq("u1"), consistent=True)
     assert (stored.email, stored.name, user.email) == ("b@example.com", "Z", "b@example.com")
     await users.create(User(user_id="u2", email="a@example.com", name="B"))
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await users.create(User(user_id="u3", email="b@example.com", name="C"))
     await cut(client, "TransactWriteItems", user.update(User.email.set("c@example.com")))
     await user.delete()
-    assert await users.get("u1", consistent=True) is None
+    assert await users.get(User.user_id.eq("u1"), consistent=True) is None
     await users.create(User(user_id="u3", email="b@example.com", name="C"))
     await users.create(User(user_id="u4", email="c@example.com", name="D"))
 
@@ -464,18 +495,18 @@ async def test_a_write_with_a_token_of_an_instance_settles_its_own_cut_write(cli
     await cut(client, "UpdateItem", player.update(Player.score.add(3)))
     # The same update with a token: the cut one was applied, and is not applied again.
     await player.update(Player.score.add(3), token=t("same"))
-    assert ((await players.get_or_raise("p1", consistent=True)).score, player.score) == (3, 3)
+    assert ((await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)).score, player.score) == (3, 3)
     await cut(client, "UpdateItem", player.update(Player.score.add(1)))
     calls.clear()
     # Another update with a token: made on the item the cut one left, its hooks run once.
     await player.update(Player.history.append(["x"]), token=t("other"))
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert (stored.score, stored.history, player.score, player.version) == (4, ["x"], 4, stored.version)
     assert calls == ["before_update"]
     await cut(client, "UpdateItem", player.update(Player.score.add(1)))
     calls.clear()
     assert await player.delete(token=t("delete")) is None
-    assert await players.get("p1", consistent=True) is None
+    assert await players.get(Player.player_id.eq("p1"), consistent=True) is None
     assert calls == ["before_delete"]
     # A delete with a token after a cut delete returns as deleted.
     player = await players.create(Player(player_id="p2", name="Bo"))
@@ -498,5 +529,5 @@ async def test_a_field_assigned_while_a_cut_write_was_in_flight_is_a_change_sinc
     await cut(client, "UpdateItem", player.update(Player.score.add(3)))
     remove()
     await player.save()  # settles the update, and keeps the name assigned since it was called
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert (stored.name, stored.score, player.name) == ("Bo", 3, "Bo")

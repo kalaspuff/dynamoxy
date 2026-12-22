@@ -187,7 +187,7 @@ async def test_closed_clients_let_go_of_their_repositories() -> None:
     assert client.model(User) is not users
     assert client.model(User) is not client.model(User), "nothing is kept once closed"
     with pytest.raises(dynamoxy.ShutdownError):
-        await client.model(User).get("u1")
+        await client.model(User).get(User.user_id.eq("u1"))
 
 
 def test_deprecated_backport_matches_python_3_13() -> None:
@@ -228,11 +228,11 @@ async def test_middleware_wraps_calls_in_order() -> None:
         client.use(inner)
         await client.model(Event).put(Event(stream="s", seq=1, kind="k"))
         assert seen == ["outer:PutItem", "inner:x:Event", "outer:done:1"]
-        assert (await client.model(Event).get_or_raise("s", 1)).kind == "rewritten"
+        assert (await client.model(Event).get_or_raise(Event.stream.eq("s"), Event.seq.eq(1))).kind == "rewritten"
         remove_outer()
         remove_outer()  # removing twice is harmless
         seen.clear()
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         assert seen == ["inner:None:Event"]
 
 
@@ -253,10 +253,10 @@ async def test_middleware_removed_during_a_call_still_lets_the_others_run() -> N
 
         removes.append(client.use(once))
         client.use(guard)
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         assert seen == ["once", "guard"], "the chain the call started with"
         seen.clear()
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         assert seen == ["guard"]
 
 
@@ -276,9 +276,9 @@ async def test_middleware_added_during_a_call_applies_to_later_calls() -> None:
             return await call_next(request)
 
         client.use(adder)
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         assert seen == ["adder"]
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         assert seen == ["adder", "adder", "late"]
 
 
@@ -311,7 +311,7 @@ async def test_middleware_can_short_circuit() -> None:
 
         client.use(deny)
         with pytest.raises(PermissionError):
-            await client.model(Event).delete(Event.key("s", 1))
+            await client.model(Event).delete(Event.key(Event.stream.eq("s"), Event.seq.eq(1)))
 
 
 async def test_event_hooks() -> None:
@@ -337,7 +337,7 @@ async def test_event_hooks() -> None:
         assert created.fields["table"] == "events"
         unsubscribe()
         received.clear()
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         await client.events.drain()
         assert received == []
         with pytest.raises(ValueError, match="matches no event kind"):
@@ -399,8 +399,8 @@ async def test_metrics_and_collection() -> None:
         with dynamoxy.collect() as outer:
             await events.put(Event(stream="s", seq=1, kind="k"))
             with dynamoxy.collect() as inner:
-                await events.get("s", 1)
-                await events.query(stream="s").all()
+                await events.get(Event.stream.eq("s"), Event.seq.eq(1))
+                await events.query(Event.stream.eq("s")).all()
         assert outer.by_operation() == {"PutItem": 1, "GetItem": 1, "Query": 1}
         assert inner.calls == 2
         assert outer.write_capacity_units == 3, "the table and its two indexes"
@@ -460,7 +460,7 @@ async def test_retries_count_the_attempts_beyond_the_first_of_each_request() -> 
         assert (record.attempts, record.requests, single.retries) == (3, 1, 2)
         testing.inject_fault(client, operation="GetItem", error="throttling", times=10)
         with dynamoxy.collect() as failed, pytest.raises(dynamoxy.ThrottlingError) as caught:
-            await events.get("s", 1)
+            await events.get(Event.stream.eq("s"), Event.seq.eq(1))
         (record,) = failed.records
         assert (record.attempts, record.throttles, record.requests, failed.retries) == (5, 5, 1, 4)
         assert (caught.value.attempts, caught.value.throttles, caught.value.requests) == (5, 5, 1)
@@ -480,7 +480,7 @@ async def test_batches_that_leave_items_unprocessed_are_recorded_as_failures() -
         testing.clear_faults(client)
         testing.inject_fault(client, operation="BatchGetItem", unprocessed=True, times=100)
         with dynamoxy.collect() as reads, pytest.raises(dynamoxy.UnprocessedItemsError):
-            await client.model(Event).batch_get([("s", 1)])
+            await client.model(Event).batch_get([(Event.stream.eq("s"), Event.seq.eq(1))])
         assert [record.error for record in reads.records] == ["UnprocessedItemsError"]
 
 
@@ -489,7 +489,7 @@ async def test_collectors_follow_tasks() -> None:
         await client.create_tables(Event)
         events = client.model(Event)
         with dynamoxy.collect() as collected:
-            await asyncio.gather(*(events.get("s", seq) for seq in range(5)))
+            await asyncio.gather(*(events.get(Event.stream.eq("s"), Event.seq.eq(seq)) for seq in range(5)))
         assert collected.calls == 5
 
 
@@ -503,7 +503,7 @@ async def test_closed_clients_refuse_calls() -> None:
     assert client.closed
     assert len(closed) == 1
     with pytest.raises(dynamoxy.ShutdownError, match="closed"):
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
 
 
 async def test_clients_work_across_event_loops() -> None:
@@ -537,16 +537,16 @@ async def test_close_waits_for_async_hooks_that_use_the_client() -> None:
 
     testing.inject_fault(client, operation="GetItem", error="internal")
     with pytest.raises(dynamoxy.DynamoxyError):
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     await client.close()
     assert failures == [], "the hook could still use the client"
     reader = testing.memory_client(store=store)
-    audit_item = await reader.model(Event).get("audit", 1)
+    audit_item = await reader.model(Event).get(Event.stream.eq("audit"), Event.seq.eq(1))
     assert audit_item is not None
     assert audit_item.kind == "GetItem"
     await reader.close()
     with pytest.raises(dynamoxy.ShutdownError):
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
 
 
 async def test_hooks_may_close_the_client() -> None:
@@ -559,7 +559,7 @@ async def test_hooks_may_close_the_client() -> None:
         await client.close()  # does not wait for itself
         closed.append(client.closed)
 
-    await client.model(Event).get("s", 1)
+    await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     await asyncio.wait_for(client.events.drain(), timeout=5)
     assert closed == [True]
     await client.close()
@@ -577,7 +577,7 @@ async def test_close_leaves_hooks_of_other_event_loops_alone() -> None:
     client.on(dynamoxy.EventKind.OPERATION_SUCCEEDED, stuck)
     loop = asyncio.new_event_loop()
     try:
-        await asyncio.to_thread(loop.run_until_complete, client.model(Event).get("s", 1))
+        await asyncio.to_thread(loop.run_until_complete, client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1)))
     finally:
         loop.close()  # with the hook still pending on it
     assert started.is_set(), "the hook is pending on the closed loop"
@@ -638,13 +638,13 @@ async def test_clearing_a_store_keeps_its_tables() -> None:
         testing.inject_fault(client, operation="PutItem", error="throttling", times=10)
         store.clear()
         assert await events.count() == 0
-        assert await events.query(index=Event.by_kind, kind="k").all() == [], "index entries too"
+        assert await events.query(Event.kind.eq("k"), index=Event.by_kind).all() == [], "index entries too"
         await events.put(Event(stream="s", seq=9, kind="k")), "no fault left over"
-        assert [event.seq for event in await events.query(index=Event.by_kind, kind="k").all()] == [9]
+        assert [event.seq for event in await events.query(Event.kind.eq("k"), index=Event.by_kind).all()] == [9]
         assert (await client.table("events").time_to_live()).attribute == "expires_at"
         store.reset()
         with pytest.raises(dynamoxy.ResourceNotFoundError):
-            await events.get("s", 9)
+            await events.get(Event.stream.eq("s"), Event.seq.eq(9))
 
 
 def dynamoxy_epoch(seconds: int) -> Any:
@@ -677,7 +677,7 @@ async def test_async_hooks_are_bounded_by_hook_tasks(caplog: pytest.LogCaptureFi
 
     events = client.model(Event)
     with caplog.at_level(logging.WARNING, logger="dynamoxy"):
-        await asyncio.gather(*(events.get(stream="s", seq=seq) for seq in range(20)))
+        await asyncio.gather(*(events.get(Event.stream.eq("s"), Event.seq.eq(seq)) for seq in range(20)))
         await asyncio.sleep(0)
         assert len(started) == bound, "hook_tasks run at once"
         assert client.events.dropped_hooks == 20 - bound
@@ -687,7 +687,7 @@ async def test_async_hooks_are_bounded_by_hook_tasks(caplog: pytest.LogCaptureFi
     messages = [record.getMessage() for record in caplog.records]
     assert any(f"dropping events for async hooks: {bound} hook tasks are running" in message for message in messages)
     assert any(f"dropped {20 - bound} events for async hooks" in message for message in messages)
-    await events.get(stream="s", seq=1)
+    await events.get(Event.stream.eq("s"), Event.seq.eq(1))
     await client.events.drain()
     assert len(started) == bound + 1, "below the bound again: delivered"
     await client.close()

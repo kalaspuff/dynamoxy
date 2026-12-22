@@ -1,0 +1,138 @@
+"""Reads and writes by key with key values (``User.user_id.eq("u1")``, ADR 0047), on both backends."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+import dynamoxy
+from dynamoxy import F, Get, attr
+from tests.models import Account, Customer, Event, Order, OrderStatus, User
+
+
+@pytest.fixture
+async def app(client: dynamoxy.Client) -> dynamoxy.Client:
+    await client.create_tables(Customer, Order, Event, Account)
+    await Customer.create(client, customer_id="c1", name="Ada")
+    moment = datetime(2026, 1, 2, tzinfo=UTC)
+    await Order.create(client, customer_id="c1", order_id="o1", placed_at=moment, total=Decimal(5))
+    for seq in (1, 2, 3):
+        await Event.create(client, stream="s", seq=seq, kind="odd" if seq % 2 else "even")
+    await Account.create(client, account_id="a1", owner="ada", handle="ada")
+    return client
+
+
+async def test_reads_by_key(app: dynamoxy.Client) -> None:
+    stream, two = Event.stream.eq("s"), Event.seq.eq(2)
+    events = app.model(Event)
+    found = await Event.get(app, two, stream, consistent=True)
+    assert found is not None
+    assert found.kind == "even"
+    assert await events.get(stream, two) == await Event.get_or_raise(app, stream, two) == found
+    assert await Event.exists(app, stream, two)
+    assert not await events.exists(stream, Event.seq.eq(9))
+    with pytest.raises(dynamoxy.ItemNotFoundError):
+        await events.get_or_raise(stream, Event.seq.eq(9))
+    order = await Order.get_or_raise(app, Order.customer_id.eq("c1"), Order.order_id.eq("o1"))
+    assert order.total == Decimal(5)
+    account = await Account.get_or_raise(app, attr(Account.account_id).eq("a1"))
+    assert account.owner == "ada"
+    with dynamoxy.use(app):
+        assert await Event.get(stream, two) == found
+        assert await Account.exists(attr(Account.account_id).eq("a1"))
+
+
+async def test_batch_and_transaction_reads(app: dynamoxy.Client) -> None:
+    keys = [(Event.stream.eq("s"), Event.seq.eq(seq)) for seq in (3, 9, 1)]
+    assert [event.seq for event in await Event.batch_get(app, keys)] == [3, 1]
+    mixed = [Event.key(*keys[0]), (Event.seq.eq(2), Event.stream.eq("s"))]
+    assert [event.seq for event in await app.model(Event).batch_get(mixed)] == [3, 2]
+    accounts = await Account.batch_get(app, [attr(Account.account_id).eq(name) for name in ("a1", "a2")])
+    assert [account.account_id for account in accounts] == ["a1"]
+    customer, missing = await app.transact_get(
+        Get(Customer, Customer.customer_id.eq("c1")), Get(Event, Event.stream.eq("s"), Event.seq.eq(9))
+    )
+    assert customer is not None
+    assert customer.name == "Ada"
+    assert missing is None
+
+
+async def test_queries(app: dynamoxy.Client) -> None:
+    events, stream = app.model(Event), Event.stream.eq("s")
+    assert [event.seq for event in await Event.query(app, stream).all()] == [1, 2, 3]
+    assert [event.seq for event in await events.query(stream, Event.seq.eq(2)).all()] == [2]
+    odd = Event.query(app, Event.kind.eq("odd"), index=Event.by_kind)
+    assert [event.seq for event in await odd.all()] == [1, 3]
+    assert await events.count(stream) == 3
+    assert await events.count(Event.kind.eq("even"), index="by_kind") == 1
+    new = await Order.query(app, Order.status.eq(OrderStatus.NEW), index=Order.by_status).all()
+    assert [order.order_id for order in new] == ["o1"]
+    with pytest.raises(ValueError, match=r"Event\.kind\.eq\(\.\.\.\) gives the partition key of index 'by_kind'"):
+        events.query(Event.kind.eq("odd"))
+    with pytest.raises(ValueError, match=r"Event\.stream\.eq\(\.\.\.\) gives the table's partition key"):
+        events.query(stream, index=Event.by_kind)
+
+
+async def test_collection_queries_take_fields_of_any_of_their_models(app: dynamoxy.Client) -> None:
+    view = app.collection(Customer, Order)
+    for value in (Customer.customer_id.eq("c1"), Order.customer_id.eq("c1"), Order.pk.eq("CUSTOMER#c1")):
+        assert [type(item).__name__ for item in await view.query(value).all()] == ["Order", "Customer"]
+    assert len(await view.query(F("pk").eq("CUSTOMER#c1")).all()) == 2
+    with dynamoxy.collect() as usage:
+        with pytest.raises(ValueError, match=r"User\.user_id is a field of none of its models \(Customer, Order\)"):
+            view.query(User.user_id.eq("c1"))
+        with pytest.raises(ValueError, match="two values for customer_id"):
+            view.query(Customer.customer_id.eq("c1"), Order.customer_id.eq("c2"))
+        with pytest.raises(TypeError, match="not conditions"):
+            view.query(Order.customer_id == "c1")  # type: ignore[arg-type]
+    assert usage.calls == 0
+
+
+async def test_writes_by_key(app: dynamoxy.Client) -> None:
+    events = app.model(Event)
+    updated = await events.update((Event.stream.eq("s"), Event.seq.eq(1)), Event.kind.set("first"))
+    assert updated.kind == "first"
+    async with app.transaction() as tx:
+        tx.update(attr(Account.account_id).eq("a1"), attr(Account.balance).add(5), model=Account)
+        tx.check(Event, (Event.stream.eq("s"), Event.seq.eq(1)), Event.kind == "first")
+        tx.delete((Event.stream.eq("s"), Event.seq.eq(2)), model=Event)
+    async with app.batch_writer() as batch:
+        await batch.delete((Event.stream.eq("s"), Event.seq.eq(3)), model=Event)
+    assert [event.seq for event in await events.query(Event.stream.eq("s")).all()] == [1]
+    assert (await Account.get_or_raise(app, attr(Account.account_id).eq("a1"))).balance == 5
+    assert await events.delete((Event.stream.eq("s"), Event.seq.eq(1))) is not None
+
+
+async def test_the_deprecated_forms_read_the_same_items(app: dynamoxy.Client) -> None:
+    model: Any = Event
+    events: Any = app.model(Event)
+    view: Any = app.collection(Customer, Order)
+
+    async def seqs(query: Any) -> list[int]:
+        return [event.seq for event in await query.all()]
+
+    with pytest.warns(DeprecationWarning, match=r"get\(\) takes its key as values of fields") as warned:
+        assert (await model.get(app, "s", 1)).seq == 1
+    assert [warning.filename for warning in warned] == [__file__]
+    with pytest.warns(DeprecationWarning, match=r"get_or_raise\(\)"):
+        assert (await events.get_or_raise(stream="s", seq=1)).seq == 1
+    with pytest.warns(DeprecationWarning, match=r"exists\(\)"):
+        assert await model.exists(app, "s", seq=1)
+    with pytest.warns(DeprecationWarning, match=r"batch_get\(\)") as warned:
+        assert [event.seq for event in await model.batch_get(app, [("s", 2), ("s", 1)])] == [2, 1]
+    assert len(warned) == 1, "one warning for the call"
+    with pytest.warns(DeprecationWarning, match=r"query\(\)"):
+        assert await seqs(model.query(app, stream="s")) == [1, 2, 3]
+    with pytest.warns(DeprecationWarning, match=r"query\(\)"):
+        assert await events.count(index="by_kind", kind="odd") == 2
+    with pytest.warns(DeprecationWarning, match=r"collection query\(\)"):
+        assert len(await view.query(customer_id="c1").all()) == 2
+    with pytest.raises(TypeError, match="as values of fields only"):
+        events.query(Event.stream.eq("s"), seq=1)
+    with pytest.raises(TypeError, match="not both"):
+        view.query(Order.customer_id.eq("c1"), order_id="o1")
+    with pytest.raises(TypeError, match="not conditions"):
+        await model.batch_get(app, [Event.stream == "s"])

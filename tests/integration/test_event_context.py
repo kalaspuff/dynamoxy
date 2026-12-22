@@ -44,13 +44,13 @@ async def test_hooks_of_core_events_do_not_run_in_the_context_of_the_call_that_d
 
     async def a() -> None:
         CALLER.set("A")
-        await client.model(User).get("u1")
+        await client.model(User).get(User.user_id.eq("u1"))
 
     async def b() -> list[dynamoxy.OperationRecord]:
         CALLER.set("B")
         await asyncio.sleep(0.05)
         with dynamoxy.use(other), dynamoxy.collect() as collected:
-            await client.model(Event).get(stream="s", seq=1)
+            await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
             await asyncio.sleep(0.4)
         return collected.records
 

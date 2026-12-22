@@ -20,14 +20,17 @@ import re
 import string
 import threading
 import typing
+import warnings
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
+from pathlib import Path as FilePath
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, override
 from uuid import UUID
 
 from dynamoxy import _core
 from dynamoxy._utils import MISSING, number_text, stored_identity
+from dynamoxy.attributes import FieldPath
 from dynamoxy.codecs import (
     _UNCHANGED,
     AnyCodec,
@@ -45,12 +48,11 @@ from dynamoxy.codecs import (
 )
 from dynamoxy.constraints import GUARD_PREFIX
 from dynamoxy.errors import FieldError, ItemDecodeError, validation_error
-from dynamoxy.expressions import Path
+from dynamoxy.expressions import Condition, KeyValue, Path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
-    from dynamoxy.attributes import FieldPath
     from dynamoxy.client import Client
     from dynamoxy.codecs import DateTimeFormat
     from dynamoxy.repository import Repository
@@ -411,8 +413,6 @@ def _check_field_argument(value: object, where: str, keyword: str | None) -> Non
         TypeError: ``value`` is neither ``None``, a string nor a field (the message says to pass
             the field name as a string).
     """
-    from dynamoxy.attributes import FieldPath
-
     if value is None or isinstance(value, (str, FieldPath)):
         return
     argument = keyword or "an attribute"
@@ -1151,6 +1151,8 @@ class ModelSchema:
     def _plan(self, fields: list[FieldSpec]) -> None:
         """Precomputes what every validation, encoding and decoding does (fields never change)."""
         self._key_specs: tuple[FieldSpec, ...] = tuple(self.key_fields())
+        # The paths of the key fields (``User.user_id``), once a read by key is given their values.
+        self._key_paths: tuple[Any, ...] | None = None
         self._key_owners_cache: dict[str, tuple[FieldSpec, str]] | None = None  # once the indexes are known
         # Datetimes stored as epoch seconds or milliseconds (TTL attributes): writes round them down
         # on the instance too, which pydantic models do not do on construction.
@@ -1972,10 +1974,10 @@ class ModelSchema:
                 f"must be {template.template!r}, the template's value (leave it out of the key, or pass the stored key)"
             )
         else:
-            names = ", ".join(f"{name}=..." for name in dict.fromkeys(template.fields))
+            names = ", ".join(self.key_argument(name) for name in dict.fromkeys(template.fields))
             problem = (
-                f"does not have the form of its template {template.template!r}: a key value given positionally "
-                f"or as {spec.name}= is the stored key; pass {names} to build it from the template"
+                f"does not have the form of its template {template.template!r}: a value of "
+                f"{self.model.__name__}.{spec.name} is the stored key; pass {names} to build it from the template"
             )
         raise validation_error(f"{self.model.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem, value)])
 
@@ -2007,9 +2009,9 @@ class ModelSchema:
             value = positional.pop(0)
             self._check_template(spec, value)
         else:
-            needs = f"{spec.name}=..."
+            needs = self.key_argument(spec.name)
             if spec.template is not None and spec.template.fields:
-                needs += f" (or {', '.join(f'{name}=...' for name in spec.template.fields)})"
+                needs += f" (or {', '.join(self.key_argument(name) for name in spec.template.fields)})"
             raise ValueError(f"{self.model.__name__}: the key needs {needs}")
         return spec.codec.encode(self._checked_key(spec, value))
 
@@ -2028,6 +2030,8 @@ class ModelSchema:
         """
         if not self.is_table:
             raise TypeError(f"{self.model.__name__} is not stored in a table")
+        if args and type(args[0]) is KeyValue:
+            return self._key_from_fields(args, kwargs)
         if not kwargs and len(args) == len(self._key_specs):
             # Only positional values (the common case): each key field takes the next one.
             checked = self._checked_key
@@ -2046,10 +2050,111 @@ class ModelSchema:
         unexpected = [name for name in remaining if name not in used]
         if positional or unexpected:
             extra = [f"{len(positional)} more positional value(s)"] if positional else []
-            extra += [f"{name}=" for name in unexpected]
+            extra += [self.key_argument(name) for name in unexpected]
             raise ValueError(f"{self.model.__name__}: unexpected key arguments {', '.join(extra)}")
         self.check_prefix(key)
         return key
+
+    def _key_from_fields(self, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> dict[str, Any]:
+        """:meth:`key_from` for values of fields (``User.user_id.eq("u1")``)."""
+        if kwargs:
+            raise TypeError(f"{self.model.__name__}: {_ONE_SHAPE}")
+        paths = self._key_paths
+        if paths is None:
+            paths = self._key_paths = tuple(getattr(self.model, spec.name, None) for spec in self._key_specs)
+        if len(args) == len(paths) and not self._templated_keys:
+            # The key fields themselves, in order (the common case): no dict of the values by name.
+            key: dict[str, Any] = {}
+            for spec, path, value in zip(self._key_specs, paths, args, strict=True):
+                if type(value) is not KeyValue or value.path is not path:
+                    break
+                key[spec.attribute] = spec.codec.encode(self._checked_key(spec, value.value))
+            else:
+                self.check_prefix(key)
+                return key
+        return self.key_from((), self.named_values(args))
+
+    def named_values(self, values: Iterable[Any]) -> dict[str, Any]:
+        """The values of ``User.user_id.eq("u1")`` arguments by field name, not checked yet.
+
+        Raises:
+            TypeError: An argument is not a :class:`dynamoxy.KeyValue`.
+            ValueError: A field is another model's, is part of a value, or is given twice.
+        """
+        named: dict[str, Any] = {}
+        model = self.model
+        for value in values:
+            if type(value) is not KeyValue:
+                raise TypeError(f"{model.__name__}: {_ONE_SHAPE}, got {type(value).__name__}")
+            path = value.path
+            if isinstance(path, FieldPath):
+                if path.model is not model and not issubclass(model, path.model):
+                    raise ValueError(
+                        f"{model.__name__}: {path.model.__name__}.{path.field_name} is a field of another model"
+                    )
+                name = path.field_name
+            else:
+                name = self._name_of_path(path)
+            if name in named:
+                raise ValueError(f"{model.__name__}: the key has two values for {name}")
+            named[name] = value.value
+        return named
+
+    def _name_of_path(self, path: Path[Any]) -> str:
+        """The field that an untyped path (``F("user_id")``) names by its attribute."""
+        name = path.elements[0]
+        if len(path.elements) != 1 or not isinstance(name, str):
+            raise ValueError(f"{self.model.__name__}: a key value is a whole field's, not that of {path.shown()}")
+        return next((spec.name for spec in self.fields.values() if spec.attribute == name), name)
+
+    def read_key(self, args: tuple[Any, ...], kwargs: Mapping[str, Any], method: str) -> dict[str, Any]:
+        """:meth:`key_from` for the arguments of ``method``, warning about the untyped forms."""
+        if args and type(args[0]) is KeyValue:
+            return self._key_from_fields(args, kwargs)
+        if args or kwargs:
+            self.warn_untyped_key(args, method)
+        return self.key_from(args, kwargs)
+
+    def warn_untyped_key(self, args: Iterable[Any], method: str) -> None:
+        """Warns that ``method`` got its key as plain values or keyword arguments, deprecated in 0.9.
+
+        Raises:
+            TypeError: One of ``args`` is a condition (``User.user_id == "u1"``).
+        """
+        for value in args:
+            self.refuse_condition(value, method)
+            if type(value) is KeyValue:
+                raise TypeError(f"{self.model.__name__}: {_ONE_SHAPE}")
+        fields = [
+            name
+            for spec in self.key_fields()
+            for name in ((spec.template.fields if spec.template is not None else None) or (spec.name,))
+            if spec.template is None or not spec.template.is_constant
+        ]
+        shape = ", ".join(self.key_argument(name) for name in dict.fromkeys(fields))
+        warnings.warn(
+            f"{self.model.__name__}: {method}() takes its key as values of fields, which type checkers check "
+            f"(the table's key: {shape}); plain values and keyword arguments will be removed in dynamoxy 0.10",
+            DeprecationWarning,
+            stacklevel=2,
+            skip_file_prefixes=(_PACKAGE,),
+        )
+
+    def refuse_condition(self, value: Any, method: str) -> None:
+        """Refuses ``User.user_id == "u1"`` where ``method`` takes ``User.user_id.eq("u1")``.
+
+        Raises:
+            TypeError: ``value`` is a condition.
+        """
+        if isinstance(value, Condition):
+            name = self.model.__name__
+            raise TypeError(
+                f"{name}: {method}() takes key values, not conditions: write {name}.<field>.eq(value) instead of =="
+            )
+
+    def key_argument(self, name: str) -> str:
+        """How a call gives the value of a field, for messages: ``User.user_id.eq(...)``."""
+        return f"{self.model.__name__}.{name}.eq(...)"
 
     def index_key(self, index: IndexSpec, kwargs: Mapping[str, Any]) -> tuple[Any, dict[str, Any]]:
         """The stored partition key value of an index query from keyword arguments.
@@ -2066,6 +2171,12 @@ class ModelSchema:
             remaining.pop(name, None)
         return value, remaining
 
+
+#: How reads by key are called, for the messages of calls that mix the forms.
+_ONE_SHAPE = "the key is given as values of its fields (User.user_id.eq(...)) only"
+
+#: Where this package's code is: deprecation warnings point at the first caller outside it.
+_PACKAGE = str(FilePath(__file__).parent)
 
 #: Key value types whose ``==`` agrees with :func:`stored_identity` (exact types: not ``bool``, ``float``).
 _PLAIN_KEY_TYPES = frozenset({str, bytes, int, Decimal})

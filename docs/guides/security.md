@@ -114,7 +114,7 @@ async def list_articles(author_id: str, fields: list[str]) -> list[dict[str, Any
         attributes = [PUBLIC[name] for name in fields]
     except KeyError:
         raise ValueError("unknown field") from None  # answer 400
-    page = await articles.query(author_id=author_id).project(*attributes).page()
+    page = await articles.query(Article.author_id.eq(author_id)).project(*attributes).page()
     return page.items
 
 

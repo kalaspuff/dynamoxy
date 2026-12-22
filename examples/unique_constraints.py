@@ -22,7 +22,7 @@ class Member(dynamoxy.Model, table="members"):
 async def rename(members: dynamoxy.Repository[Member], member_id: str, display_name: str) -> Member:
     """Read-modify-write with optimistic locking: retries when someone else saved meanwhile."""
     for _ in range(3):
-        member = await members.get_or_raise(member_id)
+        member = await members.get_or_raise(Member.member_id.eq(member_id))
         member.display_name = display_name
         try:
             return await members.save(member)
@@ -51,7 +51,7 @@ async def main(client: dynamoxy.Client | None = None) -> list[str]:
         await members.create(Member(member_id="m2", email="ada@example.com", handle="grace", display_name="Grace"))
         outcomes.append("ada@example.com could be reused after the change")
 
-        stale = await members.get_or_raise("m1")
+        stale = await members.get_or_raise(Member.member_id.eq("m1"))
         await rename(members, "m1", "Ada Lovelace")
         stale.display_name = "Countess"
         try:

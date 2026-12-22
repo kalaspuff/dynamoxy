@@ -65,14 +65,14 @@ await client.model(Sale).batch_put(Sale(sale_id=f"s{n}", amount=Decimal(n), vat=
 -->
 
 ```python
-user = await User.get(client, "u1")                           # None when missing
-order = await Order.get(client, customer_id="c1", order_id="o1", consistent=True)
-recent = await Order.query(client, customer_id="c1").descending().limit(10).all()
-ada = await User.query(client, index=User.by_email, email="ada@example.com").first()
+user = await User.get(client, User.user_id.eq("u1"))  # None when missing
+order = await Order.get(client, Order.customer_id.eq("c1"), Order.order_id.eq("o1"), consistent=True)
+recent = await Order.query(client, Order.customer_id.eq("c1")).descending().limit(10).all()
+ada = await User.query(client, User.email.eq("ada@example.com"), index=User.by_email).first()
 busy = await User.scan(client).filter(User.visits > 100).all()  # reads the whole table
-ada = await User.get_or_raise(client, "u1")                   # ItemNotFoundError when missing
-known = await User.exists(client, "u1")
-many = await User.batch_get(client, ["u1", "u2"])             # missing keys are skipped
+ada = await User.get_or_raise(client, User.user_id.eq("u1"))  # ItemNotFoundError when missing
+known = await User.exists(client, User.user_id.eq("u1"))
+many = await User.batch_get(client, [User.user_id.eq("u1"), User.user_id.eq("u2")])  # missing keys are skipped
 ```
 
 `User.get(client, ...)` is `client.model(User).get(...)`, `User.query(client, ...)` is
@@ -86,21 +86,37 @@ scans, ...) is a method of the repository, `users = client.model(User)`, of its 
 scans, or of your own repository subclass. `client.model(User)` returns the same repository every time,
 so calling it where you need it costs a dictionary lookup.
 
-The client is optional: `User.get("u1")`, `User.get_or_raise("u1")`, `User.exists("u1")`,
-`User.batch_get(["u1"])`, `User.query(customer_id="c1")` and `User.scan()` use
-the client of the current `dynamoxy.use(client)` block, else the one
-`dynamoxy.set_default_client(client)` set, with the same results and types
-([getting started](getting-started.md#without-passing-the-client)). A first positional argument
-of `get` is the client only when it is a `dynamoxy.Client`; a key value never is one.
+The client is optional: `User.get(User.user_id.eq("u1"))`, `User.get_or_raise(...)`,
+`User.exists(...)`, `User.batch_get(keys)`, `User.query(...)` and `User.scan()` use the client of
+the current `dynamoxy.use(client)` block, else the one `dynamoxy.set_default_client(client)` set,
+with the same results and types ([getting started](getting-started.md#without-passing-the-client)).
+A first positional argument of `get` is the client only when it is a `dynamoxy.Client`; a key value
+never is one.
 
 ## Single items
 
+Reads by key take a value of each key field, made by `eq()` on the model's attribute, in any order.
+Type checkers refuse a misspelled field, a value of another type and another model's field
+(`User.get(client, User.user_id.eq(3))`), as they do for constructor arguments. What they cannot see
+raises `ValueError` before any request: a missing sort key, a field that is no key, an index read
+with the table's key ([ADR 0047](../adr/0047-typed-key-values.md)). `eq()` makes a key value; in
+`where()`, `filter()` and `condition=`, `==` makes a condition. Keys of several fields go to
+`batch_get()` as tuples (`(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`). For a field
+chosen at runtime, `dynamoxy.F("user_id").eq("u1")` names it by its attribute, unchecked. Annotate a
+key value you pass around `dynamoxy.KeyValue[User]`. Fields of pydantic models go through
+`dynamoxy.attr()`: `Wallet.get(client, dynamoxy.attr(Wallet.wallet_id).eq("w1"))`.
+
+Plain values (`users.get("u1")`, `users.batch_get(["u1"])`) and keyword arguments
+(`orders.query(customer_id="c1")`) still work, with a `DeprecationWarning`, until dynamoxy 0.10;
+type checkers refuse them.
+
 ```python
-user = await users.get("u1")                       # None when missing
-user = await users.get("u1", consistent=True)      # strongly consistent (2x read cost)
-user = await users.get_or_raise("u1")              # ItemNotFoundError
-order = await orders.get(customer_id="c1", order_id="o1")
-found = await users.batch_get(["u1", "u2"])        # any number of keys, order kept, missing skipped
+user = await users.get(User.user_id.eq("u1"))  # None when missing
+user = await users.get(User.user_id.eq("u1"), consistent=True)  # strongly consistent (2x read cost)
+user = await users.get_or_raise(User.user_id.eq("u1"))              # ItemNotFoundError
+order = await orders.get(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))
+# Any number of keys: the order is kept, and missing items are skipped.
+found = await users.batch_get([User.user_id.eq("u1"), User.user_id.eq("u2")])
 await users.refresh(user)                          # reload in place (consistent by default)
 ```
 
@@ -110,20 +126,20 @@ do: where another model's item has the key, `get()` returns `None`, `exists()` `
 (see [single-table design](single-table-design.md)). The guard items of unique values read as no
 item the same way (see [constraints](constraints-and-concurrency.md)).
 
-Key values are validated like the stored values, so a field's validators apply: with
-`email: Attr[str] = field(validators=(str.lower,))` as an index key,
-`users.query(index=User.by_email, email="Ada@Example.com")` finds the item stored with
-`ada@example.com`. A value the field refuses raises `ValidationError` before any request, with
-its `FieldError` in `.errors`, as the constructor does (see
-[constraints and validators](modeling.md#constraints-and-validators)).
+Key values are validated like the stored values, so a field's validators apply: with `email:
+Attr[str] = field(validators=(str.lower,))` as an index key,
+`users.query(User.email.eq("Ada@Example.com"), index=User.by_email)` finds the item stored with
+`ada@example.com`. A value the field refuses raises `ValidationError` before any request, with its
+`FieldError` in `.errors`, as the constructor does (see [constraints and
+validators](modeling.md#constraints-and-validators)).
 
-A positional key value, or one given by the key field's name, is the key as stored. For a key
-built by a template it must have the template's form: `orders.get("CUSTOMER#c1", "ORDER#o1")`,
-or better the template's fields, `orders.get(customer_id="c1", order_id="o1")`. A value that the
-template cannot have rendered (`orders.get("c1", "o1")`) raises `ValidationError` before any
-request, naming the fields to pass, rather than reading nothing; and text values of the
-template's fields must not contain its separators (`#`), which would address another item (see
-[single-table design](single-table-design.md#separators-in-values)).
+A value of the key field itself is the key as stored. For a key built by a template it must have the
+template's form: `orders.get(Order.pk.eq("CUSTOMER#c1"), Order.sk.eq("ORDER#o1"))`, or better the
+template's fields, `orders.get(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`. A value that
+the template cannot have rendered (`orders.get(Order.pk.eq("c1"), Order.sk.eq("o1"))`) raises
+`ValidationError` before any request, naming the fields to pass, rather than reading nothing; and
+text values of the template's fields must not contain its separators (`#`), which would address
+another item (see [single-table design](single-table-design.md#separators-in-values)).
 
 ## Consistency
 
@@ -134,9 +150,9 @@ read your own write, or refresh after writing (writes already refresh instances 
 response).
 
 ```python
-latest = await entries.query(account_id="a1", consistent=True).all()  # same as .consistent()
+latest = await entries.query(Entry.account_id.eq("a1"), consistent=True).all()  # same as .consistent()
 everyone = await users.scan(consistent=True).all()
-total = await orders.count(customer_id="c1", consistent=True)
+total = await orders.count(Order.customer_id.eq("c1"), consistent=True)
 ```
 
 Global secondary indexes are only eventually consistent: `consistent=True` on one raises
@@ -150,7 +166,7 @@ key condition:
 
 ```python
 query = (
-    entries.query(account_id="a1")         # partition key (by field name or template fields)
+    entries.query(Entry.account_id.eq("a1"))  # the partition key (or its template's fields)
     .where(Entry.seq.between(100, 200))    # sort key: =, <, <=, >, >=, between, begins_with
     .filter(Entry.amount > 0)              # any condition on other attributes
     .descending()                          # highest sort keys first
@@ -178,15 +194,14 @@ Queries are immutable: every builder method returns a new query.
 `ValidationError`). For a templated sort key with a constant prefix (`"ORDER#{order_id}"`), the
 `where()` condition replaces the `begins_with` dynamoxy adds otherwise.
 
-What DynamoDB refuses in a query is refused before the request, with a `ValidationError` that
-names the field and says what to write instead: a `where()` on another attribute than the sort
-key of what the query reads (a field that is the sort key of a local or global index with the
-same partition key gets the `index=` to query it with), `is_in()`, `!=`, `|`, `~` or conditions
-joined with `&` in `where()`, `begins_with()` on a number sort key, `between()` with its lower
-bound above its upper bound, and a `filter()` on the partition or sort key of what the query
-reads (scans filter on any attribute, and an index query on the table's keys). A query by an
-index's partition key without `index=` (`users.query(email=...)`) raises `ValueError` saying
-which `index=` to add.
+What DynamoDB refuses in a query is refused before the request, with a `ValidationError` that names
+the field and says what to write instead: a `where()` on another attribute than the sort key of what
+the query reads (a field that is the sort key of a local or global index with the same partition key
+gets the `index=` to query it with), `is_in()`, `!=`, `|`, `~` or conditions joined with `&` in
+`where()`, `begins_with()` on a number sort key, `between()` with its lower bound above its upper
+bound, and a `filter()` on the partition or sort key of what the query reads (scans filter on any
+attribute, and an index query on the table's keys). A query by an index's partition key without
+`index=` (`users.query(User.email.eq(...))`) raises `ValueError` saying which `index=` to add.
 
 ### Filters cost reads
 
@@ -286,9 +301,9 @@ async def migrate(order: Order) -> None: ...
 -->
 
 ```python
-async for order in orders.query(customer_id="c1").prefetch():  # exports, backfills, migrations
+async for order in orders.query(Order.customer_id.eq("c1")).prefetch():  # exports, backfills, migrations
     await migrate(order)
-paid = await orders.query(index="by_status", status="paid").hydrate().prefetch(2).all()
+paid = await orders.query(Order.status.eq("paid"), index="by_status").hydrate().prefetch(2).all()
 ```
 
 Pages, cursors, limits and errors are those of a read without it; an error of a request made
@@ -305,9 +320,9 @@ make one request at a time, and a parallel scan (`segments(n)`) overlaps its seg
 ## Indexes and projections
 
 ```python
-await orders.query(index=Order.by_customer, customer_id="c1").descending().first()
-await orders.query(index="by_status", status="paid").hydrate().all()   # fetch full items
-await orders.query(customer_id="c1").project(Order.order_id, Order.status).all()  # dicts
+await orders.query(Order.customer_id.eq("c1"), index=Order.by_customer).descending().first()
+await orders.query(Order.status.eq("paid"), index="by_status").hydrate().all()   # fetch full items
+await orders.query(Order.customer_id.eq("c1")).project(Order.order_id, Order.status).all()  # dicts
 ```
 
 Global secondary indexes are eventually consistent and cannot be read with `consistent=True`
@@ -398,9 +413,9 @@ before any request (an unsealed cursor records its segment, a sealed one is boun
 
 ## Counting
 
-`await users.count()` scans the model's items; `await orders.count(customer_id="c1")` counts a
-partition with a query. Both read every matching item (without transferring them), and ignore a
-`.project(...)`. A read whose items dynamoxy checks on the client, for a condition on a key
+`await users.count()` scans the model's items; `await orders.count(Order.customer_id.eq("c1"))`
+counts a partition with a query. Both read every matching item (without transferring them), and
+ignore a `.project(...)`. A read whose items dynamoxy checks on the client, for a condition on a key
 attribute of what a query reads (where DynamoDB refuses filters: the prefix of a model's sort keys
 once `where()` replaced it, or the entities of a collection that mixes entity names and sort key
 prefixes), transfers the keys and what the checks read instead, at the same read capacity, and
@@ -414,6 +429,6 @@ For counters that must be cheap, maintain them in an item with `update(..., X.co
 each item into its model by the type attribute:
 
 ```python
-items = await client.collection(Customer, Order).query(customer_id="c1").all()
+items = await client.collection(Customer, Order).query(Customer.customer_id.eq("c1")).all()
 customer = next(item for item in items if isinstance(item, Customer))
 ```

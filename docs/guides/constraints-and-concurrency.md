@@ -212,7 +212,7 @@ class User(dynamoxy.Model, table="users"):
 ```python
 async def add_tag(users: dynamoxy.Repository[User], user_id: str, tag: str) -> User:
     for attempt in range(5):
-        user = await users.get_or_raise(user_id, consistent=True)
+        user = await users.get_or_raise(User.user_id.eq(user_id), consistent=True)
         user.tags = user.tags | {tag}
         try:
             return await users.save(user)
@@ -226,7 +226,7 @@ The instance methods check the version the same way: `await user.save()`, `user.
 stale instance, and `await user.refresh()` reloads it before you re-apply the change.
 
 Prefer atomic updates when the change does not depend on the current value:
-`await users.update(User.key(user_id), User.tags.add({tag}))` needs no read and no retry.
+`await users.update(User.user_id.eq(user_id), User.tags.add({tag}))` needs no read and no retry.
 
 A version that a client sent back (an HTTP `If-Match` with the version it read) needs no read
 first: condition the update by key on it.
@@ -234,7 +234,7 @@ first: condition the update by key on it.
 ```python
 async def tag_if_unchanged(users: dynamoxy.Repository[User], user_id: str, tag: str, expected: str) -> User | None:
     try:
-        return await users.update(User.key(user_id), User.tags.add({tag}), condition=User.version == expected)
+        return await users.update(User.user_id.eq(user_id), User.tags.add({tag}), condition=User.version == expected)
     except dynamoxy.ItemNotFoundError:
         return None  # 404
     # ConditionalCheckFailedError: 412, its .item holds what is stored now
@@ -287,14 +287,16 @@ order = await Order.create(client, order_id="o1", status="paid")
 
 ```python
 # Never overdraw.
-await accounts.update(Account.key(account_id), Account.balance.add(-amount), condition=Account.balance >= amount)
+await accounts.update(
+    Account.account_id.eq(account_id), Account.balance.add(-amount), condition=Account.balance >= amount
+)
 
 # State machines: only move forward.
 await orders.update(order, Order.status.set("shipped"), condition=Order.status == "paid")
 
 # Rate limiting with a counter per window.
 await counters.update(
-    Counter.key(f"{user_id}#{window}"),
+    Counter.key(Counter.counter_id.eq(f"{user_id}#{window}")),
     Counter.hits.add(1),
     condition=Counter.hits.not_exists() | (Counter.hits < 100),
     upsert=True,

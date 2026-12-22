@@ -140,7 +140,7 @@ async def test_a_close_from_a_connected_hook_in_another_thread_is_no_assertion_e
         await client.connect()
     assert client.closed
     with pytest.raises(dynamoxy.ShutdownError):
-        await client.model(Event).get(stream="s", seq=1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
 
 
 async def test_a_core_client_records_the_wanted_events_before_it_is_published(
