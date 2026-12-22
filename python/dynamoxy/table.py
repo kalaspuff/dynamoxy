@@ -391,6 +391,10 @@ class Table:
     ) -> dict[str, Any] | None:
         """Updates (or creates) the item with ``key``: ``table.update(key, F("n").add(1))``.
 
+        An update whose actions only remove attributes or set elements (``remove()``,
+        ``delete()``) changes nothing of an item that does not exist: DynamoDB creates no item and
+        returns no attributes.
+
         Returns:
             The attributes selected by ``return_values``.
         """

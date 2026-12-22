@@ -358,7 +358,7 @@ def test_generated_updates_are_valid_grammar(plan: dict[str, str]) -> None:
 
 def test_expression_checks_validate_update_paths() -> None:
     # Like a request: overlapping paths are refused, not only syntax and placeholders.
-    with pytest.raises(dynamoxy.ValidationError, match="Two document paths conflict"):
+    with pytest.raises(dynamoxy.ValidationError, match="Two document paths overlap"):
         _core._check_expressions(update="SET a = :v, a = :v", values={":v": 1})
     _core._check_expressions(update="SET a = :v, b = :v", values={":v": 1})
 

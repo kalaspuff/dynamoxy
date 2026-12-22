@@ -306,9 +306,18 @@ impl Index {
     /// Validates the index key attributes an item has. `update`: the item is the result of an
     /// update expression, whose refusal of an empty key value has its own wording.
     pub fn check_item(&self, item: &Item, update: bool) -> Result<()> {
+        self.check_values(item, update, true)
+    }
+
+    /// [`Self::check_item`], with `types: false` leaving out an index key value of the wrong
+    /// type, which a transaction cancels with a reason rather than refusing as a whole.
+    pub fn check_values(&self, item: &Item, update: bool, types: bool) -> Result<()> {
         for attribute in self.key.attributes() {
             let Some(value) = item.get(&attribute.name) else { continue };
             if value.value_type() != attribute.kind.value_type() {
+                if !types {
+                    continue;
+                }
                 return Err(invalid(format!(
                     "One or more parameter values were invalid: Type mismatch for Index Key {} Expected: {} Actual: {} IndexName: {}",
                     attribute.name,
@@ -608,16 +617,24 @@ impl Table {
 
     /// Validates a full item for a write and returns its key.
     pub fn validate_item(&self, item: &Item) -> Result<StoredKey> {
-        self.validate_written(item, false)
+        self.validate_written(item, false, true)
+    }
+
+    /// [`Self::validate_item`] for a transaction's put as a request: an index key of the wrong
+    /// type cancels the transaction with a `ValidationError` reason instead (measured in
+    /// eu-north-1 on 2026-12-22, round 6, tx-index-key-type), so that an item over 400 KB later in
+    /// the request is refused first, as a whole (tx-type-then-size).
+    pub fn validate_transaction_put(&self, item: &Item) -> Result<StoredKey> {
+        self.validate_written(item, false, false)
     }
 
     /// [`Self::validate_item`] for the item an update expression leaves, with DynamoDB's messages
     /// for updates ("Item size to update has exceeded the maximum allowed size", ...).
     pub fn validate_updated(&self, item: &Item) -> Result<StoredKey> {
-        self.validate_written(item, true)
+        self.validate_written(item, true, true)
     }
 
-    fn validate_written(&self, item: &Item, update: bool) -> Result<StoredKey> {
+    fn validate_written(&self, item: &Item, update: bool, index_types: bool) -> Result<StoredKey> {
         if item.keys().any(String::is_empty) {
             return Err(invalid(crate::expr::EMPTY_NAME));
         }
@@ -646,7 +663,7 @@ impl Table {
             }));
         }
         for index in &self.indexes {
-            index.check_item(item, update)?;
+            index.check_values(item, update, index_types)?;
         }
         Ok(key)
     }

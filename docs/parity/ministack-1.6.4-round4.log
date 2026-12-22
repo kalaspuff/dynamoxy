@@ -1,0 +1,84 @@
+# dynamoxy DynamoDB probes, round 4, 2026-12-22T23:27:43Z, region us-east-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
+tables: dynamoxy-probe-e681a7-*
+## DeleteTable while the table is CREATING
+### setup: create dynamoxy-probe-e681a7-del
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-e681a7-del", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797982064, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-e681a7-del", "TableId": "024066ff-0750-49c7-892f-589fb52b4394", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+### del-creating: DeleteTable of a table still CREATING
+exit: 0
+out: {"TableDescription": {"TableName": "dynamoxy-probe-e681a7-del", "TableStatus": "DELETING", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-e681a7-del", "TableId": "024066ff-0750-49c7-892f-589fb52b4394", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+status: MISSING
+### setup: create dynamoxy-probe-e681a7-del again
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-e681a7-del", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797982067, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-e681a7-del", "TableId": "46118b6c-be55-4630-9f2e-543ca63671be", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+## DeleteTable while a global index is CREATING
+### setup: add an index
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "g", "AttributeType": "S"}], "TableName": "dynamoxy-probe-e681a7-del", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "UPDATING", "CreationDateTime": 1797982067, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-e681a7-del", "TableId": "46118b6c-be55-4630-9f2e-543ca63671be", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}, "IndexStatus": "CREATING", "Backfilling": false, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-e681a7-del/index/gsi"}], "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+### del-index-creating: DeleteTable while the index is CREATING
+exit: 255
+err: An error occurred (ResourceInUseException) when calling the DeleteTable operation: Attempt to change a resource which is still in use: Cannot delete table while indexes are being created, updated, or deleted.
+
+status: UPDATING gsi=CREATING
+status: ACTIVE gsi=ACTIVE
+### del-index-backfilling: DeleteTable while the table is ACTIVE again and the index still CREATING
+exit: 0
+out: {"TableDescription": {"TableName": "dynamoxy-probe-e681a7-del", "TableStatus": "DELETING", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-e681a7-del", "TableId": "46118b6c-be55-4630-9f2e-543ca63671be", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+## UpdateTimeToLive twice
+### setup: create dynamoxy-probe-e681a7-ttl2
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-e681a7-ttl2", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797982075, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-e681a7-ttl2", "TableId": "32cf07f8-d41c-45aa-8b3a-420398381dd7", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+### ttl-enable: UpdateTimeToLive: enable
+exit: 0
+out: {"TimeToLiveSpecification": {"Enabled": true, "AttributeName": "expires"}}
+
+### ttl-describe: DescribeTimeToLive right after
+exit: 0
+out: {"TimeToLiveDescription": {"TimeToLiveStatus": "ENABLED", "AttributeName": "expires"}}
+
+### ttl-disable: UpdateTimeToLive: disable at once
+exit: 255
+err: An error occurred (ValidationException) when calling the UpdateTimeToLive operation: Time to live has been modified multiple times within a fixed interval
+
+### ttl-enable-again: UpdateTimeToLive: enable again (already enabled)
+exit: 255
+err: An error occurred (ValidationException) when calling the UpdateTimeToLive operation: TimeToLive is already enabled
+
+## Point-in-time restores
+### setup: item
+exit: 0
+
+### pitr-enable: UpdateContinuousBackups: enable
+exit: 0
+out: {"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1797982079.0, "LatestRestorableDateTime": 1797982079.0}}}
+
+### setup: item
+exit: 0
+
+### pitr-window: DescribeContinuousBackups 20 s after enabling it
+exit: 0
+out: {"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1797982079.0, "LatestRestorableDateTime": 1797982079.0}}}
+
+### pitr-latest: RestoreTableToPointInTime with UseLatestRestorableTime
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-e681a7-pitr-latest", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "CREATING", "CreationDateTime": 1797982101, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 200, "ItemCount": 1, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-e681a7-pitr-latest", "TableId": "8a70d19c-c20a-4e85-9e3f-7a466cb52120", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "RestoreSummary": {"SourceTableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-e681a7-ttl2", "RestoreDateTime": 1797982079.0, "RestoreInProgress": true}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+### pitr-now: RestoreTableToPointInTime at the current time (after the latest restorable time)
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-e681a7-pitr-now", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "CREATING", "CreationDateTime": 1797982102, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 400, "ItemCount": 2, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-e681a7-pitr-now", "TableId": "9be99840-a973-48db-aa3c-0fa34d359269", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "RestoreSummary": {"SourceTableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-e681a7-ttl2", "RestoreDateTime": 1797982101.0, "RestoreInProgress": true}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+### pitr-latest-items: Scan of the table restored to the latest restorable time
+exit: 0
+out: {"Items": [{"pk": {"S": "before"}}], "Count": 1, "ScannedCount": 1, "ConsumedCapacity": null}
+
+## cleanup
+!!! dynamoxy-probe-e681a7-del not active after 900s: MISSING
+deleted dynamoxy-probe-e681a7-ttl2
+deleted dynamoxy-probe-e681a7-pitr-latest
+deleted dynamoxy-probe-e681a7-pitr-now

@@ -1486,9 +1486,9 @@ def matches_key_type(value: Any, kind: KeyType) -> bool:
 
 #: Where MiniStack 1.6 answers otherwise than DynamoDB: (what MiniStack does, what shows that
 #: DynamoDB answers as the in-memory backend, the case). The first that matches names the
-#: difference; docs/parity/README.md lists them. "DynamoDB Local" is LocalStack 2026.3.0's, AWS's
-#: own emulator, which answered each such case as the in-memory backend does; round 6 of
-#: scripts/probe_dynamodb.sh asks DynamoDB itself where nothing else settles a case.
+#: difference; docs/parity/README.md lists them. "round 6" is DynamoDB's answer in eu-north-1 on
+#: 2026-12-22 (docs/parity/aws-eu-north-1-2026-12-22-round6.log); "DynamoDB Local" is LocalStack
+#: 2026.3.0's, AWS's own emulator, for a case DynamoDB has not answered yet (round 7 asks).
 type Case = Callable[[Quirk], bool]
 QUIRKS: list[tuple[str, str, Case]] = [
     (
@@ -1528,11 +1528,6 @@ QUIRKS: list[tuple[str, str, Case]] = [
         too_large,
     ),
     (
-        "adds no item for an update of a missing item that leaves only its key",
-        "API reference, UpdateItem: it 'adds a new item to the table if it does not already exist'; DynamoDB Local",
-        adds_no_key_only_item,
-    ),
-    (
         "stores the result of arithmetic beyond 38 significant digits or DynamoDB's range",
         "Developer Guide, Supported data types (Number): up to 38 digits of precision, exceeding them is an exception",
         beyond_38_digits,
@@ -1549,29 +1544,21 @@ QUIRKS: list[tuple[str, str, Case]] = [
     ),
     (
         "takes a condition whose first operand its other operands name again (a = a, contains(a, a))",
-        "DynamoDB Local for every comparator and function; dynoxide-rs captured DynamoDB's for contains",
+        "DynamoDB refuses each, measured in eu-north-1 on 2026-12-22 (docs/parity, round 6, distinct-*)",
         refused_with(r"The first operand must be distinct from the remaining operands"),
     ),
     (
-        "reads a path into a key attribute (pk.x, gk[0]) as missing",
-        "DynamoDB Local: 'Key attributes must be scalars' in projections, conditions, filters and updates",
+        "reads a path into a key attribute (pk.x, gk.x) as missing",
+        "DynamoDB refuses a path into a table key anywhere and into an index key in conditions, filters and updates "
+        "(round 6, keypath-*; a transaction cancels with a ValidationError reason); projections may name index "
+        "key paths",
         refused_with(r"Key attributes must be scalars"),
-    ),
-    (
-        "takes REMOVE or DELETE of a nested path of an item that does not exist",
-        "DynamoDB Local refuses it as an invalid document path, as MiniStack does for an item that exists",
-        removes_under_missing_item,
     ),
     (
         "takes BETWEEN with bounds in the wrong order",
         "Developer Guide, Comparison operator reference: BETWEEN requires the upper bound >= the lower bound; "
         "DynamoDB refuses it in the request",
         refused_with(r"The BETWEEN operator requires upper bound to be greater than or equal to lower bound"),
-    ),
-    (
-        "returns no item from TransactGetItems for an item its projection matches nothing of",
-        "DynamoDB Local returns an empty item, as GetItem and BatchGetItem do on every backend",
-        empty_projection_as_none,
     ),
     (
         "refuses a function of an item's attribute of another type than its operand",
@@ -1581,26 +1568,19 @@ QUIRKS: list[tuple[str, str, Case]] = [
     ),
     (
         "refuses an update of a key attribute only after its condition held",
-        "open: dynoxide-rs refuses it first, as the in-memory backend does, but DynamoDB Local checks the "
-        "condition first; round 6 of scripts/probe_dynamodb.sh",
+        "DynamoDB refuses it first, also when the condition fails (round 6, key-update-condition)",
         refused_with(r"Cannot update attribute \w+\. This attribute is part of the key"),
     ),
     (
         "reports None for a transaction's other actions once one fails validation",
-        "DynamoDB Local reports each action's reason ([ValidationError, ConditionalCheckFailed]), as the in-memory "
-        "backend does; API reference, TransactWriteItems: CancellationReasons holds one reason per action",
+        "DynamoDB reports each action's reason ([ValidationError, ConditionalCheckFailed]; round 6, "
+        "tx-reasons-validation-condition), as the in-memory backend does",
         reasons_left_out,
     ),
     (
-        "places a transaction's validation error otherwise: as a whole, or as a ValidationError reason",
-        "open: DynamoDB Local cancels a put of an index key of the wrong type with a reason, but refuses an update "
-        "of an index key to '' or of a path it cannot follow as a whole; round 6 of scripts/probe_dynamodb.sh",
-        validation_placed_otherwise,
-    ),
-    (
         "gives a number a size() (size(n) >= 0 is true for a number n)",
-        "Developer Guide, Condition and filter expressions: size() takes a string, binary, set, list or map; "
-        "DynamoDB Local finds such a comparison false, as the in-memory backend does",
+        "Developer Guide: size() takes a string, binary, set, list or map; DynamoDB finds such a comparison false "
+        "(round 6, size-number, size-number-filter), as the in-memory backend does",
         size_of_number,
     ),
     (
@@ -1610,20 +1590,8 @@ QUIRKS: list[tuple[str, str, Case]] = [
         binary_contains,
     ),
     (
-        "reports a put over 400 KB before the request's other problem",
-        "open (#381): which of several problems of a request DynamoDB reports first; DynamoDB Local reports the "
-        "size too, as it cancels an index key's type mismatch alone with a reason (the first open question)",
-        size_reported_first,
-    ),
-    (
-        "refuses a transaction's update of an index key to '' or another type before the update's condition fails",
-        "DynamoDB Local cancels it with ConditionalCheckFailed when the condition fails, as the in-memory backend "
-        "does (and with the index key's refusal only when it holds)",
-        index_key_checked_before_condition,
-    ),
-    (
         "compares two missing attributes as equal (a = b holds, a <> b does not)",
-        "DynamoDB Local: a comparison with a missing operand is false, but '<>' true",
+        "DynamoDB: a comparison with a missing operand is false, but '<>' true (round 6, missing-eq, missing-ne)",
         compares_missing,
     ),
 ]

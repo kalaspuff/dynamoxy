@@ -3213,7 +3213,11 @@ async fn placeholders_names_and_operands_are_refused_like_dynamodb() {
         ..Default::default()
     };
     for (input, expected) in [
-        (update("SET a = :v, a = :v", Names::new(), values(&[(":v", n(1))])), "Two document paths conflict"),
+        // Probe same-path-update of round 6 (eu-north-1, 2026-12-22).
+        (
+            update("SET a = :v, a = :v", Names::new(), values(&[(":v", n(1))])),
+            "Invalid UpdateExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a]",
+        ),
         (update("SET a = :v, a.b = :v", Names::new(), values(&[(":v", n(1))])), "Two document paths overlap"),
         (update("ADD a :v", Names::new(), values(&[(":v", s("x"))])), "Incorrect operand type"),
         (update("SET a = :v", names(&[("#a-b", "x")]), values(&[(":v", n(1))])), "Syntax error; key: \"#a-b\""),
@@ -3629,8 +3633,9 @@ async fn conditions_refuse_a_first_operand_the_remaining_operands_name_again() {
 #[tokio::test]
 async fn remove_and_delete_refuse_a_path_whose_parent_is_missing() {
     // REMOVE and DELETE of a missing attribute change nothing, but a nested path whose parent does
-    // not exist (or is no map, or no list) is invalid, also on an item that does not exist:
-    // measured against DynamoDB Local (LocalStack 2026.3.0), and MiniStack 1.6.2 answers alike.
+    // not exist (or is no map, or no list) is invalid; of an item that does not exist, REMOVE
+    // changes nothing and is taken. Measured in eu-north-1 on 2026-12-22, round 6:
+    // remove-missing-parent, delete-missing-parent, remove-missing-member, remove-missing-item.
     let backend = backend_with_table().await;
     let key = item([("pk", s("a")), ("sk", n(1))]);
     let stored = item([
@@ -3669,9 +3674,7 @@ async fn remove_and_delete_refuse_a_path_whose_parent_is_missing() {
     assert_eq!(output.unwrap().item, Some(stored), "nothing changed");
     // On an item that does not exist.
     let missing = item([("pk", s("b")), ("sk", n(1))]);
-    let error =
-        backend.update_item(UpdateItemInput { key: missing.clone(), ..update("REMOVE q.x") }).await.unwrap_err();
-    assert_eq!(code(&error), "ValidationException");
+    backend.update_item(UpdateItemInput { key: missing.clone(), ..update("REMOVE q.x") }).await.unwrap();
     let output =
         backend.get_item(GetItemInput { table_name: "items".into(), key: missing, ..Default::default() }).await;
     assert_eq!(output.unwrap().item, None, "no item added");
@@ -3679,10 +3682,13 @@ async fn remove_and_delete_refuse_a_path_whose_parent_is_missing() {
 
 #[tokio::test]
 async fn paths_into_key_attributes_are_refused() {
-    // Key attributes are scalars: DynamoDB refuses a path into one (`pk.x`, `rank[0]`) in a
-    // projection, a condition, a filter or an update before it reads an item, naming a key of the
-    // table as `Key` and one of an index as `IndexKey` (measured against DynamoDB Local, LocalStack
-    // 2026.3.0; MiniStack 1.6.2 reads such paths as missing).
+    // Key attributes are scalars: DynamoDB refuses a path into one of the table's (`pk.x`) in a
+    // projection, a condition, a filter or an update before it reads an item, and a path into an
+    // index key (`rank[0]`) in a condition, filter or update, naming both `Key`; a projection may
+    // name a path into an index key. A transaction cancels for a path into an index key, with a
+    // ValidationError reason naming it `IndexKey`. Measured in eu-north-1 on 2026-12-22, round 6:
+    // keypath-projection, keypath-index-projection, keypath-condition, keypath-update-operand,
+    // keypath-transaction (MiniStack 1.6.4 reads such paths as missing).
     let backend = backend_with_table().await;
     let key = item([("pk", s("a")), ("sk", n(1))]);
     put(&backend, item([("pk", s("a")), ("sk", n(1)), ("status", s("new")), ("rank", n(2))])).await;
@@ -3703,7 +3709,8 @@ async fn paths_into_key_attributes_are_refused() {
     };
     refused(backend.get_item(get("pk.x")).await.unwrap_err(), "Key", "pk");
     refused(backend.get_item(get("a, sk[0]")).await.unwrap_err(), "Key", "sk");
-    refused(backend.get_item(get("#s.x")).await.unwrap_err(), "IndexKey", "status");
+    // keypath-index-projection: `gk[0]` is taken, and the item it matches nothing of is empty.
+    assert_eq!(backend.get_item(get("#s.x")).await.unwrap().item, Some(Item::new()));
     let error = backend
         .put_item(PutItemInput {
             table_name: "items".into(),
@@ -3715,7 +3722,7 @@ async fn paths_into_key_attributes_are_refused() {
         })
         .await
         .unwrap_err();
-    refused(error, "IndexKey", "rank");
+    refused(error, "Key", "rank");
     let error = backend
         .update_item(UpdateItemInput {
             table_name: "items".into(),
@@ -3736,7 +3743,7 @@ async fn paths_into_key_attributes_are_refused() {
         })
         .await
         .unwrap_err();
-    refused(error, "IndexKey", "status");
+    refused(error, "Key", "status");
     // A condition of an update without an update expression.
     let error = backend
         .update_item(UpdateItemInput {
@@ -3773,6 +3780,33 @@ async fn paths_into_key_attributes_are_refused() {
         .await
         .unwrap_err();
     refused(error, "Key", "pk");
+    // keypath-transaction: a condition check of a path into an index key cancels the transaction.
+    let check = |condition: &str| TransactWriteItemsInput {
+        transact_items: vec![TransactWriteItem::ConditionCheck {
+            target: TransactTarget {
+                table_name: "items".into(),
+                condition_expression: Some(condition.into()),
+                expression_attribute_names: names(&[("#s", "status")]),
+                ..Default::default()
+            },
+            key: key.clone(),
+        }],
+        ..Default::default()
+    };
+    let error = backend.transact_write_items(check("attribute_exists(#s.x)")).await.unwrap_err();
+    let service = error.as_service().unwrap();
+    assert_eq!(service.kind, ErrorKind::TransactionCanceled);
+    assert_eq!(service.cancellation_reasons[0].code, "ValidationError");
+    assert_eq!(
+        service.cancellation_reasons[0].message.as_deref(),
+        Some(
+            "Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: IndexKey: status"
+        )
+    );
+    // A path into the table's key refuses the transaction as a whole (round 7 asks DynamoDB).
+    let error =
+        backend.transact_write_items(check("attribute_exists(pk.x) OR attribute_exists(#s)")).await.unwrap_err();
+    refused(error, "Key", "pk");
     // A key attribute as a whole, and paths into other attributes, are read as usual.
     backend.get_item(get("pk, #s, a.b, l[0]")).await.unwrap();
     // The same path as first and remaining operand is refused first.
@@ -3785,4 +3819,242 @@ async fn paths_into_key_attributes_are_refused() {
         .await
         .unwrap_err();
     assert!(message(&error).contains("The first operand must be distinct"), "{error}");
+}
+
+/// A cancelled transaction's reasons as (code, message).
+fn reasons(error: &Error) -> Vec<(String, Option<String>)> {
+    let service = error.as_service().unwrap_or_else(|| panic!("{error}"));
+    assert_eq!(service.kind, ErrorKind::TransactionCanceled, "{error}");
+    service.cancellation_reasons.iter().map(|reason| (reason.code.clone(), reason.message.clone())).collect()
+}
+
+fn tx_target(condition: Option<&str>, vals: Values) -> TransactTarget {
+    TransactTarget {
+        table_name: "items".into(),
+        condition_expression: condition.map(str::to_owned),
+        expression_attribute_values: vals,
+        ..Default::default()
+    }
+}
+
+fn tx(transact_items: Vec<TransactWriteItem>) -> TransactWriteItemsInput {
+    TransactWriteItemsInput { transact_items, ..Default::default() }
+}
+
+const STATUS_TYPE_MISMATCH: &str = "One or more parameter values were invalid: Type mismatch for Index Key status Expected: S Actual: N IndexName: by_status";
+const STATUS_EMPTY_UPDATE: &str = "One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value.";
+
+#[tokio::test]
+async fn updates_that_only_remove_add_no_item() {
+    // An update of an item that does not exist that only removes attributes changes nothing: no
+    // item is added and ALL_NEW returns none (measured in eu-north-1 on 2026-12-22, round 6,
+    // remove-creates and remove-creates-get; DynamoDB Local adds the key-only item). DELETE is
+    // taken alike, in transactions too (round 7 asks). An update without an expression, or with a
+    // SET, still adds the item.
+    let backend = backend_with_table().await;
+    let get = |pk: &str| {
+        let backend = backend.clone();
+        let key = item([("pk", s(pk)), ("sk", n(1))]);
+        async move {
+            backend.get_item(GetItemInput { table_name: "items".into(), key, ..Default::default() }).await.unwrap().item
+        }
+    };
+    for (pk, expression) in [("r", "REMOVE a"), ("d", "DELETE tags :t"), ("rd", "REMOVE a, q.x DELETE tags :t")] {
+        let output = backend
+            .update_item(UpdateItemInput {
+                table_name: "items".into(),
+                key: item([("pk", s(pk)), ("sk", n(1))]),
+                update_expression: Some(expression.into()),
+                expression_attribute_values: if expression.contains(":t") {
+                    values(&[(":t", AttributeValue::Ss(vec!["x".into()]))])
+                } else {
+                    Values::new()
+                },
+                return_values: ReturnValues::AllNew,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(output.attributes, None, "{expression}");
+        assert_eq!(get(pk).await, None, "{expression}");
+    }
+    backend
+        .transact_write_items(tx(vec![TransactWriteItem::Update {
+            target: tx_target(None, Values::new()),
+            key: item([("pk", s("t")), ("sk", n(1))]),
+            update_expression: "REMOVE a".into(),
+        }]))
+        .await
+        .unwrap();
+    assert_eq!(get("t").await, None);
+    backend
+        .update_item(UpdateItemInput {
+            table_name: "items".into(),
+            key: item([("pk", s("k")), ("sk", n(1))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(get("k").await, Some(item([("pk", s("k")), ("sk", n(1))])), "no expression: the key-only item");
+    backend
+        .update_item(UpdateItemInput {
+            table_name: "items".into(),
+            key: item([("pk", s("rs")), ("sk", n(1))]),
+            update_expression: Some("REMOVE a SET b = :v".into()),
+            expression_attribute_values: values(&[(":v", n(1))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(get("rs").await, Some(item([("pk", s("rs")), ("sk", n(1)), ("b", n(1))])));
+}
+
+#[tokio::test]
+async fn transact_get_items_returns_no_item_for_a_projection_that_matches_nothing() {
+    // Measured in eu-north-1 on 2026-12-22, round 6, tget-empty-projection: {"Responses": [{}]}.
+    let backend = backend_with_table().await;
+    put(&backend, item([("pk", s("a")), ("sk", n(1)), ("a", s("x"))])).await;
+    let get = |projection: &str| TransactGet {
+        table_name: "items".into(),
+        key: item([("pk", s("a")), ("sk", n(1))]),
+        projection_expression: Some(projection.into()),
+        expression_attribute_names: Names::default(),
+    };
+    let output = backend
+        .transact_get_items(TransactGetItemsInput { transact_items: vec![get("q")], ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(output.responses, [None]);
+    let output = backend
+        .transact_get_items(TransactGetItemsInput { transact_items: vec![get("a")], ..Default::default() })
+        .await;
+    assert_eq!(output.unwrap().responses, [Some(item([("a", s("x"))]))]);
+    // GetItem returns an empty item.
+    let output = backend
+        .get_item(GetItemInput {
+            table_name: "items".into(),
+            key: item([("pk", s("a")), ("sk", n(1))]),
+            projection_expression: Some("q".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(output.item, Some(Item::new()));
+}
+
+#[tokio::test]
+async fn identical_paths_overlap() {
+    // Measured in eu-north-1 on 2026-12-22, round 6, same-path-projection (bare) and
+    // same-path-update (in the envelope).
+    let backend = backend_with_table().await;
+    let error = backend
+        .get_item(GetItemInput {
+            table_name: "items".into(),
+            key: item([("pk", s("a")), ("sk", n(1))]),
+            projection_expression: Some("a, a".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        message(&error),
+        "Invalid ProjectionExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a]"
+    );
+}
+
+#[tokio::test]
+async fn transactions_place_validation_errors_as_dynamodb_does() {
+    // Measured in eu-north-1 on 2026-12-22, round 6 (each probe named below).
+    let backend = backend_with_table().await;
+    let key = item([("pk", s("x")), ("sk", n(1))]);
+    put(&backend, item([("pk", s("x")), ("sk", n(1)), ("a", s("s")), ("status", s("g"))])).await;
+    let fails = || values(&[(":w", s("")), (":v", n(1))]);
+    let update = |expression: &str, condition: Option<&str>, vals: Values| TransactWriteItem::Update {
+        target: TransactTarget {
+            expression_attribute_names: if expression.contains("#s") {
+                names(&[("#s", "status")])
+            } else {
+                Names::new()
+            },
+            ..tx_target(condition, vals)
+        },
+        key: key.clone(),
+        update_expression: expression.into(),
+    };
+    let reason = |code: &str, message: &str| (code.to_owned(), Some(message.to_owned()));
+    let condition_failed = reason("ConditionalCheckFailed", "The conditional request failed");
+
+    // tx-index-key-type: a put of an index key of the wrong type cancels with a reason.
+    let put_number = TransactWriteItem::Put {
+        target: tx_target(None, Values::new()),
+        item: item([("pk", s("z")), ("sk", n(1)), ("status", n(1))]),
+    };
+    let error = backend.transact_write_items(tx(vec![put_number.clone()])).await.unwrap_err();
+    assert_eq!(reasons(&error), [reason("ValidationError", STATUS_TYPE_MISMATCH)]);
+
+    // tx-index-key-type-condition: an update to the wrong type cancels with that reason, before
+    // its failing condition.
+    let error =
+        backend.transact_write_items(tx(vec![update("SET #s = :v", Some("a = :w"), fails())])).await.unwrap_err();
+    assert_eq!(reasons(&error), [reason("ValidationError", STATUS_TYPE_MISMATCH)]);
+
+    // tx-reasons-validation-condition: each action's own reason.
+    let failing_put = TransactWriteItem::Put {
+        target: tx_target(Some("a = :w"), values(&[(":w", s(""))])),
+        item: item([("pk", s("u")), ("sk", n(1))]),
+    };
+    let error = backend
+        .transact_write_items(tx(vec![update("SET #s = :v", None, values(&[(":v", n(1))])), failing_put.clone()]))
+        .await
+        .unwrap_err();
+    assert_eq!(reasons(&error), [reason("ValidationError", STATUS_TYPE_MISMATCH), condition_failed.clone()]);
+
+    // tx-index-key-empty, -condition, -condition-put, -condition-fails: an update of an index key
+    // to "" refuses the whole request, whatever the conditions.
+    let empty = || values(&[(":w", s("")), (":v", s(""))]);
+    for items in [
+        vec![update("SET #s = :v", None, values(&[(":v", s(""))]))],
+        vec![update("SET #s = :v", Some("a = :w"), empty())],
+        vec![
+            update("SET #s = :v", Some("a = :w"), empty()),
+            TransactWriteItem::Put {
+                target: tx_target(None, Values::new()),
+                item: item([("pk", s("u")), ("sk", n(1))]),
+            },
+        ],
+        vec![failing_put.clone(), update("SET #s = :v", Some("a = :w"), empty())],
+    ] {
+        let error = backend.transact_write_items(tx(items)).await.unwrap_err();
+        assert_eq!(code(&error), "ValidationException");
+        assert_eq!(message(&error), STATUS_EMPTY_UPDATE);
+    }
+
+    // tx-remove-missing-parent and tx-precision: reasons.
+    let error = backend.transact_write_items(tx(vec![update("REMOVE q.x", None, Values::new())])).await.unwrap_err();
+    assert_eq!(
+        reasons(&error),
+        [reason("ValidationError", "The document path provided in the update expression is invalid for update")]
+    );
+    let big = values(&[(":a", n(1)), (":b", AttributeValue::N("1E+125".parse().unwrap()))]);
+    let error = backend.transact_write_items(tx(vec![update("SET n = :a + :b", None, big)])).await.unwrap_err();
+    assert_eq!(
+        reasons(&error),
+        [reason(
+            "ValidationError",
+            "Number overflow. Attempting to store a number with magnitude larger than supported range"
+        )]
+    );
+
+    // tx-type-then-size: an item over 400 KB refuses the request before an earlier put's index
+    // key type is reported.
+    let large = TransactWriteItem::Put {
+        target: tx_target(None, Values::new()),
+        item: item([("pk", s("v2")), ("sk", n(1)), ("z", s(&"z".repeat(409_700)))]),
+    };
+    let error = backend.transact_write_items(tx(vec![put_number, large])).await.unwrap_err();
+    assert_eq!(code(&error), "ValidationException");
+    assert_eq!(message(&error), "Item size has exceeded the maximum allowed size");
+    // Nothing was written.
+    let output = backend.get_item(GetItemInput { table_name: "items".into(), key, ..Default::default() }).await;
+    assert_eq!(output.unwrap().item.unwrap()["status"], s("g"));
 }

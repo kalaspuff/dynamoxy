@@ -2241,3 +2241,30 @@ async def test_epoch_datetimes_hold_what_a_read_returns(client: dynamoxy.Client)
     assert in_transaction.expires_at == when.replace(microsecond=0)
     for instance in (batched[0], written, in_transaction):
         assert await repository.get(instance.item_id) == instance
+
+
+async def test_updates_that_only_remove_create_no_item(client: dynamoxy.Client) -> None:
+    # DynamoDB answers an update of a missing item that only removes with no item, and returns no
+    # ALL_NEW attributes (docs/parity, round 6: remove-creates); MiniStack answers alike. An update
+    # that sets something creates the item.
+    await client.create_tables(Logged)
+    table = client.table("logged")
+    assert await table.update({"stream": "gone", "seq": 1}, F("kind").remove()) is None
+    assert await table.get({"stream": "gone", "seq": 1}) is None
+    created = await table.update({"stream": "made", "seq": 1}, F("kind").remove(), F("note").set("x"))
+    assert created == {"stream": "made", "seq": 1, "note": "x"}
+    # A transactional read whose projection matches nothing of an item returns no item (round 6,
+    # tget-empty-projection), where GetItem returns an empty one.
+    output = await client.call(
+        "transact_get_items",
+        "TransactGetItems",
+        transact_items=[
+            {
+                "table_name": table.physical_name,
+                "key": {"stream": "made", "seq": 1},
+                "projection_expression": "#q",
+                "expression_attribute_names": {"#q": "missing"},
+            }
+        ],
+    )
+    assert output["responses"] == [None]

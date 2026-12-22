@@ -58,7 +58,7 @@ pub fn batch_get_item(
             &request.expression_attribute_names,
             &Default::default(),
         )?;
-        check_key_paths(table, &expressions)?;
+        check_key_paths(table, &expressions, true)?;
         let projection = expressions.projection;
         parsed.push((stored, projection.as_deref().map(Projector::new)));
     }
