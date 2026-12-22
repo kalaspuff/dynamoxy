@@ -264,7 +264,8 @@ await stats.update(
 ```
 
 Models with templated keys need the values the templates use: pass the key as field values
-(`orders.update({"customer_id": "c1", "order_id": "o1"}, ..., upsert=True)`) instead of a stored key.
+(`orders.update((Order.customer_id.eq("c1"), Order.order_id.eq("o1")), ..., upsert=True)`, or a
+dict of them) instead of a stored key.
 Unique attributes must be set by the actions of an upsert that may create the item (so the guard
 item is written), unless the target is a loaded instance.
 

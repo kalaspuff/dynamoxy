@@ -712,7 +712,8 @@ actions, typically with `set_if_not_exists(...)`. Otherwise dynamoxy raises `Val
 any I/O. `X | None` and set fields of key targets get no default, since `if_not_exists` would
 replace an existing item's `None` or empty set: a created item reads those unless the actions set
 them. For templated keys, pass the key as field values
-(`orders.update({"customer_id": "c1", "order_id": "o1"}, ..., upsert=True)`).
+(`orders.update((Order.customer_id.eq("c1"), Order.order_id.eq("o1")), ..., upsert=True)`, or a
+dict of them).
 
 ### Writing through an instance
 
