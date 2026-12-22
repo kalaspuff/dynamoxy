@@ -67,7 +67,7 @@ async def test_queries(app: dynamoxy.Client) -> None:
     assert [event.seq for event in await events.query(stream, Event.seq.eq(2)).all()] == [2]
     odd = Event.query(app, Event.kind.eq("odd"), index=Event.by_kind)
     assert [event.seq for event in await odd.all()] == [1, 3]
-    assert await events.count(stream) == 3
+    assert await events.count(stream) == await events.count(key={"stream": "s"}) == 3
     assert await events.count(Event.kind.eq("even"), index="by_kind") == 1
     new = await Order.query(app, Order.status.eq(OrderStatus.NEW), index=Order.by_status).all()
     assert [order.order_id for order in new] == ["o1"]

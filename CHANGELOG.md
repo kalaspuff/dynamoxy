@@ -246,6 +246,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   validated as before, and an override of `Repository.update()` that types its target must accept
   `KeyValue` ([ADR 0047](docs/adr/0047-typed-key-values.md), #335).
 
+### Deprecated
+
+- Reads by key with plain values or keyword arguments (`User.get(client, "u1")`,
+  `query(customer_id="c1")`) warn with a `DeprecationWarning` and will be removed in 0.10: give
+  values of fields (`User.user_id.eq("u1")`) ([ADR 0047](docs/adr/0047-typed-key-values.md)).
+
 ### Security
 
 - Model writes refuse partition keys in the guard items' key space (`_unique#`), which let a key
