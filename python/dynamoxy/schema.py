@@ -2173,7 +2173,7 @@ class ModelSchema:
 
 
 #: How reads by key are called, for the messages of calls that mix the forms.
-_ONE_SHAPE = "the key is given as values of its fields (User.user_id.eq(...)) only"
+_ONE_SHAPE = "the key is given as values of its fields only, each made by eq() on the model's attribute"
 
 #: Where this package's code is: deprecation warnings point at the first caller outside it.
 _PACKAGE = str(FilePath(__file__).parent)

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any
 
+import pydantic
 import pytest
 
 import dynamoxy
-from dynamoxy import F, Get, attr
+from dynamoxy import Attr, F, Get, Model, attr, field, partition_key, sort_key
 from tests.models import Account, Customer, Event, Order, OrderStatus, User
 
 
@@ -136,3 +137,44 @@ async def test_the_deprecated_forms_read_the_same_items(app: dynamoxy.Client) ->
         view.query(Order.customer_id.eq("c1"), order_id="o1")
     with pytest.raises(TypeError, match="not conditions"):
         await model.batch_get(app, [Event.stream == "s"])
+
+
+class Regional(Model, table="regional", entity="Regional"):
+    """Its key template reads a field with a default, one without, and a default reads the key."""
+
+    pk: Attr[str] = partition_key(template="REGION#{region}")
+    sk: Attr[str] = sort_key(template="SITE#{site}")
+    region: Attr[str] = field(default="eu", validators=(str.lower,))
+    site: Attr[str]
+    label: Attr[str] = field(default_factory=lambda values: f"{values['region']}/{values['site']}")
+    visits: Attr[int] = field(default=0)
+
+
+class Device(dynamoxy.PydanticModel, table="key-value-devices"):
+    device_id: Annotated[str, dynamoxy.PartitionKey()]
+    slug: str = pydantic.Field(default_factory=lambda data: data["device_id"].lower())
+    visits: int = 0
+
+
+async def test_upserts_store_the_field_values_of_the_key(client: dynamoxy.Client) -> None:
+    await client.create_tables(Regional, Device)
+    sites, devices = client.model(Regional), client.model(Device)
+    key = (Regional.site.eq("s1"), Regional.region.eq("ap"))
+    created = await sites.update(key, Regional.visits.add(1), upsert=True)
+    assert (created.region, created.site, created.label, created.visits) == ("ap", "s1", "ap/s1", 1)
+    async with client.transaction() as tx:
+        tx.update((Regional.region.eq("us"), Regional.site.eq("s2")), Regional.visits.add(1), upsert=True)
+        tx.update(attr(Device.device_id).eq("D2"), attr(Device.visits).add(1), model=Device, upsert=True)
+    in_transaction = await sites.get_or_raise(Regional.region.eq("us"), Regional.site.eq("s2"))
+    assert (in_transaction.region, in_transaction.label) == ("us", "us/s2")
+    assert (await devices.get_or_raise(attr(Device.device_id).eq("D2"))).slug == "d2"
+    device = await devices.update(attr(Device.device_id).eq("D1"), attr(Device.visits).add(1), upsert=True)
+    assert device.slug == "d1"
+    # Normalized as a dict of the same field values is.
+    upper = await sites.update((Regional.region.eq("SA"), Regional.site.eq("a")), Regional.label.set("x"), upsert=True)
+    by_dict = await sites.update({"region": "SA", "site": "b"}, Regional.label.set("x"), upsert=True)
+    assert (upper.region, upper.pk) == (by_dict.region, by_dict.pk) == ("sa", "REGION#sa")
+    # A stored key does not say what its template's fields hold.
+    stored = (Regional.pk.eq("REGION#ap"), Regional.sk.eq("SITE#s9"))
+    with pytest.raises(ValueError, match=r"nothing sets the required field\(s\) site: .*Regional\.site\.eq\(\.\.\.\)"):
+        await sites.update(stored, Regional.visits.add(1), upsert=True)

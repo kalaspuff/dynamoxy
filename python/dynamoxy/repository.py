@@ -2265,7 +2265,16 @@ class Repository[M]:
         raise validation_error(f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)])
 
     def _field_values_of(self, target: Any) -> dict[str, Any]:
-        """Field values given as an update target (``{"customer_id": "c1", "order_id": "o1"}``)."""
+        """Field values given as an update target.
+
+        ``{"customer_id": "c1", "order_id": "o1"}``, or
+        ``(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))``.
+        """
+        if (values := _key_values_of(target)) is not None:
+            fields = self.schema.fields
+            named = self.schema.named_values(values)
+            # A key field's own value is the stored key: its template's fields are unknown.
+            return {name: value for name, value in named.items() if name in fields and fields[name].role is None}
         if not isinstance(target, dict):
             return {}
         key_names = {spec.attribute for spec in self.schema.key_fields()}
@@ -2274,7 +2283,9 @@ class Repository[M]:
         return {name: value for name, value in target.items() if name in self.schema.fields}
 
     def _key_field_values(self, target: Any) -> dict[str, Any]:
-        """The values of the key fields without a template in a stored key (``{"pk": "a"}``)."""
+        """The values of the key fields without a template in a key (``{"pk": "a"}``, ``Item.pk.eq("a")``)."""
+        if _key_values_of(target) is not None:
+            target = self._target_key(target)
         if not isinstance(target, dict):
             return {}
         values: dict[str, Any] = {}
@@ -2374,7 +2385,7 @@ class Repository[M]:
             )
             hint = ""
             if any(spec.template is not None for spec in schema.key_fields()):
-                hint = f" or pass the key as field values ({{{', '.join(repr(name) + ': ...' for name in missing)}}})"
+                hint = f" or pass the key as field values ({', '.join(schema.key_argument(name) for name in missing)})"
             raise ValueError(
                 f"update(..., upsert=True) creates {model} when it is missing, but nothing sets the required "
                 f"field(s) {names}: set them in the actions ({setters}){hint}, or create() the item first"
@@ -3398,6 +3409,15 @@ def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> 
 def projects_every_field(schema: ModelSchema, spec: IndexSpec) -> bool:
     """Whether the entries of the index ``spec`` hold every attribute of the model."""
     return all(projects_attribute(schema, spec, field.attribute) for field in schema.fields.values())
+
+
+def _key_values_of(target: Any) -> tuple[Any, ...] | None:
+    """The key values of a write's target (``User.user_id.eq("u1")`` or a tuple of them), ``None`` for others."""
+    if type(target) is KeyValue:
+        return (target,)
+    if isinstance(target, tuple) and target and type(target[0]) is KeyValue:
+        return target
+    return None
 
 
 def guard_partition(schema: ModelSchema, attribute: str, value: Any) -> bool:
