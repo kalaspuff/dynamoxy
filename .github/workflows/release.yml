@@ -24,7 +24,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # Build tools, pinned to the versions the dev container uses (update together).
-  MATURIN_VERSION: "1.15.0"
+  MATURIN_VERSION: "1.16.0"
   ZIG_VERSION: "0.17.1"
   # The AWS SDK's TLS stack (aws-lc-rs) uses prebuilt assembly instead of needing NASM on Windows.
   AWS_LC_SYS_PREBUILT_NASM: "1"
