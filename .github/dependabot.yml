@@ -20,6 +20,21 @@ updates:
     # A release waits a week before it is proposed: compromised releases are usually pulled by then.
     cooldown:
       default-days: 7
+    # ministack pins botocore exactly, and boto3 needs the botocore of its own release: a newer
+    # boto3 does not resolve, and that fails the update of the whole group. They follow
+    # ministack's pin: its update moves them in uv.lock. `update-types` applies to version updates
+    # only, so security updates are still proposed (an entry with just the name stops those too).
+    ignore:
+      - dependency-name: boto3
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+      - dependency-name: botocore
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
     groups:
       python:
         patterns: ["*"]
