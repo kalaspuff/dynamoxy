@@ -17,7 +17,7 @@ env:
   CARGO_TERM_COLOR: always
   UV_LOCKED: "1"
   # Build tools, pinned to the versions used locally (update together).
-  MATURIN_VERSION: "1.15.0"
+  MATURIN_VERSION: "1.16.0"
   ZIG_VERSION: "0.17.1"
   MINISTACK_VERSION: "1.6.2"
   # The AWS SDK's TLS stack (aws-lc-rs) uses prebuilt assembly instead of needing NASM on Windows.
