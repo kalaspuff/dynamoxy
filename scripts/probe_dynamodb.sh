@@ -897,6 +897,7 @@ write("tx-distinct", [update("x", "SET c = :one", "a = a", {":one": n("1")})])
 write("tx-put-overflow", [put({"pk": s("p5"), "n": n("1E+126")})])
 write("tx-precision-condition", [update("x", "SET c = :a + :b", fails[0], {":a": n("1"), ":b": n("1E+125"), **fails[1]})])
 write("tx-remove-missing-parent-condition", [update("x", "REMOVE q.x", *fails)])
+write("tx-gk-empty-fallback", [update("x", "SET gk = if_not_exists(q, :v)", values={":v": s("")})])
 write("tx-same-path", [update("x", "SET a = :v, a = :v", values={":v": s("v")})])
 def short(value):
     if isinstance(value, str) and len(value) > 40:
@@ -1017,12 +1018,24 @@ r7_tx lk-check "TransactWriteItems ConditionCheck attribute_exists(lk.x)" lk-che
 log "## Transactions: refused as a whole, or cancelled with a ValidationError reason"
 for id in tx-put-gk-empty tx-put-gk-empty-condition tx-put-gk-type-condition tx-put-key-type tx-put-key-missing tx-update-key-type \
     tx-update-grows tx-put-big tx-condition-then-big tx-gk-type-then-big-update tx-add-to-string tx-plus-string \
-    tx-append-to-string tx-delete-from-string tx-distinct tx-put-overflow tx-precision-condition tx-remove-missing-parent-condition tx-same-path \
+    tx-append-to-string tx-delete-from-string tx-distinct tx-put-overflow tx-precision-condition tx-remove-missing-parent-condition tx-gk-empty-fallback tx-same-path \
     tx-update-key; do # last: an emulator may take it, and change item x
     r7_tx "$id" "TransactWriteItems $(cat "$TMP/$id.desc")" "$id"
 done
 probe tget-same-path "TransactGetItems projecting a, a" transact-get-items --transact-items "file://$TMP/tget-same-path.json"
 probe tget-nested-path "TransactGetItems projecting m, m.x" transact-get-items --transact-items "file://$TMP/tget-nested-path.json"
+probe put-gk-type-condition "PutItem of gk as a number with a failing condition" put-item --table-name "$T" \
+    --item '{"pk": {"S": "p6"}, "gk": {"N": "1"}}' --condition-expression "a = :no" --expression-attribute-values '{":no": {"S": "no"}}'
+probe put-gk-empty-condition "PutItem of gk as '' with a failing condition" put-item --table-name "$T" \
+    --item '{"pk": {"S": "p6"}, "gk": {"S": ""}}' --condition-expression "a = :no" --expression-attribute-values '{":no": {"S": "no"}}'
+probe update-gk-type-condition "UpdateItem SET gk = 1 (a number) with a failing condition" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET gk = :v" --condition-expression "a = :no" --expression-attribute-values '{":v": {"N": "1"}, ":no": {"S": "no"}}'
+probe update-gk-empty-condition "UpdateItem SET gk = '' with a failing condition" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET gk = :v" --condition-expression "a = :no" --expression-attribute-values '{":v": {"S": ""}, ":no": {"S": "no"}}'
+probe update-gk-empty-fallback "UpdateItem SET gk = if_not_exists(q, :v), :v '' (an empty value through a function)" update-item --table-name "$T" \
+    --key '{"pk": {"S": "x"}}' --update-expression "SET gk = if_not_exists(q, :v)" --expression-attribute-values '{":v": {"S": ""}}'
+probe update-precision-condition "UpdateItem SET c = :a + :b beyond 38 digits with a failing condition" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET c = :a + :b" --condition-expression "a = :no" --expression-attribute-values '{":a": {"N": "1"}, ":b": {"N": "1E+125"}, ":no": {"S": "no"}}'
 probe update-grows "UpdateItem growing the 300 KB item past 400 KB" update-item --table-name "$T" --key '{"pk": {"S": "big"}}' \
     --update-expression "SET y = :v" --expression-attribute-values "file://$TMP/grows.json"
 
