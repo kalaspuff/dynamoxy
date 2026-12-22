@@ -18,12 +18,18 @@
 # comparisons of missing attributes, a condition's first operand named again, paths into key
 # attributes, REMOVE under a missing parent, an update of a key attribute whose condition fails,
 # projections that match nothing in TransactGetItems, and whether a transaction's validation
-# errors come as a whole or as cancellation reasons.
+# errors come as a whole or as cancellation reasons. ROUND 7 asks what round 6 left open: whether
+# DynamoDB keeps the ClientRequestToken of a transaction it cancelled (issue #381, ADR 0046),
+# updates of an item that does not exist, paths into index keys in every kind of read and write,
+# which validation errors of a transaction refuse it as a whole and which cancel it with a reason,
+# and the emulators' remaining disagreements (docs/parity, "Differential fuzzing").
 #
 # It creates a few tables named dynamoxy-probe-<random>-*, writes to them, and deletes them at the
-# end (also when interrupted). It costs cents: on-demand tables (round 1 also has one provisioned
+# end (also when interrupted: Ctrl-C once, then let the cleanup finish; it lists any table it could
+# not delete, with the command that does). It costs cents: on-demand tables (round 1 also has one provisioned
 # at 1 read and 1 write unit for a few minutes). Round 1 takes 15-30 minutes, mostly waiting for
-# index creation and billing switches; round 2 about 5. Every request and answer goes to
+# index creation and billing switches; round 2 about 5; round 4 about 15 (point-in-time restores);
+# rounds 5, 6 and 7 a few minutes each, mostly waiting for their tables. Every request and answer goes to
 # dynamoxy-probe-<round>-<time>.log, with 12-digit numbers (account ids) replaced by <account>;
 # send that file back.
 #
@@ -45,9 +51,9 @@ fi
 P="dynamoxy-probe-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
 ROUND="${1:-1}"
 case "$ROUND" in
-1 | 2 | 3 | 4 | 5 | 6) ;;
+1 | 2 | 3 | 4 | 5 | 6 | 7) ;;
 *)
-    echo "Unknown round $ROUND: give 1, 2, 3, 4, 5 or 6." >&2
+    echo "Unknown round $ROUND: give 1, 2, 3, 4, 5, 6 or 7." >&2
     exit 2
     ;;
 esac
@@ -62,7 +68,8 @@ ddb() { aws dynamodb "$@" --region "$REGION" "${ENDPOINT_ARGS[@]}" --output json
 CLI_MAJOR="$(aws --version 2>&1 | sed -E 's|^aws-cli/([0-9]+).*|\1|')"
 export CLI_MAJOR
 
-sanitize() { sed -E 's/[0-9]{12}/<account>/g'; }
+# 12-digit numbers standing alone (account ids), not runs of digits inside longer numbers.
+sanitize() { sed -E 's/(^|[^0-9])[0-9]{12}([^0-9]|$)/\1<account>\2/g; s/(^|[^0-9])[0-9]{12}([^0-9]|$)/\1<account>\2/g'; }
 
 log() { echo "$*" | sanitize | tee -a "$LOG"; }
 
@@ -130,10 +137,12 @@ wait_active() {
 
 create() { # create NAME ARGS...: creates a table and remembers to delete it
     TABLES+=("$1")
-    probe "setup" "create $1" create-table --table-name "$@" >/dev/null
+    BODY='' probe "setup" "create $1" create-table --table-name "$@" >/dev/null
 }
 
 cleanup() {
+    trap - EXIT
+    trap 'log "!!! cleanup stopped: delete what is left of the tables ${TABLES[*]:-} yourself (aws dynamodb delete-table --table-name NAME)"; exit 130' INT TERM
     log "## cleanup"
     local t
     for t in "${TABLES[@]}"; do
@@ -670,9 +679,9 @@ probe pitr-window "DescribeContinuousBackups 20 s after enabling it" describe-co
 TABLES+=("$P-pitr-latest")
 probe pitr-latest "RestoreTableToPointInTime with UseLatestRestorableTime" restore-table-to-point-in-time \
     --source-table-name "$P-ttl2" --target-table-name "$P-pitr-latest" --use-latest-restorable-time
+TABLES+=("$P-pitr-now")
 probe pitr-now "RestoreTableToPointInTime at the current time (after the latest restorable time)" restore-table-to-point-in-time \
     --source-table-name "$P-ttl2" --target-table-name "$P-pitr-now" --restore-date-time "$(date -u +%s)"
-TABLES+=("$P-pitr-now")
 wait_active "$P-pitr-latest" 1800
 probe pitr-latest-items "Scan of the table restored to the latest restorable time" scan --table-name "$P-pitr-latest"
 }
@@ -790,6 +799,248 @@ json.dump(items, open(path, "w"))
 PY
 BODY=1 probe tx-type-then-size "TransactWriteItems Put of gk as a number, then a Put over 400 KB" transact-write-items \
     --transact-items "file://$TMP/two-problems.json"
+}
+
+# r7_tx ID DESCRIPTION FILE [ARGS...]: a TransactWriteItems of the actions in $TMP/FILE.json.
+r7_tx() {
+    local id=$1 what=$2 file=$3
+    shift 3
+    probe "$id" "$what" transact-write-items --transact-items "file://$TMP/$file.json" "$@"
+}
+
+round7() {
+local BODY=1 # every answer's body, also an empty one ({}), which the CLI prints as nothing
+local T="$P-r7" L="$P-r7l"
+create "$T" --billing-mode PAY_PER_REQUEST \
+    --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=gk,AttributeType=S \
+    --key-schema AttributeName=pk,KeyType=HASH \
+    --global-secondary-indexes '[{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}}]'
+create "$L" --billing-mode PAY_PER_REQUEST \
+    --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S AttributeName=lk,AttributeType=S \
+    --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
+    --local-secondary-indexes '[{"IndexName": "lsi", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "lk", "KeyType": "RANGE"}], "Projection": {"ProjectionType": "ALL"}}]'
+wait_active "$T"
+wait_active "$L"
+python3 - "$TMP" "$T" "$L" <<'PY'
+import base64, json, os, sys
+tmp, t, l = sys.argv[1:]
+
+def s(v): return {"S": v}
+def n(v): return {"N": v}
+written = {}
+def write(name, data):
+    written[name] = data
+    with open(f"{tmp}/{name}.json", "w") as f:
+        json.dump(data, f)
+def key(pk): return {"pk": s(pk)}
+def update(pk, expression=None, condition=None, values=None, table=t):
+    action = {"TableName": table, "Key": key(pk) if table == t else pk}
+    if expression: action["UpdateExpression"] = expression
+    if condition: action["ConditionExpression"] = condition
+    if values: action["ExpressionAttributeValues"] = values
+    return {"Update": action}
+def put(item, condition=None, values=None):
+    action = {"TableName": t, "Item": item}
+    if condition: action["ConditionExpression"] = condition
+    if values: action["ExpressionAttributeValues"] = values
+    return {"Put": action}
+
+v2 = os.environ.get("CLI_MAJOR") == "2"  # v2 reads B as base64, v1 sends the text's bytes
+def b(data): return {"B": base64.b64encode(data).decode() if v2 else data.decode("latin-1")}
+write("item-x", {"pk": s("x"), "gk": s("g"), "a": s("s"), "b": s("t"), "n": n("5"), "m": {"M": {"x": n("1")}}, "bin": b(b"\x01\x02")})
+write("contains-binary", {":b": b(b"\x01")})
+write("grows", {":v": s("y" * (150 * 1024))})
+write("item-l", {"pk": s("x"), "sk": s("1"), "lk": s("l"), "a": s("s")})
+fails = ("a = :no", {":no": s("no")})  # a condition that fails on x (a is "s") and on a missing item
+
+# Tokens: a transaction cancelled for its condition, then the same token again.
+for case in ("same", "holds", "other"):
+    write(f"tok-{case}-first", [update(f"tok-{case}", "SET c = :one", "a = :two", {":one": n("1"), ":two": n("2")})])
+    write(f"tok-{case}-other", [update(f"tok-{case}", "SET c = :one", "a = :two", {":one": n("9"), ":two": n("2")})])
+write("tok-ok", [update("tok-ok", "SET c = :one", values={":one": n("1")})])
+write("tok-ok-other", [update("tok-ok", "SET c = :one", values={":one": n("9")})])
+
+# Updates of an item that does not exist, in transactions.
+write("tx-missing-remove", [update("tx-gone-1", "REMOVE a")])
+write("tx-missing-remove-nested", [update("tx-gone-2", "REMOVE q.x")])
+write("tx-missing-delete", [update("tx-gone-3", "DELETE s :s", values={":s": {"SS": ["a"]}})])
+write("tx-missing-remove-add", [update("tx-gone-4", "REMOVE a ADD c :one", values={":one": n("1")})])
+
+# Paths into index keys.
+write("gk-batch-get", {t: {"Keys": [key("x")], "ProjectionExpression": "gk.x"}})
+write("gk-tget", [{"Get": {"TableName": t, "Key": key("x"), "ProjectionExpression": "gk.x"}}])
+write("gk-tget-index", [{"Get": {"TableName": t, "Key": key("x"), "ProjectionExpression": "gk[0]"}}])
+write("gk-check-index", [{"ConditionCheck": {"TableName": t, "Key": key("x"), "ConditionExpression": "attribute_exists(gk[0])"}}])
+write("gk-update-condition-tx", [update("x", "SET c = :one", "attribute_exists(gk.x)", {":one": n("1")})])
+write("pk-check", [{"ConditionCheck": {"TableName": t, "Key": key("x"), "ConditionExpression": "attribute_exists(pk.x)"}}])
+write("lk-check", [{"ConditionCheck": {"TableName": l, "Key": {"pk": s("x"), "sk": s("1")}, "ConditionExpression": "attribute_exists(lk.x)"}}])
+
+# Transactions: refused as a whole, or cancelled with a ValidationError reason.
+big = "z" * (300 * 1024)
+write("item-big", {"pk": s("big"), "z": s(big)})
+write("tx-put-gk-empty", [put({"pk": s("p1"), "gk": s("")})])
+write("tx-put-gk-empty-condition", [put({"pk": s("p1"), "gk": s("")}, *fails)])
+write("tx-put-gk-type-condition", [put({"pk": s("p1"), "gk": n("1")}, *fails)])
+write("tx-put-key-type", [put({"pk": n("1")})])
+write("tx-put-key-missing", [put({"a": s("1")})])
+write("tx-update-key-type", [{"Update": {"TableName": t, "Key": {"pk": n("1")}, "UpdateExpression": "SET a = :v", "ExpressionAttributeValues": {":v": s("v")}}}])
+write("tx-update-key", [update("x", "SET pk = :v", values={":v": s("y")})])
+write("tx-update-grows", [update("big", "SET y = :v", values={":v": s("y" * (150 * 1024))})])
+write("tx-put-big", [put({"pk": s("p2"), "z": s("z" * 409700)})])
+write("tx-condition-then-big", [put({"pk": s("p3")}, *fails), put({"pk": s("p2"), "z": s("z" * 409700)})])
+write("tx-gk-type-then-big-update", [put({"pk": s("p4"), "gk": n("1")}), update("big", "SET y = :v", values={":v": s("y" * (150 * 1024))})])
+write("tx-add-to-string", [update("x", "ADD a :one", values={":one": n("1")})])
+write("tx-plus-string", [update("x", "SET c = a + :one", values={":one": n("1")})])
+write("tx-append-to-string", [update("x", "SET a = list_append(a, :l)", values={":l": {"L": [n("1")]}})])
+write("tx-delete-from-string", [update("x", "DELETE a :s", values={":s": {"SS": ["s"]}})])
+write("tx-distinct", [update("x", "SET c = :one", "a = a", {":one": n("1")})])
+write("tx-put-overflow", [put({"pk": s("p5"), "n": n("1E+126")})])
+write("tx-precision-condition", [update("x", "SET c = :a + :b", fails[0], {":a": n("1"), ":b": n("1E+125"), **fails[1]})])
+write("tx-remove-missing-parent-condition", [update("x", "REMOVE q.x", *fails)])
+write("tx-same-path", [update("x", "SET a = :v, a = :v", values={":v": s("v")})])
+def short(value):
+    if isinstance(value, str) and len(value) > 40:
+        return f"<{len(value)} characters>"
+    if isinstance(value, dict):
+        return {k: short(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [short(v) for v in value]
+    return value
+for name in list(written):
+    if name.startswith("tx-") and not name.startswith("tx-missing"):
+        with open(f"{tmp}/{name}.desc", "w") as f:
+            f.write(json.dumps(short(written[name])))
+write("tget-same-path", [{"Get": {"TableName": t, "Key": key("x"), "ProjectionExpression": "a, a"}}])
+write("tget-nested-path", [{"Get": {"TableName": t, "Key": key("x"), "ProjectionExpression": "m, m.x"}}])
+PY
+probe setup "item x" put-item --table-name "$T" --item "file://$TMP/item-x.json" >/dev/null
+probe setup "item x of the table with a local index" put-item --table-name "$L" --item "file://$TMP/item-l.json" >/dev/null
+probe setup "a 300 KB item" put-item --table-name "$T" --item "file://$TMP/item-big.json" >/dev/null
+
+log "## ClientRequestToken of a transaction cancelled for its condition (#381, ADR 0046; within 10 minutes)"
+local case token
+for case in same holds other; do
+    token="p7-$case-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+    probe setup "item tok-$case, a = 1" put-item --table-name "$T" --item "{\"pk\": {\"S\": \"tok-$case\"}, \"a\": {\"N\": \"1\"}}" >/dev/null
+    r7_tx "tok-$case-first" "a transaction whose condition (a = 2) fails, with a new token" "tok-$case-first" --client-request-token "$token"
+    case $case in
+    same) r7_tx tok-same-again "(a) the identical request with that token" tok-same-first --client-request-token "$token" ;;
+    holds)
+        probe setup "change tok-holds: a = 2, so that the condition holds" put-item --table-name "$T" --item '{"pk": {"S": "tok-holds"}, "a": {"N": "2"}}' >/dev/null
+        r7_tx tok-holds-again "(b) the identical request with that token, the condition now holding" tok-holds-first --client-request-token "$token"
+        ;;
+    other) r7_tx tok-other-again "(c) another request (SET c = 9) with that token" tok-other-other --client-request-token "$token" ;;
+    esac
+    probe "tok-$case-get" "GetItem of tok-$case" get-item --table-name "$T" --key "{\"pk\": {\"S\": \"tok-$case\"}}" --consistent-read
+done
+token="p7-ok-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+r7_tx tok-ok-first "control: a transaction that succeeds, with a new token" tok-ok --client-request-token "$token"
+r7_tx tok-ok-again "control: the identical request with that token" tok-ok --client-request-token "$token"
+r7_tx tok-ok-other "control: another request (SET c = 9) with that token" tok-ok-other --client-request-token "$token"
+probe tok-ok-get "GetItem of tok-ok" get-item --table-name "$T" --key '{"pk": {"S": "tok-ok"}}' --consistent-read
+
+log "## Updates of an item that does not exist (round 6: REMOVE alone succeeds and stores nothing)"
+local id expression values
+for id in delete remove-add remove-set remove-nested remove-delete no-expression; do
+    values=()
+    case $id in
+    delete) expression="DELETE s :s"; values=(--expression-attribute-values '{":s": {"SS": ["a"]}}') ;;
+    remove-add) expression="REMOVE a ADD c :one"; values=(--expression-attribute-values '{":one": {"N": "1"}}') ;;
+    remove-set) expression="REMOVE a SET c = :one"; values=(--expression-attribute-values '{":one": {"N": "1"}}') ;;
+    remove-nested) expression="REMOVE q.x" ;;
+    remove-delete) expression="REMOVE a DELETE s :s"; values=(--expression-attribute-values '{":s": {"SS": ["a"]}}') ;;
+    no-expression) expression="" ;;
+    esac
+    if [ -n "$expression" ]; then
+        probe "missing-$id" "UpdateItem $expression of an item that does not exist, ALL_NEW" update-item --table-name "$T" \
+            --key "{\"pk\": {\"S\": \"gone-$id\"}}" --update-expression "$expression" "${values[@]}" --return-values ALL_NEW
+    else
+        probe "missing-$id" "UpdateItem without an UpdateExpression of an item that does not exist, ALL_NEW" update-item --table-name "$T" \
+            --key "{\"pk\": {\"S\": \"gone-$id\"}}" --return-values ALL_NEW
+    fi
+    probe "missing-$id-get" "GetItem of that item" get-item --table-name "$T" --key "{\"pk\": {\"S\": \"gone-$id\"}}" --consistent-read
+done
+probe missing-remove-old "UpdateItem REMOVE a of an item that does not exist, ALL_OLD" update-item --table-name "$T" \
+    --key '{"pk": {"S": "gone-old"}}' --update-expression "REMOVE a" --return-values ALL_OLD
+probe missing-remove-updated "UpdateItem REMOVE a of an item that does not exist, UPDATED_NEW" update-item --table-name "$T" \
+    --key '{"pk": {"S": "gone-updated"}}' --update-expression "REMOVE a" --return-values UPDATED_NEW
+probe missing-remove-condition "UpdateItem REMOVE a of an item that does not exist, with attribute_not_exists(pk)" update-item --table-name "$T" \
+    --key '{"pk": {"S": "gone-cond"}}' --update-expression "REMOVE a" --condition-expression "attribute_not_exists(pk)"
+probe missing-remove-condition-get "GetItem of that item" get-item --table-name "$T" --key '{"pk": {"S": "gone-cond"}}' --consistent-read
+probe missing-remove-sk "UpdateItem REMOVE a of an item that does not exist, in a table with a sort key and a local index" update-item --table-name "$L" \
+    --key '{"pk": {"S": "gone"}, "sk": {"S": "1"}}' --update-expression "REMOVE a" --return-values ALL_NEW
+probe missing-remove-sk-get "GetItem of that item" get-item --table-name "$L" --key '{"pk": {"S": "gone"}, "sk": {"S": "1"}}' --consistent-read
+for id in remove remove-nested delete remove-add; do
+    r7_tx "tx-missing-$id" "TransactWriteItems: the same update ($id) of an item that does not exist" "tx-missing-$id"
+done
+for id in 1 2 3 4; do
+    probe "tx-missing-get-$id" "GetItem of tx-gone-$id" get-item --table-name "$T" --key "{\"pk\": {\"S\": \"tx-gone-$id\"}}" --consistent-read
+done
+probe scan-missing "Scan of the table: what the updates of missing items stored" scan --table-name "$T" --consistent-read \
+    --filter-expression "begins_with(pk, :g) OR begins_with(pk, :t)" --expression-attribute-values '{":g": {"S": "gone"}, ":t": {"S": "tx-gone"}}'
+
+log "## Paths into an index key (round 6: GetItem projecting gk[0] taken, a PutItem condition on gk.x refused)"
+probe gk-get "GetItem projecting gk.x" get-item --table-name "$T" --key '{"pk": {"S": "x"}}' --projection-expression "gk.x"
+probe gk-get-missing "GetItem projecting gk.x of an item that does not exist" get-item --table-name "$T" --key '{"pk": {"S": "none"}}' --projection-expression "gk.x"
+probe gk-batch-get "BatchGetItem projecting gk.x" batch-get-item --request-items "file://$TMP/gk-batch-get.json"
+probe gk-tget "TransactGetItems projecting gk.x" transact-get-items --transact-items "file://$TMP/gk-tget.json"
+probe gk-tget-index "TransactGetItems projecting gk[0]" transact-get-items --transact-items "file://$TMP/gk-tget-index.json"
+probe gk-query "Query of the table projecting gk.x" query --table-name "$T" --key-condition-expression "pk = :x" \
+    --expression-attribute-values '{":x": {"S": "x"}}' --projection-expression "gk.x"
+probe gk-scan "Scan of the table projecting gk.x" scan --table-name "$T" --projection-expression "gk.x"
+probe gk-query-index "Query of the index projecting gk.x" query --table-name "$T" --index-name gsi --key-condition-expression "gk = :g" \
+    --expression-attribute-values '{":g": {"S": "g"}}' --projection-expression "gk.x"
+probe gk-scan-index "Scan of the index projecting gk.x" scan --table-name "$T" --index-name gsi --projection-expression "gk.x"
+probe gk-query-filter "Query of the table, filter attribute_exists(gk.x)" query --table-name "$T" --key-condition-expression "pk = :x" \
+    --expression-attribute-values '{":x": {"S": "x"}}' --filter-expression "attribute_exists(gk.x)"
+probe gk-scan-filter "Scan of the table, filter attribute_exists(gk.x)" scan --table-name "$T" --filter-expression "attribute_exists(gk.x)"
+probe gk-scan-filter-index "Scan of the table, filter attribute_exists(gk[0])" scan --table-name "$T" --filter-expression "attribute_exists(gk[0])"
+probe gk-scan-index-filter "Scan of the index, filter attribute_exists(gk.x)" scan --table-name "$T" --index-name gsi --filter-expression "attribute_exists(gk.x)"
+probe gk-update-operand "UpdateItem SET c = gk.x" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' --update-expression "SET c = gk.x"
+probe gk-update-operand-function "UpdateItem SET c = if_not_exists(gk.x, :one)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET c = if_not_exists(gk.x, :one)" --expression-attribute-values '{":one": {"N": "1"}}'
+probe gk-update-target "UpdateItem SET gk.x = :one" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET gk.x = :one" --expression-attribute-values '{":one": {"N": "1"}}'
+probe gk-update-remove "UpdateItem REMOVE gk.x" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' --update-expression "REMOVE gk.x"
+probe gk-update-condition "UpdateItem SET c = :one with attribute_exists(gk.x)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET c = :one" --condition-expression "attribute_exists(gk.x)" --expression-attribute-values '{":one": {"N": "1"}}'
+probe gk-put-condition-index "PutItem with attribute_exists(gk[0])" put-item --table-name "$T" --item '{"pk": {"S": "y"}}' --condition-expression "attribute_exists(gk[0])"
+probe gk-delete-condition "DeleteItem with attribute_exists(gk.x)" delete-item --table-name "$T" --key '{"pk": {"S": "none"}}' --condition-expression "attribute_exists(gk.x)"
+r7_tx gk-check-index "TransactWriteItems ConditionCheck attribute_exists(gk[0])" gk-check-index
+r7_tx gk-update-condition-tx "TransactWriteItems Update with attribute_exists(gk.x)" gk-update-condition-tx
+r7_tx pk-check "TransactWriteItems ConditionCheck attribute_exists(pk.x) (a table key)" pk-check
+probe lk-get "GetItem projecting lk.x (a local index's sort key)" get-item --table-name "$L" --key '{"pk": {"S": "x"}, "sk": {"S": "1"}}' --projection-expression "lk.x"
+probe sk-get "GetItem projecting sk.x (the table's sort key)" get-item --table-name "$L" --key '{"pk": {"S": "x"}, "sk": {"S": "1"}}' --projection-expression "sk.x"
+probe lk-put-condition "PutItem with attribute_exists(lk.x)" put-item --table-name "$L" --item '{"pk": {"S": "y"}, "sk": {"S": "1"}}' --condition-expression "attribute_exists(lk.x)"
+r7_tx lk-check "TransactWriteItems ConditionCheck attribute_exists(lk.x)" lk-check
+
+log "## Transactions: refused as a whole, or cancelled with a ValidationError reason"
+for id in tx-put-gk-empty tx-put-gk-empty-condition tx-put-gk-type-condition tx-put-key-type tx-put-key-missing tx-update-key-type \
+    tx-update-grows tx-put-big tx-condition-then-big tx-gk-type-then-big-update tx-add-to-string tx-plus-string \
+    tx-append-to-string tx-delete-from-string tx-distinct tx-put-overflow tx-precision-condition tx-remove-missing-parent-condition tx-same-path \
+    tx-update-key; do # last: an emulator may take it, and change item x
+    r7_tx "$id" "TransactWriteItems $(cat "$TMP/$id.desc")" "$id"
+done
+probe tget-same-path "TransactGetItems projecting a, a" transact-get-items --transact-items "file://$TMP/tget-same-path.json"
+probe tget-nested-path "TransactGetItems projecting m, m.x" transact-get-items --transact-items "file://$TMP/tget-nested-path.json"
+probe update-grows "UpdateItem growing the 300 KB item past 400 KB" update-item --table-name "$T" --key '{"pk": {"S": "big"}}' \
+    --update-expression "SET y = :v" --expression-attribute-values "file://$TMP/grows.json"
+
+log "## Other answers the emulators disagree on"
+probe clause-twice "UpdateItem SET a = :v SET b = :v (a clause twice)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET a = :v SET b = :v" --expression-attribute-values '{":v": {"S": "v"}}'
+probe begins-with-number "Scan filter begins_with(n, :s), n a number" scan --table-name "$T" --filter-expression "begins_with(n, :s)" \
+    --expression-attribute-values '{":s": {"S": "5"}}'
+probe contains-binary "Scan filter contains(bin, :b), bin holding the bytes 01 02, :b 01" scan --table-name "$T" --filter-expression "contains(bin, :b)" \
+    --expression-attribute-values "file://$TMP/contains-binary.json"
+probe missing-lt "Scan filter q < r, both missing" scan --table-name "$T" --filter-expression "q < r"
+probe missing-in "Scan filter q IN (r, :v), q and r missing" scan --table-name "$T" --filter-expression "q IN (r, :v)" --expression-attribute-values '{":v": {"N": "1"}}'
+probe missing-not-eq "Scan filter NOT (q = r), both missing" scan --table-name "$T" --filter-expression "NOT (q = r)"
+probe set-same-operand "UpdateItem SET a = a (a path as its own operand, no comparison)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' --update-expression "SET a = a"
+probe distinct-condition "UpdateItem with the condition a = a" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET c = :one" --condition-expression "a = a" --expression-attribute-values '{":one": {"N": "1"}}'
+probe key-update-condition-holds "UpdateItem SET pk = :v with a condition that holds" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET pk = :v" --condition-expression "attribute_exists(a)" --expression-attribute-values '{":v": {"S": "y"}}'
 }
 
 "round$ROUND"

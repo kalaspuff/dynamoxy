@@ -43,7 +43,10 @@ test's `EXAMPLES_FOUND`, which every run tries first. When the backends disagree
 documentation, [docs/parity](docs/parity/README.md), and DynamoDB Local (LocalStack, which
 docs/parity shows how to run) settle most cases. Fix the in-memory backend with a rule test in
 `backend/memory/tests.rs`, or add the case to the test's `QUIRKS` with its source and to
-docs/parity; a case nothing settles gets a probe in `scripts/probe_dynamodb.sh`.
+docs/parity; a case nothing settles gets a probe in the next round of `scripts/probe_dynamodb.sh`.
+Once that round is merged, ask the maintainer directly to run it against AWS, with the exact
+command, what it creates and costs, how long it takes and which log to send back; never open a
+GitHub issue for it.
 
 ## Fuzzing
 
