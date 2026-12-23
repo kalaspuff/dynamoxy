@@ -15,7 +15,7 @@ import sys
 import time
 from decimal import Decimal
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -102,26 +102,22 @@ async def test_number_keys_chosen_to_collide_read_as_fast_as_others() -> None:
 
 async def test_refused_number_keys_chosen_to_collide_are_refused_as_fast_as_others() -> None:
     # Numbers out of DynamoDB's range are keys of a dict until the request refuses them.
-    digits = 10**sys.int_info.default_max_str_digits
-    colliding = {
-        "decimals": [Decimal(f"{number * sys.hash_info.modulus}E+130") for number in range(1, 10_001)],
-        "ints": [(digits + number) * sys.hash_info.modulus for number in range(1, 3_001)],
-    }
-    others = {
-        "decimals": [Decimal(f"{10**18 + number}E+130") for number in range(10_000)],
-        "ints": [digits * 10**18 + number for number in range(3_000)],
-    }
+    colliding = [Decimal(f"{number * sys.hash_info.modulus}E+130") for number in range(1, 10_001)]
+    others = [Decimal(f"{10**18 + number}E+130") for number in range(10_000)]
+    assert len({hash(number) for number in colliding}) == 1
     async with testing.memory_client(tables=(Numbered,)) as client:
         items = client.model(Numbered)
 
-        async def refused(numbers: list[Any]) -> None:
+        async def refused(numbers: list[Decimal]) -> None:
             with pytest.raises((dynamoxy.ValidationError, dynamoxy.UnprocessedItemsError)):
                 await items.batch_get([{"number": number} for number in numbers])
 
-        for kind, numbers in colliding.items():
-            assert len({hash(number) for number in numbers}) == 1
-            usual = await fastest(functools.partial(refused, others[kind]))
-            assert await fastest(functools.partial(refused, numbers)) < FACTOR * usual, kind
+        usual = await fastest(functools.partial(refused, others))
+        assert await fastest(functools.partial(refused, colliding)) < FACTOR * usual
+    # An int with more digits than str() writes.
+    identity = schema_of(Numbered)._key_identity
+    long = 10**sys.int_info.default_max_str_digits
+    assert len({hash(identity({"number": (long + n) * sys.hash_info.modulus})) for n in range(10)}) == 10
 
 
 class Shard(int, Enum):
