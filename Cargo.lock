@@ -670,6 +670,7 @@ dependencies = [
  "aws-sdk-dynamodb",
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
+ "aws-types",
  "crc32fast",
  "fastrand",
  "hyper-util",

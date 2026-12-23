@@ -42,10 +42,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::backend::Backend;
 use crate::backend::aws::AwsBackend;
 use crate::backend::memory::MemoryBackend;
 use crate::backend::memory::partiql::{self, Effect};
+use crate::backend::{Attempt, Backend};
 use crate::config::ClientConfig;
 use crate::error::{Error, ErrorKind, Result, ServiceError};
 use crate::events::{Event, EventBus, EventKind};
@@ -164,6 +164,18 @@ fn throttling_reasons_field(error: &Error) -> String {
     })
 }
 
+/// The codes of a canceled transaction's operations that DynamoDB throttled, each once.
+fn throttled_operations_field(error: &Error) -> String {
+    let codes: BTreeSet<&str> = error
+        .as_service()
+        .into_iter()
+        .flat_map(|service| &service.cancellation_reasons)
+        .filter(|reason| reason.throttled())
+        .map(|reason| reason.code.as_str())
+        .collect();
+    codes.into_iter().collect::<Vec<_>>().join(", ")
+}
+
 /// The message of `batch.incomplete`.
 fn incomplete(count: usize, what: &str, rounds: u32, reason: &str) -> String {
     match reason {
@@ -179,6 +191,11 @@ fn incomplete(count: usize, what: &str, rounds: u32, reason: &str) -> String {
             "{count} {what} still unprocessed after {rounds} rounds: the client's retry budget has no tokens left \
              to send a failed request again"
         ),
+        "not_retried" => format!("{count} {what} of a request that failed are not sent again"),
+        "retry_timeouts" => {
+            format!("{count} {what} of a request that got no answer are not sent again (retry_timeouts)")
+        }
+        "stopped" => format!("{count} {what} were not sent: a request of the batch failed"),
         _ => format!("{count} {what} still unprocessed after {rounds} rounds"),
     }
 }
@@ -861,7 +878,7 @@ impl Client {
 
     /// Waits for a slot of `max_connections` (none to wait for without a limit), for at most the
     /// attempt's `timeout` and until `deadline`; `Err` says which ended the wait first. A wait of
-    /// [`QUEUED_AFTER`] or longer emits `request.queued`.
+    /// [`QUEUED_AFTER`] or longer, and any that ends without a slot, emits `request.queued`.
     async fn slot(
         &self,
         deadline: Option<Instant>,
@@ -882,26 +899,28 @@ impl Client {
             (None, limit) => limit.map(|limit| (limit, NoSlot::Timeout)),
         };
         let acquire = Arc::clone(slots).acquire_owned();
-        let permit = match end {
-            Some((end, ended)) => tokio::time::timeout_at(end, acquire).await.map_err(|_| ended)?,
-            None => acquire.await,
+        let slot = match end {
+            Some((end, ended)) => tokio::time::timeout_at(end, acquire).await.map_err(|_| ended),
+            None => Ok(acquire.await),
         };
         // The semaphore is never closed.
-        let permit = permit.map_err(|_| NoSlot::Timeout)?;
+        let slot = slot.and_then(|permit| permit.map_err(|_| NoSlot::Timeout));
         // `timeout_at` returns a permit that was ready even when the task ran again past the
         // deadline: no attempt starts then.
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(NoSlot::Deadline);
-        }
+        let slot = match slot {
+            Ok(_) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => Err(NoSlot::Deadline),
+            slot => slot,
+        };
         let waited = started.elapsed();
-        if waited >= QUEUED_AFTER {
+        if waited >= QUEUED_AFTER || slot.is_err() {
             self.emit(EventKind::RequestQueued, || {
                 Event::new(
                     EventKind::RequestQueued,
                     format!(
-                        "{} waited {:.0} ms for one of the client's max_connections slots",
+                        "{} waited {:.0} ms for one of the client's max_connections slots{}",
                         operation.as_str(),
-                        waited.as_secs_f64() * 1000.0
+                        waited.as_secs_f64() * 1000.0,
+                        if slot.is_err() { " and got none" } else { "" }
                     ),
                 )
                 .field("operation", operation.as_str())
@@ -909,7 +928,29 @@ impl Client {
                 .field("wait_ms", waited.as_millis())
             });
         }
-        Ok(Some(permit))
+        slot.map(Some)
+    }
+
+    /// Emits `request.gave_up` for a call that ends before its first attempt, and returns its error.
+    fn never_sent(&self, operation: Operation, table: &str, message: String, reason: &'static str) -> Error {
+        let error = Error::Transport {
+            operation: operation.as_str(),
+            message: format!("not sent: {message}"),
+            retryable: true,
+            sent: false,
+        };
+        // A managed batch tells of the requests its deadline kept back with `batch.incomplete`.
+        if BATCH_DEADLINE.try_with(Option::is_some).unwrap_or(false) && reason != "max_connections" {
+            return error;
+        }
+        self.emit(EventKind::RequestGaveUp, || {
+            Event::new(EventKind::RequestGaveUp, error.to_string())
+                .field("operation", operation.as_str())
+                .field("table", table)
+                .field("attempts", 0)
+                .field("reason", reason)
+        });
+        error
     }
 
     /// Emits `request.gave_up` for a call that its deadline (`limit`) ended after `attempts`
@@ -997,12 +1038,8 @@ impl Client {
                     self.gave_up_at_deadline(operation, table, attempts, &error, limit);
                     break Err(error);
                 }
-                break Err(Error::Transport {
-                    operation: operation.as_str(),
-                    message: format!("not sent: {} passed", limit.describe(config)),
-                    retryable: true,
-                    sent: false,
-                });
+                let message = format!("{} passed", limit.describe(config));
+                break Err(self.never_sent(operation, table, message, limit.reason()));
             }
             // A slot for the attempt, before its timer starts; waiting for one counts in the
             // call's duration and ends at the deadline like a backoff.
@@ -1032,62 +1069,58 @@ impl Client {
                         });
                         break Err(error);
                     }
-                    break Err(Error::Transport {
-                        operation: operation.as_str(),
-                        message: format!(
-                            "not sent: none of the client's max_connections slots ({max_connections}) was free within \
+                    break Err(self.never_sent(
+                        operation,
+                        table,
+                        format!(
+                            "none of the client's max_connections slots ({max_connections}) was free within \
                              timeout ({} seconds): every slot is held by a request in flight",
                             config.timeout
                         ),
-                        retryable: true,
-                        sent: false,
-                    });
+                        "max_connections",
+                    ));
                 }
                 Err(NoSlot::Deadline) => {
                     if let Some(error) = last {
                         self.gave_up_at_deadline(operation, table, attempts, &error, limit);
                         break Err(error);
                     }
-                    break Err(Error::Transport {
-                        operation: operation.as_str(),
-                        message: format!(
-                            "not sent: {} passed while waiting for one of the client's max_connections slots",
+                    break Err(self.never_sent(
+                        operation,
+                        table,
+                        format!(
+                            "{} passed while waiting for one of the client's max_connections slots",
                             limit.describe(config)
                         ),
-                        retryable: true,
-                        sent: false,
-                    });
+                        limit.reason(),
+                    ));
                 }
             };
             let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
             let timeout = left.map_or(config.timeout(), |left| left.min(config.timeout()));
             attempts += 1;
-            let result = tokio::time::timeout(timeout, attempt()).await;
+            let progress = Attempt::default();
+            let result = tokio::time::timeout(timeout, progress.run(attempt())).await;
             drop(slot);
             let result = match result {
-                Ok(result) => result,
-                Err(_) if timeout < config.timeout() => Err(Error::Transport {
-                    operation: operation.as_str(),
-                    message: format!(
-                        "no response within the {:.3} seconds left of {}",
-                        timeout.as_secs_f64(),
-                        limit.describe(config)
-                    ),
-                    retryable: true,
-                    sent: true,
-                }),
-                Err(_) => Err(Error::Transport {
-                    operation: operation.as_str(),
-                    message: format!("no response within {} seconds (timeout)", config.timeout),
-                    retryable: true,
-                    sent: true,
-                }),
+                Ok(result) => result.map_err(|error| error.with_operation(operation.as_str())),
+                Err(_) => {
+                    let sent = progress.may_have_sent();
+                    let what = if sent { "no response" } else { "not sent: no connection" };
+                    let message = if timeout < config.timeout() {
+                        let left = timeout.as_secs_f64();
+                        format!("{what} within the {left:.3} seconds left of {}", limit.describe(config))
+                    } else {
+                        format!("{what} within {} seconds (timeout)", config.timeout)
+                    };
+                    Err(Error::Transport { operation: operation.as_str(), message, retryable: true, sent })
+                }
             };
             let error = match result {
                 Ok(output) => break Ok(output),
                 Err(error) => error,
             };
-            if error.kind() == Some(ErrorKind::Throttling) {
+            if error.throttled() {
                 throttles += 1;
                 self.emit(EventKind::RequestThrottled, || {
                     let event =
@@ -1096,7 +1129,10 @@ impl Client {
                             .field("table", table)
                             .field("code", error.as_service().map_or("", |service| service.code.as_str()))
                             .field("attempt", attempts);
-                    let reasons = throttling_reasons_field(&error);
+                    let mut reasons = throttling_reasons_field(&error);
+                    if reasons.is_empty() {
+                        reasons = throttled_operations_field(&error);
+                    }
                     if reasons.is_empty() { event } else { event.field("reasons", reasons) }
                 });
             }
@@ -2054,7 +2090,9 @@ impl Client {
         stats.duration = started.elapsed();
         match sent {
             Ok(unsent) => {
-                result.unprocessed.extend(unsent.into_iter().flatten());
+                let unsent: Vec<_> = unsent.into_iter().flatten().collect();
+                self.batch_stopped(Operation::BatchWriteItem, "writes", unsent.len(), result.error.as_ref());
+                result.unprocessed.extend(unsent);
                 result.consumed_capacity = capacity.into_values().collect();
                 Call { result: Ok(result), stats }
             }
@@ -2134,6 +2172,37 @@ impl Client {
         }
     }
 
+    /// Emits `batch.incomplete` for what a chunk leaves after `rounds` rounds (`error`: of its last
+    /// request, when it failed).
+    fn batch_incomplete(
+        &self,
+        operation: Operation,
+        what: &str,
+        count: usize,
+        rounds: u32,
+        reason: &'static str,
+        error: Option<&Error>,
+    ) {
+        self.emit(EventKind::BatchIncomplete, || {
+            let mut message = incomplete(count, what, rounds, reason);
+            if let Some(error) = error {
+                message = format!("{message}: {error}");
+            }
+            Event::new(EventKind::BatchIncomplete, message)
+                .field("operation", operation.as_str())
+                .field("count", count)
+                .field("reason", reason)
+        });
+    }
+
+    /// Emits `batch.incomplete` for the `count` writes or keys that a managed batch never sent, as
+    /// `error` ended it before.
+    fn batch_stopped(&self, operation: Operation, what: &str, count: usize, error: Option<&Error>) {
+        if count > 0 {
+            self.batch_incomplete(operation, what, count, 0, "stopped", error);
+        }
+    }
+
     /// Takes the tokens of a retry after `error` from the retry budget: `Some` with the tokens
     /// taken (0 without a budget), `None` (taking none) when too few are left.
     fn take_retry_tokens(&self, error: &Error) -> Option<u32> {
@@ -2163,6 +2232,19 @@ impl Client {
             .flatten()
             .filter(|(deadline, _)| Instant::now().checked_add(delay).is_none_or(|end| end >= *deadline))
             .map(|(_, limit)| limit)
+    }
+
+    /// Why a managed batch sends a chunk whose request failed with `error` no more (the `reason` of
+    /// `batch.incomplete`).
+    fn stop_reason(&self, error: &Error) -> &'static str {
+        match error {
+            error if ends_batch(error) => "not_retried",
+            // The batch's time was over before the request began.
+            Error::Transport { sent: false, .. } => {
+                self.past_deadline(Duration::ZERO).map_or("retry_timeouts", Limit::reason)
+            }
+            _ => "retry_timeouts",
+        }
     }
 
     /// Whether a managed batch sends a chunk again in its next round after its request failed
@@ -2232,7 +2314,8 @@ impl Client {
                     let (resend, failed) = self.resends_chunk(failed, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
-                        return (ChunkDone { left: chunk, consumed, error }, stats);
+                        reason = error.as_ref().map_or(reason, |error| self.stop_reason(error));
+                        break;
                     }
                 }
             }
@@ -2281,13 +2364,7 @@ impl Client {
             unsent = Some(crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now));
             tokio::time::sleep(delay).await;
         }
-        let count = chunk.len();
-        self.emit(EventKind::BatchIncomplete, || {
-            Event::new(EventKind::BatchIncomplete, incomplete(count, "writes", done, reason))
-                .field("operation", "BatchWriteItem")
-                .field("count", count)
-                .field("reason", reason)
-        });
+        self.batch_incomplete(Operation::BatchWriteItem, "writes", chunk.len(), done, reason, error.as_ref());
         (ChunkDone { left: chunk, consumed, error }, stats)
     }
 
@@ -2335,6 +2412,8 @@ impl Client {
         stats.duration = started.elapsed();
         match sent {
             Ok(unsent) => {
+                let count = unsent.iter().flat_map(BTreeMap::values).map(|keys| keys.keys.len()).sum();
+                self.batch_stopped(Operation::BatchGetItem, "keys", count, result.error.as_ref());
                 for chunk in unsent {
                     merge_keys(&mut result.unprocessed, chunk);
                 }
@@ -2392,7 +2471,8 @@ impl Client {
                     let (resend, failed) = self.resends_chunk(failed, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
-                        return (ChunkDone { left: (items, chunk), consumed, error }, stats);
+                        reason = error.as_ref().map_or(reason, |error| self.stop_reason(error));
+                        break;
                     }
                 }
             }
@@ -2449,12 +2529,7 @@ impl Client {
             round += 1;
         }
         let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();
-        self.emit(EventKind::BatchIncomplete, || {
-            Event::new(EventKind::BatchIncomplete, incomplete(count, "keys", round, reason))
-                .field("operation", "BatchGetItem")
-                .field("count", count)
-                .field("reason", reason)
-        });
+        self.batch_incomplete(Operation::BatchGetItem, "keys", count, round, reason, error.as_ref());
         (ChunkDone { left: (items, chunk), consumed, error }, stats)
     }
 }

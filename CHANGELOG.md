@@ -360,6 +360,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - CI and the release workflows pin every action to a commit, audit locked Rust and Python
   dependencies (`cargo deny`, `uv audit`), and fuzz the expression language, PartiQL, numbers and
   cursor decoding weekly, with stateful property tests of model operations.
+- Converting items to Python no longer takes quadratic time for map keys or numbers chosen to
+  collide: users whose JSON an application stores could block its event loop for seconds with the
+  names in a few items (131,072 names in 22 items: 3.6 s, now as fast as any others). `batch_get()`
+  and `batch_put()` of number keys chosen to collide take no longer than others either. Give sets
+  of numbers and `UUID`s that clients fill a `max_length=`: Python's own hash of them can't be keyed
+  ([security](docs/guides/security.md#what-the-application-must-do)).
 
 ### Fixed
 
@@ -631,6 +637,33 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - Answers are checked against DynamoDB's checksum of them (`x-amz-crc32`), as the AWS SDKs for Java
   and Go do and the one for Rust does not: a body damaged on the way that was still valid JSON was
   returned as read, with another value than the stored one. It is a lost answer now, retried as one.
+
+- A call that DynamoDB throttled with reasons raised a bare `TypeError` instead of its `ThrottlingError`
+  when a hook or the log (`dynamoxy` at INFO) wanted `operation.failed`. Whatever fails while a call is
+  told of (an event, a log line, a metric, a span; a log filter or a span processor that raises) is now
+  logged as an error of the `dynamoxy` logger, and the call keeps its result or error.
+- An attempt that timed out while it was still connecting (`timeout` shorter than `connect_timeout`, or
+  a slow credentials provider) counted as sent: a write ended as `WriteOutcomeUnknownError`, and an
+  `ADD` was not retried. dynamoxy now knows whether a request had a connection to go out on: without
+  one it is retried, and ends as a retryable `TransportError` that says `not sent`.
+- A call that waited for one of the `max_connections` slots and got none, the worst saturation, emitted
+  neither `request.queued` nor `request.gave_up`; it emits both. So does a call whose deadline had
+  passed before its first attempt emit `request.gave_up`.
+- `UnprocessedItemsError` has the `.attempts`, `.throttles`, `.requests` and `.duration` of its batch,
+  whichever way the batch ran; they were `None`.
+- `batch.incomplete` is emitted whenever a managed batch leaves items: also after an error that is not
+  retried (`reason="not_retried"`, and `"stopped"` for what was not sent because of it) and after a
+  timeout with `retry_timeouts=False` (`"retry_timeouts"`).
+- A transaction canceled because DynamoDB throttled one of its operations emits `request.throttled` and
+  counts in `.throttles`. `operation.failed` of a canceled transaction gives the codes in `reasons`.
+- `float("inf")` is a duration that means no limit; it was refused. `None` for `timeout`,
+  `connect_timeout` and other durations that need a value, and capacity units in `Throughput` that are
+  not `int`s, raise a `TypeError` that names them at once, not an obscure error of the first call.
+- One string where a list of names belongs is refused: `LoggingConfig(disabled="batch.*")` turned off
+  every event, as its letters include `*`. The same for `Projection(attributes=...)` and
+  `projection=`.
+- The error of an answer that holds a malformed number names its operation, and an error to connect
+  names the endpoint that `AWS_ENDPOINT_URL_DYNAMODB`, `AWS_ENDPOINT_URL` or the profile gave.
 
 ### Performance
 
