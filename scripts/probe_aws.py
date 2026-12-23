@@ -84,7 +84,7 @@ def plan(args: argparse.Namespace) -> str:
     most = ceiling()
     return f"""\
 dynamoxy {dynamoxy.__version__} on {args.target}{f" in {args.region}" if args.region else ""}
-  creates   about 45 tables named {PREFIX}<random>-*, on demand but for two with 1 read and 1 write unit,
+  creates   about 45 tables named {PREFIX}<random>-*, on demand but for three with 1 read and 1 write unit,
             and deletes them at the end, also when it is interrupted (Ctrl-C once)
   takes     {args.limit} minutes at most, and then up to 10 more if DynamoDB is slow to delete tables
   costs     at most {most.dollars:.2f} USD, at {WRITE_PRICE:.2f} USD for a million write units
