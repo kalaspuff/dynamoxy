@@ -136,7 +136,7 @@ measured in rounds 1 and 2; an update of a key attribute stays bare), and refuse
 | the same for a `KEYS_ONLY` local index (18 bytes of keys) | 409,580 bytes taken, 409,588 refused: the entry counts as the keys it holds | accepted | 409,589 taken, 409,600 refused |
 | `TransactGetItems` of ten 390 KB items (3.9 MB) | accepted | accepted | accepted |
 | `TransactGetItems` of eleven (4.3 MB) | `Payload in response is too large.` | accepted | the same message with the size appended (`too large.4393159`) |
-| `TransactGetItems` of eleven 300 KB binary items (4.4 MB as base64), or of 4,000,900 bytes of items | accepted: the limit counts the items, and lies above 4,000,900 bytes and at most at the 4,393,159 refused in round 1 (presumably 4 MiB, 4,194,304, which was not probed) | accepted | accepted |
+| `TransactGetItems` of eleven 300 KB binary items (4.4 MB as base64), or of 4,000,900 bytes of items | accepted: the limit counts the items, and lies above 4,000,900 bytes and at most at the 4,393,159 refused in round 1 (presumably 4 MiB, 4,194,304; round 7 asks at the byte) | accepted | accepted |
 | `TransactWriteItems` of ten `Update`s writing 390 KB each | accepted | accepted | accepted |
 | the same with eleven | `Transaction payload size cannot exceed 4MB. Payload Size: 4393445` | `Transaction request exceeds the 4MB transaction size limit` | `... Payload Size: 4393214` |
 
@@ -155,7 +155,7 @@ that read 4,393,455): a `Put` counts its item's size (eleven puts of the same it
 removes), and 8 bytes more: a second `SET note = :w` of `"x"` added 24 bytes per update, three more
 bytes of key 3. The table's name and placeholder names count nothing, and an
 `attribute_not_exists(absent)` condition added 73 bytes per update. Eleven updates of 363,700
-bytes were taken, so the limit lies above about 4,001,200 bytes (presumably 4 MiB; not probed).
+bytes were taken, so the limit lies above about 4,001,200 bytes (presumably 4 MiB; round 7 asks at the byte).
 
 | Eleven 390 KB updates (`SET filler = :v`, keys `upd`/`00`..`10`), changed in one way | Payload Size | Source |
 | --- | --- | --- |
@@ -208,7 +208,7 @@ value its size, `size(p)` 22 more than its path, and on top of its operands `att
 The in-memory backend answers like DynamoDB. It creates tables and indexes at once, but they read
 `CREATING` in the first `DescribeTable` after them and `ACTIVE` from the next on, as a caller that
 polls until they are active sees them; reads and writes of the items of a table being created are
-not refused (DynamoDB's answer to them was not measured).
+not refused (DynamoDB's answer to them was not measured; round 4 asks).
 
 ### Round 3: PartiQL, Time to Live, item collection metrics
 
@@ -296,7 +296,7 @@ MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out 
 | `ConsumedCapacity` of `TransactWriteItems` and others | returned (API reference) | left out |
 | the capacity of a transaction's update of a missing item that only removes (nothing stored by either) | two write units, as for every item a transaction writes (Developer Guide; round 7 asks) | none |
 
-### Open questions (round 7)
+### Open questions (rounds 4 and 7)
 
 [Round 7](../../scripts/probe_dynamodb.sh) asks what is still open: whether DynamoDB keeps the
 `ClientRequestToken` of a transaction it cancelled ([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)
@@ -308,8 +308,28 @@ limits (a global index's partition key of 2,049 bytes, a local index's sort key 
 single writes and transactions whose conditions hold or fail, arithmetic that loses precision
 inside the range (`1 + 1E+50`), and the emulator disagreements still resting on DynamoDB Local or
 the documentation alone (empty key values, operands of the wrong type, overlapping update paths,
-query mistakes).
+query mistakes), and the 4 MB limits of `TransactGetItems` and `TransactWriteItems` at the byte
+(items of 4,194,304 bytes in all, and one byte more).
 [MiniStack 1.6.4's answers](ministack-1.6.4-round7.log) are in.
+
+[Round 4](../../scripts/probe_dynamodb.sh) also asks what the in-memory backend took from
+MiniStack or from DynamoDB's messages without a measurement: `DeleteTable` while a global index is
+being created (MiniStack's message), `GetItem`, `PutItem`, `Query` and `Scan` of a table still
+`CREATING` and what `DescribeTable` says then, `UpdateTable` deleting an index while another is
+being created and deleting the index being created itself, and the message of a restore outside
+the point-in-time window. [MiniStack 1.6.4's answers](ministack-1.6.4-round4.log) are in.
+
+### What no probe settles
+
+The in-memory backend also models what no single probe round can measure, from DynamoDB's
+documentation:
+
+- how long a table, an index or a restore stays `CREATING` (it is `ACTIVE` from the second
+  `DescribeTable` on), and when Time to Live deletes an expired item (only when a test calls
+  `MemoryBackend::purge_expired`);
+- throttling, `InternalServerError` and other answers DynamoDB gives only under load or failure,
+  and `TransactionConflict` between concurrent requests, whose timing a probe cannot control
+  (`dynamoxy.testing.inject_fault` produces them on purpose).
 
 ## The emulators
 

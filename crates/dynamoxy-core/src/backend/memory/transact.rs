@@ -76,8 +76,8 @@ pub fn transact_get_items(state: &State, input: &TransactGetItemsInput) -> Resul
         responses.push(response);
     }
     // DynamoDB refuses to return more than 4 MB (measured in eu-north-1 on 2026-10-31,
-    // docs/parity: eleven 390 KB items). Counted here as the size of the items returned; whether
-    // DynamoDB counts those or the response, and 4 MB as 2^22 bytes, round 2 of the probes asks.
+    // docs/parity: eleven 390 KB items). Counted here as the size of the items returned (round 2:
+    // the items, not the response); whether 4 MB is 2^22 bytes, round 7 asks at the byte.
     if returned > TRANSACTION_SIZE_LIMIT {
         return Err(invalid("Payload in response is too large."));
     }
