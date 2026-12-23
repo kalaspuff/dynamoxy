@@ -29,7 +29,8 @@ def named(item_id: str, **values: Any) -> dict[str, Any]:
 
 
 def guard(attribute: str, value: str, owner: str | None, *, entity: str = "Named", **changes: Any) -> dict[str, Any]:
-    item = {"item_id": f"_unique#{entity}#{attribute}#{value}", "_type": "_unique", "_attribute": attribute}
+    pk = f"_unique#{entity}#{attribute}#{value}"
+    item: dict[str, Any] = {"item_id": pk, "_type": "_unique", "_attribute": attribute}
     if owner is not None:
         item["_owner"] = {"item_id": owner}
     return {**item, **changes}

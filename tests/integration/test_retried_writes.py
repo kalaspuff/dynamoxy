@@ -761,3 +761,48 @@ async def test_reads_that_plan_or_settle_a_write_are_strongly_consistent() -> No
         assert await read_by(users.put(User(user_id="u1", email="a@example.com", name="Ada"))) == [True]
         assert await read_by(users.update(by_key, User.email.set("b@example.com"))) == [True, True]
         assert await read_by(users.delete(by_key)) == [True]
+
+
+async def test_a_unique_write_whose_settling_read_fails_stays_unknown_and_settles_later() -> None:
+    async with testing.memory_client(tables=(User,), retry=NO_DELAYS) as client:
+        users = client.model(User)
+        user = User(user_id="u1", email="ada@example.com", name="Ada")
+        lose_then_throttle(client)
+        testing.inject_fault(client, operation="GetItem", error="throttling", times=3)
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError):  # not the read's ThrottlingError
+            await users.create(user)
+        testing.clear_faults(client)
+        events = settled_events(client)
+        await users.create(user)  # its own item: created, not an ItemAlreadyExistsError
+        assert len(events) == 1
+        assert (await users.verify_unique()).ok
+
+
+async def test_a_unique_update_settled_by_its_read_returns_the_stored_item() -> None:
+    async with testing.memory_client(tables=(User,), retry=NO_DELAYS) as client:
+        users = client.model(User)
+        await users.create(User(user_id="u1", email="ada@example.com", name="Ada"))
+        by_key = User.key(User.user_id.eq("u1"))
+        await client.table("users").update({"user_id": "u1"}, dynamoxy.F("name").set("Countess"))
+        lose_then_throttle(client)
+        updated = await users.update(by_key, User.email.set("countess@example.com"))
+        assert (updated.name, updated.email) == ("Countess", "countess@example.com")
+        user = await users.get_or_raise(by_key)
+        await client.table("users").update({"user_id": "u1"}, dynamoxy.F("name").set("Ada King"))
+        lose_then_throttle(client)
+        assert await users.update(user, User.email.set("lovelace@example.com")) is user
+        assert (user.name, user.email) == ("Ada King", "lovelace@example.com"), "as the read found it"
+        assert (await users.verify_unique()).ok
+
+
+async def test_a_create_made_again_with_other_values_keeps_its_condition(client: dynamoxy.Client) -> None:
+    await client.create_tables(Ticket)
+    tickets = client.model(Ticket)
+    ticket = Ticket(ticket_id="t1", seat="1A")
+    await cut(client, "PutItem", tickets.create(ticket))
+    ticket.seat = "2B"
+    refused = Ticket.seat == "9Z"  # of the item the cut attempt created
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await tickets.create(ticket, condition=refused)
+    stored = await tickets.get_or_raise(Ticket.ticket_id.eq("t1"), consistent=True)
+    assert stored.seat == "1A"
