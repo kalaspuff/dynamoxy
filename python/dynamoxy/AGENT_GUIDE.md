@@ -318,9 +318,9 @@ be async. Hooks run in repositories and transactions alike; writes by key run no
 can abort, but the update only writes its actions, so changes they make to the instance are not stored. `after_*`
 hooks run when the write is done: a dynamoxy error of one reaches the caller as `AfterHookError`
 (never `.retryable`; `.error` is the hook's), so don't make the write again; your own exceptions
-pass through. Around a failed `before_*` hook you get the hook's error, and the write was not made. Client
-hooks apply to any model and receive a `HookContext` (operation, model, `client`: use one to write another
-model's items; a model's own hook has only the default client, section 4):
+pass through. Around a failed `before_*` hook you get the hook's error, and the write was not made.
+What must be stored with an item goes in its transaction, not in a hook. Client hooks apply to any model
+and receive a `HookContext` (operation, model, `client`; a model's own hook has only the default client):
 
 <!-- example: setup
 client = dynamoxy.testing.memory_client()
@@ -1527,7 +1527,8 @@ print(result.read, result.written, result.skipped, result.failed)
   converting it, or it stores them as its own model. It cannot change values the key is made from.
   What it raises ends the rewrite, also with `on_error`: return `None` for what it cannot convert.
 - Until it is done, `update()` by key of an item in the old shape is applied and then raises `ItemDecodeError`:
-  write it with `client.table(...).update()`, or give the field a codec that reads both shapes.
+  give the field a codec that reads both. `client.table(...).update()` leaves `version()` and the guards of
+  `unique` fields as they were, and creates a missing item.
 - The first item that does not decode, or whose write is refused, ends the rewrite, unless
   `on_decode_error`, or `on_error` (given the error and the instance), takes it; service failures always end it.
 
@@ -1821,10 +1822,9 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   `testing.clear_faults(client)` drops the rest. `inject_fault()` returns the fault
   (`fault.triggered` calls affected, `fault.pending`, `fault.cancel()`), and
   `testing.pending_faults(client)` lists those still waiting: assert that a fault fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
-  `table=User` names a model's table. Misspelt operations or errors, `times=0` and table names
-  without the client's `table_prefix` raise `ValueError`. A lost response followed by throttling
+  `table=User` names a model's table. Misspelt names and `times=0` raise `ValueError`. A lost response followed by throttling
   of every retry (`times=3`) makes an unknown outcome, which a model write settles by a `GetItem`:
-  throttle that too for a `WriteOutcomeUnknownError` (section 13; writes with guard items of `unique` fields are
+  throttle that too (`times=None`) for a `WriteOutcomeUnknownError` (section 13; writes with guard items of `unique` fields are
   one `TransactWriteItems`: inject the faults on that operation).
 - Concurrent calls (`asyncio.gather`) interleave on the memory backend as on DynamoDB;
   `latency=` widens a race window.
