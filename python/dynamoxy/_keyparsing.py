@@ -137,6 +137,7 @@ class KeyParser:
         self._shown = ", ".join(self.names)
         #: Whether a field is read from this key only; otherwise, the attributes that spare parsing it.
         self._always = any(not fields[name].stored for name in self.names)
+        self._stored_names = frozenset(name for name in self.names if fields[name].stored)
         self._instead: tuple[str, ...] = tuple(fields[name].attribute for name in self.names if fields[name].stored)
         codec = key.codec.inner if isinstance(key.codec, OptionalCodec) else key.codec
         if type(codec) is not StrCodec:
@@ -220,8 +221,11 @@ class KeyParser:
         """
         return self._always or any(attribute in read and attribute not in item for attribute in self._instead)
 
-    def values(self, key: Any) -> dict[str, Any]:
+    def values(self, key: Any, *, writes: bool = False) -> dict[str, Any]:
         """The values of :attr:`names` in the stored ``key``.
+
+        With ``writes``, the key is one about to be written with its item, whose stored fields are read from their
+        attributes: a validator that would change such a value does not matter.
 
         Raises:
             KeyFormError: The key is not one that the model writes.
@@ -236,13 +240,13 @@ class KeyParser:
         values: dict[str, Any] = {}
         for group, name, spec, codec in self._values:
             text = match[group]
-            value = text if codec is None else self._value(name, spec, codec, text)
+            value = text if codec is None else self._value(name, spec, codec, text, writes=writes)
             if name in values and values[name] != value:
                 raise self.disagrees(name)
             values[name] = value
         return values
 
-    def _value(self, name: str, spec: str, codec: Codec[Any], text: str) -> Any:
+    def _value(self, name: str, spec: str, codec: Codec[Any], text: str, *, writes: bool) -> Any:
         where = f"the stored key holds, in the place of {name} in its template {self._template.template!r},"
         try:
             value = codec.decode(_stored(codec, text))
@@ -251,7 +255,7 @@ class KeyParser:
         if value is None:
             raise KeyFormError(self._name, f"{where} text that is no {_described(codec)}")
         given = value
-        if name in self._normalizers:
+        if name in self._normalizers and not (writes and name in self._stored_names):
             # What a validator refuses is no other form: native models read it, and pydantic reports it.
             with contextlib.suppress(Exception):
                 given = self._normalizers[name](value)
@@ -279,12 +283,13 @@ class KeyParser:
             KeyFormError: The text of a value holds a separator, or its codec does not read what it writes.
         """
         try:
-            self.values(key)
+            self.values(key, writes=True)
         except KeyFormError:
             raise KeyFormError(
                 self._name,
                 f"the key of these values could not be read back into {self._shown}: the text of a value holds a "
-                f"separator of the template {self._template.template!r}, or its codec does not read what it writes",
+                f"separator of the template {self._template.template!r}, its codec does not read what it writes, or a "
+                "validator of the field changes it",
             ) from None
 
 

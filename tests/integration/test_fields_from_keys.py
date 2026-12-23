@@ -472,6 +472,32 @@ async def test_an_item_that_has_the_attributes_is_written_under_its_own_key(clie
     assert await stored(ledger) == []
 
 
+async def test_a_value_that_validators_change_is_written_where_it_is_stored(client: dynamoxy.Client) -> None:
+    class Login(Model, table="logins-281", write_ids=False):
+        pk: Attr[str] = partition_key(template="U#{email}")
+        email: Attr[str] = field(from_key="if_missing", validators=(str.lower,))
+        count: Attr[int] = field(default=0)
+
+    await client.ensure_tables(Login)
+    logins = client.model(Login)
+    before = {"pk": "U#Ada@x.com", "email": "Ada@x.com", "count": 1}
+    await logins.table.put(before)
+    (item,) = await logins.scan().all()
+    await item.save()
+    await logins.put(item)
+    assert (await logins.rewrite(lambda found: found)).read == 1
+    assert await stored(logins) == [before]
+    assert (await item.update(Login.count.add(1))).count == 2
+    async with client.transaction() as tx:
+        tx.save(item)
+    await logins.delete(item)
+    assert await stored(logins) == []
+    # Without the attribute, a read by the value would not find the item.
+    await logins.table.put({"pk": "U#Ada@x.com"})
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"pk: .*another form"):
+        await logins.scan().all()
+
+
 async def test_a_pydantic_upsert_refuses_a_key_that_it_could_not_read(client: dynamoxy.Client) -> None:
     class Badge(PydanticModel, table="badges-281", write_ids=False):
         pk: Annotated[str | None, dynamoxy.PartitionKey(template="U#{uid}")] = None
