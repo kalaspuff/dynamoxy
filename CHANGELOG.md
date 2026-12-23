@@ -592,6 +592,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   when another cut write of the same instance reached DynamoDB in between, as if another writer had
   changed the item. It settles that one too
   ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)).
+- `update(key, ..., token=...)` whose read of the item after the update failed raised the read's error,
+  often a retryable one that says nothing was applied. It raises `WriteOutcomeUnknownError`, whose
+  message says that the update was applied; the same call with the same token returns the item.
 
 ### Performance
 

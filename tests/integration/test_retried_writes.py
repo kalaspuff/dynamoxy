@@ -945,6 +945,7 @@ async def _write_note(repository: dynamoxy.Repository[Any], memo: Memo | Slip, k
     [
         ("save", "create"),  # an update() of an instance that was never loaded checks no version
         *itertools.product(["save", "update"], ["save", "update", "update(token=)", "delete", "delete(token=)"]),
+        *itertools.product(["delete"], ["delete", "delete(token=)"]),
     ],
 )
 @pytest.mark.parametrize("model", [Memo, Slip])
@@ -1007,3 +1008,26 @@ async def test_a_write_cut_after_it_settled_a_late_one_is_settled_by_the_next(cl
     stored = await repository.get(Memo.memo_id.eq("m1"), consistent=True)
     assert stored is not None
     assert (stored.note, stored.seen, stored.version) == ("3", 1, memo.version)
+
+
+@pytest.mark.parametrize("first", ["update", "create"])
+async def test_nothing_stays_pending_once_a_write_settled_the_same_one(client: dynamoxy.Client, first: str) -> None:
+    """A write cut before it, which lands only after it, is not what the next call repeats."""
+    await client.create_tables(Counter)
+    late, repository = Late(), client.model(Counter)
+    client.use(late)
+    counter = Counter(counter_id="c1")
+    if first == "update":
+        await repository.create(counter)
+        make = lambda: repository.update(counter, Counter.hits.add(1), condition=Counter.log == [])  # noqa: E731
+    else:
+        make = lambda: repository.create(counter)  # noqa: E731
+    late.script = ["applied and cut", "cut on its way"]
+    with pytest.raises(asyncio.CancelledError):
+        await make()
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(counter, Counter.hits.add(1))
+    await make()  # finds the first one applied
+    state = repository.schema.state(counter)
+    assert state is not None
+    assert not state.pending
