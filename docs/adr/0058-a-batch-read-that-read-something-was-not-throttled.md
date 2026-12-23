@@ -40,5 +40,5 @@ A key read counts whether or not its item exists.
 - `batch_max_rounds=1` still sends another request after one that read some of its keys. `total_timeout` and
   `dynamoxy.deadline()` bound the whole batch.
 - The in-memory backend stops at 1 MB of a partition key value, counting whole items, as its reading of the
-  documentation until DynamoDB's answer is measured (the next round of `scripts/probe_dynamodb.sh`).
+  documentation until DynamoDB's answer is measured (round 8 of `scripts/probe_dynamodb.sh`).
 - Batch writes are unchanged: DynamoDB leaves writes for throttling, and a request's size is checked as a whole.

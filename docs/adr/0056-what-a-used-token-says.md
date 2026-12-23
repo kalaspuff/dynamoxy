@@ -77,5 +77,6 @@ Option 4, and the guides lead with the record of option 3.
   another one gets the mismatch. Neither applies the write twice.
 - A canceled transaction whose answer was lost leaves a used token that nobody was told of: the mismatch
   is the true answer then.
-- Whether DynamoDB keeps the token after a cancellation for a conflict or throttling was not measured.
+- Whether DynamoDB keeps the token after a cancellation for a conflict or throttling was not measured
+  (round 8 of `scripts/probe_dynamodb.sh` asks).
   dynamoxy moves on only after a failed condition.
