@@ -132,6 +132,7 @@ class Transaction:
         # A write of one instance with a token that settles its earlier write: the call ran the
         # before_* hooks already (ADR 0046), so its updates and deletes do not run them again.
         self._hooked = False
+        self._alone = False  # the one write of update(token=) or delete(token=)
 
     def __len__(self) -> int:
         return len(self._steps)
@@ -414,7 +415,10 @@ class Transaction:
                     raise
             except WriteOutcomeUnknownError as error:
                 try:
-                    await self._settle(error, plans)
+                    if self.token is None:
+                        await self._settle(error, plans)
+                    else:  # an earlier commit with this token may have applied it, made on other items
+                        settled = await self._settled_items(error, plans)
                 except BaseException:
                     self._keep_pending(plans)
                     raise
@@ -452,7 +456,15 @@ class Transaction:
             else:
                 applied.append(plan)
         if cancelled is not None:
-            raise cancelled  # the hooks do not run
+            # The hooks do not run, and the caller cannot tell that the transaction was applied: the
+            # next writes of its instances do (ADR 0046).
+            self._keep_pending(plans)
+            raise cancelled
+        if self._alone and plans[0].unread is not None:
+            # An update(token=) answers with the item, which its instance does not hold.
+            failed, plans[0].unread = plans[0].unread, None
+            self._keep_pending(plans)
+            raise plans[0].repository._applied_unread(failed) from failed
         for plan in applied:
             if plan.after is None:
                 continue
@@ -460,6 +472,9 @@ class Transaction:
                 await plan.after()
             except Exception as error:  # noqa: BLE001 - raised once every hook ran
                 errors.append(error)
+            except BaseException:
+                self._keep_pending(plans)  # cancelled, as above
+                raise
         if errors:
             raise errors[0]
 
@@ -542,7 +557,8 @@ class Transaction:
 
         With ``read`` it must first find one item that holds its id (else ``error`` is raised).
         The instances then become their items as stored now; an instance whose item no longer
-        holds its id (another writer wrote it since, or deleted it) forgets its stored copy.
+        holds its id (another writer wrote it since, or deleted it) forgets its stored copy, but
+        for an ``update(token=)``, which answers with the item as stored now whoever wrote it.
         """
         if read:
             try:
@@ -564,9 +580,11 @@ class Transaction:
             try:
                 with renewed_deadline():
                     item = await plan.repository._get_raw(plan.key, consistent=True)
-            except DynamoxyError:
-                item = None
-            items[position] = item if item is not None and item.get(WRITE_ID_ATTRIBUTE) == plan.write_id else None
+            except DynamoxyError as failed:
+                item, plan.unread = None, failed
+            own = item is not None and item.get(WRITE_ID_ATTRIBUTE) == plan.write_id
+            answers = self._alone and plan.mode == "update" and not plan.repository._not_own(item or {})
+            items[position] = item if own or answers else None
         return items
 
     async def _all_gone(self, plans: list[_WritePlan]) -> bool:

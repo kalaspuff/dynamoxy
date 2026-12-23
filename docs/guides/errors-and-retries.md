@@ -344,19 +344,22 @@ cancelled call leaves depends on when it was cut:
   when that write's condition fails on the item the pending write left (its write id included;
   another writer's write that kept the id is still a conflict), the pending write was applied,
   and the instance becomes what its answer would have made it (`request.outcome_settled`). Then
-  a `create()` of the same values returns as created, and the same `update()` (actions and
+  a `create()` of the same values returns as created, a `save()`/`put()` of the same values with
+  the same condition returns as saved, and the same `update()` (actions and
   condition) returns without applying its actions twice; any other write is made on that item:
   a `save()`/`put()` writes the item the earlier write left with the fields you changed since
   you called it on top, on the version it stored, another update
   applies on top, and a `delete()` deletes it. A `delete()` that finds the item gone after a cut
   delete returns as deleted. Until that write answers, the instance stays as it was before the
   call: if it is cut again, the instance keeps its old version, and its next write settles
-  again. An instance keeps its last four pending writes: after more in a row were cut, the next one can
-  raise `VersionConflictError` for a write of its own, so `refresh()` it then. All this holds for an
+  again. An instance keeps its last four pending writes, so `refresh()` it after more in a row were
+  cut: its next write no longer knows the ones before those. With a `version()` field it can raise
+  `VersionConflictError` for a write of its own; without one nothing notices, and an `update()` made
+  again can count twice, or a `save()` can take back what a cut `update()` did. All this holds for an
   `update(token=...)` or `delete(token=...)` of the instance and for the
   writes of a `client.transaction()` too. A `client.transaction()` settles
-  nothing itself: a `tx.put()`/`tx.save()` of an instance whose cut `update()` was applied is
-  canceled (`TransactionCanceledError`) rather than replace what the update did; write the
+  nothing itself: a `tx.put()`/`tx.save()`/`tx.update()` of an instance whose cut `update()` was applied is
+  canceled (`TransactionCanceledError`) rather than replace what the update did, or apply it twice; write the
   instance alone first, or `refresh()` it, which ends its pending writes. A write after a cut
   `delete()` is not settled: it fails or succeeds as it would have had the delete answered. A
   write by key, or of an instance read again (the retry of a web request), has nothing pending:
@@ -365,7 +368,8 @@ cancelled call leaves depends on when it was cut:
 - **After a transaction was applied, in its `after_*` hooks or the read of an updated
   instance**: every instance written is final before the first hook runs; an instance whose
   read was cut forgets its stored copy (its next write reads the item first), and the hooks
-  that had not run yet do not run.
+  that had not run yet do not run. Its writes stay pending as well, since the call did not say
+  that they were applied: the same `update()` made again is not applied twice.
 
 A batch writer keeps the writes of a flush that was cancelled queued, and the next flush sends
 them again (batch writes are unconditional, so that is safe). Batch writes settle nothing: a
@@ -424,10 +428,14 @@ assert (await withdraw(request_id, "a1", amount)).balance == 90  # the retry
 ```
 
 A write with a token runs as a transaction of that one operation with the token as its
-`ClientRequestToken`: it costs twice the write units, an update by key reads the item back, and
+`ClientRequestToken`: it costs twice the write units, an update by key, or of an instance of a
+model without a version, reads the item back, and
 a delete returns `None` (a transaction returns no item). When that read fails, the update raises
 `WriteOutcomeUnknownError`, whose message says that it was applied: the same call returns the item
-(not of a model with `write_ids=False` and a timestamp or version: read it). Within 10 minutes
+(not of a model with `write_ids=False` and a timestamp or version: read it). An instance then holds
+its old values, and cannot write them over the new ones: its next `save()` or `put()` reads the item
+first and writes it with only the fields you changed since on top, and a batch put refuses it with
+a `ValueError`. Within 10 minutes
 DynamoDB applies a
 token once, whatever other writers do meanwhile; a retry while the first attempt is still running
 waits for it. When the retry is not the same request (an `updated_at()` timestamp, a version
