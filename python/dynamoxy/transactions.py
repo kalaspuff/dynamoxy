@@ -689,7 +689,7 @@ class Transaction:
 
         To its caller, at least: the instances of ``applied`` hold what their writes left.
         """
-        from dynamoxy.repository import _PENDING_WRITES
+        from dynamoxy.repository import _and_pending
 
         for plan in plans:
             owner = plan.owner
@@ -698,7 +698,7 @@ class Transaction:
             state = plan.repository.schema.state(owner)
             if state is not None:
                 plan.keep_snapshot()
-                state.pending = [*(state.pending or ())[-(_PENDING_WRITES - 1) :], plan]
+                state.pending = _and_pending(state.pending or (), plan)
                 if any(plan is one for one in applied) and state.stored is not None:
                     plan.repository._stand_on(owner, state.pending)
 

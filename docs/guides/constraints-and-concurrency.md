@@ -200,6 +200,10 @@ instance that was not loaded, or deleted and created again: a counter would star
 and a stale instance would match it again
 ([ADR 0022](../adr/0022-versions-are-random-tokens.md)).
 
+A version also protects an item from requests that arrive late. A `save()` that timed out may still be on its way,
+and reach DynamoDB after other writes. Without a version it replaces them, and no error says so; with one it is
+refused ([What an instance cannot see](errors-and-retries.md#what-an-instance-cannot-see)).
+
 <!-- example: new-namespace: the User of this section has a version and tags -->
 
 <!-- example: setup

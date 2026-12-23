@@ -30,6 +30,7 @@ from typing import Any
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key, sort_key, version
+from dynamoxy.repository import _PENDING_WRITES
 from tests.hostile import HostileProxy
 
 #: Part of every key and text the workload stores: no error or event may quote it.
@@ -451,10 +452,10 @@ class MemberActor(Actor):
     """Creates, saves, updates and deletes versioned members with unique emails, by instance.
 
     Nobody else writes them, so a conflict is wrong: it would be with the actor's own write, which
-    the instance settles (ADR 0044, 0046) unless more than its last four are pending.
+    the instance settles (ADR 0044, 0046) unless more are pending than it keeps.
     """
 
-    PENDING = 4
+    PENDING = _PENDING_WRITES
 
     def __init__(self, *args: Any) -> None:
         super().__init__(*args)
@@ -703,7 +704,7 @@ class SheetActor(Actor):
     read. An item whose calls fail too often is read again, and may hold what the last call wrote.
     """
 
-    ATTEMPTS = 4  # an instance settles its last four writes
+    ATTEMPTS = 6  # fewer than the writes that an instance settles
 
     def __init__(self, *args: Any, wait: Callable[[], Awaitable[None]] | None = None) -> None:
         super().__init__(*args)

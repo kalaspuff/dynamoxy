@@ -238,8 +238,8 @@ def _model_of_class(cls: type[Any]) -> type[Any] | None:
     return None
 
 
-#: How many unsettled writes of an instance its next write checks (ADR 0044).
-_PENDING_WRITES = 4
+#: How many unsettled writes an instance keeps, which its next write checks (ADR 0044, ADR 0046).
+_PENDING_WRITES = 20
 
 
 def _differs(value: Any, other: Any) -> bool:
@@ -308,6 +308,21 @@ def _repeat_guard(write_id: str) -> Condition:
     """
     stored = F(WRITE_ID_ATTRIBUTE)
     return stored.not_exists() | (stored != write_id)
+
+
+def _and_pending(pending: Sequence[_WritePlan], write: _WritePlan) -> list[_WritePlan]:
+    """``pending`` and ``write``, which was cut: the last few, without the oldest one.
+
+    An update is not forgotten, as nothing would tell when the same one is made again (ADR 0046):
+    ``write`` is left out then: it has a token, and any other is refused until the instance is read again
+    (:meth:`Repository._refuse_forgetting`). Only a delete is kept beyond the limit, the latest one, which
+    the same delete finds when the item is gone.
+    """
+    if len(pending) >= _PENDING_WRITES and pending[0].mode == "update":
+        if write.mode != "delete":
+            return list(pending)
+        return [*(earlier for earlier in pending if earlier.mode != "delete"), write]
+    return [*pending, write][-_PENDING_WRITES:]
 
 
 def _own_write(pending: list[_WritePlan], item: Any) -> _WritePlan | None:
@@ -934,6 +949,10 @@ class Repository[M]:
         key = self.schema.key_values(stored) if stored is not None else self._target_key(instance)
         item = await self._get_raw(key, consistent=consistent)
         if item is None or self._not_own(item):
+            state = self.schema.state(instance)
+            if consistent and state is not None and len(state.pending or ()) >= _PENDING_WRITES:
+                # No update left an item, and the instance would refuse to be written again (_refuse_forgetting).
+                state.pending = [write for write in state.pending or () if write.mode != "update"] or None
             raise self._not_found(key, item, "no longer exists")
         state = self.schema.state(instance)
         behind = state is not None and state.behind
@@ -1473,17 +1492,47 @@ class Repository[M]:
                 "with update(...), or read the whole item (refresh()) first"
             )
         if state is not None and state.behind and operation != "create()":  # which replaces nothing
-            name, version = self.model_class.__name__, self.schema.version_field
-            message = (
-                f"{name}.{operation} was not sent: an earlier write of this instance was applied, and its item could "
+            raise self._not_sent(
+                instance,
+                operation,
+                "an earlier write of this instance was applied, and its item could "
                 "not be read back or did not load, so that the instance does not hold what is stored: refresh() "
-                "it (with a consistent read, the default), change it again and repeat this"
+                "it (with a consistent read, the default), change it again and repeat this",
             )
-            key = self._write_key(instance)
-            if version is not None:
-                held = self.schema.adapter.get(instance, version.name)
-                raise VersionConflictError(message, model=self.model_class, key=key, expected_version=held)
-            raise condition_failed(message, None, key)
+
+    def _refuse_forgetting(self, instance: M, operation: str, write_seed: str | None = None) -> None:
+        """Refuses a write that would make ``instance`` forget a cut update, were it cut as well (ADR 0046).
+
+        Nothing would notice that the forgotten one was applied: the same update made again would count twice,
+        and a put would take it back. Not another attempt of a pending write with its token (``write_seed``).
+
+        Raises:
+            ConditionalCheckFailedError: It keeps as many pending writes as it can, the oldest of them
+                an update (with a version a ``VersionConflictError``).
+        """
+        state = self.schema.state(instance)
+        pending = (state.pending if state is not None else None) or ()
+        if len(pending) < _PENDING_WRITES or pending[0].mode != "update":
+            return
+        if write_seed is not None and any(write.write_id == new_write_id(write_seed) for write in pending):
+            return
+        raise self._not_sent(
+            instance,
+            operation,
+            f"the last {len(pending)} writes of this instance were cut after they were sent, and it "
+            "keeps no more of them: refresh() it (with a consistent read, the default), which shows what they did, "
+            "before you write it again",
+        )
+
+    def _not_sent(self, instance: M, operation: str, why: str) -> ConditionalCheckFailedError:
+        """The error of a write that is refused before any request, until ``instance`` is read again."""
+        name, version = self.model_class.__name__, self.schema.version_field
+        message = f"{name}.{operation} was not sent: {why}"
+        key = self._write_key(instance)
+        if version is not None:
+            held = self.schema.adapter.get(instance, version.name)
+            return VersionConflictError(message, model=self.model_class, key=key, expected_version=held)
+        return condition_failed(message, None, key)
 
     def _with_undeclared(self, stored: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
         """``item`` with the attributes of the ``stored`` item (same key) that no field declares.
@@ -1667,6 +1716,7 @@ class Repository[M]:
         called = {name: schema.adapter.get(instance, name) for name in schema.fields} if standalone else None
         if prepared is None:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
+            self._refuse_forgetting(instance, f"{mode}()", write_seed)
             if not hooked and hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context(mode))
             prepared = self._prepare(instance, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
@@ -2001,7 +2051,7 @@ class Repository[M]:
         except Exception:
             raise  # the hook's: the caller knows that the write was made
         except BaseException:  # cut: it is made again
-            state.pending = [*others, earlier][-_PENDING_WRITES:]
+            state.pending = _and_pending(others, earlier)
             raise
 
     def _stand_on(self, instance: M, pending: Iterable[_WritePlan]) -> None:
@@ -2057,7 +2107,7 @@ class Repository[M]:
         for rewrite in rewrites:
             values = {name: _copied(value) for name, value in before.values.items()}
             rewrite.snapshot = next((write.snapshot for write in pending if write.is_same(rewrite)), values)
-        state.pending = [*pending, *rewrites][-_PENDING_WRITES:]
+        state.pending = functools.reduce(_and_pending, rewrites, pending)
         if behind:
             self._fall_behind(instance)
         return self._landed(error, pending, earlier)
@@ -2189,7 +2239,7 @@ class Repository[M]:
         unknown = isinstance(error, WriteOutcomeUnknownError) or not isinstance(error, DynamoxyError)
         if unknown and (kept or write.write_id is not None):
             write.keep_snapshot()
-            state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
+            state.pending = _and_pending(pending, write)
             if write.applied:  # the instance holds what it left
                 write.repository._stand_on(write.owner, state.pending)
 
@@ -2213,7 +2263,7 @@ class Repository[M]:
         """
         pending = state.pending or []
         if not any(write is earlier for write in pending) and self._own_pending([earlier], state.stored) is not None:
-            state.pending = [*pending, earlier][-_PENDING_WRITES:]
+            state.pending = _and_pending(pending, earlier)
             self._stand_on(instance, state.pending)
 
     async def _settle_update(
@@ -2383,6 +2433,8 @@ class Repository[M]:
                 "read (project(..., as_model=True)), and an upsert that creates the item would store made-up "
                 "values of the others: update it without upsert=, or read the whole item (refresh()) first"
             )
+        if instance is not None and changing:
+            self._refuse_forgetting(instance, "update()", write_seed)
         adapter = schema.adapter
         # In a transaction, copies (a list, set or dict the application changes in place after the
         # call is a change); alone, taken only if the update is kept pending (see _WritePlan.keep_snapshot).
@@ -3205,6 +3257,8 @@ class Repository[M]:
         schema = self.schema
         own = self._own(target)
         state = schema.state(own) if own is not None else None
+        if own is not None:
+            self._refuse_forgetting(own, "patch()")
         pending = list(state.pending or ()) if state is not None else []
         version = schema.version_field
         expected = schema.adapter.get(own, version.name) if own is not None and version is not None else None
@@ -3309,7 +3363,7 @@ class Repository[M]:
         # An update() of an overridden save() is not the whole patch: the same one again is made on its item.
         write.patch = call if write.prepared is not None else None
         write.snapshot = {name: _copied(value) for name, value in called.items()}
-        state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
+        state.pending = _and_pending(pending, write)
         if edit.left is not None:
             self._stand_on(own, state.pending)
 

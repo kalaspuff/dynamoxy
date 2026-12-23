@@ -67,6 +67,13 @@ Option 4, and the guides lead with the record of option 3.
   answer and useless here, where it is refused until the ten minutes are over. When the items cannot be read, it is
   still what is raised, since the same call can then tell.
 
+- That a version is not stored a second time holds also for an item that is deleted and created again: versions are random
+  ([0022](0022-versions-are-random-tokens.md)), not counters that start over (#441). Only the very request that stored
+  a version can store it again: a late copy of a `create()` that lands after a delete, or a transaction whose token is
+  used again after ten minutes. For a write to be applied twice, such a copy would have to land after the delete that canceled the write,
+  after the write was made with a derived token and after a second delete, and then a late copy of the canceled
+  request too, within its ten minutes. We accept that.
+
 ## Consequences
 
 - A write that may be refused and asked for again (a payment, a reservation) belongs in a transaction

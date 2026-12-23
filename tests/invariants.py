@@ -48,6 +48,7 @@ from hypothesis.stateful import RuleBasedStateMachine
 
 import dynamoxy
 from dynamoxy import PydanticModel, testing
+from dynamoxy.repository import _PENDING_WRITES
 from dynamoxy.schema import schema_of
 
 LONG = os.environ.get("HYPOTHESIS_PROFILE") == "long"
@@ -56,8 +57,9 @@ LONG = os.environ.get("HYPOTHESIS_PROFILE") == "long"
 WRITES = frozenset({"PutItem", "UpdateItem", "DeleteItem", "TransactWriteItems", "BatchWriteItem"})
 #: Cancellations of the operation's task (asyncio.timeout(), a client disconnect): before its
 #: n-th call to DynamoDB is sent, or after it answered.
-#: How many writes of unknown outcome an instance keeps (``repository._PENDING_WRITES``).
-PENDING_WRITES = 4
+#: How many writes of unknown outcome an instance keeps. More in a row than any run makes: what comes
+#: then (a write that would forget an update is refused) is tested in ``test_retried_writes.py``.
+PENDING_WRITES = _PENDING_WRITES
 CANCELS = tuple(f"cancel_{when}_call_{nth}" for when in ("before", "after") for nth in (1, 2, 3))
 FAULTS = ("lose_response", "lose_then_throttle", "throttling", "refuse_connection", "timeout", "conflict", *CANCELS)
 

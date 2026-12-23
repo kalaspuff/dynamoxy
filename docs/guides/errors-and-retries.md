@@ -364,10 +364,14 @@ cancelled call leaves depends on when it was cut:
   applies on top, and a `delete()` deletes it. A `delete()` that finds the item gone after a cut
   delete returns as deleted. Until that write answers, the instance stays as it was before the
   call: if it is cut again, the instance keeps its old version, and its next write settles
-  again. An instance keeps its last four pending writes, so `refresh()` it after more in a row were
-  cut: its next write no longer knows the ones before those. With a `version()` field it can raise
-  `VersionConflictError` for a write of its own; without one nothing notices, and an `update()` made
-  again can count twice, or a `save()` can take back what a cut `update()` did. All this holds for an
+  again. An instance keeps its last 20 pending writes. When that many were cut in a row, and the oldest is an
+  `update()` or a `patch()`, the next `create()`, `put()`, `save()`, `update()` or `patch()` is refused before it is
+  sent, with `ConditionalCheckFailedError` (`VersionConflictError` for a model with a `version()`): forgetting that
+  update could count it twice. A `delete()`, a batch put (which replaces the item whatever the pending writes did) and
+  another attempt of a pending write with its `token=` are sent.
+  `refresh()` the instance, which shows what the cut writes did. An older `create()`, `put()` or `save()` is forgotten:
+  in a model with a `version()`, the next `save()` can then raise `VersionConflictError` for a write of the
+  instance's own, and a `refresh()` helps there too. All this holds for an
   `update(token=...)` or `delete(token=...)` of the instance and for the
   writes of a `client.transaction()` too. A `client.transaction()` settles
   nothing itself: a `tx.put()`/`tx.save()`/`tx.update()` of an instance whose cut `update()` was applied is
@@ -396,6 +400,28 @@ them again (batch writes are unconditional, so that is safe). Batch writes settl
 batch put of an instance with a pending write replaces the item whatever that write did, and
 leaves the instance's pending writes as they were. An abandoned `async for` over a
 query or scan, a parallel scan or a prefetching read stops its requests.
+
+### What an instance cannot see
+
+A request that was cut may still be on its way, and reach DynamoDB seconds later. Nothing tells a client that
+it will, so three things can happen without an error. A `version()` prevents the first two, but for a `put()`:
+
+- **A cut `save()` or `put()` that arrives after later writes replaces them**, those of other writers and of the
+  instance itself. With a `version()`, a late `save()` finds another version and is refused. A `put()`
+  checks none in any model: give it a `condition=`, or `save()`. A `refresh()` does not help, as it can run before
+  the late write arrives.
+- **A cut `update()` that arrives while the same one is made again with a `token=`** (or in a
+  `client.transaction(token=...)`) counts beside it. Such a transaction looks for the cut update with a read before it
+  is sent, and does not see one that arrives between that read and its commit. With a `version()` the
+  transaction is refused then. So is one that creates a [record of the request](#retrying-a-request), if every
+  attempt creates it. Or give the first attempt the token too: all attempts with one token are applied once.
+- **A `delete(token=...)` made again deletes what is there now** when the first attempt was never applied, with
+  every update made since. That is what any `delete()` does: the token keeps a delete from being applied twice, and says
+  nothing about which state of the item you meant. Say that with a `condition=`, or delete an instance of a model
+  with a `version()`.
+
+A model whose items have several writers, or whose instances are written again after a timeout, should have a
+[`version()`](constraints-and-concurrency.md#optimistic-locking).
 
 ## Retrying a request
 

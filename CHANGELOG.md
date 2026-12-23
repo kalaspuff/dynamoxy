@@ -36,6 +36,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   key field, where the value was left out as well. Two items could hold one value. Such an upsert
   now reads the item first. `repair_unique()` adds the guards of values stored without one, and the next `save()` of an
   item whose value was left out writes both (#441).
+- **An instance no longer forgets a cut `update()` without an error.** It kept its last four writes of unknown outcome. After a
+  fifth in a row, an `update()` made again could count twice in a model without a `version()`, or a `save()` take
+  back what the cut update did. It now keeps 20, and **once those are full and the oldest is an update, the next write (but a
+  `delete()` or a batch put) raises
+  `ConditionalCheckFailedError`** (`VersionConflictError` with a version) before it is sent: `refresh()` the instance (#441).
+
+### Documentation
+
+- What can still go wrong without a `version()` when a cut write reaches DynamoDB late, what `delete(token=)` deletes when it
+  is made again, and what prevents both ([errors and retries](docs/guides/errors-and-retries.md#what-an-instance-cannot-see), #441).
 
 ## [0.9.0] - 2026-12-23
 

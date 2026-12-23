@@ -36,7 +36,7 @@ with no `WriteOutcomeUnknownError`, no settlement by write id ([ADR
 * Waiters (`table.wait_until_active()`, ...) keep their own `timeout`.
 * A `create()`, `put()` or `save()` of an instance whose outcome is unknown (cancelled once it
   was planned, `WriteOutcomeUnknownError`, or an error that is not dynamoxy's) stays on the
-  instance as a pending write (`ModelState.pending`, the last four, not copied or pickled). A
+  instance as a pending write (`ModelState.pending`, the last 20, four before 0.9.1, not copied or pickled). A
   write that got an answer (a refused condition, a throttled request) was not applied and is
   not kept. The instance's next one of these settles them: when its condition fails and the
   stored item is exactly the item a pending write stored (its write id included), the conflict
