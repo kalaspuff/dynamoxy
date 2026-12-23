@@ -268,17 +268,19 @@ def load(target: Client | MemoryStore, *instances: object) -> None:
     client = target if isinstance(target, Client) else memory_client(store=store)
 
     async def create() -> None:
-        for position, instance in enumerate(instances):
-            try:
-                await client.model(type(instance)).create(instance)
-            except Exception as error:
-                if len(instances) > 1:
-                    error.add_note(
-                        f"testing.load: instance {position + 1} of {len(instances)}, of {type(instance).__name__}"
-                    )
-                raise
-        while hooks := client.events.pending():  # async hooks of events, which this loop runs
-            await asyncio.wait(hooks)
+        try:
+            for position, instance in enumerate(instances):
+                try:
+                    await client.model(type(instance)).create(instance)
+                except Exception as error:
+                    if len(instances) > 1:
+                        error.add_note(
+                            f"testing.load: instance {position + 1} of {len(instances)}, of {type(instance).__name__}"
+                        )
+                    raise
+        finally:
+            while hooks := client.events.pending():  # async hooks of events, which end with this loop
+                await asyncio.wait(hooks)
 
     # A thread, since this one may be running an event loop; the context, for what hooks read from it.
     with ThreadPoolExecutor(1, thread_name_prefix="dynamoxy-testing-load") as pool:

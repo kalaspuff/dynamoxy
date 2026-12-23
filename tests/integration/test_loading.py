@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -83,6 +84,20 @@ def test_hooks_run_and_async_event_hooks_finish() -> None:
     testing.load(client, Account(account_id="ADA"))
     assert testing.items(client, Account)[0]["slug"] == "ada"
     assert seen
+
+
+def test_async_event_hooks_finish_when_an_instance_is_refused() -> None:
+    client = testing.memory_client(tables=(User,))
+    seen: list[str] = []
+
+    async def record(event: dynamoxy.Event) -> None:
+        await asyncio.sleep(0.01)
+        seen.append(event.kind)
+
+    client.on("operation.failed", record)
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        testing.load(client, user("ada"), User(user_id="other", email="ada@example.com", name="Other"))
+    assert seen == ["operation.failed"]
 
 
 @pytest.mark.parametrize("value", [User, {"user_id": "u1"}, None])
