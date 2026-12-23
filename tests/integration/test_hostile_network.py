@@ -1,0 +1,395 @@
+"""dynamoxy over a network that breaks: a proxy (``tests/hostile.py``) between it and the emulator.
+
+The emulator really stores what reaches it, so each test compares what callers were told with what
+is stored:
+
+* every fault alone, on one request of each kind;
+* seeded rounds of a concurrent model workload (``tests/hostile_workload.py``) in which a share of
+  the requests meets a fault, on several clients and event loops;
+* outages, and connections that die without a word;
+* with ``HYPOTHESIS_PROFILE=long``, such rounds with outages for ``DYNAMOXY_HOSTILE_SECONDS`` (20
+  minutes by default), random seeds, and the process's memory, file descriptors, threads and
+  connections after each one (the weekly Fuzz workflow).
+
+A failed round names its seed: ``DYNAMOXY_HOSTILE_SEEDS=<seed>,...`` runs those instead. To replay
+one fault, give a ``Script`` the plan of it: ``Script(plan={("PutItem u1", 0): Fault.TRUNCATED})``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import gc
+import os
+import random
+import statistics
+import sys
+import threading
+import time
+from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import dynamoxy
+from dynamoxy.expressions import F
+from tests.conftest import emulator_client, unique_name
+from tests.hostile import FORWARDED, SLOW, Fault, HostileProxy, Outage, Script
+from tests.hostile_workload import SECRET, Violations, drop, prepare, run_round, watch
+
+pytestmark = pytest.mark.e2e
+
+LONG = os.environ.get("HYPOTHESIS_PROFILE") == "long"
+SEEDS = os.environ.get("DYNAMOXY_HOSTILE_SEEDS", "1,2,3").split(",")
+
+#: Fast retries, throttling's too: what is tested is their outcome.
+RETRY: dict[str, Any] = {
+    "base_delay": 0.002,
+    "max_delay": 0.02,
+    "throttle_base_delay": 0.002,
+    "throttle_max_delay": 0.02,
+}
+
+
+async def wait_until(condition: Callable[[], bool], timeout: float = 30.0) -> None:
+    """Waits for something of the proxy or the metrics, which have no event for it."""
+    async with asyncio.timeout(timeout):
+        while not condition():  # noqa: ASYNC110 - polls a counter of another thread
+            await asyncio.sleep(0.01)
+
+
+async def one_result(call: Awaitable[Any]) -> Any:
+    """What a call returned or raised."""
+    return (await asyncio.gather(call, return_exceptions=True))[0]
+
+
+@pytest.fixture
+def prefix(emulator_endpoint: str) -> Iterator[str]:
+    """A table prefix of the test's own, whose tables are deleted after it."""
+    prefix = f"{unique_name('hx')}-"
+    yield prefix
+
+    async def clean() -> None:
+        async with emulator_client(emulator_endpoint) as client:
+            for table in await client.list_tables():
+                if table.startswith(prefix):
+                    await client.table(table).delete_table(missing_ok=True)
+
+    asyncio.run(clean())
+
+
+# ---- one fault at a time --------------------------------------------------------------------
+
+#: Faults that only take time: the call succeeds.
+HARMLESS = {
+    Fault.NONE,
+    Fault.DELAY,
+    Fault.TRICKLE,
+    Fault.CLOSE_AFTER_ANSWER,
+    Fault.RESET_ON_REUSE,
+    Fault.ANSWERED_TWICE,
+}
+ITEM = {"n": 1, "text": SECRET}
+
+
+def calls(table: dynamoxy.Table, pk: str) -> Awaitable[Any]:
+    """The call of the operation that ``pk`` names."""
+    match pk.partition(" ")[0]:
+        case "GetItem":
+            return table.get({"pk": pk}, consistent=True)
+        case "Query":
+            return table.query(F("pk") == pk).consistent().all()
+        case "BatchGetItem":
+            return table.batch_get([{"pk": pk}], consistent=True)
+        case "PutItem":
+            return table.put({"pk": pk, "n": 2, "text": SECRET})
+        case "UpdateItem":
+            return table.update({"pk": pk}, F("n").add(1))
+        case "DeleteItem":
+            return table.delete({"pk": pk})
+        case _:
+            return table.batch_write(puts=[{"pk": pk, "n": 2, "text": SECRET}])
+
+
+READS = {"GetItem", "Query", "BatchGetItem"}
+OPERATIONS = [*sorted(READS), "PutItem", "UpdateItem", "DeleteItem", "BatchWriteItem"]
+
+
+@pytest.mark.parametrize("attempts", [1, 4])
+@pytest.mark.parametrize("fault", list(Fault))
+async def test_a_fault_is_reported_as_what_it_did(
+    emulator_endpoint: str, prefix: str, fault: Fault, attempts: int
+) -> None:
+    timeout = 0.5 if fault in SLOW else 30.0
+    keys = {operation: f"{operation} {SECRET}" for operation in OPERATIONS}
+    # An answer that is late for good: the test does not wait for it.
+    script = Script(plan={(f"{operation} {pk}", 0): fault for operation, pk in keys.items()})
+    async with emulator_client(emulator_endpoint, table_prefix=prefix) as direct:
+        stored = direct.table("items")
+        await stored.create(partition_key=("pk", "S"))
+        await stored.batch_write(puts=[{"pk": pk, **ITEM} for pk in keys.values()])
+        with HostileProxy(emulator_endpoint, script, late=60) as proxy:
+            async with emulator_client(
+                proxy.url,
+                table_prefix=prefix,
+                timeout=timeout,
+                retry=dynamoxy.RetryPolicy(max_attempts=attempts, **RETRY),
+            ) as client:
+                results = await asyncio.gather(
+                    *(calls(client.table("items"), pk) for pk in keys.values()), return_exceptions=True
+                )
+                assert proxy.met[fault] >= len(OPERATIONS)
+            await asyncio.to_thread(proxy.settle)
+            for (operation, pk), result in zip(keys.items(), results, strict=True):
+                what = f"{operation} with {fault}: {result!r}"
+                item = await stored.get({"pk": pk}, consistent=True)
+                applied = item != {"pk": pk, **ITEM}
+                assert SECRET not in str(result) or not isinstance(result, BaseException), what
+                managed = operation.startswith("Batch")  # sent again in the batch's next round
+                if fault in HARMLESS or managed or (attempts > 1 and operation != "UpdateItem"):
+                    # Answered in the end: reads read the item, and writes are stored.
+                    assert not isinstance(result, BaseException), what
+                    if operation in READS:
+                        assert (result if operation == "GetItem" else result[0]) == {"pk": pk, **ITEM}, what
+                    else:
+                        assert applied, what
+                    if operation == "UpdateItem":
+                        assert item == {"pk": pk, **ITEM, "n": 2}, what
+                elif fault is Fault.THROTTLED:
+                    if attempts > 1:
+                        assert item == {"pk": pk, **ITEM, "n": 2}, what
+                    else:
+                        assert isinstance(result, dynamoxy.ThrottlingError), what
+                        assert result.retryable, what
+                        assert not applied, what
+                elif operation in READS:
+                    assert isinstance(result, dynamoxy.TransportError | dynamoxy.InternalServerError), what
+                    assert result.retryable, what
+                else:
+                    # An increment is not sent again, whatever the attempts.
+                    assert isinstance(result, dynamoxy.WriteOutcomeUnknownError), what
+                    assert not result.retryable, what
+                    assert applied == (fault in FORWARDED), what
+
+
+# ---- a workload -----------------------------------------------------------------------------
+
+
+def hostile_clients(url: str, prefix: str) -> list[dynamoxy.Client]:
+    """Clients that retry, that have few connections, and that send nothing twice after a timeout."""
+    policies: list[tuple[dict[str, Any], dict[str, Any]]] = [
+        ({"max_attempts": 4, "budget": None}, {}),
+        ({"max_attempts": 4, "total_timeout": 2.0}, {"max_connections": 4}),
+        ({"max_attempts": 3, "retry_timeouts": False}, {}),
+    ]
+    return [
+        emulator_client(url, table_prefix=prefix, timeout=0.6, retry=dynamoxy.RetryPolicy(**RETRY, **policy), **options)
+        for policy, options in policies
+    ]
+
+
+async def close_all(clients: list[dynamoxy.Client], proxy: HostileProxy) -> None:
+    for client in clients:
+        assert client.metrics().in_flight == 0
+        await client.close()
+    await wait_until(lambda: proxy.connections == 0)
+
+
+def report(seed: str, violations: list[str]) -> str:
+    shown = "\n".join(violations[:10])
+    return f"{len(violations)} violations with DYNAMOXY_HOSTILE_SEEDS={seed}:\n{shown}"
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("seed", SEEDS)
+def test_callers_are_told_what_is_stored(emulator_endpoint: str, prefix: str, seed: str) -> None:
+    def direct() -> dynamoxy.Client:
+        return emulator_client(emulator_endpoint, table_prefix=prefix)
+
+    async def start() -> None:
+        async with direct() as client:
+            await prepare(client)
+
+    asyncio.run(start())
+    violations = Violations()
+    with HostileProxy(emulator_endpoint, Script(seed=int(seed), rate=0.3), late=1.0) as proxy:
+        clients = hostile_clients(proxy.url, prefix)
+        for client in clients:
+            watch(client, violations)
+        result = run_round(proxy, direct, clients, seed=seed, operations=12)
+        violations += result.violations
+        asyncio.run(close_all(clients, proxy))
+        assert not violations, report(seed, violations)
+        # The round met what it is for.
+        assert min(result.tally.done, result.tally.refused, result.tally.unknown) > 0
+        assert sum(count for fault, count in proxy.met.items() if fault is not Fault.NONE) > 50
+
+
+# ---- outages --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", list(Outage))
+async def test_a_client_recovers_from_an_outage_by_itself(emulator_endpoint: str, prefix: str, kind: Outage) -> None:
+    calls = 60  # more retries than the budget pays for: 500 tokens, 14 each
+    async with emulator_client(emulator_endpoint, table_prefix=prefix) as direct:
+        await direct.table("items").create(partition_key=("pk", "S"))
+        await direct.table("items").put({"pk": "a"})
+        with HostileProxy(emulator_endpoint) as proxy:
+            client = emulator_client(
+                proxy.url, table_prefix=prefix, timeout=0.5, retry=dynamoxy.RetryPolicy(max_attempts=4, **RETRY)
+            )
+            reasons: collections.Counter[str] = collections.Counter()
+            client.on("request.gave_up", lambda event: reasons.update([str(event.fields["reason"])]))
+            table = client.table("items")
+            async with client:
+                await asyncio.gather(*(table.get({"pk": "a"}) for _ in range(calls)))
+                await asyncio.to_thread(proxy.outage, kind)
+                failed = await asyncio.gather(*(table.get({"pk": "a"}) for _ in range(calls)), return_exceptions=True)
+                assert all(isinstance(error, dynamoxy.TransportError) and error.retryable for error in failed), failed
+                puts = await asyncio.gather(*(table.put({"pk": "b"}) for _ in range(5)), return_exceptions=True)
+                refused = kind is Outage.REFUSED  # nothing was sent, and the caller is told so
+                for error in puts:
+                    assert isinstance(error, dynamoxy.TransportError), error
+                    assert error.retryable is refused, error
+                await asyncio.to_thread(proxy.restore)
+                # The next calls work at once, with no token of the budget left.
+                assert await asyncio.gather(*(table.get({"pk": "a"}) for _ in range(calls))) == [{"pk": "a"}] * calls
+                await client.wait_for_hooks()
+            assert reasons["retry_budget"], reasons
+            await wait_until(lambda: proxy.connections == 0)
+
+
+async def test_connections_that_died_silently_are_replaced(emulator_endpoint: str, prefix: str) -> None:
+    async with emulator_client(emulator_endpoint, table_prefix=prefix) as direct:
+        await direct.table("items").create(partition_key=("pk", "S"))
+        await direct.table("items").put({"pk": "a"})
+        with HostileProxy(emulator_endpoint) as proxy:
+            async with emulator_client(
+                proxy.url, table_prefix=prefix, timeout=0.3, connection_idle_timeout=1.0
+            ) as client:
+                table = client.table("items")
+                await asyncio.gather(*(table.get({"pk": "a"}) for _ in range(40)))
+                await asyncio.to_thread(proxy.outage, Outage.SILENT)
+                await asyncio.to_thread(proxy.restore, dead=True)
+                # Each attempt that times out drops one of them; the others end as idle ones.
+                async with asyncio.timeout(60):
+                    while (got := await one_result(table.get({"pk": "a"}))) != {"pk": "a"}:
+                        assert isinstance(got, dynamoxy.TransportError), got
+                        assert got.retryable, got
+
+
+@pytest.mark.parametrize("kind", list(Outage))
+async def test_close_does_not_wait_for_an_outage(emulator_endpoint: str, prefix: str, kind: Outage) -> None:
+    async with emulator_client(emulator_endpoint, table_prefix=prefix) as direct:
+        await direct.table("items").create(partition_key=("pk", "S"))
+    with HostileProxy(emulator_endpoint) as proxy:
+        client = emulator_client(
+            proxy.url,
+            table_prefix=prefix,
+            timeout=0.5,
+            max_connections=4,
+            batch_max_rounds=2,
+            retry=dynamoxy.RetryPolicy(max_attempts=2, base_delay=0.2, max_delay=0.2, throttle_base_delay=0.2),
+        )
+        table = client.table("items")
+        await table.get({"pk": "a"})
+        await asyncio.to_thread(proxy.outage, kind)
+        # In flight, waiting to retry and waiting for a connection slot.
+        running = [asyncio.create_task(table.get({"pk": str(number)})) for number in range(12)]
+        running.append(asyncio.create_task(table.batch_write(puts=[{"pk": str(number)} for number in range(60)])))
+        await wait_until(lambda: client.metrics().in_flight >= len(running))
+        await client.close()
+        assert not all(task.done() for task in running), "close() waited for the calls in progress"
+        ended = await asyncio.gather(*running, return_exceptions=True)
+        assert all(isinstance(end, dynamoxy.TransportError) for end in ended[:-1]), ended
+        assert isinstance(ended[-1], dynamoxy.UnprocessedItemsError), ended[-1]
+        assert len(ended[-1].unprocessed) == 60
+        await wait_until(lambda: proxy.connections == 0)
+
+
+# ---- for a long time ------------------------------------------------------------------------
+
+
+def resources() -> dict[str, float]:
+    """The process's memory (MB), open file descriptors and threads (Linux)."""
+    gc.collect()
+    pages = int(Path("/proc/self/statm").read_text().split()[1])
+    return {
+        "memory": pages * os.sysconf("SC_PAGE_SIZE") / 1e6,
+        "descriptors": len(os.listdir("/proc/self/fd")),
+        "threads": threading.active_count(),
+        "os_threads": len(os.listdir("/proc/self/task")),
+    }
+
+
+@pytest.mark.skipif(not LONG, reason="runs for DYNAMOXY_HOSTILE_SECONDS with HYPOTHESIS_PROFILE=long")
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+@pytest.mark.timeout(0)
+def test_hours_of_it_leave_nothing_behind(
+    emulator_endpoint: str, prefix: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Rounds with outages on the same clients, which must hold and use no more at the end than at the start."""
+    end = time.monotonic() + float(os.environ.get("DYNAMOXY_HOSTILE_SECONDS", "1200"))
+    started = time.monotonic()
+    chance = random.Random()
+
+    def direct() -> dynamoxy.Client:
+        return emulator_client(emulator_endpoint, table_prefix=prefix)
+
+    async def restart() -> None:
+        async with direct() as client:
+            await drop(client)
+            await prepare(client)
+
+    def say(line: str) -> None:
+        with capsys.disabled():
+            print(line, flush=True)
+
+    samples: list[dict[str, float]] = []
+    violations = Violations()
+    with HostileProxy(emulator_endpoint, late=1.0) as proxy:
+        clients = hostile_clients(proxy.url, prefix)
+        for client in clients:
+            watch(client, violations)
+        say(
+            "\n   time round seed       rate requests faults  done refused unknown cut longest memory fds threads conns"
+        )
+        while time.monotonic() < end or len(samples) < 3:
+            asyncio.run(restart())
+            seed, rate = chance.randrange(10**9), chance.choice([0.05, 0.2, 0.4])
+            kind, pause = chance.choice([None, *Outage]), chance.uniform(0.5, 3.0)
+            proxy.use(Script(seed=seed, rate=rate))
+            proxy.met.clear()
+            proxy.journal.clear()
+
+            def outage(kind: Outage | None = kind, pause: float = pause) -> None:
+                time.sleep(5)
+                if kind is not None:
+                    proxy.outage(kind)
+                    time.sleep(pause)
+                    proxy.restore()
+
+            result = run_round(proxy, direct, clients, seed=str(seed), threads=3, seconds=15, during=outage)
+            violations += result.violations
+            for client in clients:
+                if client.metrics().in_flight:
+                    violations.add(f"{client.metrics().in_flight} calls are still in flight")
+            sample = resources()
+            samples.append(sample)
+            requests, tally = sum(proxy.met.values()), result.tally
+            say(
+                f"{time.monotonic() - started:7.0f} {len(samples):5} {seed:<10} {rate:4} {requests:8} "
+                f"{requests - proxy.met[Fault.NONE]:6} {tally.done:5} {tally.refused:7} {tally.unknown:7} "
+                f"{tally.cancelled:3} {tally.longest:7.2f} {sample['memory']:6.1f} {sample['descriptors']:3.0f} "
+                f"{sample['threads']:3.0f}/{sample['os_threads']:.0f} {proxy.connections:5} {kind or ''}"
+            )
+            assert not violations, report(str(seed), violations)
+        asyncio.run(close_all(clients, proxy))
+    # The first rounds fill caches and pools; from then on nothing may grow.
+    settled = samples[len(samples) // 4 :]
+    half = max(1, len(settled) // 2)
+    for name, margin in (("memory", 25.0), ("descriptors", 150.0), ("os_threads", 8.0)):
+        before = statistics.median(sample[name] for sample in settled[:half])
+        after = statistics.median(sample[name] for sample in settled[-half:])
+        assert after <= before + margin, f"{name} grew from {before} to {after}: {[s[name] for s in samples]}"
