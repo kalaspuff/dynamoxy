@@ -519,3 +519,24 @@ async def test_pickles_of_earlier_versions_are_read(client: dynamoxy.Client) -> 
     assert old == loaded
     assert old.is_loaded
     assert "__dynamoxy_state__" not in vars(old)
+
+
+class Needs(dynamoxy.PydanticModel, table="pydantic-partial"):
+    id: Annotated[str, dynamoxy.PartitionKey()]
+    owner: str
+    size: int = 0
+
+
+async def test_a_field_that_a_projection_left_out_says_so(client: dynamoxy.Client) -> None:
+    await client.create_tables(Needs)
+    needs = client.model(Needs)
+    await needs.create(Needs(id="1", owner="Ada", size=2))
+    [partial] = await needs.scan().project(dynamoxy.attr(Needs.size), as_model=True).all()
+    for one in (partial, copy.copy(partial), copy.deepcopy(partial), pickle.loads(pickle.dumps(partial))):
+        assert one.size == 2
+        with pytest.raises(AttributeError, match=r"Needs\.owner was not read: .*refresh\(\) the instance"):
+            _ = one.owner
+        with pytest.raises(ValueError, match="only the fields a projection read"):
+            one.__replace__(size=3)
+    await partial.refresh()
+    assert partial.owner == "Ada"
