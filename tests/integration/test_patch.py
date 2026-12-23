@@ -1619,3 +1619,36 @@ async def test_an_upsert_stores_nothing_that_a_hook_removed(client: dynamoxy.Cli
     else:
         assert item["note"] == "theirs"
     assert patched == await logins.get(Login.tenant.eq("t"), consistent=True)
+
+
+@pytest.mark.parametrize("model", [Slot, UniqueSlot, VersionedSlot])
+@pytest.mark.parametrize("applied", [False, True])
+async def test_a_creating_patch_that_was_cut_can_be_retried(
+    client: dynamoxy.Client, model: type[Any], *, applied: bool
+) -> None:
+    await client.create_tables(model)
+    slots = client.model(model)
+    cuts = 0
+
+    async def cut(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal cuts
+        # (An update without an expression only settles the earlier write.)
+        if cuts and (request.operation == "TransactWriteItems" or request.params.get("update_expression")):
+            cuts -= 1
+            if applied:
+                await call_next(request)
+            raise asyncio.CancelledError
+        return await call_next(request)
+
+    client.use(cut)
+    key = {"email": "1@x"} if model is UniqueSlot else {}
+    slot = model(**{"id": "1", "from": 1, "end": 2, **key})
+    body = {"end": 5, **key}
+    for _ in range(2):  # cut twice in a row, too
+        cuts = 1
+        with pytest.raises(asyncio.CancelledError):
+            await slots.patch(slot, body, fields=ALL_FIELDS, upsert=True)
+    patched = await slots.patch(slot, body, fields=ALL_FIELDS, upsert=True)
+    assert patched is slot
+    assert (patched.start, patched.end) == (1, 5)
+    assert await slots.get(dynamoxy.attr(model.id).eq("1"), consistent=True) == patched

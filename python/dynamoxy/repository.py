@@ -2765,7 +2765,11 @@ class Repository[M]:
         if own is not None and state is not None and state.pending:
             # An earlier write, cut after it was sent, may have been applied (ADR 0046): settled
             # first, since the item it left is what the patch must be made for.
-            await self._update(own, (), None, False)
+            try:
+                await self._update(own, (), None, False)
+            except ItemNotFoundError:
+                if not upsert:  # it was not applied, and this patch may create the item
+                    raise
         base = self._stored(own) if own is not None else None
         loaded = base is not None  # with the instance: it may be stale
         if base is None:
