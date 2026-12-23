@@ -171,6 +171,28 @@ def test_cargo_bump(tmp_path: Path) -> None:
     assert 'dynamoxy-core = { path = "crates/dynamoxy-core", version = "9.8.7" }' in text
 
 
+def test_cargo_bump_updates_the_lock_file_of_the_fuzz_crate_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = load("release")
+    cargo = tmp_path / "Cargo.toml"
+    cargo.write_text((SCRIPTS.parent / "Cargo.toml").read_text(encoding="utf-8"))
+    commands: list[list[str]] = []
+    monkeypatch.setattr(release.subprocess, "run", lambda command, **options: commands.append(command))
+    release.bump_cargo(release.current_version(), "9.8.7", path=cargo)
+    manifests = [Path(command[-1]).relative_to(SCRIPTS.parent).as_posix() for command in commands]
+    assert manifests == ["Cargo.toml", "fuzz/Cargo.toml"]
+
+
+def test_a_lock_file_that_a_version_bump_left_behind_fails_the_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    check_consistency = load("check_consistency")
+    read = check_consistency.read
+    bumped = '[workspace.package]\nversion = "9.8.7"\n'
+    monkeypatch.setattr(check_consistency, "read", lambda path: bumped if path == "Cargo.toml" else read(path))
+    problems = list(check_consistency.lock_files_have_the_version())
+    assert [problem.split(" has ")[0] for problem in problems] == ["Cargo.lock", "fuzz/Cargo.lock"]
+
+
 def test_release_notes_of_the_current_version() -> None:
     release = load("release")
     result = subprocess.run(

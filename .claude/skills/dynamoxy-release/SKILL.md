@@ -10,9 +10,9 @@ description: Prepare and publish a dynamoxy release - version bump, changelog fr
 2. **Prepare**: GitHub → Actions → "Prepare release" → version (`0.2.0`, or `patch`/`minor`/
    `major`; while 0.x, `major` bumps the minor), or
    `gh workflow run prepare-release.yml -f version=<version>`. It runs `scripts/release.py` (bumps
-   `[workspace.package].version` and the `dynamoxy-core` dependency, `cargo update --workspace`,
-   generates the CHANGELOG section with git-cliff; the first release dates the `[0.1.0] -
-   Unreleased` section) and opens a PR titled `chore(release): vX.Y.Z`.
+   `[workspace.package].version` and the `dynamoxy-core` dependency, `cargo update --workspace` here and in `fuzz/`,
+   generates the CHANGELOG section with git-cliff; a hand-written
+   `[X.Y.Z] - Unreleased` section is dated instead) and opens a PR titled `chore(release): vX.Y.Z`.
    Locally: `uv run --no-project scripts/release.py 0.2.0`.
 3. **Polish** the CHANGELOG section in the PR (it becomes the GitHub release notes via
    `scripts/release_notes.py`), with commits on its branch `release/vX.Y.Z`, and squash-merge it.

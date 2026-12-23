@@ -321,6 +321,19 @@ def versions_agree() -> Iterator[str]:
         yield f"CHANGELOG.md has no section for the current version {version}"
 
 
+@check
+def lock_files_have_the_version() -> Iterator[str]:
+    """CI reads both with --locked, which refuses one that a version bump left behind."""
+    version = tomllib.loads(read("Cargo.toml"))["workspace"]["package"]["version"]
+    for path, directory in (("Cargo.lock", "."), ("fuzz/Cargo.lock", "fuzz")):
+        locked = {package["name"]: package["version"] for package in tomllib.loads(read(path))["package"]}
+        if locked["dynamoxy-core"] != version:
+            yield (
+                f"{path} has dynamoxy-core {locked['dynamoxy-core']}, but Cargo.toml has version {version}: "
+                f"run cargo update --workspace in {directory}"
+            )
+
+
 #: Deprecated APIs: (owner, attribute) and the version that removes them. From that version on,
 #: this check fails until the API (and its entry) is gone, so a promised removal is not forgotten.
 DEPRECATED: dict[str, tuple[Any, str, str]] = {
