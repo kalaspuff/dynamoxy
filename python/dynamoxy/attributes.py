@@ -189,7 +189,9 @@ class FieldPath(Path[_T, _O]):
             return instance.__dict__[self._name]
         except KeyError:
             where = f"{type(instance).__name__}.{self._name}"
-            state = instance.__dict__.get("__dynamoxy_state__")
+            from dynamoxy.models import state_of
+
+            state = state_of(instance)
             if state is not None and state.partial:
                 raise AttributeError(
                     f"{where} was not read: the instance holds only the fields a projection read "
