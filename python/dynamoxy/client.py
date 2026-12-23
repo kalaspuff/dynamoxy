@@ -139,10 +139,10 @@ class RetryPolicy:
             their idempotency token) and writes that apply once even when sent twice are sent
             again; other writes, and answers that the earlier attempt may have caused (a failed
             condition, old values), raise ``WriteOutcomeUnknownError``. When ``False``, nothing is
-            sent again after such an attempt, nor after one that got no credentials because their
-            source was slow or down (a retryable ``CredentialsError``): writes raise
-            ``WriteOutcomeUnknownError``, reads, batch writes and table operations a retryable
-            ``TransportError``.
+            sent again after such an attempt: writes raise ``WriteOutcomeUnknownError``, reads,
+            batch writes and table operations a retryable ``TransportError``. The same goes for
+            attempts that got no credentials because their source was slow or down: they sent
+            nothing, and with ``False`` the first one raises a retryable ``CredentialsError``.
         total_timeout: Time limit of a call across all its attempts and delays, in seconds (or a
             ``timedelta``); ``None`` (the default) leaves only ``max_attempts`` and each
             attempt's ``timeout`` to bound it. No retry starts when its delay would end past the

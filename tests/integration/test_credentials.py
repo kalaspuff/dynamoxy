@@ -339,6 +339,19 @@ async def test_retry_timeouts_off_ends_a_call_that_got_no_credentials(
     assert "reason=retry_timeouts" in caplog.text, "the batch has no other round"
 
 
+async def test_a_batch_whose_time_ran_out_waiting_for_credentials_says_so(
+    environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB, caplog: pytest.LogCaptureFixture
+) -> None:
+    aws.mode = "hang"
+    environment.use_container()
+    retry = dynamoxy.RetryPolicy(retry_timeouts=False, total_timeout=0.3)
+    async with dynamoxy.Client(region="eu-west-1", endpoint_url=dynamodb.url, retry=retry) as client:
+        with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
+            await client.table("notes").batch_write(puts=[{"id": "a"}])
+        assert isinstance(caught.value.error, dynamoxy.CredentialsError)
+    assert "reason=total_timeout" in caplog.text
+
+
 async def test_waiting_for_credentials_takes_nothing_from_the_retry_budget(
     environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
 ) -> None:

@@ -775,14 +775,15 @@ assert (await accounts.get_or_raise(Account.account_id.eq("a3"), consistent=True
 -->
 
 `RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout, a lost connection or
-an answer that cannot be read, nor after an attempt that got no credentials (a `CredentialsError`, which sent nothing).
+an answer that cannot be read.
 A write whose attempt may have been applied raises `WriteOutcomeUnknownError`, which model writes
 settle by their write id as above; reads and batch writes raise the attempt's `TransportError`, which is `.retryable`
 because sending them again is safe. Table operations describe the table first, as above, and
 raise that `TransportError` only when the table shows that nothing was applied;
 `create_backup()` and the restores raise `WriteOutcomeUnknownError`. A managed batch does not send such a chunk again
 in a later round either: the other chunks go on, and `UnprocessedItemsError` reports the chunk's
-items with that `TransportError` in `.error`.
+items with that `TransportError` in `.error`. An attempt that got no credentials sent nothing: its retryable
+`CredentialsError` ends the call, or the chunk, in the same way.
 
 ## Batches
 

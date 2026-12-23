@@ -2423,8 +2423,8 @@ impl Client {
     fn stop_reason(&self, error: &Error) -> &'static str {
         match error {
             error if ends_batch(error) => "not_retried",
-            // The batch's time was over before the request began.
-            Error::Transport { sent: false, .. } => {
+            // The batch's time was over before the request was sent.
+            Error::Transport { sent: false, .. } | Error::Credentials { .. } => {
                 self.past_deadline(Duration::ZERO).map_or("retry_timeouts", Limit::reason)
             }
             _ => "retry_timeouts",
@@ -2432,8 +2432,8 @@ impl Client {
     }
 
     /// Whether a managed batch sends a chunk again in its next round after its request failed
-    /// with `error` after `attempts` attempts: a retryable error, but no timeout or lost
-    /// connection, or without credentials, with `retry_timeouts` off (nothing is sent again after one; the chunk is
+    /// with `error` after `attempts` attempts: a retryable error, but with `retry_timeouts` off
+    /// none that [`is_unanswered`] (nothing is sent again after one; the chunk is
     /// reported with the error, and the other chunks go on). A clock skew error is sent again
     /// once (`skew_resent`), and only when the request's own call did not retry it already
     /// (`max_attempts=1`, or its attempts ran out before it): the SDK corrected its clock from
