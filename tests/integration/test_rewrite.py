@@ -337,12 +337,14 @@ async def test_an_after_load_hook_that_upgrades_nested_values_is_not_a_conflict(
         if profile.profile_id == "p1" and not raced:
             raced.append(profile.profile_id)
             await profiles.table.update({"profile_id": "p1"}, dynamoxy.F("level").set(5))
+        if profile.profile_id == "p2":  # what the hook changes is not in the stored copy the write compares
+            await profiles.update(profile, Profile.level.add(1))
         return profile
 
     assert counts(await profiles.rewrite(transform)) == (3, 3, 0, 0)
     after = await stored(profiles)
     assert [item["extra"] for item in after.values()] == [{"address": {"postal_code": "1"}}] * 3
-    assert after["p1"]["level"] == 5
+    assert (after["p1"]["level"], after["p2"]["level"]) == (5, 1)
 
 
 async def test_an_item_with_many_attributes_is_rewritten(notes: Repository[Note]) -> None:
@@ -461,7 +463,7 @@ async def test_a_versioned_instance_that_a_transform_writes_and_then_changes_in_
 
     async def transform(tally: Tally) -> Tally:
         await tally.increment(Tally.level)
-        tally.extra["a"]["c"] = 2  # the instance shares this map with the item it was read from
+        tally.extra["a"]["c"] = 2  # after its own write
         return tally
 
     assert counts(await tallies.rewrite(transform)) == (1, 1, 0, 0)

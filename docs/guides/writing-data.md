@@ -8,6 +8,7 @@
 | `put(item)` | replaces whatever is stored | only on `condition=` | idempotent upserts of whole items |
 | `save(item)` | replaces | the stored version differs (`VersionConflictError`) | read-modify-write of versioned models |
 | `update(item_or_key, *actions)` | changes attributes in place | item missing (`ItemNotFoundError`, unless `upsert=True`) | counters, partial changes |
+| `patch(item_or_key, values, fields=...)` | an update from a dict of field values | as `update()`; names or values that a request may not write (`ValidationError`) | PATCH endpoints, admin forms |
 | `delete(item_or_key)` | removes it | version (instances) or `condition=` | deletes |
 
 All writes validate first, run hooks, maintain automatic and derived fields and unique guards,
@@ -217,9 +218,137 @@ Values you `set()` are validated like constructor arguments (type, constraints s
 (`add`, `increment`, `set(path + n)`) happens in DynamoDB and cannot be checked locally: guard it
 with a condition (`condition=Account.balance >= amount`).
 
+`update()` checks each value alone, since it trusts the code that calls it: rules of several fields
+(`@dynamoxy.validator`, pydantic's model validators and validators that take a `ValidationInfo`) and
+`before_save` hooks do not run. An update can store an item that such a rule refuses, and a pydantic model
+then cannot read it (`ItemDecodeError`). Where the model has such rules, use
+[`patch()`](#partial-updates-from-a-dict) or change an instance and `save()` it, or guard the update with
+a condition that says the rule (`Event.end.set(end), condition=Event.start <= end`).
+
 `update()` of an instance checks its version (for versioned models) and refreshes it; `update()` of
 a key (`User.user_id.eq("u1")`) only needs the key, so it suits hot counters. Keys can also be given
 as field values: `devices.update({"device_id": device_uuid}, ...)`.
+
+## Partial updates from a dict
+
+`patch(target, values, fields=...)` sets the fields that a dict names. It is the update for data whose names and
+values are not trusted: the body of a PATCH request, an admin form, a message.
+
+```python
+body = {"name": "Ada Lovelace", "nickname": None}     # request JSON, or body.model_dump(exclude_unset=True)
+user = await users.patch(
+    User.user_id.eq("u1"), body, fields=[User.name, User.nickname, User.address]
+)
+```
+
+It writes through `update()`, so unique guards, versions, `updated_at`, derived attributes and write ids
+follow as there, and `condition=`, `upsert=` and `token=` are the same. What it adds is what it refuses,
+all at once, in one `ValidationError` before any request (`.errors` lists each by the name in the dict):
+
+- **`fields=`** is what this call may change, and has no default: a model also has fields that a client must
+  not set, such as a role, a balance or an expiry time, and dynamoxy cannot know them. Where the data may
+  change everything (an administrator's form, a trusted service), say so with
+  `fields=dynamoxy.ALL_FIELDS`: every field that an update can change, `ttl()` fields included.
+- **Names** are the fields' Python names, or the aliases of a pydantic model. Refused whatever the call
+  allows: names that are no fields, key fields and the fields a key template uses, derived (templated)
+  fields, automatic ones (`created_at()`, `updated_at()`, `version()`) and immutable ones (also pydantic's
+  `Field(frozen=True)`). The entity type and the write id are no fields.
+- **Values** are validated as an assignment to the field is: its type, constraints and validators, and for
+  a pydantic model what pydantic makes of the value (`"41"` is an `int` unless the field is strict, a JSON
+  list fills a set, `mode="before"` validators run). They are validated again as they read back, which may be
+  another value (a fraction inside an `Any` field reads as a `Decimal`, an empty set as `None` in an optional
+  field): one that the model would refuse on every read is refused here.
+- **Rules of the whole item**: `@dynamoxy.validator` methods, pydantic's model validators and its field
+  validators that take a `ValidationInfo` run on the changed item. `{"end": 0}` is refused when the stored
+  `start` is 1 and the model wants them in order, so a patch never stores an item that its model refuses.
+  An `after_load` hook is no such rule: one that raises on a value stops the patch only of a model whose patches
+  read the item (below), and raises its own error; other patches store the value. Put the rule in a validator.
+
+For a model with such rules, or with `before_save` hooks (which may encrypt or normalize what is stored),
+`patch()` needs the item: it reads it, unless the target is a loaded instance, applies the values, runs
+the validators and the hooks, and writes the fields that changed (also the ones a validator or a hook
+derived from them, or an `immutable` field without a value that a hook fills) on condition that the item is
+still the one it validated. When another writer changed
+the item in between, it starts again from the item as stored then, a few times; validators and hooks run each
+time. Other models take one write and no read. If the stored item does not decode before the patch,
+that is an `ItemDecodeError`: your data's problem, not the client's. A loaded instance may be stale: before
+its values refuse the patch, the item is read, and a change of a versioned item is a `VersionConflictError`.
+An error raised after the write, such as an `after_update` hook's, is raised as it is: the patch is stored.
+
+A name left out and an explicit `None` (JSON's `null`) are different things:
+
+| Field | Left out | `None` |
+| --- | --- | --- |
+| `X \| None`, also with another default | stays as stored | becomes `None` (the attribute is removed, not set to the default) |
+| required | stays as stored | refused |
+| not optional, with a default (sets, lists and maps too) | stays as stored | refused: send the value; an empty set, list or map empties it |
+
+With `model_dump()` instead of `model_dump(exclude_unset=True)`, every field the client left out arrives
+as an explicit `None` or default, and is written.
+
+**Nested objects are replaced, not merged.** `{"address": {"city": "Lund"}}` sets the whole address, as
+`user.address = Address(city="Lund")` does: its other members get their defaults, and a required one that
+is missing is refused. The value stored is then one that was validated as a whole, and does not depend on
+what another request stored. To change one member, update its path
+(`User.address["city"].set("Lund")`).
+
+**A patch without values** (`{}`) writes nothing: `updated_at`, the version and the write id stay as they
+are, and no hooks run. It checks what an update would, that the item exists (also with `upsert=True`, since
+it creates nothing), the version of an instance and `condition=`, and returns the item as stored. A patch
+that names a field is a write, also when the value is the stored one.
+
+`users.patch_actions(values, fields=...)` gives the update actions alone, for a transaction or together
+with actions of your own. Leave the fields that your own actions change out of `fields=`, as `visits` here:
+DynamoDB takes one action per attribute, and a client could make the call fail (`ValueError`).
+
+```python
+async with client.transaction() as tx:
+    tx.update(
+        User.user_id.eq("u1"),
+        *users.patch_actions(body, fields=[User.name, User.nickname]),
+        User.visits.add(1),
+    )
+```
+
+Actions made without the item cannot check rules of the whole item or run `before_save` hooks:
+`patch_actions()` raises `TypeError` for a model that has any. Load the item, assign the fields that the
+request may change, and `tx.save()` it.
+
+## Updating what changed on an instance
+
+`save()` writes the whole item. `dynamoxy.changes(instance)` gives the update actions for the fields that
+changed since the instance was read or written:
+
+```python
+user = await users.get_or_raise(User.user_id.eq("u1"))
+user.name = "Ada"
+user.tags.add("vip")                                  # changed in place: counts too
+if changed := dynamoxy.changes(user):                 # [] when nothing changed, which update() refuses
+    await user.update(*changed)                       # SET name, tags
+```
+
+- Fields that did not change are not written, so what another writer stored in them meanwhile stays. For a
+  model without a version that is the difference to `save()`, which replaces the item. The update of an
+  instance checks its version, so with a version another writer's change is a `VersionConflictError`;
+  `users.update(User.user_id.eq("u1"), *changed)` writes the changes on whatever is stored.
+- A field is set as a whole: of two writers that change two members of one map, the last one wins. A counter
+  changed with `user.visits += 1` sets the number; use `increment()` for counters.
+- A field changed when its value differs from what a read of the item as loaded gives. The comparison
+  decodes that item again and runs the `after_load` hooks on it, so that what they change (a field they
+  decrypt) is no change; a codec that stores another text each time (encryption with a nonce) has its values
+  compared with `==`. Values that a codec of your own returns must not share lists or dicts with what it was
+  given, or changes in place cannot be seen.
+- The actions store what `save()` would store in those fields. Changed values are validated, and when
+  something changed, the `before_save` hooks and the model's validators run, on a copy of the instance: a field
+  that a hook encrypts is written encrypted, and what a validator derives from a changed field (a slug)
+  is written with it. A field encrypted by code outside such hooks is your code's to encrypt here too.
+  Asynchronous `before_save` hooks cannot run in a function: it raises `TypeError` (`save()`, or `patch()`).
+- An unpickled instance is bound to no repository, so the hooks of its client (one may encrypt a field) are not
+  known: call `changes()` inside `with dynamoxy.use(client):`, or with a default client. It raises `RuntimeError`
+  otherwise.
+- It raises `ValueError` for an instance that was not loaded, or holds only the fields a projection read,
+  and when the key or the stored value of an immutable field changed. An immutable field that had no value can
+  get its first one, on condition that the item still has none.
 
 ## Conditions
 
