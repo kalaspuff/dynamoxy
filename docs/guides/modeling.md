@@ -93,7 +93,7 @@ and `key_type` (see `dynamoxy.codecs.Codec`). It stores the values of `T`: a fie
 `T | None` stays optional (`Attr[dict[str, Any] | None] = field(default=None, codec=JsonCodec())`),
 and its codec never sees `None`.
 
-To change how a type is read, subclass its codec and override `decode()`, which raises `ValueError`
+To change how a type is read, subclass its codec and override `dynamoxy.codecs.Codec.decode()`, which raises `ValueError`
 for a stored value it does not understand. This one reads points that an older version stored as text
 (`"120 p"`), and writes numbers:
 

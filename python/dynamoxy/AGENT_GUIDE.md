@@ -1527,8 +1527,8 @@ print(result.read, result.written, result.skipped, result.failed)
   converting it, or it stores them as its own model. It cannot change values the key is made from.
   What it raises ends the rewrite, also with `on_error`: return `None` for what it cannot convert.
 - Until it is done, `update()` by key of an item in the old shape is applied and then raises `ItemDecodeError`:
-  give the field a codec that reads both (`class PointsCodec(dynamoxy.codecs.IntCodec)` with a `decode()` of its
-  own), and return each item as it is: those stored differently are written. `client.table(...).update()` leaves `version()` and the guards of
+  give the field a codec that reads both (`class PointsCodec(dynamoxy.codecs.IntCodec)` with its own
+  `decode`), and return each item as it is: those stored differently are written. `client.table(...).update()` leaves `version()` and the guards of
   `unique` fields as they were, and creates a missing item.
 - The first item that does not decode, or whose write is refused, ends the rewrite, unless
   `on_decode_error`, or `on_error` (given the error and the instance), takes it; service failures always end it.
