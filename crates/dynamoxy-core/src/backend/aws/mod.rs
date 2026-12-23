@@ -10,6 +10,8 @@ pub(crate) mod canned;
 mod convert;
 mod errors;
 mod sending;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 
