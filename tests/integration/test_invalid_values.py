@@ -195,6 +195,36 @@ class PydanticReading(dynamoxy.PydanticModel, table="readings-overflow"):
     taken_at: Annotated[datetime, dynamoxy.SortKey()]
 
 
+class PydanticVisit(dynamoxy.PydanticModel, table="readings-overflow"):
+    sensor_id: Annotated[str, dynamoxy.PartitionKey()]
+    taken_at: Annotated[str, dynamoxy.SortKey(template="VISIT#{at}")] = ""
+    at: datetime
+
+
+@pytest.mark.parametrize("with_template", [False, True], ids=["key", "template"])
+async def test_a_naive_datetime_in_an_instances_key_names_its_field(
+    client: dynamoxy.Client, with_template: bool
+) -> None:
+    # pydantic models are not validated by dynamoxy when they are built, nor before these calls.
+    await client.create_tables(PydanticReading)
+    naive = datetime(2026, 1, 1)
+    model, name, instance = (
+        (PydanticVisit, "at", PydanticVisit(sensor_id="s1", at=naive))
+        if with_template
+        else (PydanticReading, "taken_at", PydanticReading(sensor_id="s1", taken_at=naive))
+    )
+    repository: dynamoxy.Repository[Any] = client.model(model)
+    for call in (
+        lambda: repository.delete(instance),
+        lambda: repository.update(instance, dynamoxy.F("note").set("x")),
+        lambda: repository.refresh(instance),
+        lambda: repository.batch_delete([instance]),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=rf"^{model.__name__}\.{name}: naive datetimes") as caught:
+            await call()
+        assert [error.path for error in caught.value.errors] == [name]
+
+
 async def test_values_that_overflow_their_type_raise_validation_error(client: dynamoxy.Client) -> None:
     # A JSON body may hold a 400-digit integer for a float field, or 0001-01-01T00:00:00+02:00 for a
     # datetime (the year 0 in UTC): invalid input as any other, not an OverflowError.
@@ -239,14 +269,25 @@ class Shift(Model, table="shifts-overflow"):
     breaks: Attr[list[datetime]] = field(default_factory=list)
     marks: Attr[dict[str, datetime]] = field(default_factory=dict)
     times: Attr[Times | None] = field(default=None)
+    history: Attr[dict[str, list[datetime]]] = field(default_factory=dict)
 
 
-async def test_nested_datetimes_that_overflow_raise_validation_error(client: dynamoxy.Client) -> None:
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=2))), "outside the years 1 to 9999 in UTC"),
+        # Encoded, it would be taken for a time in the time zone of the process.
+        (datetime(2026, 1, 1), "naive datetimes are ambiguous"),
+    ],
+    ids=["overflow", "naive"],
+)
+async def test_nested_datetimes_that_cannot_be_stored_raise_validation_error(
+    client: dynamoxy.Client, value: datetime, message: str
+) -> None:
     # Instances of pydantic models and values given to paths into lists and maps are encoded as they are.
     await client.create_tables(Shift)
     shifts = client.model(Shift)
     stored = await shifts.create(Shift(shift_id="s1"))
-    value = datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=2)))
     span = Span(begins=value)
     for call in (
         lambda: shifts.create(Shift(shift_id="s2", span=span)),
@@ -262,8 +303,52 @@ async def test_nested_datetimes_that_overflow_raise_validation_error(client: dyn
         lambda: shifts.update(stored, Shift.marks["start"].set(value)),
         lambda: shifts.update(stored, Shift.marks["start"].set_if_not_exists(value)),
     ):
-        await _refused(call, "outside the years 1 to 9999 in UTC")
+        await _refused(call, message)
     assert await shifts.scan().all() == [stored]
+
+
+class Rota(Model, table="shifts-overflow"):
+    shift_id: Attr[str] = partition_key()
+    span: Attr[Span] = field(default_factory=lambda: Span(begins=datetime(2026, 1, 1)))
+    notes: Attr[str] = field(default="")
+
+
+async def test_paths_into_a_field_name_it_when_they_refuse_a_value() -> None:
+    naive: Any = datetime(2026, 1, 1)
+    for name, call in (
+        ("marks", lambda: Shift.marks["ada@example.com"].set(naive)),
+        ("marks", lambda: Shift.marks["ada@example.com"].if_not_exists(naive)),
+        ("breaks", lambda: Shift.breaks[0] == naive),
+        ("breaks", lambda: Shift.breaks[0].is_in([naive])),
+        ("span", lambda: Shift.span["begins"] < naive),
+        ("history", lambda: Shift.history["ada@example.com"][0] == naive),
+        ("history", lambda: Shift.history["ada@example.com"].contains(naive)),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=rf"^Shift\.{name}: naive datetimes") as caught:
+            call()
+        assert [error.path for error in caught.value.errors] == [name]
+        assert "ada" not in str(caught.value), "keys of maps are data"
+
+
+async def test_writes_name_the_field_whose_nested_datetime_is_refused(client: dynamoxy.Client) -> None:
+    await client.create_tables(Shift)
+    shifts, rotas = client.model(Shift), client.model(Rota)
+    naive = Span(begins=datetime(2026, 1, 1))
+    changed = await shifts.create(Shift(shift_id="s1"))
+    changed.span = naive
+    for model, call in (
+        ("Shift", lambda: shifts.create(Shift(shift_id="s2", span=naive))),
+        ("Shift", lambda: shifts.put(Shift(shift_id="s2", span=naive))),
+        ("Shift", lambda: shifts.save(changed)),
+        ("Shift", lambda: shifts.batch_put([Shift(shift_id="s2", span=naive)])),
+        ("Shift", lambda: shifts.update(changed, Shift.span.set(naive))),
+        ("Shift", lambda: shifts.scan().filter(Shift.span == naive).all()),
+        ("Rota", lambda: rotas.create(Rota(shift_id="s2"))),
+        ("Rota", lambda: rotas.update(Rota.key(Rota.shift_id.eq("s2")), Rota.notes.set("x"), upsert=True)),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=rf"^{model}\.span: Span\.begins: naive datetimes") as caught:
+            await call()
+        assert [error.path for error in caught.value.errors] == ["span"]
 
 
 class Ratio(RootModel[float]):
