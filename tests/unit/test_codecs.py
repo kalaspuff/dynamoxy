@@ -555,3 +555,11 @@ def test_a_required_field_that_does_not_decode_is_not_also_reported_missing() ->
         ("tier", "cannot decode a stored str as Tier")
     ]
     assert "has no" not in str(caught.value)
+
+
+def test_encoding_a_value_that_is_no_member_raises_validation_error() -> None:
+    # The value a pydantic model with use_enum_values=True holds, assigned without validation.
+    codec = resolve_codec(Tier)
+    assert codec.encode("gold") == "gold"  # type: ignore[arg-type]
+    with pytest.raises(dynamoxy.ValidationError, match="expected a Tier: one of 'gold'"):
+        codec.encode("bronze")  # type: ignore[arg-type]

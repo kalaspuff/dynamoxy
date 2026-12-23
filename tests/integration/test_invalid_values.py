@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Annotated, Any, ClassVar
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key
@@ -229,11 +229,16 @@ class Span(BaseModel):
     begins: datetime
 
 
+class Times(RootModel[list[datetime]]):
+    pass
+
+
 class Shift(Model, table="shifts-overflow"):
     shift_id: Attr[str] = partition_key()
     span: Attr[Span | None] = field(default=None)
     breaks: Attr[list[datetime]] = field(default_factory=list)
     marks: Attr[dict[str, datetime]] = field(default_factory=dict)
+    times: Attr[Times | None] = field(default=None)
 
 
 async def test_nested_datetimes_that_overflow_raise_validation_error(client: dynamoxy.Client) -> None:
@@ -249,6 +254,9 @@ async def test_nested_datetimes_that_overflow_raise_validation_error(client: dyn
         lambda: shifts.update(stored, Shift.span.set(span)),
         lambda: shifts.scan().filter(Shift.span == span).all(),
         lambda: shifts.scan().filter(Shift.span["begins"] == value).all(),
+        lambda: shifts.create(Shift(shift_id="s2", times=Times([value]))),
+        lambda: shifts.update(stored, Shift.times.set(Times([value]))),
+        lambda: shifts.scan().filter(Shift.times == Times([value])).all(),
         lambda: shifts.scan().filter(Shift.breaks[0].between(value, value)).all(),
         lambda: shifts.scan().filter(Shift.breaks.contains(value)).all(),
         lambda: shifts.update(stored, Shift.marks["start"].set(value)),

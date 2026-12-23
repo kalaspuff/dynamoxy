@@ -152,6 +152,18 @@ class Codec[T]:
         return self.dynamo_type if self.dynamo_type in ("S", "N", "B") else None
 
 
+def _validated(codec: Codec[Any], value: Any) -> Any:
+    """``codec.validate(value)`` for an ``encode()``, whose callers handle no ``ValueError`` of a bad value.
+
+    Raises:
+        ValidationError: The codec refuses the value.
+    """
+    try:
+        return codec.validate(value)
+    except ValueError as error:
+        raise validation_error(str(error)) from None
+
+
 def _type_error(expected: str, value: Any) -> ValueError:
     # Messages name the type, never the value: values may be personal data, and messages end up in logs.
     return ValueError(f"expected {expected}, got {type(value).__name__}")
@@ -611,7 +623,7 @@ class EnumCodec[E: enum.Enum](Codec[E]):
         if isinstance(value, self.enum_type):
             return value.value
         # The value of a member, as pydantic models with `use_enum_values=True` hold it.
-        return self.validate(value).value
+        return _validated(self, value).value
 
     @override
     def decode(self, value: Any) -> E:
@@ -1321,7 +1333,7 @@ class RootModelCodec(Codec[Any]):
     @override
     def encode(self, value: Any) -> Any:
         root = value.root if isinstance(value, self.model) else self._model(value).root
-        return self.inner.encode(self.inner.validate(root))
+        return self.inner.encode(_validated(self.inner, root))
 
     @override
     def decode(self, value: Any) -> Any:
