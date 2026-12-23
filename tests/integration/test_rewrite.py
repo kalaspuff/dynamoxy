@@ -8,6 +8,7 @@ import dataclasses
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any
 
@@ -15,7 +16,19 @@ import pydantic
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, F, Model, PartitionKey, PydanticModel, field, partition_key, sort_key, testing, version
+from dynamoxy import (
+    Attr,
+    F,
+    Model,
+    PartitionKey,
+    PydanticModel,
+    field,
+    partition_key,
+    sort_key,
+    testing,
+    updated_at,
+    version,
+)
 from dynamoxy.repository import Repository
 from tests.conftest import ClientFactory
 from tests.models import Customer, Order
@@ -1179,3 +1192,38 @@ async def test_a_high_limit_lets_segments_read_at_once() -> None:
         await entries.rewrite(lambda entry: None, segments=8, max_read_units=2000)
         assert most == 8
         assert (await entries.rewrite(lambda entry: None, segments=8, max_read_units=float("inf"))).read == 40
+
+
+@pytest.mark.parametrize("told_by", ["version", "updated_at"])
+async def test_a_rewrite_of_many_attributes_sees_a_write_that_kept_the_write_id(
+    client: dynamoxy.Client, told_by: str
+) -> None:
+    """A transaction or batch write of dynamoxy before 0.9: the version or the time tells, however much changes."""
+    names = [f"f{number}" for number in range(120)]  # more than a condition compares
+    space: dict[str, Any] = {
+        "__module__": __name__,
+        "__annotations__": {"doc_id": Attr[str], **dict.fromkeys(names, Attr[int])},
+        "doc_id": partition_key(),
+        **{name: field(default=0) for name in names},
+    }
+    space["__annotations__"][told_by] = Attr[str] if told_by == "version" else Attr[datetime]
+    space[told_by] = version() if told_by == "version" else updated_at()
+    wide: Any = type(Model)("Wide", (Model,), space, table=f"wide-{told_by.replace('_', '-')}")
+    await client.create_tables(wide)
+    documents = client.model(wide)
+    await documents.create(wide(doc_id="d1"))
+    given: list[int] = []
+
+    async def count(document: Any) -> Any:
+        given.append(document.f119)
+        if len(given) == 1:
+            other = "0123456789abcdef" if told_by == "version" else "2020-01-01T00:00:00.000000Z"
+            await documents.table.update({"doc_id": "d1"}, F("f119").set(7), F(told_by).set(other))
+        for name in names:
+            setattr(document, name, getattr(document, name) + 1)
+        return document
+
+    assert (await documents.rewrite(count)).written == 1
+    assert given == [0, 7]
+    stored = await documents.get_or_raise({"doc_id": "d1"}, consistent=True)
+    assert (stored.f0, stored.f119) == (1, 8)

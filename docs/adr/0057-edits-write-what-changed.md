@@ -45,7 +45,7 @@ whose function assigns the values.
   `update()` of the item before `super().save(condition=condition)` makes that fail. An earlier version kept the item in a hidden state of
   the instance and followed such writes; each review found another one that it did not see. After the save the item is
   read again when the instance does not tell what was stored, for what `patch()` returns and `rewrite()` counts.
-* **The condition covers what was read**: the write id, the unique values, the attributes that the write changes, those of the
+* **The condition covers what was read**: the write id, the version, `updated_at`, the unique values, the attributes that the write changes, those of the
   other fields (missing ones too) and the rest of the item, 100 at most, in this order. A field that nobody here changed may still
   have decided what the function or a validator did, so comparing only what is written is not enough. An attribute that the
   condition cannot see (added since, declared by no field; or past the 100) stays, unless the write changes it: of more than about

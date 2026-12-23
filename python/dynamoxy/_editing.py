@@ -301,17 +301,19 @@ def encoded(schema: ModelSchema, instance: Any) -> dict[str, Any]:
 def unchanged(schema: ModelSchema, stored: Mapping[str, Any], first: Iterable[str] = ()) -> Condition:
     """The condition that an item is still ``stored``.
 
-    It compares the write id (which every model write changes), the attributes of ``first`` (those the write
-    changes), those of the model's fields, also the missing ones, and the other attributes ``stored`` has: up to
-    :data:`MAX_COMPARED` of them, in this order. What it cannot see is an attribute no field declares that
-    was added since by a write that left the write id: one that is not a model's, or any on a model with
+    It compares the write id (which every model write changes), the version and the time of the last update (which
+    transactions and batch writes of dynamoxy before 0.9 changed without the write id), the attributes of ``first``
+    (those the write changes), those of the model's fields, also the missing ones, and the other attributes
+    ``stored`` has: up to :data:`MAX_COMPARED` of them, in this order. What it cannot see is an attribute no field
+    declares that was added since by a write that left the write id: one that is not a model's, or any on a model with
     ``write_ids=False``. A write of the changed attributes leaves such an attribute alone. A version is one of the
     fields, and not enough by itself: applications that are not dynamoxy's do not change it.
     """
     assert schema.partition_key is not None
     unique = (spec.attribute for spec in schema.unique_fields)
     fields = (spec.attribute for spec in schema.fields.values())
-    names = dict.fromkeys((WRITE_ID_ATTRIBUTE, *unique, *first, *fields, *stored))
+    told = (spec.attribute for spec in (schema.version_field, schema.updated_at_field) if spec is not None)
+    names = dict.fromkeys((WRITE_ID_ATTRIBUTE, *told, *unique, *first, *fields, *stored))
     keys = schema._key_attribute_set
     parts: list[Condition] = [F(schema.partition_key.attribute).exists()]
     for name in [name for name in names if name not in keys][:MAX_COMPARED]:

@@ -254,9 +254,12 @@ what the other wrote. Query cursors, and cursors of whole scans, work in both. T
   `TypeError` for those of 0.9.0. Use another cache key, or store `to_item()`.
 - **Do not set `cursor_secret` yet**: 0.8.1 cannot read sealed cursors, and clients' plain ones stop
   working.
-- **Do not run `rewrite()` yet**: transactions and batch writes of 0.8.1 leave the write id as it
-  was, so a rewrite can miss an attribute they add that no field of the model declares, and a
-  `save()` by 0.8.1 of an item without a version writes back what it read before.
+- **Run `rewrite()` after the deploy, or again then.** It never replaces what 0.8.1 wrote meanwhile, nor
+  does `patch()`; only a function that changes more than about 100 attributes of an item at once can,
+  on a model with neither a `version()` nor an `updated_at()`. But 0.8.1 can undo a rewrite: its `save()`,
+  `put()` or batch put of an item that it read before writes the whole item back (a
+  `save()` of a model with a version is refused instead). And what it stores later is in the old form.
+  Until its last process is gone, store only forms that 0.8.1 can read.
 
 Two bugs of 0.8.1 stay until its last process is gone, whatever 0.9.0 does. An update by key that
 only sets values, sent again after a lost answer, can put an old `version()` back, and a stale
@@ -279,7 +282,7 @@ Once no 0.8.1 process is left:
 3. Turn on `cursor_secret`, if you want sealed cursors: clients that hold a plain cursor get
    `InvalidCursorError` and start from the first page
    ([sealed cursors](docs/guides/reading-data.md#sealed-cursors)).
-4. Run backfills with `rewrite()`.
+4. Run backfills with `rewrite()`, also those that ran during the deploy.
 5. Watch `request.gave_up` and `request.queued` events, and the share of 400s.
 
 ### Added
