@@ -280,6 +280,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   commit raises `TransactionCanceledError` (`.retryable`, with the reason `TransactionConflict` for
   the first operation on the fault's table) where it raised `TransactionConflictError`, which no
   transaction meets in production. Other calls raise `TransactionConflictError` as before.
+- Retries after a conflict (`TransactionConflictException`, a transaction canceled only by conflicts,
+  a replicated write conflict) take nothing from the client's retry budget. About 35 of them, on one
+  popular item, emptied it, and then no call of the client retried, on other items either. They are
+  bounded by `max_attempts` and the backoff, and the errors guide says what an application does about
+  [a hot item](docs/guides/errors-and-retries.md#a-hot-item)
+  ([ADR 0051](docs/adr/0051-conflicts-take-nothing-from-the-retry-budget.md), #411).
 
 ### Deprecated
 

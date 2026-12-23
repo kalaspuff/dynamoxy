@@ -161,8 +161,9 @@ all; bound it with `total_timeout` where latency matters.
 
 A client also has a retry budget, shared by all its calls ([ADR
 0033](../adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)): `RetryPolicy(budget=500)`
-tokens, of which a retry after throttling takes 5 and any other retry 14. A call that succeeds
-gives one back (or, after retries, its last retry's), and a call (or managed batch) that ends
+tokens, of which a retry after throttling takes 5, one after a conflict none and any other retry
+14. A call that succeeds gives one back (or, after retries, the tokens of its last retry that took
+any), and a call (or managed batch) that ends
 before it sends a retry it took tokens for, because it was cancelled in the backoff (an
 `asyncio.timeout()`) or got no `max_connections` slot, gives that retry's tokens back. When too few are left, calls stop retrying
 and raise their error at once (`request.gave_up` with `reason="retry_budget"`), so an outage or
@@ -172,6 +173,53 @@ for a batch job that should retry every call however the others fare.
 ```python
 dynamoxy.Client(retry=dynamoxy.RetryPolicy(budget=None, throttle_max_delay=60))  # a nightly import
 ```
+
+### A hot item
+
+Transactions that write one item at the same time conflict: DynamoDB runs one and refuses the
+others (`TransactionConflict`), and refuses a single write of an item that a transaction is writing.
+dynamoxy retries them up to `max_attempts` times. These retries take nothing from the retry budget
+([ADR 0051](../adr/0051-conflicts-take-nothing-from-the-retry-budget.md)), so a popular item does
+not stop the retries of calls on other items; a transaction canceled by throttling too takes a
+throttling retry's tokens. The rest is up to the application, because an item takes one transaction
+at a time, about 100 a second when each takes 10 ms:
+
+- **Answer what still fails.** `TransactionCanceledError` with `.retryable` true, or
+  `TransactionConflictError`, means that nothing was applied and that the same request may succeed
+  later: a 503 with `Retry-After`, not a 409.
+- **Give a burst more attempts.** The default four wait 0.35 s in all, too short for hundreds of
+  requests that arrive together. Of 300 simulated transactions on three items, 32% succeeded with
+  four attempts and 99% with eight, the slowest after 7 s. Bound that with `total_timeout`, and use
+  a client of its own for these calls if the others should give up sooner.
+- **Write the item without a transaction where one write is enough.** Single updates of an item do not
+  conflict with each other: DynamoDB runs them one after another. A conditional update takes a place
+  without a transaction, and without reading the item first (below).
+- **Spread or queue what stays above the limit.** More attempts only add load then. Split a counter
+  over several items and add them up when reading, give each seat an item of its own, or put the
+  writes in a queue with one consumer per item.
+
+<!-- example: setup
+class Slot(dynamoxy.Model, table="slots"):
+    slot_id: Attr[str] = partition_key()
+    free: Attr[int]
+
+
+slots = dynamoxy.testing.memory_client(tables=(Slot,)).model(Slot)
+await slots.create(Slot(slot_id="mon-18", free=1))
+-->
+
+```python
+dynamoxy.Client(retry=dynamoxy.RetryPolicy(max_attempts=8, total_timeout=5))  # bursts on popular items
+
+try:
+    await slots.update(Slot.slot_id.eq("mon-18"), Slot.free.add(-1), condition=Slot.free > 0)
+except dynamoxy.ConditionalCheckFailedError:
+    ...  # no place left
+```
+
+<!-- example: setup
+assert (await slots.get_or_raise(Slot.slot_id.eq("mon-18"))).free == 0
+-->
 
 ### Why DynamoDB throttled
 

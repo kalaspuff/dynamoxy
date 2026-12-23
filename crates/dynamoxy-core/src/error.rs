@@ -425,6 +425,19 @@ impl ServiceError {
             _ => false,
         }
     }
+
+    /// Whether DynamoDB refused the request only because of other writes of the same items:
+    /// `TransactionConflictException`, a transaction canceled only by conflicts, and a replicated
+    /// write conflict. It applied nothing, and it says nothing about the other items or the
+    /// service, so a retry after it takes nothing from the retry budget. A transaction canceled by
+    /// conflicts and throttling together is throttling ([`Self::backs_off_as_throttling`]).
+    pub fn is_conflict(&self) -> bool {
+        match self.kind {
+            ErrorKind::TransactionConflict | ErrorKind::ReplicatedWriteConflict => true,
+            ErrorKind::TransactionCanceled => self.is_retryable() && !self.backs_off_as_throttling(),
+            _ => false,
+        }
+    }
 }
 
 /// What a clock skew error asks of the reader, after DynamoDB's message.
@@ -511,6 +524,12 @@ impl Error {
     /// ([`ServiceError::backs_off_as_throttling`]).
     pub fn backs_off_as_throttling(&self) -> bool {
         self.as_service().is_some_and(ServiceError::backs_off_as_throttling)
+    }
+
+    /// Whether DynamoDB refused the request only because of other writes of the same items
+    /// ([`ServiceError::is_conflict`]).
+    pub fn is_conflict(&self) -> bool {
+        self.as_service().is_some_and(ServiceError::is_conflict)
     }
 
     /// Sets the operation of a service error (other errors are returned unchanged).
@@ -657,11 +676,26 @@ mod tests {
         // A conflict retries after base_delay; an operation that was throttled after the
         // throttling backoff, at a throttling retry's cost.
         assert!(!transient.backs_off_as_throttling());
+        assert!(transient.is_conflict());
         for code in ["ThrottlingError", "ProvisionedThroughputExceeded"] {
             let throttled = ServiceError::transaction_canceled(vec![reason("TransactionConflict"), reason(code)]);
             assert!(throttled.is_retryable() && throttled.backs_off_as_throttling(), "{code}");
+            assert!(!throttled.is_conflict(), "{code}");
         }
         assert!(!condition.backs_off_as_throttling());
+        let lost =
+            ServiceError::transaction_canceled(vec![reason("ConditionalCheckFailed"), reason("TransactionConflict")]);
+        assert!(!condition.is_conflict() && !lost.is_conflict());
+        for (code, conflict) in [
+            ("TransactionConflictException", true),
+            ("ReplicatedWriteConflictException", true),
+            ("ConditionalCheckFailedException", false),
+            ("TransactionInProgressException", false),
+            ("ThrottlingException", false),
+            ("InternalServerError", false),
+        ] {
+            assert_eq!(ServiceError::new(code, "message").is_conflict(), conflict, "{code}");
+        }
     }
 
     #[test]

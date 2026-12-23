@@ -1,6 +1,6 @@
 # 0033: A client-wide retry budget, and a longer backoff for throttling
 
-Status: Accepted (amends [0002](0002-aws-sdk-transport-own-retries.md)), amended by [0038](0038-classify-clock-skew-limits-and-replicated-write-conflicts.md) and [0040](0040-how-long-a-call-takes-with-the-defaults.md)
+Status: Accepted (amends [0002](0002-aws-sdk-transport-own-retries.md)), amended by [0038](0038-classify-clock-skew-limits-and-replicated-write-conflicts.md), [0040](0040-how-long-a-call-takes-with-the-defaults.md) and [0051](0051-conflicts-take-nothing-from-the-retry-budget.md) (conflicts take no tokens)
 
 ## Context
 

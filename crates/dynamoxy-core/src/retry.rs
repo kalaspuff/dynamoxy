@@ -25,7 +25,8 @@ fn jittered(base_delay: f64, max_delay: f64, retry: u32) -> Duration {
 
 /// Tokens a retry after throttling takes from the retry budget (the AWS SDKs' value).
 pub const THROTTLING_RETRY_COST: u32 = 5;
-/// Tokens any other retry takes (timeouts, lost connections, 5xx, conflicts; the AWS SDKs' value).
+/// Tokens any other retry takes (timeouts, lost connections, 5xx; the AWS SDKs' value), except one
+/// after a conflict, which takes none ([`crate::ServiceError::is_conflict`]).
 pub const RETRY_COST: u32 = 14;
 
 /// A client's retry budget: a bucket of tokens that retries take and successes give back, so
