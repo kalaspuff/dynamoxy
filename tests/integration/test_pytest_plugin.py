@@ -77,7 +77,7 @@ async def test_a_default_client(default_client):
 ASYNCIO = "@pytest.mark.asyncio"
 ANYIO = "@pytest.mark.anyio"
 #: No plugin but the ones a run names, and every warning an error.
-BASE = ("-W", "error", "-p", "no:cacheprovider", "-p", "no:randomly")
+BASE = ("-W", "error", "-p", "no:cacheprovider")
 STRICT_SCOPE = "asyncio_default_fixture_loop_scope=function"
 
 

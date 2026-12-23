@@ -71,7 +71,8 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
     `dynamoxy.streams.changes(event, Model, client=client)`, never by decoding images by hand,
     and make effects idempotent (records come at least once).
 11. **Tests** (16): `dynamoxy.testing.memory_client()`, the in-memory DynamoDB; seed a store once per
-    session and give each test `memory_client(store=testing.snapshot(seeded))`;
+    session (`testing.load(client, *instances)`) and give each test `memory_client(store=testing.snapshot(seeded))`,
+    or enable `dynamoxy.pytest_plugin`; `testing.items(client, User)` shows what is stored;
     `dynamoxy.testing.inject_fault()` for throttling, server errors, latency and lost responses.
 12. **Types** (3): pyright, mypy, pyrefly and ty all check dynamoxy code, in strict mode too
     (no `Any` of dynamoxy's leaks); compare fields with values of their type (enum members, not

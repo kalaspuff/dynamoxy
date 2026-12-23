@@ -16,6 +16,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   already use it. 10,000 users with an index and a `unique` field copy in 12 ms, where creating
   them takes 370 ms. The [testing guide](docs/guides/testing.md) starts with the fixture we recommend, for a
   repository and for FastAPI (#182).
+- **Tests can fill a store and look into it without awaiting.** `testing.load(client, *instances)` creates model
+  instances as `create()` does, guard items included; `testing.load_items(client, User, items)` puts raw items
+  (a fixture file, an export); `testing.items(client, User)` returns every item of a table as it is
+  stored (#191).
+- **A pytest plugin with the recommended fixtures**, `dynamoxy.pytest_plugin`, active only where you enable it: name your
+  models and the instances every test starts with, and take `dynamoxy_client`. It works with pytest-asyncio, anyio and
+  pytest-xdist, and a test whose injected faults never fired is an error (#191).
 
 ## [0.9.0] - 2026-12-23
 

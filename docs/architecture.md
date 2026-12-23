@@ -25,6 +25,7 @@ preserve. Decisions behind it are recorded in [docs/adr](adr/README.md).
 │  client.py  middleware.py                 Client: lifecycle, call pipeline, factories    │
 │  events.py  telemetry.py  results.py      events/logging/hooks, OpenTelemetry, collect() │
 │  errors.py  testing.py  __main__.py       error tree, test helpers, CLI                  │
+│  pytest_plugin.py                         fixtures for applications' tests (opt-in)      │
 ├──────────────────────────────────────────────────────────────────────────────────────────┤
 │ Binding  crates/dynamoxy-py → dynamoxy._core (abi3, CPython ≥ 3.12)                      │
 │                                                                                          │
@@ -337,7 +338,8 @@ These are relied upon across layers; tests cover each of them.
 | Logging | `LoggingConfig`, `dynamoxy.*` loggers, `record.dynamoxy` | `events.py` |
 | Tracing and metrics | `Telemetry(tracer_provider=..., meter_provider=...)` | `telemetry.py` |
 | Domain repositories | subclass `Repository[Model]` | `repository.py` |
-| Test doubles | `MemoryStore`, `testing.inject_fault`, `snapshot`, `restore`, `purge_expired`, `capture_events` | `testing.py` |
+| Test doubles | `MemoryStore`, `testing.inject_fault`, `snapshot`, `restore`, `load`, `load_items`, `items`, `purge_expired`, `capture_events` | `testing.py` |
+| pytest fixtures | `dynamoxy_client`, `dynamoxy_store`, `dynamoxy_models`, `dynamoxy_seed` | `pytest_plugin.py` (opt-in; the only module that imports pytest) |
 
 ## Where things live
 
