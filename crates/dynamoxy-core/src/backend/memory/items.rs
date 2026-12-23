@@ -221,13 +221,28 @@ pub fn removes_only(update: &UpdateExpression) -> bool {
     update.set.is_empty() && update.add.is_empty()
 }
 
+/// Applies `update` to the stored item `old`, or to the key of an item that does not exist: then
+/// its `REMOVE` and `DELETE` actions have nothing to act on and are left out, nested paths whose
+/// parent is missing included (DynamoDB takes `REMOVE q.x` of a missing item: round 6,
+/// remove-missing-item; with a `SET` beside it, round 7 asks).
+fn apply_to(update: &UpdateExpression, old: Option<&Item>, key: &Item) -> Result<Item> {
+    match old {
+        Some(old) => apply_update(update, old),
+        None if update.remove.is_empty() && update.delete.is_empty() => apply_update(update, key),
+        None => {
+            let setting = UpdateExpression { remove: Vec::new(), delete: Vec::new(), ..update.clone() };
+            apply_update(&setting, key)
+        }
+    }
+}
+
 /// The item an update leaves of the item stored at `key` (`None`: an update that only removes,
 /// of an item that does not exist, leaves none).
 pub fn updated_item(table: &Table, key: &Item, update: &UpdateExpression) -> Result<Option<Item>> {
     let stored = table.key.exact_key(key)?;
     match table.items.get(&stored) {
         None if removes_only(update) => Ok(None),
-        old => apply_update(update, old.unwrap_or(key)).map(Some),
+        old => apply_to(update, old, key).map(Some),
     }
 }
 
@@ -260,7 +275,7 @@ pub fn prepare_update(
     }
     let base = old.unwrap_or(key);
     let (new, updated_paths) = match update {
-        Some(update) => (apply_update(update, base)?, update.paths().cloned().collect()),
+        Some(update) => (apply_to(update, old, key)?, update.paths().cloned().collect()),
         None => (base.clone(), Vec::new()),
     };
     // An item without an update (a key alone) is written as given; an updated one has the

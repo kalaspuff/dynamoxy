@@ -39,6 +39,10 @@ whole, else `Decimal`), `float` (written), `bytes`, `bool`, `None`, `list`, `dic
 (non-empty, of one type). Paths are untyped (`F("a", "b")`, `F("list")[0]`), but conditions and
 update actions work exactly like typed paths.
 
+`update()` creates the item when it is missing, like DynamoDB's `UpdateItem`, unless its actions
+only remove attributes or set elements: then DynamoDB stores nothing and returns no attributes
+(`None`).
+
 `query()` and `scan()` take `index=` and `consistent=True` like repositories. A table does not know
 which of its indexes are global, so DynamoDB itself refuses a consistent read of a global secondary
 index (`ValidationError`).

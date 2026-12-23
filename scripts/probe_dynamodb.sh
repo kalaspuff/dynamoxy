@@ -146,6 +146,9 @@ cleanup() {
     log "## cleanup"
     local t
     for t in "${TABLES[@]}"; do
+        # Deleted by the round itself, or never created (only when DynamoDB says so, not on another error).
+        if ddb describe-table --table-name "$t" 2>&1 >/dev/null | grep -q ResourceNotFound; then continue; fi
+        case "$(status "$t")" in DELETING*) continue ;; esac
         wait_active "$t" 900 >/dev/null 2>&1
         if ddb delete-table --table-name "$t" >/dev/null 2>"$TMP/err"; then
             log "deleted $t"
@@ -865,6 +868,7 @@ write("tx-missing-remove", [update("tx-gone-1", "REMOVE a")])
 write("tx-missing-remove-nested", [update("tx-gone-2", "REMOVE q.x")])
 write("tx-missing-delete", [update("tx-gone-3", "DELETE s :s", values={":s": {"SS": ["a"]}})])
 write("tx-missing-remove-add", [update("tx-gone-4", "REMOVE a ADD c :one", values={":one": n("1")})])
+write("tx-missing-remove-nested-set", [update("tx-gone-5", "REMOVE q.x SET c = :one", values={":one": n("1")})])
 
 # Paths into index keys.
 write("gk-batch-get", {t: {"Keys": [key("x")], "ProjectionExpression": "gk.x"}})
@@ -942,22 +946,23 @@ probe tok-ok-get "GetItem of tok-ok" get-item --table-name "$T" --key '{"pk": {"
 
 log "## Updates of an item that does not exist (round 6: REMOVE alone succeeds and stores nothing)"
 local id expression values
-for id in delete remove-add remove-set remove-nested remove-delete no-expression; do
+for id in delete remove-add remove-set remove-nested remove-nested-set remove-delete no-expression; do
     values=()
     case $id in
     delete) expression="DELETE s :s"; values=(--expression-attribute-values '{":s": {"SS": ["a"]}}') ;;
     remove-add) expression="REMOVE a ADD c :one"; values=(--expression-attribute-values '{":one": {"N": "1"}}') ;;
     remove-set) expression="REMOVE a SET c = :one"; values=(--expression-attribute-values '{":one": {"N": "1"}}') ;;
     remove-nested) expression="REMOVE q.x" ;;
+    remove-nested-set) expression="REMOVE q.x SET c = :one"; values=(--expression-attribute-values '{":one": {"N": "1"}}') ;;
     remove-delete) expression="REMOVE a DELETE s :s"; values=(--expression-attribute-values '{":s": {"SS": ["a"]}}') ;;
     no-expression) expression="" ;;
     esac
     if [ -n "$expression" ]; then
         probe "missing-$id" "UpdateItem $expression of an item that does not exist, ALL_NEW" update-item --table-name "$T" \
-            --key "{\"pk\": {\"S\": \"gone-$id\"}}" --update-expression "$expression" "${values[@]}" --return-values ALL_NEW
+            --key "{\"pk\": {\"S\": \"gone-$id\"}}" --update-expression "$expression" "${values[@]}" --return-values ALL_NEW --return-consumed-capacity TOTAL
     else
         probe "missing-$id" "UpdateItem without an UpdateExpression of an item that does not exist, ALL_NEW" update-item --table-name "$T" \
-            --key "{\"pk\": {\"S\": \"gone-$id\"}}" --return-values ALL_NEW
+            --key "{\"pk\": {\"S\": \"gone-$id\"}}" --return-values ALL_NEW --return-consumed-capacity TOTAL
     fi
     probe "missing-$id-get" "GetItem of that item" get-item --table-name "$T" --key "{\"pk\": {\"S\": \"gone-$id\"}}" --consistent-read
 done
@@ -971,10 +976,11 @@ probe missing-remove-condition-get "GetItem of that item" get-item --table-name 
 probe missing-remove-sk "UpdateItem REMOVE a of an item that does not exist, in a table with a sort key and a local index" update-item --table-name "$L" \
     --key '{"pk": {"S": "gone"}, "sk": {"S": "1"}}' --update-expression "REMOVE a" --return-values ALL_NEW
 probe missing-remove-sk-get "GetItem of that item" get-item --table-name "$L" --key '{"pk": {"S": "gone"}, "sk": {"S": "1"}}' --consistent-read
-for id in remove remove-nested delete remove-add; do
-    r7_tx "tx-missing-$id" "TransactWriteItems: the same update ($id) of an item that does not exist" "tx-missing-$id"
+for id in remove remove-nested delete remove-add remove-nested-set; do
+    r7_tx "tx-missing-$id" "TransactWriteItems: the same update ($id) of an item that does not exist, with its capacity" "tx-missing-$id" \
+        --return-consumed-capacity TOTAL
 done
-for id in 1 2 3 4; do
+for id in 1 2 3 4 5; do
     probe "tx-missing-get-$id" "GetItem of tx-gone-$id" get-item --table-name "$T" --key "{\"pk\": {\"S\": \"tx-gone-$id\"}}" --consistent-read
 done
 probe scan-missing "Scan of the table: what the updates of missing items stored" scan --table-name "$T" --consistent-read \
@@ -1036,6 +1042,14 @@ probe update-gk-empty-fallback "UpdateItem SET gk = if_not_exists(q, :v), :v '' 
     --key '{"pk": {"S": "x"}}' --update-expression "SET gk = if_not_exists(q, :v)" --expression-attribute-values '{":v": {"S": ""}}'
 probe update-precision-condition "UpdateItem SET c = :a + :b beyond 38 digits with a failing condition" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
     --update-expression "SET c = :a + :b" --condition-expression "a = :no" --expression-attribute-values '{":a": {"N": "1"}, ":b": {"N": "1E+125"}, ":no": {"S": "no"}}'
+probe precision-in-range "UpdateItem SET c = :a + :b, 1 + 1E+50 (39 digits, inside the range)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET c = :a + :b" --expression-attribute-values '{":a": {"N": "1"}, ":b": {"N": "1E+50"}}'
+probe precision-small "UpdateItem SET c = :a + :b, 1 + 1E-100" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET c = :a + :b" --expression-attribute-values '{":a": {"N": "1"}, ":b": {"N": "1E-100"}}'
+probe precision-add "UpdateItem ADD n :b, n = 5 and :b = 1E+50" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "ADD n :b" --expression-attribute-values '{":b": {"N": "1E+50"}}'
+probe precision-overflow-single "UpdateItem SET c = :a + :b, 1 + 1E+125 (as round 6's transaction)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
+    --update-expression "SET c = :a + :b" --expression-attribute-values '{":a": {"N": "1"}, ":b": {"N": "1E+125"}}'
 probe update-grows "UpdateItem growing the 300 KB item past 400 KB" update-item --table-name "$T" --key '{"pk": {"S": "big"}}' \
     --update-expression "SET y = :v" --expression-attribute-values "file://$TMP/grows.json"
 

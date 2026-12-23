@@ -243,8 +243,9 @@ fn arithmetic_error(error: crate::value::NumberError) -> Error {
 }
 
 /// Removes the value at `path`; a missing value is ignored, but not a missing parent: DynamoDB
-/// refuses `REMOVE a.b` where `a` does not exist (measured against DynamoDB Local, LocalStack
-/// 2026.3.0, and MiniStack 1.6.2), also on an item that does not exist.
+/// refuses `REMOVE a.b` where `a` does not exist (measured in eu-north-1 on 2026-12-22, round 6,
+/// remove-missing-parent). Of an item that does not exist, the in-memory backend applies no
+/// `REMOVE` at all (`backend/memory/items.rs`), as DynamoDB takes `REMOVE a.b` there.
 fn remove(item: &mut Item, path: &Path) -> Result<()> {
     if path.is_top_level() {
         item.remove(path.root());

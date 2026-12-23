@@ -3907,6 +3907,18 @@ async fn updates_that_only_remove_add_no_item() {
         .await
         .unwrap();
     assert_eq!(get("rs").await, Some(item([("pk", s("rs")), ("sk", n(1)), ("b", n(1))])));
+    // With a SET, a REMOVE of a path whose parent is missing has nothing to act on either.
+    backend
+        .update_item(UpdateItemInput {
+            table_name: "items".into(),
+            key: item([("pk", s("rn")), ("sk", n(1))]),
+            update_expression: Some("SET b = :v REMOVE a.x".into()),
+            expression_attribute_values: values(&[(":v", n(1))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(get("rn").await, Some(item([("pk", s("rn")), ("sk", n(1)), ("b", n(1))])));
 }
 
 #[tokio::test]

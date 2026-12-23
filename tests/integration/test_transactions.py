@@ -85,7 +85,7 @@ async def test_commit_applies_everything(client_with_tables: dynamoxy.Client) ->
 
 
 async def test_instances_are_refreshed_with_list_elements_set_in_index_order(
-    client: dynamoxy.Client, backend: str
+    client: dynamoxy.Client,
 ) -> None:
     # A transaction returns no item, so the update is evaluated locally, like DynamoDB: list
     # elements are set in order of their index, and those past the end append in that order.
@@ -95,8 +95,7 @@ async def test_instances_are_refreshed_with_list_elements_set_in_index_order(
     async with client.transaction() as tx:
         tx.update(player, Player.history[4].set("b"), Player.history[3].set("a"))
     assert player.history == ["x", "y", "z", "a", "b"]
-    if backend == "memory":  # MiniStack sets them in the order of the actions and stores ["x", "y", "z", "a"]
-        assert (await players.get_or_raise("p1")).history == player.history
+    assert (await players.get_or_raise("p1")).history == player.history
 
 
 async def test_canceled_transactions_explain_every_operation(client_with_tables: dynamoxy.Client) -> None:
