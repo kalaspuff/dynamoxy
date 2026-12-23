@@ -68,6 +68,12 @@ static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 /// How long [`shutdown`] waits for running tasks (they stop at their next await point).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// `DYNAMOXY_WORKER_THREADS` (docs/reference/configuration.md), or one per CPU from 2 to 4.
+///
+/// Measured with 1, 2 and 4 workers on 1 to 3 CPUs (#180): one worker saves about 8% of a
+/// sequential `GetItem`'s CPU (it is woken less often) and costs 18% to 40% of the throughput of 100
+/// concurrent calls; on a single CPU the number makes no difference. So the default stays at 2 or
+/// more, and the variable is for processes that make one call at a time.
 fn worker_threads() -> usize {
     std::env::var("DYNAMOXY_WORKER_THREADS")
         .ok()

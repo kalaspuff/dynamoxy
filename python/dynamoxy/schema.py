@@ -22,6 +22,7 @@ import string
 import threading
 import typing
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -38,11 +39,17 @@ from dynamoxy.codecs import (
     Codec,
     DateTimeCodec,
     DecimalCodec,
+    DictCodec,
     DocumentCodec,
+    EnumCodec,
     IntCodec,
+    JsonValueCodec,
+    ListCodec,
+    LiteralCodec,
     OptionalCodec,
     RefusedByPydanticError,
     RootModelCodec,
+    SetCodec,
     _check_datetime_format,
     _decoder,
     _decodes_unchanged,
@@ -56,7 +63,7 @@ from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, valida
 from dynamoxy.expressions import Condition, KeyValue, Path
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable
 
     from dynamoxy.client import Client
     from dynamoxy.codecs import DateTimeFormat
@@ -768,6 +775,9 @@ class ModelState:
     repository: Repository[Any] | None = None
     partial: dict[str, Any] | None = None
     pending: list[Any] | None = None  # copies and pickles leave it out
+    #: ``(stored, values)``: the stored form, by attribute, of the fields that hold defaults which each
+    #: read makes anew (``uuid4``), as this one made them. Of the stored item it names only.
+    made: tuple[dict[str, Any], dict[str, Any]] | None = None
 
     @property
     def loaded(self) -> bool:
@@ -775,13 +785,18 @@ class ModelState:
         return self.stored is not None
 
     def __copy__(self) -> ModelState:
-        return ModelState(self.stored, self.repository, self.partial)
+        return ModelState(self.stored, self.repository, self.partial, made=self.made)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ModelState:
-        return ModelState(copy.deepcopy(self.stored, memo), self.repository, copy.deepcopy(self.partial, memo))
+        return ModelState(
+            copy.deepcopy(self.stored, memo),
+            self.repository,
+            copy.deepcopy(self.partial, memo),
+            made=copy.deepcopy(self.made, memo),  # the memo keeps the stored item the same object
+        )
 
-    def __reduce__(self) -> tuple[type[ModelState], tuple[dict[str, Any] | None, None, dict[str, Any] | None]]:
-        return ModelState, (self.stored, None, self.partial)
+    def __reduce__(self) -> tuple[type[ModelState], tuple[Any, ...]]:
+        return ModelState, (self.stored, None, self.partial, None, self.made)
 
 
 class ModelAdapter(Protocol):
@@ -1236,7 +1251,7 @@ class ModelSchema:
                 )
         # (name, attribute, encode, spec) in field order.
         self._encoders: tuple[tuple[str, str, Callable[[Any], Any], FieldSpec], ...] = tuple(
-            (spec.name, spec.attribute, spec.codec.encode, spec) for spec in fields
+            (spec.name, spec.attribute, _encoding(spec.codec), spec) for spec in fields
         )
         # attribute -> (name, decode (None: values are stored as they are), type the decoder
         # returns unchanged, so values of exactly that type skip it)
@@ -1726,7 +1741,10 @@ class ModelSchema:
                 self._fill_value_defaults(values)  # the application's factories may raise anything
             load_stored = self._load_stored
             if load_stored is not None:
-                return load_stored(values, stored, repository)
+                instance = load_stored(values, stored, repository)
+                if self._remade:
+                    self.remember_made(instance)
+                return instance
             instance = self.adapter.load(values)
         except ItemDecodeError:
             raise
@@ -1741,6 +1759,42 @@ class ModelSchema:
             state.stored = stored
             state.repository = repository
         return instance
+
+    def encoding(self, spec: FieldSpec) -> Callable[[Any], Any]:
+        """``spec.codec.encode``, giving values that share no list, map or set with what they were given."""
+        return _encoding(spec.codec)
+
+    @functools.cached_property
+    def validates_whole(self) -> bool:
+        """Whether rules of the model need the whole item: ``@dynamoxy.validator`` methods, or pydantic's own."""
+        return bool(self.validators) or bool(getattr(self.adapter, "validates_whole", False))
+
+    @functools.cached_property
+    def _remade(self) -> tuple[tuple[FieldSpec, bool], ...]:
+        """The fields that may hold a default each read makes anew, and whether it is inside a document."""
+        found = []
+        for spec in self.fields.values():
+            if spec.role is not None or spec.template is not None or spec.set_on_writes:
+                continue
+            inside = _makes_values(spec.codec, set())
+            if inside or _makes_value(spec):
+                found.append((spec, inside))
+        return tuple(found)
+
+    def remember_made(self, instance: Any) -> None:
+        """Notes the values a read of the stored item made (``ModelState.made``), for :func:`dynamoxy.changes`."""
+        state = self.adapter.state(instance)
+        if state is None or state.stored is None:
+            return
+        values: dict[str, Any] = {}
+        for spec, inside in self._remade:
+            if inside or spec.attribute not in state.stored:
+                value = self.adapter.get(instance, spec.name)
+                try:
+                    values[spec.attribute] = None if value is None else _encoding(spec.codec)(value)
+                except Exception:  # noqa: BLE001, S112 - codecs raise anything for a value of another type
+                    continue  # an invalid default: the write that stores it says so, not the read
+        state.made = (state.stored, values)
 
     def decode_partial(
         self, item: Mapping[str, Any], read: frozenset[str], repository: Repository[Any] | None = None
@@ -2352,9 +2406,94 @@ def _value_check(spec: FieldSpec) -> Callable[[Any], Any]:
     return spec.codec.validate
 
 
+#: Default factories that give equal values on every call: a field with one may be removed by an
+#: update (see ``Repository._after_removal``). Others (``uuid4``, ``datetime.now``, the
+#: application's own functions) may give another value for each read of the item.
+#: Compared by identity: a factory may be a callable object that cannot be hashed.
+_EMPTY_FACTORIES: tuple[Any, ...] = (list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal)
+
+
+def _makes_value(spec: FieldSpec) -> bool:
+    """Whether each read of an item without the attribute may give the field another value."""
+    factory = spec.default_factory
+    return factory is not None and not any(factory is empty for empty in _EMPTY_FACTORIES)
+
+
+def _makes_values(codec: Codec[Any], seen: set[type[Any]]) -> bool:
+    """Whether documents in values of ``codec`` have such a field (``seen``: the classes looked at)."""
+    if isinstance(codec, DocumentCodec):
+        if codec.model in seen:
+            return False
+        seen.add(codec.model)
+        return any(
+            _makes_value(spec) or _makes_values(spec.codec, seen) for spec in schema_of(codec.model).fields.values()
+        )
+    inner = getattr(codec, "inner", None)
+    return isinstance(inner, Codec) and _makes_values(inner, seen)
+
+
+def _shares(codec: Codec[Any], *, decoding: bool = False) -> bool:
+    """Whether a codec may hand on lists, maps or sets of the value it is given (to ``encode``, or ``decoding``).
+
+    ``AnyCodec`` does, also as the codec of a collection's elements, and codecs of the application
+    may. An instance would share them with the stored item it remembers, and changing one in place
+    would change both, which hides the change from :func:`dynamoxy.changes`. The fields of
+    documents are handled by the document's own schema.
+    """
+    kind = type(codec)
+    if kind in (OptionalCodec, ListCodec, DictCodec):
+        return _shares(codec.inner, decoding=decoding)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if kind in (AnyCodec, JsonValueCodec):
+        if decoding and codec.numbers == "float":  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            return False  # converting the numbers makes new lists, maps and sets
+        return not codec.allowed  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    return kind not in _UNSHARING and codec.dynamo_type not in ("S", "N", "B", "BOOL")
+
+
+#: Codec classes (exact types) whose values share nothing mutable with what they are given.
+_UNSHARING = frozenset({DocumentCodec, SetCodec, EnumCodec, LiteralCodec})
+
+
+def _unshared(value: Any) -> Any:
+    """A stored value with plain lists, maps and sets of its own (the values in them never change)."""
+    kind = value.__class__
+    if kind in _SHARED_DEFAULTS:
+        return value
+    if kind is dict:  # what reads give
+        return {key: _unshared(element) for key, element in value.items()}
+    if kind is list:
+        return [_unshared(element) for element in value]
+    if isinstance(value, Mapping):  # an application's defaultdict or Counter too
+        return {key: _unshared(element) for key, element in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_unshared(element) for element in value]
+    if isinstance(value, (set, frozenset)):
+        return set(value)
+    if isinstance(value, bytearray):
+        return bytes(value)
+    return value
+
+
+def _encoding(codec: Codec[Any]) -> Callable[[Any], Any]:
+    """``codec.encode``, giving values that share nothing with the instance's."""
+    encode = codec.encode
+    if not _shares(codec):
+        return encode
+
+    def encode_unshared(value: Any) -> Any:
+        encoded = encode(value)
+        try:
+            return _unshared(encoded)
+        except RecursionError:
+            return encoded  # deeper than DynamoDB stores: the core refuses it, and says why
+
+    return encode_unshared
+
+
 def _decoding(codec: Codec[Any]) -> tuple[Callable[[Any], Any] | None, type | None]:
     """How the schema decodes a codec's values: ``(decode, unchanged type)``.
 
+    A codec that may return parts of the stored value decodes a copy of it (see :func:`_shares`).
     ``decode`` is ``None`` for codecs that return stored values as they are; values of exactly
     the unchanged type are returned as they are by ``decode`` too (``str`` for ``StrCodec``), so
     the call is skipped for them. Only the built-in codecs are recognized (exact types: a
@@ -2362,7 +2501,10 @@ def _decoding(codec: Codec[Any]) -> tuple[Callable[[Any], Any] | None, type | No
     """
     inner = codec.inner if type(codec) is OptionalCodec else codec
     if _decodes_unchanged(inner):  # also when optional: None decodes to None
-        return None, None
+        return (_unshared, None) if _shares(inner) else (None, None)
+    if _shares(inner, decoding=True):
+        decode = codec.decode
+        return (lambda value: decode(_unshared(value))), None
     return _decoder(codec), _UNCHANGED.get(type(inner))
 
 

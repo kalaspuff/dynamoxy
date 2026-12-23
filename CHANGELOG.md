@@ -202,6 +202,20 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `rewrite.finished` and `item.rewrite_failed`
   ([ADR 0049](docs/adr/0049-rewriting-stored-items.md),
   [rewriting stored items](docs/guides/patterns.md#rewriting-stored-items), #194).
+- `Repository.patch(target, values, fields=...)` updates an item from a dict, as a PATCH request's body
+  or an admin form gives it. Unknown names, keys and the fields key templates use, derived, automatic and
+  immutable fields, names outside `fields=` and invalid values raise one `ValidationError` that lists them
+  all, before any request; values are validated as assignments (pydantic's conversions and aliases
+  included), `None` empties optional fields only, nested objects are replaced, and `{}` writes nothing
+  and returns the item. `fields=` is required; `dynamoxy.ALL_FIELDS` allows every field an update can
+  change. Rules of the whole item (model validators) hold and `before_save` hooks run: such models are
+  read first, and written only while unchanged. It writes through `update()`; `patch_actions()` gives the actions for a transaction
+  ([ADR 0050](docs/adr/0050-partial-updates-from-data-and-from-an-instance.md),
+  [partial updates](docs/guides/writing-data.md#partial-updates-from-a-dict), #193).
+- `dynamoxy.changes(instance)` gives the update actions for what changed on a loaded instance, in place
+  too: `await user.update(*dynamoxy.changes(user))` stores what `save()` would, validators and
+  `before_save` hooks included, and leaves the fields that other writers changed alone
+  ([updating what changed](docs/guides/writing-data.md#updating-what-changed-on-an-instance), #193).
 
 ### Changed
 
@@ -280,6 +294,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   commit raises `TransactionCanceledError` (`.retryable`, with the reason `TransactionConflict` for
   the first operation on the fault's table) where it raised `TransactionConflictError`, which no
   transaction meets in production. Other calls raise `TransactionConflictError` as before.
+- Requests to AWS name dynamoxy in their user agent (`lib/dynamoxy/<version>`), so that CloudTrail and
+  support cases tell its calls apart; nothing about the application is added, and a name set with
+  `AWS_SDK_UA_APP_ID` stays. The SDK's defaults are pinned to a dated behavior version, which an SDK
+  upgrade no longer changes. `DYNAMOXY_WORKER_THREADS`, the number of I/O threads, is documented
+  ([deployment](docs/guides/deployment.md#worker-threads)) (#180).
 
 ### Deprecated
 
@@ -573,6 +592,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `refresh()` addressed the item of that time. It raises `ValidationError`, as naive datetimes of fields
   do. The error of a value refused as it is encoded names its field, also in a key, a key template or a
   path into the field.
+- A `200 OK` that is not DynamoDB's answer is a lost answer, retried like a lost connection, and a
+  write it answered has an unknown outcome when no retry settles it. An empty one (a proxy or load
+  balancer in between) passed for a success: a write that never reached DynamoDB was reported as
+  done, a read found nothing and a query ended early. One cut short or damaged raised a
+  `ServiceError` with the code `UnknownError` that was not retried, also for a write that had been
+  applied. An error page without DynamoDB's error says its HTTP status (`HTTP 502 without an error
+  of DynamoDB's`), where the message was empty.
 
 ### Performance
 
@@ -590,6 +616,15 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   and each scan segment is one range of keys. On a table of 100,000 items, `DescribeTable` takes
   9 µs instead of 145 ms and a `SELECT` page of 10 rows 18 µs instead of 11 ms; answers are
   unchanged, except which parallel scan segment holds an item (#181).
+- A change in place inside an `Any` or JSON value of a loaded instance (`user.settings["theme"]["dark"] = True`
+  of an `Attr[dict[str, Any]]`) also changed the stored item the instance remembers. A `rewrite()` of a model
+  without a version whose function wrote the item with `update()`, and whose `after_load` hook changes such
+  values, reported a conflict with itself (#193).
+
+- A call to AWS takes about 2 µs less CPU in Rust, 2% to 3% of a small `GetItem`'s: the SDK's
+  stalled-stream protection is off, as the attempt's `timeout` ends a response that stalls in the
+  middle. With a `timeout` above 5 seconds, such a response now has all of it to go on; the
+  protection ended it after 5 to 6 seconds (#180).
 
 ## [0.8.1] - 2026-12-05
 

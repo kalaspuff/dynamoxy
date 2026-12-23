@@ -96,17 +96,17 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
    event loop's thread (see the concurrency model).
 6. **Core, `client.rs`**: validate, send through the backend with a per-attempt timeout; wait for a
    `max_connections` slot; retry retryable errors (throttling, 5xx, transaction and replicated
-   write conflicts, concurrent-operation limits, timeouts; a clock skew error once, at once) with
-   exponential backoff and full jitter (longer after throttling), while the client's retry budget
-   and `total_timeout` allow; emit events; record metrics; return the output with `OperationStats`. After
-   an attempt that may have been applied (a timeout, a lost connection, a 5xx; not a failure to
-   connect, which sent nothing: `Error::Transport { sent: false }`), only writes that
-   apply once even when sent twice are sent again, and an answer that attempt may have caused
-   (a failed condition, old values), or no answer when the attempts run out, is `OutcomeUnknown`
-   (`WriteOutcomeUnknownError`). Table operations settle a refusal of the next attempt, or no
-   answer, by describing the table (`run_settled`: their own table exists, is gone, shows the
-   change), and `CreateBackup` and restores are never sent again. `close()` refuses new calls;
-   calls in progress finish their retries, and their lookups.
+   write conflicts, concurrent-operation limits, timeouts, answers that cannot be read; a clock skew
+   error once, at once) with exponential backoff and full jitter (longer after throttling), while
+   the client's retry budget and `total_timeout` allow; emit events; record metrics; return the
+   output with `OperationStats`. After an attempt that may have been applied (a timeout, a lost
+   connection, a 5xx, an answer that cannot be read; not a failure to connect, which sent nothing:
+   `Error::Transport { sent: false }`), only writes that apply once even when sent twice are sent
+   again, and an answer that attempt may have caused (a failed condition, old values), or no answer
+   when the attempts run out, is `OutcomeUnknown` (`WriteOutcomeUnknownError`). Table operations
+   settle a refusal of the next attempt, or no answer, by describing the table (`run_settled`: their
+   own table exists, is gone, shows the change), and `CreateBackup` and restores are never sent
+   again. `close()` refuses new calls; calls in progress finish their retries, and their lookups.
 7. **Backend**: AWS SDK call (errors classified in `aws/errors.rs`) or the in-memory backend.
 8. **Python**: map failures to specific errors (`explain_failure`: `ItemAlreadyExistsError`,
    `VersionConflictError`, `UniqueConstraintError`, `ItemNotFoundError`), finalize the
@@ -193,6 +193,18 @@ segments after the item they are at. `ReadBudget` spaces the scan's requests: ea
 a page can cost until its answer says what it did. An item is copied before its validators and hooks
 see it, which may change nested values in place, and `APPLIED_PUTS` tells a write that failed from an
 `after_save` hook that did.
+
+### A partial update (`repository.patch(target, values)`, `dynamoxy.changes(instance)`)
+
+`_patching.py` turns a dict, or the difference between an instance and its item as a read gives it, into
+update actions; `Repository.update()` plans and writes them ([ADR 0050](adr/0050-partial-updates-from-data-and-from-an-instance.md)).
+Their values are validated there: `_plan_update` does not validate a `CheckedSet` again. For a model with
+`before_save` hooks or rules of the whole item (`ModelSchema.validates_whole`), `_as_saved()` makes the actions from
+the item as a `save()` would store it and refuses one that would not read back; `Repository._patch_whole()`
+writes it on condition that the item is unchanged (`_rewriting.unchanged()`), or starts again. A plan without
+actions (an empty patch) is an `UpdateItem` with a condition and no update expression, which changes nothing.
+What an instance holds shares no list, map or set with `ModelState.stored` (`schema._shares`), so that changes
+in place show.
 
 ### Events
 

@@ -28,6 +28,7 @@ Plain ``pydantic.BaseModel`` classes can be nested in any model; they are stored
 from __future__ import annotations
 
 import copy
+import functools
 import types
 import typing
 from collections.abc import Mapping
@@ -36,7 +37,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Never, Self, cast, overload, ov
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, PydanticUndefinedAnnotation, RootModel
 from pydantic import ValidationError as PydanticValidationError
-from pydantic._internal._model_construction import ModelMetaclass
+from pydantic._internal._model_construction import ModelMetaclass, init_private_attributes
 from pydantic_core import PydanticUndefined, SchemaValidator
 
 from dynamoxy._utils import MISSING
@@ -53,6 +54,7 @@ from dynamoxy.attributes import (
     Version,
 )
 from dynamoxy.codecs import DateTimeCodec, RefusedByPydanticError, UseCodec
+from dynamoxy.errors import FieldError
 from dynamoxy.models import _STATE, _Persistence, _refuse_partial_copy
 from dynamoxy.schema import (
     LIBRARY_BASES,
@@ -99,6 +101,10 @@ class PydanticAdapter:
         # The fields that pydantic reads under another key than their name (their alias), by name:
         # decoded values come by field name, and pydantic would ignore them under it.
         self._renamed = {name: key for name, key in _input_keys(model).items() if key != name}
+        #: The names of the fields by the aliases that pydantic reads them from.
+        self.aliases: dict[str, tuple[str, ...]] = _aliases(model)
+        #: The fields whose assignment pydantic refuses (``Field(frozen=True)``).
+        self.frozen = frozenset(name for name, info in model.model_fields.items() if info.frozen)
 
     def get(self, instance: Any, name: str) -> Any:
         return instance.__dict__.get(name)
@@ -116,6 +122,61 @@ class PydanticAdapter:
             return self.model.model_validate(values)
         except PydanticValidationError as error:
             raise _without_inputs(error, self.model) from None
+
+    @functools.cached_property
+    def validates_whole(self) -> bool:
+        """Whether pydantic validates more than each field's value alone: what ``_FieldValidator`` leaves out."""
+        model = self.model
+        if model.model_post_init not in (BaseModel.model_post_init, init_private_attributes):
+            return True  # the application's: it may refuse an instance
+        try:
+            return _has_whole_rules(model)
+        except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout: unknown
+            return True
+
+    def replaced(self, instance: Any, values: Mapping[str, Any]) -> tuple[Any, list[FieldError]]:
+        """A copy of ``instance`` with new ``values``, given as pydantic's input, validated as a whole.
+
+        Returns:
+            The copy, and no errors; or ``None`` and every problem, by the names of the fields
+            (``__model__`` for the model's own rules).
+        """
+        current = instance.__dict__
+        merged = {
+            name: values[name] if name in values else current.get(name)
+            for name in self.model.model_fields
+            if name in values or name in current
+        }
+        validated, errors = self._validated(merged)
+        if errors:
+            return None, errors
+        clone = copy.copy(instance)
+        clone.__dict__.update({name: validated.__dict__[name] for name in self.model.model_fields})
+        object.__setattr__(clone, "__pydantic_fields_set__", instance.__pydantic_fields_set__ | values.keys())
+        return clone, []
+
+    def constructed(self, values: Mapping[str, Any]) -> tuple[Any, list[FieldError]]:
+        """A new instance of ``values`` by field name, given as pydantic's input (as :meth:`replaced` returns it)."""
+        return self._validated(dict(values))
+
+    def _validated(self, values: dict[str, Any]) -> tuple[Any, list[FieldError]]:
+        try:
+            return self.model.__pydantic_validator__.validate_python(self._inputs(values)), []
+        except PydanticValidationError as error:
+            problems = error.errors(include_url=False)
+        names = {key: name for name, key in _input_keys(self.model).items()}
+        fields = self.model.model_fields
+        errors: list[FieldError] = []
+        for problem in problems:
+            loc = problem["loc"]
+            name = names.get(loc[0]) if loc and isinstance(loc[0], str) else None
+            if name is None:
+                errors.append(FieldError("__model__", problem["msg"]))
+                continue
+            inside = _location(fields[name].annotation, loc[1:])
+            message = f"{inside}: {problem['msg']}" if inside else problem["msg"]
+            errors.append(FieldError(name, message, values.get(name)))
+        return None, errors
 
     def _inputs(self, values: dict[str, Any]) -> dict[str, Any]:
         """Decoded ``values`` (by field name) under the keys pydantic reads them from."""
@@ -216,6 +277,18 @@ def _input_keys(model: type[BaseModel]) -> dict[str, str]:
                 "value: use a string alias, or set populate_by_name=True in the model's configuration"
             )
     return keys
+
+
+def _aliases(model: type[BaseModel]) -> dict[str, tuple[str, ...]]:
+    """The fields that each alias names in pydantic's input: a string alias, or a string of ``AliasChoices``."""
+    aliases: dict[str, tuple[str, ...]] = {}
+    for name, info in model.model_fields.items():
+        alias = info.validation_alias if info.validation_alias is not None else info.alias
+        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+        for choice in choices:
+            if isinstance(choice, str) and name not in aliases.get(choice, ()):
+                aliases[choice] = (*aliases.get(choice, ()), name)
+    return aliases
 
 
 def _without_inputs(error: PydanticValidationError, model: type[BaseModel]) -> ValueError:
@@ -512,6 +585,43 @@ def _field_validation(model: type[BaseModel], name: str) -> Any:
     if definitions:
         schema = {"type": "definitions", "schema": schema, "definitions": definitions}
     return SchemaValidator(cast("CoreSchema", schema), node.get("config")).validate_python
+
+
+_FUNCTIONS = ("function-before", "function-after", "function-wrap", "function-plain")
+
+
+def _has_whole_rules(model: type[BaseModel]) -> bool:
+    """Whether the model has model validators, an ``__init__`` of its own, or validators that take a ``ValidationInfo``.
+
+    Nested models keep theirs where one field's value is validated: only this model's count.
+    """
+    definitions: list[Any] = []
+    node: Any = model.__pydantic_core_schema__
+    while node["type"] != "model":
+        if node["type"] == "definitions":
+            definitions.extend(node["definitions"])
+            node = node["schema"]
+        elif node["type"] == "definition-ref":
+            reference = node["schema_ref"]
+            node = next(entry for entry in definitions if entry.get("ref") == reference)
+        else:  # a model validator, or a layout this does not know
+            return True
+    fields = node["schema"]
+    if node.get("custom_init") or fields["type"] != "model-fields":  # function-*: mode="before"
+        return True
+    return any(_takes_info(field["schema"]) for field in fields["fields"].values()) or _takes_info(definitions)
+
+
+def _takes_info(node: Any) -> bool:
+    """Whether a field's core schema has a validator that takes a ``ValidationInfo`` (outside nested models)."""
+    if isinstance(node, (list, tuple)):
+        return any(_takes_info(entry) for entry in node)
+    if not isinstance(node, dict) or node.get("type") == "model":
+        return False
+    function = node.get("function")
+    if node.get("type") in _FUNCTIONS and isinstance(function, dict) and function.get("type") == "with-info":
+        return True
+    return any(_takes_info(value) for key, value in node.items() if key not in ("metadata", "serialization"))
 
 
 def _without_info_validators(node: Any) -> Any:
