@@ -124,12 +124,12 @@ class RetryPolicy:
         base_delay: Seconds (or a ``timedelta``) before the first retry; doubles each time, with
             full jitter. Stored as float seconds.
         max_delay: Longest delay between attempts, in seconds (or a ``timedelta``).
-        retry_timeouts: Retry requests that timed out or lost their connection. Such a write may
-            have been applied already: transactions (with their idempotency token) and writes
+        retry_timeouts: Retry requests that timed out, lost their connection or got an answer
+            that cannot be read. Such a write may have been applied already: transactions (with their idempotency token) and writes
             that apply once even when sent twice are sent again; other writes, and answers that
             the earlier attempt may have caused (a failed condition, old values), raise
-            ``WriteOutcomeUnknownError``. When ``False``, nothing is sent again after a
-            timeout or a lost connection: writes raise ``WriteOutcomeUnknownError``, reads,
+            ``WriteOutcomeUnknownError``. When ``False``, nothing is sent again after such
+            an attempt: writes raise ``WriteOutcomeUnknownError``, reads,
             batch writes and table operations a retryable ``TransportError``.
         total_timeout: Time limit of a call across all its attempts and delays, in seconds (or a
             ``timedelta``); ``None`` (the default) leaves only ``max_attempts`` and each

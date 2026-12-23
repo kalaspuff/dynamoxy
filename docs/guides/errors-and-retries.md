@@ -512,7 +512,8 @@ attempt's error.
 A write that must apply exactly once even when the application repeats it takes a token of
 your own: see [Retrying a request](#retrying-a-request).
 
-`RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout or a lost connection.
+`RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout, a lost connection or
+an answer that cannot be read.
 A write whose attempt may have been applied raises `WriteOutcomeUnknownError` (a
 `TransportError` that is not `.retryable`), which model writes settle by their write id as
 above; reads and batch writes raise the attempt's `TransportError`, which is `.retryable`
