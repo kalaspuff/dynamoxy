@@ -469,12 +469,25 @@ mod tests {
     #[tokio::test]
     async fn tags_are_answered_with_an_empty_body() {
         use crate::backend::Backend;
-        let answer = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned();
-        let (endpoint, server) = answering(answer);
-        let backend = connect_to(endpoint).await;
-        let arn = "arn:aws:dynamodb:us-east-1:123456789012:table/t";
-        backend.tag_resource(arn, std::collections::BTreeMap::from([("team".into(), "a".into())])).await.unwrap();
-        server.join().unwrap();
+        // DynamoDB answers with no body, emulators with `{}`; the SDK reads neither, nor a page.
+        for (body, answered) in [("", true), ("{}", true), ("<html>Welcome</html>", false), ("{", false)] {
+            let answer =
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let arn = "arn:aws:dynamodb:us-east-1:123456789012:table/t";
+            let (endpoint, server) = answering(answer.clone());
+            let tags = std::collections::BTreeMap::from([("team".into(), "a".into())]);
+            let tagged = connect_to(endpoint).await.tag_resource(arn, tags).await;
+            server.join().unwrap();
+            let (endpoint, server) = answering(answer);
+            let untagged = connect_to(endpoint).await.untag_resource(arn, vec!["team".into()]).await;
+            server.join().unwrap();
+            for result in [tagged, untagged] {
+                assert_eq!(result.is_ok(), answered, "{body:?}: {result:?}");
+                if let Err(error) = result {
+                    assert!(matches!(error, Error::Transport { retryable: true, sent: true, .. }), "{error:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
