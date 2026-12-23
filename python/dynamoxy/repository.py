@@ -1866,9 +1866,10 @@ class Repository[M]:
         schema = self.schema
         hooks = self.client.hooks
         item, changes, expected = prepared
+        basis.planned = True
         if basis.check is not None:
             basis.check(item)
-        changed, writes = differences(schema, basis.item, item)
+        changed, writes = differences(schema, basis.item, item, keep_updated_at=basis.keep_updated_at)
         writes = writes or (not standalone and bool(changed))
         if not writes:
             changed = []
@@ -3255,6 +3256,8 @@ class Repository[M]:
                 self._assign_written(own, basis.left, "patch")
             except Exception:  # noqa: BLE001 - the patch's own error is raised
                 self._fall_behind(own)
+        elif basis.written:  # by an overridden save() in a way of its own, and not read since
+            self._fall_behind(own)
         write = basis.pending
         if write is None:
             return

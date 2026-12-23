@@ -609,6 +609,29 @@ def _field_validation(model: type[BaseModel], name: str) -> Any:
     return SchemaValidator(cast("CoreSchema", schema), node.get("config")).validate_python
 
 
+def part_validator(model: type[BaseModel]) -> SchemaValidator:
+    """A validator of a part of the list that a ``RootModel`` holds: all its rules but a ``min_length``."""
+    definitions: list[Any] = []
+
+    def shorter(node: Any) -> Any:
+        if node["type"] == "definition-ref":
+            return shorter(next(entry for entry in definitions if entry.get("ref") == node["schema_ref"]))
+        node = {key: value for key, value in node.items() if key != "ref"}  # the definition itself keeps the name
+        if node["type"] == "definitions":
+            definitions.extend(node["definitions"])
+        if node["type"] == "list":
+            node.pop("min_length", None)
+        elif isinstance(node.get("schema"), dict):  # the model, its validators, a model within it
+            node["schema"] = shorter(node["schema"])
+        if node["type"] == "model":
+            # Of a complete class, pydantic would take the validator it has, with the min_length.
+            cls = node["cls"]
+            node["cls"] = type.__new__(type(cls), cls.__name__, (cls,), {"__pydantic_complete__": False})
+        return node
+
+    return SchemaValidator(cast("CoreSchema", shorter(model.__pydantic_core_schema__)))
+
+
 _FUNCTIONS = ("function-before", "function-after", "function-wrap", "function-plain")
 
 

@@ -37,13 +37,16 @@ whose function assigns the values.
   attributes, immutable fields, write ids. Only the request differs. While an edit is open the instance's state has the item it
   is made on (`ModelState.basis`), and the repository renders an `UpdateItem` of the attributes that differ from it.
   So a `save()` that an application overrides to write the item and a journal entry in one transaction has the same condition.
+  One that writes in another way (an `update()` with `changes()`) has that call's condition; the item is read again after it,
+  so that `patch()` returns, and `rewrite()` counts, what it wrote.
   A separate "partial save" on the public API was left out: an application that wants one has `changes()`.
 * **The condition covers what was read**: the write id, the unique values, the attributes that the write changes, those of the
   other fields (missing ones too) and the rest of the item, 100 at most, in this order. A field that nobody here changed may still
   have decided what the function or a validator did, so comparing only what is written is not enough. An attribute that the
   condition cannot see (added since, declared by no field; or past the 100) is not named by the write either, and stays.
 * **An item that does not change is not written**, and `after_save` hooks do not run. The write id, the version and
-  `updated_at` alone are no change, unless the item has no version or time yet. A caller's `condition=` is still
+  `updated_at` alone are no change, nor are derived fields whose template names them, unless the item has no version or time
+  yet, or a rewrite with `keep_updated_at=True` sets the time itself. A caller's `condition=` is still
   checked, by an `UpdateItem` that writes nothing. A field that a hook or a codec stores differently each time (a
   nonce) is a change on every write, as for every `save()`: a rewrite is how such fields get a new key.
 * **More changes than an expression takes** (4 KB) are a put of the whole item on the same condition. Splitting them would

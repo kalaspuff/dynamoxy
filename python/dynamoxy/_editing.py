@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from dynamoxy._utils import stored_identity
 from dynamoxy.errors import (
+    AfterHookError,
     ConditionalCheckFailedError,
     DynamoxyError,
     ItemAlreadyExistsError,
@@ -58,18 +59,20 @@ class Basis:
     Copies of the instance share it: a repository that overrides ``save()`` may save one. It serves one write.
     """
 
-    __slots__ = ("check", "item", "keep_updated_at", "left", "open", "pending", "written")
+    __slots__ = ("check", "item", "keep_updated_at", "left", "open", "pending", "planned", "written")
 
     def __init__(self, item: dict[str, Any], check: Callable[[dict[str, Any]], object] | None, keep: bool) -> None:
-        self.item = item
+        self.item: dict[str, Any] = item
         #: Given the item that would be stored, before it is: it raises to refuse it.
-        self.check = check
+        self.check: Callable[[dict[str, Any]], object] | None = check
         #: Whether ``updated_at`` stays as the instance has it.
-        self.keep_updated_at = keep
+        self.keep_updated_at: bool = keep
         #: Whether a save of the instance is still this edit's.
-        self.open = True
+        self.open: bool = True
+        #: Whether the repository planned a write of the instance: an overridden ``save()`` may write in another way.
+        self.planned: bool = False
         #: Whether the write was applied (what its call raises then came after it), and the item it left.
-        self.written = False
+        self.written: bool = False
         self.left: dict[str, Any] | None = None
         #: The write, when it was cut: its outcome is unknown to the caller.
         self.pending: Any = None
@@ -127,10 +130,14 @@ class Edit[M]:
             try:
                 await repository.save(instance, condition=self.condition)
             except Exception as error:  # noqa: BLE001 - returned, but for conflicts
+                if isinstance(error, AfterHookError) and not self.basis.planned:  # of a write by an overridden save()
+                    self.basis.written = True
                 if self.written or not isinstance(error, DynamoxyError) or not conflicts(error):
                     return error
                 failure = error
             else:
+                if not self.basis.planned:
+                    await self._read_what_save_wrote(key, self.basis)
                 return None
             finally:
                 self.basis.open = False
@@ -153,6 +160,22 @@ class Edit[M]:
                 return failure
             item = now
         raise AssertionError("unreachable")
+
+    async def _read_what_save_wrote(self, key: dict[str, Any], basis: Basis) -> None:
+        """After an overridden ``save()`` that wrote the item in a way of its own (an ``update()``), if at all.
+
+        Raises:
+            WriteOutcomeUnknownError: The item could not be read.
+        """
+        try:
+            now = await self.repository._get_raw(key)
+        except DynamoxyError as error:
+            basis.written = True
+            raise self.repository._applied_unread(error) from error
+        if now is None or self.repository._not_own(now):
+            self.gone = True
+        elif stored_identity(now) != stored_identity(basis.item):
+            basis.written, basis.left = True, now
 
 
 def conflicts(error: DynamoxyError) -> bool:
@@ -179,20 +202,37 @@ def _same(one: Any, other: Any) -> bool:
     return stored_identity(one) == stored_identity(other)
 
 
-def differences(schema: ModelSchema, base: Mapping[str, Any], item: Mapping[str, Any]) -> tuple[list[str], bool]:
+def differences(
+    schema: ModelSchema, base: Mapping[str, Any], item: Mapping[str, Any], *, keep_updated_at: bool = False
+) -> tuple[list[str], bool]:
     """The attributes that a write of ``item`` over ``base`` changes, and whether that is worth a write.
 
-    It is not when they are only those that every write changes: the write id, the version and ``updated_at``
-    (an item that has no version or time yet gets one).
+    It is not when they are only those that every write changes: the write id, the version, ``updated_at``
+    (an item that has no version or time yet gets one) and what templates make of these. With ``keep_updated_at``
+    only the application changes the time.
     """
     changed = [name for name, value in item.items() if name not in base or not _same(base[name], value)]
     changed += [name for name in base if name not in item]
-    automatic = {WRITE_ID_ATTRIBUTE} | {
-        spec.attribute
-        for spec in (schema.version_field, schema.updated_at_field)
-        if spec is not None and base.get(spec.attribute) is not None
-    }
-    return changed, any(name not in automatic for name in changed)
+    specs = (schema.version_field, None if keep_updated_at else schema.updated_at_field)
+    automatic = {spec.name: spec.attribute for spec in specs if spec and base.get(spec.attribute) is not None}
+    ignored = {WRITE_ID_ATTRIBUTE, *automatic.values()}
+    left = [name for name in changed if name not in ignored]
+    if left and automatic:
+        derived = [
+            spec
+            for spec in schema._derived
+            if spec.attribute in left
+            and spec.template is not None
+            and not automatic.keys().isdisjoint(spec.template.fields)
+        ]
+        if derived:  # as they would be rendered had the write not changed the version and the time
+            before = schema.decode_values({**item, **{name: base[name] for name in automatic.values()}})
+            ignored |= {
+                spec.attribute
+                for spec in derived
+                if spec.attribute in base and _same(base[spec.attribute], schema.render_template(spec, before))
+            }
+    return changed, any(name not in ignored for name in left)
 
 
 def unchanged(schema: ModelSchema, stored: Mapping[str, Any], first: Iterable[str] = ()) -> Condition:

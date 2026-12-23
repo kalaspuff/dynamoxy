@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import itertools
 import uuid
 import warnings
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 import pydantic
@@ -106,6 +107,14 @@ async def make(client: dynamoxy.Client, model: type[Any], **values: Any) -> Repo
 
 async def raw(tickets: Repository[Any]) -> dict[str, Any] | None:
     return await tickets.table.get(KEY, consistent=True)
+
+
+@pytest.fixture(autouse=True)
+def _ticking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clock that moves on with each look at it: Windows' stands still for 15 ms."""
+    times = itertools.count()
+    start = datetime.now(UTC)
+    monkeypatch.setattr(dynamoxy.Client, "_utcnow", lambda _: start + timedelta(milliseconds=next(times)))
 
 
 class Watch:
@@ -456,6 +465,90 @@ async def test_an_overridden_save_sees_each_write(client: dynamoxy.Client, chang
         client.hook(point, Ticket)(lambda _, context, point=point: ran.append((point, context.operation)))
     await change(tickets, {"title": "b"})
     assert (tickets.journal, ran) == ([("save", None)], [("before_save", "save"), ("after_save", "save")])
+
+
+class Updating(Repository[Any]):
+    """Its ``save()`` updates what changed, as ``changes()`` suggests."""
+
+    async def save(self, item: Any, *, condition: Any = None) -> Any:
+        if changed := dynamoxy.changes(item):
+            await self.update(item, *changed, condition=condition)
+        return item
+
+
+@changing
+@modelled
+async def test_an_overridden_save_that_updates_the_item_is_seen(
+    client: dynamoxy.Client, model: type[Any], change: Change
+) -> None:
+    await make(client, model, title="a")
+    tickets = Updating(client, model)
+    for title, written in (("b", 1), ("b", 0)):
+        result = await change(tickets, {"title": title})
+        assert (await raw(tickets) or {})["title"] == "b"
+        if change is rewrite:
+            assert (result.written, result.skipped) == (written, 1 - written)
+        else:
+            assert result.title == "b"
+            await result.refresh(consistent=True)
+
+
+async def test_a_patch_whose_overridden_save_cannot_be_read_back_leaves_the_instance_behind() -> None:
+    async with dynamoxy.testing.memory_client(tables=(Ticket,)) as client:
+        tickets = Updating(client, Ticket)
+        ticket = await tickets.create(Ticket(ticket_id="1", title="a"))
+        dynamoxy.testing.inject_fault(client, operation="GetItem", error="AccessDeniedException", after=1)
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match="was applied"):
+            await tickets.patch(ticket, {"title": "b"}, fields=ALL_FIELDS)
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="refresh"):
+            await client.model(Ticket).save(ticket)
+
+
+class Recent(Model, table="edit-recent"):
+    """Lists items by their last change, and by their version."""
+
+    recent_id: Attr[str] = partition_key()
+    status: Attr[str] = field(default="open")
+    updated_at: Attr[datetime] = dynamoxy.updated_at()
+    version: Attr[str] = dynamoxy.version()
+    by_time: Attr[str] = field(template="{status}#{updated_at}")
+    by_version: Attr[str] = field(template="V#{version}")
+
+    @dynamoxy.before_save
+    def nothing(self) -> None:
+        """Makes a patch read the item."""
+
+
+async def test_templates_of_the_time_and_the_version_are_no_change(client: dynamoxy.Client) -> None:
+    await client.create_tables(Recent)
+    items = client.model(Recent)
+    key = {"recent_id": "1"}
+    await items.create(Recent(recent_id="1"))
+    before = await items.table.get(key, consistent=True)
+    assert (await items.rewrite(lambda item: item)).written == 0
+    await items.patch(Recent.recent_id.eq("1"), {"status": "open"}, fields=ALL_FIELDS)
+    assert await items.table.get(key, consistent=True) == before
+    await items.patch(Recent.recent_id.eq("1"), {"status": "done"}, fields=ALL_FIELDS)
+    item = await items.table.get(key, consistent=True)
+    assert item is not None
+    assert (item["by_time"], item["by_version"]) == (f"done#{item['updated_at']}", f"V#{item['version']}")
+    # Rendered by an older template: a rewrite brings it up to date.
+    await items.table.update(key, F("by_time").set(item["updated_at"]))
+    assert (await items.rewrite(lambda item: item)).written == 1
+    assert (await items.table.get(key, consistent=True) or {})["by_time"].startswith("done#")
+
+
+async def test_a_rewrite_that_keeps_updated_at_may_repair_it(client: dynamoxy.Client) -> None:
+    tickets = await make(client, Ticket)
+    repaired = datetime(2020, 1, 1, tzinfo=UTC)
+
+    def repair(ticket: Ticket) -> Ticket:
+        ticket.updated_at = repaired
+        return ticket
+
+    assert (await tickets.rewrite(repair, keep_updated_at=True)).written == 1
+    assert (await tickets.get_or_raise(Ticket.ticket_id.eq("1"), consistent=True)).updated_at == repaired
+    assert (await tickets.rewrite(repair, keep_updated_at=True)).written == 0
 
 
 class Entry(Model, table="edit-journal"):

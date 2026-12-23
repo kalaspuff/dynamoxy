@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Annotated, Any, ClassVar
 
 import pytest
-from pydantic import BaseModel, Field, RootModel
+from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key
@@ -528,6 +528,35 @@ async def test_parts_of_a_root_model_are_not_checked_as_whole_values(client: dyn
         await tally.update(dynamoxy.F("names").append([1]))
     with pytest.raises(dynamoxy.ValidationError, match=r"^Tally\.names: holds an invalid value"):
         await tally.update(dynamoxy.F("names").set(["e"]))
+
+
+class Marks(RootModel[Annotated[list[str], Field(min_length=2)]]):
+    model_config = ConfigDict(str_max_length=3)
+
+    @field_validator("root")
+    @classmethod
+    def filled(cls, marks: list[str]) -> list[str]:
+        if not all(marks):
+            raise ValueError("a mark is empty")
+        if len({*marks}) < len(marks):
+            raise ValueError("a mark is there twice")
+        return marks
+
+
+class Marked(Model, table="marked-422"):
+    marked_id: Attr[str] = partition_key()
+    marks: Attr[Marks] = field(default_factory=lambda: Marks(["a", "b"]))
+
+
+async def test_an_untyped_append_keeps_the_rules_of_the_model(client: dynamoxy.Client) -> None:
+    """Its validators and configuration, also for a part shorter than a whole list may be."""
+    await client.create_tables(Marked)
+    marked = await client.model(Marked).create(Marked(marked_id="1"))
+    for bad in (["long"], [""], ["c", ""], ["c", "long"], ["c", "c"]):
+        with pytest.raises(dynamoxy.ValidationError, match=r"^Marked\.marks: holds an invalid value"):
+            await marked.update(dynamoxy.F("marks").append(bad))
+    await marked.update(dynamoxy.F("marks").append(["c"]))
+    assert marked.marks == Marks(["a", "b", "c"])
 
 
 class Nums(RootModel[list[Annotated[int, Field(ge=0)]]]):

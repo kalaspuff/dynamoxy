@@ -1368,25 +1368,23 @@ class RootModelCodec(Codec[Any]):
         return self._model(self.inner.decode(value))
 
     def check_part(self, value: Any) -> None:
-        """Checks a stored list that an update appends to one of this model.
+        """Checks a stored list that an update appends to one of this model, by the rules of the model.
 
-        Its elements have to be ones of the list; rules of the whole list (a ``min_length``, a validator) are
-        not a part's to keep.
+        Its validators and configuration hold for the part too; only a ``min_length`` is not the part's to keep.
 
         Raises:
-            ValueError: An element is not valid.
+            ValueError: The model refuses it.
         """
-        from pydantic import TypeAdapter
         from pydantic import ValidationError as PydanticValidationError
 
-        from dynamoxy._pydantic import _without_inputs
+        from dynamoxy._pydantic import _without_inputs, part_validator
 
-        if isinstance(self.inner, RootModelCodec):
-            self.inner.check_part(value)
-            return
-        part = self.inner.decode(value)
+        inner = self.inner
+        while isinstance(inner, RootModelCodec):  # its root is a model of this kind too
+            inner = inner.inner
+        part = inner.decode(value)
         try:
-            TypeAdapter(self.model.model_fields["root"].annotation).validate_python(part)
+            part_validator(self.model).validate_python(part)
         except PydanticValidationError as error:
             raise _without_inputs(error, self.model) from None
 
