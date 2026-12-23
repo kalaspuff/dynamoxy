@@ -986,3 +986,48 @@ async def test_an_upsert_that_creates_an_item_writes_the_guards_of_its_derived_v
     with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="the item was deleted since"):
         await rooms.update(again, Room.bookings.add(1), upsert=True)
     assert await rooms.table.scan(consistent=True).all() == []
+
+
+@pytest.mark.parametrize("by_field_values", [False, True])
+async def test_an_upsert_by_key_guards_a_derived_value_made_from_the_key(
+    client: dynamoxy.Client, by_field_values: bool
+) -> None:
+    await client.create_tables(TenantUser)
+    users = client.model(TenantUser)
+
+    async def upsert(user_id: str, *actions: Any) -> TenantUser:
+        key = (TenantUser.tenant_id.eq("t1"), TenantUser.user_id.eq(user_id))
+        target = key if by_field_values else TenantUser.key(*key)
+        return await users.update(target, *actions, upsert=True)
+
+    assert (await upsert("u1", TenantUser.email.set("a@x"))).email_key == "EMAIL#t1#a@x"
+    assert len(await guards(users)) == 1
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await upsert("u2", TenantUser.email.set_if_not_exists("a@x"))
+    assert (await upsert("u1", TenantUser.email.set("b@x"))).email_key == "EMAIL#t1#b@x"
+    assert len(await guards(users)) == 1
+    assert (await users.verify_unique()).ok
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_an_upsert_adds_no_derived_value_without_its_guard_to_an_older_item(
+    client: dynamoxy.Client, deleted: bool
+) -> None:
+    """The item was stored before the model had the unique derived field."""
+    await client.create_tables(Room)
+    rooms = client.model(Room)
+    await rooms.table.put({"room_id": "r1", "floor": "1", "name": "Ada"})
+    room = await rooms.get_or_raise(Room.room_id.eq("r1"), consistent=True)
+    if deleted:
+        await rooms.table.delete({"room_id": "r1"})
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="the item was deleted since"):
+            await rooms.update(room, Room.bookings.add(1), upsert=True)
+        assert await rooms.table.scan(consistent=True).all() == []
+    else:
+        await rooms.update(room, Room.bookings.add(1), upsert=True)
+        assert room.bookings == 1
+        (item,) = await rooms.table.scan(consistent=True).all()
+        assert "place" not in item
+        await rooms.save(room)
+        assert len(await guards(rooms)) == 1
+    assert (await rooms.verify_unique()).ok

@@ -32,8 +32,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   `ItemDecodeError` and could not be loaded, one without an optional field lost it silently. **It now
   raises `ConditionalCheckFailedError`** with `.item` `None`, and stores nothing: `create()` the instance instead (#441).
 - **An upsert that creates an item writes the guards of its unique derived attributes** (`field(template=...,
-  unique=True)`) also when it touches none of the template's fields. Two items could hold one value. Such an upsert
-  now reads the item first. `repair_unique()` finds and adds guards that are missing (#441).
+  unique=True)`) also when it touches none of the template's fields, and by key when the template uses a
+  key field, where the value was left out as well. Two items could hold one value. Such an upsert
+  now reads the item first. `repair_unique()` adds the guards of values stored without one, and the next `save()` of an
+  item whose value was left out writes both (#441).
 
 ## [0.9.0] - 2026-12-23
 

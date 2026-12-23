@@ -2549,7 +2549,13 @@ class Repository[M]:
             and expected is None  # a version that is checked requires the item
             and state is not None
             and any(
-                spec not in unique_touched and (state.behind or adapter.get(instance, spec.name) is not None)
+                spec not in unique_touched
+                and (
+                    state.behind
+                    or adapter.get(instance, spec.name) is not None
+                    # An item stored before the model had the field lacks the value that a new one gets.
+                    or (spec.template is not None and schema.render_template(spec, schema.values(instance)) is not None)
+                )
                 for spec in schema.unique_fields
             )
         )
@@ -2603,6 +2609,8 @@ class Repository[M]:
             else:
                 known.update(completion)  # an upsert that creates the item writes these values
             known.update(assigned)
+            if stored_old is None:
+                known.update(self._key_field_values(target))  # a template may use them; a created item has them
             for spec in derived_specs:
                 rendered = schema.render_template(spec, known)
                 schema.check_key_values({spec.attribute: rendered})
@@ -2631,6 +2639,8 @@ class Repository[M]:
             created = {**completion, **literals}
             for spec in schema.fields.values():
                 if spec.template is None or spec.role is not None or spec in derived_specs:
+                    continue
+                if spec.unique:  # only with its guard: a save() of the instance writes both
                     continue
                 rendered = schema.render_template(spec, created)
                 if rendered is not None:
