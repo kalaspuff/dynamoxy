@@ -446,6 +446,7 @@ class Transaction:
                 owner_state.pending = None  # its write is applied: what was pending is settled or not stored
             try:
                 if settled is not None and position in settled:
+                    plan.gone = plan.gone or (self._alone and settled[position] is None and plan.unread is None)
                     plan.repository._settled_instance(plan, settled[position])
                 else:
                     await plan.apply(None, read=cancelled is None)
@@ -458,13 +459,15 @@ class Transaction:
         if cancelled is not None:
             # The hooks do not run, and the caller cannot tell that the transaction was applied: the
             # next writes of its instances do (ADR 0046).
-            self._keep_pending(plans)
+            self._keep_pending(plans, applied)
             raise cancelled
         if self._alone and plans[0].unread is not None:
             # An update(token=) answers with the item, which its instance does not hold.
-            failed, plans[0].unread = plans[0].unread, None
+            failed = plans[0].unread
             self._keep_pending(plans)
             raise plans[0].repository._applied_unread(failed) from failed
+        if self._alone and plans[0].gone:
+            raise plans[0].repository._not_found(plans[0].key, None, "does not exist")
         for plan in applied:
             if plan.after is None:
                 continue
@@ -473,7 +476,7 @@ class Transaction:
             except Exception as error:  # noqa: BLE001 - raised once every hook ran
                 errors.append(error)
             except BaseException:
-                self._keep_pending(plans)  # cancelled, as above
+                self._keep_pending(plans, applied)  # cancelled, as above
                 raise
         if errors:
             raise errors[0]
@@ -618,8 +621,11 @@ class Transaction:
         )
 
     @staticmethod
-    def _keep_pending(plans: list[_WritePlan]) -> None:
-        """Keeps each write of an instance pending on it: the commit's outcome is unknown (ADR 0046)."""
+    def _keep_pending(plans: list[_WritePlan], applied: Sequence[_WritePlan] = ()) -> None:
+        """Keeps each write of an instance pending on it: the commit's outcome is unknown (ADR 0046).
+
+        To its caller, at least: the instances of ``applied`` hold what their writes left.
+        """
         from dynamoxy.repository import _PENDING_WRITES
 
         for plan in plans:
@@ -630,6 +636,8 @@ class Transaction:
             if state is not None:
                 plan.keep_snapshot()
                 state.pending = [*(state.pending or ())[-(_PENDING_WRITES - 1) :], plan]
+                if any(plan is one for one in applied) and state.stored is not None:
+                    plan.repository._stand_on(owner, state.pending)
 
     def _check_items_once(
         self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]

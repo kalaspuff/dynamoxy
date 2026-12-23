@@ -97,9 +97,10 @@ models without a version, or never loaded) read their item after the commit, one
 instance then holds what is stored, and a later `save()` of a versioned one cannot replace
 values it never saw. The commit succeeded either way, so `commit()` does not raise for this: if
 that read fails or the item is gone, the instance forgets its stored copy, as if it had not been
-loaded. It then holds values from before the commit: a later `save()` of it (of a model without a
-version, whose check would refuse it) reads the item first and changes only the fields you changed
-since, and a batch put refuses it until you `refresh()` it.
+loaded. After a read that failed it holds values from before the commit: a later `save()` of it (of a
+model without a version, whose check would refuse it) reads the item first and changes only the fields
+you changed, and a batch put, or a put or save in another transaction, refuses it with a `ValueError`
+until you `refresh()` it.
 
 Every instance is updated before the first `after_*` hook runs. When the commit is cancelled
 after DynamoDB applied it (`asyncio.timeout()`, a cancelled request), the instances are final
@@ -191,8 +192,9 @@ A commit cut after its request was sent (cancelled, or `WriteOutcomeUnknownError
 instance's write pending on the instance: the instance's next write alone settles it, as after a
 write of its own ([errors and retries](errors-and-retries.md#cancellation)), and `refresh()`
 ends it. A transaction settles nothing: a `tx.put()`, `tx.save()` or `tx.update()` of an instance whose cut
-`update()` was applied is canceled (`TransactionCanceledError`, as a version check fails) rather
-than replace what the update did, or apply it twice; write the instance alone, or `refresh()` it, first.
+`update()` was applied is canceled (`TransactionCanceledError`, as a version check fails; a
+`tx.update()` of a transaction with a `token=` raises `ConditionalCheckFailedError` before it is sent,
+so that a repeat stays the same request) rather than replace what the update did, or apply it twice; write the instance alone, or `refresh()` it, first.
 
 ## Limits and costs
 

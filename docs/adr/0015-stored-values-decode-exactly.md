@@ -1,6 +1,6 @@
 # 0015: Stored values decode exactly, or not at all
 
-Status: Accepted (amended by [0048](0048-reads-report-items-that-do-not-decode.md))
+Status: Accepted (amended by [0048](0048-reads-report-items-that-do-not-decode.md) and [0052](0052-a-stored-item-that-does-not-decode-is-no-validation-error.md))
 
 ## Context
 

@@ -53,7 +53,7 @@ from dynamoxy.attributes import (
     UpdatedAt,
     Version,
 )
-from dynamoxy.codecs import DateTimeCodec, UseCodec
+from dynamoxy.codecs import DateTimeCodec, RefusedByPydanticError, UseCodec
 from dynamoxy.errors import FieldError
 from dynamoxy.models import _STATE, _Persistence, _refuse_partial_copy, state_of
 from dynamoxy.schema import (
@@ -290,7 +290,7 @@ def _without_inputs(error: PydanticValidationError, model: type[BaseModel]) -> V
         f"{_location(root, problem['loc']) or '__model__'}: {problem['msg']}"
         for problem in error.errors(include_url=False)
     )
-    return ValueError(f"{error.title}: {problems}")
+    return RefusedByPydanticError(f"{error.title}: {problems}")
 
 
 def _location(annotation: Any, loc: tuple[int | str, ...]) -> str:

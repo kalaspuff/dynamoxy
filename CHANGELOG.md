@@ -90,6 +90,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `batch_get()` (pydantic models: `dynamoxy.attr(Account.account_id).eq("a1")`). The old forms work
   until 0.10 with a `DeprecationWarning`; type checkers refuse them now
   ([ADR 0047](docs/adr/0047-typed-key-values.md)).
+- **`ItemDecodeError` is no longer a `ValidationError`**: `except dynamoxy.ValidationError` does not catch
+  a stored item that does not fit its model any more, nor a `StreamRecordError`. Web handlers that answer
+  a `ValidationError` with a 400 or 422 need no change, and now leave such an item to be the server error
+  it is; an `except ItemDecodeError: raise` before them can go. Where you relied on catching both, write
+  `except (dynamoxy.ValidationError, dynamoxy.ItemDecodeError)`. `.errors`, `.key`, `.model` and the message
+  are unchanged ([ADR 0052](docs/adr/0052-a-stored-item-that-does-not-decode-is-no-validation-error.md)).
 
 ### Added
 
@@ -305,6 +311,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `AWS_SDK_UA_APP_ID` stays. The SDK's defaults are pinned to a dated behavior version, which an SDK
   upgrade no longer changes. `DYNAMOXY_WORKER_THREADS`, the number of I/O threads, is documented
   ([deployment](docs/guides/deployment.md#worker-threads)) (#180).
+- [**breaking**] `ItemDecodeError`, and with it `StreamRecordError`, derives from `DynamoxyError` instead of
+  `ValidationError` (see [Upgrading](#upgrading-to-090)). A codec that refuses a stored value with
+  dynamoxy's `ValidationError` makes the item undecodable (`ItemDecodeError`), and an update that sets a
+  nested object which would not read back raises `ValidationError` naming the field, where it raised an
+  `ItemDecodeError` about a "stored" value.
 
 ### Deprecated
 
@@ -593,6 +604,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An `Any` field with `default=None` can be `None`, as an `X | None` field: its constructor refused its
   own default (`must not be None`), and `set(None)` and `remove()` were refused with the advice to
   give the field a default.
+- `save()`, `put()`, `create()` and `update()`, also in batches and transactions, stored an invalid value that was
+  put into a nested document in place (`box.inner.sizes.append("x")`), and the item did not decode any more. They
+  raise `ValidationError` naming the field, as for the model's own lists (#416).
 - A naive `datetime` in an instance of a nested pydantic model, or given to a path into a list or map
   (`Model.times[0] == value`, `Model.marks["start"].set(value)`), was taken for a time in the time zone of
   the process and stored so; in the key of a pydantic model's instance, `delete()`, `update()` and

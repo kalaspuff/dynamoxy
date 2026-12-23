@@ -51,8 +51,6 @@ async def register(user_id: str, email: str, name: str) -> Response:
         return conflict("email already registered")
     except dynamoxy.ItemAlreadyExistsError:
         return conflict("user exists")
-    except dynamoxy.ItemDecodeError:
-        raise  # a ValidationError of what is stored, not of the request: a 500
     except dynamoxy.ValidationError as error:
         return bad_request({field_error.path: field_error.message for field_error in error.errors})
     return created(user)
@@ -62,7 +60,7 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | --- | --- | --- |
 | `ValidationError` | invalid input (before I/O) or a request DynamoDB rejected | 400 |
 | `ItemTooLargeError` (a `ValidationError`) | an item over DynamoDB's 400 KB limit | 413, or store the value elsewhere |
-| `ItemDecodeError` (a `ValidationError`) | a stored item does not fit its model | 500: catch it before `ValidationError` |
+| `ItemDecodeError` | a stored item does not fit its model: the data in the table is wrong, not the request (no `ValidationError`) | 500, and an alert: let it reach your error monitoring |
 | `ItemNotFoundError` | `get_or_raise`/`one`/`update` found nothing | 404 |
 | `ItemAlreadyExistsError`, `UniqueConstraintError` | conflicts with stored data | 409 |
 | `VersionConflictError` | concurrent modification | reload and retry, or 409 |
@@ -359,7 +357,8 @@ cancelled call leaves depends on when it was cut:
   `update(token=...)` or `delete(token=...)` of the instance and for the
   writes of a `client.transaction()` too. A `client.transaction()` settles
   nothing itself: a `tx.put()`/`tx.save()`/`tx.update()` of an instance whose cut `update()` was applied is
-  canceled (`TransactionCanceledError`) rather than replace what the update did, or apply it twice; write the
+  canceled (`TransactionCanceledError`; `ConditionalCheckFailedError` for an update in a transaction
+  with a `token=`) rather than replace what the update did, or apply it twice; write the
   instance alone first, or `refresh()` it, which ends its pending writes. A write after a cut
   `delete()` is not settled: it fails or succeeds as it would have had the delete answered. A
   write by key, or of an instance read again (the retry of a web request), has nothing pending:
@@ -370,6 +369,10 @@ cancelled call leaves depends on when it was cut:
   read was cut forgets its stored copy (its next write reads the item first), and the hooks
   that had not run yet do not run. Its writes stay pending as well, since the call did not say
   that they were applied: the same `update()` made again is not applied twice.
+
+Only a call that was cut leaves a write pending: cancelled, past its deadline, or ended with
+`WriteOutcomeUnknownError`. An error that an `after_*` hook raises says that the write was made:
+nothing is pending then, and the same `update()` made again is another update, in a transaction too.
 
 A batch writer keeps the writes of a flush that was cancelled queued, and the next flush sends
 them again (batch writes are unconditional, so that is safe). Batch writes settle nothing: a
@@ -434,8 +437,9 @@ a delete returns `None` (a transaction returns no item). When that read fails, t
 `WriteOutcomeUnknownError`, whose message says that it was applied: the same call returns the item
 (not of a model with `write_ids=False` and a timestamp or version: read it). An instance then holds
 its old values, and cannot write them over the new ones: its next `save()` or `put()` reads the item
-first and writes it with only the fields you changed since on top, and a batch put refuses it with
-a `ValueError`. Within 10 minutes
+first and writes it with only the fields you changed on top, and a batch put, or a put or save in a
+transaction, refuses it with a `ValueError` until you `refresh()` it. When the item was deleted before
+it was read back, the update raises `ItemNotFoundError`. Within 10 minutes
 DynamoDB applies a
 token once, whatever other writers do meanwhile; a retry while the first attempt is still running
 waits for it. When the retry is not the same request (an `updated_at()` timestamp, a version

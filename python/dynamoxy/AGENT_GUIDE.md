@@ -1295,9 +1295,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 ```
 
 An API follows docs/guides/security.md (rule 9: access from the session, bounded input,
-allowlisted attribute names, sealed cursors, least-privilege IAM). Map `ItemDecodeError`
-(stored data that does not fit) to 500 before its base `ValidationError` (`InvalidCursorError`
-included) to 400 (or 422, whichever your API answers invalid input with),
+allowlisted attribute names, sealed cursors, least-privilege IAM). Map
+`ValidationError` (`InvalidCursorError` included) to 400 (or 422, whichever your API answers
+invalid input with), `ItemDecodeError` (stored data that does not fit its model) to 500,
 `ItemNotFoundError` to 404, `ConditionalCheckFailedError` (its subclasses included) to 409,
 `TransactionCanceledError` by its first specific error when it has one (`error.errors[0]`: an
 `ItemAlreadyExistsError` of a `tx.create()` is a 409 too; it is not a
@@ -1421,8 +1421,6 @@ async def patch_user(user_id: str, body: UserPatch) -> dict[str, str | None]:
         )
     except dynamoxy.ItemNotFoundError:
         raise HTTPException(404) from None
-    except dynamoxy.ItemDecodeError:  # a ValidationError too, but of the stored item: a server error
-        raise
     except dynamoxy.ValidationError as error:  # {"name": null}, {"name": ""}; nothing was written
         raise HTTPException(422, [{"field": e.path, "message": e.message} for e in error.errors]) from None
     return {"name": user.name, "bio": user.bio}
@@ -1501,6 +1499,9 @@ print(result.read, result.written, result.skipped, result.failed)
   (what that one returns is written too). Items written get a new `updated_at()`.
 - Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: write functions that can run twice on an item.
+- The function changes the instance and returns it, and must not write that same item in another way
+  (`save()`, an update by key, a transaction, a batch): it could be given the item again, up to 8 times.
+  One that writes the item itself returns `None`. What it does to other items must bear being repeated.
 - Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
   attributes are compared, up to 100): a changed item is read and given again, a deleted one stays
   deleted. Not seen, and lost: an attribute no field declares, added meanwhile (or any past the 100
@@ -1574,6 +1575,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   instance's next write settles it, whatever its kind: the same `create()`, `save()` or `update()` (its
   condition too) returns without applying it twice, another write is made on the item it left. A write by key, or of an
   instance read again (a retried request), has nothing pending: see section 12, Web applications.
+  An error of an `after_*` hook is no cut: the write was made, and the same `update()` again is another one.
   An instance keeps its last four cut writes: after more in a row, `refresh()` it, or a model
   without a version may count an `update()` twice, or take it back with a `save()`, without an error.
   Bound request handlers with `with dynamoxy.deadline(seconds):` instead, which settles a write it cuts.
@@ -1606,13 +1608,15 @@ Every error derives from `dynamoxy.DynamoxyError` and has `.retryable`. Service 
 `.code`, `.message`, `.operation`, `.request_id`, `.status_code`, `.attempts`, `.throttles`,
 `.requests` and `.duration`. Catch the specific ones first: `ItemAlreadyExistsError`,
 `VersionConflictError` and `UniqueConstraintError` are `ConditionalCheckFailedError`s,
-`ItemDecodeError` and `ItemTooLargeError` are `ValidationError`s, `WriteOutcomeUnknownError` is a
-`TransportError`, and no dynamoxy error is a `ValueError` (the `ValueError`s dynamoxy raises are
+`InvalidCursorError` and `ItemTooLargeError` are `ValidationError`s, `WriteOutcomeUnknownError` is a
+`TransportError`. `ItemDecodeError` is not a `ValidationError`: the stored data is wrong, not the
+input. No dynamoxy error is a `ValueError` (the `ValueError`s dynamoxy raises are
 mistakes in the calling code, such as an unknown index):
 
 ```text
 DynamoxyError
-├── ValidationError (ItemTooLargeError, ItemDecodeError, InvalidCursorError)
+├── ValidationError (ItemTooLargeError, InvalidCursorError)
+├── ItemDecodeError (StreamRecordError)
 ├── ItemNotFoundError
 ├── ServiceError
 │   ├── ConditionalCheckFailedError (ItemAlreadyExistsError, VersionConflictError, UniqueConstraintError)
@@ -1639,9 +1643,9 @@ DynamoxyError
 | `ResourceNotFoundError` | The table or index does not exist; the message names the table (with model, logical name and `table_prefix`) and where it looked, `.table` the physical name | Create it (`ensure_tables`), or fix `region`/`endpoint_url`/`table_prefix` |
 | `ResourceInUseError` | The table exists or is being changed | Wait or skip |
 | `UnprocessedItemsError` | A batch left items unprocessed after every round, or a request of it failed (`.error`) | Retry `.unprocessed` later; check `.error` when `.retryable` is false |
-| `ItemDecodeError` | A stored item does not match its model (another type, a fraction in an `int`) | Fix the data, or declare the stored types (`int \| str`) |
+| `ItemDecodeError` | A stored item does not match its model (another type, a fraction in an `int`) | A server error (500), not the caller's input: fix the data, or declare the stored types (`int \| str`) |
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
-| `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`); or an update with `token=` was, and reading its item back failed | Read the item, then decide; never repeat an increment blindly |
+| `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`); or an update with `token=` was, and reading its item back failed (`refresh()` the instance before a batch put or `tx.save()` of it) | Read the item, then decide; never repeat an increment blindly |
 | `CredentialsError`, `AccessDeniedError` | Missing credentials or IAM permissions | Fix configuration |
 | `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first; `.retryable` is false once that retry was refused too) | Synchronize the clock (NTP) |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |
