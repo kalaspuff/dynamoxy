@@ -255,10 +255,14 @@ all at once, in one `ValidationError` before any request (`.errors` lists each b
   `Field(frozen=True)`). The entity type and the write id are no fields.
 - **Values** are validated as an assignment to the field is: its type, constraints and validators, and for
   a pydantic model what pydantic makes of the value (`"41"` is an `int` unless the field is strict, a JSON
-  list fills a set, `mode="before"` validators run).
+  list fills a set, `mode="before"` validators run). They are validated again as they read back, which may be
+  another value (a fraction inside an `Any` field reads as a `Decimal`, an empty set as `None` in an optional
+  field): one that the model would refuse on every read is refused here.
 - **Rules of the whole item**: `@dynamoxy.validator` methods, pydantic's model validators and its field
   validators that take a `ValidationInfo` run on the changed item. `{"end": 0}` is refused when the stored
   `start` is 1 and the model wants them in order, so a patch never stores an item that its model refuses.
+  An `after_load` hook is no such rule: one that raises on a value stops the patch only of a model whose patches
+  read the item (below), and raises its own error; other patches store the value. Put the rule in a validator.
 
 For a model with such rules, or with `before_save` hooks (which may encrypt or normalize what is stored),
 `patch()` needs the item: it reads it, unless the target is a loaded instance, applies the values, runs
@@ -331,7 +335,8 @@ if changed := dynamoxy.changes(user):                 # [] when nothing changed,
   changed with `user.visits += 1` sets the number; use `increment()` for counters.
 - A field changed when its value differs from what a read of the item as loaded gives. The comparison
   decodes that item again and runs the `after_load` hooks on it, so that what they change (a field they
-  decrypt) is no change. Values that a codec of your own returns must not share lists or dicts with what it was
+  decrypt) is no change; a codec that stores another text each time (encryption with a nonce) has its values
+  compared with `==`. Values that a codec of your own returns must not share lists or dicts with what it was
   given, or changes in place cannot be seen.
 - The actions store what `save()` would store in those fields. Changed values are validated, and when
   something changed, the `before_save` hooks and the model's validators run, on a copy of the instance: a field

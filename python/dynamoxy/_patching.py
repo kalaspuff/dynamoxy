@@ -20,16 +20,16 @@ import enum
 from collections.abc import Awaitable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
-from dynamoxy._core import to_wire
+from dynamoxy._core import from_wire, to_wire
 from dynamoxy._utils import MISSING, stored_identity
 from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, validation_error
 from dynamoxy.expressions import Path, UpdateAction, Value
 from dynamoxy.schema import schema_of
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from dynamoxy._pydantic import PydanticModel
     from dynamoxy.models import Model
@@ -154,22 +154,50 @@ def _checked(schema: ModelSchema, spec: FieldSpec, value: Any) -> Any:
     encoded = schema.encoding(spec)(spec.check(value))
     if encoded is not None:
         schema.check_key_values({spec.attribute: encoded})
-        to_wire({spec.attribute: encoded})  # what cannot be sent is refused here, by its field's name
-        _check_readable(schema, spec, encoded)
+    _check_readable(schema, spec, encoded)
     return encoded
 
 
 def _check_readable(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> None:
-    """Refuses a value that would not read back: one changed in place inside a nested object, which nothing checked.
+    """Refuses a value that would not read back, although it was valid as given.
+
+    Its stored form may read as another value (``1.5`` as a ``Decimal`` in an ``Any`` field, an empty
+    set as ``None``), which pydantic validates when the item is loaded; and nothing checked one that
+    was changed in place inside a nested object.
 
     Raises:
-        ValueError: The value does not decode.
+        ValidationError: DynamoDB cannot store the value.
+        ValueError: The value does not decode, or pydantic refuses what it decodes to.
     """
+    validate = spec.outside_validator
+    if encoded is None:
+        empty = spec.empty()
+        if validate is not None and empty is not MISSING:
+            _validate_read(validate, empty)
+        return
     try:
-        schema.decode_values({spec.attribute: encoded})
+        read = schema.decode_values(_as_stored({spec.attribute: encoded}))
     except ItemDecodeError as error:
         inside = "; ".join(str(problem) for problem in error.errors) or str(error)
         raise ValueError(f"holds an invalid value: {inside}".replace("a stored ", "a ")) from None
+    if validate is not None:
+        _validate_read(validate, read[spec.name])
+
+
+def _as_stored(item: Mapping[str, Any]) -> dict[str, Any]:
+    """``item`` as DynamoDB returns it once it is stored (numbers as ``int`` or ``Decimal``), sharing nothing with it.
+
+    Raises:
+        ValidationError: DynamoDB cannot store a value of it.
+    """
+    return from_wire(to_wire(item))
+
+
+def _validate_read(validate: Callable[[Any], Any], value: Any) -> None:
+    try:
+        validate(value)
+    except ValueError as error:
+        raise ValueError(f"could not be read back once stored: {error}") from None
 
 
 def _set_or_remove(schema: ModelSchema, spec: FieldSpec, encoded: Any, *, first: bool = False) -> UpdateAction:
@@ -305,16 +333,41 @@ def _read(schema: ModelSchema, item: dict[str, Any], repository: Repository[Any]
     return instance
 
 
-def _held(schema: ModelSchema, instance: Any) -> dict[str, Any]:
-    """The stored form of an instance's values by attribute, ``None`` for those stored as none.
+class _Held(NamedTuple):
+    """A field's value on an instance: its stored form (``None``: none), and the value where that may tell more."""
 
-    A value that does not encode (an invalid default) is left out.
+    encoded: Any
+    value: Any = MISSING
+
+
+def _same(encode: Callable[[Any], Any], one: _Held, other: _Held) -> bool:
+    """Whether a field holds the same value in both.
+
+    Stored forms tell, but for a codec that gives another one each time (it encrypts with a nonce):
+    then the values do, by ``==``.
     """
-    held: dict[str, Any] = {}
+    if stored_identity(one.encoded) == stored_identity(other.encoded):
+        return True
+    if one.encoded is None or other.encoded is None or type(one.value) is not type(other.value):
+        return False
+    if one.value is MISSING or stored_identity(encode(other.value)) == stored_identity(other.encoded):
+        return False
+    return bool(one.value == other.value)
+
+
+def _held(schema: ModelSchema, instance: Any, item: Mapping[str, Any]) -> dict[str, _Held]:
+    """The values by attribute of an instance that a read of ``item`` gave.
+
+    A value that does not encode (an invalid default) is left out. The value itself is noted, as a copy,
+    where it encodes to something else than the item holds.
+    """
+    held: dict[str, _Held] = {}
     for name, attribute, encode, _ in schema._encoders:
         value = schema.adapter.get(instance, name)
         try:
-            held[attribute] = None if value is None else encode(value)
+            encoded = None if value is None else encode(value)
+            told = encoded is None or stored_identity(encoded) == stored_identity(item.get(attribute))
+            held[attribute] = _Held(encoded) if told else _Held(encoded, copy.deepcopy(value))
         except Exception:  # noqa: BLE001, S112 - codecs raise anything for a value of another type
             continue
     return held
@@ -323,7 +376,7 @@ def _held(schema: ModelSchema, instance: Any) -> dict[str, Any]:
 def _as_saved(
     schema: ModelSchema,
     base: Mapping[str, Any],
-    held: Mapping[str, Any],
+    held: Mapping[str, _Held],
     candidate: Any,
     named: Mapping[str, str],
     repository: Repository[Any] | None,
@@ -347,7 +400,7 @@ def _as_saved(
     if errors:
         raise _refused(schema, errors)
     item = dict(base)
-    encodings: dict[str, tuple[FieldSpec, Any]] = {}
+    encodings: dict[str, tuple[FieldSpec, Callable[[Any], Any], Any]] = {}
     for name, attribute, encode, spec in schema._encoders:
         if spec.role is not None or spec.template is not None or spec.auto in ("updated_at", "version"):
             continue
@@ -360,7 +413,7 @@ def _as_saved(
             if name in named or attribute in held:
                 errors.append(FieldError(named.get(name, name), str(error), value))
             continue
-        encodings[attribute] = spec, encoded
+        encodings[attribute] = spec, encode, encoded
         if encoded is None:
             item.pop(attribute, None)
         else:
@@ -368,18 +421,16 @@ def _as_saved(
     if errors:
         raise _refused(schema, errors)
     try:
-        back = _held(schema, _read(schema, copy.deepcopy(item), repository))
+        back = _held(schema, _read(schema, _as_stored(item), repository), item)
     except ItemDecodeError as error:
         problems = [FieldError(named.get(problem.path, problem.path), problem.message) for problem in error.errors]
         raise _refused(
             schema, problems or [FieldError("__model__", f"the model could not read the item back: {error}")]
         ) from None
     actions: list[UpdateAction] = []
-    for attribute, (spec, encoded) in encodings.items():
+    for attribute, (spec, encode, encoded) in encodings.items():
         if spec.name not in named and (
-            attribute not in back
-            or attribute not in held
-            or stored_identity(back[attribute]) == stored_identity(held[attribute])
+            attribute not in back or attribute not in held or _same(encode, back[attribute], held[attribute])
         ):
             continue
         first = spec.immutable and base.get(attribute) is None  # filled once, as save() may
@@ -410,7 +461,7 @@ async def patched_actions(
         loaded = copy.deepcopy(instance)  # an upsert creates the item with its other values
     else:
         loaded = None
-    held = _held(schema, loaded) if base is not None else {}
+    held = _held(schema, loaded, base) if base is not None else {}
     named = {name: entry.shown for name, entry in given.items()}
     # New values for each attempt: validators and hooks may change them in place.
     problems: list[FieldError]
@@ -521,10 +572,10 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
         )
     # Defaults that each read makes anew (uuid4) are compared with those that this instance's read made.
     made = state.made[1] if state.made is not None and state.made[0] is stored else {}
-    as_read: dict[str, Any] | None = None
+    as_read: dict[str, _Held] | None = None
     actions: list[UpdateAction[M]] = []
     named: dict[str, str] = {}
-    held_values: dict[str, Any] = {}
+    held_values: dict[str, _Held] = {}
     errors: list[FieldError] = []
     for field, attribute, encode, spec in schema._encoders:
         if spec.role is not None or spec.template is not None or spec.auto in ("updated_at", "version"):
@@ -540,7 +591,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             else:
                 errors.append(FieldError(field, f"cannot be stored: {error}", held))
             continue
-        held_values[attribute] = value
+        held_values[attribute] = now = _Held(value, held)
         identity = stored_identity(value)
         if identity == stored_identity(stored.get(attribute)):
             continue
@@ -548,11 +599,11 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             continue
         if as_read is None:
             try:
-                as_read = _held(schema, _read(schema, stored, state.repository))
+                as_read = _held(schema, _read(schema, stored, state.repository), stored)
             except ItemDecodeError:
                 as_read = {}  # converted by the application: everything it holds is a change
         # (An attribute that as_read lacks could not be read: the instance's value is a change, None too.)
-        same = attribute in as_read and identity == stored_identity(as_read[attribute])
+        same = attribute in as_read and _same(encode, now, as_read[attribute])
         if same or (value is None and spec.set_on_writes):
             continue
         first = spec.immutable and stored.get(attribute) is None
@@ -560,8 +611,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             raise ValueError(f"{name}.{spec.name} is immutable: an update cannot change it")
         try:
             spec.validate(held)
-            if value is not None:
-                _check_readable(schema, spec, value)
+            _check_readable(schema, spec, value)
         except (ValueError, TypeError, ValidationError) as error:
             errors.append(FieldError(field, str(error), held))
             continue

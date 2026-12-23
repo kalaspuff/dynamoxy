@@ -31,6 +31,10 @@ time, and any field of the model open to the client. After changing a loaded ins
   value as given (conversions, `mode="before"` validators, strictness), which `update()` cannot do for
   `set()`, whose value is encoded first. The actions are marked, so that the update does not validate them
   again: a validator that is not idempotent would be applied twice.
+* **Each value is validated as it reads back, too**: put in its stored form, decoded and given to pydantic, as
+  the next read does. The two differ for a `Decimal` in an `Any` field, whole seconds of a TTL, a set
+  that becomes `None`, and the output of a validator that breaks its own rule. `after_load` hooks are not part of
+  the check where the item is not read: they change instances, and rules belong in validators.
 * **A patch never stores an item that its model refuses to read.** Rules of several fields (pydantic's model
   validators and validators with a `ValidationInfo`, `@dynamoxy.validator`) cannot run on one value, and
   reads of pydantic models run them: `{"end": 0}` stored under a `start` of 1 would make every read and scan
@@ -84,7 +88,8 @@ time, and any field of the model open to the client. After changing a loaded ins
   the stored attributes alone calls changes what only reads differently: another text of a datetime, a missing
   attribute's default, what a validator or an `after_load` hook makes of the value. A hook that decrypts would
   make `changes()` store the plain text. So the loaded item is decoded again, hooks included, but only when a
-  field differs from the attribute. A snapshot at each load would cost every read a deep copy.
+  field differs from the attribute. A codec that encodes the same value differently each time (a nonce) is
+  recognised by encoding the loaded value once more, and its values are compared themselves. A snapshot at each load would cost every read a deep copy.
 * **Whole fields.** Two writers of one map or list overwrite each other; nested actions would need the parents
   to exist, and list positions shift.
 * **A default that each read makes anew** (`default_factory=uuid4`, also of a member of a nested document), where

@@ -1415,3 +1415,128 @@ async def test_the_fields_a_call_may_change_are_named(profiles: dynamoxy.Reposit
         await calls.patch(KEY, {"name": "Bo"})
     with pytest.raises(TypeError, match="fields"):
         calls.patch_actions({"name": "Bo"})
+
+
+def must_be_json(value: dict[str, Any]) -> dict[str, Any]:
+    if any(isinstance(entry, Decimal) for entry in value.values()):
+        raise ValueError("must be JSON")
+    return value
+
+
+def not_none(value: set[str] | None) -> set[str] | None:
+    if value is None:
+        raise ValueError("must have a value")
+    return value
+
+
+class ReadBack(PydanticModel, table="patch-read-back"):
+    """Fields that read another value than was written, which pydantic then validates."""
+
+    id: Annotated[str, dynamoxy.PartitionKey()]
+    meta: Annotated[dict[str, Any], pydantic.AfterValidator(must_be_json)] = pydantic.Field(default_factory=dict)
+    expires: Annotated[datetime | None, dynamoxy.TTL(), pydantic.Field(gt=datetime(2030, 1, 1, tzinfo=UTC))] = None
+    tags: Annotated[set[str] | None, pydantic.AfterValidator(not_none)] = pydantic.Field(default_factory=lambda: {"a"})
+    name: Annotated[str, pydantic.Field(max_length=5), pydantic.AfterValidator(lambda text: f"{text}!")] = "ab"
+
+
+@pytest.mark.parametrize(
+    ("body", "what"),
+    [
+        ({"meta": {"x": 1.5}}, "must be JSON"),
+        ({"expires": "2030-01-01T00:00:00.5Z"}, "greater than"),
+        ({"tags": []}, "must have a value"),
+        ({"name": "12345"}, "at most 5"),
+    ],
+)
+async def test_a_value_is_validated_as_it_reads_back(client: dynamoxy.Client, body: dict[str, Any], what: str) -> None:
+    await client.create_tables(ReadBack)
+    items = client.model(ReadBack)
+    key = dynamoxy.attr(ReadBack.id).eq("1")
+    created = await items.create(ReadBack(id="1"))
+    sent = requests(client)
+    for upsert in (False, True):
+        with pytest.raises(dynamoxy.ValidationError, match=f"could not be read back once stored: .*{what}") as caught:
+            await items.patch(key, body, fields=ALL_FIELDS, upsert=upsert)
+        assert [problem.path for problem in caught.value.errors] == list(body)
+    with pytest.raises(dynamoxy.ValidationError, match=what):
+        items.patch_actions(body, fields=ALL_FIELDS)
+    assert sent == []
+    if "meta" in body:
+        created.meta["x"] = 1.5
+        with pytest.raises(dynamoxy.ValidationError, match=what):
+            dynamoxy.changes(created)
+    good = {"meta": {"x": 1}, "expires": "2030-01-01T00:00:01.5Z", "tags": ["b"], "name": "abc"}
+    patched = await items.patch(key, good, fields=ALL_FIELDS)
+    assert patched == await items.get(key, consistent=True)
+
+
+class WholeReadBack(PydanticModel, table="patch-read-back-whole"):
+    """The same, where a rule of the whole item (or a hook) has the item validated."""
+
+    id: Annotated[str, dynamoxy.PartitionKey()]
+    name: str = ""
+    meta: Annotated[dict[str, Any], pydantic.AfterValidator(must_be_json)] = pydantic.Field(default_factory=dict)
+
+    @dynamoxy.before_save
+    def note(self) -> None:
+        if self.name == "half":
+            self.meta = {"x": 0.5}
+
+
+async def test_what_a_hook_sets_is_validated_as_it_reads_back(client: dynamoxy.Client) -> None:
+    await client.create_tables(WholeReadBack)
+    items = client.model(WholeReadBack)
+    await items.create(WholeReadBack(id="1"))
+    key = dynamoxy.attr(WholeReadBack.id).eq("1")
+    with pytest.raises(dynamoxy.ValidationError, match="must be JSON"):
+        await items.patch(key, {"name": "half"}, fields=ALL_FIELDS)
+    assert (await items.get_or_raise(key, consistent=True)).name == ""
+
+
+class NonceCodec(dynamoxy.Codec[Any]):
+    """Another stored text for the same value each time, as encryption with a nonce gives."""
+
+    dynamo_type = "S"
+
+    @override
+    def encode(self, value: Any) -> Any:
+        return f"{uuid.uuid4().hex}:{value}"
+
+    @override
+    def decode(self, value: Any) -> Any:
+        return value.split(":", 1)[1]
+
+
+class Sealed(Model, table="patch-sealed"):
+    id: Attr[str] = partition_key()
+    name: Attr[str] = field(default="")
+    ssn: Attr[str | None] = field(default=None, codec=NonceCodec())
+    first: Attr[str | None] = field(default=None, codec=NonceCodec(), immutable=True)
+
+
+class HookedSealed(Sealed, table="patch-sealed-hooked"):
+    @dynamoxy.before_save
+    def trim(self) -> None:
+        self.name = self.name.strip()
+
+
+@pytest.mark.parametrize("model", [Sealed, HookedSealed])
+async def test_a_codec_with_a_nonce_makes_no_changes(client: dynamoxy.Client, model: type[Sealed]) -> None:
+    await client.create_tables(model)
+    items = client.model(model)
+    key = model.id.eq("1")
+    await items.create(model(id="1", name="a", ssn="1", first="x"))
+    held = await items.get_or_raise(key, consistent=True)
+    assert dynamoxy.changes(held) == []
+    held.name = "b"
+    await items.update(key, model.ssn.set("2"))  # another writer
+    await items.update(key, *dynamoxy.changes(held))
+    now = await items.get_or_raise(key, consistent=True)
+    assert (now.name, now.ssn, now.first) == ("b", "2", "x")
+    before = await raw(items, {"id": "1"})
+    await items.patch(key, {"name": "c"}, fields=ALL_FIELDS)
+    after = await raw(items, {"id": "1"})
+    assert (after["name"], after["ssn"], after["first"]) == ("c", before["ssn"], before["first"])
+    now.ssn = "3"
+    await items.update(key, *dynamoxy.changes(now))
+    assert (await items.get_or_raise(key, consistent=True)).ssn == "3"
