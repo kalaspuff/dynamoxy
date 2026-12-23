@@ -1,0 +1,10 @@
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_mode = "auto"
+timeout = 60
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
+[tool.mypy]
+strict = true
+[tool.pyright]
+typeCheckingMode = "standard"
