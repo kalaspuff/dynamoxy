@@ -741,7 +741,7 @@ if changed := dynamoxy.changes(user):  # the SET/REMOVE actions of what changed;
 ```
 
 `patch(target, values, fields=...)` changes an item from a dict; `fields=` (required) names what the
-request may change (`dynamoxy.ALL_FIELDS`: everything, roles, balances and TTLs too: trusted data only). One `ValidationError` before any request lists every
+request may change (in a shared constant, by name: `("name", "tags")`; `dynamoxy.ALL_FIELDS` is everything, roles, balances and TTLs too: trusted data only). One `ValidationError` before any request lists every
 name that is unknown, a key (or used by a key template), automatic, derived, immutable or not in
 `fields=`, and every invalid value. Never build actions from request names with `getattr()`.
 Values are validated as assignments (pydantic models: as pydantic does, aliases included). `None`
@@ -1521,7 +1521,7 @@ print(result.read, result.written, result.skipped, result.failed)
   One that writes the item itself returns `None`.
 - Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
   attributes are compared, up to 100): a changed item is read and given again, a deleted one stays
-  deleted, and an attribute that no field declares stays.
+  deleted. An attribute that no field declares stays, unseen by your functions: declare a renamed field's old name too.
 - A model without `entity=` in a shared table also gets the items of entity types whose models the
   process did not import: `on_decode_error` must check the item (`_type`, its key) before
   converting it, or it stores them as its own model. It cannot change values the key is made from.
@@ -1807,32 +1807,30 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
 
 - Code under test that calls models without a client: wrap each test in
   `with dynamoxy.use(client):` inside the fixture (`with dynamoxy.use(client): yield client`);
-  tests stay apart, also concurrent ones. Avoid `set_default_client()` in tests: it is shared by
-  the whole process.
+  tests stay apart, also concurrent ones. Avoid `set_default_client()` there: the whole process shares it.
 - `testing.memory_client(store=...)`: clients sharing a `dynamoxy.MemoryStore` share data.
 - `testing.create_tables(client_or_store, *models)` and `testing.memory_client(tables=(User,))`
   create tables at once, without awaiting (`ACTIVE`, TTL enabled); `testing.clear(client_or_store)` empties every table and keeps its definition, and
   `testing.reset(...)` deletes the tables too.
 - `testing.inject_fault(client, operation="PutItem", error="throttling", times=2)`: throttling,
-  server errors (`"internal"`), latency (`latency=0.5`), unprocessed batch items (`unprocessed=True`) and
-  lost responses of applied writes (`lose_response=True`) and refused connections, which send
-  nothing (`refuse_connection=True`), one kind in a call; `error="conflict"` on `TransactWriteItems` cancels a
-  transaction as another writer's does. Faults belong to the store, so every client of it
-  (`client.store`) meets them; they are used in the order they were injected, and
+  server errors (`"internal"`), `latency=0.5`, unprocessed batch items (`unprocessed=True`),
+  lost responses of applied writes (`lose_response=True`) and connections refused before anything is
+  sent (`refuse_connection=True`), one kind in a call; `error="conflict"` on `TransactWriteItems` cancels a
+  transaction as another writer's does. Faults belong to the store (`client.store`), are used in the order injected, and
   `testing.clear_faults(client)` drops the rest. `inject_fault()` returns the fault
   (`fault.triggered` calls affected, `fault.pending`, `fault.cancel()`), and
-  `testing.pending_faults(client)` lists those still waiting: assert that a fault fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
+  `testing.pending_faults(client)` those still waiting: assert that a fault fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
   `table=User` names a model's table. A lost response followed by throttling
   of every retry (`times=3`) makes an unknown outcome, which a model write settles by a `GetItem`:
-  throttle that too (`times=None`) for a `WriteOutcomeUnknownError` (section 13; writes with guard items of `unique` fields are
-  one `TransactWriteItems`: inject the faults on that operation).
+  throttle that too (`times=None`) for a `WriteOutcomeUnknownError` (section 13). `create()`, `save()` and `put()` send a `PutItem`,
+  `update()`, `patch()` and `rewrite()` an `UpdateItem`, and writes with guard items of `unique` fields a `TransactWriteItems`.
 - Concurrent calls (`asyncio.gather`) interleave on the memory backend as on DynamoDB;
   `latency=` widens a race window.
-- `testing.purge_expired(client, at=...)` (synchronous; returns the number deleted): deletes
-  expired TTL items, as DynamoDB eventually does; without `at`, by the store's clock when a test
-  set it, else by Python's `time.time()` (time-machine and freezegun patch it).
+- `testing.purge_expired(client, at=...)` (synchronous; returns how many): deletes
+  expired TTL items; without `at`, by the store's clock when a test
+  set it, else by `time.time()` (time-machine and freezegun patch it).
 - `testing.set_time(client, datetime(...))` and `testing.advance_time(client, timedelta(...))`
-  control the in-memory store's clock: TTL purges, transaction tokens (10 minutes), point-in-time
+  control the store's clock: TTL purges, transaction tokens (10 minutes), point-in-time
   recovery and, while it is set, `created_at()`/`updated_at()` read it.
   `testing.set_time(client, None)` returns to the system clock.
 - `testing.capture_events(client, "request.*")`: collects events in a block.
