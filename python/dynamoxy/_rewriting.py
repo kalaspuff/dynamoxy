@@ -15,10 +15,13 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import math
 import random
+from collections import deque
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
-from dynamoxy._utils import maybe_await
+from dynamoxy._utils import maybe_await, stored_identity
 from dynamoxy.errors import (
     ConditionalCheckFailedError,
     DynamoxyError,
@@ -60,8 +63,12 @@ _ATTEMPTS = 8
 _BASE_DELAY = 0.005
 _MAX_DELAY = 0.2
 
-#: How often a segment that waits for read capacity looks again at least, in seconds.
+#: How often a segment that waits for read capacity looks again at most, in seconds.
 _MIN_WAIT = 0.01
+
+#: The most read units that a page of a scan costs (1 MB, eventually consistent), and an item (400 KB).
+_PAGE_UNITS = 128
+_ITEM_UNITS = 50
 
 
 def unchanged(schema: ModelSchema, stored: Mapping[str, Any]) -> Condition:
@@ -70,7 +77,8 @@ def unchanged(schema: ModelSchema, stored: Mapping[str, Any]) -> Condition:
     It compares the write id (which every model write changes), the attributes of the model's
     fields, also the missing ones, and the other attributes ``stored`` has: the first
     :data:`MAX_COMPARED` of them, in this order. What it cannot see is an attribute no field
-    declares that a writer other than a model's added since.
+    declares that was added since by a write that left the write id: one that is not a model's, or
+    any on a model with ``write_ids=False``.
     """
     assert schema.partition_key is not None
     names = dict.fromkeys((WRITE_ID_ATTRIBUTE, *(spec.attribute for spec in schema.fields.values()), *stored))
@@ -133,42 +141,57 @@ def decode_rewrite_cursor(cursor: str, table: str, model: str) -> list[Place]:
 class ReadBudget:
     """Keeps the read capacity of a scan's segments at ``rate`` units per second.
 
-    A second's worth can be spent at once. What a page costs is known once it was read: each
-    request reserves what the last one cost, and the next waits until what was overspent is
-    earned back.
+    What a page costs is known only once it was read, and the pages before it do not tell: each
+    request reserves the most a page can cost (``page_cost``) until its answer says what it did.
+    When that does not fit, a request may still start while no other is in flight and something is
+    left, so that a rate below a page's cost makes progress: what it overspends is earned back
+    before the next. No second takes more than ``rate`` and the rest of one page.
     """
 
-    def __init__(self, rate: float) -> None:
+    def __init__(self, rate: float, page_cost: float) -> None:
         self._rate = rate
-        self._available = rate
-        self._cost = rate  # of the first request: no other starts until it is known
+        self._page_cost = page_cost
+        self._available = rate  # earned and not spent: below 0 after a page that overspent
+        self._in_flight = 0
+        self._spent: deque[tuple[float, float]] = deque()  # when, and how much, in the last second
         self._updated = asyncio.get_running_loop().time()
+        self._turn = asyncio.Lock()  # the segments start in the order they ask
 
     def _wait(self) -> float:
-        """The seconds until the next request may start (0: now)."""
+        """The seconds until the next request may start, or until it is worth looking again (0: now)."""
         now = asyncio.get_running_loop().time()
         self._available = min(self._rate, self._available + (now - self._updated) * self._rate)
         self._updated = now
-        return 0.0 if self._available > 0 else max(-self._available / self._rate, _MIN_WAIT)
+        while self._spent and self._spent[0][0] <= now - 1:
+            self._spent.popleft()
+        left = min(self._available, self._rate - sum(units for _, units in self._spent))
+        if left >= (self._in_flight + 1) * self._page_cost or (left > 0 and not self._in_flight):
+            return 0.0
+        return max(-self._available / self._rate, _MIN_WAIT)
 
-    async def reserve(self, stopped: asyncio.Event) -> float:
-        """Waits until a request may start, or ``stopped``: the units reserved for it."""
-        while (delay := self._wait()) and not stopped.is_set():
-            try:
-                async with asyncio.timeout(delay):
-                    await stopped.wait()
-            except TimeoutError:
-                pass
-        self._available -= self._cost
-        return self._cost
+    async def reserve(self, stopped: asyncio.Event) -> None:
+        """Waits until a request may start, or ``stopped``."""
+        async with self._turn:
+            while (delay := self._wait()) and not stopped.is_set():
+                try:
+                    async with asyncio.timeout(delay):
+                        await stopped.wait()
+                except TimeoutError:
+                    pass
+            self._in_flight += 1
 
-    def settle(self, reserved: float, consumed: float) -> None:
-        """Corrects a reservation to what its request consumed."""
-        self._available += reserved - consumed
-        self._cost = consumed
+    def settle(self, consumed: float) -> None:
+        """Replaces a reservation with what its request consumed."""
+        self._in_flight -= 1
+        self._available -= consumed
+        self._spent.append((asyncio.get_running_loop().time(), consumed))
 
 
 # ---- the rewrite ----------------------------------------------------------------------------
+
+#: The instances whose puts were applied, added by the repository before their ``after_save`` hooks
+#: run: a rewrite tells by it that an item was written although its ``save()`` raised.
+APPLIED_PUTS: ContextVar[list[Any] | None] = ContextVar("dynamoxy_applied_puts", default=None)
 
 
 class _Loaded[M]:
@@ -176,17 +199,19 @@ class _Loaded[M]:
 
     The instance shares nested values with the item it keeps, and ``after_load`` hooks and the
     transform may change them in place: what a write is compared with is copied before they run.
+    ``refused`` is what an ``after_load`` hook raised.
     """
 
-    __slots__ = ("before", "instance")
+    __slots__ = ("before", "instance", "refused")
 
-    def __init__(self, instance: M, before: dict[str, Any] | None) -> None:
+    def __init__(self, instance: M, before: dict[str, Any] | None, refused: Exception | None = None) -> None:
         self.instance = instance
         self.before = before
+        self.refused = refused
 
 
 class _Undecoded:
-    """A stored item that does not decode, and its error."""
+    """A stored item (as it was before a validator saw it) that does not decode, and its error."""
 
     __slots__ = ("error", "item")
 
@@ -218,6 +243,30 @@ def _conflicts(error: DynamoxyError) -> bool:
     return isinstance(error, (ConditionalCheckFailedError, TransactionConflictError)) and not isinstance(
         error, (UniqueConstraintError, ItemAlreadyExistsError)
     )
+
+
+def _same_key(schema: ModelSchema, stored: Mapping[str, Any], instance: Any) -> bool:
+    """Whether the values of ``instance``, converted from ``stored``, still give the key of that item.
+
+    As :meth:`ModelSchema.addresses`, for an item whose other attributes do not decode: a key
+    stored in a form its codec reads but does not write is the same key.
+    """
+    rendered = schema.key_of(instance)
+    for spec in schema._key_specs:
+        wanted = stored_identity(rendered.get(spec.attribute))
+        if stored_identity(stored.get(spec.attribute)) == wanted:
+            continue
+        template = spec.template
+        names = template.fields if template is not None else (spec.name,)
+        attributes = [schema.fields[name].attribute for name in names]
+        try:
+            values = schema.decode_values({name: stored[name] for name in attributes if name in stored})
+            value = template.render(values, schema.codecs) if template is not None else values[spec.name]
+            if stored_identity(spec.codec.encode(value)) != wanted:
+                return False
+        except (KeyError, ValueError, TypeError, ArithmeticError, DynamoxyError):
+            return False
+    return True
 
 
 class Rewrite[M]:
@@ -252,7 +301,10 @@ class Rewrite[M]:
                 segment = segment.after(place)
                 segment._first_start()
             self._scans.append(segment)
-        self._budget = ReadBudget(max_read_units) if max_read_units is not None else None
+        self._budget: ReadBudget | None = None
+        if max_read_units is not None and math.isfinite(max_read_units):
+            page_cost = min(_PAGE_UNITS, page_size * _ITEM_UNITS) * (2 if consistent else 1)
+            self._budget = ReadBudget(max_read_units, page_cost)
         self._stopped = asyncio.Event()  # a segment failed: the others end after their item
         self._reporting = asyncio.Lock()
         self._read = self._written = self._skipped = self._failed = 0
@@ -322,25 +374,35 @@ class Rewrite[M]:
         repository = self._repository
         version = repository.schema.version_field
         versioned = version is not None and bool(item.get(version.attribute))
-        before = None if versioned else copy.deepcopy(item)
+        # Before the model sees it: its validators and hooks may change nested values in place.
+        before = None if versioned and self._on_decode_error is None else copy.deepcopy(item)
         try:
-            return _Loaded(repository._load(item), before)
+            instance = repository._decode_own(item)
+            try:
+                repository._run_after_load(instance)
+            except ItemDecodeError:
+                raise
+            except Exception as error:  # noqa: BLE001 - the application's code: on_error decides
+                return _Loaded(instance, None, error)
         except ItemDecodeError as error:
             if self._on_decode_error is None:
                 raise
-            return _Undecoded(error, item)
+            assert before is not None
+            return _Undecoded(error, before)
+        return _Loaded(instance, None if versioned else before)
 
     async def _segment(self, index: int) -> None:
         """Rewrites a segment from its place to its end, page by page."""
         scan = self._scans[index]
         while not self._stopped.is_set():
-            reserved = await self._budget.reserve(self._stopped) if self._budget is not None else 0.0
+            if self._budget is not None:
+                await self._budget.reserve(self._stopped)
             if self._stopped.is_set():
                 return
             page = await scan.page()
             if self._budget is not None:
                 capacity = page.consumed_capacity
-                self._budget.settle(reserved, capacity.capacity_units if capacity is not None else 0.0)
+                self._budget.settle(capacity.capacity_units if capacity is not None else 0.0)
             for item in page.items:
                 if self._stopped.is_set():
                     return  # the page is not done: the cursor stays before it
@@ -363,16 +425,28 @@ class Rewrite[M]:
             if isinstance(item, _Undecoded):
                 assert self._on_decode_error is not None
                 key = schema.key_values(item.item)
-                condition: Condition | None = unchanged(schema, copy.deepcopy(item.item))
-                changed = await maybe_await(self._on_decode_error(item.error, item.item))
+                condition: Condition | None = unchanged(schema, item.item)
+                changed = await maybe_await(self._on_decode_error(item.error, copy.deepcopy(item.item)))
                 if changed is None:
                     self._failed += 1
                     table = repository.table_name
                     emit_decode_error(repository.client, item.error, table=table, operation="Scan")
                     return
                 self._check_returned(changed, key, "on_decode_error")
+                if not _same_key(schema, item.item, changed):
+                    # Its save() cannot tell: the instance was made from the converted item.
+                    name = repository.model_class.__name__
+                    refused = ValueError(
+                        f"rewrite(): on_decode_error changed a value that the key of this {name} is made from, and "
+                        "DynamoDB cannot change keys: create the item with its new key and delete the old one"
+                    )
+                    await self._fail(refused, changed)
+                    return
             else:
                 instance, before = item.instance, item.before
+                if item.refused is not None:
+                    await self._fail(item.refused, instance)
+                    return
                 stored = repository._stored(instance)
                 assert stored is not None
                 key = schema.key_values(stored)
@@ -390,15 +464,8 @@ class Rewrite[M]:
                     if current and current.get(WRITE_ID_ATTRIBUTE) != before.get(WRITE_ID_ATTRIBUTE):
                         before = current  # the transform wrote or refreshed the instance itself
                 condition = unchanged(schema, before) if before is not None else None
-            try:
-                await repository.save(changed, condition=condition)
-            except Exception as error:  # noqa: BLE001 - raised by _fail() where it is not the item's
-                conflict = isinstance(error, DynamoxyError) and _conflicts(error)
-                if not conflict or attempt == _ATTEMPTS:
-                    await self._fail(error, changed)
-                    return
-            else:
-                self._written += 1
+            failure = await self._save(changed, condition)
+            if failure is None:
                 return
             if attempt > 1:
                 await asyncio.sleep(random.uniform(0, min(_MAX_DELAY, _BASE_DELAY * 2**attempt)))  # noqa: S311
@@ -406,7 +473,27 @@ class Rewrite[M]:
             if raw is None or repository._not_own(raw):
                 self._skipped += 1  # deleted meanwhile: it stays deleted
                 return
+            if attempt == _ATTEMPTS:
+                await self._fail(failure, changed)
+                return
             item = self._read_item(raw)
+
+    async def _save(self, instance: M, condition: Condition | None) -> DynamoxyError | None:
+        """Writes an item and counts it: ``None``, or the conflict with another write of the item."""
+        applied: list[Any] = []
+        token = APPLIED_PUTS.set(applied)
+        try:
+            await self._repository.save(instance, condition=condition)
+        except Exception as error:  # noqa: BLE001 - raised by _fail() where it is not the item's
+            written = any(one is instance for one in applied)  # what failed came after: an after_save hook
+            if not written and isinstance(error, DynamoxyError) and _conflicts(error):
+                return error
+            await self._fail(error, instance, written=written)
+        else:
+            self._written += 1
+        finally:
+            APPLIED_PUTS.reset(token)
+        return None
 
     def _check_returned(self, changed: Any, key: dict[str, Any], who: str) -> None:
         """Refuses a result that is not the item given: saved, it would write another item, or none."""
@@ -425,11 +512,14 @@ class Rewrite[M]:
         if identity(stored) != identity(key):
             raise ValueError(f"rewrite(): {who} returned another {name} than the one it was given")
 
-    async def _fail(self, error: Exception, instance: M) -> None:
-        """Counts an item that could not be rewritten, or raises ``error`` to end the rewrite."""
+    async def _fail(self, error: Exception, instance: M, *, written: bool = False) -> None:
+        """Counts an item whose rewrite raised, or raises ``error`` to end the rewrite."""
+        if written:
+            self._written += 1
         if self._on_error is None or not _of_one_item(error):
             raise error
-        self._failed += 1
+        if not written:
+            self._failed += 1
         repository = self._repository
         kind = EventKind.ITEM_REWRITE_FAILED
         events = repository.client.events
@@ -437,7 +527,9 @@ class Rewrite[M]:
             model = repository.model_class.__name__
             events.emit(
                 kind,
-                f"rewrite of {repository.table_name} could not rewrite a {model}: {type(error).__name__}",
-                {"model": model, "table": repository.table_name, "error": type(error).__name__},
+                f"rewrite of {repository.table_name} "
+                + (f"wrote a {model}, and then failed" if written else f"could not rewrite a {model}")
+                + f": {type(error).__name__}",
+                {"model": model, "table": repository.table_name, "error": type(error).__name__, "written": written},
             )
         await maybe_await(self._on_error(error, instance))

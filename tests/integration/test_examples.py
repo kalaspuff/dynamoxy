@@ -17,7 +17,7 @@ EXAMPLES = sorted(
 MEMORY_ONLY = {"testing_with_faults"}  # injects faults, which only the in-memory backend supports
 
 EXPECTED: dict[str, Any] = {
-    "backfill": lambda outcome: outcome == (10, 10, True),
+    "backfill": lambda outcome: outcome == (11, 11, True),
     "observability": lambda summary: summary["calls"] == 5,
     "pagination": lambda pages: pages == 3,
     "repository_pattern": lambda open_tasks: open_tasks == 1,

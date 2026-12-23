@@ -27,8 +27,11 @@ capacity limit, conflict retries and resumption by hand, and two mistakes were e
   other attributes read. Alternatives: the write id alone misses writers that are not dynamoxy models,
   and items stored without one; `attribute_exists` of the key alone only keeps deleted items deleted.
   The condition compares 100 attributes at most, since DynamoDB takes 300 operators in an expression.
-  It cannot tell that an attribute no field declares was *added* by something other than a model:
-  DynamoDB has no condition for "no other attributes". The guides say so.
+  It cannot tell that an attribute no field declares was *added* by a write that leaves the write id:
+  DynamoDB has no condition for "no other attributes". Such writes are those of anything but a model,
+  and every write of a model with `write_ids=False` (a newer version of it that declares the
+  attribute, say). Batch writes used to be among them; since 0.9 they store a new id as well
+  ([ADR 0016](0016-writes-store-a-write-id.md)). The guides say so.
 * **A conflict reads the item again** (consistently) and gives it to `transform` again, up to 8 times
   with a short random delay. An item that is gone is skipped.
 * **Items are handled at least once.** The cursor holds a place per segment, which moves on once
@@ -43,11 +46,15 @@ capacity limit, conflict retries and resumption by hand, and two mistakes were e
   the reads' handler with one addition: it may return the item converted
   (`repository.from_item(converted)`), which is written on the condition that the stored item is still
   the one it was given. A rewrite is what such items are waiting for, and only here is there a write
-  for a replacement to go to. `on_error` gets what the transform, a hook or the write of one item
-  raised. Failures of the service, the network, credentials and unknown outcomes always end the run:
+  for a replacement to go to. A conversion that changes what the key is made from is refused, as
+  `save()` refuses it of a loaded instance: the item would contradict its own key. `on_error` gets what the transform, a hook or the write of one item
+  raised; when that was an `after_save` hook, the item was written, and counts as written. Failures of the service, the network, credentials and unknown outcomes always end the run:
   the next item would meet them too, and going on would move the cursor past every item.
 * **`max_read_units`** is per second over all segments, measured from the capacity DynamoDB reports.
-  A page reserves what the last one cost. Pages are 100 items by default, not 1 MB: that keeps bursts
+  What a page costs is known only once it was read, and one small page says nothing of the next:
+  each request reserves the most that a page can cost, and below that the segments read one at a
+  time. No second takes more than the limit and the rest of one page. Reserving what the last page
+  cost let every segment start at once after a small one. Pages are 100 items by default, not 1 MB: that keeps bursts
   small, the time between an item's read and its write short, and what a crash repeats little.
 * **On the repository only**, like `count()` and `verify_unique()`: it is a maintenance job.
 

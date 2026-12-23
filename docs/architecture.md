@@ -189,8 +189,10 @@ and read the next ([ADR 0049](adr/0049-rewriting-stored-items.md)). `save()` che
 version; for an item without one, and for one that `on_decode_error` converted, `unchanged()` adds a
 condition that compares the item with what was read. A failed condition reads the item again
 (consistently) and starts it over; an item that is gone is skipped. The first error stops the other
-segments after the item they are at. `ReadBudget` spaces the scan's requests by the capacity the
-last ones consumed.
+segments after the item they are at. `ReadBudget` spaces the scan's requests: each reserves the most
+a page can cost until its answer says what it did. An item is copied before its validators and hooks
+see it, which may change nested values in place, and `APPLIED_PUTS` tells a write that failed from an
+`after_save` hook that did.
 
 ### Events
 

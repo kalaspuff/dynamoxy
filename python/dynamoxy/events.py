@@ -96,8 +96,8 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
     ),
     EventKind.ITEM_REWRITE_FAILED: (
         "warning",
-        "A rewrite() with an on_error handler left an item as it was: its transform or its save failed (model, "
-        "table, error class).",
+        "The transform, a hook or the save of an item failed in a rewrite() with an on_error handler (model, table, "
+        "error class, and whether the item was written: an after_save hook fails after the write).",
     ),
     EventKind.REWRITE_PROGRESS: (
         "debug",

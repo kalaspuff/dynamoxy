@@ -6,9 +6,11 @@ import asyncio
 import copy
 import dataclasses
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
+import pydantic
 import pytest
 
 import dynamoxy
@@ -423,7 +425,200 @@ async def test_a_transform_that_writes_the_instance_itself_is_no_conflict(notes:
     assert (await stored(notes))["n0"] == {"note_id": "n0", "level": 1, "text": "after", "labels": [], "extra": {}}
 
 
+class NewerNote(Model, table="rewrite-notes"):
+    """:class:`Note` in the version of the application deployed next."""
+
+    note_id: Attr[str] = partition_key()
+    plan: Attr[str | None] = field(default=None)
+
+
+@pytest.mark.parametrize(
+    "how", ["save", "update", "update_by_key", "batch_put", "batch_writer", "tx_save", "tx_put", "tx_update"]
+)
+async def test_an_attribute_that_any_model_write_added_is_kept(
+    notes: Repository[Note], others: dynamoxy.Client, how: str
+) -> None:
+    # The model that is rewritten does not declare it: only the write id tells (ADR 0016).
+    await store(notes, 1)
+    theirs = others.model(NewerNote)
+
+    async def write(item: dict[str, Any]) -> None:
+        note = await theirs.get_or_raise(NewerNote.note_id.eq("n0"), consistent=True)
+        note.plan = "theirs"
+        if how == "save":
+            await theirs.save(note)
+        elif how == "update":
+            await theirs.update(note, NewerNote.plan.set("theirs"))
+        elif how == "update_by_key":
+            await theirs.update(NewerNote.note_id.eq("n0"), NewerNote.plan.set("theirs"))
+        elif how == "batch_put":
+            await theirs.batch_put([note])
+        elif how == "batch_writer":
+            async with others.batch_writer() as batch:
+                await batch.put(note)
+        else:
+            async with others.transaction() as tx:
+                if how == "tx_save":
+                    tx.save(note)
+                elif how == "tx_put":
+                    tx.put(note)
+                else:
+                    tx.update(note, NewerNote.plan.set("theirs"))
+
+    before_each_write(notes.client, write)
+    assert counts(await notes.rewrite(raise_level)) == (1, 1, 0, 0)
+    item = (await stored(notes))["n0"]
+    assert (item["plan"], item["level"]) == ("theirs", 1)
+
+
+async def test_batch_writes_store_new_write_ids(notes: Repository[Note]) -> None:
+    await store(notes, 2)
+    loaded = sorted(await notes.scan(consistent=True).all(), key=lambda note: note.note_id)
+    seen = {item["_wid"] for item in await notes.table.scan(consistent=True).all()}
+    await notes.batch_put(loaded)
+    after = {item["note_id"]: item["_wid"] for item in await notes.table.scan(consistent=True).all()}
+    assert len({*seen, *after.values()}) == 4
+    async with notes.client.batch_writer() as batch:
+        await batch.put(loaded[0])
+    again = {item["note_id"]: item["_wid"] for item in await notes.table.scan(consistent=True).all()}
+    assert again["n0"] not in {*seen, *after.values()}
+    assert again["n1"] == after["n1"]
+
+
 # ---- items that do not decode, and failures --------------------------------------------------
+
+
+class Member(Model, table="rewrite-members", entity="Member"):
+    pk: Attr[str] = partition_key(template="USER#{email}")
+    sk: Attr[uuid.UUID] = sort_key()
+    email: Attr[str]
+    age: Attr[int]
+
+
+async def test_a_conversion_cannot_contradict_the_key(client: dynamoxy.Client) -> None:
+    await client.create_tables(Member)
+    members = client.model(Member)
+    # Another writer's spelling of the sort key, which its codec reads but does not write.
+    sort = "0A0B0C0D-0000-4000-8000-00000000000A"
+    ada = {"pk": "USER#Ada@X.com", "sk": sort, "email": "Ada@X.com", "age": "41", "_type": "Member"}
+    await members.table.put(ada)
+
+    def lower(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Member:
+        return members.from_item({**item, "email": item["email"].lower(), "age": int(item["age"])})
+
+    with pytest.raises(ValueError, match="cannot change keys"):
+        await members.rewrite(lambda member: None, on_decode_error=lower)
+    failures: list[Exception] = []
+    result = await members.rewrite(
+        lambda member: None, on_decode_error=lower, on_error=lambda error, member: failures.append(error)
+    )
+    assert counts(result) == (1, 0, 0, 1)
+    assert [type(error) for error in failures] == [ValueError]
+    assert await members.table.scan(consistent=True).all() == [ada]
+
+    def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Member:
+        return members.from_item({**item, "age": int(item["age"])})
+
+    assert counts(await members.rewrite(lambda member: None, on_decode_error=convert)) == (1, 1, 0, 0)
+    (item,) = await members.table.scan(consistent=True).all()
+    assert (item["pk"], item["sk"], item["age"]) == ("USER#Ada@X.com", sort, 41)
+
+
+async def test_a_validator_that_changes_nested_values_of_an_undecodable_item_is_no_conflict(
+    client: dynamoxy.Client,
+) -> None:
+    class Profile(PydanticModel, table="rewrite-pydantic-profiles"):
+        profile_id: Annotated[str, PartitionKey()]
+        address: dict[str, str]
+        level: int
+
+        @pydantic.field_validator("address", mode="before")
+        @classmethod
+        def upgrade(cls, value: Any) -> Any:
+            if "zip" in value:
+                value["postal_code"] = value.pop("zip")
+            return value
+
+    await client.create_tables(Profile)
+    profiles = client.model(Profile)
+    await profiles.table.put({"profile_id": "p1", "address": {"zip": "1"}, "level": "high"})
+    seen: list[dict[str, Any]] = []
+
+    def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Profile:
+        seen.append(copy.deepcopy(item["address"]))
+        return profiles.from_item({**item, "level": 9})
+
+    assert counts(await profiles.rewrite(lambda profile: None, on_decode_error=convert)) == (1, 1, 0, 0)
+    assert seen == [{"zip": "1"}], "once, with the item as stored"
+    assert (await stored(profiles))["p1"] == {"profile_id": "p1", "address": {"postal_code": "1"}, "level": 9}
+
+
+async def test_an_after_load_hook_that_raises_goes_to_on_error(notes: Repository[Note]) -> None:
+    await store(notes, 4)
+
+    def refuse(note: Note, context: dynamoxy.HookContext) -> None:
+        if note.note_id == "n2":
+            raise LookupError(note.note_id)
+
+    notes.client.hook("after_load", Note)(refuse)
+    with pytest.raises(LookupError):
+        await notes.rewrite(raise_level)
+    failures: list[tuple[str, str]] = []
+    result = await notes.rewrite(
+        lambda note: note,
+        on_error=lambda error, note: failures.append((type(error).__name__, note.note_id)),
+        on_decode_error=lambda error, item: None,
+    )
+    assert counts(result) == (4, 3, 0, 1)
+    assert failures == [("LookupError", "n2")]
+
+
+@pytest.mark.parametrize("error", [LookupError("audit"), dynamoxy.ConditionalCheckFailedError("the audit's own")])
+@pytest.mark.parametrize("unique", [False, True])
+async def test_an_item_whose_after_save_hook_raises_was_written(
+    docs: Repository[Doc], notes: Repository[Note], error: Exception, unique: bool
+) -> None:
+    await notes.create(Note(note_id="n0"))
+    await docs.create(Doc(doc_id="d0", slug="s0"))
+    repository: Repository[Any] = docs if unique else notes
+
+    def audit(item: Any, context: dynamoxy.HookContext) -> None:
+        raise error
+
+    def add_one(item: Any) -> Any:
+        item.level += 1
+        return item
+
+    repository.client.hook("after_save")(audit)
+    failures: list[Exception] = []
+    with testing.capture_events(repository.client, "item.rewrite_failed") as events:
+        result = await repository.rewrite(add_one, on_error=lambda error, item: failures.append(error))
+    assert counts(result) == (1, 1, 0, 0)
+    assert failures == [error]
+    assert [event.fields["written"] for event in events] == [True]
+    (item,) = (await stored(repository)).values() if not unique else [(await stored(docs))["d0"]]
+    assert item["level"] == 1, "saved once"
+    with pytest.raises(type(error)):
+        await repository.rewrite(add_one)
+
+
+async def test_an_item_deleted_at_the_last_attempt_is_skipped(docs: Repository[Doc], others: dynamoxy.Client) -> None:
+    await docs.create(Doc(doc_id="d1", slug="s1"))
+    theirs = others.model(Doc)
+    writes = 0
+
+    async def interfere(item: dict[str, Any]) -> None:
+        nonlocal writes
+        writes += 1
+        if writes < 8:
+            await theirs.update(Doc.doc_id.eq("d1"), Doc.level.increment(1))
+        else:
+            await theirs.delete(Doc.doc_id.eq("d1"))
+
+    before_each_write(docs.client, interfere, times=100)
+    assert counts(await docs.rewrite(lambda doc: doc)) == (1, 0, 1, 0)
+    assert writes == 8
+    assert await stored(docs) == {}
 
 
 async def test_items_that_do_not_decode_end_the_rewrite_or_are_reported(notes: Repository[Note]) -> None:
@@ -778,3 +973,58 @@ async def test_the_scan_stays_within_its_read_units_per_second(client: dynamoxy.
         assert consumed <= rate * (started - begin) + rate + 4 * page + 0.5
         consumed += units
     assert max(units for _, units in spent) <= page + 0.5
+
+
+@pytest.mark.parametrize("latency", [0, 0.02])
+async def test_no_second_takes_more_than_the_limit_and_a_page_when_pages_are_uneven(latency: float) -> None:
+    async with testing.memory_client(tables=(Entry,)) as client:
+        entries = client.model(Entry)
+        segments = 16
+        for log in range(60):
+            for seq in range(6):
+                filler = "x" * (8000 if log % 4 else 10)  # pages of about half a unit, and of 20
+                await entries.table.put({"log": f"l{log}", "seq": seq, "level": 0, "filler": filler})
+        if latency:
+            testing.inject_fault(client, operation="Scan", latency=latency, times=None)
+        spent: list[tuple[float, float]] = []
+
+        async def measure(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            response = await call_next(request)
+            spent.append((time.monotonic(), response.output["consumed_capacity"]["capacity_units"]))
+            return response
+
+        client.use(measure)
+        rate = 100.0
+        started = time.monotonic()
+        result = await entries.rewrite(lambda entry: None, segments=segments, page_size=20, max_read_units=rate)
+        elapsed = time.monotonic() - started
+        assert result.read == 360
+        largest, total = max(units for _, units in spent), sum(units for _, units in spent)
+        assert largest > 10 * min(units for _, units in spent)
+        assert total > 2 * rate
+        worst = max(sum(units for at, units in spent if begin <= at < begin + 0.99) for begin, _ in spent)
+        assert worst <= rate + largest
+        assert elapsed >= (total - rate - largest) / rate
+
+
+async def test_a_high_limit_lets_segments_read_at_once() -> None:
+    async with testing.memory_client(tables=(Entry,)) as client:
+        entries = client.model(Entry)
+        for log in range(40):
+            await entries.create(Entry(log=f"l{log}", seq=0))
+        testing.inject_fault(client, operation="Scan", latency=0.02, times=None)
+        active = most = 0
+
+        async def measure(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            nonlocal active, most
+            active += 1
+            most = max(most, active)
+            try:
+                return await call_next(request)
+            finally:
+                active -= 1
+
+        client.use(measure)
+        await entries.rewrite(lambda entry: None, segments=8, max_read_units=2000)
+        assert most == 8
+        assert (await entries.rewrite(lambda entry: None, segments=8, max_read_units=float("inf"))).read == 40

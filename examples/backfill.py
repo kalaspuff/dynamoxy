@@ -48,9 +48,10 @@ async def run_backfill(db: dynamoxy.Client, name: str) -> dynamoxy.RewriteResult
 
     def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Order | None:
         """An old item in the new shape: it is written only over the item it was converted from."""
-        if not isinstance(item["total"], str):
+        if not isinstance(item.get("total"), str):
             return None  # something else is wrong with it: it counts as failed
-        return orders.from_item({**item, "total": Decimal(item["total"]), "currency": "EUR"})
+        order = orders.from_item({**item, "total": Decimal(item["total"])})
+        return add_currency(order) or order  # an old item may have a currency already
 
     async def keep_cursor(progress: dynamoxy.RewriteResult) -> None:
         run.cursor = progress.cursor
@@ -75,12 +76,16 @@ async def main(client: dynamoxy.Client | None = None) -> tuple[int, int, bool]:
         for number in range(1, 6):
             await old.put({"order_id": f"text-{number}", "total": f"{number}.50"})
             await old.put({"order_id": f"number-{number}", "total": number})
+        await old.put({"order_id": "text-usd", "total": "9.00", "currency": "USD"})
 
         result = await run_backfill(db, "order-currency")
         assert result is not None
         print(f"read {result.read}, wrote {result.written}, skipped {result.skipped}, failed {result.failed}")
         total = sum([order.total async for order in Order.scan(db).filter(Order.currency == "EUR")])
         print(f"total: {total} EUR")
+        kept = await db.model(Order).get(Order.order_id.eq("text-usd"))
+        assert kept is not None
+        assert kept.currency == "USD"
         return result.read, result.written, await run_backfill(db, "order-currency") is None
 
 

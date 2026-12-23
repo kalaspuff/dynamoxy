@@ -1349,6 +1349,7 @@ class Member(dynamoxy.Model, table="guide-members"):
 members = dynamoxy.testing.memory_client(tables=(Member,)).model(Member)
 await members.table.put({"member_id": "m1", "level": 1})
 await members.table.put({"member_id": "m2", "level": "2"})
+await members.table.put({"member_id": "m3", "level": "3", "plan": "enterprise"})
 cursors: list[str | None] = []
 
 
@@ -1366,7 +1367,10 @@ def upgrade(member: Member) -> Member | None:
 
 def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Member | None:
     # An item that does not decode: return it converted, or None to leave it (it counts as failed).
-    return members.from_item({**item, "level": int(item["level"]), "plan": "free"})
+    if not isinstance(item.get("level"), str):
+        return None  # not the old shape: convert only what you recognise
+    member = members.from_item({**item, "level": int(item["level"])})  # nothing but what does not decode
+    return upgrade(member) or member
 
 
 result = await members.rewrite(
@@ -1378,9 +1382,14 @@ print(result.read, result.written, result.skipped, result.failed)
 - Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: write functions that can run twice on an item.
 - Other writers keep their changes, also on models without a `version()` (the item's attributes are
-  compared): a changed item is read and given again, a deleted one stays deleted. Not seen: an
-  undeclared attribute that a writer other than a dynamoxy model adds, and, on a versioned item,
-  any write that leaves the version.
+  compared): a changed item is read and given again, a deleted one stays deleted. Not seen without a
+  version: an attribute no field declares, added by a write that leaves the write id (another tool,
+  `client.table()`, a batch write of dynamoxy before 0.9, any writer of a model with
+  `write_ids=False`), and such writes' changes past the item's first 100 attributes. Not seen on a
+  versioned item: any write that leaves the version.
+- A model without `entity=` in a shared table also gets the items of entity types whose models the
+  process did not import: `on_decode_error` must check the item (`_type`, its key) before it
+  converts it, or it stores them as its own model. It cannot change values the key is made from.
 - The first item that does not decode, or whose write is refused, ends the rewrite, unless
   `on_decode_error`, or `on_error` (given the error and the instance), takes it; failures of the service always end it.
 

@@ -310,6 +310,7 @@ client = dynamoxy.testing.memory_client(tables=(Customer, Run))
 customers = client.model(Customer)
 await customers.table.put({"customer_id": "c1", "credit": 5})
 await customers.table.put({"customer_id": "c2", "credit": "7.50"})  # the old type
+await customers.table.put({"customer_id": "c3", "credit": "9", "plan": "enterprise"})
 -->
 
 ```python
@@ -321,9 +322,10 @@ def add_plan(customer: Customer) -> Customer | None:
 
 
 def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Customer | None:
-    if not isinstance(item["credit"], str):
+    if not isinstance(item.get("credit"), str):
         return None  # something else is wrong with it: it counts as failed
-    return customers.from_item({**item, "credit": Decimal(item["credit"]), "plan": "free"})
+    customer = customers.from_item({**item, "credit": Decimal(item["credit"])})
+    return add_plan(customer) or customer  # add_plan() is not called for it, and may have nothing to do
 
 
 async def keep_cursor(progress: dynamoxy.RewriteResult) -> None:
@@ -341,7 +343,8 @@ print(result.read, result.written, result.skipped, result.failed)
 ```
 
 <!-- example: setup
-assert (result.read, result.written, result.cursor) == (2, 2, None)
+assert (result.read, result.written, result.cursor) == (3, 3, None)
+assert {c.customer_id: c.plan async for c in customers.scan()} == {"c1": "free", "c2": "free", "c3": "enterprise"}
 -->
 
 **After a crash**, pass the last cursor that `on_progress` was given: `rewrite(..., after=cursor)`
@@ -362,20 +365,33 @@ stays deleted. What tells that an item is unchanged depends on the model:
 | The stored item | What is checked | What is not seen |
 | --- | --- | --- |
 | has a version (`version()`) | the version, as `save()` does | a write that does not change the version: one by a tool, or through `client.table(...)` |
-| has none | the write id, the attributes of the fields (missing ones too), and the other attributes it had | an attribute no field declares, added by something other than a dynamoxy model; changes by such writers past the first 100 attributes |
-| was converted by `on_decode_error` | both | the same as without a version |
+| has none | the write id, the attributes of the fields (missing ones too), and the other attributes it had | an attribute no field declares, added by a write that leaves the write id; changes by such writes past the first 100 attributes |
+| has none, and its model stores no write ids (`write_ids=False`) | the same, but no write id | an attribute no field declares, added by any writer, also by a newer version of the model with `update()`; changes past the first 100 attributes |
+| was converted by `on_decode_error` | what is checked without a version, and the version if it has one | the same as without a version |
+
+Every write of a dynamoxy model stores a new write id. Writes that leave it are those of other tools,
+of `client.table(...)` and PartiQL, of models with `write_ids=False`, and the batch writes
+(`batch_put()`, `batch_writer()`) of processes that still run dynamoxy before 0.9.
 
 **Items that fail.** Without a handler, the first item that does not decode, or that the function, a
 hook or the write refuses, ends the rewrite with its error. `on_decode_error` may return the item
 converted (`repository.from_item(converted)`), which replaces the stored one, or `None`, which
-leaves it and counts it as failed. `on_error` is given the error and the instance of the others
+leaves it and counts it as failed. It cannot change a value that the key is made from, as the
+function cannot: DynamoDB cannot change keys. `on_error` is given the error and the instance of the others
 (`ValidationError`, `UniqueConstraintError`, an item that kept changing, what the function raised),
-and the rewrite goes on. Throttling after the retries, network failures, missing permissions and
+and the rewrite goes on; an item whose `after_save` hook raised was written, and counts as such.
+Throttling after the retries, network failures, missing permissions and
 unknown outcomes always end it: continue from the cursor.
+
+Convert only the items you recognise. A model without `entity=` in a table that other models share is
+given every item that no model *known to the process* claims: also those of an entity type whose
+model it did not import. A handler that converts whatever it is given stores them as its own model.
+Check the item (`item.get("_type")`, the form of its key), or import every model of the table.
 
 **Cost.** Every item is read, and each one returned is written with `save()`: version, timestamps,
 unique guards and hooks as documented, and attributes no field declares are kept. `max_read_units`
-limits the scan, not the writes: each segment writes one item at a time, so `segments` bounds
+limits the scan (no second takes more, but for the rest of one page of at most 1 MB; a low limit
+lets fewer segments read at once), not the writes: each segment writes one item at a time, so `segments` bounds
 those. The scan is eventually consistent; `consistent=True` doubles its cost. Progress is also
 logged as `rewrite.progress` and `rewrite.finished`, and each failed item as `item.decode_failed` or
 `item.rewrite_failed`, without values or keys.
