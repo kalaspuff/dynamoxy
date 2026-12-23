@@ -6,6 +6,8 @@ is stored:
 * every fault alone, on one request of each kind;
 * seeded rounds of a concurrent model workload (``tests/hostile_workload.py``) in which a share of
   the requests meets a fault, on several clients and event loops;
+* histories of instances on the in-memory backend, whose calls are cut without a network: thousands
+  of them take seconds;
 * outages, and connections that die without a word;
 * with ``HYPOTHESIS_PROFILE=long``, such rounds with outages for ``DYNAMOXY_HOSTILE_SECONDS`` (20
   minutes by default), random seeds, and the process's memory, file descriptors, threads and
@@ -35,10 +37,11 @@ from typing import Any
 import pytest
 
 import dynamoxy
+from dynamoxy import testing
 from dynamoxy.expressions import F
 from tests.conftest import emulator_client, unique_name
 from tests.hostile import FORWARDED, SLOW, Fault, HostileProxy, Outage, Script
-from tests.hostile_workload import SECRET, Violations, drop, prepare, run_round, watch
+from tests.hostile_workload import SECRET, SHEETS, Violations, drop, prepare, run_histories, run_round, watch
 
 pytestmark = pytest.mark.e2e
 
@@ -226,6 +229,26 @@ def test_callers_are_told_what_is_stored(emulator_endpoint: str, prefix: str, se
         # The round met what it is for.
         assert min(result.tally.done, result.tally.refused, result.tally.unknown) > 0
         assert sum(count for fault, count in proxy.met.items() if fault is not Fault.NONE) > 50
+
+
+def test_histories_of_instances_lose_and_repeat_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    """Instances written in every way, while another writer changes their items, on calls that are cut (#434)."""
+
+    ended: collections.Counter[str] = collections.Counter()
+
+    async def run(seed: str, rate: float) -> list[str]:
+        async with testing.memory_client(tables=SHEETS, retry=dynamoxy.RetryPolicy.none()) as client:
+            result = await run_histories(client, seed=seed, steps=40, rate=rate)
+            tally = result.tally
+            ended.update(done=tally.done, refused=tally.refused, unknown=tally.unknown, cancelled=tally.cancelled)
+            return result.violations
+
+    for number in range(5000 if LONG else 60):
+        seed = str(random.randrange(10**9) if LONG else number)
+        violations = asyncio.run(run(seed, (0.1, 0.25, 0.45)[number % 3]))
+        assert not violations, f"run_histories(seed={seed!r}): {violations[:3]}"
+        capsys.readouterr()  # what dynamoxy logged
+    assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100
 
 
 # ---- outages --------------------------------------------------------------------------------

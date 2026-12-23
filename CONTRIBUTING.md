@@ -56,13 +56,15 @@ request, delays, trickles and loses answers, damages their bodies, answers with 
 goes away for seconds. Every fault is tried alone on every kind of call, and
 `tests/hostile_workload.py` runs many concurrent model operations through a seeded mix of them,
 remembers what each caller was told and compares it with what is stored. The regular suite runs
-three short seeds; the Fuzz workflow runs random ones with outages for 20 minutes a week and checks
+three short seeds, and histories of instance writes on the in-memory backend whose calls are cut
+without a network (tokens, transactions, conditions, hooks, partial instances, models without a
+version or write ids, another writer), sixty in a second; the Fuzz workflow runs random ones with outages for 20 minutes a week and checks
 that memory, file descriptors, threads and connections do not grow:
 
 ```sh
 DYNAMOXY_HOSTILE_SEEDS=979041080 uv run pytest tests/integration/test_hostile_network.py -k told_what_is_stored
 HYPOTHESIS_PROFILE=long DYNAMOXY_HOSTILE_SECONDS=300 uv run pytest \
-  tests/integration/test_hostile_network.py -k leave_nothing_behind -p no:logging --show-capture=no
+  tests/integration/test_hostile_network.py -k "leave_nothing_behind or histories" -p no:logging --show-capture=no
 ```
 
 A failure names its seed and the calls that led to it. The seed decides the operations and the

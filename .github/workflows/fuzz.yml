@@ -175,7 +175,7 @@ jobs:
           enable-cache: true
       - run: uv sync
       - name: Run the workload
-        run: uv run pytest tests/integration/test_hostile_network.py -k leave_nothing_behind -p no:logging --show-capture=no
+        run: uv run pytest tests/integration/test_hostile_network.py -k "leave_nothing_behind or histories" -p no:logging --show-capture=no
         env:
           HYPOTHESIS_PROFILE: long
           DYNAMOXY_HOSTILE_SECONDS: ${{ github.event_name == 'pull_request' && '120' || inputs.hostile_seconds || '1200' }}

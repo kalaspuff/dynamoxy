@@ -621,6 +621,20 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   message says that the update was applied; the same call with the same token returns the item. So
   does a repeat that is not the same request (a later timestamp) when the item that tells whether the
   first was applied cannot be read, where it raised `IdempotentParameterMismatchError`.
+- An instance could take back a change that it never read, or apply its own twice (#434):
+  - `update(instance, ..., token=...)` of a model without a version returned the old values when the read
+    of the item after it failed, and the next `save()` stored them. It raises `WriteOutcomeUnknownError`
+    as an update by key does, and the next `save()` or `put()` reads the item first. An update settled by its
+    token takes the item as stored, not what an older copy of the instance would have become.
+  - A cut `update()` made again with `token=` or in a transaction, or cut in its read back or its
+    `after_update` hook, was applied twice.
+  - After a settling write was refused or cut, a partial instance passed for a whole one, whose `save()`
+    stored defaults, and other cut writes of the instance were forgotten; a `patch()` that failed dropped
+    the instance's unsaved fields.
+  - A `save(condition=...)` or `put(condition=...)` made again after it was applied raised
+    `ConditionalCheckFailedError`.
+  - An update by key with a token, settled after a `dynamoxy.deadline()` cut it, raised
+    `WriteOutcomeUnknownError`, since its read back had no time left.
 
 ### Performance
 
