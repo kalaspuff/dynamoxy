@@ -38,7 +38,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   item whose value was left out writes both (#441).
 - **An instance no longer forgets a cut `update()` without an error.** It kept its last four writes of unknown outcome. After a
   fifth in a row, an `update()` made again could count twice in a model without a `version()`, or a `save()` take
-  back what the cut update did. It now keeps 20, and **once those are full and the oldest is an update, the next write raises
+  back what the cut update did. It now keeps 20, and **once those are full and the oldest is an update, the next write (but a
+  `delete()` or a batch put) raises
   `ConditionalCheckFailedError`** (`VersionConflictError` with a version) before it is sent: `refresh()` the instance (#441).
 
 ### Documentation

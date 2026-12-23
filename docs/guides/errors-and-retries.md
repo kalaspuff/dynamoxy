@@ -365,8 +365,10 @@ cancelled call leaves depends on when it was cut:
   delete returns as deleted. Until that write answers, the instance stays as it was before the
   call: if it is cut again, the instance keeps its old version, and its next write settles
   again. An instance keeps its last 20 pending writes. When that many were cut in a row, and the oldest is an
-  `update()` or a `patch()`, the next write is refused before it is sent, with `ConditionalCheckFailedError`
-  (`VersionConflictError` for a model with a `version()`): forgetting that update could count it twice.
+  `update()` or a `patch()`, the next `create()`, `put()`, `save()`, `update()` or `patch()` is refused before it is
+  sent, with `ConditionalCheckFailedError` (`VersionConflictError` for a model with a `version()`): forgetting that
+  update could count it twice. A `delete()`, a batch put (which replaces the item whatever the pending writes did) and
+  another attempt of a pending write with its `token=` are sent.
   `refresh()` the instance, which shows what the cut writes did. An older `create()`, `put()` or `save()` is forgotten:
   in a model with a `version()`, the next `save()` can then raise `VersionConflictError` for a write of the
   instance's own, and a `refresh()` helps there too. All this holds for an

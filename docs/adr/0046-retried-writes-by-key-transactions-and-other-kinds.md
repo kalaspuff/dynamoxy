@@ -187,7 +187,8 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   full, with an update as its oldest entry, refuses the next `create()`, `put()`, `save()`, `update()` or `patch()`
   before it is sent, until a consistent `refresh()`: a `ConditionalCheckFailedError`, with a version a `VersionConflictError`.
   Not another attempt of a pending write with its token, which is that write, nor a `delete()`: these do not
-  push the update out when they are cut. The latest delete is kept beyond the 20, so that the same delete made again is settled.
+  push the update out when they are cut. Nor a batch put, which replaces the item by intent, whatever the pending writes did,
+  and leaves them pending. The latest delete is kept beyond the 20, so that the same delete made again is settled.
   A consistent `refresh()` that finds no item drops the updates of a full list, as none of them left one. A forgotten put or save stored what the instance held, and does no harm without
   a version. *Alternatives*: refusing after four, which fails a loop that tries again through a short outage; and an unlimited list,
   which holds two copies of the item for each attempt for as long as an outage lasts.

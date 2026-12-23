@@ -1604,8 +1604,9 @@ that assigns the field again (`user.email = user.email`): reads do not run `fiel
   condition too) returns without applying it twice, another write is made on the item it left. A write by key, or of an
   instance read again (a retried request), has nothing pending: see section 12, Web applications.
   An error of an `after_*` or `after_load` hook is no cut: the write was made, and the same `update()` again is another one.
-  An instance keeps its last 20 cut writes; when the oldest of them is an `update()`, the next write raises
-  `ConditionalCheckFailedError` (`VersionConflictError` with a version) before it is sent: `refresh()` the instance.
+  An instance keeps its last 20 cut writes; when the oldest of them is an `update()`, the next `create()`, `put()`,
+  `save()`, `update()` or `patch()` raises `ConditionalCheckFailedError` (`VersionConflictError` with a version) before
+  it is sent: `refresh()` the instance. A `delete()` and batch puts are sent.
 - Give models with several writers a `version()`. Without one, a cut `save()` that reaches DynamoDB late replaces the
   writes made since, and a cut `update()` can count beside the same one made again with a `token=`, without an error.
   `put()` never checks the version. `delete(token=)` made again deletes what is stored now if the first
