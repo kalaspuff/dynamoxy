@@ -407,7 +407,11 @@ class Transaction:
                     raise
                 # A repeat with this token that is not the same request (timestamps, a version
                 # loaded since): the earlier one was applied when an item holds its id (ADR 0046).
-                settled = await self._settled_items(error, plans)
+                try:
+                    settled = await self._settled_items(error, plans)
+                except WriteOutcomeUnknownError:
+                    self._keep_pending(plans)
+                    raise
             except WriteOutcomeUnknownError as error:
                 try:
                     await self._settle(error, plans)
@@ -495,6 +499,9 @@ class Transaction:
         is raised: the transaction may not have been applied, may still be in flight, or another
         writer may have written its items since (a transaction of deletes and checks only, or of
         models with ``write_ids=False``, stores no id and stays unknown).
+
+        Raises:
+            WriteOutcomeUnknownError: The items could not be read: nothing tells.
         """
         for plan in plans:
             if plan.write_id is None or not plan.plan.operations:
@@ -503,8 +510,10 @@ class Transaction:
             try:
                 with renewed_deadline():  # the commit may have been cut at a dynamoxy.deadline()
                     item = await repository._get_raw(plan.key, consistent=True)
-            except DynamoxyError:
-                raise error from None  # the transaction's outcome is what matters; the read changes nothing
+            except DynamoxyError as failed:
+                if isinstance(error, WriteOutcomeUnknownError):
+                    raise error from None  # the transaction's outcome is what matters; the read changes nothing
+                raise self._used_token(failed, plan) from failed
             if item is not None and item.get(WRITE_ID_ATTRIBUTE) == plan.write_id:
                 self._emit_settled(plan)
                 return
@@ -538,6 +547,8 @@ class Transaction:
         if read:
             try:
                 await self._settle(error, plans)
+            except WriteOutcomeUnknownError:
+                raise
             except DynamoxyError:
                 # A transaction of deletes stores no write id: planned again once its items are
                 # gone (no guard items to delete), it is another request, applied when they are.
@@ -558,17 +569,24 @@ class Transaction:
             items[position] = item if item is not None and item.get(WRITE_ID_ATTRIBUTE) == plan.write_id else None
         return items
 
-    @staticmethod
-    async def _all_gone(plans: list[_WritePlan]) -> bool:
+    async def _all_gone(self, plans: list[_WritePlan]) -> bool:
         """Whether a consistent read finds none of the items ``plans`` delete."""
         for plan in plans:
             try:
                 with renewed_deadline():
                     if await plan.repository._get_raw(plan.key, consistent=True) is not None:
                         return False
-            except DynamoxyError:
-                return False
+            except DynamoxyError as failed:
+                raise self._used_token(failed, plan) from failed
         return True
+
+    def _used_token(self, failed: DynamoxyError, plan: _WritePlan) -> Exception:
+        """The error of a ``token`` that DynamoDB knows from another request, when its items cannot be read."""
+        return self.client._outcome_unknown(
+            "a transaction with this token was made before, and reading its items to tell whether it was this one "
+            f"failed: {failed}; make the same call again, or read the items",
+            table=plan.repository.table_name,
+        )
 
     def _emit_settled(self, plan: _WritePlan | None) -> None:
         self.client.events.emit(

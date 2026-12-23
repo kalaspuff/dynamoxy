@@ -423,7 +423,10 @@ assert (await withdraw(request_id, "a1", amount)).balance == 90  # the retry
 
 A write with a token runs as a transaction of that one operation with the token as its
 `ClientRequestToken`: it costs twice the write units, an update by key reads the item back, and
-a delete returns `None` (a transaction returns no item). Within 10 minutes DynamoDB applies a
+a delete returns `None` (a transaction returns no item). When that read fails, the update raises
+`WriteOutcomeUnknownError`, whose message says that it was applied: the same call returns the item
+(not of a model with `write_ids=False` and a timestamp or version: read it). Within 10 minutes
+DynamoDB applies a
 token once, whatever other writers do meanwhile; a retry while the first attempt is still running
 waits for it. When the retry is not the same request (an `updated_at()` timestamp, a version
 loaded since), dynamoxy settles it by the write id the token derives
@@ -431,7 +434,7 @@ loaded since), dynamoxy settles it by the write id the token derives
 it shows the first attempt applied, and the call returns the item as stored. If another writer
 wrote the item in between, nothing can show it, and the retry raises
 `IdempotentParameterMismatchError`: since the token names this write only, it was made; read
-the item.
+the item. When the item cannot be read, the retry raises `WriteOutcomeUnknownError`: make it again.
 After 10 minutes DynamoDB forgets the token, and the write id settles the retry only while
 nothing else wrote the item: don't retry with a token that old.
 

@@ -2651,6 +2651,8 @@ class Repository[M]:
             ValueError: ``upsert=True`` with an instance that holds only the fields a projection read
                 (``project(..., as_model=True)``), whose creation would store made-up values.
             ValueError: ``token`` is empty or longer than 36 characters.
+            WriteOutcomeUnknownError: The update may have been applied, and no answer said whether;
+                or, by key with ``token``, it was, and reading the item back failed.
             IdempotentParameterMismatchError: ``token`` was used for another write within 10
                 minutes, and no item holds the id it derives (see ADR 0046).
         """
@@ -2997,7 +2999,15 @@ class Repository[M]:
         if isinstance(target, model):
             return target
         key = self._write_key(target)
-        item = await self._get_raw(key, consistent=True)
+        try:
+            item = await self._get_raw(key, consistent=True)
+        except DynamoxyError as error:
+            # The read's own error would say that nothing was applied, and may be retryable.
+            again = "the same update with the same token returns the item" if self.schema.write_ids else "read the item"
+            raise self.client._outcome_unknown(
+                f"the update of {model.__name__} was applied, but reading the item back failed: {error}; {again}",
+                table=self.table_name,
+            ) from error
         if item is None:  # deleted by another writer since
             raise ItemNotFoundError(f"{model.__name__} does not exist (see .key)", model=model, key=key)
         return self._load_written(item, "update")
