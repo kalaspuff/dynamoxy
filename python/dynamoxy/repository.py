@@ -1386,7 +1386,10 @@ class Repository[M]:
         schema.check_prefix(item)
         schema.check_claims(item)
         if mode != "create":
+            state = schema.state(instance)
             stored = self._stored(instance)
+            if edited is not None and state is not None and not self.shares_table(state.repository):
+                stored = edited.item  # it was written to another table since, whose item it holds
             if stored is not None:
                 kept = self._check_unchanged(stored, item)  # what changes no value stays as stored
                 item.update(kept)
@@ -1478,9 +1481,9 @@ class Repository[M]:
         undeclared = {name: value for name, value in stored.items() if name not in declared}
         return {**undeclared, **item} if undeclared else item
 
-    def shares_table(self, other: Repository[Any]) -> bool:
+    def shares_table(self, other: Repository[Any] | None) -> bool:
         """Whether ``other`` reads and writes the same table by the same client."""
-        return self.client is other.client and self.table_name == other.table_name
+        return other is not None and self.client is other.client and self.table_name == other.table_name
 
     def _apply(self, instance: M, changes: Mapping[str, Any], item: dict[str, Any] | None) -> None:
         adapter = self.schema.adapter
@@ -1638,7 +1641,7 @@ class Repository[M]:
         hooks = self.client.hooks
         fresh = prepared is not None
         state = schema.state(instance)
-        edited = condition if isinstance(condition, Unchanged) and condition.saves(self, state, mode) else None
+        edited, added = Unchanged.of(condition, self, state, mode)
         # The instance's values when a put of a transaction was called (copies), for settling it
         # later (ADR 0046); a put alone takes them only if it is kept pending (_WritePlan.keep_snapshot).
         snapshot = None if standalone else {name: _copied(schema.adapter.get(instance, name)) for name in schema.fields}
@@ -1649,7 +1652,7 @@ class Repository[M]:
                 await hooks.run("before_save", instance, self._context(mode))
             prepared = self._prepare(instance, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
         if edited is not None:
-            write = self._plan_changes(instance, mode, edited, prepared, standalone=standalone)
+            write = self._plan_changes(instance, mode, edited, added, prepared, standalone=standalone)
             write.owner, write.call = instance, ((), condition, False)
             write.snapshot, write.called = snapshot, called
             return write
@@ -1794,7 +1797,7 @@ class Repository[M]:
         """
         state = self.schema.state(instance)
         pending = list(state.pending or ()) if state is not None else []
-        edit = isinstance(condition, Unchanged) and condition.saves(self, state, mode)
+        edit = Unchanged.of(condition, self, state, mode)[0] is not None
         write = await self._plan_put(instance, mode, condition, standalone=True, hooked=settling)
         if edit:
             assert state is not None
@@ -1846,6 +1849,7 @@ class Repository[M]:
         instance: M,
         mode: WriteMode,
         edited: Unchanged,
+        added: tuple[Condition, ...],
         prepared: tuple[dict[str, Any], dict[str, Any], str | None],
         *,
         standalone: bool,
@@ -1854,13 +1858,14 @@ class Repository[M]:
 
         ``prepared`` as for any other ``save()``, but only the attributes that differ from the item that was
         ``edited`` are written, on condition that the stored item is still that one. Without any, there is nothing
-        to send (no operations); with a condition of the caller's, a request that only checks it. In a
-        transaction, which an overridden ``save()`` may make, the item is always written.
+        to send (no operations); with a condition of the caller's, or ``added`` to it, a request that only checks it.
+        In a transaction, which an overridden ``save()`` may make, the item is always written.
         """
         schema = self.schema
         hooks = self.client.hooks
         item, changes, expected = prepared
-        base, condition = edited.item, edited.edit.condition
+        base = edited.item
+        conditions = [*added] if edited.edit.condition is None else [edited.edit.condition, *added]
         for name, value in edited.loaded.items():
             if stored_identity(item.get(name)) == stored_identity(value):  # nobody changed it: it stays as stored
                 item.pop(name, None)
@@ -1875,10 +1880,8 @@ class Repository[M]:
             changed = []
         key = schema.key_values(item)
         plan = _Plan()
-        if writes or condition is not None or not standalone:
-            parts = [unchanged(schema, base, changed)]
-            if condition is not None:
-                parts.append(condition)
+        if writes or conditions or not standalone:
+            parts = [unchanged(schema, base, changed), *conditions]
             operation = render(self.table_name, key, item, changed, and_(*parts), standalone=standalone)
             plan.add(operation, ("item", mode))
         if writes and schema.unique_fields:

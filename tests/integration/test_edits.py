@@ -855,6 +855,33 @@ async def test_a_patch_stores_what_it_names_and_not_what_a_read_makes(client: dy
     assert (await stored())["by_ssn"] == "SSN#987"
 
 
+class Guarding(Repository[Any]):
+    """Its ``save()`` adds a condition of its own to the one it is given."""
+
+    async def save(self, item: Any, *, condition: Any = None) -> Any:
+        unlocked = F("locked").not_exists()
+        return await super().save(item, condition=unlocked if condition is None else unlocked & condition)
+
+
+async def test_a_condition_added_by_an_override_changes_nothing_else(client: dynamoxy.Client) -> None:
+    await client.create_tables(Person)
+    people = Guarding(client, Person)
+    key, item = {"person_id": "1"}, {"person_id": "1", "title": "a", "ssn": "123456789"}
+    await people.table.put(item)
+    await people.patch(Person.person_id.eq("1"), {"title": "b"}, fields=ALL_FIELDS)
+    assert (await people.table.get(key, consistent=True) or {})["ssn"] == "123456789"
+
+    await make(client, Ticket, title="a")
+    tickets = Guarding(client, Ticket)
+    before = await raw(tickets)
+    assert (await tickets.rewrite(lambda ticket: ticket, keep_updated_at=True)).written == 0
+    assert await raw(tickets) == before
+    await tickets.table.update(KEY, F("locked").set(True))
+    for title in ("a", "b"):  # checked also when nothing changes
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+            await tickets.patch(Ticket.ticket_id.eq("1"), {"title": title}, fields=ALL_FIELDS)
+
+
 class Sealed(Model, table="edit-sealed"):
     """Encrypts before a save, and decrypts after a read."""
 
@@ -890,6 +917,53 @@ async def test_a_pair_of_hooks_keeps_a_field_encrypted(client: dynamoxy.Client, 
     assert (await items.rewrite(rename)).written == 1
     found = await items.table.get({"sealed_id": "1"}, consistent=True) or {}
     assert (found["title"], found["secret"]) == ("c", "sealed:cba")
+
+
+@pytest.mark.parametrize("override", [False, True])
+async def test_a_mirror_that_is_updated_gives_the_item_nothing(
+    client_factory: Callable[..., dynamoxy.Client], override: bool
+) -> None:
+    client = client_factory()
+    other = client_factory(table_prefix=f"{client.table_prefix}mirror-")
+    tickets, mirror = await make(client, Versioned, title="a"), await make(other, Versioned, title="a")
+    await tickets.table.update(KEY, F("legacy").set("mine"))
+    await mirror.table.update(KEY, F("theirs").set(1))
+    before = await raw(tickets) or {}
+
+    async def reflect(ticket: Any) -> None:
+        await mirror.update(Ticket.ticket_id.eq("1"), F("note").set("n"))  # the mirror has a version of its own
+        ticket.version = (await raw(mirror) or {})["version"]
+        await mirror.update(ticket, F("note").set("m"))
+
+    class Reflecting(Repository[Any]):
+        async def save(self, item: Any, *, condition: Any = None) -> Any:
+            await reflect(item)
+            item.title = "b"
+            return await super().save(item, condition=condition)
+
+    async def move(ticket: Any) -> Any:
+        if not override:
+            await reflect(ticket)
+            ticket.title = "b"
+        return ticket
+
+    source = Reflecting(client, Versioned) if override else tickets
+    assert (await source.rewrite(move, keep_updated_at=True)).written == 1
+    after = await raw(tickets) or {}
+    assert (after["title"], after["legacy"], after["updated_at"]) == ("b", "mine", before["updated_at"])
+    assert "theirs" not in after
+
+
+async def test_a_function_that_mirrors_the_item_keeps_its_time(
+    client_factory: Callable[..., dynamoxy.Client],
+) -> None:
+    client = client_factory()
+    other = client_factory(table_prefix=f"{client.table_prefix}mirror-")
+    await other.create_tables(Ticket)
+    tickets, mirror = await make(client, Ticket, title="a"), other.model(Ticket)
+    before = await raw(tickets)
+    assert (await tickets.rewrite(mirror.put, keep_updated_at=True)).written == 0
+    assert await raw(tickets) == before
 
 
 async def test_a_function_that_mirrors_the_item_itself_changes_it_too(

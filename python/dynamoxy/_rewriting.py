@@ -385,7 +385,7 @@ class Rewrite[M]:
             return None
         self._check_returned(changed, key, "the transform")
         state = schema.state(changed)  # another table's item is not what this one holds
-        ours = state is not None and state.repository is not None and repository.shares_table(state.repository)
+        ours = state is not None and repository.shares_table(state.repository)
         current = repository._stored(changed) if ours else None
         version = schema.version_field
         tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)

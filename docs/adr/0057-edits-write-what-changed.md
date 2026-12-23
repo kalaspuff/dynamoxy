@@ -39,7 +39,7 @@ whose function assigns the values.
   instance of the edit on it renders an `UpdateItem` of the attributes that differ.
   A separate "partial save" on the public API was left out: an application that wants one has `changes()`.
 * **An override that passes `condition=` on is never protected less than by a plain condition**, whatever it writes with it: an
-  `update()` with `changes()`, a transaction with a journal entry, a put of a copy, the condition combined with another. These are
+  `update()` with `changes()`, a transaction with a journal entry, a put of a copy. (With a condition added, `condition & other`, a save stays what it is.) These are
   ordinary writes on that condition. Writes of a copy, by another client, to another table or under another key (a
   mirror, a history item) have nothing to do with the edit. Nor does the edit follow what an override writes besides: an
   `update()` of the item before `super().save(condition=condition)` makes that fail. An earlier version kept the item in a hidden state of

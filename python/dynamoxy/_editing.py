@@ -28,7 +28,7 @@ from dynamoxy.errors import (
     UniqueConstraintError,
     cancellation_reasons,
 )
-from dynamoxy.expressions import Condition, ExpressionBuilder, F, and_
+from dynamoxy.expressions import And, Condition, ExpressionBuilder, F, and_
 from dynamoxy.schema import WRITE_ID_ATTRIBUTE
 
 if TYPE_CHECKING:
@@ -56,7 +56,7 @@ _MAX_DELAY = 0.2
 class Unchanged(Condition):
     """That an item is still the one an :class:`Edit` read, and the caller's own condition.
 
-    A ``save()`` by the edit's repository of the very instance the edit made (:meth:`saves`) writes what changed.
+    A ``save()`` by the edit's repository of the very instance the edit made (:meth:`of`) writes what changed.
     For any other write, of a copy or in another table, it is a condition like others.
     """
 
@@ -74,11 +74,21 @@ class Unchanged(Condition):
         self.planned: bool = False
         self.written: bool = False
 
-    def saves(self, repository: Repository[Any], state: ModelState | None, mode: str) -> bool:
-        """Whether a write (``mode``) of the instance with ``state`` by ``repository`` is the save of the edit."""
-        if mode == "create" or self.written or state is None or state is not self.state:
-            return False
-        return self.edit.repository.shares_table(repository)
+    @staticmethod
+    def of(
+        condition: Condition | None, repository: Repository[Any], state: ModelState | None, mode: str
+    ) -> tuple[Unchanged | None, tuple[Condition, ...]]:
+        """The edit that a write (``mode``) of the instance with ``state`` by ``repository`` is the save of, if any.
+
+        And the conditions that an overridden ``save()`` added to the one it was given (``condition & other``).
+        """
+        parts = condition.parts if isinstance(condition, And) else (condition,)
+        same = next((part for part in parts if isinstance(part, Unchanged)), None)
+        if same is None or mode == "create" or same.written or state is None or state is not same.state:
+            return None, ()
+        if not repository.shares_table(same.edit.repository):
+            return None, ()
+        return same, tuple(part for part in parts if part is not None and part is not same)
 
     def compile(self, builder: ExpressionBuilder) -> str:
         same = unchanged(self.edit.repository.schema, self.item)
@@ -139,6 +149,11 @@ class Edit[M]:
             before = repository._stored(instance)
             updated_at = schema.updated_at_field if self.keep_updated_at else None
             kept = None if updated_at is None else schema.adapter.get(instance, updated_at.name)
+            if updated_at is not None and self.state is not None and not repository.shares_table(self.state.repository):
+                with contextlib.suppress(Exception):  # the function wrote it to another table, which set a time
+                    kept = schema.decode_values({updated_at.attribute: self.item[updated_at.attribute]})[
+                        updated_at.name
+                    ]
             same = Unchanged(self, loaded, kept)
             try:
                 await repository.save(instance, condition=same)
@@ -178,7 +193,7 @@ class Edit[M]:
         """What the instance, whose stored item was ``before`` the save, tells of the writes that were made."""
         state = self.state
         assert state is not None
-        mine = state.repository is not None and self.repository.shares_table(state.repository)
+        mine = self.repository.shares_table(state.repository)
         self.left = state.stored if mine and state.stored is not before and not state.behind else None
         self.written = same.written or self.left is not None or (mine and state.behind)
 
