@@ -68,6 +68,12 @@ class Unversioned(Logged, table="unversioned"):
     pass
 
 
+class Owned(Logged, table="owned"):
+    """A unique handle and no version: only write ids and the conditions on what was read keep its writes apart."""
+
+    handle: Attr[str] = field(unique=True)
+
+
 class Named(Logged, table="named"):
     """Versioned, with a unique handle; its table has a stream."""
 
@@ -121,11 +127,11 @@ class Sample(Model, table="steady"):
     text: Attr[str]
 
 
-ON_DEMAND: tuple[type[Any], ...] = (Versioned, Unversioned, Named, Customer, Order, Big, Sample)
-JOURNALED = ("versioned", "unversioned", "named", "slow", "shop", "large")
-UNIQUE = {"named": "handle", "slow": "handle"}
+ON_DEMAND: tuple[type[Any], ...] = (Versioned, Unversioned, Owned, Named, Customer, Order, Big, Sample)
+JOURNALED = ("versioned", "unversioned", "owned", "named", "slow", "shop", "large")
+UNIQUE = {"owned": "handle", "named": "handle", "slow": "handle"}
 #: The size in KB that no item of a table reaches, for what a write can cost.
-LARGEST = {"large": 400, "versioned": 12, "unversioned": 12, "named": 3, "slow": 4, "shop": 4, "steady": 1}
+LARGEST = {"large": 400, "versioned": 12, "unversioned": 12, "owned": 6, "named": 3, "slow": 4, "shop": 4, "steady": 1}
 #: The size in KB that no page of a table reaches, where that is less than 1 MB.
 PAGES = {"shop": 512, "steady": 64}
 INDEXED = frozenset({"shop"})
@@ -374,7 +380,7 @@ class Writer:
             steps = [(self.slow, 1)]
         else:
             steps = [(self.versioned, 7), (self.by_key, 5), (self.transfer, 5), (self.order, 6), (self.named, 5)]
-            steps += [(self.listing, 2), (self.many_named, 1)]
+            steps += [(self.owned, 5), (self.renamed, 3), (self.listing, 2), (self.many_named, 1)]
         kinds, weights = zip(*steps, strict=True)
         while time.monotonic() < until and not self.crew.stopped:
             await self.crew.turn()
@@ -430,7 +436,7 @@ class Writer:
             self.problem(f"a read returned an item whose n is {item.n} with {len(item.log)} writes: {item.log[-5:]}")
 
     async def instance(self, items: Any, item: Any, key: str) -> Told:
-        """One write of a versioned instance, of any kind, made again (or not) when its outcome is unknown."""
+        """One write of an instance, of any kind, made again (or not) when its outcome is unknown."""
         model = type(item)
         op = self.op()
         kind = self.random.choice(["save()", "save()", "update()", "update()", "patch()", "transaction save()"])
@@ -458,9 +464,73 @@ class Writer:
             kind,
             {key: {"note": op}},
             make,
-            base=lambda: item.version,
-            version=lambda _: item.version,
+            base=lambda: getattr(item, "version", None),
+            version=lambda _: getattr(item, "version", None),
             repeat=repeat,
+        )
+
+    async def owned(self) -> None:
+        """An instance without a version that nobody else writes, held over all its writes, whatever became of them.
+
+        A write whose outcome is unknown is looked for by another read: once it was seen, no later write of the
+        instance, which did not read it, may take it back.
+        """
+        items = self.client.model(Owned)
+        op = self.op()
+        item = Owned(pk=op, n=1, log=[op], note=op, handle=f"own-{op}")
+        key = f"owned/{op}"
+        first = {"note": op, "handle": item.handle}
+        told = await self.write(op, "create", {key: first}, lambda: items.create(item), repeat=0.9)
+        for _ in range(self.random.randrange(3, 7)):
+            if told.outcome == "unknown":
+                await self.look(item.pk)
+            elif told.outcome == "refused":
+                refreshed = await self.read("refresh()", lambda: items.refresh(item))
+                if refreshed is None:
+                    return
+            if self.random.random() < 0.7:
+                told = await self.instance(items, item, key)
+            else:
+                told = await self.rename(items, item, key)
+
+    async def look(self, pk: str) -> None:
+        """Reads the item beside its instance, and says which writes it holds."""
+        found = await self.read("get()", lambda: self.client.model(Owned).get(Owned.pk.eq(pk), consistent=True))
+        if found is not None:
+            self.whole(found)
+            for op in found.log:
+                self.ledger.seen(op)
+
+    async def rename(self, items: Any, item: Any, key: str) -> Told:
+        """Another handle for an instance, by ``update()``."""
+        op = self.op()
+        values = {"note": op, "handle": f"own-{op}"}
+        actions = (Owned.n.add(1), Owned.log.append([op]), Owned.note.set(op), Owned.handle.set(values["handle"]))
+        return await self.write(
+            op, "update() of a handle", {key: values}, lambda: items.update(item, *actions), repeat=0.7
+        )
+
+    async def renamed(self) -> None:
+        """Another handle for an item that everybody renames: one that is free, or one that others want too."""
+        key = self.shared("o", 4)
+        items = self.client.model(Owned)
+        op = self.op()
+        if key not in self.known:
+            item = Owned(pk=key, n=1, log=[op], note=op, handle=f"own-{op}")
+            first = {"note": op, "handle": item.handle}
+            told = await self.write(op, "create", {f"owned/{key}": first}, lambda: items.create(item), repeat=0.8)
+            if told.outcome == "done" or isinstance(told.error, dynamoxy.ItemAlreadyExistsError):
+                self.known.add(key)
+            return
+        handle = f"own-{op}" if self.random.random() < 0.6 else f"r{self.random.randrange(8)}"
+        token = str(uuid.UUID(int=self.random.getrandbits(128))) if self.random.random() < 0.5 else None
+        actions = (Owned.n.add(1), Owned.log.append([op]), Owned.note.set(op), Owned.handle.set(handle))
+        await self.write(
+            op,
+            "update(token=) of a handle" if token else "update() of a handle",
+            {f"owned/{key}": {"note": op, "handle": handle}},
+            lambda: items.update(Owned.pk.eq(key), *actions, token=token),
+            repeat=0.9 if token else 0.0,
         )
 
     async def by_key(self) -> None:

@@ -327,7 +327,7 @@ class Session:
             tables[name] = await self.client.table(name).scan(consistent=True).all()
         for problem in probe_ledger.verify(writes, tables, probe_workload.UNIQUE):
             self.report.finding(problem)
-        for model in (probe_workload.Named, probe_workload.Slow):
+        for model in (probe_workload.Owned, probe_workload.Named, probe_workload.Slow):
             report = await self.client.model(model).verify_unique()
             if not report.ok:
                 self.report.finding(f"verify_unique() of {model.__name__}: {report}")

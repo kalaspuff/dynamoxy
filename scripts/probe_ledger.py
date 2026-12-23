@@ -5,7 +5,7 @@ request or one transaction, so that a stored item says which writes it holds and
 :class:`Ledger` appends a line before a write is sent and another when its caller was told how it ended;
 a process that is killed in between leaves the first line only. :func:`verify` then says what does not fit:
 
-* a write that was acknowledged and is not stored, or that was refused and is;
+* a write that was acknowledged, or read once, and is not stored, or that was refused and is;
 * one that is stored twice, or in some of the items of its transaction only;
 * an item whose values are not those of the last writes in its log;
 * a version that is not the one its last write reported, or a write made on another version than the one
@@ -49,6 +49,10 @@ class Ledger:
         """How the caller was told that the write ended; ``version`` is what the item has after it."""
         self._write(["end", op, outcome, error, version])
 
+    def seen(self, op: str) -> None:
+        """``op`` was read from its item: from then on it is stored, whatever its caller was told."""
+        self._write(["seen", op])
+
     def note(self, kind: str, values: Any) -> None:
         self._write(["note", kind, values])
 
@@ -68,6 +72,7 @@ class Write:
     unknown: int = 0
     open: int = 0  # sent, and nobody was told how it ended
     version: str | None = None
+    seen: bool = False
 
     @property
     def outcome(self) -> Outcome:
@@ -98,6 +103,8 @@ def read(lines: Iterable[str]) -> tuple[dict[str, Write], dict[str, list[Any]]]:
             write.refused += outcome == "refused"
             write.unknown += outcome == "unknown"
             write.version = version or write.version
+        elif entry[0] == "seen":
+            writes[entry[1]].seen = True
         else:
             notes[entry[1]].append(entry[2])
     return writes, notes
@@ -137,8 +144,9 @@ def verify(
                         problems.append(f"{key}: its delete {op} was acknowledged, and it is stored ({log})")
                 if write.outcome == "refused" and key not in stored and _alone(key, ops, writes, op):
                     problems.append(f"{key}: its only delete {op} was refused, and it is gone")
-            elif write.done and op not in log and key not in deleted:
-                problems.append(f"{key}: LOST: {write.kind} {op} was acknowledged, and is not stored")
+            elif (write.done or write.seen) and op not in log and key not in deleted:
+                known = "acknowledged" if write.done else "read"
+                problems.append(f"{key}: LOST: {write.kind} {op} was {known}, and is not stored")
     for op, write in writes.items():
         keys = [key for key in write.items if key not in deleted]
         held = {op in stored.get(key, {}).get("log", ()) for key in keys}
