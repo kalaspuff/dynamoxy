@@ -394,3 +394,40 @@ def test_the_sdks_retry_settings_are_ignored(
         asyncio.run(main())
     finally:
         server.close()
+
+
+def test_calls_for_credentials_are_retried_by_the_sdk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # A role's credentials come from STS: one throttled or failed answer of it is no reason to give up.
+    requests = 0
+
+    async def unavailable(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal requests
+        await reader.readuntil(b"\r\n\r\n")
+        requests += 1
+        writer.write(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    (tmp_path / "token").write_text("token")
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in {
+        "AWS_CONFIG_FILE": str(tmp_path / "none"),
+        "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "none"),
+        "AWS_WEB_IDENTITY_TOKEN_FILE": str(tmp_path / "token"),
+        "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/app",
+        "AWS_ROLE_SESSION_NAME": "test",
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "AWS_MAX_ATTEMPTS": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    async def main() -> None:
+        server = await asyncio.start_server(unavailable, "127.0.0.1", 0)
+        monkeypatch.setenv("AWS_ENDPOINT_URL_STS", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        async with server, dynamoxy.Client(region="us-east-1", timeout=60) as client:
+            with pytest.raises(dynamoxy.CredentialsError):
+                await client.table("items").get({"pk": "a"})
+
+    asyncio.run(main())
+    assert requests == 3

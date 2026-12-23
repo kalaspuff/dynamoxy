@@ -81,8 +81,10 @@ impl AwsBackend {
     /// region anywhere, `us-east-1` is used (local emulators ignore it).
     pub async fn connect(config: &ClientConfig) -> Result<Self> {
         // Given here too, so that the loader does not read `AWS_RETRY_MODE` and `AWS_MAX_ATTEMPTS`
-        // (or a profile's settings): it panics on values it does not know, such as `legacy`.
-        let mut loader = aws_config::defaults(behavior_version()).retry_config(RetryConfig::disabled());
+        // (or a profile's settings): it panics on values it does not know, such as `legacy`. The SDK's
+        // default, since the credential chain's calls to STS and SSO follow it: `Client` retries none
+        // of them, and the DynamoDB client gets its own below.
+        let mut loader = aws_config::defaults(behavior_version()).retry_config(RetryConfig::standard());
         if let Some(region) = &config.region {
             loader = loader.region(aws_config::Region::new(region.clone()));
         }
