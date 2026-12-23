@@ -35,7 +35,7 @@ use parking_lot::Mutex;
 
 use self::table::Table;
 use super::Backend;
-use crate::error::{Error, Result, ServiceError};
+use crate::error::{CancellationReason, Error, Result, ServiceError};
 use crate::types::{
     BackupDescription, BackupDetails, BatchExecuteStatementInput, BatchExecuteStatementOutput, BatchGetItemInput,
     BatchGetItemOutput, BatchWriteItemInput, BatchWriteItemOutput, ContinuousBackupsDescription, CreateTableInput,
@@ -148,6 +148,12 @@ impl Tokens {
         self.arrivals.clear();
     }
 }
+
+/// The error of a single write (or read) that meets a transaction on its item.
+const CONFLICT: &str = "TransactionConflictException";
+
+/// The operations that a conflict cancels (`TransactionCanceledException`) instead.
+const TRANSACTIONS: [&str; 3] = ["TransactGetItems", "TransactWriteItems", "ExecuteTransaction"];
 
 /// What an injected fault does.
 #[derive(Clone, Debug, PartialEq)]
@@ -526,7 +532,8 @@ impl MemoryBackend {
     }
 
     /// Applies a matching fault: fails or sleeps now, or returns what to do once the operation ran.
-    /// A fault for a table matches a call that reads or writes that table, among others.
+    /// A fault for a table matches a call that reads or writes that table, among others. The
+    /// transactional operations give the table of each of their operations, in order.
     async fn fault(&self, operation: &'static str, tables: &[&str]) -> Result<Triggered> {
         let triggered = {
             let mut state = self.state.lock();
@@ -564,6 +571,20 @@ impl MemoryBackend {
                     .into_iter()
                     .map(|reason| crate::error::ThrottlingReason { reason, resource: arn.clone() })
                     .collect();
+                Err(error.into())
+            }
+            FaultKind::Error { code, message } if code == CONFLICT && TRANSACTIONS.contains(&operation) => {
+                // A conflict cancels a transaction: the reasons say which operation met it, here the
+                // first one on the fault's table.
+                let conflicting =
+                    table.and_then(|name| tables.iter().position(|other| *other == name)).unwrap_or_default();
+                let mut reasons = vec![CancellationReason::none(); tables.len()];
+                if let Some(reason) = reasons.get_mut(conflicting) {
+                    *reason =
+                        CancellationReason { code: "TransactionConflict".into(), message: Some(message), item: None };
+                }
+                let mut error = ServiceError::transaction_canceled(reasons).with_operation(operation);
+                error.status = Some(400);
                 Err(error.into())
             }
             FaultKind::Error { code, message } => {
@@ -692,9 +713,13 @@ impl Backend for MemoryBackend {
     }
 
     async fn execute_transaction(&self, input: ExecuteTransactionInput) -> Result<ExecuteTransactionOutput> {
-        let tables = partiql::statement_tables(
-            input.transact_statements.iter().map(|statement| (&statement.statement, &statement.parameters)),
-        );
+        let tables: Vec<String> = input
+            .transact_statements
+            .iter()
+            .map(|statement| {
+                partiql::statement_tables([(&statement.statement, &statement.parameters)]).pop().unwrap_or_default()
+            })
+            .collect();
         let fault = self.fault("ExecuteTransaction", &tables.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         fault.deliver(
             "ExecuteTransaction",

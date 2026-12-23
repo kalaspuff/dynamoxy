@@ -50,11 +50,12 @@ import typing
 import uuid
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from datetime import UTC, date, datetime, timedelta
+from datetime import MAXYEAR, MINYEAR, UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
 
 from dynamoxy._utils import number_out_of_range
+from dynamoxy.errors import validation_error
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -149,6 +150,18 @@ class Codec[T]:
     def key_type(self) -> str | None:
         """The key attribute type (``"S"``, ``"N"`` or ``"B"``), or ``None`` when unusable as a key."""
         return self.dynamo_type if self.dynamo_type in ("S", "N", "B") else None
+
+
+def _validated(codec: Codec[Any], value: Any) -> Any:
+    """``codec.validate(value)`` for an ``encode()``, whose callers handle no ``ValueError`` of a bad value.
+
+    Raises:
+        ValidationError: The codec refuses the value.
+    """
+    try:
+        return codec.validate(value)
+    except ValueError as error:
+        raise validation_error(str(error)) from None
 
 
 def _type_error(expected: str, value: Any) -> ValueError:
@@ -277,7 +290,10 @@ class FloatCodec(Codec[float]):
     def validate(self, value: Any) -> float:
         if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
             raise _type_error("float", value)
-        result = float(value)
+        try:
+            result = float(value)
+        except OverflowError:  # an int above the largest float (Decimals become infinite instead)
+            raise ValueError("outside the range of float (magnitudes up to about 1.8E+308)") from None
         if result != result or result in (float("inf"), float("-inf")):
             raise ValueError(f"DynamoDB cannot store {result}")
         return result
@@ -400,6 +416,9 @@ def _check_datetime_format(format: Any, what: str) -> DateTimeFormat:
     return format
 
 
+_OUTSIDE_UTC_YEARS = "outside the years 1 to 9999 in UTC, in which datetimes are stored"
+
+
 class DateTimeCodec(Codec[datetime]):
     """``datetime`` as ISO 8601 text in UTC (default), or as epoch seconds / milliseconds.
 
@@ -433,6 +452,11 @@ class DateTimeCodec(Codec[datetime]):
             raise _type_error("datetime", value)
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("naive datetimes are ambiguous; use timezone-aware values such as datetime.now(UTC)")
+        if value.year in (MINYEAR, MAXYEAR):  # the offset may put it in the year 0 or 10000
+            try:
+                value.astimezone(UTC)
+            except OverflowError:
+                raise ValueError(_OUTSIDE_UTC_YEARS) from None
         # Epoch formats store whole seconds or milliseconds: the value holds what a read returns.
         if self.format == "epoch" and value.microsecond:
             return value.replace(microsecond=0)
@@ -442,7 +466,10 @@ class DateTimeCodec(Codec[datetime]):
 
     @override
     def encode(self, value: datetime) -> Any:
-        utc = value.astimezone(UTC)
+        try:
+            utc = value.astimezone(UTC)
+        except OverflowError:  # not validated: in a nested pydantic model, or given to a path into a list or map
+            raise validation_error(f"a datetime is {_OUTSIDE_UTC_YEARS}") from None
         if self.format == "iso":
             return utc.isoformat(timespec="microseconds")
         if self.format == "iso_z":
@@ -596,7 +623,7 @@ class EnumCodec[E: enum.Enum](Codec[E]):
         if isinstance(value, self.enum_type):
             return value.value
         # The value of a member, as pydantic models with `use_enum_values=True` hold it.
-        return self.validate(value).value
+        return _validated(self, value).value
 
     @override
     def decode(self, value: Any) -> E:
@@ -1185,7 +1212,10 @@ class JsonCodec(Codec[Any]):
 
     @override
     def encode(self, value: Any) -> str:
-        return self._dumps(value)
+        try:
+            return self._dumps(value)
+        except (TypeError, ValueError) as error:  # a value validate() has not seen, see _validated()
+            raise validation_error(f"not JSON-serializable: {error}") from None
 
     @override
     def decode(self, value: Any) -> Any:
@@ -1245,7 +1275,7 @@ class DocumentCodec(Codec[Any]):
     @override
     def encode(self, value: Any) -> dict[str, Any]:
         if self._exact and type(value) is not self.model and isinstance(value, self.model):
-            raise self._subclass_error(value)
+            raise validation_error(str(self._subclass_error(value)))
         encoded = self._schema().encode(value, include_type=False)
         undeclared = getattr(value, "__dict__", {}).get(_UNDECLARED)
         return {**undeclared, **encoded} if undeclared else encoded
@@ -1305,8 +1335,8 @@ class RootModelCodec(Codec[Any]):
 
     @override
     def encode(self, value: Any) -> Any:
-        root = value.root if isinstance(value, self.model) else self._model(value).root
-        return self.inner.encode(self.inner.validate(root))
+        root = _validated(self, value).root
+        return self.inner.encode(_validated(self.inner, root))
 
     @override
     def decode(self, value: Any) -> Any:
