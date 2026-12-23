@@ -385,6 +385,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- An update by key, or a `patch()`, of a model with a `version()` that was sent again after a lost answer could
+  make a later `save()` or `update()` replace another writer's change without a `VersionConflictError`, or
+  apply an update twice: its second attempt put the version of the first back on an item that had been written
+  in between. Each attempt stores a version of its own
+  ([ADR 0022](docs/adr/0022-versions-are-random-tokens.md)).
 - An assignment to a loaded pydantic model with `extra="allow"` (`item.name = "Ada"`) made the instance forget
   that it was loaded: `save()` failed for lack of a repository, or treated the item as new, and `model_dump()`
   included dynamoxy's internal state with the stored item.
