@@ -26,7 +26,6 @@ env:
 jobs:
   lint:
     name: Lint, types and docs consistency
-    if: false # TEMP while iterating on other-platforms
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,7 +61,6 @@ jobs:
 
   rust:
     name: Rust tests (in-memory backend and MiniStack)
-    if: false # TEMP while iterating on other-platforms
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,7 +82,6 @@ jobs:
 
   python:
     name: Python ${{ matrix.python }} on ${{ matrix.os }}
-    if: false # TEMP while iterating on other-platforms
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -128,7 +125,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
-        python: ["3.15"] # TEMP
+        python: ["3.12", "3.15"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,19 +142,20 @@ jobs:
           test -n "$cliff"
           for _ in 1 2 3; do uvx "$cliff" --version && exit 0; sleep 5; done; exit 1
         shell: bash
-      - name: TEMP MiniStack starts and answers
-        shell: bash
-        run: |
-          GATEWAY_PORT=4566 uv run ministack > ministack.log 2>&1 &
-          for _ in $(seq 1 60); do curl -sf http://127.0.0.1:4566/_ministack/health && exit 0; sleep 1; done
-          echo "::error::MiniStack did not become healthy"; cat ministack.log; exit 1
-      - name: TEMP every test, with the emulator
-        timeout-minutes: 45
-        run: uv run pytest -n auto --dist worksteal --durations=40 -p no:cacheprovider -rfEs
+      - name: Tests without the emulator
+        if: matrix.python != '3.15'
+        run: uv run pytest -n auto --dist worksteal --durations=15 -m "not e2e"
+      # On one Python version per platform, every test, with MiniStack (one per worker): the asyncio
+      # bridge's wake paths meet the AWS SDK's real HTTP I/O there (Windows' proactor loop is woken
+      # with call_soon_threadsafe, macOS's selector loop through a socket), and
+      # tests/integration/test_real_sockets.py runs real calls on each loop kind of the platform.
+      - name: Tests (unit, integration on the in-memory backend and MiniStack, e2e)
+        if: matrix.python == '3.15'
+        timeout-minutes: 15
+        run: uv run pytest -n auto --dist worksteal --durations=15
 
   package:
     name: Packaging (sdist + cross-built wheel)
-    if: false # TEMP while iterating on other-platforms
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
