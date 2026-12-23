@@ -198,7 +198,7 @@ fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
         Error::Service(service) => service_class(service.kind)(service.to_string()),
         Error::Transport { .. } => TransportError::new_err(error.to_string()),
         Error::OutcomeUnknown { .. } => WriteOutcomeUnknownError::new_err(error.to_string()),
-        Error::Credentials(_) => CredentialsError::new_err(error.to_string()),
+        Error::Credentials { .. } => CredentialsError::new_err(error.to_string()),
         Error::Shutdown => ShutdownError::new_err(error.to_string()),
         other => DynamoxyError::new_err(other.to_string()),
     };
@@ -243,7 +243,7 @@ fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
                 value.setattr(intern!(py, "item"), item_to_py(py, item)?)?;
             }
         }
-        Error::Validation(message) | Error::Config(message) | Error::Credentials(message) => {
+        Error::Validation(message) | Error::Config(message) | Error::Credentials { message, .. } => {
             value.setattr(intern!(py, "message"), message)?;
         }
         _ => {}

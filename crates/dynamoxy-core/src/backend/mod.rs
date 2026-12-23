@@ -39,11 +39,21 @@ tokio::task_local! {
 /// Whether the request of an attempt was sent.
 type Probe = Box<dyn Fn() -> bool + Send>;
 
+/// What a backend told of an attempt.
+#[derive(Default)]
+struct Progress {
+    sent: Option<Probe>,
+    /// While the attempt waits for credentials: says which source has not answered.
+    waiting: Option<Box<dyn Fn() -> String + Send>>,
+    /// Which credentials of the client signed the request ([`aws`] counts them).
+    credentials: Option<u64>,
+}
+
 /// One attempt of a request, as far as its backend tells what became of it: when the
 /// [`crate::Client`] ends an attempt at its time limit, a backend that said the request was not
 /// sent yet (it was still connecting, or loading credentials) spares the write an unknown outcome.
 #[derive(Clone, Default)]
-pub(crate) struct Attempt(Arc<Mutex<Option<Probe>>>);
+pub(crate) struct Attempt(Arc<Mutex<Progress>>);
 
 impl Attempt {
     /// Runs `attempt`, whose backend calls [`Self::sending`].
@@ -55,12 +65,37 @@ impl Attempt {
     /// any of its request may have been sent.
     pub(crate) fn sending(sent: impl Fn() -> bool + Send + 'static) {
         // Without an attempt (a backend used on its own), nobody asks.
-        let _ = ATTEMPT.try_with(|attempt| *attempt.0.lock() = Some(Box::new(sent)));
+        let _ = ATTEMPT.try_with(|attempt| attempt.0.lock().sent = Some(Box::new(sent)));
+    }
+
+    /// For backends: the attempt waits for credentials, until [`Self::signs_with`]; `source` says
+    /// for messages what they wait for, also after the attempt was dropped.
+    pub(crate) fn waits_for_credentials(source: impl Fn() -> String + Send + 'static) {
+        let _ = ATTEMPT.try_with(|attempt| attempt.0.lock().waiting = Some(Box::new(source)));
+    }
+
+    /// For backends: the attempt has its credentials, the ones numbered `credentials`.
+    pub(crate) fn signs_with(credentials: u64) {
+        let _ = ATTEMPT.try_with(|attempt| {
+            let mut progress = attempt.0.lock();
+            progress.waiting = None;
+            progress.credentials = Some(credentials);
+        });
+    }
+
+    /// For backends: the number of the credentials that this task's attempt was signed with.
+    pub(crate) fn signed_with() -> Option<u64> {
+        ATTEMPT.try_with(|attempt| attempt.0.lock().credentials).ok().flatten()
+    }
+
+    /// What the attempt waits for, when it is its credentials.
+    pub(crate) fn awaited_credentials(&self) -> Option<String> {
+        self.0.lock().waiting.as_ref().map(|source| source())
     }
 
     /// Whether the request may have been sent: yes, unless the backend knows better.
     pub(crate) fn may_have_sent(&self) -> bool {
-        self.0.lock().as_ref().is_none_or(|sent| sent())
+        self.0.lock().sent.as_ref().is_none_or(|sent| sent())
     }
 }
 

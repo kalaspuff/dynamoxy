@@ -627,7 +627,7 @@ fn answers_nothing(error: &Error) -> bool {
                 )
         }
         Error::OutcomeUnknown { .. } | Error::Config(_) => false,
-        Error::Validation(_) | Error::Transport { .. } | Error::Credentials(_) | Error::Shutdown => true,
+        Error::Validation(_) | Error::Transport { .. } | Error::Credentials { .. } | Error::Shutdown => true,
     }
 }
 
@@ -1132,6 +1132,8 @@ impl Client {
         let mut previous: Option<Error> = None;
         // Whether an attempt was retried after a clock skew error (only one is).
         let mut skew_retried = false;
+        // Whether an attempt was retried with credentials loaded anew (only one is).
+        let mut credentials_renewed = false;
         let result = loop {
             // Calls in progress finish their retries after `close()`; new calls are refused.
             if attempts == 0 && !safety.lookup && self.is_closed() && !is_admitted() {
@@ -1214,15 +1216,24 @@ impl Client {
             let result = match result {
                 Ok(result) => result.map_err(|error| error.with_operation(operation.as_str())),
                 Err(_) => {
-                    let sent = progress.may_have_sent();
-                    let what = if sent { "no response" } else { "not sent: no connection" };
-                    let message = if timeout < config.timeout() {
+                    let within = if timeout < config.timeout() {
                         let left = timeout.as_secs_f64();
-                        format!("{what} within the {left:.3} seconds left of {}", limit.describe(config))
+                        format!("within the {left:.3} seconds left of {}", limit.describe(config))
                     } else {
-                        format!("{what} within {} seconds (timeout)", config.timeout)
+                        format!("within {} seconds (timeout)", config.timeout)
                     };
-                    Err(Error::Transport { operation: operation.as_str(), message, retryable: true, sent })
+                    let sent = progress.may_have_sent();
+                    match progress.awaited_credentials() {
+                        Some(source) => Err(Error::Credentials {
+                            message: format!("they did not arrive {within}: {source} (nothing was sent to DynamoDB)"),
+                            retryable: true,
+                        }),
+                        None => {
+                            let what = if sent { "no response" } else { "not sent: no connection" };
+                            let message = format!("{what} {within}");
+                            Err(Error::Transport { operation: operation.as_str(), message, retryable: true, sent })
+                        }
+                    }
                 }
             };
             let error = match result {
@@ -1250,6 +1261,11 @@ impl Client {
             let skewed = error.kind() == Some(ErrorKind::ClockSkew);
             if skewed && std::mem::replace(&mut skew_retried, true) {
                 break Err(error.with_skew_persisting());
+            }
+            // The same for refused credentials, which the next attempt loads again.
+            let renews = error.renews_credentials();
+            if renews && std::mem::replace(&mut credentials_renewed, true) {
+                break Err(error.with_credentials_refused_again());
             }
             // Also on the last attempt: one that may have been applied leaves the outcome unknown
             // whether or not attempts are left.
@@ -1290,7 +1306,7 @@ impl Client {
                 });
                 break Err(error);
             }
-            let delay = if skewed {
+            let delay = if skewed || renews {
                 Duration::ZERO
             } else if error.backs_off_as_throttling() {
                 throttle_backoff(&config.retry, attempts)
