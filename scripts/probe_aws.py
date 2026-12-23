@@ -132,6 +132,9 @@ class Report:
         (self.directory / "facts.json").write_text(text + "\n")
 
     def archive(self) -> Path:
+        for printed in self.journals.glob("*.err"):  # by its processes: tracebacks, mostly
+            text = printed.read_text(errors="replace")
+            printed.write_text(probe_workload.masked(text))
         path = self.directory.with_suffix(".tar.gz")
         with tarfile.open(path, "w:gz") as archive:
             archive.add(self.directory, arcname=self.directory.name)
@@ -589,8 +592,9 @@ async def run(args: argparse.Namespace) -> int:
         told.append(name)
 
     loop = asyncio.get_running_loop()
-    for sign in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        loop.add_signal_handler(sign, stop, sign.name)
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        with contextlib.suppress(AttributeError, NotImplementedError):  # Windows: Ctrl-C cancels this call instead
+            loop.add_signal_handler(getattr(signal, name), stop, name)
     ended = "complete"
     try:
         done, _ = await asyncio.wait({main}, timeout=session.left())
@@ -605,6 +609,8 @@ async def run(args: argparse.Namespace) -> int:
             ended = "an error"
             report.finding(f"the run failed: {''.join(_lines(error))}")
     finally:
+        main.cancel()
+        await asyncio.gather(main, return_exceptions=True)
         report.values["ended_by"] = ended
         gone = await session.finish()
     path = report.archive()

@@ -194,7 +194,9 @@ def make_client(job: Job, store: dynamoxy.MemoryStore | None = None, **options: 
 
 
 def masked(text: str) -> str:
-    """Without account and request ids."""
+    """Without account and request ids, the names of IAM users and roles, and whose home directory it is."""
+    text = text.replace(str(Path.home()), "~")
+    text = re.sub(r"\barn:aws[\w-]*:(iam|sts)::[^\s\"'\\]*", "<identity>", text)
     text = re.sub(r"\b\d{12}\b", "<account>", text)
     return re.sub(r"\b([A-Z0-9]{52}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})\b", "<id>", text)
 

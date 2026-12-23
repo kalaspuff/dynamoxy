@@ -1,0 +1,167 @@
+"""The run of dynamoxy against DynamoDB (``scripts/probe_aws.py``): its journal, its budget and a short run of it."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib
+import json
+import tarfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from dynamoxy.testing import memory_client
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+
+
+@pytest.fixture(autouse=True)
+def scripts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(SCRIPTS)
+
+
+def script(name: str) -> Any:
+    return importlib.import_module(name)
+
+
+# ---- the journal -------------------------------------------------------------------------------
+
+
+def journal(path: Path) -> list[str]:
+    """Two writes of one item in ``named``, a refused one, and one of an unknown outcome on two items."""
+    ledger = script("probe_ledger").Ledger(path)
+    ledger.start("a", "create", {"named/1": {"note": "a", "handle": "h"}})
+    ledger.end("a", "done", version="v1")
+    ledger.start("b", "save()", {"named/1": {"note": "b"}}, base="v1")
+    ledger.end("b", "done", version="v2")
+    ledger.start("c", "save()", {"named/1": {"note": "c"}}, base="v1")
+    ledger.end("c", "refused", "VersionConflictError")
+    ledger.start("d", "transaction()", {"loose/1": {}, "loose/2": {}})
+    ledger.end("d", "unknown", "WriteOutcomeUnknownError")
+    ledger.start("e", "update()", {"loose/3": {}})  # its process was killed
+    ledger.close()
+    return [*path.read_text().splitlines(), '["start","f']
+
+
+def tables() -> dict[str, list[dict[str, Any]]]:
+    """What the writes of :func:`journal` leave."""
+    item = {"pk": "1", "n": 2, "log": ["a", "b"], "note": "b", "handle": "h", "version": "v2"}
+    guard = {"pk": "_unique#Named#handle#h", "_owner": {"pk": "1"}}
+    return {"named": [item, guard], "loose": [{"pk": key, "n": 1, "log": ["d"]} for key in "12"]}
+
+
+def problems(tmp_path: Path, stored: dict[str, list[dict[str, Any]]]) -> list[str]:
+    ledger = script("probe_ledger")
+    writes, _ = ledger.read(journal(tmp_path / "journal.jsonl"))
+    return ledger.verify(writes, stored, {"named": "handle"})
+
+
+def test_tables_that_fit_the_journal_have_no_problems(tmp_path: Path) -> None:
+    assert problems(tmp_path, tables()) == []
+    without = {**tables(), "loose": []}
+    assert problems(tmp_path, without) == [], "a write of an unknown outcome may be stored or not"
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({"n": 1, "log": ["a"], "note": "a", "version": "v1"}, "LOST: save() b was acknowledged"),
+        ({"n": 3, "log": ["a", "b", "b"]}, "TWICE: save() b"),
+        ({"n": 3, "log": ["a", "b", "c"], "note": "c", "version": "v3"}, "MISREPORTED: save() c was refused"),
+        ({"n": 3}, "n is 3, and its log has 2 writes"),
+        ({"n": 3, "log": ["a", "b", "x"]}, "holds x, which the journal does not have"),
+        ({"note": "a"}, "its note is not what the last write that set it wrote"),
+        ({"version": "v1"}, "VERSION: it is not the one that its last write, b, reported"),
+        ({"handle": "g"}, "UNIQUE: the handle g of 1 has no guard"),
+    ],
+)
+def test_an_item_that_does_not_fit_is_a_problem(tmp_path: Path, change: dict[str, Any], expected: str) -> None:
+    stored = tables()
+    stored["named"][0] |= change
+    assert any(expected in problem for problem in problems(tmp_path, stored)), problems(tmp_path, stored)
+
+
+def test_torn_transactions_and_wrong_guards_are_problems(tmp_path: Path) -> None:
+    stored = tables()
+    del stored["loose"][1]
+    assert problems(tmp_path, stored) == ["TORN: transaction() d is stored in some of its 2 items only"]
+    stored = tables()
+    stored["named"].append({"pk": "_unique#Named#handle#old", "_owner": {"pk": "1"}})
+    assert problems(tmp_path, stored) == ["named: UNIQUE: 2 guards for 1 values"]
+    stored = tables()
+    stored["named"][1]["_owner"] = {"pk": "2"}
+    assert problems(tmp_path, stored) == ["named: UNIQUE: the guard of h names another owner than 1"]
+
+
+def test_a_write_of_an_unknown_outcome_that_was_read_must_stay(tmp_path: Path) -> None:
+    ledger = script("probe_ledger")
+    lines = [*journal(tmp_path / "journal.jsonl"), '["seen","e"]']
+    writes, _ = ledger.read(lines)
+    assert ledger.verify(writes, tables(), {}) == ["loose/3: LOST: update() e was read, and is not stored"]
+
+
+def test_a_history_in_which_a_write_vanishes_is_a_problem() -> None:
+    check = script("probe_ledger").check_history
+    images = [{"pk": "1", "log": log} for log in (["a"], ["a", "b"], ["a", "b", "c"])]
+    assert check(images) == []
+    assert check([*images, {"pk": "1", "log": ["a", "c", "d"]}]) == ["1: a write took ['b'] back"]
+
+
+# ---- the budget --------------------------------------------------------------------------------
+
+
+async def test_a_call_over_the_budget_is_not_sent() -> None:
+    budget = script("probe_budget")
+    async with memory_client(logging=None) as client:
+        table = client.table("items")
+        await table.create(partition_key=("pk", "S"))
+        meter = budget.Meter(client, budget.Budget(writes=40, reads=10_000, requests=1000, received=1e9), default=1)
+        sent = 0
+        with contextlib.suppress(budget.BudgetError):
+            for sent in range(1000):
+                await table.put({"pk": str(sent)})
+        stored = await table.scan(consistent=True).all()
+    assert 0 < len(stored) == sent <= 40
+    assert meter.spent.writes == len(stored), "each write cost what DynamoDB reports, not what was set aside for it"
+    assert meter.refused == 1
+
+
+def test_the_plan_names_the_most_that_a_run_costs(capsys: pytest.CaptureFixture[str]) -> None:
+    probe = script("probe_aws")
+    assert probe.ceiling().dollars < 0.8
+    assert probe.main(["plan"]) == 0
+    assert f"at most {probe.ceiling().dollars:.2f} USD" in capsys.readouterr().out
+    assert probe.main(["iam-policy", "--account", "123456789012"]) == 0
+    resources = json.loads(capsys.readouterr().out)["Statement"][0]["Resource"]
+    assert all(":123456789012:table/dynamoxy-probe-*" in resource for resource in resources)
+
+
+# ---- a run -------------------------------------------------------------------------------------
+
+
+def test_a_short_run_on_the_memory_backend(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    arguments = ["run", "--target", "memory", "--fast", "--workload", "3", "--steady", "0.5", "--pause", "0.02"]
+    code = script("probe_aws").main([*arguments, "--out", str(tmp_path)])
+    report = json.loads(next(tmp_path.glob("*/report.json")).read_text())
+    assert (report["findings"], report["ended_by"], code) == ([], "complete", 0)
+    outcomes = report["parts"]["workload"]["outcomes"]
+    assert outcomes["done"] > 100
+    assert outcomes["unknown"] > 0, "some of its calls were cut"
+    with tarfile.open(next(tmp_path.glob("*.tar.gz"))) as archive:
+        names = [Path(name).name for name in archive.getnames()]
+    assert {"report.json", "facts.json", "a0x.jsonl"} <= set(names)
+    assert "send back: " in capsys.readouterr().out
+
+
+def test_ids_and_names_of_the_account_are_masked() -> None:
+    said = "User: arn:aws:iam::123456789012:user/ann may not; arn:aws:dynamodb:eu-north-1:123456789012:table/t"
+    masked = script("probe_workload").masked(f"{said} {Path.home()}/x (request id: {'0AB1' * 13})")
+    assert masked == "User: <identity> may not; arn:aws:dynamodb:eu-north-1:<account>:table/t ~/x (request id: <id>)"
+
+
+def test_the_error_of_a_retry_has_a_short_reason() -> None:
+    reason_of = script("probe_workload").reason_of
+    assert reason_of("attempt 1 failed: ServiceUnavailable: try again") == "ServiceUnavailable"
+    assert reason_of("ThrottlingException: Rate exceeded") == "ThrottlingException"
+    assert reason_of("connection reset by peer") == "connection reset"
