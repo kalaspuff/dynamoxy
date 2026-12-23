@@ -1294,6 +1294,31 @@ async fn a_table_restored_while_its_source_was_creating_an_index_becomes_active(
 }
 
 #[tokio::test]
+async fn a_restored_table_becomes_active_with_its_indexes_when_reads_are_tried_until_it_takes_them() {
+    let backend = backend_with_table().await;
+    let backup = backend.create_backup("items", "backup").await.unwrap();
+    let restored = backend
+        .restore_table_from_backup(RestoreTableFromBackupInput {
+            target_table_name: "restored".into(),
+            backup_arn: backup.backup_arn,
+            overrides: RestoreOverrides::default(),
+        })
+        .await
+        .unwrap();
+    assert!(!restored.global_secondary_indexes.is_empty());
+    assert!(restored.global_secondary_indexes.iter().all(|index| index.index_status == Some(IndexStatus::Creating)));
+    let scan = ScanInput { table_name: "restored".into(), ..Default::default() };
+    for _ in 0..2 {
+        assert_eq!(code(&backend.scan(scan.clone()).await.unwrap_err()), "ResourceNotFoundException");
+    }
+    backend.scan(scan).await.unwrap();
+    let active = backend.describe_table("restored").await.unwrap();
+    assert_eq!(active.table_status, TableStatus::Active);
+    assert!(active.global_secondary_indexes.iter().all(|index| index.index_status == Some(IndexStatus::Active)));
+    backend.delete_table("restored").await.unwrap();
+}
+
+#[tokio::test]
 async fn global_indexes_have_capacity_on_provisioned_tables_only() {
     // Measured against DynamoDB in eu-north-1 on 2026-10-31 (docs/parity).
     let backend = backend_with_table().await;

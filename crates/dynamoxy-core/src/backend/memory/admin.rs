@@ -811,12 +811,12 @@ fn restore(
     table.stream_specification = None;
     table.stream_label = None;
     table.deletion_protection = false;
-    // The restored table and its global indexes (also one the source was still creating) become
-    // ACTIVE together.
+    // The restored table's global indexes (also one the source was still creating) become ACTIVE
+    // with it, like a created table's: `describe` reports them CREATING until then.
     table.describes_until_active = Cell::new(CREATING_DESCRIBES);
-    table.index_describes_until_active = CREATING_DESCRIBES;
-    for index in table.indexes.iter_mut().filter(|index| index.global) {
-        index.status = IndexStatus::Creating;
+    table.index_describes_until_active = 0;
+    for index in &mut table.indexes {
+        index.status = IndexStatus::Active;
     }
     if let Some(mode) = overrides.billing_mode {
         table.billing_mode = mode;
