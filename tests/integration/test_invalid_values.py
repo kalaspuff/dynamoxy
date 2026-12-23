@@ -239,6 +239,7 @@ class Shift(Model, table="shifts-overflow"):
     breaks: Attr[list[datetime]] = field(default_factory=list)
     marks: Attr[dict[str, datetime]] = field(default_factory=dict)
     times: Attr[Times | None] = field(default=None)
+    history: Attr[dict[str, list[datetime]]] = field(default_factory=dict)
 
 
 @pytest.mark.parametrize(
@@ -280,6 +281,23 @@ class Rota(Model, table="shifts-overflow"):
     shift_id: Attr[str] = partition_key()
     span: Attr[Span] = field(default_factory=lambda: Span(begins=datetime(2026, 1, 1)))
     notes: Attr[str] = field(default="")
+
+
+async def test_paths_into_a_field_name_it_when_they_refuse_a_value() -> None:
+    naive: Any = datetime(2026, 1, 1)
+    for name, call in (
+        ("marks", lambda: Shift.marks["ada@example.com"].set(naive)),
+        ("marks", lambda: Shift.marks["ada@example.com"].if_not_exists(naive)),
+        ("breaks", lambda: Shift.breaks[0] == naive),
+        ("breaks", lambda: Shift.breaks[0].is_in([naive])),
+        ("span", lambda: Shift.span["begins"] < naive),
+        ("history", lambda: Shift.history["ada@example.com"][0] == naive),
+        ("history", lambda: Shift.history["ada@example.com"].contains(naive)),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=rf"^Shift\.{name}: naive datetimes") as caught:
+            call()
+        assert [error.path for error in caught.value.errors] == [name]
+        assert "ada" not in str(caught.value), "keys of maps are data"
 
 
 async def test_writes_name_the_field_whose_nested_datetime_is_refused(client: dynamoxy.Client) -> None:

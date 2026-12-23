@@ -550,7 +550,8 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - A naive `datetime` in an instance of a nested pydantic model, or given to a path into a list or map
   (`Model.times[0] == value`, `Model.marks["start"].set(value)`), was taken for a time in the time zone of
   the process and stored so. It raises `ValidationError`, as naive datetimes of fields do. The error of a
-  value refused as it is encoded names its field in every write.
+  value refused as it is encoded names its field in every write and
+  condition, also for a path into the field.
 
 ### Performance
 

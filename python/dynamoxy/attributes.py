@@ -74,6 +74,7 @@ class FieldPath(Path[_T, _O]):
         self._name: str = ""
         self._elements = ("?",)
         self._encoder = None
+        self._field = self
         self._hidden: tuple[int, ...] = ()
         self._spec: FieldSpec | None = None
 
@@ -122,9 +123,13 @@ class FieldPath(Path[_T, _O]):
         except (ValueError, ValidationError) as error:
             if isinstance(error, ValidationError) and error.errors:
                 raise  # it names the field of a nested document
-            raise validation_error(
-                f"{self.model.__name__}.{self._name}: {error}", [FieldError(self._name, str(error), value)]
-            ) from None
+            raise self._refused(value, error) from None
+
+    @override
+    def _refused(self, value: Any, error: Exception) -> Exception:
+        return validation_error(
+            f"{self.model.__name__}.{self._name}: {error}", [FieldError(self._name, str(error), value)]
+        )
 
     @override
     def _none_is_missing(self) -> bool:
@@ -148,7 +153,7 @@ class FieldPath(Path[_T, _O]):
         codec = self.spec.codec
         encoder = codec.element() if isinstance(key, int) else codec.member(key)
         hidden = () if is_field_step(codec, key, encoder) else (1,)
-        return Path(*self._elements, key, encoder=encoder, hidden=hidden)
+        return Path(*self._elements, key, encoder=encoder, hidden=hidden, field=self)
 
     @override
     def contains(self, value: Any) -> Condition[_O]:
