@@ -8,6 +8,23 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-23
+
+This release fixes bugs that could store wrong data without an error: in upserts of models with `unique` fields,
+and in instances whose writes lost their answer several times in a row. No migration is needed.
+
+**If you upsert a model that has a unique templated field** (`field(template=..., unique=True)`), check its
+items once after the upgrade. Earlier versions could store the value without its guard, or leave it out when the
+template uses a key field, so two items may hold one value:
+
+1. Run `verify_unique()`, resolve the `.duplicates` it reports, then run `repair_unique()`.
+2. If the template uses a key field, also save every item: `verify_unique()` does not see values that were left out. With
+   `users.rewrite(lambda user: user, on_error=handler)`, each missing value is stored with its guard, and the handler is given a
+   `UniqueConstraintError` and the item for each one whose value another item holds. Without `on_error=`, the first
+   such item ends the rewrite.
+
+The [constraints guide](docs/guides/constraints-and-concurrency.md) describes `verify_unique()` and `repair_unique()`.
+
 ### Added
 
 - **Tests can start from a store that was seeded once.** `testing.snapshot(client_or_store)` returns an
@@ -38,14 +55,14 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   item whose value was left out writes both (#441).
 - **An instance no longer forgets a cut `update()` without an error.** It kept its last four writes of unknown outcome. After a
   fifth in a row, an `update()` made again could count twice in a model without a `version()`, or a `save()` take
-  back what the cut update did. It now keeps 20, and **once those are full and the oldest is an update, the next write (but a
-  `delete()` or a batch put) raises
-  `ConditionalCheckFailedError`** (`VersionConflictError` with a version) before it is sent: `refresh()` the instance (#441).
+  back what the cut update did. It now keeps 20. **Once those are full and the oldest is an update, the next write raises
+  `ConditionalCheckFailedError`** (`VersionConflictError` with a version) before it is sent, unless it is a
+  `delete()` or a batch put: `refresh()` the instance (#441).
 
 ### Documentation
 
-- What can still go wrong without a `version()` when a cut write reaches DynamoDB late, what `delete(token=)` deletes when it
-  is made again, and what prevents both ([errors and retries](docs/guides/errors-and-retries.md#what-an-instance-cannot-see), #441).
+- The guide says what can still go wrong without a `version()` when a cut write reaches DynamoDB late, what `delete(token=)`
+  deletes when it is made again, and what prevents both ([errors and retries](docs/guides/errors-and-retries.md#what-an-instance-cannot-see), #441).
 
 ## [0.9.0] - 2026-12-23
 
