@@ -135,7 +135,12 @@ async def handle(event: streams.StreamEvent) -> dict[str, list[dict[str, str | N
 async def count(order: Order) -> None:
     try:
         async with client.transaction() as tx:
-            tx.update(order, Order.counted_at.set(datetime.now(UTC)), condition=Order.counted_at.not_exists())
+            tx.update(
+                {"customer_id": order.customer_id, "order_id": order.order_id},  # by key: the image may be old
+                Order.counted_at.set(datetime.now(UTC)),
+                condition=Order.counted_at.not_exists(),
+                model=Order,
+            )
             tx.update({"customer_id": order.customer_id}, Customer.orders.add(1), model=Customer)
     except dynamoxy.TransactionCanceledError as error:
         marker = [reason.code for reason in error.cancellation_reasons if reason.step == 0]

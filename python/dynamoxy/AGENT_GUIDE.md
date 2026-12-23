@@ -1158,8 +1158,9 @@ def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[
   (`ItemDecodeError`).
 - Lambda delivers records at least once: make effects idempotent (section 12). A counter
   `add(1)` per record counts a redelivered record twice: write it in a transaction with a
-  marker on the record's item (`tx.update(order, Order.counted_at.set(now),
-  condition=Order.counted_at.not_exists())`), and skip the change only when the marker's own
+  marker on the record's item, by key (`tx.update({"customer_id": ..., "order_id": ...},
+  Order.counted_at.set(now), condition=Order.counted_at.not_exists(), model=Order)`; the image as an
+  instance would fail its version check once the item was written again), and skip the change only when the marker's own
   `reason.code` is `"ConditionalCheckFailed"` (a `"TransactionConflict"` was not counted). A
   projection of values that change needs a number that every write of the source adds 1 to: write
   the projected item with `condition=Row.revision.not_exists() | (Row.revision < revision)`
