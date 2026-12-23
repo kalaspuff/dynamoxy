@@ -479,9 +479,11 @@ class InvariantMachine(RuleBasedStateMachine):
         if (
             step.kind in ("put", "save")
             and not self.refuses_landed(step, held, current)
+            and not step.stale_guards(self.reference)
             and (step.kind == "put" or step.version == current.get("version"))
         ):
-            # Nothing tells it of the earlier write: a put() checks no version, and an instance that
+            # Nothing tells it of the earlier write (as the guards of unique values that it changed
+            # would): a put() checks no version, and an instance that
             # took what that write left (cut in what came after it) holds its version. Another write.
             return None
         self.found[id(operation)] = match
@@ -750,16 +752,16 @@ class InvariantMachine(RuleBasedStateMachine):
         """What stays pending once a write of a held instance answered: nothing, but for two cases.
 
         One that found its call applied already wrote nothing, and the other writes may still be on
-        their way. So may they after an update or delete with a token, which may be a repeat of an
+        their way. So may they after an update with a token, which may be a repeat of an
         earlier request; not a delete, since only an item that is gone tells of it.
         """
         pending = [entry for entry in held.pending if entry is not found]
-        if getattr(step, "token", None) is not None:
+        if step.kind == "delete":
+            pending = []  # the item is gone
+        elif getattr(step, "token", None) is not None:
             pending = [entry for entry in pending if entry.kind != "delete"]
         elif settled != "nothing":
             pending = []
-        if step.kind == "delete" and settled == "nothing":
-            pending = []  # the item is gone
         held.pending = self.standing_on(step, held, pending)
 
     def standing_on(self, step: Any, held: Held, pending: list[Pending]) -> list[Pending]:
@@ -782,7 +784,8 @@ class InvariantMachine(RuleBasedStateMachine):
         (``cancel_answered``, #449). Its instance may hold what it left: what changes from then on is a
         change since the pending writes. In a transaction, an instance whose item was not read back
         does not hold it. Of the writes that were pending before, a transaction that was applied
-        ends all, and an update with a token, which may be a repeat of an earlier one, the deletes.
+        ends all, as does a delete with a token; an update with one, which may be a repeat of an
+        earlier one, ends the deletes.
         """
         if not holders:
             return
@@ -793,7 +796,7 @@ class InvariantMachine(RuleBasedStateMachine):
             after = items.get(step.key)
             applied = after if after != before_items.get(step.key) else None
             token = getattr(step, "token", None)
-            if self.cancel_answered and operation.transaction:
+            if self.cancel_answered and (operation.transaction or (token is not None and step.kind == "delete")):
                 held.pending = []
             elif self.cancel_answered and token is not None:
                 held.pending = [entry for entry in held.pending if entry.kind != "delete"]

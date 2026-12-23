@@ -873,3 +873,23 @@ def test_an_update_cut_while_its_item_is_read_back_counts_once_when_it_is_made_a
         members.attempt(Operation([members.instance_step("update", held, chosen=chosen)]))
         assert members.reference["m3"].visits == visits
     members.consistent()
+
+
+def test_a_delete_with_a_token_ends_what_was_pending(members: MemberMachine) -> None:
+    held = Held("held", members.new("m1", Values("a@x")))
+    members.attempt(Operation([members.instance_step("create", held)]))
+    members.fault_next("cancel_before_call_1")
+    members.attempt(Operation([members.instance_step("update", held, chosen=(Action("increment", 1),))]))
+    members.attempt(Operation([members.instance_step("delete", held, token="token")]))
+    members.fault_next("cancel_after_call_1")
+    members.attempt(Operation([members.instance_step("put", held)]))
+    members.attempt(Operation([members.instance_step("put", held)]))  # another write: no update is pending
+
+
+def test_a_put_settles_an_earlier_one_that_changed_unique_values(members: MemberMachine) -> None:
+    held = Held("held", members.new("m1", Values("a@x")))
+    members.attempt(Operation([members.instance_step("create", held)]))
+    held.instance.email = "b@x"
+    members.fault_next("cancel_after_call_1")
+    members.attempt(Operation([members.instance_step("put", held)]))
+    members.attempt(Operation([members.instance_step("put", held)]))  # its guards tell it of the first
