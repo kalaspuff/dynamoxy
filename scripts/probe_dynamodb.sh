@@ -147,7 +147,7 @@ cleanup() {
     local t
     for t in "${TABLES[@]}"; do
         # Deleted by the round itself, or never created (only when DynamoDB says so, not on another error).
-        if ddb describe-table --table-name "$t" 2>&1 >/dev/null | grep -q ResourceNotFound; then continue; fi
+        if grep -q ResourceNotFound <<<"$(ddb describe-table --table-name "$t" 2>&1 >/dev/null)"; then continue; fi
         case "$(status "$t")" in DELETING*) continue ;; esac
         wait_active "$t" 900 >/dev/null 2>&1
         if ddb delete-table --table-name "$t" >/dev/null 2>"$TMP/err"; then

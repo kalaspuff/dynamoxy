@@ -3907,6 +3907,17 @@ async fn updates_that_only_remove_add_no_item() {
         .await
         .unwrap();
     assert_eq!(get("rs").await, Some(item([("pk", s("rs")), ("sk", n(1)), ("b", n(1))])));
+    // A key over its limit is refused all the same.
+    let error = backend
+        .update_item(UpdateItemInput {
+            table_name: "items".into(),
+            key: item([("pk", s(&"k".repeat(3000))), ("sk", n(1))]),
+            update_expression: Some("REMOVE a".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "ValidationException", "{error}");
     // With a SET, a REMOVE of a path whose parent is missing has nothing to act on either.
     backend
         .update_item(UpdateItemInput {

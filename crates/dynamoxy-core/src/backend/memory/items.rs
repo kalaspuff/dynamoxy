@@ -271,6 +271,8 @@ pub fn prepare_update(
     }
     check_condition(condition, old, return_on_failure)?;
     if old.is_none() && update.is_some_and(removes_only) {
+        // Nothing is written, but the key is held to its limits as for any other update.
+        table.validate_updated(key)?;
         return Ok(Prepared::write(table, stored, None, Vec::new()));
     }
     let base = old.unwrap_or(key);

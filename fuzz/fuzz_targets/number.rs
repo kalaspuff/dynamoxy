@@ -39,14 +39,34 @@ fn parsed(text: &str) -> Option<(Number, Decimal)> {
             assert_eq!(Number::parse(number.as_str()).as_ref(), Ok(&number), "{number:?} parses as itself");
             assert_eq!(number.significant_digits(), expected.significant_digits(), "digits of {text:?}");
             assert_eq!(number.is_zero(), expected.is_zero());
-            // "1 byte per two significant digits, plus 1 byte" (Item sizes and formats).
-            let size = expected.significant_digits().div_ceil(2) + 1;
+            let size = size_of(&expected.canonical());
             assert_eq!(value_size(&AttributeValue::N(number.clone())), size, "size of {text:?}");
             let item = Item::from([("n".to_owned(), AttributeValue::N(number.clone()))]);
             assert_eq!(item_size(&item), 1 + size);
             Some((number, expected))
         }
     }
+}
+
+/// The bytes DynamoDB counts for a number, from its canonical text: 1, plus a byte per two
+/// significant digits before the decimal point and per two after it, plus 1 if negative; zero 1
+/// (measured byte-exact by dynoxide-rs, src/types.rs, number_size).
+fn size_of(canonical: &str) -> usize {
+    let negative = canonical.starts_with('-');
+    let magnitude = canonical.trim_start_matches('-');
+    let (integer, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
+    let integer = integer.trim_start_matches('0');
+    let (integer, fraction) = if fraction.is_empty() {
+        (integer.trim_end_matches('0').len(), 0)
+    } else if integer.is_empty() {
+        (0, fraction.trim_start_matches('0').len())
+    } else {
+        (integer.len(), fraction.len())
+    };
+    if integer + fraction == 0 {
+        return 1;
+    }
+    integer.div_ceil(2) + fraction.div_ceil(2) + 1 + usize::from(negative)
 }
 
 /// The result of an operation against the reference's.
