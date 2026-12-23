@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, Model, created_at, field, partition_key, sort_key, testing
+from dynamoxy import Attr, GlobalIndex, Model, Projection, created_at, field, partition_key, sort_key, testing
 
 
 class Page(Model, table="pages-options"):
@@ -188,3 +188,41 @@ async def test_an_update_invents_no_creation_time_for_an_item_without_one(client
     assert "created_at" not in stored
     created = await notes.update(Note.key(Note.note_id.eq("n2")), Note.text.set("new"), upsert=True)
     assert created.created_at is not None
+
+
+class Pen(Model, table="desk-options", entity="Pen"):
+    desk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    color: Attr[str] = field(default="blue")
+    owner: Attr[str] = field(default="ada")
+
+    by_owner = GlobalIndex(partition_key=owner, projection=Projection.keys_only())
+
+
+class Lamp(Model, table="desk-options", entity="Lamp"):
+    desk: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    watts: Attr[int] = field(default=5)
+    owner: Attr[str] = field(default="ada")
+
+    by_owner = GlobalIndex(partition_key=owner, projection=Projection.keys_only())
+
+
+async def test_collections_read_only_complete_items_of_their_models(client: dynamoxy.Client) -> None:
+    await client.create_tables(Pen, Lamp)
+    await Pen.create(client, desk="d", sk="1", color="red")
+    await Lamp.create(client, desk="d", sk="2", watts=9)
+    await client.table("desk-options").put({"desk": "d", "sk": "3", "_type": "Chair", "owner": "ada"})
+    things = client.collection(Pen, Lamp)
+    for read in (things.query(Pen.desk.eq("d"), consistent=True), things.scan(consistent=True)):
+        found = {type(item).__name__: item for item in await read.all()}
+        assert found.keys() == {"Pen", "Lamp"}, "the chair is no model's of the collection"
+        assert await read.count() == 2
+    # Entries of an index that holds the keys only would decode into defaults ("blue", 5).
+    for partial in (things.query(Pen.owner.eq("ada"), index="by_owner"), things.scan(index="by_owner")):
+        with pytest.raises(ValueError, match="does not hold every attribute"):
+            await partial.all()
+    with pytest.raises(dynamoxy.ValidationError, match="desk"):
+        things.query(Pen.desk.eq(5))  # type: ignore[arg-type]
+    with pytest.raises(dynamoxy.ValidationError, match="global"):
+        await things.query(Pen.owner.eq("ada"), index="by_owner", consistent=True).all()
