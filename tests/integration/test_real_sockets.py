@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Coroutine, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -369,3 +370,27 @@ def test_loops_of_several_threads_call_over_http_at_once(new_loop: LoopFactory, 
     if errors:
         raise errors[0]
     assert results == {index: list(range(puts)) for index in range(threads)}
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [("AWS_RETRY_MODE", "legacy"), ("AWS_MAX_ATTEMPTS", "0"), ("AWS_MAX_ATTEMPTS", "many"), ("AWS_CONFIG_FILE", "")],
+)
+def test_the_sdks_retry_settings_are_ignored(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, variable: str, value: str
+) -> None:
+    # The SDK panics on values it does not know, also ones that boto3 takes.
+    if variable == "AWS_CONFIG_FILE":
+        (tmp_path / "config").write_text("[default]\nretry_mode = legacy\nmax_attempts = 0\n")
+        value = str(tmp_path / "config")
+    monkeypatch.setenv(variable, value)
+    server = AnsweringServer()
+
+    async def main() -> None:
+        async with silent_client(server) as client:
+            assert await client.table("items").get({"pk": "a"}) == {"pk": "a", "text": "hello"}
+
+    try:
+        asyncio.run(main())
+    finally:
+        server.close()

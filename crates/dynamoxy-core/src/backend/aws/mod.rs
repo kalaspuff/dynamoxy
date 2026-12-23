@@ -80,7 +80,9 @@ impl AwsBackend {
     /// Credentials are resolved lazily, on the first request. With an `endpoint_url` and no
     /// region anywhere, `us-east-1` is used (local emulators ignore it).
     pub async fn connect(config: &ClientConfig) -> Result<Self> {
-        let mut loader = aws_config::defaults(behavior_version());
+        // Given here too, so that the loader does not read `AWS_RETRY_MODE` and `AWS_MAX_ATTEMPTS`
+        // (or a profile's settings): it panics on values it does not know, such as `legacy`.
+        let mut loader = aws_config::defaults(behavior_version()).retry_config(RetryConfig::disabled());
         if let Some(region) = &config.region {
             loader = loader.region(aws_config::Region::new(region.clone()));
         }

@@ -111,7 +111,7 @@ subclasses take `datetime_format` too.
 | `gt` | `None` | Values must be greater than this |
 | `le` | `None` | Values must be less than or equal to this |
 | `lt` | `None` | Values must be less than this |
-| `validators` | `()` | Callables `value -> value` raising `ValueError`. They run after the constraints, which do not check what they return |
+| `validators` | `()` | Callables `value -> value` raising `ValueError`. They run after the constraints; a write of the whole item (`put()`, `create()`, `save()`) checks the constraints on what they returned, `update()` and the constructor do not |
 | `immutable` | `False` | `update()` of the value, and writes of a loaded instance that changed it, raise `ValueError`; `put()` of a new instance over a stored item replaces it |
 | `description` | `None` | Documentation of the field |
 | `repr` | `True` | Show the field in `repr()` |

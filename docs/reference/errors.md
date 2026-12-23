@@ -104,7 +104,7 @@ DynamoxyError
 
 | Error | Retryable | Raised when |
 | --- | --- | --- |
-| `AccessDeniedError` | no | The credentials are not allowed to perform the request (IAM), or DynamoDB refused them: expired, invalid, or a wrong signature for another reason than the clock. A proxy's 403 is a `ServiceError` with the code `UnknownError` |
+| `AccessDeniedError` | no | The credentials are not allowed to perform the request (IAM), or DynamoDB refused them: expired, invalid, or a wrong signature for another reason than the clock. A proxy's 403 is a `ServiceError` with the code `UnknownError`, or a `TransportError` when it refuses the tunnel to an `https://` endpoint such as AWS's |
 | `ClockSkewError` | until its retry was refused | DynamoDB refused the request's signature because the host's clock differs from DynamoDB's by more than 5 minutes (`InvalidSignatureException: Signature expired: ...` or `Signature not yet current: ...`, or a signature error other than `AccessDeniedException` whose response's `Date` is more than 5 minutes off the local clock). The AWS SDK corrects its clock from the response and the attempt is retried once, at once; this error is raised when that retry is refused too, with `.retryable` `False`: retrying cannot help until the clock is fixed. It is `True` only when the call ended before its clock skew retry (`max_attempts=1`, the attempts or the retry budget ran out, `total_timeout`), as the next request is signed with the corrected clock. Synchronize the host's clock (NTP) |
 | `CredentialsError` | no | AWS credentials are missing or could not be loaded |
 | `InternalServerError` | yes | DynamoDB failed internally (HTTP 5xx) on every attempt of a read (a write may have been applied: `WriteOutcomeUnknownError`) |
