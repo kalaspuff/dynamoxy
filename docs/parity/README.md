@@ -386,7 +386,8 @@ Round 8 of `scripts/probe_dynamodb.sh` asks them. It has run on MiniStack 1.6.4,
 - whether a table key that is empty or over its size limit refuses a `TransactWriteItems` as a whole
   (as the in-memory backend does) or cancels it with a reason. MiniStack refuses a `Put` as a whole and
   takes an oversized key in an `Update`, a `Delete` and a `ConditionCheck`;
-- which on-demand limits `DescribeTable` shows after one of the two is changed, or removed with `-1`;
+- which on-demand limits `DescribeTable` shows after one of the two is changed, or removed with `-1`.
+  MiniStack then shows the other one as `-1` too, and ignores such changes of an index;
 - where between 4,000,900 bytes and 4 MiB `TransactGetItems` begins to refuse;
 - the answer to a restore after the latest restorable time once recovery has been enabled for more
   than five minutes. MiniStack takes the current time and refuses one an hour ahead.
