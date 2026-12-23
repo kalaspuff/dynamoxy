@@ -10,16 +10,16 @@
 //! into DynamoDB-sized chunks, send them with bounded concurrency and resend unprocessed items
 //! with backoff for up to `batch_max_rounds` rounds.
 //!
-//! An attempt that timed out, lost its connection or got a 5xx may have been applied
-//! ([`Error::may_have_been_applied`]). Reads, transactions (whose client request token makes
-//! them idempotent) and writes that apply once even when sent twice are sent again. An update
-//! that would apply twice (`ADD n :one`, `SET l = list_append(l, :v)`) is not: the call fails
-//! with [`Error::OutcomeUnknown`]. So does a write whose next attempt gives an answer that the
-//! earlier attempt may have caused: a failed condition (`create()` of an item the earlier
-//! attempt created), a `DuplicateItem` of a PartiQL `INSERT`, or old values (the item the
-//! earlier attempt wrote, or the absence of the item it deleted). With `retry_timeouts` off, a
-//! write that timed out or lost its connection is not sent again and fails with
-//! [`Error::OutcomeUnknown`] too; calls that are always sent again (reads, batch writes, table
+//! An attempt that timed out, lost its connection, got a 5xx or an answer that cannot be read may
+//! have been applied ([`Error::may_have_been_applied`]). Reads, transactions (whose client request
+//! token makes them idempotent) and writes that apply once even when sent twice are sent again. An
+//! update that would apply twice (`ADD n :one`, `SET l = list_append(l, :v)`) is not: the call
+//! fails with [`Error::OutcomeUnknown`]. So does a write whose next attempt gives an answer that
+//! the earlier attempt may have caused: a failed condition (`create()` of an item the earlier
+//! attempt created), a `DuplicateItem` of a PartiQL `INSERT`, or old values (the item the earlier
+//! attempt wrote, or the absence of the item it deleted). With `retry_timeouts` off, a write that
+//! timed out, lost its connection or got an answer that cannot be read is not sent again and fails
+//! with [`Error::OutcomeUnknown`] too; calls that are always sent again (reads, batch writes, table
 //! operations) keep their retryable [`Error::Transport`]. An attempt that failed to connect sent
 //! nothing (`Error::Transport { sent: false, .. }`): it leaves no outcome unknown, and every write
 //! is sent again after it.
@@ -541,8 +541,8 @@ impl<T> Safety<T> {
 }
 
 /// Whether a failure says nothing about an earlier attempt: no answer came (a timeout, a lost
-/// connection, a 5xx, ...), or DynamoDB refused this attempt only (throttling, conflicts, a
-/// signature refused for the clock, also when retrying it cannot help).
+/// connection, a 5xx, an answer that cannot be read), or DynamoDB refused this attempt only
+/// (throttling, conflicts, a signature refused for the clock, also when retrying it cannot help).
 fn answers_nothing(error: &Error) -> bool {
     match error {
         Error::Service(service) => service.is_retryable() || service.kind == ErrorKind::ClockSkew,

@@ -29,7 +29,13 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+aws-runtime.workspace = true
+aws-smithy-runtime-api.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "aws_adapter"
+harness = false
 
 [lints.rust]
 unsafe_code = "forbid"

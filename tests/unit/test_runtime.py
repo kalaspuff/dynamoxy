@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
+import subprocess
 import sys
 import threading
 import types
@@ -388,3 +389,25 @@ def test_closed_loops_that_stay_alive_keep_no_sockets(new_loop: Callable[[], asy
 def test_uvloop() -> None:
     uvloop = pytest.importorskip("uvloop")
     assert uvloop.run(scenario()) == EXPECTED
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="counts threads by name in /proc")
+@pytest.mark.parametrize(("value", "threads"), [("1", {1}), ("3", {3}), ("0", {2, 3, 4}), ("many", {2, 3, 4})])
+def test_worker_threads_follow_the_environment_variable(value: str, threads: set[int]) -> None:
+    program = """
+import asyncio, pathlib
+from dynamoxy import testing
+
+async def main():
+    async with testing.memory_client() as client:
+        testing.inject_fault(client, operation="ListTables", latency=0.001)  # a call that runs on the runtime
+        await client.list_tables()
+        names = [task.read_text().strip() for task in pathlib.Path("/proc/self/task").glob("*/comm")]
+        print(sum(name.startswith("dynamoxy-worke") for name in names))
+
+asyncio.run(main())
+"""
+    environment = {**os.environ, "DYNAMOXY_WORKER_THREADS": value}
+    result = subprocess.run([sys.executable, "-c", program], env=environment, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert int(result.stdout) in threads

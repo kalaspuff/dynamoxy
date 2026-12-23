@@ -280,6 +280,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   commit raises `TransactionCanceledError` (`.retryable`, with the reason `TransactionConflict` for
   the first operation on the fault's table) where it raised `TransactionConflictError`, which no
   transaction meets in production. Other calls raise `TransactionConflictError` as before.
+- Requests to AWS name dynamoxy in their user agent (`lib/dynamoxy/<version>`), so that CloudTrail and
+  support cases tell its calls apart; nothing about the application is added, and a name set with
+  `AWS_SDK_UA_APP_ID` stays. The SDK's defaults are pinned to a dated behavior version, which an SDK
+  upgrade no longer changes. `DYNAMOXY_WORKER_THREADS`, the number of I/O threads, is documented
+  ([deployment](docs/guides/deployment.md#worker-threads)) (#180).
 
 ### Deprecated
 
@@ -600,6 +605,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   and each scan segment is one range of keys. On a table of 100,000 items, `DescribeTable` takes
   9 µs instead of 145 ms and a `SELECT` page of 10 rows 18 µs instead of 11 ms; answers are
   unchanged, except which parallel scan segment holds an item (#181).
+
+- A call to AWS takes about 2 µs less CPU in Rust, 2% to 3% of a small `GetItem`'s: the SDK's
+  stalled-stream protection is off, as the attempt's `timeout` ends a response that stalls in the
+  middle. With a `timeout` above 5 seconds, such a response now has all of it to go on; the
+  protection ended it after 5 to 6 seconds (#180).
 
 ## [0.8.1] - 2026-12-05
 

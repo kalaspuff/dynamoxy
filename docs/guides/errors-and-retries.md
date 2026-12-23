@@ -444,11 +444,11 @@ may have caused itself, and never applies a write twice:
   (`return_old=True`) may be the earlier attempt's own write, or the absence of the item it
   deleted, and raise it too.
 - When the attempts run out without an answer that says whether the write was applied (the
-  later attempts were throttled, or the last attempt itself timed out or got a 5xx), the call
-  raises `WriteOutcomeUnknownError` too, not the last attempt's `ThrottlingError` or
-  `InternalServerError`: those say that nothing was applied, and invite a retry that could
-  apply the write twice. This holds for one attempt as well (`RetryPolicy.none()`), and for
-  transactions, whose later attempts would only return the earlier one's result.
+  later attempts were throttled, or the last attempt itself timed out, got a 5xx or an answer that
+  cannot be read), the call raises `WriteOutcomeUnknownError` too, not the last attempt's
+  `ThrottlingError` or `InternalServerError`: those say that nothing was applied, and invite a retry
+  that could apply the write twice. This holds for one attempt as well (`RetryPolicy.none()`), and
+  for transactions, whose later attempts would only return the earlier one's result.
 
 Table operations follow the same rule, settled by looking at the table:
 
