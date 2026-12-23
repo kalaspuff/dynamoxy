@@ -97,12 +97,16 @@ models without a version, or never loaded) read their item after the commit, one
 instance then holds what is stored, and a later `save()` of a versioned one cannot replace
 values it never saw. The commit succeeded either way, so `commit()` does not raise for this: if
 that read fails or the item is gone, the instance forgets its stored copy, as if it had not been
-loaded.
+loaded. After a read that failed it holds values from before the commit, so that `save()`, `put()`, a batch
+put, or a put or save in another transaction raises `ConditionalCheckFailedError`, or
+`VersionConflictError` for a model with a version, until you `refresh()` it
+([an instance behind its item](errors-and-retries.md#an-instance-behind-its-item)).
 
 Every instance is updated before the first `after_*` hook runs. When the commit is cancelled
 after DynamoDB applied it (`asyncio.timeout()`, a cancelled request), the instances are final
 all the same: an instance whose read was cut forgets its stored copy, and so do the ones after
-it, which are not read; the `after_*` hooks that had not run yet do not run. A commit cancelled
+it, which are not read; the `after_*` hooks that had not run yet do not run. The writes stay
+pending on their instances, so that the same `update()` made again is not applied twice. A commit cancelled
 (or failing in a `before_*` hook) while it plans, before it sends its request, can be committed
 again: nothing was written. One cancelled later (waiting for a connection slot, or after its
 request left) raises "committed already": commit a new transaction, with the same `token=` to
@@ -187,9 +191,10 @@ see [Retrying a request](errors-and-retries.md#retrying-a-request)).
 A commit cut after its request was sent (cancelled, or `WriteOutcomeUnknownError`) keeps each
 instance's write pending on the instance: the instance's next write alone settles it, as after a
 write of its own ([errors and retries](errors-and-retries.md#cancellation)), and `refresh()`
-ends it. A transaction settles nothing: a `tx.put()` or `tx.save()` of an instance whose cut
-`update()` was applied is canceled (`TransactionCanceledError`, as a version check fails) rather
-than replace what the update did; write the instance alone, or `refresh()` it, first.
+ends it. A transaction settles nothing: a `tx.put()`, `tx.save()` or `tx.update()` of an instance whose cut
+`update()` was applied is canceled (`TransactionCanceledError`, as a version check fails; a
+`tx.update()` of a transaction with a `token=` raises `ConditionalCheckFailedError` before it is sent,
+so that a repeat stays the same request) rather than replace what the update did, or apply it twice; write the instance alone, or `refresh()` it, first.
 
 ## Limits and costs
 

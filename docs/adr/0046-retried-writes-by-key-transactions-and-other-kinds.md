@@ -53,7 +53,8 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   raises the error the write alone raises (`ItemNotFoundError`, `VersionConflictError`,
   `ConditionalCheckFailedError`, `UniqueConstraintError`); an update by key reads the item back
   (consistently) and returns it, raising `ItemNotFoundError` when another writer deleted it
-  since, and `WriteOutcomeUnknownError` when the read fails; a delete returns `None`, since a transaction returns no item. Like any transaction, it
+  since, and `WriteOutcomeUnknownError` when the read fails, as does the update of an instance whose
+  item it reads back (of a model without a version); a delete returns `None`, since a transaction returns no item. Like any transaction, it
   does not plan again when another writer changes the unique values it read: its condition fails,
   and the caller retries. `create()`, `put()` and `save()` take no token: an instance's own
   pending writes settle them, a `create()` is idempotent by its condition, and a transaction with
@@ -69,12 +70,27 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
     derived for it (a repeat after the 10 minutes, when nothing wrote the item since): the
     transaction succeeds.
   * Settled, its instances become their items as stored now (an instance whose item no longer
-    holds its id forgets its stored copy) and its `after_*` hooks run. A repeat answered as the
-    same request returns as applied, as before.
+    holds its id forgets its stored copy, but for an `update(token=)`, which answers with the item
+    as stored now) and its `after_*` hooks run. They are never evaluated on what the instance held:
+    a retry may hold an older copy than the one the first attempt changed, and would carry the
+    item's version with values that are not the item's. A repeat answered as the same request
+    returns as applied, as before.
+* The request of a transaction with a token names no pending writes of its instances: its repeat, whose
+  instance has others, or none as it was read again, must be the same request. An update in it
+  of an instance with pending updates reads the item before the transaction is sent, and raises
+  `ConditionalCheckFailedError` when one of them left it, which `update(token=)` settles. One that
+  lands between that read and the commit is not seen.
 * A transaction whose commit is cut once its request may have been sent (cancelled, or
   `WriteOutcomeUnknownError` that its write ids did not settle) keeps each instance's write
-  pending on the instance, as a write alone does. The instance's next write settles it by the
-  rules of ADR 0044. A commit that succeeds clears its instances' pending writes.
+  pending on the instance, as a write alone does; so does one cancelled after it was applied, while
+  it reads its items back or runs its `after_*` hooks. An error of such a hook, or of loading the item
+  (an `after_load` hook, a value that does not decode), does not: it tells the
+  caller that the write was made, so nothing stays pending, and the same call again is another
+  write (alone and in a transaction, with a version or without). The instance's next write settles it by the
+  rules of ADR 0044. A commit that succeeds clears its instances' pending writes,
+  but for one with a token: it may be a repeat, which writes nothing, and writes cut after its first
+  attempt may be stored on top of it. The others stay pending then, and so does one that the call
+  settled and whose item is still stored.
 * Writes of an instance settle each other's, whatever their kind (the latest pending write that
   left the item as it is now):
   * a `create()`, `put()` or `save()` that finds a pending `update()` applied makes the instance
@@ -85,6 +101,10 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
     it settles them rather than replace what an update did with values that never saw it;
   * an `update()` that finds a pending `create()`/`put()`/`save()` applied applies on that item;
   * a `delete()` that finds a pending write applied is made again on that item.
+  A call that asks for what the pending write did (the same `update()`; a `create()`, `put()` or
+  `save()` of the values the instance held then, with the same condition) returns, and leaves the
+  other pending writes pending, since they may still land. (The first version wrote a conditional
+  `save()` again, whose condition its own first attempt had made false.)
   Generally, settling a pending write makes the instance what that write's answer would have
   made it, with the fields changed since it was called on top; for a `put()`/`save()` of the
   values the instance still holds, that is the instance's values, as ADR 0044 had it. A settling
@@ -103,6 +123,24 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   `VersionConflictError` for the instance's own write.) A token of a transaction DynamoDB
   canceled is used again here; should DynamoDB keep such tokens, which is not documented, the
   repeat raises `IdempotentParameterMismatchError`, as any retry after a canceled attempt would.
+* An instance never carries a version, or passes for up to date, with values that it neither read nor
+  computed from what is stored. When dynamoxy knows that a write of the instance was applied and
+  cannot read its item back, the instance is behind it (`ModelState.behind`), and so is one that
+  an update answers with, evaluated on the item its plan read, and one whose update left an item that
+  does not load (an `after_load` hook that raises, a value that does not decode). An update of such an
+  instance is never evaluated on its values, also when its version is the item's. Until it is read again, deleted, or a
+  write of it answers with the item, it refuses every write of the whole item: `save()`, `put()`,
+  batch puts, and the puts and saves of a transaction. The error is a `ConditionalCheckFailedError`,
+  with a version a `VersionConflictError`: what a conflict raises, so that a handler that refreshes
+  and tries again handles it, though nothing was sent. `create()`, which replaces nothing, and
+  `update()` are not refused. Only a caller that was told that the write was applied leaves an
+  instance behind: one that was cut stays pending, which is enough to settle it. An instance that
+  holds only the fields a projection read stays so until a write answers.
+  *Alternative*: a `save()` that reads the item first and puts the fields the application changed on
+  top. It was built and taken out again: it needs to know what the instance was loaded with, through
+  cut writes and hooks, and each case missed is a lost change, for a failure that is rare and whose
+  caller has usually just been told of it. One rule for every write of the whole item is also easier
+  to explain than one for `save()` and another for batch puts.
 * The call that settles a pending write and writes again on top of it runs its `before_*`
   hooks once, before the write that found the earlier one, as it runs its `after_*` hooks once
   (one call, one run of each hook; the first version ran the `before_*` hooks again for the
@@ -143,3 +181,6 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
 * Token writes cost twice the write units, and an update by key one strongly consistent read.
 * Retrying an instance's writes in any order no longer fails on its own earlier write; only a
   write that another writer's write followed still raises its conflict.
+* An instance keeps its last four pending writes. The next write does not know a fifth: with a
+  version it raises `VersionConflictError`; without one nothing tells, and an update made again is
+  applied twice. The guides say to `refresh()` an instance after four cut writes in a row.
