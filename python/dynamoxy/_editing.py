@@ -1,0 +1,240 @@
+"""Changing one stored item by reading it, changing what was read and writing the difference (ADR 0057).
+
+:class:`Edit` is what :meth:`dynamoxy.Repository.patch`, for a model with rules or hooks of the whole item, and
+:meth:`dynamoxy.Repository.rewrite`, for each item, have in common: the item is given to a function, which
+returns the instance to ``save()``, and a write that met another writer's starts over from the item as
+stored then.
+
+That ``save()`` is an ordinary one, hooks and overrides included, but for what it sends: while the instance's
+state holds a :class:`Basis`, the repository writes only the attributes that differ from the item as read, on
+condition that the item is still that one (:func:`unchanged`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import random
+from typing import TYPE_CHECKING, Any
+
+from dynamoxy._utils import stored_identity
+from dynamoxy.errors import (
+    ConditionalCheckFailedError,
+    DynamoxyError,
+    ItemAlreadyExistsError,
+    TransactionCanceledError,
+    TransactionConflictError,
+    UniqueConstraintError,
+    cancellation_reasons,
+)
+from dynamoxy.expressions import Condition, ExpressionBuilder, F, and_
+from dynamoxy.schema import WRITE_ID_ATTRIBUTE
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
+
+    from dynamoxy.repository import Repository
+    from dynamoxy.schema import ModelSchema
+
+__all__ = ["ATTEMPTS", "Basis", "Edit", "conflicts", "differences", "render", "unchanged"]
+
+#: The most attributes compared to tell that an item is unchanged. DynamoDB takes 300 operators in an
+#: expression: two for each attribute, and those of the caller's condition.
+MAX_COMPARED = 100
+
+#: The longest expression DynamoDB takes, in bytes.
+_MAX_EXPRESSION = 4096
+
+#: Times an item that other writers keep changing is written, each time from the item as stored
+#: then, and the bounds of the random delay between them.
+ATTEMPTS = 8
+_BASE_DELAY = 0.005
+_MAX_DELAY = 0.2
+
+
+class Basis:
+    """The item that one ``save()`` of an :class:`Edit` is made on, held by the state of the instance it saves.
+
+    Copies of the instance share it: a repository that overrides ``save()`` may save one. It serves one write.
+    """
+
+    __slots__ = ("check", "item", "keep_updated_at", "left", "open", "pending", "written")
+
+    def __init__(self, item: dict[str, Any], check: Callable[[dict[str, Any]], object] | None, keep: bool) -> None:
+        self.item = item
+        #: Given the item that would be stored, before it is: it raises to refuse it.
+        self.check = check
+        #: Whether ``updated_at`` stays as the instance has it.
+        self.keep_updated_at = keep
+        #: Whether a save of the instance is still this edit's.
+        self.open = True
+        #: Whether the write was applied (what its call raises then came after it), and the item it left.
+        self.written = False
+        self.left: dict[str, Any] | None = None
+        #: The write, when it was cut: its outcome is unknown to the caller.
+        self.pending: Any = None
+
+
+class Edit[M]:
+    """Reads, changes and writes one item, again from the start when another writer changed it meanwhile."""
+
+    def __init__(
+        self,
+        repository: Repository[M],
+        *,
+        condition: Condition | None = None,
+        check: Callable[[dict[str, Any]], object] | None = None,
+        keep_updated_at: bool = False,
+    ) -> None:
+        self.repository = repository
+        self.condition = condition
+        self.check = check
+        self.keep_updated_at = keep_updated_at
+        #: The last write that was tried, if any.
+        self.basis: Basis | None = None
+        #: The item was deleted (or is another model's by now): it stays so.
+        self.gone = False
+
+    @property
+    def written(self) -> bool:
+        """Whether the item was written."""
+        return self.basis is not None and self.basis.written
+
+    async def run(
+        self, item: dict[str, Any], change: Callable[[dict[str, Any]], Awaitable[tuple[M, dict[str, Any]] | None]]
+    ) -> Exception | None:
+        """Gives ``item`` (as stored) to ``change`` and saves the instance it returns.
+
+        ``change`` returns the item that its instance is a change of as well: the one given, unless it wrote
+        the item itself. ``None``: there is nothing to save.
+
+        Returns:
+            What ``save()`` raised, unless reading the item again helps. What ``change`` raises, and a
+            cancellation, is raised.
+        """
+        repository = self.repository
+        schema = repository.schema
+        key = schema.key_values(item)
+        for attempt in itertools.count(1):
+            self.basis = None
+            made = await change(item)
+            if made is None:
+                return None
+            instance, base = made
+            state = schema.state(instance)
+            assert state is not None, "a loaded instance has a state"
+            self.basis = state.basis = Basis(base, self.check, self.keep_updated_at)
+            try:
+                await repository.save(instance, condition=self.condition)
+            except Exception as error:  # noqa: BLE001 - returned, but for conflicts
+                if self.written or not isinstance(error, DynamoxyError) or not conflicts(error):
+                    return error
+                failure = error
+            else:
+                return None
+            finally:
+                self.basis.open = False
+                state.basis = None
+            if attempt > 1:
+                await asyncio.sleep(random.uniform(0, min(_MAX_DELAY, _BASE_DELAY * 2**attempt)))  # noqa: S311
+            now = await repository._get_raw(key)
+            if now is None or repository._not_own(now):
+                self.gone = True
+                return None
+            transient = isinstance(failure, (TransactionConflictError, TransactionCanceledError))
+            if not transient and stored_identity(now) == stored_identity(base):
+                return failure  # the item is the one that was read: a condition of the caller's does not hold
+            if attempt == ATTEMPTS:
+                failure.add_note(
+                    f"the item changed during each of {ATTEMPTS} attempts to change it. If no other writer changes it "
+                    "that often, the function of rewrite(), or a before_save hook, writes it itself: it must only "
+                    "change the instance (a function may also return None after writing the item in another way)."
+                )
+                return failure
+            item = now
+        raise AssertionError("unreachable")
+
+
+def conflicts(error: DynamoxyError) -> bool:
+    """Whether a write failed because of another write of the item: reading the item again helps."""
+    if isinstance(error, TransactionCanceledError):
+        codes = {reason.code for reason in cancellation_reasons(error)}
+        return "TransactionConflict" in codes and codes <= {"TransactionConflict", "ConditionalCheckFailed", "None"}
+    return isinstance(error, (ConditionalCheckFailedError, TransactionConflictError)) and not isinstance(
+        error, (UniqueConstraintError, ItemAlreadyExistsError)
+    )
+
+
+def _same(one: Any, other: Any) -> bool:
+    """Whether two stored values are one to DynamoDB."""
+    if type(one) is type(other) and isinstance(one, (str, bytes, bool, int)):  # most values, without a copy
+        return one == other
+    return stored_identity(one) == stored_identity(other)
+
+
+def differences(schema: ModelSchema, base: Mapping[str, Any], item: Mapping[str, Any]) -> tuple[list[str], bool]:
+    """The attributes that a write of ``item`` over ``base`` changes, and whether that is worth a write.
+
+    It is not when they are only those that every write changes: the write id, the version and ``updated_at``
+    (an item that has no version or time yet gets one).
+    """
+    changed = [name for name, value in item.items() if name not in base or not _same(base[name], value)]
+    changed += [name for name in base if name not in item]
+    automatic = {WRITE_ID_ATTRIBUTE} | {
+        spec.attribute
+        for spec in (schema.version_field, schema.updated_at_field)
+        if spec is not None and base.get(spec.attribute) is not None
+    }
+    return changed, any(name not in automatic for name in changed)
+
+
+def unchanged(schema: ModelSchema, stored: Mapping[str, Any], first: Iterable[str] = ()) -> Condition:
+    """The condition that an item is still ``stored``.
+
+    It compares the write id (which every model write changes), the attributes of ``first`` (those the write
+    changes), those of the model's fields, also the missing ones, and the other attributes ``stored`` has: up to
+    :data:`MAX_COMPARED` of them, in this order. What it cannot see is an attribute no field declares that
+    was added since by a write that left the write id: one that is not a model's, or any on a model with
+    ``write_ids=False``. A write of the changed attributes leaves such an attribute alone. A version is one of the
+    fields, and not enough by itself: applications that are not dynamoxy's do not change it.
+    """
+    assert schema.partition_key is not None
+    unique = (spec.attribute for spec in schema.unique_fields)
+    fields = (spec.attribute for spec in schema.fields.values())
+    names = dict.fromkeys((WRITE_ID_ATTRIBUTE, *unique, *first, *fields, *stored))
+    keys = schema._key_attribute_set
+    parts: list[Condition] = [F(schema.partition_key.attribute).exists()]
+    for name in [name for name in names if name not in keys][:MAX_COMPARED]:
+        if name not in stored:
+            parts.append(F(name).not_exists())
+        elif stored[name] is None:
+            parts.append(F(name).is_type("NULL"))
+        else:
+            parts.append(F(name) == stored[name])
+    return and_(*parts)
+
+
+def render(
+    table_name: str, key: dict[str, Any], item: dict[str, Any], changed: Iterable[str], condition: Condition
+) -> dict[str, Any]:
+    """The operation that stores the ``changed`` attributes of ``item`` on ``condition``.
+
+    An ``UpdateItem``, which leaves every other attribute alone; without changes, one that only checks the
+    condition. When the changes do not fit into an expression, a put of the whole ``item`` on the same condition.
+    """
+    builder = ExpressionBuilder()
+    sets = [f"{builder.name(name)} = {builder.value(item[name])}" for name in changed if name in item]
+    removes = [builder.name(name) for name in changed if name not in item]
+    sections = [f"{kind} {', '.join(parts)}" for kind, parts in (("SET", sets), ("REMOVE", removes)) if parts]
+    expression = " ".join(sections) or None
+    operation: dict[str, Any] = {"kind": "update", "key": key, "update_expression": expression}
+    if expression is not None and len(expression) > _MAX_EXPRESSION:
+        builder = ExpressionBuilder()
+        operation = {"kind": "put", "item": item}
+    return {
+        **operation,
+        "table_name": table_name,
+        "condition_expression": builder.condition(condition),
+        "return_values_on_condition_check_failure": "ALL_OLD",
+        **builder.arguments(),
+    }

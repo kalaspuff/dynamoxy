@@ -56,8 +56,8 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
+from dynamoxy._editing import Edit, differences, render, unchanged
 from dynamoxy._patching import (
-    CREATED,
     EMPTY_PATCH,
     AllFields,
     CheckedSet,
@@ -65,21 +65,11 @@ from dynamoxy._patching import (
     Given,
     missing_for_upsert,
     patch_actions,
-    patched_actions,
+    patched,
+    read_back,
     whole_rules,
 )
-from dynamoxy._rewriting import (
-    APPLIED_PUTS,
-    APPLIED_UPDATES,
-    ATTEMPTS,
-    MAX_SEGMENTS,
-    Rewrite,
-    conflict_delay,
-    conflicts,
-    decode_rewrite_cursor,
-    sending,
-    unchanged,
-)
+from dynamoxy._rewriting import MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
 from dynamoxy._utils import MISSING, maybe_await, stored_identity
 from dynamoxy.client import renewed_deadline
 from dynamoxy.constraints import (
@@ -101,7 +91,6 @@ from dynamoxy.errors import (
     ItemDecodeError,
     ItemNotFoundError,
     TransactionCanceledError,
-    TransactionConflictError,
     UniqueConstraintError,
     ValidationError,
     VersionConflictError,
@@ -156,6 +145,7 @@ from dynamoxy.schema import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
 
+    from dynamoxy._editing import Basis
     from dynamoxy._rewriting import Place
     from dynamoxy.client import Client
     from dynamoxy.query import DecodeErrorHandler
@@ -432,8 +422,8 @@ class _WritePlan:
         # kept pending (keep_snapshot), or at once for a write of a transaction, whose instance
         # the application may change before the commit.
         self.snapshot: dict[str, Any] | None = None
-        # The call of the patch() that made this update from the whole item: its actions, condition and upsert.
-        self.patch: tuple[tuple[UpdateAction, ...], Condition | None, bool] | None = None
+        # The call of the patch() that made this write from the whole item: its values and condition.
+        self.patch: tuple[dict[str, Any], Condition | None] | None = None
         # A write alone: the owner's field values when it was called (references, not copies).
         self.called: dict[str, Any] | None = None
 
@@ -496,20 +486,10 @@ class _WritePlan:
             or any(stored_identity(item.get(name)) != stored_identity(value) for name, value in guarded.items())
         )
 
-    def note_applied(self) -> None:
-        """Records that the write was applied (an update also for :meth:`Repository.patch`)."""
-        self.written = True
-        applied = APPLIED_UPDATES.get()
-        if applied is not None and self.mode == "update":
-            applied.append((self.repository.table_name, stored_identity(self.key)))
-
     async def finalize(self, attributes: dict[str, Any] | None) -> None:
         """Makes the instance the item the write left, then runs the ``after_*`` hooks."""
         await self.apply(attributes)
         self.applied = True
-        applied = APPLIED_PUTS.get()
-        if applied is not None and self.mode in ("create", "put", "save"):
-            applied.append(self.owner)
         if self.after is not None:
             await self.after()
 
@@ -529,44 +509,42 @@ class _WritePlan:
             kind = operation.pop("kind")
             method, name, returns = _SINGLE_OPERATIONS[kind]
             try:
-                with sending():
-                    output = await client.call(
-                        method,
-                        name,
-                        table=repository.table_name,
-                        model=repository.model_class,
-                        return_values=returns,
-                        **operation,
-                    )
+                output = await client.call(
+                    method,
+                    name,
+                    table=repository.table_name,
+                    model=repository.model_class,
+                    return_values=returns,
+                    **operation,
+                )
             except ConditionalCheckFailedError as error:
                 raise repository._conflict(self, error, error.item) from error
             except WriteOutcomeUnknownError as error:
                 attributes = await self._settle(error, name)
             else:
                 attributes = output["attributes"]
-            self.note_applied()
+            self.written = True
             await self.finalize(attributes)
             return attributes
         try:
-            with sending():
-                await client.call(
-                    "transact_write_items",
-                    "TransactWriteItems",
-                    table=repository.table_name,
-                    model=repository.model_class,
-                    transact_items=self.plan.operations,
-                )
+            await client.call(
+                "transact_write_items",
+                "TransactWriteItems",
+                table=repository.table_name,
+                model=repository.model_class,
+                transact_items=self.plan.operations,
+            )
         except TransactionCanceledError as error:
             raise repository._cancellation(self, error) from error
         except WriteOutcomeUnknownError as error:
             # The item and its guards are written together: the item holding this write's id
             # proves that the guard items were written (or deleted) too.
             attributes = await self._settle(error, "TransactWriteItems")
-            self.note_applied()
+            self.written = True
             if attributes is not None:  # an update: the item as the consistent read found it
                 await self.finalize(attributes)
                 return attributes
-        self.note_applied()
+        self.written = True
         if self.mode != "update":
             await self.finalize(None)
         return None
@@ -608,7 +586,7 @@ class _WritePlan:
             else f"{operation} of {model} settled: the item and its guards are deleted",
             {"operation": operation, "table": repository.table_name, "model": model},
         )
-        return item if self.mode == "update" else None
+        return item if self.plan.operations[0]["kind"] == "update" else None
 
 
 class Repository[M]:
@@ -1369,6 +1347,7 @@ class Repository[M]:
         *,
         version_seed: str | None = None,
         write_seed: str | None = None,
+        keep_updated_at: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
         """Validates and computes the stored item. Returns (item, changes to apply, expected version).
 
@@ -1386,8 +1365,9 @@ class Repository[M]:
             now = self.client._utcnow()
             if schema.created_at_field is not None and values.get(schema.created_at_field.name) is None:
                 changes[schema.created_at_field.name] = now
-            if schema.updated_at_field is not None:
-                changes[schema.updated_at_field.name] = now
+            updated_at = schema.updated_at_field
+            if updated_at is not None and not (keep_updated_at and values.get(updated_at.name) is not None):
+                changes[updated_at.name] = now
         expected: str | None = None
         if schema.version_field is not None:
             expected = values.get(schema.version_field.name)
@@ -1803,6 +1783,8 @@ class Repository[M]:
         already in this call), and a conflict with another pending write is left to that call.
         """
         state = self.schema.state(instance)
+        if state is not None and state.basis is not None and state.basis.open and mode != "create":
+            return await self._write_changes(instance, mode, condition, state, state.basis)
         pending = list(state.pending or ()) if state is not None else []
         write = await self._plan_put(instance, mode, condition, standalone=True, hooked=settling)
         # Another writer changed the unique values since the instance was loaded: the guards are
@@ -1830,6 +1812,70 @@ class Repository[M]:
             raise
         if state is not None:
             state.pending = None
+        return instance
+
+    async def _write_changes(
+        self, instance: M, mode: WriteMode, condition: Condition | None, state: ModelState, basis: Basis
+    ) -> M:
+        """The ``save()`` of an instance that ``rewrite()`` or ``patch()`` changed (ADR 0057).
+
+        The item is prepared as by any other ``save()``, but only the attributes that differ from ``basis`` are
+        written, on condition that the stored item is still that one. Nothing is sent when there are none; with a
+        ``condition``, a request that only checks it. It never plans or settles anything again:
+        :class:`~dynamoxy._editing.Edit` reads the item again.
+        """
+        schema = self.schema
+        hooks = self.client.hooks
+        self._refuse_partial(instance, f"{mode}()")  # before any hook
+        if hooks.has("before_save", type(instance)):
+            await hooks.run("before_save", instance, self._context(mode))
+        prepared = self._prepare(instance, mode, keep_updated_at=basis.keep_updated_at)
+        item, changes, expected = prepared
+        if basis.check is not None:
+            basis.check(item)
+        changed, writes = differences(schema, basis.item, item)
+        if not writes:
+            changed = []
+            if condition is None:
+                return instance
+        parts = [unchanged(schema, basis.item, changed)]
+        if condition is not None:
+            parts.append(condition)
+        key = schema.key_values(item)
+        plan = _Plan()
+        plan.add(render(self.table_name, key, item, changed, and_(*parts)), ("item", mode))
+        if writes and schema.unique_fields:
+            self._plan_guards(plan, basis.item, item, key, schema.unique_fields)
+
+        async def apply(attributes: dict[str, Any] | None, read: bool = True) -> None:
+            if not writes:
+                return
+            basis.open, basis.written = False, True
+            # The attributes that others added since are in what an update returns; a transaction returns nothing.
+            basis.left = attributes or item
+            self._apply(instance, changes, basis.left)
+
+        async def after() -> None:
+            if writes and hooks.has("after_save", type(instance)):
+                await hooks.run("after_save", instance, self._context(mode))
+
+        write_id = item[WRITE_ID_ATTRIBUTE] if writes and schema.write_ids else None
+        write = _WritePlan(
+            self, plan, mode, key, expected, apply, after, prepared=prepared, write_id=write_id, loaded=True
+        )
+        write.owner = instance
+        try:
+            await write.execute()
+        except BaseException as error:
+            self._keep_pending(state, [], write, error)
+            if state.pending and state.pending[-1] is write:
+                basis.pending = write
+                # The item it left may hold what no instance has (another writer's attribute), as an update's does.
+                write.mode = "update"
+                if schema.version_field is not None:
+                    write.new_version = item.get(schema.version_field.attribute)
+            raise
+        state.pending = None
         return instance
 
     async def _settle_by_put(
@@ -2415,17 +2461,13 @@ class Repository[M]:
             field = schema.created_at_field
             actions_list.append(schema._path(field.attribute).set_if_not_exists(field.codec.encode(now)))
             automatic[field.name] = MISSING
-        values_from = instance  # what the fields that no action changes hold, if anything tells
         completion: dict[str, Any] = {}  # what an upsert writes when it creates the item
         rendered_from: dict[str, Any] | None = None
         if upsert:
-            created_by_patch = CREATED.get()
-            if created_by_patch is not None and any(action is created_by_patch[0] for action in actions):
-                values_from = created_by_patch[1]
-            provided = self._field_values_of(target) if values_from is None else {}
+            provided = self._field_values_of(target) if instance is None else {}
             # What default factories that take data (pydantic) get: the key and the set values.
-            known = {**self._key_field_values(target), **literals} if values_from is None else {}
-            completion_actions, completion = self._upsert_completion(values_from, touched, provided, known)
+            known = {**self._key_field_values(target), **literals} if instance is None else {}
+            completion_actions, completion = self._upsert_completion(instance, touched, provided, known)
             actions_list.extend(completion_actions)
         # Not the stored copy of an instance behind its item: it may miss another writer's change.
         loaded = state.stored if state is not None and state.loaded and not (fresh or state.behind) else None
@@ -2504,8 +2546,8 @@ class Repository[M]:
                     raise
             elif stored_old is not None:
                 known.update(schema.decode_stored(stored_old))
-            elif values_from is not None:
-                known.update(schema.values(values_from))
+            elif instance is not None:
+                known.update(schema.values(instance))
             else:
                 known.update(completion)  # an upsert that creates the item writes these values
             known.update(assigned)
@@ -3007,8 +3049,7 @@ class Repository[M]:
         """Sets the fields that ``values`` names and returns the new state: an update from data.
 
         For the body of a PATCH request, an admin form, a message: data whose names and values are
-        not trusted. ``target``, ``condition``, ``upsert`` and ``token`` are :meth:`update`'s,
-        which writes the item::
+        not trusted. ``target``, ``condition``, ``upsert`` and ``token`` are :meth:`update`'s::
 
             await users.patch(
                 User.user_id.eq("u1"), body.model_dump(exclude_unset=True), fields=[User.name, User.nickname]
@@ -3027,10 +3068,12 @@ class Repository[M]:
         * **Rules of the whole item** hold: a model with ``@dynamoxy.validator`` methods, pydantic
           model validators or validators that take a ``ValidationInfo`` refuses values that do not
           fit the item as stored, and ``before_save`` hooks run on it (so that a field they encrypt
-          is encrypted). For such models the item is read first (a loaded instance has it), and
-          written only while it is the one that was read; when another writer changed it, the
-          patch is made again from the item as stored then, a few times. Validators and hooks run
-          for each. Other models take one write and no read.
+          is encrypted). A patch of such a model reads the item, assigns the values and calls :meth:`save`,
+          which writes the attributes that changed, only while the item is the one that was read (ADR 0057):
+          ``before_save`` and ``after_save`` hooks run, not those of an update, and an overridden ``save()``
+          sees the patch. When another writer changed the item, that starts over from the item as stored
+          then, a few times. When nothing changes, nothing is written. ``upsert`` and ``token`` are
+          refused. Other models take one write and no read, by :meth:`update`.
         * **None** empties a field that can be ``None``, and is refused by the others, also when
           they have a default. A name left out leaves the field as it is.
         * **No values** (``{}``) write nothing: ``updated_at``, the version and the write id stay,
@@ -3050,15 +3093,32 @@ class Repository[M]:
             ConditionalCheckFailedError: ``condition`` did not hold, or other writers kept changing
                 the item while the patch was made.
             ValueError: ``fields`` names something that is not a field.
+            TypeError: ``upsert`` or ``token`` is given for a model with rules or hooks of the whole item.
             DynamoxyError: As :meth:`update` raises.
         """
-        actions, given = patch_actions(self.schema, values, fields)
+        rules = whole_rules(self)
+        if rules is not None and (upsert or token is not None):
+            model = self.model_class.__name__
+            what, instead = (
+                ("upsert=True", "create() the item when patch() raises ItemNotFoundError")
+                if upsert
+                else (
+                    "token=",
+                    "for a retry that is applied once, load the item, assign the values and tx.save() it in "
+                    "client.transaction(token=...)",
+                )
+            )
+            raise TypeError(
+                f"{model}.patch({what}): {model} has {rules}, so that its patches read the item, change it and "
+                f"save() it, which takes no {what}: {instead}"
+            )
+        actions, given = patch_actions(self.schema, values, fields, whole=rules is not None)
+        if given and rules is not None:
+            return await self._patch_whole(target, given, condition)
         if upsert and given and self._own(target) is None:  # without values, nothing is created
             missing = missing_for_upsert(self.schema, given.keys() | self._field_values_of(target).keys())
             if missing is not None:
                 raise missing
-        if given and whole_rules(self) is not None:
-            return await self._patch_whole(target, actions, given, condition, upsert, token)
         # Through update(), whose overrides (auditing, tenant checks) see every patch, empty ones too.
         reset = EMPTY_PATCH.set(not actions)
         try:
@@ -3069,157 +3129,123 @@ class Repository[M]:
     async def _patch_whole(
         self,
         target: M | KeyValue[M] | tuple[KeyValue[M], ...] | Mapping[str, Any],
-        asked: Sequence[UpdateAction],
         given: Mapping[str, Given],
         condition: Condition[M] | None,
-        upsert: bool,
-        token: str | None,
     ) -> M:
-        """:meth:`patch` of a model whose rules or ``before_save`` hooks need the whole item (ADR 0050).
+        """:meth:`patch` of a model whose rules or ``before_save`` hooks need the whole item (ADR 0057).
 
-        The item is written only while it is the one the actions were made for. When it is not, the
-        patch is made again from the item as stored then.
+        The item is read, changed and saved as an instance of its own: ``target`` stays as it is until the
+        patch is stored, and becomes the item as stored then.
         """
         schema = self.schema
-        assert schema.partition_key is not None
         own = self._own(target)
         state = schema.state(own) if own is not None else None
+        pending = list(state.pending or ()) if state is not None else []
+        version = schema.version_field
+        expected = schema.adapter.get(own, version.name) if own is not None and version is not None else None
+        called = _held_values(schema, own) if own is not None else {}
+        values = {name: _copied(entry.value) for name, entry in given.items()}  # the caller may change its own
+        given = {name: Given(entry.shown, values[name], entry.encoded) for name, entry in given.items()}
+        call = (values, condition)
         key = self._write_key(target)
-        call = (tuple(asked), condition, upsert)
-        if own is not None and state is not None and state.pending:
-            # An earlier write, cut after it was sent, may have been applied (ADR 0046). The same patch
-            # is then done, as update() recognises the same update. Another write is settled first, since
-            # the item it left is what the patch must be made for.
-            stored = await self._get_raw(key)
-            earlier = self._own_pending(state.pending, stored)
-            if earlier is not None and earlier.patch is not None and self._same_update(earlier.patch, call):
-                assert stored is not None
-                self._emit_settled("update")
-                self._assign_written(own, stored, "update", applied=False)
-                others = [write for write in state.pending if not write.is_same(earlier)]
-                await self._end_settled(own, state, others, earlier)
-                return own
-            pending, before, found = list(state.pending), _Before(schema, own, state), None
-            settled = state.stored
-            try:
-                try:
-                    await self._update(own, (), None, False)
-                except ItemNotFoundError:
-                    if not upsert:  # it was not applied, and this patch may create the item
-                        raise
-                else:
-                    # The others may still be on their way, and that update left the version they check:
-                    # one that lands before the patch is written is settled by it.
-                    found = self._own_pending(pending, self._stored(own))
-                    state.pending = [write for write in pending if found is None or not write.is_same(found)] or None
-                    self._stand_on(own, state.pending or ())
-                    settled = state.stored
-                return await self._patch_stored(target, given, condition, upsert, token, call)
-            except BaseException as error:
-                # Until the patch is written the instance stays as it was, with what it did not save.
-                self._unsettled(own, state, pending, found, before, settled, error)
-                raise
-        return await self._patch_stored(target, given, condition, upsert, token, call)
+        settled: tuple[_WritePlan, dict[str, Any]] | None = None
 
-    async def _patch_stored(
+        async def change(item: dict[str, Any]) -> tuple[M, dict[str, Any]] | None:
+            nonlocal settled
+            earlier = self._own_pending(pending, item)
+            if earlier is not None:
+                # A write of the instance that was cut left the item so (ADR 0046): this patch, which is then
+                # done, or another one, on whose item the patch is made.
+                self._emit_settled("patch")
+                if earlier.patch is not None and self._same_patch(earlier.patch, call):
+                    settled = earlier, item
+                    return None
+            elif version is not None and expected and item.get(version.attribute) != expected:
+                raise self._version_conflict(key, expected, item)
+            return patched(schema, self._load(copy.deepcopy(item)), given), item
+
+        stored = await self._get_raw(key)
+        if stored is None or self._not_own(stored):
+            raise self._not_found(key, stored, "does not exist")
+        edit = Edit(self, condition=condition, check=lambda item: read_back(schema, item, self))
+        failure: BaseException | None = None
+        try:
+            failure = await edit.run(stored, change)
+        except BaseException as error:
+            failure = error
+            raise
+        finally:
+            if failure is not None and own is not None and state is not None and edit.basis is not None:
+                self._keep_cut_patch(own, state, pending, edit.basis, called, call)
+        if failure is not None:
+            raise failure
+        if edit.gone:
+            raise self._not_found(key, None, "does not exist")
+        if settled is not None and own is not None and state is not None:
+            earlier, stored = settled
+            self._assign_written(own, stored, "patch", applied=False)
+            await self._end_settled(own, state, [write for write in pending if not write.is_same(earlier)], earlier)
+            return own
+        basis = edit.basis
+        assert basis is not None
+        written = basis.left is not None
+        left = basis.left if basis.left is not None else basis.item
+        if own is None:
+            return self._load_written(left, "patch", applied=written)
+        assert state is not None
+        try:
+            self._assign_written(own, left, "patch", applied=written)
+        except Exception:
+            if written:
+                state.pending = None
+                self._fall_behind(own)
+            raise
+        state.pending = None
+        return own
+
+    def _keep_cut_patch(
         self,
-        target: M | KeyValue[M] | tuple[KeyValue[M], ...] | Mapping[str, Any],
-        given: Mapping[str, Given],
-        condition: Condition[M] | None,
-        upsert: bool,
-        token: str | None,
-        call: tuple[tuple[UpdateAction, ...], Condition | None, bool],
-    ) -> M:
-        """:meth:`_patch_whole`, once no earlier write of the instance is found stored."""
-        schema = self.schema
-        assert schema.partition_key is not None
-        own = self._own(target)
-        state = schema.state(own) if own is not None else None
-        key = self._write_key(target)
-        base = self._stored(own) if own is not None else None
-        loaded = base is not None  # with the instance: it may be stale
-        if base is None:
-            base = await self._get_raw(key)
-        item = (self.table_name, stored_identity(key))
-        attempt = 0
-        while True:
-            attempt += 1
-            if (base is None and not upsert) or (base is not None and self._not_own(base)):
-                raise self._not_found(key, base, "does not exist")
-            try:
-                actions, made = await patched_actions(self, target, given, base)
-            except (ValidationError, ItemDecodeError):
-                if not loaded:
-                    raise
-                # What refuses the values, or does not decode, may have changed since the instance was loaded.
-                loaded, now = False, await self._get_raw(key)
-                if stored_identity(now) == stored_identity(base):
-                    raise
-                version = schema.version_field
-                expected = schema.adapter.get(own, version.name) if version is not None else None
-                if version is not None and expected and (now or {}).get(version.attribute) != expected:
-                    raise self._version_conflict(key, expected, now) from None
-                base = now
-                continue
-            loaded = False
-            same = (
-                unchanged(schema, base)
-                if base is not None
-                else schema._path(schema.partition_key.attribute).not_exists()
-            )
-            applied: list[Any] = []
-            reset = APPLIED_UPDATES.set(applied)
-            before = list(state.pending or ()) if state is not None else []
-            created = CREATED.set((actions[0], made) if base is None and actions else None)
-            try:
-                return await self.update(
-                    target,
-                    *actions,
-                    condition=same if condition is None else and_(condition, same),
-                    upsert=base is None,  # an item that is there keeps what the patch does not change
-                    token=token,
-                )
-            except DynamoxyError as error:
-                if item in applied:
-                    raise  # written: what failed came after (an after_update hook)
-                if isinstance(error, VersionConflictError) or not (
-                    conflicts(error) or (isinstance(error, ItemNotFoundError) and upsert)
-                ):
-                    raise
-                if attempt > 1:
-                    await asyncio.sleep(conflict_delay(attempt))
-                now = await self._get_raw(key)
-                if token is not None and not self._patched_again(token, error, base, now):
-                    raise  # made again, it would be another request with the used token (ADR 0056)
-                transient = isinstance(error, (TransactionConflictError, TransactionCanceledError))
-                if attempt == ATTEMPTS or (not transient and stored_identity(now) == stored_identity(base)):
-                    raise  # the caller's condition does not hold, or the others are faster
-                base = now
-            finally:
-                APPLIED_UPDATES.reset(reset)
-                CREATED.reset(created)
-                for write in (state.pending or ()) if state is not None else ():
-                    if not any(write is one for one in before):
-                        write.patch = call  # cut: the same patch sent again recognises it
+        own: M,
+        state: ModelState,
+        pending: list[_WritePlan],
+        basis: Basis,
+        called: dict[str, Any],
+        call: tuple[dict[str, Any], Condition | None],
+    ) -> None:
+        """What a :meth:`patch` that raised leaves of its write on the instance ``own``.
 
-    def _patched_again(
-        self, token: str, error: DynamoxyError, base: dict[str, Any] | None, now: dict[str, Any] | None
-    ) -> bool:
-        """Whether a patch with ``token``, made for ``base`` and refused, may be made again for ``now`` (ADR 0056).
-
-        Only when DynamoDB canceled it for its condition, and it can never be applied: the condition
-        names the write id of ``base``, which no other write stores.
+        One that was applied: ``own`` holds the item it left. One whose outcome its caller does not know
+        stays pending, as an update does: the same patch again finds it (ADR 0046).
         """
-        canceled = error if isinstance(error, TransactionCanceledError) else error.__cause__
-        written = (base or {}).get(WRITE_ID_ATTRIBUTE)
-        if not isinstance(canceled, TransactionCanceledError) or written is None:
-            return False
-        if not any(reason.code == "ConditionalCheckFailed" for reason in cancellation_reasons(canceled)):
-            return False
-        if (now or {}).get(WRITE_ID_ATTRIBUTE) == written:
-            return False
-        sent = getattr(canceled, "_sent_token", None)
-        return sent is not None and self.client._used_up.used_up(token, sent)
+        if basis.left is not None:
+            state.pending = None
+            try:
+                self._assign_written(own, basis.left, "patch")
+            except Exception:  # noqa: BLE001 - the patch's own error is raised
+                self._fall_behind(own)
+        write = basis.pending
+        if write is None:
+            return
+
+        async def after() -> None:
+            hooks = self.client.hooks
+            if hooks.has("after_save", type(own)):
+                await hooks.run("after_save", own, self._context("save"))
+
+        write.owner, write.after, write.patch = own, after, call
+        write.snapshot = {name: _copied(value) for name, value in called.items()}
+        state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
+        if basis.left is not None:
+            self._stand_on(own, state.pending)
+
+    @staticmethod
+    def _same_patch(
+        first: tuple[dict[str, Any], Condition | None], second: tuple[dict[str, Any], Condition | None]
+    ) -> bool:
+        """Whether two calls of :meth:`patch` give the same values, on the same condition."""
+        return not _differs(first[0], second[0]) and Repository._same_update(
+            ((), first[1], False), ((), second[1], False)
+        )
 
     def patch_actions(
         self,
@@ -3872,6 +3898,7 @@ class Repository[M]:
         max_read_units: float | None = None,
         page_size: int = 100,
         consistent: bool = False,
+        keep_updated_at: bool = False,
         on_decode_error: Callable[[ItemDecodeError, dict[str, Any]], M | Awaitable[M | None] | None] | None = None,
         on_error: Callable[[Exception, M], object] | None = None,
         on_progress: Callable[[RewriteResult], object] | None = None,
@@ -3879,7 +3906,9 @@ class Repository[M]:
         """Rewrites the stored items of the model, for backfills and migrations.
 
         Scans the table and calls ``transform`` with each item: it changes and returns the instance
-        to have it written with :meth:`save`, or returns ``None`` to leave the item as it is.
+        to have it written with :meth:`save`, or returns ``None`` to leave the item as it is. That
+        ``save()`` writes only the attributes that differ from the stored ones, and nothing (no
+        ``after_save`` hooks either) when none do: the item counts as skipped.
         Every item is handled at least once: a run that continues from a cursor, and a write that met
         another writer's, give an item to ``transform`` again, so ``transform`` must recognise an
         item that needs nothing any more, and what it does to other items must bear being repeated.
@@ -3900,12 +3929,10 @@ class Repository[M]:
 
             result = await users.rewrite(upgrade, segments=4, max_read_units=200, on_progress=store_cursor)
 
-        A write replaces only the item that was read: its version, if it has one, the write id and
-        the attributes are compared (up to 100). Not seen, and lost, is an attribute that no field
-        declares, added since, or a change past those 100, by a write that leaves the write id:
-        any that is not a dynamoxy model's, and every write of a model with ``write_ids=False``. An
-        item that changed is read again and given to ``transform`` again, up to 8 times, and one
-        that was deleted stays deleted.
+        An item is written only while it is the one that was read: its version, if it has one, the write id
+        and the attributes are compared (up to 100, those that change first). An attribute that another writer
+        added since, which no field declares, stays. An item that changed is read again and given to
+        ``transform`` again, up to 8 times, and one that was deleted stays deleted.
 
         Args:
             transform: Sync or async. Return the instance given (or a ``copy.replace()`` of it).
@@ -3920,6 +3947,8 @@ class Repository[M]:
                 after a crash.
             consistent: Scan with strong consistency (twice the read units). Writes are safe without
                 it; it includes items written right before the scan reached them.
+            keep_updated_at: Leave ``updated_at()`` as it is stored, or as ``transform`` sets it, rather than
+                set it to now. An item without one gets one.
             on_decode_error: Given each item that does not decode, with its error (see
                 :meth:`dynamoxy.query.Query.on_decode_error`). It may return the item converted,
                 ``repository.from_item(converted)``, which is written in place of the stored one
@@ -3965,6 +3994,7 @@ class Repository[M]:
             max_read_units=max_read_units,
             page_size=page_size,
             consistent=consistent,
+            keep_updated_at=keep_updated_at,
             on_decode_error=on_decode_error,
             on_error=on_error,
             on_progress=on_progress,
@@ -4149,14 +4179,13 @@ class Repository[M]:
                 if owner is not None:
                     operations.append(self._operation("condition_check", owner, key=fix.owner))
         try:
-            with sending():
-                await self.client.call(
-                    "transact_write_items",
-                    "TransactWriteItems",
-                    table=self.table_name,
-                    model=self.model_class,
-                    transact_items=operations,
-                )
+            await self.client.call(
+                "transact_write_items",
+                "TransactWriteItems",
+                table=self.table_name,
+                model=self.model_class,
+                transact_items=operations,
+            )
         except TransactionCanceledError as error:
             codes = {reason.code for reason in cancellation_reasons(error)}
             if "ConditionalCheckFailed" in codes and codes <= {"ConditionalCheckFailed", "None"}:

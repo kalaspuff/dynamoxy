@@ -31,11 +31,19 @@ import copy
 import functools
 import types
 import typing
+import warnings
 from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, ClassVar, Never, Self, cast, overload, override
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, PydanticUndefinedAnnotation, RootModel
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    PydanticDeprecatedSince20,
+    PydanticUndefinedAnnotation,
+    RootModel,
+)
 from pydantic import ValidationError as PydanticValidationError
 from pydantic._internal._model_construction import ModelMetaclass, init_private_attributes
 from pydantic_core import PydanticUndefined, SchemaValidator
@@ -134,6 +142,15 @@ class PydanticAdapter:
         except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout: unknown
             return True
 
+    @functools.cached_property
+    def informed(self) -> frozenset[str]:
+        """The fields with a validator that takes a ``ValidationInfo``: it may need the other fields."""
+        try:
+            fields = _model_node(self.model)[1]["fields"]
+            return frozenset(name for name, field in fields.items() if _takes_info(field["schema"]))
+        except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout
+            return frozenset()
+
     def replaced(self, instance: Any, values: Mapping[str, Any]) -> tuple[Any, list[FieldError]]:
         """A copy of ``instance`` with new ``values``, given as pydantic's input, validated as a whole.
 
@@ -154,10 +171,6 @@ class PydanticAdapter:
         clone.__dict__.update({name: validated.__dict__[name] for name in self.model.model_fields})
         object.__setattr__(clone, "__pydantic_fields_set__", instance.__pydantic_fields_set__ | values.keys())
         return clone, []
-
-    def constructed(self, values: Mapping[str, Any]) -> tuple[Any, list[FieldError]]:
-        """A new instance of ``values`` by field name, given as pydantic's input (as :meth:`replaced` returns it)."""
-        return self._validated(dict(values))
 
     def _validated(self, values: dict[str, Any]) -> tuple[Any, list[FieldError]]:
         try:
@@ -557,28 +570,36 @@ class _InfoValidatorError(Exception):
     """A field's schema is a plain validator that takes a ``ValidationInfo`` (it cannot be left out)."""
 
 
+def _model_node(model: type[BaseModel]) -> tuple[Any, Any, list[Any]]:
+    """The core schemas of a model and of its fields, without its model validators, and the definitions they use.
+
+    Raises:
+        KeyError: The core schema has another layout.
+    """
+    definitions: list[Any] = []
+    validators = ("function-before", "function-after", "function-wrap")
+    node: Any = model.__pydantic_core_schema__
+    while node["type"] != "model":
+        if node["type"] == "definitions":
+            definitions.extend(node["definitions"])
+        elif node["type"] == "definition-ref":
+            reference = node["schema_ref"]
+            node = next(entry for entry in definitions if entry.get("ref") == reference)
+            continue
+        elif node["type"] not in validators:
+            raise KeyError(node["type"])
+        node = node["schema"]
+    fields = node["schema"]
+    while fields["type"] in validators:
+        fields = fields["schema"]  # model validators of mode="before" (and root validators)
+    if fields["type"] != "model-fields":
+        raise KeyError(fields["type"])
+    return node, fields, definitions
+
+
 def _field_validation(model: type[BaseModel], name: str) -> Any:
     """``validate_python`` of a validator of the field's core schema, or ``None`` if there is none."""
-    definitions: list[Any] = []
-    node: Any = model.__pydantic_core_schema__
-    while node.get("type") != "model":
-        kind = node.get("type")
-        if kind == "definitions":
-            definitions.extend(node["definitions"])
-            node = node["schema"]
-        elif kind == "definition-ref":
-            node = next((entry for entry in definitions if entry.get("ref") == node["schema_ref"]), None)
-            if node is None:
-                return None
-        elif kind in ("function-before", "function-after", "function-wrap"):  # model validators
-            node = node["schema"]
-        else:
-            return None
-    fields = node["schema"]
-    while fields.get("type") in ("function-before", "function-after", "function-wrap"):
-        fields = fields["schema"]  # model validators of mode="before" (and root validators)
-    if fields.get("type") != "model-fields" or name not in fields["fields"]:
-        return None
+    node, fields, definitions = _model_node(model)
     try:
         schema = _without_info_validators(fields["fields"][name]["schema"])
     except _InfoValidatorError:
@@ -772,6 +793,10 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
         def copy(self, *, include: Any = None, **options: Any) -> Self:
             # Pydantic's deprecated copy(), which does not go through __copy__(). As long as pydantic has it, its
             # copies are loaded and partial as the instance is; one of some fields only (include=) is a new instance.
+            # Pydantic's own warning names its caller, which is the next line, and Python hides it there.
+            warnings.warn(
+                "The `copy` method is deprecated; use `model_copy` instead.", PydanticDeprecatedSince20, stacklevel=2
+            )
             clone = super().copy(include=include, **options)
             state = state_of(self)
             if state is not None and include is None:

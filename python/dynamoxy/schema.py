@@ -66,6 +66,7 @@ from dynamoxy.expressions import Condition, KeyValue, Path
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
+    from dynamoxy._editing import Basis
     from dynamoxy.client import Client
     from dynamoxy.codecs import DateTimeFormat
     from dynamoxy.repository import Repository
@@ -776,6 +777,8 @@ class ModelState:
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0046).
+        basis: While ``rewrite()`` or ``patch()`` saves the instance: the item it was read from (ADR 0057).
+            Copies share it, pickles leave it out.
     """
 
     stored: dict[str, Any] | None = None
@@ -786,6 +789,7 @@ class ModelState:
     #: read makes anew (``uuid4``), as this one made them. Of the stored item it names only.
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
     behind: bool = False
+    basis: Basis | None = None
 
     @property
     def loaded(self) -> bool:
@@ -793,7 +797,9 @@ class ModelState:
         return self.stored is not None
 
     def __copy__(self) -> ModelState:
-        return ModelState(self.stored, self.repository, self.partial, made=self.made, behind=self.behind)
+        return ModelState(
+            self.stored, self.repository, self.partial, made=self.made, behind=self.behind, basis=self.basis
+        )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ModelState:
         return ModelState(
@@ -802,6 +808,7 @@ class ModelState:
             copy.deepcopy(self.partial, memo),
             made=copy.deepcopy(self.made, memo),  # the memo keeps the stored item the same object
             behind=self.behind,
+            basis=self.basis,
         )
 
     def __reduce__(self) -> tuple[type[ModelState], tuple[Any, ...]]:

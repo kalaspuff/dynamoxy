@@ -173,8 +173,8 @@ def before_each_write(
     async def race(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         nonlocal left
         item = None
-        if request.operation == "PutItem":
-            item = request.params["item"]
+        if request.operation == "UpdateItem":
+            item = request.params["key"]
         elif request.operation == "TransactWriteItems":
             item = next(op["item"] for op in request.params["transact_items"] if "doc_id" in op.get("item", {}))
         if item is not None and left:
@@ -422,7 +422,7 @@ async def test_an_item_that_keeps_changing_fails_after_some_attempts(
     before_each_write(notes.client, update, times=1000)
     with pytest.raises(dynamoxy.ConditionalCheckFailedError) as caught:
         await notes.rewrite(raise_level)
-    assert "the function writes it itself" in caught.value.__notes__[0]
+    assert "a before_save hook, writes it itself" in caught.value.__notes__[0]
     failures: list[tuple[type, str]] = []
     result = await notes.rewrite(raise_level, on_error=lambda error, note: failures.append((type(error), note.note_id)))
     assert (result.failed, result.read) == (1, 2)
@@ -508,6 +508,7 @@ async def test_another_applications_change_after_the_transforms_own_write_is_kep
         await tally.save()
         if calls == 1:  # it leaves the version
             await tallies.table.update({"note_id": "n0"}, F(attribute).set(theirs))
+        tally.level += 1
         return tally
 
     assert counts(await tallies.rewrite(transform)) == (1, 1, 0, 0)
@@ -525,7 +526,7 @@ async def test_a_transform_that_writes_an_instance_without_write_ids_is_no_confl
         await tally.increment(Tally.level)
         return tally
 
-    assert counts(await tallies.rewrite(transform)) == (1, 1, 0, 0)
+    assert counts(await tallies.rewrite(transform)) == (1, 0, 1, 0), "nothing was left to write"
     assert calls == 1
     assert (await stored(tallies))["n0"]["level"] == 1
 
@@ -702,10 +703,10 @@ async def test_an_after_load_hook_that_raises_goes_to_on_error(notes: Repository
 
     notes.client.hook("after_load", Note)(refuse)
     with pytest.raises(LookupError):
-        await notes.rewrite(raise_level)
+        await notes.rewrite(lambda note: None)
     failures: list[tuple[str, str]] = []
     result = await notes.rewrite(
-        lambda note: note,
+        raise_level,
         on_error=lambda error, note: failures.append((type(error).__name__, note.note_id)),
         on_decode_error=lambda error, item: None,
     )
@@ -744,6 +745,11 @@ async def test_an_item_whose_after_save_hook_raises_was_written(
         await repository.rewrite(add_one)
 
 
+def add_ten(doc: Doc) -> Doc:
+    doc.level += 10
+    return doc
+
+
 async def test_an_item_deleted_at_the_last_attempt_is_skipped(docs: Repository[Doc], others: dynamoxy.Client) -> None:
     await docs.create(Doc(doc_id="d1", slug="s1"))
     theirs = others.model(Doc)
@@ -758,7 +764,7 @@ async def test_an_item_deleted_at_the_last_attempt_is_skipped(docs: Repository[D
             await theirs.delete(Doc.doc_id.eq("d1"))
 
     before_each_write(docs.client, interfere, times=100)
-    assert counts(await docs.rewrite(lambda doc: doc)) == (1, 0, 1, 0)
+    assert counts(await docs.rewrite(add_ten)) == (1, 0, 1, 0)
     assert writes == 8
     assert await stored(docs) == {}
 
@@ -905,13 +911,13 @@ async def test_failures_of_the_service_always_end_the_rewrite() -> None:
             ({"lose_response": True}, dynamoxy.WriteOutcomeUnknownError),
         ):
             reports: list[Any] = []
-            testing.inject_fault(client, operation="PutItem", **fault)  # type: ignore[arg-type]
+            testing.inject_fault(client, operation="UpdateItem", **fault)  # type: ignore[arg-type]
             if error is dynamoxy.WriteOutcomeUnknownError:  # and the read that would settle it fails
                 testing.inject_fault(client, operation="GetItem", error="throttling")
             with pytest.raises(error):
                 await notes.rewrite(raise_level, on_error=lambda error, note: reports.append(error))  # noqa: B023
             assert reports == []
-        testing.inject_fault(client, operation="PutItem", lose_response=True)
+        testing.inject_fault(client, operation="UpdateItem", lose_response=True)
         assert (await notes.rewrite(raise_level)).failed == 0, "settled by its write id"
         assert {item["level"] for item in (await stored(notes)).values()} == {1}
 
