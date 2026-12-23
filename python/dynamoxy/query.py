@@ -2,7 +2,7 @@
 
 Every builder method returns a new query, so queries can be shared and extended::
 
-    recent = orders.query(customer_id="c1").descending().limit(20)
+    recent = orders.query(Order.customer_id.eq("c1")).descending().limit(20)
     async for order in recent.filter(Order.total > 100):
         ...
     page = await recent.page()  # one request
@@ -1539,7 +1539,7 @@ class Query[T](_Reader[T]):
         Allowed: ``=``, ``<``, ``<=``, ``>``, ``>=``, ``between`` or ``begins_with`` on the sort key,
         one per query (DynamoDB takes one sort key condition). It replaces the ``begins_with`` that
         model queries add for templated sort keys with a constant prefix
-        (``orders.query(customer_id="c1").where(Order.sk.begins_with("ORDER#2026"))``).
+        (``orders.query(Order.customer_id.eq("c1")).where(Order.sk.begins_with("ORDER#2026"))``).
         Conditions on other attributes go in :meth:`filter`.
 
         Raises:

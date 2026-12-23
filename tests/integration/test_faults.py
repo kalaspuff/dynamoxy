@@ -65,7 +65,7 @@ async def test_throttling_is_retried(client: dynamoxy.Client) -> None:
 async def test_retries_give_up(client: dynamoxy.Client) -> None:
     testing.inject_fault(client, operation="GetItem", error="throttling", times=5)
     with testing.capture_events(client, "request.gave_up") as events, pytest.raises(dynamoxy.ThrottlingError) as caught:
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     error = caught.value
     assert (error.retryable, error.attempts, error.operation) == (True, 3, "GetItem")
     assert error.duration is not None
@@ -89,7 +89,7 @@ async def test_retryable_errors(client: dynamoxy.Client, fault: str, expected: t
     await client.model(Event).put(event(1))
     testing.inject_fault(client, operation="GetItem", error=fault, times=3)
     with pytest.raises(expected) as caught:
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     assert caught.value.retryable  # type: ignore[attr-defined]
     # A write whose attempts all failed: a 5xx may have been applied ("the operation may have
     # succeeded or failed"), so the outcome is unknown; other errors applied nothing.
@@ -128,7 +128,7 @@ async def test_errors_that_are_not_retried(client: dynamoxy.Client) -> None:
     assert (caught.value.retryable, caught.value.attempts) == (False, 1)
     testing.inject_fault(client, error="access_denied")
     with pytest.raises(dynamoxy.AccessDeniedError):
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
 
 
 SIGNATURE_EXPIRED = (
@@ -145,7 +145,7 @@ async def test_clock_skew_is_retried_once_at_once(client: dynamoxy.Client) -> No
     # Still refused: the clock is off, which the error says (not IAM's AccessDeniedError).
     testing.inject_fault(client, error="InvalidSignatureException", message=SIGNATURE_EXPIRED, times=3)
     with pytest.raises(dynamoxy.ClockSkewError, match="synchronize it") as caught:
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     assert not isinstance(caught.value, dynamoxy.AccessDeniedError)
     assert (caught.value.attempts, caught.value.code) == (2, "InvalidSignatureException")
     # The retry after the SDK corrected its clock was refused too: retrying cannot help until
@@ -155,7 +155,7 @@ async def test_clock_skew_is_retried_once_at_once(client: dynamoxy.Client) -> No
     # Other signature errors are access denied, and not retried.
     testing.inject_fault(client, error="InvalidSignatureException", message="The request signature does not match")
     with pytest.raises(dynamoxy.AccessDeniedError) as denied:
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     assert (denied.value.retryable, denied.value.attempts) == (False, 1)
 
 
@@ -194,7 +194,7 @@ async def test_throttling_errors_carry_their_reasons(client: dynamoxy.Client) ->
         testing.capture_events(client, "request.throttled") as events,
         pytest.raises(dynamoxy.ThrottlingError) as caught,
     ):
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     arn = f"arn:aws:dynamodb:us-east-1:000000000000:table/{table}"
     reason = dynamoxy.ThrottlingReason("TableReadKeyRangeThroughputExceeded", arn)
     assert caught.value.reasons == (reason,)
@@ -207,7 +207,7 @@ async def test_throttling_errors_carry_their_reasons(client: dynamoxy.Client) ->
         testing.capture_events(client, "request.throttled") as events,
         pytest.raises(dynamoxy.ThrottlingError) as caught,
     ):
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     assert caught.value.reasons == ()
     assert all("reasons" not in entry.fields for entry in events)
 
@@ -216,8 +216,8 @@ async def test_faults_target_tables_and_run_out(client: dynamoxy.Client) -> None
     testing.inject_fault(client, table=client.table_name("users"), error="ValidationException", times=1)
     await client.model(Event).put(event(1)), "other tables are not affected"
     with pytest.raises(dynamoxy.ValidationError):
-        await client.model(User).get("u1")
-    assert await client.model(User).get("u1") is None, "the fault was used up"
+        await client.model(User).get(User.user_id.eq("u1"))
+    assert await client.model(User).get(User.user_id.eq("u1")) is None, "the fault was used up"
 
 
 async def test_fault_handles_count_the_calls_they_affect(client: dynamoxy.Client) -> None:
@@ -248,11 +248,11 @@ async def test_faults_can_wait_for_calls_and_last_until_cancelled(client: dynamo
     fault = testing.inject_fault(client, operation="GetItem", error="ValidationException", times=None)
     for _ in range(3):
         with pytest.raises(dynamoxy.ValidationError):
-            await events.get("s", 1)
+            await events.get(Event.stream.eq("s"), Event.seq.eq(1))
     assert (fault.triggered, fault.remaining, fault.pending) == (3, None, True)
     assert fault.cancel()
     assert not fault.cancel()
-    assert await events.get("s", 1) is not None
+    assert await events.get(Event.stream.eq("s"), Event.seq.eq(1)) is not None
     # clear_faults() and clear() drop pending faults, which their handles report.
     first = testing.inject_fault(client, error="internal", times=None)
     testing.clear_faults(client)
@@ -260,7 +260,7 @@ async def test_faults_can_wait_for_calls_and_last_until_cancelled(client: dynamo
     testing.clear(client)
     assert not first.pending
     assert not second.pending
-    assert await events.get("s", 1) is None, "clear() emptied the table"
+    assert await events.get(Event.stream.eq("s"), Event.seq.eq(1)) is None, "clear() emptied the table"
 
 
 async def test_faults_name_a_model_or_a_physical_table() -> None:
@@ -273,7 +273,7 @@ async def test_faults_name_a_model_or_a_physical_table() -> None:
         assert fault.table == client.table_name("users")
         await client.model(Event).put(event(1))
         with pytest.raises(dynamoxy.ValidationError):
-            await client.model(User).get("u1")
+            await client.model(User).get(User.user_id.eq("u1"))
         assert fault.triggered == 1
         with pytest.raises(ValueError, match=r"lacks the client's table_prefix 'test-'.*client.table_name\('users'\)"):
             testing.inject_fault(client, table="users", error="throttling")
@@ -316,7 +316,7 @@ async def test_fault_mistakes_are_refused_before_anything_is_stored(
 async def test_other_error_codes_are_taken_as_they_are(client: dynamoxy.Client, code: str) -> None:
     fault = testing.inject_fault(client, operation="GetItem", error=code)
     with pytest.raises(dynamoxy.ServiceError) as caught:
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     assert caught.value.code == code
     assert fault.triggered == 1
 
@@ -339,11 +339,11 @@ async def test_slow_attempts_time_out_and_are_retried() -> None:
     ) as client:
         await client.create_tables(Event)
         testing.inject_fault(client, operation="GetItem", latency=0.5)
-        assert await client.model(Event).get("s", 1) is None
+        assert await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1)) is None
         assert client.metrics().operations["GetItem"].attempts == 2
         testing.inject_fault(client, operation="GetItem", latency=0.5, times=2)
         with pytest.raises(dynamoxy.TransportError, match="no response within") as caught:
-            await client.model(Event).get("s", 1)
+            await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         assert caught.value.retryable
 
 
@@ -361,7 +361,7 @@ async def test_total_timeout_ends_a_call_across_its_attempts() -> None:
             testing.capture_events(client, "request.gave_up") as gave_up,
             pytest.raises(dynamoxy.TransportError, match=r"left of total_timeout \(0\.2 seconds\)") as caught,
         ):
-            await client.model(Event).get("s", 1)
+            await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         assert asyncio.get_running_loop().time() - started < 2
         assert caught.value.retryable
         assert [entry.fields["reason"] for entry in gave_up] == ["total_timeout"]
@@ -500,14 +500,14 @@ async def test_model_writes_recognise_their_own_earlier_attempt(client: dynamoxy
     testing.inject_fault(client, operation="PutItem", lose_response=True)
     await notes.save(note)
     assert note.version not in (None, created_version)
-    assert (await notes.get_or_raise("n1")).version == note.version
+    assert (await notes.get_or_raise(Note.note_id.eq("n1"))).version == note.version
 
     # An increment is not sent again: a consistent read finds its id.
     await users.create(User(user_id="u1", email="ada@example.com", name="Ada"))
     testing.inject_fault(client, operation="UpdateItem", lose_response=True)
     updated = await users.update({"user_id": "u1"}, User.visits.increment(1))
     assert updated.visits == 1
-    assert (await users.get_or_raise("u1")).visits == 1, "applied once"
+    assert (await users.get_or_raise(User.user_id.eq("u1"))).visits == 1, "applied once"
     assert client.metrics().operations["UpdateItem"].attempts == 1
 
 
@@ -628,7 +628,7 @@ async def test_transactions_are_sent_again_after_a_lost_response(client: dynamox
     testing.inject_fault(client, operation="TransactWriteItems", lose_response=True)
     await users.create(User(user_id="u1", email="ada@example.com", name="Ada"))
     assert client.metrics().operations["TransactWriteItems"].attempts == 2
-    assert await users.get("u1") is not None
+    assert await users.get(User.user_id.eq("u1")) is not None
 
 
 async def test_slow_operations_emit_events() -> None:
@@ -636,8 +636,8 @@ async def test_slow_operations_emit_events() -> None:
         await client.create_tables(Event)
         testing.inject_fault(client, operation="GetItem", latency=0.3)
         with testing.capture_events(client, "request.slow") as events:
-            await client.model(Event).get("s", 1)
-            await client.model(Event).get("s", 1)
+            await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
+            await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         assert len(events) == 1
         assert events[0].fields["operation"] == "GetItem"
 
@@ -650,7 +650,7 @@ async def test_unprocessed_batch_items_are_sent_again(client: dynamoxy.Client) -
     assert await events.count() == 40
     assert {entry.kind for entry in emitted} == {dynamoxy.EventKind.BATCH_UNPROCESSED}
     testing.inject_fault(client, operation="BatchGetItem", unprocessed=True, times=1)
-    found = await events.batch_get([Event.key("s", seq) for seq in range(40)])
+    found = await events.batch_get([Event.key(Event.stream.eq("s"), Event.seq.eq(seq)) for seq in range(40)])
     assert len(found) == 40
 
 
@@ -700,7 +700,7 @@ async def test_a_batch_request_that_fails_after_its_attempts_is_sent_again(clien
     assert await events.count() == 40
     assert [entry.kind for entry in emitted] == [dynamoxy.EventKind.BATCH_UNPROCESSED]
     testing.inject_fault(client, operation="BatchGetItem", error="internal", times=3)
-    assert len(await events.batch_get([Event.key("s", seq) for seq in range(40)])) == 40
+    assert len(await events.batch_get([Event.key(Event.stream.eq("s"), Event.seq.eq(seq)) for seq in range(40)])) == 40
 
 
 async def test_batches_report_the_requests_that_failed_in_every_round() -> None:
@@ -720,7 +720,7 @@ async def test_batches_report_the_requests_that_failed_in_every_round() -> None:
         await events.batch_put([event(seq) for seq in range(3)])
         testing.inject_fault(client, operation="BatchGetItem", error="internal", times=1000)
         with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
-            await events.batch_get([Event.key("s", seq) for seq in range(3)])
+            await events.batch_get([Event.key(Event.stream.eq("s"), Event.seq.eq(seq)) for seq in range(3)])
         assert isinstance(caught.value.error, dynamoxy.InternalServerError)
         assert [kind for kind, _ in caught.value.unprocessed] == ["get"] * 3
 
@@ -976,7 +976,7 @@ async def test_max_connections_bounds_the_requests_in_flight() -> None:
         testing.inject_fault(client, operation="GetItem", latency=0.2, times=5)
         started = asyncio.get_running_loop().time()
         with testing.capture_events(client, "request.queued") as queued:
-            found = await asyncio.gather(*(events.get("s", seq) for seq in range(5)))
+            found = await asyncio.gather(*(events.get(Event.stream.eq("s"), Event.seq.eq(seq)) for seq in range(5)))
         # Two at a time: three rounds of 0.2 s, and the three calls that waited say so.
         assert found == [None] * 5
         assert asyncio.get_running_loop().time() - started >= 0.5  # 0.6 nominal; Windows' clock ticks every ~15.6 ms
@@ -1009,6 +1009,6 @@ async def test_a_flush_of_a_key_waits_for_an_earlier_one_resending_it(first: str
 
         async with writer:
             await asyncio.gather(older(), newer())
-        stored = await events.get(stream="s", seq=1, consistent=True)
+        stored = await events.get(Event.stream.eq("s"), Event.seq.eq(1), consistent=True)
         assert stored is not None
         assert stored.kind == "new", "the last write queued wins"

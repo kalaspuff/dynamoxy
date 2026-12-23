@@ -18,7 +18,7 @@ async def test_loaded_models_compare_by_value(client: dynamoxy.Client) -> None:
     await client.create_tables(Account)
     accounts = client.model(Account)
     created = await accounts.create(Account(account_id="a1", owner="Ada", handle="ada"))
-    loaded = await accounts.get_or_raise("a1")
+    loaded = await accounts.get_or_raise(dynamoxy.attr(Account.account_id).eq("a1"))
     assert loaded.is_loaded
     assert loaded == created
     version = created.version
@@ -36,7 +36,7 @@ async def test_existing_models_through_a_subclass(client: dynamoxy.Client) -> No
     contacts = client.model(ContactRecord)
     existing = Contact(contact_id="c1", email="ada@example.com", name="Ada")
     await contacts.create(ContactRecord.model_validate(existing.model_dump()))
-    loaded = await contacts.get_or_raise("c1")
+    loaded = await contacts.get_or_raise(dynamoxy.attr(ContactRecord.contact_id).eq("c1"))
     assert isinstance(loaded, Contact)
     assert loaded == ContactRecord.model_validate(existing.model_dump())
     with pytest.raises(dynamoxy.UniqueConstraintError):
@@ -51,7 +51,7 @@ async def test_model_copies_track_their_own_stored_item(client: dynamoxy.Client)
     await accounts.create(bob)
     # The guard transition of `ada` uses what `ada` knows about its stored item, not `bob`'s.
     await accounts.update(ada, dynamoxy.attr(Account.handle).set("ada2"))
-    assert (await accounts.get_or_raise("a1")).handle == "ada2"
+    assert (await accounts.get_or_raise(dynamoxy.attr(Account.account_id).eq("a1"))).handle == "ada2"
     await accounts.create(Account(account_id="a3", owner="Cy", handle="ada"))  # free again
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await accounts.create(Account(account_id="a4", owner="Di", handle="bob"))  # still taken
@@ -76,9 +76,12 @@ async def test_aliased_fields_read_back_their_stored_values(client: dynamoxy.Cli
     stored = await searches.table.get({"search_id": "s1"})
     assert stored is not None
     assert (stored["query"], stored["owner_name"]) == ("dynamodb", "ada")
-    loaded = await searches.get_or_raise("s1")
+    loaded = await searches.get_or_raise(dynamoxy.attr(SavedSearch.search_id).eq("s1"))
     assert (loaded.search_query, loaded.owner_name) == ("dynamodb", "ada")
-    assert [found.search_query async for found in searches.query(index="by_owner", owner_name="ada")] == ["dynamodb"]
+    assert [
+        found.search_query
+        async for found in searches.query(dynamoxy.attr(SavedSearch.owner_name).eq("ada"), index="by_owner")
+    ] == ["dynamodb"]
     loaded.hits = 1
     await loaded.save()  # writes back the stored value, not the default
     stored = await searches.table.get({"search_id": "s1"})
@@ -109,7 +112,7 @@ async def test_fields_with_a_codec_of_their_own_may_be_optional(client: dynamoxy
         dynamoxy.attr(Reminder.data).set({"a": [1]}),
         dynamoxy.attr(Reminder.state).set("on"),
     )
-    loaded = await Reminder.get(client, "r1", consistent=True)
+    loaded = await Reminder.get(client, dynamoxy.attr(Reminder.reminder_id).eq("r1"), consistent=True)
     assert loaded is not None
     assert (loaded.due, loaded.data, loaded.state) == (moment, {"a": [1]}, "on")
     await loaded.update(dynamoxy.attr(Reminder.due).remove(), dynamoxy.attr(Reminder.data).set(None))
@@ -118,7 +121,7 @@ async def test_fields_with_a_codec_of_their_own_may_be_optional(client: dynamoxy
     stored = await client.table("reminders").get({"reminder_id": "r1"}, consistent=True)
     assert stored is not None
     assert not {"due", "data", "state"} & set(stored), "None is not stored"
-    assert await Reminder.get(client, "r1", consistent=True) == loaded
+    assert await Reminder.get(client, dynamoxy.attr(Reminder.reminder_id).eq("r1"), consistent=True) == loaded
 
 
 class Counted(dynamoxy.PydanticModel, abstract=True):
@@ -151,14 +154,22 @@ async def test_subclasses_inherit_the_defaults_and_required_fields_of_their_base
     assert article.views == 0
     await article.increment(dynamoxy.attr(Article.views))
     await article.increment(dynamoxy.attr(Counted.views))
-    assert (await client.model(Article).get_or_raise("a1", consistent=True)).views == 2
+    assert (
+        await client.model(Article).get_or_raise(dynamoxy.attr(Article.article_id).eq("a1"), consistent=True)
+    ).views == 2
     # An item stored before the base class had the field reads its default.
     await client.table("pydantic-articles").put({"article_id": "a2", "title": "Old"})
-    assert await Article.get(client, "a2", consistent=True) == Article(article_id="a2", title="Old")
+    assert await Article.get(client, dynamoxy.attr(Article.article_id).eq("a2"), consistent=True) == Article(
+        article_id="a2", title="Old"
+    )
     story = await Story.create(client, story_id="s1")
     assert (story.views, story.title) == (10, "untitled")
     assert Counted.model_fields["views"].default == 0, "the base keeps its own defaults"
-    found = await Article.query(client, article_id="a1").filter(dynamoxy.attr(Article.views) == 2).all()
+    found = (
+        await Article.query(client, dynamoxy.attr(Article.article_id).eq("a1"))
+        .filter(dynamoxy.attr(Article.views) == 2)
+        .all()
+    )
     assert [each.article_id for each in found] == ["a1"]
 
 
@@ -187,12 +198,15 @@ async def test_models_may_use_enum_values(client: dynamoxy.Client) -> None:
     assert (created.finish, created.gsi1pk) == ("gloss", "FINISH#gloss")
     [stored] = await client.table("paints").scan().all()
     assert (stored["finish"], stored["finishes"]) == ("gloss", ["matte"])
-    loaded = await paints.get_or_raise("p1")
+    loaded = await paints.get_or_raise(dynamoxy.attr(Paint.paint_id).eq("p1"))
     assert (loaded.finish, loaded.finishes) == ("gloss", ["matte"])
     await paints.save(loaded)
     await paints.update(loaded, dynamoxy.attr(Paint.finishes).append([Finish.GLOSS]))
-    assert (await paints.get_or_raise("p1")).finishes == ["matte", "gloss"]
-    assert [paint.paint_id for paint in await paints.query(index=Paint.by_finish, finish="gloss").all()] == ["p1"]
+    assert (await paints.get_or_raise(dynamoxy.attr(Paint.paint_id).eq("p1"))).finishes == ["matte", "gloss"]
+    assert [
+        paint.paint_id
+        for paint in await paints.query(dynamoxy.attr(Paint.finish).eq(Finish.GLOSS), index=Paint.by_finish).all()
+    ] == ["p1"]
     assert await paints.scan().filter(dynamoxy.attr(Paint.finish) == Finish.GLOSS).count() == 1
 
 
@@ -214,7 +228,7 @@ async def test_models_may_refer_to_classes_declared_later(client: dynamoxy.Clien
     shipments = client.model(Shipment)
     nested = Destination(city="Oslo", next=Destination(city="Bergen"))
     await Shipment.create(client, shipment_id="s1", address=nested, stops=[Destination(city="Lund")])
-    loaded = await shipments.get_or_raise("s1")
+    loaded = await shipments.get_or_raise(dynamoxy.attr(Shipment.shipment_id).eq("s1"))
     assert loaded.address == nested
     assert loaded.stops == [Destination(city="Lund")]
 
@@ -251,10 +265,10 @@ async def test_root_model_fields_are_stored_as_their_root(client: dynamoxy.Clien
     await parcels.create(Parcel(parcel_id="P1", labels=Labels(["fragile"]), size=Dimensions({"width": 2})))
     [stored] = await client.table("parcels").scan().all()
     assert (stored["labels"], stored["size"]) == (["fragile"], {"width": 2})
-    loaded = await parcels.get_or_raise("P1")
+    loaded = await parcels.get_or_raise(dynamoxy.attr(Parcel.parcel_id).eq("P1"))
     assert (loaded.labels, loaded.size) == (Labels(["fragile"]), Dimensions({"width": 2}))
     await parcels.update(loaded, dynamoxy.attr(Parcel.labels).append(Labels(["heavy"])))
-    assert (await parcels.get_or_raise("P1")).labels == Labels(["fragile", "heavy"])
+    assert (await parcels.get_or_raise(dynamoxy.attr(Parcel.parcel_id).eq("P1"))).labels == Labels(["fragile", "heavy"])
     assert await parcels.scan().filter(dynamoxy.attr(Parcel.labels).contains("heavy")).count() == 1
 
 
@@ -263,10 +277,14 @@ async def test_default_factories_may_take_the_data(client: dynamoxy.Client) -> N
     parcels = client.model(Parcel)
     assert (await parcels.create(Parcel(parcel_id="P1"))).slug == "p1"
     await client.table("parcels").put({"parcel_id": "P2"})  # written without the attribute
-    loaded = await parcels.get_or_raise("P2")
+    loaded = await parcels.get_or_raise(dynamoxy.attr(Parcel.parcel_id).eq("P2"))
     assert (loaded.slug, loaded.labels) == ("p2", Labels([]))
-    await parcels.update(Parcel.key("P3"), dynamoxy.attr(Parcel.size).set(Dimensions({"width": 1})), upsert=True)
-    assert (await parcels.get_or_raise("P3")).slug == "p3"
+    await parcels.update(
+        Parcel.key(dynamoxy.attr(Parcel.parcel_id).eq("P3")),
+        dynamoxy.attr(Parcel.size).set(Dimensions({"width": 1})),
+        upsert=True,
+    )
+    assert (await parcels.get_or_raise(dynamoxy.attr(Parcel.parcel_id).eq("P3"))).slug == "p3"
 
 
 class Member(dynamoxy.PydanticModel, table="pydantic-members"):
@@ -299,17 +317,25 @@ async def test_values_given_outside_instances_run_the_fields_validators(client: 
     members = client.model(Member)
     created = await members.create(Member(handle="Ada", email="Ada@Example.com"))
     assert (created.handle, created.email) == ("ada", "ada@example.com")
-    assert await members.get(" Ada ") == created
-    assert await members.query(index=Member.by_email, email="ADA@example.com").all() == [created]
-    assert Member.key("ADA") == {"handle": "ada"}
+    assert await members.get(dynamoxy.attr(Member.handle).eq(" Ada ")) == created
+    assert await members.query(dynamoxy.attr(Member.email).eq("ADA@example.com"), index=Member.by_email).all() == [
+        created
+    ]
+    assert Member.key(dynamoxy.attr(Member.handle).eq("ADA")) == {"handle": "ada"}
 
     with pytest.raises(dynamoxy.ValidationError, match=r"Member\.name: String should have at least 3 characters"):
-        await members.update(Member.key("ada"), dynamoxy.attr(Member.name).set("x"))
-    updated = await members.update(Member.key("ada"), dynamoxy.attr(Member.email).set(" B@Example.COM "))
+        await members.update(Member.key(dynamoxy.attr(Member.handle).eq("ada")), dynamoxy.attr(Member.name).set("x"))
+    updated = await members.update(
+        Member.key(dynamoxy.attr(Member.handle).eq("ada")), dynamoxy.attr(Member.email).set(" B@Example.COM ")
+    )
     assert updated.email == "b@example.com"
     assert (await members.table.get({"handle": "ada"}) or {})["email"] == "b@example.com"
-    assert await members.query(index=Member.by_email, email="B@EXAMPLE.com").all() == [updated]
+    assert await members.query(dynamoxy.attr(Member.email).eq("B@EXAMPLE.com"), index=Member.by_email).all() == [
+        updated
+    ]
     # Validators that take a ValidationInfo run on instances only.
-    assert (await members.update(Member.key("ada"), dynamoxy.attr(Member.visits).set(5))).visits == 5
+    assert (
+        await members.update(Member.key(dynamoxy.attr(Member.handle).eq("ada")), dynamoxy.attr(Member.visits).set(5))
+    ).visits == 5
     with pytest.raises(pydantic.ValidationError, match="too many visits"):
         Member(handle="b", email="b@b", name="abc", visits=301)

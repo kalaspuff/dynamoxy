@@ -42,7 +42,7 @@ async def accounts(client: dynamoxy.Client) -> dynamoxy.Repository[Account]:
 async def test_a_fraction_in_an_int_field_is_not_truncated(accounts: dynamoxy.Repository[Account]) -> None:
     await accounts.table.put({"account_id": "a1", "credits": Decimal("2.5")})  # another writer
     with pytest.raises(dynamoxy.ItemDecodeError, match="credits: cannot decode a stored Decimal as int") as caught:
-        await accounts.get("a1")
+        await accounts.get(Account.account_id.eq("a1"))
     assert caught.value.errors[0].value == Decimal("2.5")
     assert (await accounts.table.get({"account_id": "a1"}) or {})["credits"] == Decimal("2.5")
 
@@ -50,7 +50,7 @@ async def test_a_fraction_in_an_int_field_is_not_truncated(accounts: dynamoxy.Re
 async def test_text_in_a_bool_field_is_not_converted(accounts: dynamoxy.Repository[Account]) -> None:
     await accounts.table.put({"account_id": "a1", "active": "false"})  # bool("false") is True
     with pytest.raises(dynamoxy.ItemDecodeError, match="active: cannot decode a stored str as bool"):
-        await accounts.get("a1")
+        await accounts.get(Account.account_id.eq("a1"))
 
 
 async def test_a_fraction_in_an_int_key_does_not_read_another_items_key(client: dynamoxy.Client) -> None:
@@ -61,7 +61,7 @@ async def test_a_fraction_in_an_int_key_does_not_read_another_items_key(client: 
     # Truncated, the first item read as the second one's key, and delete() or update() of it
     # changed the second item.
     with pytest.raises(dynamoxy.ItemDecodeError, match="at: cannot decode a stored Decimal as int"):
-        await readings.query(sensor="s1").all()
+        await readings.query(Reading.sensor.eq("s1")).all()
     stored = await readings.table.scan(consistent=True).all()
     assert sorted(str(item["at"]) for item in stored) == ["1700000000", "1700000000.5"]
 
@@ -108,7 +108,7 @@ async def test_keys_stored_in_another_form_address_their_item(client: dynamoxy.C
     key = {"pk": f"DEVICE#{str(device_id).upper()}", "day": "20260102"}
     await devices.table.put({**key, "device_id": str(device_id).upper(), "since": "20250101", "name": "a"})
 
-    [device] = await devices.query(pk=key["pk"]).all()
+    [device] = await devices.query(Device.pk.eq(key["pk"])).all()
     assert (device.device_id, device.day) == (device_id, date(2026, 1, 2))
     assert device.primary_key() == key
     assert Device(device_id=device_id, day=date(2026, 1, 2), since=date(2025, 1, 1)).primary_key() != key
@@ -160,7 +160,7 @@ async def test_json_values_read_their_numbers_as_json_does(client: dynamoxy.Clie
     hooks = client.model(Hook)
     payload: dict[str, dynamoxy.JsonValue] = {"ratio": 0.5, "count": 3, "rows": [{"x": 1.25}, None, "s"], "on": True}
     await hooks.create(Hook(hook_id="h1", payload=payload, state={"zoom": 1.5, "tabs": [2, 2.5]}, raw={"r": 0.5}))
-    stored = await hooks.get_or_raise("h1")
+    stored = await hooks.get_or_raise(Hook.hook_id.eq("h1"))
     assert stored.payload == payload
     assert (type(stored.payload["ratio"]), type(stored.payload["count"])) == (float, int)
     assert stored.state == {"zoom": 1.5, "tabs": [2, 2.5]}
@@ -176,7 +176,7 @@ async def test_json_values_read_their_numbers_as_json_does(client: dynamoxy.Clie
         Hook(hook_id="h2", payload={"at": Decimal("1.5")})  # type: ignore[dict-item]
     pydantic_hooks = client.model(PydanticHook)
     await pydantic_hooks.create(PydanticHook(hook_id="h1", payload=payload))
-    read = await pydantic_hooks.get_or_raise("h1")
+    read = await pydantic_hooks.get_or_raise(dynamoxy.attr(PydanticHook.hook_id).eq("h1"))
     assert read.payload == payload
     as_json = json.loads(read.model_dump_json())
     assert as_json == {"hook_id": "h1", "payload": payload}, "numbers, not the strings pydantic makes of Decimals"

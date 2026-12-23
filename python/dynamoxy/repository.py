@@ -4,16 +4,16 @@
 
     users = client.model(User)  # or a subclass with domain queries
     await users.create(User(user_id="u1", email="ada@example.com", name="Ada"))
-    user = await users.get("u1")
+    user = await users.get(User.user_id.eq("u1"))
     await users.update(user, User.visits.add(1))
-    async for user in users.query(index=User.by_email, email="ada@example.com"):
+    async for user in users.query(User.email.eq("ada@example.com"), index=User.by_email):
         ...
 
 Subclass :class:`Repository` to collect the queries of a model in one place::
 
     class UserRepository(dynamoxy.Repository[User]):
         async def by_email(self, email: str) -> User | None:
-            return await self.query(index=User.by_email, email=email).first()
+            return await self.query(User.email.eq(email), index=User.by_email).first()
 
 Write semantics:
 
@@ -51,7 +51,7 @@ import typing
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
 from dynamoxy._utils import MISSING, stored_identity
@@ -90,6 +90,7 @@ from dynamoxy.expressions import (
     ExpressionBuilder,
     F,
     IfNotExists,
+    KeyValue,
     UpdateAction,
     Value,
     and_,
@@ -616,16 +617,16 @@ class Repository[M]:
         self.schema.check_stored(stored, read_with="client.model({model}).from_item()")
         return self._load(stored)
 
-    def key(self, *key: Any, **key_values: Any) -> dict[str, Any]:
-        """The stored primary key from values.
+    def key(self, *key: KeyValue[M], **key_values: Never) -> dict[str, Any]:
+        """The stored primary key from values: ``users.key(User.user_id.eq("u1"))``.
 
-        Give positional partition/sort values, key field names, or the fields their templates use.
+        Give a value for each key field, or for each field their templates use.
 
         Raises:
             ValueError: Arguments are missing or unexpected.
             ValidationError: A value its field refuses, or ``None``.
         """
-        return self.schema.key_from(key, key_values)
+        return self.schema.read_key(key, key_values, "key")
 
     def _own(self, target: Any) -> M | None:
         """``target`` when it is an instance of this repository's model, ``None`` for a key.
@@ -652,18 +653,19 @@ class Repository[M]:
             key = self.schema.key_of(target)
             stored = self._stored(target)
             return self._check_key_unchanged(stored, key) if stored is not None else key
-        if isinstance(target, dict):
+        if isinstance(target, tuple):
+            return self.schema.key_from(target, {})
+        if type(target) is not KeyValue and isinstance(target, Mapping):
+            target = dict(target)
             schema = self.schema
             if target.keys() == schema._key_attribute_set and all(
                 _is_stored_key_value(spec, target[spec.attribute]) for spec in schema._key_specs
             ):
                 schema.check_templates(target)
                 schema.check_prefix(target)
-                return dict(target)
+                return target
             # Field values (a UUID, a datetime, ... where the attribute has the field's name).
             return schema.key_from((), target)
-        if isinstance(target, tuple):
-            return self.schema.key_from(target, {})
         return self.schema.key_from((target,), {})
 
     def _write_key(self, target: Any) -> dict[str, Any]:
@@ -710,7 +712,7 @@ class Repository[M]:
 
     # ---- reads ----------------------------------------------------------------------------
 
-    def _read_key(self, key: tuple[Any, ...], key_values: Mapping[str, Any]) -> dict[str, Any]:
+    def _read_key(self, key: tuple[Any, ...], key_values: Mapping[str, Any], method: str) -> dict[str, Any]:
         """The stored key of ``get()``-like arguments: key values, or one stored key as it is.
 
         A stored key (a dict of the key attributes with their stored values, as ``update()`` and
@@ -718,16 +720,22 @@ class Repository[M]:
         validator that normalizes values; a dict of field values is checked like keyword values.
         """
         if len(key) == 1 and not key_values and isinstance(key[0], Mapping):
-            return self._target_key(dict(key[0]))
-        return self.key(*key, **key_values)
+            return self._target_key(key[0])
+        return self.schema.read_key(key, key_values, method)
 
+    @overload
+    async def get(self, key: Mapping[str, Any], /, *, consistent: bool = False) -> M | None: ...
+    @overload
+    async def get(self, *key: KeyValue[M], consistent: bool = False) -> M | None: ...
     async def get(self, *key: Any, consistent: bool = False, **key_values: Any) -> M | None:
         """The item with this key, or ``None``: also when the item with this key is another model's.
 
-        The key is given as values (positional partition and sort values, key field names, or
-        the fields their templates use), checked like the fields' values on writes, or as one
-        stored key, used as it is (``users.get({"user_id": "Ada"})`` reaches an item stored
-        before a validator lower-cased new ones).
+        The key is given as a value for each key field, or for each field their templates use
+        (``User.user_id.eq("u1")``), checked like the fields' values on writes, or as one
+        stored key, used as it is (``users.get({"user_id": "Ada"})`` reaches an item stored before
+        a validator lower-cased new ones).
+
+        Plain values and keyword arguments (``users.get("u1")``) are deprecated.
 
         Reads by key see this model's items only, as queries and scans do: the item of another
         model of the table (``entity=``, such as a settings row under a well-known id among ids
@@ -737,15 +745,19 @@ class Repository[M]:
 
         Example::
 
-            await users.get("u1")
-            await orders.get(customer_id="c1", order_id="o1")
+            await users.get(User.user_id.eq("u1"))
+            await orders.get(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))
 
         Raises:
             ValueError: The key arguments are incomplete or unexpected.
             ValidationError: A key value its field refuses, or ``None``, before any I/O.
         """
-        return self._found(await self._get_raw(self._read_key(key, key_values), consistent=consistent))
+        return self._found(await self._get_raw(self._read_key(key, key_values, "get"), consistent=consistent))
 
+    @overload
+    async def get_or_raise(self, key: Mapping[str, Any], /, *, consistent: bool = False) -> M: ...
+    @overload
+    async def get_or_raise(self, *key: KeyValue[M], consistent: bool = False) -> M: ...
     async def get_or_raise(self, *key: Any, consistent: bool = False, **key_values: Any) -> M:
         """The item with this key (given as for :meth:`get`).
 
@@ -753,15 +765,19 @@ class Repository[M]:
             ItemNotFoundError: No item of this model has this key: none at all, a guard item of a
                 unique value, or another model's (the message names that model).
         """
-        stored = self._read_key(key, key_values)
+        stored = self._read_key(key, key_values, "get_or_raise")
         item = await self._get_raw(stored, consistent=consistent)
         if item is None or self._not_own(item):
             raise self._not_found(stored, item, "does not exist")
         return self._load(item)
 
+    @overload
+    async def exists(self, key: Mapping[str, Any], /, *, consistent: bool = False) -> bool: ...
+    @overload
+    async def exists(self, *key: KeyValue[M], consistent: bool = False) -> bool: ...
     async def exists(self, *key: Any, consistent: bool = False, **key_values: Any) -> bool:
         """Whether an item of this model has this key (given as for :meth:`get`): not another model's or a guard."""
-        item = await self._get_raw(self._read_key(key, key_values), consistent=consistent)
+        item = await self._get_raw(self._read_key(key, key_values, "exists"), consistent=consistent)
         return item is not None and not self._not_own(item)
 
     async def refresh(self, instance: M, *, consistent: bool = True) -> M:
@@ -837,16 +853,17 @@ class Repository[M]:
 
     def query(
         self,
-        *,
+        *values: KeyValue[M],
         index: str | GlobalIndex | LocalIndex | None = None,
         consistent: bool = False,
-        key: Mapping[str, Any] | Any = None,  # also the value of a key attribute stored as "key"
-        **key_values: Any,
+        key: Mapping[str, Any] | None = None,
+        **key_values: Never,
     ) -> Query[M]:
         """Items of one partition of the table or of an index.
 
-        ``key_values`` give the partition key (its field name, or the fields its template
-        uses) and optionally the sort key, checked like the fields' values on writes. ``key``
+        ``values`` give the partition key (its field, or the fields its template uses:
+        ``Order.customer_id.eq("c1")``) and optionally the sort key, checked like the fields'
+        values on writes; keyword arguments (``customer_id="c1"``) are deprecated. ``key``
         gives them as stored instead, by attribute name, used as they are
         (``key={"email": "Ada@Example.com"}`` reaches entries stored before a validator
         lower-cased new ones). Without a sort key value, a templated sort key with
@@ -864,9 +881,9 @@ class Repository[M]:
 
         Example::
 
-            orders.query(customer_id="c1").where(Order.sk.begins_with("ORDER#2024")).descending()
-            users.query(index=User.by_email, email="ada@example.com").first()
-            orders.query(customer_id="c1", consistent=True)  # reflects every write that succeeded
+            orders.query(Order.customer_id.eq("c1")).where(Order.sk.begins_with("ORDER#2024")).descending()
+            users.query(User.email.eq("ada@example.com"), index=User.by_email).first()
+            orders.query(Order.customer_id.eq("c1"), consistent=True)  # reflects every write that succeeded
 
         Raises:
             ValueError: The index or the key arguments are unknown or incomplete, or ``key`` holds
@@ -878,27 +895,33 @@ class Repository[M]:
         partition_spec = spec.partition_key if spec is not None else self.schema.partition_key
         sort_spec = spec.sort_key if spec is not None else self.schema.sort_key
         assert partition_spec is not None
+        named: Mapping[str, Any] = key_values
         if key is not None and not isinstance(key, Mapping):
-            # The value of a key attribute stored as "key" (attribute names are keywords too):
+            # The value of a key attribute stored as "key", given by name as key_values are:
             # stored keys are mappings, key values never are.
-            key_values = {**key_values, "key": key}
+            named = {**key_values, "key": key}
             key = None
+        if values:
+            if named:
+                raise TypeError(f"{self.model_class.__name__}.query(): give the key as values of fields only")
+            named = self.schema.named_values(values, "query")
+        elif named:
+            self.schema.warn_untyped_key((), "query", spec)
         if key is not None:
-            if key_values:
+            if named:
                 raise ValueError(
                     f"{self.model_class.__name__}.query() takes the key as field values or as stored (key=), not both"
                 )
-            key_values = self._stored_query_key(spec, partition_spec, sort_spec, key)
-            partition_value = key_values.pop(partition_spec.attribute)
-            remaining: dict[str, Any] = dict(key_values)
+            remaining = self._stored_query_key(spec, partition_spec, sort_spec, key)
+            partition_value = remaining.pop(partition_spec.attribute)
         else:
             try:
                 if spec is None:
-                    partition_value, remaining = self._partition_value(partition_spec, key_values)
+                    partition_value, remaining = self._partition_value(partition_spec, named)
                 else:
-                    partition_value, remaining = self.schema.index_key(spec, key_values)
+                    partition_value, remaining = self.schema.index_key(spec, named)
             except ValueError as error:
-                raise ValueError(f"{error}{self._target_hint(spec, key_values)}") from None
+                raise ValueError(f"{error}{self._target_hint(spec, named)}") from None
         condition: Condition = F(partition_spec.attribute) == partition_value
         automatic: Condition | None = None
         explicit = False
@@ -906,7 +929,7 @@ class Repository[M]:
             condition = condition & (F(sort_spec.attribute) == remaining.pop(sort_spec.attribute))
             explicit = True
         elif sort_spec is not None:
-            sort_condition, is_automatic, remaining = self._sort_condition(sort_spec, remaining, key_values)
+            sort_condition, is_automatic, remaining = self._sort_condition(sort_spec, remaining, named)
             if is_automatic:
                 automatic = sort_condition
             elif sort_condition is not None:
@@ -959,7 +982,7 @@ class Repository[M]:
     def _target_hint(self, spec: IndexSpec | None, key_values: Mapping[str, Any]) -> str:
         """For key arguments that miss the partition key of what a query reads: the target they fit.
 
-        ``users.query(email=...)`` gives the partition key of the index ``by_email``, not the
+        ``users.query(User.email.eq(...))`` gives the partition key of the index ``by_email``, not the
         table's: the hint says to add ``index=User.by_email`` (or to leave ``index=`` out).
         """
         schema = self.schema
@@ -975,7 +998,7 @@ class Repository[M]:
                 fields and all(name in key_values for name in fields)
             ):
                 continue
-            given = ", ".join(f"{name}=" for name in (fields or (partition.name,)))
+            given = ", ".join(schema.key_argument(name) for name in (fields or (partition.name,)))
             if target is None:
                 return f"; {given} gives the table's partition key: query the table, without index="
             argument = index_argument(schema, target)
@@ -1007,7 +1030,7 @@ class Repository[M]:
             if not _is_stored_key_value(field, value):
                 raise ValueError(
                     f"{model}.query(key=...): {name!r} must hold its stored value ({field.codec.key_type()}), not "
-                    f"{type(value).__name__}: give field values as keyword arguments instead"
+                    f"{type(value).__name__}: give field values as {self.schema.key_argument(field.name)} instead"
                 )
             self.schema._check_template(field, value)
         table_sort = self.schema.sort_key
@@ -1098,20 +1121,35 @@ class Repository[M]:
         )
 
     async def count(
-        self, *, index: str | GlobalIndex | LocalIndex | None = None, consistent: bool = False, **key_values: Any
+        self,
+        *values: KeyValue[M],
+        index: str | GlobalIndex | LocalIndex | None = None,
+        consistent: bool = False,
+        key: Mapping[str, Any] = MISSING,
+        **key_values: Never,
     ) -> int:
         """Items in a partition (``query`` arguments), or of the whole model without arguments."""
-        if key_values:
-            return await self.query(index=index, consistent=consistent, **key_values).count()
+        if values or key is not MISSING or key_values:
+            # A key of None is one the caller lacks: query() refuses it, rather than count everything.
+            stored = None if key is MISSING else key
+            return await self.query(*values, index=index, consistent=consistent, key=stored, **key_values).count()
         return await self.scan(index=index, consistent=consistent).count()
 
-    async def batch_get(self, keys: Iterable[Any], *, consistent: bool = False) -> list[M]:
+    async def batch_get(
+        self, keys: Iterable[KeyValue[M] | tuple[KeyValue[M], ...] | Mapping[str, Any]], *, consistent: bool = False
+    ) -> list[M]:
         """Reads many items by key; missing keys are skipped and order follows ``keys``.
 
-        Keys may be stored keys (``User.key(...)``), partition values, or ``(partition, sort)``
-        tuples. Keys whose item is another model's, or a guard item, are skipped as missing (see
-        :meth:`get`).
+        Keys are values of the key field (``User.user_id.eq("u1")``), tuples of them for keys of
+        several fields, or stored keys (``User.key(...)``); plain values are deprecated. Keys
+        whose item is another model's, or a guard item, are skipped as missing (see :meth:`get`).
         """
+        keys = list(keys)
+        for key in keys:
+            first = key[0] if isinstance(key, tuple) and key else key
+            if type(first) is not KeyValue and not isinstance(first, (Mapping, self.model_class)):
+                self.schema.warn_untyped_key((first,), "batch_get")
+                break  # one warning for the call
         stored = [self._target_key(key) for key in keys]
         identity = self.schema._key_identity
         unique: dict[Any, dict[str, Any]] = {}
@@ -2237,8 +2275,17 @@ class Repository[M]:
         raise validation_error(f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)])
 
     def _field_values_of(self, target: Any) -> dict[str, Any]:
-        """Field values given as an update target (``{"customer_id": "c1", "order_id": "o1"}``)."""
-        if not isinstance(target, dict):
+        """Field values given as an update target.
+
+        ``{"customer_id": "c1", "order_id": "o1"}``, or
+        ``(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))``.
+        """
+        if (values := _key_values_of(target)) is not None:
+            fields = self.schema.fields
+            named = self.schema.named_values(values)
+            # A key field's own value is the stored key: its template's fields are unknown.
+            return {name: value for name, value in named.items() if name in fields and fields[name].role is None}
+        if not isinstance(target, Mapping):
             return {}
         key_names = {spec.attribute for spec in self.schema.key_fields()}
         if set(target) == key_names:  # a stored key: the values its templates used are unknown
@@ -2246,8 +2293,10 @@ class Repository[M]:
         return {name: value for name, value in target.items() if name in self.schema.fields}
 
     def _key_field_values(self, target: Any) -> dict[str, Any]:
-        """The values of the key fields without a template in a stored key (``{"pk": "a"}``)."""
-        if not isinstance(target, dict):
+        """The values of the key fields without a template in a key (``{"pk": "a"}``, ``Item.pk.eq("a")``)."""
+        if _key_values_of(target) is not None:
+            target = self._target_key(target)
+        if not isinstance(target, Mapping):
             return {}
         values: dict[str, Any] = {}
         for spec in self.schema.key_fields():
@@ -2346,7 +2395,7 @@ class Repository[M]:
             )
             hint = ""
             if any(spec.template is not None for spec in schema.key_fields()):
-                hint = f" or pass the key as field values ({{{', '.join(repr(name) + ': ...' for name in missing)}}})"
+                hint = f" or pass the key as field values ({', '.join(schema.key_argument(name) for name in missing)})"
             raise ValueError(
                 f"update(..., upsert=True) creates {model} when it is missing, but nothing sets the required "
                 f"field(s) {names}: set them in the actions ({setters}){hint}, or create() the item first"
@@ -2427,7 +2476,7 @@ class Repository[M]:
 
     async def update(
         self,
-        target: M | Mapping[str, Any],
+        target: M | KeyValue[M] | tuple[KeyValue[M], ...] | Mapping[str, Any],
         /,
         *actions: UpdateAction[M],
         condition: Condition[M] | None = None,
@@ -2437,7 +2486,8 @@ class Repository[M]:
         """Changes attributes in place and returns the new state.
 
         ``target`` is an instance (refreshed in place; its version is checked for versioned
-        models), a stored key (``User.key("u1")``) or key field values
+        models) or a key: a value of the key field (``User.user_id.eq("u1")``), a tuple of them for
+        keys of several fields, a stored key, or a dict of key field values
         (``{"customer_id": "c1", "order_id": "o1"}``).
 
         With ``upsert=True`` a missing item is created. It is completed like a constructed
@@ -2450,7 +2500,7 @@ class Repository[M]:
         Example::
 
             user = await users.update(user, User.visits.add(1), User.name.set("Ada"))
-            await users.update(User.key("u1"), User.tags.add({"admin"}), condition=User.active == True)
+            await users.update(User.user_id.eq("u1"), User.tags.add({"admin"}), condition=User.active == True)
 
         ``token`` is an idempotency key of the application's (1 to 36 characters, such as the id of
         the request that asked for the write): the update runs as a transaction with that
@@ -2491,7 +2541,7 @@ class Repository[M]:
 
     async def _update(
         self,
-        target: M | Mapping[str, Any],
+        target: M | KeyValue[M] | tuple[KeyValue[M], ...] | Mapping[str, Any],
         actions: Sequence[UpdateAction],
         condition: Condition | None,
         upsert: bool,
@@ -2586,7 +2636,7 @@ class Repository[M]:
 
     async def _update_with_token(
         self,
-        target: M | Mapping[str, Any],
+        target: M | KeyValue[M] | tuple[KeyValue[M], ...] | Mapping[str, Any],
         actions: Sequence[UpdateAction],
         condition: Condition | None,
         upsert: bool,
@@ -2710,8 +2760,9 @@ class Repository[M]:
     ) -> M | None:
         """Deletes an item and returns it (``None`` when nothing was stored under the key).
 
-        ``target`` is an instance (its version is checked for versioned models), a stored key,
-        a partition value or a ``(partition, sort)`` tuple. As in DynamoDB, ``condition`` also
+        ``target`` is an instance (its version is checked for versioned models) or a key: a value
+        of the key field (``User.user_id.eq("u1")``), a tuple of them for keys of several fields, a
+        stored key, or plain key values, which type checkers do not check. As in DynamoDB, ``condition`` also
         applies when nothing is stored: ``User.name == "Ada"`` fails then, and
         ``User.name.not_exists()`` holds.
 
@@ -3368,6 +3419,15 @@ def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> 
 def projects_every_field(schema: ModelSchema, spec: IndexSpec) -> bool:
     """Whether the entries of the index ``spec`` hold every attribute of the model."""
     return all(projects_attribute(schema, spec, field.attribute) for field in schema.fields.values())
+
+
+def _key_values_of(target: Any) -> tuple[Any, ...] | None:
+    """The key values of a write's target (``User.user_id.eq("u1")`` or a tuple of them), ``None`` for others."""
+    if type(target) is KeyValue:
+        return (target,)
+    if isinstance(target, tuple) and target and type(target[0]) is KeyValue:
+        return target
+    return None
 
 
 def guard_partition(schema: ModelSchema, attribute: str, value: Any) -> bool:

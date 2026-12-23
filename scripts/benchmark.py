@@ -211,7 +211,7 @@ async def memory(rounds: int, seconds: float) -> dict[str, float]:
         await entries.batch_put(ledger("a1", 100))
         keys = itertools.count()
         many_keys = [{"user_id": f"missing{index}"} for index in range(10_000)]
-        page = await entries.query(account_id="a1").all()
+        page = await entries.query(Entry.account_id.eq("a1")).all()
 
         async def save() -> object:
             loaded.visits += 1
@@ -241,15 +241,15 @@ async def memory(rounds: int, seconds: float) -> dict[str, float]:
         async def transaction() -> None:
             async with client.transaction() as tx:
                 tx.create(User(user_id=f"t{next(keys)}", email="t@example.com", name="T"))
-                tx.update(User.key("u1"), User.visits.add(1))
+                tx.update(User.user_id.eq("u1"), User.visits.add(1))
 
         cases: dict[str, Callable[[], Awaitable[object]]] = {
-            MEMORY_GET: lambda: users.get("u0"),
+            MEMORY_GET: lambda: users.get(User.user_id.eq("u0")),
             "table.get() -> dict": lambda: client.table("users").get({"user_id": "u0"}),
             MEMORY_CREATE: lambda: users.create(User(user_id=f"c{next(keys)}", email="x@example.com", name="X")),
             "save() of a loaded instance": save,
-            "update() with an atomic action": lambda: users.update(User.key("u1"), User.visits.add(1)),
-            MEMORY_QUERY: lambda: entries.query(account_id="a1").all(),
+            "update() with an atomic action": lambda: users.update(User.user_id.eq("u1"), User.visits.add(1)),
+            MEMORY_QUERY: lambda: entries.query(Entry.account_id.eq("a1")).all(),
             "table.query, 100 items -> dicts": lambda: client.table("entries").query(F("account_id") == "a1").all(),
             "transaction of two writes": transaction,
             "batch_get(), 10,000 missing keys": lambda: client.table("users").batch_get(many_keys),
@@ -400,9 +400,9 @@ async def emulator(endpoint: str, rounds: int, calls: int, query_calls: int) -> 
             return User(user_id=f"p{next(keys) % 500}", email="x@example.com", name="X", tags={"a"})
 
         def ledger_page() -> Awaitable[list[Entry]]:
-            return entries.query(account_id="a1").all()
+            return entries.query(Entry.account_id.eq("a1")).all()
 
-        record("dynamoxy", GET, await per_call(lambda: users.get("u0"), calls, rounds, clock))
+        record("dynamoxy", GET, await per_call(lambda: users.get(User.user_id.eq("u0")), calls, rounds, clock))
         record("dynamoxy", PUT, await per_call(lambda: users.put(user()), calls, rounds, clock))
         record("dynamoxy", QUERY, await per_call(ledger_page, query_calls, rounds, clock))
 
@@ -468,7 +468,7 @@ async def main() -> None:
     credentials = dynamoxy.Credentials("test", "test")
     options = {"endpoint_url": ENDPOINT, "region": "us-east-1", "table_names": {"users": TABLE}}
     async with dynamoxy.Client(credentials=credentials, **options) as client:
-        assert await client.model(User).get("u0") is not None
+        assert await client.model(User).get(User.user_id.eq("u0")) is not None
 
 
 asyncio.run(main())

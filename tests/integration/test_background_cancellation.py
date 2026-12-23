@@ -25,9 +25,11 @@ type Read = Callable[[dynamoxy.Repository[Event]], Awaitable[object]]
 ITEMS = 12
 
 READS: list[Any] = [
-    pytest.param(lambda events: events.query(stream="s").page_size(2).all(), id="query"),
-    pytest.param(lambda events: events.query(stream="s").page_size(2).prefetch().all(), id="query-prefetch"),
-    pytest.param(lambda events: events.query(stream="s").page_size(2).prefetch(3).all(), id="query-prefetch-3"),
+    pytest.param(lambda events: events.query(Event.stream.eq("s")).page_size(2).all(), id="query"),
+    pytest.param(lambda events: events.query(Event.stream.eq("s")).page_size(2).prefetch().all(), id="query-prefetch"),
+    pytest.param(
+        lambda events: events.query(Event.stream.eq("s")).page_size(2).prefetch(3).all(), id="query-prefetch-3"
+    ),
     pytest.param(lambda events: events.scan().page_size(2).prefetch(2).all(), id="scan-prefetch"),
     pytest.param(lambda events: events.scan().page_size(2).segments(2).all(), id="parallel-scan"),
     pytest.param(lambda events: events.scan().page_size(2).segments(4).limit(7).all(), id="parallel-scan-limit"),
@@ -192,7 +194,7 @@ async def test_a_reader_cancelled_from_outside_stops_its_background_tasks_quietl
 @pytest.mark.parametrize(
     "items",
     [
-        pytest.param(lambda events: events.query(stream="s").page_size(2).prefetch(2), id="query-prefetch"),
+        pytest.param(lambda events: events.query(Event.stream.eq("s")).page_size(2).prefetch(2), id="query-prefetch"),
         pytest.param(lambda events: events.scan().page_size(2).segments(3), id="parallel-scan"),
     ],
 )
@@ -222,7 +224,7 @@ async def test_an_async_hook_that_raises_a_base_exception_is_reported_as_a_faile
             raise error
 
         client.on(dynamoxy.EventKind.OPERATION_SUCCEEDED, broken)
-        await client.model(Event).get(stream="s", seq=1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         await client.wait_for_hooks()
         await client.close()
         gc.collect()

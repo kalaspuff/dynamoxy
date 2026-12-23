@@ -148,7 +148,7 @@ await Customer.create(client, customer_id="c1")
 placed = stream_event(client.table_name("app"), (await Order.create(client, customer_id="c1", order_id="o1")).to_item())
 assert await handle(placed) == {"batchItemFailures": []}
 assert await handle(placed) == {"batchItemFailures": []}  # delivered again: counted once
-assert (await client.model(Customer).get_or_raise(customer_id="c1")).orders == 1
+assert (await client.model(Customer).get_or_raise(Customer.customer_id.eq("c1"))).orders == 1
 -->
 
 [examples/stream_handler.py](../../examples/stream_handler.py) runs such a handler on records

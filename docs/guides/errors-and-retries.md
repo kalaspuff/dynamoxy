@@ -100,7 +100,7 @@ to write instead, before any request where dynamoxy can tell:
 | `where()` on an attribute that is not the sort key, `is_in()`, `!=`, `\|`, `~`, a function other than `begins_with()`, a comparison with another attribute or several conditions in it, `begins_with()` on a number | `ValidationError`, before the request: `Entry.query().where(): amount is not the sort key of the table (seq), and DynamoDB's key conditions take the sort key only: filter on amount with .filter()` |
 | `filter()` of a query on a key attribute of what it reads | `ValidationError`, before the request: `... seq is the sort key of the table: put its condition in .where()` |
 | `between()` with its lower bound above its upper bound (in `where()` or `filter()`) | `ValidationError`, before the request, without the bounds |
-| `users.query(email=...)` without `index=` | `ValueError`: `User: the key needs user_id=...; email= gives the partition key of index 'by_email': query it with index=User.by_email` |
+| `users.query(User.email.eq(...))` without `index=` | `ValueError`: `User: the key needs User.user_id.eq(...); User.email.eq(...) gives the partition key of index 'by_email': query it with index=User.by_email` |
 | a table that does not exist (no `ensure_tables()`, another `table_prefix`, region or endpoint) | `ResourceNotFoundError` naming the table: `GetItem failed: table 'prod-users' (User, table 'users' with table_prefix 'prod-') does not exist in region eu-west-1: create it (await client.ensure_tables(User)), or check the client's region, endpoint_url and table_prefix (...)`; `.table` is `"prod-users"` |
 | a wrong `endpoint_url` or a server that is not running | `TransportError`, after the retries: `GetItem failed: cannot connect to http://localhost:8000: Connection refused (os error 111)` |
 
@@ -203,7 +203,7 @@ hot_keys: list[dynamoxy.ThrottlingReason] = []
 
 ```python
 try:
-    await users.get("u1")
+    await users.get(User.user_id.eq("u1"))
 except dynamoxy.ThrottlingError as error:
     hot_keys = [reason for reason in error.reasons if reason.reason.endswith("KeyRangeThroughputExceeded")]
 ```
@@ -355,7 +355,7 @@ request_id, amount = str(uuid.uuid4()), Decimal(10)
 ```python
 async def withdraw(request_id: str, account_id: str, amount: Decimal) -> Account:
     # Sent again with the same request_id, it is not applied twice.
-    return await accounts.update(Account.key(account_id), Account.balance.add(-amount), token=request_id)
+    return await accounts.update(Account.account_id.eq(account_id), Account.balance.add(-amount), token=request_id)
 
 
 assert (await withdraw(request_id, "a1", amount)).balance == 90
@@ -377,10 +377,10 @@ After 10 minutes DynamoDB forgets the token, and the write id settles the retry 
 nothing else wrote the item: don't retry with a token that old.
 
 A token cannot tell a changed payload from a retry when the write id settles it: the same key sent
-with another amount to the same item returns the item the first request wrote, and applies
-nothing. `IdempotentParameterMismatchError` comes when the item shows no such write (another
-writer wrote it since, or the key names another item or a transaction). A handler can treat both
-alike: answer from a fresh read (`await accounts.get_or_raise(id, consistent=True)`), and refuse
+with another amount to the same item returns the item the first request wrote, and applies nothing.
+`IdempotentParameterMismatchError` comes when the item shows no such write (another writer wrote it
+since, or the key names another item or a transaction). A handler can treat both alike: answer from
+a fresh read (`await accounts.get_or_raise(Account.account_id.eq(id), consistent=True)`), and refuse
 a request whose key was used with another body (409) by storing a hash of the body with the key
 where that matters.
 
@@ -394,9 +394,9 @@ async def transfer(request_id: str, source: Account, amount: Decimal) -> None:
         tx.update(source, Account.balance.add(-amount))
 
 
-source = await accounts.get_or_raise("a1", consistent=True)
+source = await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True)
 await transfer(request_id[:30] + "-t", source, amount)
-retried = await accounts.get_or_raise("a1", consistent=True)  # the retry reads it again
+retried = await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True)  # the retry reads it again
 await transfer(request_id[:30] + "-t", retried, amount)
 assert retried.balance == 80
 ```

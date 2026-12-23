@@ -33,7 +33,7 @@ async def pages_of(reader: Any) -> list[tuple[list[Any], str | None]]:
 
 @pytest.mark.parametrize("pages", [1, 3])
 async def test_reads_ahead_give_the_same_pages(events: dynamoxy.Repository[Event], pages: int) -> None:
-    query = events.query(stream="s").page_size(2)
+    query = events.query(Event.stream.eq("s")).page_size(2)
     expected = await pages_of(query)
     assert [seq for seqs, _ in expected for seq in seqs] == list(range(9))
     assert len(expected) >= 5
@@ -44,7 +44,7 @@ async def test_reads_ahead_give_the_same_pages(events: dynamoxy.Repository[Event
 
 
 async def test_reads_ahead_keep_limits_filters_and_cursors(events: dynamoxy.Repository[Event]) -> None:
-    query = events.query(stream="s").page_size(2)
+    query = events.query(Event.stream.eq("s")).page_size(2)
     for reader in (query.limit(5), query.filter(F("kind") == "even").limit(3), query.descending().limit(4)):
         assert await pages_of(reader.prefetch(2)) == await pages_of(reader)
     first = await query.prefetch().first()
@@ -59,7 +59,9 @@ async def test_reads_ahead_give_the_same_pages_when_checks_on_the_client_remove_
     events: dynamoxy.Repository[Event],
 ) -> None:
     even = (
-        events.query(stream="s").page_size(4)._replace(checks=(ItemCheck(("seq",), lambda item: item["seq"] % 2 == 0),))
+        events.query(Event.stream.eq("s"))
+        .page_size(4)
+        ._replace(checks=(ItemCheck(("seq",), lambda item: item["seq"] % 2 == 0),))
     )
     for limit in (5, 2, None):
         reader = even.limit(limit) if limit is not None else even
@@ -86,7 +88,7 @@ async def memory_events() -> AsyncIterator[dynamoxy.Repository[Event]]:
 
 async def test_the_next_page_is_requested_while_a_page_is_read(memory_events: dynamoxy.Repository[Event]) -> None:
     client = memory_events.client
-    query = memory_events.query(stream="s").page_size(2)
+    query = memory_events.query(Event.stream.eq("s")).page_size(2)
     async with contextlib.aclosing(query.pages()) as pages:
         await anext(pages)
         assert client.metrics().in_flight == 0, "without prefetch(), nothing is requested ahead"
@@ -113,7 +115,7 @@ async def test_errors_of_requests_ahead_are_raised_at_their_page(memory_events: 
     seen: list[list[int]] = []
 
     async def read() -> None:
-        async for page in memory_events.query(stream="s").page_size(2).prefetch().pages():
+        async for page in memory_events.query(Event.stream.eq("s")).page_size(2).prefetch().pages():
             await asyncio.sleep(0.01)  # the request ahead fails meanwhile
             seen.append([event.seq for event in page.items])
 

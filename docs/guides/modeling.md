@@ -27,7 +27,7 @@
 - Models hold no client. `User.create(client, ...)`, `User.get(client, ...)`,
   `User.query(client, ...)`, `User.scan(client)` and `user.create(client)` take it first; without
   it they use the current client, from `dynamoxy.use(client)` or
-  `dynamoxy.set_default_client(client)`: `await User.get("u1")`
+  `dynamoxy.set_default_client(client)`: `await User.get(User.user_id.eq("u1"))`
   ([getting started](getting-started.md#without-passing-the-client)).
 
 <!-- example: setup
@@ -159,26 +159,27 @@ write, so nothing invalid reaches DynamoDB. Values set by `update()` are validat
 fails on constraints (stored data may predate them), only on values of the wrong type
 (`ItemDecodeError`).
 
-Key values you give, to reads and to writes by key, are validated like the stored values:
-those of `get()`, `get_or_raise()`, `exists()`, `query()` (the partition and sort key arguments,
-of the table or of an index), `User.key(...)` and `dynamoxy.Get(...)`, the keys that
-`batch_get()`, `delete()` and transactions take as values (`"u1"`, `("c1", "o1")`), and those
-that `update()` takes as field values (`{"device_id": device_uuid}`). A validator that
-normalizes (`field(validators=(str.lower,))`) finds what it stored, so
-`query(index=User.by_email, email="Ada@Example.com")` returns the item stored with
-`ada@example.com`, and a value the field refuses (or `None`) raises `ValidationError` before any
-request, with its `FieldError` in `.errors`, as the constructor does: one handler turns invalid
-input into a 400 or 422 response, whether it arrived as a key or as a field. Conditions (`where()`, `filter()`, `condition=`) compare with the value you give: they
-take prefixes and bounds, which constraints and validators are not made for. Pydantic models
-run the field's pydantic validators on key values (see the [pydantic guide](pydantic.md)).
+Key values you give, to reads and to writes by key, are validated like the stored values: those of
+`get()`, `get_or_raise()`, `exists()`, `query()` (the partition and sort key values, of the table or
+of an index), `User.key(...)` and `dynamoxy.Get(...)`, the keys that `batch_get()`, `update()`,
+`delete()` and transactions take as values (`User.user_id.eq("u1")`), and those given as a dict of
+field values (`{"device_id": device_uuid}`). A validator that normalizes
+(`field(validators=(str.lower,))`) finds what it stored, so `query(User.email.eq("Ada@Example.com"),
+index=User.by_email)` returns the item stored with `ada@example.com`, and a value the field refuses
+(or `None`) raises `ValidationError` before any request, with its `FieldError` in `.errors`, as the
+constructor does: one handler turns invalid input into a 400 or 422 response, whether it arrived as
+a key or as a field. Conditions (`where()`, `filter()`, `condition=`) compare with the value you
+give: they take prefixes and bounds, which constraints and validators are not made for. Pydantic
+models run the field's pydantic validators on key values (see the [pydantic guide](pydantic.md)).
 
-A stored key, a dict of the key attributes with their stored values (`User.key("u1")`,
-`{"user_id": "u1"}`), is used as it is (a key built by a template must still have the
-template's form, [ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)). `get()`, `get_or_raise()` and `exists()` take one in
-place of the key values, `query()` takes the partition (and sort) key of the table or an index as
-stored with `key=`, and `batch_get()`, `update()`, `delete()`, `batch_delete()` and the
-`update()`, `delete()` and `check()` of transactions take one too, so they reach an item whose
-key predates a constraint or validator that key values would refuse or normalize:
+A stored key, a dict of the key attributes with their stored values
+(`User.key(User.user_id.eq("u1"))`, `{"user_id": "u1"}`), is used as it is (a key built by a
+template must still have the template's form, [ADR
+0037](../adr/0037-key-template-values-hold-no-separator.md)). `get()`, `get_or_raise()` and
+`exists()` take one in place of the key values, `query()` takes the partition (and sort) key of the
+table or an index as stored with `key=`, and `batch_get()`, `update()`, `delete()`, `batch_delete()`
+and the `update()`, `delete()` and `check()` of transactions take one too, so they reach an item
+whose key predates a constraint or validator that key values would refuse or normalize:
 
 <!-- example: setup
 class User(dynamoxy.Model, table="users"):
@@ -359,11 +360,12 @@ class Customer(dynamoxy.Model, table="customers"):
 | `before_delete`, `after_delete` | `delete()` of an instance (`customer.delete()` too), batch deletes, transactions | |
 | `after_load` | every item a repository decodes | migrate old shapes in memory |
 
-Raising in a `before_*` hook aborts the write (in a transaction, the whole transaction). Writes
-by key (`customers.update(Customer.key("c1"), ...)`, `customers.delete("c1")`) have no instance
-and run no hooks. Client-level hooks (`@client.hook("after_update", Customer)`, or without a
-model for every model) receive `(instance, HookContext)` (`operation`, `model`, `client`), run
-after the model's own and suit cross-cutting concerns such as auditing.
+Raising in a `before_*` hook aborts the write (in a transaction, the whole transaction). Writes by
+key (`customers.update(Customer.customer_id.eq("c1"), ...)`,
+`customers.delete(Customer.customer_id.eq("c1"))`) have no instance and run no hooks. Client-level
+hooks (`@client.hook("after_update", Customer)`, or without a model for every model) receive
+`(instance, HookContext)` (`operation`, `model`, `client`), run after the model's own and suit
+cross-cutting concerns such as auditing.
 
 ## Names to avoid
 

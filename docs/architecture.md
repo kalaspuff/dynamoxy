@@ -150,8 +150,8 @@ The transaction was applied, so none of this makes `commit()` raise.
 
 ### A query (`repository.query(...)`)
 
-1. **Python**: resolve the index and render key values through templates
-   (`ModelSchema.index_key`); add `begins_with` for templated sort keys with a constant prefix
+1. **Python**: resolve the index, take the key values (`Order.customer_id.eq("c1")`) by field name
+   (`ModelSchema.named_values`) and render them through templates (`ModelSchema.index_key`); add `begins_with` for templated sort keys with a constant prefix
    (replaced by a `where()` condition, since DynamoDB takes one sort key condition), and an
    entity filter (`_type`) or guard-item filter where needed (`repository._reader_options`); a
    model without an entity leaves out the items other models of its table claim, by their

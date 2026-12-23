@@ -103,7 +103,7 @@ async def test_keys_with_numbers_out_of_range_raise_validation_error(client: dyn
             await batch.delete_item(name, {"profile_id": HUGE})
 
     async def cursor() -> None:
-        await Profile.query(client, profile_id="p1").after({"profile_id": HUGE}).all()
+        await Profile.query(client, Profile.profile_id.eq("p1")).after({"profile_id": HUGE}).all()
 
     for call in (tx_delete, tx_check, tx_update, batch_delete, cursor):
         await _refused(call, out_of_range)
@@ -129,10 +129,12 @@ async def test_empty_key_values_are_refused_before_any_request(client: dynamoxy.
         index = r"Customer\.last_name: must not be empty: it is a key attribute of index 'by_last_name'"
         await _refused(lambda: customers.create(Customer(customer_id="c2")), index)
         await _refused(lambda: customers.batch_put([Customer(customer_id="c3")]), index)
-        await _refused(lambda: customers.update(Customer.key("c1"), Customer.last_name.set("")), index)
+        await _refused(
+            lambda: customers.update(Customer.key(Customer.customer_id.eq("c1")), Customer.last_name.set("")), index
+        )
 
         await _refused(
-            lambda: customers.update(Customer.key("c1"), Customer.tier.set("")),
+            lambda: customers.update(Customer.key(Customer.customer_id.eq("c1")), Customer.tier.set("")),
             r"Customer\.tier_key: must not be empty: it is a key attribute of index 'by_tier'",
         )
         await _refused(
@@ -149,7 +151,7 @@ async def test_empty_key_values_are_refused_before_any_request(client: dynamoxy.
     assert [error.path for error in caught.value.errors] == ["last_name"]
     # An upsert writes defaults only if it creates the item, which the request decides: an existing
     # item keeps its values, and only a created one meets DynamoDB's refusal.
-    await customers.update(Customer.key("c1"), Customer.tier.set("silver"), upsert=True)
+    await customers.update(Customer.key(Customer.customer_id.eq("c1")), Customer.tier.set("silver"), upsert=True)
 
 
 class Blob(Model, table="blobs-354"):

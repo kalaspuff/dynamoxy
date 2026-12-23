@@ -66,7 +66,7 @@ async def test_errors_of_calls_keep_their_attributes() -> None:
             await User.create(client, user_id="u2", email="ada@example.com", name="Ada")
         testing.inject_fault(client, operation="GetItem", error="throttling", times=10)
         with pytest.raises(dynamoxy.ThrottlingError) as throttled:
-            await User.get(client, "u1")
+            await User.get(client, User.user_id.eq("u1"))
     for caught in (raw, exists, unique, throttled):
         error = caught.value
         copy = round_trip(error)

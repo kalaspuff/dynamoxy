@@ -101,7 +101,7 @@ condition, use `client.model(User).create(user, condition=...)`.
 An instance that a repository read or wrote remembers that repository, so it can write itself:
 
 ```python
-user = await users.get_or_raise("u1")
+user = await users.get_or_raise(User.user_id.eq("u1"))
 user.name = "Ada"
 await user.save()                                     # users.save(user)
 await user.save(condition=User.status == "active")
@@ -144,7 +144,7 @@ await user.delete()                                   # users.delete(user)
   `increment(User.visits, 0.5)` a `ValidationError`.
 - Like every update of an instance, they check the version of versioned models. For hot
   counters that should not conflict with other writers, update by key:
-  `await users.update(User.key("u1"), User.visits.increment())`.
+  `await users.update(User.user_id.eq("u1"), User.visits.increment())`.
 - The instance is refreshed from DynamoDB's result after each of them.
 
 ## Update actions
@@ -217,15 +217,15 @@ Values you `set()` are validated like constructor arguments (type, constraints s
 (`add`, `increment`, `set(path + n)`) happens in DynamoDB and cannot be checked locally: guard it
 with a condition (`condition=Account.balance >= amount`).
 
-`update()` of an instance checks its version (for versioned models) and refreshes it; `update()`
-of a key (`User.key("u1")`) only needs the key, so it suits hot counters. Keys can also be given
+`update()` of an instance checks its version (for versioned models) and refreshes it; `update()` of
+a key (`User.user_id.eq("u1")`) only needs the key, so it suits hot counters. Keys can also be given
 as field values: `devices.update({"device_id": device_uuid}, ...)`.
 
 ## Conditions
 
 ```python
 await users.put(user, condition=User.email.not_exists() | (User.email == user.email))
-await users.update(User.key("u1"), User.credits.add(-10), condition=User.credits >= 10)
+await users.update(User.user_id.eq("u1"), User.credits.add(-10), condition=User.credits >= 10)
 await users.delete("u2", condition=User.visits == 0)
 ```
 
@@ -256,7 +256,7 @@ created item must be a complete model item, so dynamoxy:
 
 ```python
 await stats.update(
-    PageStats.key("home"),
+    PageStats.key(PageStats.page.eq("home")),
     PageStats.views.add(1),
     PageStats.title.set_if_not_exists("Home"),
     upsert=True,
@@ -264,7 +264,8 @@ await stats.update(
 ```
 
 Models with templated keys need the values the templates use: pass the key as field values
-(`orders.update({"customer_id": "c1", "order_id": "o1"}, ..., upsert=True)`) instead of a stored key.
+(`orders.update((Order.customer_id.eq("c1"), Order.order_id.eq("o1")), ..., upsert=True)`, or a
+dict of them) instead of a stored key.
 Unique attributes must be set by the actions of an upsert that may create the item (so the guard
 item is written), unless the target is a loaded instance.
 
@@ -272,7 +273,7 @@ item is written), unless the target is a loaded instance.
 
 <!-- example: setup
 items = [Event(stream="s1", seq=seq) for seq in range(60)]
-keys = [("s1", seq) for seq in range(60)]
+keys = [(Event.stream.eq("s1"), Event.seq.eq(seq)) for seq in range(60)]
 -->
 
 ```python

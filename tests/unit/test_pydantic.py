@@ -205,7 +205,7 @@ def test_encoding_and_decoding() -> None:
     decoded = Profile.from_item(item)
     assert decoded.address == Address(street="Main")
     assert decoded.email == "a@b.c"
-    assert Profile.key(user_id="u1") == {"pk": "USER#u1", "sk": "PROFILE"}
+    assert Profile.key(dynamoxy.attr(Profile.user_id).eq("u1")) == {"pk": "USER#u1", "sk": "PROFILE"}
     assert profile.primary_key() == {"pk": "USER#u1", "sk": "PROFILE"}
 
 

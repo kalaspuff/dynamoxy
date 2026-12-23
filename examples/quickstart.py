@@ -40,7 +40,7 @@ async def main(client: dynamoxy.Client | None = None) -> User:
         await ada.save()  # replaces the item, if nobody changed it meanwhile (version check)
         print(f"after updates: visits={ada.visits} tags={sorted(ada.tags)} version={ada.version}")
 
-        found = await User.query(db, index=User.by_email, email="ada@example.com").first()
+        found = await User.query(db, User.email.eq("ada@example.com"), index=User.by_email).first()
         assert found is not None
         print(f"found by email: {found.name}")
         return found

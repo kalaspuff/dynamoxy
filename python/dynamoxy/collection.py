@@ -6,7 +6,7 @@ by the type attribute (``_type``, set by ``entity=``, or the attribute of ``enti
 or by the prefix of its sort key (``entity=SortKeyPrefix``)::
 
     customer_view = client.collection(Customer, Order, Invoice)
-    for item in await customer_view.query(pk="CUSTOMER#c1").all():
+    for item in await customer_view.query(Order.customer_id.eq("c1")).all():
         match item:
             case Customer():
                 ...
@@ -16,10 +16,11 @@ or by the prefix of its sort key (``entity=SortKeyPrefix``)::
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Never
 
+from dynamoxy.attributes import FieldPath
 from dynamoxy.errors import ValidationError
-from dynamoxy.expressions import F, or_
+from dynamoxy.expressions import F, KeyValue, or_
 from dynamoxy.query import CollectionQuery, CollectionScan, ItemCheck
 from dynamoxy.repository import (
     guard_partition,
@@ -31,7 +32,7 @@ from dynamoxy.repository import (
 from dynamoxy.schema import model_of_prefix, schema_of
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from dynamoxy.client import Client
     from dynamoxy.expressions import Condition
@@ -166,12 +167,16 @@ class Collection[M]:
             return {"auto_filter": or_(*parts), "checks": (check,)}
         return {"checks": (check,)}
 
-    def query(self, *, index: str | None = None, consistent: bool = False, **key_values: Any) -> CollectionQuery[M]:
+    def query(
+        self, *values: KeyValue[Any], index: str | None = None, consistent: bool = False, **key_values: Never
+    ) -> CollectionQuery[M]:
         """Every item of the collection's models in one partition.
 
-        Give the partition key (``pk=...``) or the fields of a model's key template.
-        ``consistent=True`` reads with strong consistency (not on global secondary indexes).
+        Give the partition key (``Order.pk.eq(...)``) or the fields of a model's key template
+        (``Order.customer_id.eq("c1")``), as fields of any of the models. ``consistent=True`` reads
+        with strong consistency (not on global secondary indexes).
         """
+        named: Mapping[str, Any] = self._named_values(values, key_values, index)
         last_error: Exception | None = None
         refused: ValidationError | None = None
         for repository in (*self._repositories.values(), *self._prefixes.values()):
@@ -181,7 +186,7 @@ class Collection[M]:
                 continue
             partition = spec.partition_key if spec is not None else schema.partition_key
             assert partition is not None
-            remaining = dict(key_values)
+            remaining = dict(named)
             used: set[str] = set()
             try:
                 value = schema._key_value(partition, remaining, [], used)
@@ -210,7 +215,39 @@ class Collection[M]:
             )
         if refused is not None:
             raise refused  # invalid input, as the models' own queries raise it, whatever their order
-        raise ValueError(f"collection query: cannot build the partition key from {sorted(key_values)}: {last_error}")
+        raise ValueError(f"collection query: cannot build the partition key from {sorted(named)}: {last_error}")
+
+    def _named_values(
+        self, values: tuple[Any, ...], key_values: Mapping[str, Any], index: str | None
+    ) -> Mapping[str, Any]:
+        """The arguments of :meth:`query` by field name: values of any of the models' fields."""
+        if not values:
+            if key_values:
+                schema, spec = self._index_spec(index)
+                schema.warn_untyped_key((), "collection query", spec)
+            return key_values
+        if key_values:
+            raise TypeError("collection query: give the key as values of fields or as keyword arguments, not both")
+        named: dict[str, Any] = {}
+        for value in values:
+            schema = self._first.schema
+            schema.refuse_condition(value, "query")
+            path = value.path if type(value) is KeyValue else None
+            if isinstance(path, FieldPath):
+                owner = path.model
+                found = next((model for model in self.models if issubclass(model, owner)), None)
+                if found is None:
+                    names = ", ".join(model.__name__ for model in self.models)
+                    raise ValueError(
+                        f"collection query: {owner.__name__}.{path.field_name} is a field of none of its models "
+                        f"({names})"
+                    )
+                schema = schema_of(found)
+            for name, given in schema.named_values((value,)).items():
+                if name in named:
+                    raise ValueError(f"collection query: the key has two values for {name}")
+                named[name] = given
+        return named
 
     def scan(self, *, index: str | None = None, consistent: bool = False) -> CollectionScan[M]:
         """Every item of the collection's models in the table.
