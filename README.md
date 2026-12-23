@@ -83,7 +83,7 @@ asyncio.run(main())
 - **Observable.** Structured logs and event hooks out of the box; OpenTelemetry spans and metrics
   when you configure it. Item contents are never logged.
 - **Single-table design** with key templates such as `"CUSTOMER#{customer_id}"`.
-- **Fast.** About 3 times less client CPU per call than boto3 ([numbers](#performance)).
+- **Fast.** 2.5 to 3 times less client CPU per call than boto3 ([numbers](#performance)).
 - **No required dependencies.** pydantic and OpenTelemetry are optional extras.
 
 Also covered: indexes, cursors, batches, transactions, TTL, streams, backups, PartiQL and table
@@ -189,23 +189,23 @@ details.
 Round trips cost every client the same. What a library adds is CPU time per call, spent holding
 the GIL. dynamoxy does the protocol work in Rust.
 
-Client CPU time per call against a local emulator, on Linux (arm64) with Python 3.14 and boto3 1.43
-(dynamoxy returns validated models; the others return DynamoDB JSON):
+Client CPU time per call against a local emulator (dynamoxy returns validated models; the others
+return DynamoDB JSON):
 
 | | dynamoxy | boto3 | aiobotocore |
 | --- | ---: | ---: | ---: |
-| `GetItem`, one item | 0.15 ms | 0.47 ms | 0.46 ms |
-| `PutItem`, one item | 0.18 ms | 0.48 ms | 0.47 ms |
-| `Query`, 100 items | 0.49 ms | 1.46 ms | 1.47 ms |
+| `GetItem`, one item | 0.20 ms | 0.52 ms | 0.49 ms |
+| `PutItem`, one item | 0.19 ms | 0.51 ms | 0.49 ms |
+| `Query`, 100 items | 0.55 ms | 1.61 ms | 1.63 ms |
 
-- **Cold start** (import and first read): 58 ms, against 103 ms for boto3.
-- **In memory**, a `get()` takes about 14 µs, so large test suites run in seconds.
+- **Cold start** (import and first read): 60 ms, against 109 ms for boto3.
+- **In memory**, a `get()` takes about 15 µs, so large test suites run in seconds.
 
 Why it is fast: signing, HTTP, JSON and retries run in Rust outside the GIL; each model plans its
 encoding once, when the class is created; and features you do not use cost nothing.
 
-Measured with dynamoxy 0.2.0 on Python 3.14, aarch64 Linux, October 2026. Your hardware will
-differ:
+Measured with dynamoxy 0.9.1, boto3 1.43, aiobotocore 3.10 on Python 3.14, aarch64 Linux,
+December 2026. Your hardware will differ:
 [`scripts/benchmark.py`](https://github.com/kalaspuff/dynamoxy/blob/main/scripts/benchmark.py)
 measures it on yours.
 

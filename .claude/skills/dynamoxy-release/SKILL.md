@@ -7,6 +7,9 @@ description: Prepare and publish a dynamoxy release - version bump, changelog fr
 
 1. **Check main is green** (CI; `gh run list --workflow ci.yml --branch main --limit 1`) and
    `CHANGELOG.md` `[Unreleased]` notes are accurate.
+   For a new minor version, also measure the README's Performance section again with `scripts/benchmark.py`
+   (its docstring says how), in a pull request of its own: PyPI shows the README of the release. Replace the
+   numbers and the "Measured with" line together.
 2. **Prepare**: GitHub → Actions → "Prepare release" → version (`0.2.0`, or `patch`/`minor`/
    `major`; while 0.x, `major` bumps the minor), or
    `gh workflow run prepare-release.yml -f version=<version>`. It runs `scripts/release.py` (bumps

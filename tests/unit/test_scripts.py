@@ -227,7 +227,9 @@ def benchmark(*arguments: str) -> str:
 
 
 def test_benchmark_on_the_memory_backend() -> None:
-    assert "In memory: a get() " in benchmark("memory", "--seconds", "0.001")
+    output = benchmark("memory", "--seconds", "0.001")
+    assert "In memory: a get() " in output
+    assert f"Measured with dynamoxy {dynamoxy.__version__}" in output  # the README's line goes with its numbers
 
 
 @pytest.mark.e2e
