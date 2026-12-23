@@ -398,6 +398,8 @@ class _WritePlan:
         self.settles_when_gone = False
         # A delete that asks only that the item is gone: no version, nor the caller's condition.
         self.unconditional = False
+        # The application's idempotency token that its transaction was sent for, if any.
+        self.token: str | None = None
         # Whether the instance was loaded (a save of one without a version expects no version).
         self.loaded = loaded
         # The stored values (attribute -> value, MISSING: no attribute) that the update rendered
@@ -2021,6 +2023,8 @@ class Repository[M]:
         """The write of ``pending`` that is stored, and its item, read before a write with ``token`` is sent.
 
         The ``before_*`` hooks of the write run first, as they do for every write: it is ``hooked`` after.
+        ``None`` also when a request with ``token`` was sent before that write: DynamoDB answers only the
+        same request again, which is planned from the values that the instance was loaded with.
         """
         from dynamoxy.transactions import check_token
 
@@ -2031,7 +2035,10 @@ class Repository[M]:
             await hooks.run(point, instance, self._context(operation))
         item = await self._get_raw(self._write_key(instance))
         found = self._own_pending(pending, item)
-        return None if found is None or item is None else (found, item)
+        if found is None or item is None:
+            return None
+        before = itertools.takewhile(lambda write: write is not found, pending)
+        return None if any(write.token == token for write in before) else (found, item)
 
     def _settled_instance(self, write: _WritePlan, item: dict[str, Any] | None) -> None:
         """Makes the instance of ``write``, in a transaction found applied before, its item as stored (ADR 0046).

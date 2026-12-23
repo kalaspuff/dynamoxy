@@ -391,6 +391,8 @@ class Transaction:
         settled: dict[int, dict[str, Any] | None] | None = None  # by plan: its item, when settled
         if operations:
             sent = self._request_token if self.token is None else self.client._used_up.current(self.token)
+            for plan in plans:
+                plan.token = self.token
             try:
                 with sending():
                     await self.client.call(

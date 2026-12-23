@@ -19,7 +19,7 @@ import pytest
 
 import dynamoxy
 from dynamoxy import Attr, _tokens, field, partition_key, testing, updated_at, version
-from tests.integration.test_retried_writes import cut
+from tests.integration.test_retried_writes import cancel_at, cut
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -61,6 +61,7 @@ class Named(dynamoxy.Model, table="named"):
 
     named_id: Attr[str] = partition_key()
     name: Attr[str] = field(unique=True)
+    hits: Attr[int] = field(default=0)
 
 
 MODELS = (Account, Timed, Sheet, Ruled, Named)
@@ -301,6 +302,37 @@ async def test_a_write_after_a_cut_rename_is_made_with_its_token(
     if call == "rename":
         await write()
         assert item.name == "c"
+
+
+@pytest.mark.parametrize("applied", [True, False])
+async def test_a_cut_rename_repeated_after_a_later_write_sends_the_same_request(
+    store: dynamoxy.Client, applied: bool
+) -> None:
+    named, used = store.model(Named), token()
+    item = await Named.create(store, named_id="n1", name="a")
+    if applied:
+        await cut(store, "TransactWriteItems", named.update(item, Named.name.set("b"), token=used))
+    else:
+        remove = store.use(cancel_at("TransactWriteItems", nth=1, after=False))
+        with pytest.raises(asyncio.CancelledError):
+            await named.update(item, Named.name.set("b"), token=used)
+        remove()
+    await cut(store, "UpdateItem", named.update(item, Named.hits.add(1)), nth=2 if applied else 1)
+    assert await named.update(item, Named.name.set("b"), token=used) is item
+    assert (item.name, item.hits) == ("b", 1)
+    stored = await named.get_or_raise(Named.named_id.eq("n1"), consistent=True)
+    assert (stored.name, stored.hits) == ("b", 1)
+    assert (await named.verify_unique()).ok
+
+
+async def test_a_cut_delete_repeated_after_the_item_is_stored_again_deletes_nothing(store: dynamoxy.Client) -> None:
+    named, used = store.model(Named), token()
+    item = await Named.create(store, named_id="n1", name="a")
+    await cut(store, "TransactWriteItems", named.delete(item, token=used))
+    item.name = "b"
+    await cut(store, "TransactWriteItems", named.put(item), nth=2)
+    assert await named.delete(item, token=used) is None  # DynamoDB answers the first delete
+    assert (await named.get_or_raise(Named.named_id.eq("n1"), consistent=True)).name == "b"
 
 
 async def test_a_delete_after_a_cut_rename_that_is_cut_too_is_made_again(store: dynamoxy.Client) -> None:
