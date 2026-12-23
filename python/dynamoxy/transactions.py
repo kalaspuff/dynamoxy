@@ -38,6 +38,7 @@ from dynamoxy.errors import (
     cancellation_reasons,
     condition_failed,
     item_too_large,
+    token_mismatch,
     validation_error,
 )
 from dynamoxy.events import EventKind
@@ -124,7 +125,8 @@ class Transaction:
     def __init__(self, client: Client, *, token: str | None = None) -> None:
         self.client = client
         self.token: str | None = check_token(token)
-        # The ClientRequestToken of the commit: write ids derive from it (ADR 0036).
+        # What write ids derive from (ADR 0036): the ClientRequestToken of the commit, unless an earlier
+        # transaction used the application's token up (ADR 0056).
         self._request_token = self.token or str(uuid.uuid4())
         self._steps: list[_Step] = []
         self._committed = False
@@ -388,16 +390,21 @@ class Transaction:
             raise
         settled: dict[int, dict[str, Any] | None] | None = None  # by plan: its item, when settled
         if operations:
+            sent = self._request_token if self.token is None else self.client._used_up.current(self.token)
             try:
                 with sending():
                     await self.client.call(
                         "transact_write_items",
                         "TransactWriteItems",
                         transact_items=operations,
-                        client_request_token=self._request_token,
+                        client_request_token=sent,
                     )
             except TransactionCanceledError as error:
                 if self.token is None or not self._applied_before(error, owners):
+                    if self.token is not None:
+                        error._sent_token = sent  # pyrefly: ignore[missing-attribute]  # ty: ignore[missing-attribute]
+                        if self._outdated(error, owners):
+                            self.client._used_up.used_up(self.token, sent)
                     self._explain(error, owners)
                     raise
                 # A repeat of a transaction with this idempotency token that DynamoDB no longer
@@ -413,6 +420,8 @@ class Transaction:
                 except WriteOutcomeUnknownError:
                     self._keep_pending(plans)
                     raise
+                except IdempotentParameterMismatchError:
+                    raise token_mismatch(error) from error  # applied and written since, or canceled: nothing tells
             except WriteOutcomeUnknownError as error:
                 try:
                     if self.token is None:
@@ -566,6 +575,26 @@ class Transaction:
                 continue
             plan = owners[reason.index][1]
             if plan is not None and plan.write_id is not None and reason.item.get(WRITE_ID_ATTRIBUTE) == plan.write_id:
+                return True
+        return False
+
+    @staticmethod
+    def _outdated(error: TransactionCanceledError, owners: list[tuple[int, _WritePlan | None, Any]]) -> bool:
+        """Whether the canceled request can never be applied: it requires a version its item no longer has.
+
+        A version is never stored again once another write replaced it, so sending the same request again,
+        by anyone, is canceled again (ADR 0056). Any other condition may hold later.
+        """
+        for reason in cancellation_reasons(error):
+            if reason.code != "ConditionalCheckFailed" or reason.index >= len(owners):
+                continue
+            _, plan, explain = owners[reason.index]
+            if plan is None or explain is None or explain[0] != "item" or plan.mode not in ("save", "update", "delete"):
+                continue
+            version = plan.repository.schema.version_field
+            if version is None or plan.expected is None:
+                continue
+            if (reason.item or {}).get(version.attribute) != version.codec.encode(plan.expected):
                 return True
         return False
 

@@ -825,8 +825,8 @@ class SheetActor(Actor):
                 break
             error = outcome.error
             if isinstance(error, dynamoxy.IdempotentParameterMismatchError):
-                if self.cuts is not None and token not in self.cuts.used_up:
-                    self.problem(f"{what} raised {error!r} for a token that no cancelled transaction used up")
+                if self.cuts is not None and not self.cuts.unheard_of(token):
+                    self.problem(f"{what} raised {error!r}, though its caller was told how each attempt ended")
                 return False
             if isinstance(outcome, Unknown):
                 unknown += 1
@@ -1087,8 +1087,8 @@ class JournalActor(Actor):
             self.problem(f"{entry.kind} {entry.name} took {self.cuts.requests} requests")
         failed = outcome.error if isinstance(outcome, Refused | Unknown) else None
         mismatch = isinstance(failed, dynamoxy.IdempotentParameterMismatchError)
-        if mismatch and not again and entry.token not in self.cuts.used_up:
-            self.problem(f"{entry.kind} {entry.name} raised {failed!r} for a token that nothing used up")
+        if mismatch and not again and not self.cuts.unheard_of(entry.token):
+            self.problem(f"{entry.kind} {entry.name} raised {failed!r}, though its caller was told how it ended")
         if failed is not None and not isinstance(failed, HookError):
             if isinstance(failed, LoadError):
                 # Told that the write was made; or an earlier one was found, and nothing was sent.
@@ -1232,10 +1232,11 @@ class Cuts:
         self.hook_errors = 0.0  # the share of after_* hooks that fail by themselves
         self.load_errors = 0.0  # and of after_load hooks
         self.late: list[Callable[[], Awaitable[Any]]] = []
-        #: Tokens of transactions that were cancelled, and not applied since. DynamoDB keeps such a
-        #: token (docs/parity, round 7), and dynamoxy sends another request with it when it plans a
-        #: write again, or its caller repeats it: refused, though it was not applied (a known defect).
-        self.used_up: set[str] = set()
+        #: Tokens of transactions that were cancelled when nobody waited for them any more. DynamoDB
+        #: keeps them (docs/parity, round 7), and refuses another request with one: nothing tells its
+        #: caller whether the first was applied (ADR 0056).
+        self.unheard: set[str] = set()
+        self.client = client
         client.use(self)
         for model in SHEETS:
             for hook in ("after_update", "after_save"):
@@ -1257,15 +1258,19 @@ class Cuts:
             with contextlib.suppress(dynamoxy.DynamoxyError):
                 await self.late.pop(0)()
 
-    async def send(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        token = request.params.get("client_request_token")
+    def unheard_of(self, token: str | None) -> bool:
+        """Whether a transaction with the caller's ``token``, as it is sent now, was cancelled unheard."""
+        return token is not None and self.client._used_up.current(token) in self.unheard
+
+    async def arrive(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         try:
-            response = await call_next(request)
+            return await self.send(call, request, call_next)
         except dynamoxy.TransactionCanceledError:
-            if token is not None:
-                self.used_up.add(token)
+            self.unheard.add(request.params.get("client_request_token", ""))
             raise
-        self.used_up.discard(token)
+
+    async def send(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
         if self.wrote is not None and request.operation in self.WRITES:
             await self.wrote(call)
         return response
@@ -1281,7 +1286,7 @@ class Cuts:
             raise error
         call = self.call
         if fate == "late" and writes:
-            self.late.append(lambda: self.send(call, request, call_next))
+            self.late.append(lambda: self.arrive(call, request, call_next))
             if self.random.random() < 0.5:
                 raise dynamoxy.WriteOutcomeUnknownError("no answer")
             raise asyncio.CancelledError

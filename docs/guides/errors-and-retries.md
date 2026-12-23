@@ -404,9 +404,11 @@ being applied twice, both by the request's idempotency key (an `Idempotency-Key`
 
 - **A record of the request**, created in the transaction that does its work, as in the `transfer`
   below. It lasts, tells a repeat from another request with the same key, and is what a repeat is
-  answered from. Prefer it for money, orders and queues.
+  answered from. It is there exactly when the work was done: a request that was refused (too little money)
+  leaves none, and can be sent again with the same key once it can be done. Prefer it for money, orders and queues.
 - **A token**: `token=key` of `update()`, `delete()` and `client.transaction()` (1 to 36 characters;
-  hash a longer key). It needs no item, but holds for 10 minutes and cannot tell another payload. It
+  hash a longer key). It needs no item, but holds for 10 minutes, cannot tell another payload, and does not
+  always tell a write that was applied from one that was refused ([below](#a-used-token)). It
   is DynamoDB's `ClientRequestToken`, unique across the account, and names one write or one
   transaction: another write with it is refused with `IdempotentParameterMismatchError`, so give the
   writes of a request that are not in one transaction tokens of their own (`f"{key}:debit"`).
@@ -460,10 +462,35 @@ loaded since), dynamoxy settles it by the write id the token derives
 ([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)): the item holding
 it shows the first attempt applied, and the call returns the item as stored. If another writer
 wrote the item in between, nothing can show it, and the retry raises
-`IdempotentParameterMismatchError`: since the token names this write only, it was made; read
-the item. When the item cannot be read, the retry raises `WriteOutcomeUnknownError`: make it again.
+`IdempotentParameterMismatchError` ([a used token](#a-used-token)). When the item cannot be read, the retry raises `WriteOutcomeUnknownError`: make it again.
 After 10 minutes DynamoDB forgets the token, and the write id settles the retry only while
 nothing else wrote the item: don't retry with a token that old.
+
+### A used token
+
+DynamoDB keeps the token of a transaction that it refused, too. So
+`IdempotentParameterMismatchError` says that the token was used by another request in the last 10
+minutes, and that no item shows what became of it. One of these is true, and nothing tells which:
+
+- the write was applied, and another writer wrote its item since;
+- it was refused (a condition that did not hold, a missing item), and nothing was written;
+- the token names another write.
+
+It is no proof that the write was made, and none that it was not: read the items and decide from what
+they hold, or ask the caller to. Don't send the write with a new token unread: that may apply it twice.
+What a repeat of a *refused* write gets depends on its request:
+
+- **The same request** (by key, of a model without `updated_at()`) is evaluated again: refused again, or
+  made once its condition holds.
+- **Another request** (a new timestamp) is refused until the 10 minutes are over, though nothing was
+  written: "not enough money" cannot be asked again with the same token once there is some.
+- **After a `VersionConflictError`** (also a `patch()` that met another writer, and a transaction canceled for
+  a version), the client that was told of it goes on with the same token for a minute: load the item again
+  and make the call again. The refused request cannot be applied any more, so this never applies it twice.
+
+A write that may be refused and asked for again takes a record instead
+([ADR 0056](../adr/0056-what-a-used-token-says.md)): `transfer` below can be repeated with its key as
+soon as there is money.
 
 A token cannot tell a changed payload from a retry when the write id settles it: the same key sent
 with another amount to the same item returns the item the first request wrote, and applies nothing.
@@ -491,6 +518,20 @@ first = await transfer(request_id, "a1", amount)
 assert await transfer(request_id, "a1", amount) == first
 assert (await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True)).balance == 80
 ```
+
+<!-- example: setup
+await accounts.create(Account(account_id="a9", balance=Decimal(5)))
+try:
+    await transfer("later", "a9", Decimal(10))
+except dynamoxy.TransactionCanceledError:
+    pass
+else:
+    raise AssertionError
+await accounts.update(Account.account_id.eq("a9"), Account.balance.add(Decimal(20)))
+for _ in range(2):  # the refused one is made with its key now, once
+    await transfer("later", "a9", Decimal(10))
+assert (await accounts.get_or_raise(Account.account_id.eq("a9"), consistent=True)).balance == 15
+-->
 
 `create()` needs no token: its condition refuses a second item (`ItemAlreadyExistsError`), and
 a `save()` or `put()` writes the same values again.
@@ -614,16 +655,17 @@ What to do with one depends on the write:
 
 - **It has a token** (`token=`, see [Retrying a request](#retrying-a-request)): make the same call
   again with the same token, within 10 minutes. It returns what the first one wrote, or writes it now.
-  When another writer changed the item in between, it may raise `IdempotentParameterMismatchError`
-  instead: the token was used, so the first call was applied. Read the item.
+  It may raise `IdempotentParameterMismatchError` instead: the first call was applied and another writer
+  changed the item since, or it was refused ([a used token](#a-used-token)). Read the item.
 - **It has none:** read the item (`consistent=True`) and decide from what it holds. Repeat it
   unread only when applying it twice changes nothing that matters.
 
 Tell the caller of an API the same: a 504 says that the outcome is open, and its body how to find
 out. A `.retryable` error is a 503, which speaks of this request only: an earlier one with the same
 id may have been applied, so don't answer that nothing happened, and ask for the same id again.
-Derive the token from everything that tells one write from another, not from the caller's id alone: a
-mismatch then means that this write was made, not that the id was used for another one:
+Derive the token from everything that tells one write from another, not from the caller's id alone, so
+that a mismatch does not mean that the id was used for another one. It still means only that nobody can
+tell, so don't answer that the write was made:
 
 ```python
 async def withdrawal(request_id: str, account_id: str, amount: Decimal) -> Response:
@@ -634,8 +676,8 @@ async def withdrawal(request_id: str, account_id: str, amount: Decimal) -> Respo
     except dynamoxy.WriteOutcomeUnknownError:
         return Response(504, "it may have been withdrawn: send this request again with the same id")
     except dynamoxy.IdempotentParameterMismatchError:
-        # An earlier request with this id was applied to this account, which was written since.
-        account = await accounts.get_or_raise(Account.account_id.eq(account_id), consistent=True)
+        # An earlier request with this id was applied, and the account written since, or it was refused.
+        return Response(409, "this id was used, and may have been withdrawn: check the account before you use another id")
     except dynamoxy.DynamoxyError as error:
         if not error.retryable:
             raise
@@ -665,10 +707,19 @@ for fault in ("throttling", "TransactionInProgressException"):  # repeats that a
 assert (await withdrawal("req-504", "a1", Decimal(10))).status == 200
 assert await balance() == 70  # once
 assert (await withdrawal("req-505", "a1", Decimal(10))).status == 200  # another writer
-assert (await withdrawal("req-504", "a1", Decimal(10))).status == 200  # refused by its token: applied before
+assert (await withdrawal("req-504", "a1", Decimal(10))).status == 409  # refused by its token: applied before
 assert await balance() == 60
 await accounts.create(Account(account_id="a2", balance=Decimal(100)))
 assert (await withdrawal("req-504", "a2", Decimal(10))).body["balance"] == 90  # another account's: made, not only answered
+try:
+    await withdrawal("req-506", "a3", Decimal(10))  # canceled: there is no such account
+except dynamoxy.ItemNotFoundError:
+    pass
+else:
+    raise AssertionError
+await accounts.create(Account(account_id="a3", balance=Decimal(100)))
+assert (await withdrawal("req-506", "a3", Decimal(10))).status == 409  # sent again: not made, and not said to be
+assert (await accounts.get_or_raise(Account.account_id.eq("a3"), consistent=True)).balance == 100
 -->
 
 `RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout, a lost connection or

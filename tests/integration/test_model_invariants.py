@@ -299,10 +299,6 @@ class Step:
         cancelled transaction (docs/parity, round 7, tok-other-again)."""
         if self.repeated:
             return (dynamoxy.IdempotentParameterMismatchError,)
-        if self.token is not None and self.held is not None and self.held.pending:
-            # A write that settles an earlier one of its instance is sent again with the token of its
-            # cancelled transaction: a defect (test_retried_writes.py, token_of_a_cancelled_transaction).
-            return (dynamoxy.IdempotentParameterMismatchError,)
         if not self.replayed:
             return ()
         return (dynamoxy.IdempotentParameterMismatchError, dynamoxy.ItemNotFoundError)

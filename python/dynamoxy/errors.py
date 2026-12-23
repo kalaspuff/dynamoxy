@@ -321,6 +321,20 @@ def condition_failed(
     return error
 
 
+def token_mismatch(cause: IdempotentParameterMismatchError) -> IdempotentParameterMismatchError:
+    """The error of a used idempotency token that no item explains: what it may mean, and what to do."""
+    message = (
+        "the token was used by another request in the last 10 minutes, and no item shows that it was this write. It "
+        "may have been applied, and its items written since; it may have been canceled, and DynamoDB keeps such a "
+        "token too; or the token names another write. Nothing of this call was applied: read the items (or the "
+        "record that the transaction creates) before you send it with another token"
+    )
+    error = IdempotentParameterMismatchError(message)
+    _copy_service_fields(error, cause)
+    error.message = message  # pyrefly: ignore[missing-attribute]
+    return error
+
+
 def _copy_service_fields(target: DynamoxyError, source: BaseException | None) -> None:
     if source is None:
         return

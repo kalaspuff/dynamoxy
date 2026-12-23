@@ -950,9 +950,10 @@ To make *your* retries idempotent (a client repeating a request), create a recor
 request's id in the transaction (section 12, Web applications). `client.transaction(token=request_id)`
 does it for 10 minutes without a record: a repeat that is no longer the same request (a new
 `updated_at()`) is settled by the write ids the token derives, or raises
-`IdempotentParameterMismatchError` when another writer wrote the items since. That means "applied
-already" only while the token names this one transaction: another transaction or write with a used
-token raises it too, and nothing of it is applied.
+`IdempotentParameterMismatchError` when no item holds one. That does not mean "applied already": the
+first one was applied and another writer wrote the items since, or it was canceled (DynamoDB keeps that
+token too), or the token names another write. Nothing tells which: read the items. The record has no such
+case, and lets a request that was refused be made later with its id.
 
 Updates and deletes by key take the model from the key values:
 `tx.update(Account.account_id.eq("a1"), Account.balance.add(5))`,
@@ -1376,8 +1377,10 @@ For a write that needs no record, pass the key as `token=` (1 to 36 characters) 
 `delete()` or `client.transaction()`: the retry returns what the first attempt wrote (twice the
 write units). It is weaker: it holds for 10 minutes, and the same key with another amount returns the
 first result rather than an error. A token names one write (`f"{key}:debit"` for a second one);
-`IdempotentParameterMismatchError` on a retry means the first was applied and another writer wrote
-the item since; `WriteOutcomeUnknownError`: make the same call again. `create()` alone needs neither.
+`IdempotentParameterMismatchError` on a retry means that the first was applied and another writer wrote
+the item since, or that it was refused: never answer that it was made, read the item. A write that may be
+refused and sent again later (too little money) needs the record. After a `VersionConflictError`, load the
+item and use the same token again at once. `WriteOutcomeUnknownError`: make the same call again. `create()` alone needs neither.
 Bound handlers with `dynamoxy.deadline()` rather than
 `asyncio.timeout()`, so that a write cut by it is settled.
 

@@ -2910,8 +2910,10 @@ class Repository[M]:
             WriteOutcomeUnknownError: The update may have been applied, and no answer said whether;
                 or, with ``token``, it was, and reading the item back failed (an instance then
                 refuses ``save()``, ``put()`` and batch puts until it is refreshed).
-            IdempotentParameterMismatchError: ``token`` was used for another write within 10
-                minutes, and no item holds the id it derives (see ADR 0046).
+            IdempotentParameterMismatchError: ``token`` was used by another request within 10
+                minutes, and the item does not hold the id it derives: this update was applied and
+                another writer wrote the item since, it was refused, or the token names another write
+                (ADR 0056). Read the item.
         """
         if not actions:
             if not EMPTY_PATCH.get():
@@ -3129,6 +3131,8 @@ class Repository[M]:
                 if attempt > 1:
                     await asyncio.sleep(conflict_delay(attempt))
                 now = await self._get_raw(key)
+                if token is not None and not self._patched_again(token, error, base, now):
+                    raise  # made again, it would be another request with the used token (ADR 0056)
                 transient = isinstance(error, (TransactionConflictError, TransactionCanceledError))
                 if attempt == ATTEMPTS or (not transient and stored_identity(now) == stored_identity(base)):
                     raise  # the caller's condition does not hold, or the others are faster
@@ -3139,6 +3143,25 @@ class Repository[M]:
                 for write in (state.pending or ()) if state is not None else ():
                     if not any(write is one for one in before):
                         write.patch = call  # cut: the same patch sent again recognises it
+
+    def _patched_again(
+        self, token: str, error: DynamoxyError, base: dict[str, Any] | None, now: dict[str, Any] | None
+    ) -> bool:
+        """Whether a patch with ``token``, made for ``base`` and refused, may be made again for ``now`` (ADR 0056).
+
+        Only when DynamoDB canceled it for its condition, and it can never be applied: the condition
+        names the write id of ``base``, which no other write stores.
+        """
+        canceled = error if isinstance(error, TransactionCanceledError) else error.__cause__
+        written = (base or {}).get(WRITE_ID_ATTRIBUTE)
+        if not isinstance(canceled, TransactionCanceledError) or written is None:
+            return False
+        if not any(reason.code == "ConditionalCheckFailed" for reason in cancellation_reasons(canceled)):
+            return False
+        if (now or {}).get(WRITE_ID_ATTRIBUTE) == written:
+            return False
+        sent = getattr(canceled, "_sent_token", None)
+        return sent is not None and self.client._used_up.used_up(token, sent)
 
     def patch_actions(
         self,

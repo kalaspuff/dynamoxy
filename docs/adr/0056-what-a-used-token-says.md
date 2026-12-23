@@ -1,0 +1,72 @@
+# 0056: A used idempotency token says neither "applied" nor "canceled"
+
+Status: Accepted (amends [0046](0046-retried-writes-by-key-transactions-and-other-kinds.md))
+
+## Context
+
+ADR 0046 took it that DynamoDB keeps the `ClientRequestToken` only of a transaction that succeeded, as
+the in-memory backend and MiniStack did. Measured in eu-north-1 on 2026-12-23
+([docs/parity](../parity/README.md), round 7), it keeps the token of a transaction it canceled
+for its condition as well:
+
+- the identical request is evaluated again: canceled again, or applied once its condition holds;
+- another request with the token gets `IdempotentParameterMismatchException` for ten minutes, though
+  nothing was written.
+
+Two things followed. dynamoxy planned a write again with the token of its own canceled transaction (a
+versioned instance whose earlier write had been cut, a `patch()` that met another writer) and was refused.
+And the guides read a mismatch as "this write was made": the example answered 200 for a withdrawal
+that had been refused, and that nobody made.
+
+## Options
+
+1. **Let every canceled write move on to a token derived from the application's.** An application wants
+   this: after "not enough money", the same request id should work once there is money. But a
+   copy of the refused request, sent by another process or still on its way, is evaluated again under the first
+   token, and is applied when its condition holds by then: twice, once under each token.
+2. **A request token that includes the request's content**, so that another request is another token. A
+   repeat with a new timestamp would then be applied again once another writer replaced the write id: the
+   case that tokens exist for.
+3. **A marker item per token**, written by the transaction: only an applied write leaves one, which is the
+   exact answer. ADR 0046 left it out, since dynamoxy does not put items of its own into the application's
+   table. The application can: that is the record of a request.
+4. **Move on only when the canceled request can never be applied**, and say what is unknown otherwise.
+
+## Decision
+
+Option 4, and the guides lead with the record of option 3.
+
+- A canceled transaction that required a version its item no longer has can never be applied: a version is
+  not stored a second time. Its token is *used up*: DynamoDB refuses every other request with it, and
+  the one it knows cannot succeed. The client then sends the write's next request with a token derived
+  from the application's (a UUID of it and a count). A `patch()` that DynamoDB canceled does the same when
+  the item no longer has the write id that its condition named. Write ids and versions still derive from
+  the application's token, so that a repeat anywhere finds an applied write by its id.
+- The client remembers used-up tokens, not the instance, so that a loop that loads the item again after a
+  `VersionConflictError` can use its token again. It goes on with the derived token for a minute: other processes
+  send the application's token, whose ten minutes run since its first request, so that a write applied
+  with a derived one is protected against their repeats for nine minutes at least. It remembers the last
+  10,000 such tokens; one it forgot is refused, never applied twice.
+- Any other failed condition (`balance >= amount`, an item that has to exist or not) may hold later. Its
+  token stays the application's: the identical request is evaluated again, and another one is refused. A
+  `patch()` raises the refusal in this case rather than send another request.
+- A mismatch that no item's write id explains stays `IdempotentParameterMismatchError`, not
+  `.retryable`. Its message says that the write may have been applied and its items written since, that it
+  may have been canceled, or that the token names another write, and to read the items.
+  `WriteOutcomeUnknownError` was considered: it asks for the same call again, which is right after a lost
+  answer and useless here, where it is refused until the ten minutes are over. When the items cannot be read, it is
+  still what is raised, since the same call can then tell.
+
+## Consequences
+
+- A write that may be refused and asked for again (a payment, a reservation) belongs in a transaction
+  that creates a record of the request, without a `token=`: the record is there exactly when the write
+  was made. A token suits writes that are not refused, or whose caller can live with "nobody can tell".
+- A repeat of a refused write that is the same request (by key, of a model without `updated_at()`) works
+  as soon as its condition holds. With a timestamp it is another request.
+- What a repeat gets after a version conflict depends on the process: the one that was told of the conflict goes on,
+  another one gets the mismatch. Neither applies the write twice.
+- A canceled transaction whose answer was lost leaves a used token that nobody was told of: the mismatch
+  is the true answer then.
+- Whether DynamoDB keeps the token after a cancellation for a conflict or throttling was not measured.
+  dynamoxy moves on only after a failed condition.

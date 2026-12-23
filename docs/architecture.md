@@ -141,7 +141,8 @@ Operations are registered without I/O. `commit()` plans each one with the same `
 functions as the repository (so hooks, validation, guards and versions behave identically),
 refuses two operations on one item (a guard item included) before any request, checks the
 100-operation limit, and sends one `TransactWriteItems` with an idempotency token (reused by the
-core's retries). On cancellation, each reason is mapped back to the operation that produced it and
+core's retries). An application's token that a canceled transaction used up is sent as one derived from it
+(`_tokens.py`, [ADR 0056](adr/0056-what-a-used-token-says.md)). On cancellation, each reason is mapped back to the operation that produced it and
 explained (`cancellation_reasons`, `errors`). On success, an updated instance whose version the
 commit checked is refreshed by evaluating the update on the item as loaded with the core's
 evaluator (`_core._apply_update`), without an extra read: the item was the one loaded. Any other

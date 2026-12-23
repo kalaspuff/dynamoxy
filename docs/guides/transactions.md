@@ -171,15 +171,18 @@ Every commit sends a client request token (generated, or `client.transaction(tok
 characters, such as a UUID, and unique per logical operation across the account and region).
 DynamoDB treats a repeated request with the same token within 10 minutes as the same transaction:
 it succeeds without being applied again. A *different* transaction with a used token raises
-`IdempotentParameterMismatchError`. The version tokens of versioned models and the write ids
+`IdempotentParameterMismatchError`, also when the first one was canceled and wrote nothing. The version tokens of versioned models and the write ids
 (`_wid`) of the items it puts or updates derive from the token, so the same transaction planned
 again is the same request. A repeat that is not the same request (an `updated_at()` timestamp, a
 version loaded since: the retry of a web request reads its instances again) is settled by those
 write ids: when an item holds the id the token derives for it, the earlier transaction was
 applied, and `commit()` succeeds, its instances becoming their items as stored
-([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)). When another
-writer wrote the items in between, nothing shows it, and the repeat raises
-`IdempotentParameterMismatchError` (the token was used: read the items). After 10 minutes
+([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)). When none does, the repeat
+raises `IdempotentParameterMismatchError`: the earlier transaction was applied and another writer wrote the
+items since, or it was canceled, and nothing tells which
+([a used token](errors-and-retries.md#a-used-token)). The same request again after a cancellation
+is evaluated again, and one canceled for a version that the item no longer has can be planned again with its
+token, by the client that was told, for a minute. After 10 minutes
 DynamoDB forgets the token; the transaction's puts and updates also require that their item does
 not hold the id yet, so a repeat then succeeds without being applied while nothing else wrote the
 items, and is applied again otherwise. For a guarantee that lasts, create an item keyed by the

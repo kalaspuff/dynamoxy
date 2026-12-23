@@ -83,7 +83,7 @@ DynamoxyError
 | `CancellationReason` | — | Not an exception: `.index`, `.code` (`"None"` when that operation did not fail, `"ConditionalCheckFailed"`, `"TransactionConflict"`, `"DuplicateItem"`, ...), `.message`, `.item`, `.error`, `.operation`, `.step` (the position of the `tx.*()` call that planned it; `.index` counts the guard items of unique values too), `.failed` |
 | `TransactionConflictError` | yes | A single write met a transaction that is updating its item. A transaction that meets a conflict raises `TransactionCanceledError` instead, with the reason `TransactionConflict` |
 | `TransactionInProgressError` | yes | A transaction with the same idempotency token is still running |
-| `IdempotentParameterMismatchError` | no | An idempotency token was reused for a different transaction |
+| `IdempotentParameterMismatchError` | no | An idempotency token was used by another request in the last 10 minutes, and no item shows that it was this write: it was applied and its items written since, it was canceled (DynamoDB keeps that token too), or the token names another write. Nothing of this call was applied. Read the items; [a used token](../guides/errors-and-retries.md#a-used-token) |
 | `DuplicateItemError` | no | A PartiQL `INSERT` targets an existing item |
 | `ReplicatedWriteConflictError` | yes | A write to a global table with multi-Region strong consistency (MRSC) met a write of the same item in another Region (`ReplicatedWriteConflictException`) on every attempt; nothing was applied, so writes that must not apply twice are retried too |
 

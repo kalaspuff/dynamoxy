@@ -720,6 +720,15 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `AWS_RETRY_MODE=legacy`, which boto3 and the AWS CLI take, or a value of `AWS_MAX_ATTEMPTS` that is no
   positive number made every call raise a `DynamoxyError` (`a dynamoxy task panicked`). dynamoxy ignores both
   variables, and the same settings of a profile: `RetryPolicy` decides.
+- `IdempotentParameterMismatchError` no longer passes for proof that a write was made. DynamoDB keeps the token of a
+  transaction it canceled, too, so a repeat of a refused write gets it although nothing was written. Its message now
+  names what it may mean, and the guide's handler, which answered 200 for a withdrawal that had been refused, answers a
+  409. Check your handlers: a write that may be refused and sent again needs a record of the request instead of a `token=`
+  ([ADR 0056](docs/adr/0056-what-a-used-token-says.md)).
+- A write with a `token=` that dynamoxy or its caller made again after a version conflict was refused with
+  `IdempotentParameterMismatchError` for ten minutes, though it had not been applied: an `update()` or `delete()` of an
+  instance with an earlier write that was cut, a `patch()` that met another writer, a loop that loads the item again. It
+  goes on with a token derived from yours, and is still applied once.
 
 ### Performance
 
