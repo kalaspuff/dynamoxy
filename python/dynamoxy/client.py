@@ -125,11 +125,11 @@ class RetryPolicy:
             full jitter. Stored as float seconds.
         max_delay: Longest delay between attempts, in seconds (or a ``timedelta``).
         retry_timeouts: Retry requests that timed out, lost their connection or got an answer
-            that cannot be read. Such a write may have been applied already: transactions (with their idempotency token) and writes
-            that apply once even when sent twice are sent again; other writes, and answers that
-            the earlier attempt may have caused (a failed condition, old values), raise
-            ``WriteOutcomeUnknownError``. When ``False``, nothing is sent again after such
-            an attempt: writes raise ``WriteOutcomeUnknownError``, reads,
+            that cannot be read. Such a write may have been applied already: transactions (with
+            their idempotency token) and writes that apply once even when sent twice are sent
+            again; other writes, and answers that the earlier attempt may have caused (a failed
+            condition, old values), raise ``WriteOutcomeUnknownError``. When ``False``, nothing is
+            sent again after such an attempt: writes raise ``WriteOutcomeUnknownError``, reads,
             batch writes and table operations a retryable ``TransportError``.
         total_timeout: Time limit of a call across all its attempts and delays, in seconds (or a
             ``timedelta``); ``None`` (the default) leaves only ``max_attempts`` and each
