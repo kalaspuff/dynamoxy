@@ -55,6 +55,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
 
 from dynamoxy._utils import number_out_of_range
+from dynamoxy.errors import validation_error
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -403,6 +404,9 @@ def _check_datetime_format(format: Any, what: str) -> DateTimeFormat:
     return format
 
 
+_OUTSIDE_UTC_YEARS = "outside the years 1 to 9999 in UTC, in which datetimes are stored"
+
+
 class DateTimeCodec(Codec[datetime]):
     """``datetime`` as ISO 8601 text in UTC (default), or as epoch seconds / milliseconds.
 
@@ -440,7 +444,7 @@ class DateTimeCodec(Codec[datetime]):
             try:
                 value.astimezone(UTC)
             except OverflowError:
-                raise ValueError("outside the years 1 to 9999 in UTC, in which datetimes are stored") from None
+                raise ValueError(_OUTSIDE_UTC_YEARS) from None
         # Epoch formats store whole seconds or milliseconds: the value holds what a read returns.
         if self.format == "epoch" and value.microsecond:
             return value.replace(microsecond=0)
@@ -450,7 +454,10 @@ class DateTimeCodec(Codec[datetime]):
 
     @override
     def encode(self, value: datetime) -> Any:
-        utc = value.astimezone(UTC)
+        try:
+            utc = value.astimezone(UTC)
+        except OverflowError:  # not validated: in a nested pydantic model, or given to a path into a list or map
+            raise validation_error(f"a datetime is {_OUTSIDE_UTC_YEARS}") from None
         if self.format == "iso":
             return utc.isoformat(timespec="microseconds")
         if self.format == "iso_z":

@@ -530,7 +530,7 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   again with its hooks, several times. The hook's error is raised after the one write.
 - An integer above the largest float given to a `float` field, and a `datetime` whose offset puts it
   outside the years 1 to 9999 in UTC (`0001-01-01T00:00:00+02:00`), raise `ValidationError` as other
-  invalid input does, in writes, keys and conditions; they raised `OverflowError`.
+  invalid input does, in writes, keys, conditions and nested values; they raised `OverflowError`.
 
 ### Performance
 

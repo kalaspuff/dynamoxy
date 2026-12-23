@@ -14,6 +14,7 @@ from decimal import Decimal
 from typing import Annotated, Any, ClassVar
 
 import pytest
+from pydantic import BaseModel
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key
@@ -222,3 +223,36 @@ async def test_values_that_overflow_their_type_raise_validation_error(client: dy
     ):
         await _refused(call, "outside the years 1 to 9999 in UTC")
     assert await readings.scan().all() == [stored]
+
+
+class Span(BaseModel):
+    begins: datetime
+
+
+class Shift(Model, table="shifts-overflow"):
+    shift_id: Attr[str] = partition_key()
+    span: Attr[Span | None] = field(default=None)
+    breaks: Attr[list[datetime]] = field(default_factory=list)
+    marks: Attr[dict[str, datetime]] = field(default_factory=dict)
+
+
+async def test_nested_datetimes_that_overflow_raise_validation_error(client: dynamoxy.Client) -> None:
+    # Instances of pydantic models and values given to paths into lists and maps are encoded as they are.
+    await client.create_tables(Shift)
+    shifts = client.model(Shift)
+    stored = await shifts.create(Shift(shift_id="s1"))
+    value = datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=2)))
+    span = Span(begins=value)
+    for call in (
+        lambda: shifts.create(Shift(shift_id="s2", span=span)),
+        lambda: shifts.batch_put([Shift(shift_id="s2", span=span)]),
+        lambda: shifts.update(stored, Shift.span.set(span)),
+        lambda: shifts.scan().filter(Shift.span == span).all(),
+        lambda: shifts.scan().filter(Shift.span["begins"] == value).all(),
+        lambda: shifts.scan().filter(Shift.breaks[0].between(value, value)).all(),
+        lambda: shifts.scan().filter(Shift.breaks.contains(value)).all(),
+        lambda: shifts.update(stored, Shift.marks["start"].set(value)),
+        lambda: shifts.update(stored, Shift.marks["start"].set_if_not_exists(value)),
+    ):
+        await _refused(call, "outside the years 1 to 9999 in UTC")
+    assert await shifts.scan().all() == [stored]
