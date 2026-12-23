@@ -1495,7 +1495,7 @@ def upgrade(member: Member) -> Member | None:
     if member.plan is not None:
         return None  # nothing to do: an item may be given again
     member.plan = "free"
-    return member  # the instance given, changed (not a copy()); written when it stores differently
+    return member  # the instance given, changed (not a copy())
 
 
 def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Member | None:
@@ -1527,7 +1527,8 @@ print(result.read, result.written, result.skipped, result.failed)
   converting it, or it stores them as its own model. It cannot change values the key is made from.
   What it raises ends the rewrite, also with `on_error`: return `None` for what it cannot convert.
 - Until it is done, `update()` by key of an item in the old shape is applied and then raises `ItemDecodeError`:
-  give the field a codec that reads both. `client.table(...).update()` leaves `version()` and the guards of
+  give the field a codec that reads both (`class PointsCodec(dynamoxy.codecs.IntCodec)` with a `decode()` of its
+  own), and return each item as it is: those stored differently are written. `client.table(...).update()` leaves `version()` and the guards of
   `unique` fields as they were, and creates a missing item.
 - The first item that does not decode, or whose write is refused, ends the rewrite, unless
   `on_decode_error`, or `on_error` (given the error and the instance), takes it; service failures always end it.
@@ -1564,14 +1565,13 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 
 - Retried, with exponential backoff and full jitter: throttling, server errors, transaction
   conflicts, replicated write conflicts of global tables, too many control-plane operations at
-  once (`LimitExceededException`, with throttling's backoff; not the one online index a table
-  builds at a time) and timeouts. A signature refused because the host's clock is off is retried
+  once (`LimitExceededException`, with throttling's backoff) and timeouts. A signature refused because the host's clock is off is retried
   once, at once. Conditional and validation
   failures are never retried.
-- A failure to connect (refused, DNS, TLS, no file descriptors, a timeout while connecting) sent
+- A failure to connect (refused, DNS, TLS, a timeout) sent
   nothing: every write is sent again after it, increments too.
 - A write whose attempt timed out, lost its connection, got a 5xx or an answer that cannot be read
-  (empty, cut short, a proxy's page) may have been applied: it is sent again only when it applies
+  may have been applied: it is sent again only when it applies
   once even when sent twice (transactions, puts, deletes, `SET` updates; not number increments,
   `append()`, or a change of a list's element, such as `F("tags", 0).delete({"x"})`).
 - Model writes store a random write id (`_wid`) and settle such an outcome by reading the item:
