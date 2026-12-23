@@ -167,7 +167,8 @@ Partial updates from a dict (`customers.patch(key, body.model_dump(exclude_unset
 [writing data](writing-data.md#partial-updates-from-a-dict)) take the fields' names or their aliases, and
 values as pydantic takes them in an assignment: converted where the field is not strict, after its
 `mode="before"` validators. A model with model validators, or field validators that take a
-`ValidationInfo`, is validated as a whole, with the values of the stored item: `patch()` reads it first.
+`ValidationInfo`, is validated as a whole, with the values of the stored item: `patch()` reads it, assigns the values and saves it
+([how](writing-data.md#patches-of-models-with-rules-or-hooks)).
 `update()` runs only the validators that one value is enough for, since its values come from your code.
 
 ```python

@@ -1,6 +1,7 @@
 # 0056: A used idempotency token says neither "applied" nor "canceled"
 
-Status: Accepted (amends [0046](0046-retried-writes-by-key-transactions-and-other-kinds.md))
+Status: Accepted (amends [0046](0046-retried-writes-by-key-transactions-and-other-kinds.md); what it says of a
+`patch()` that read its item is gone with [0057](0057-edits-write-what-changed.md), which refuses `token=` there)
 
 ## Context
 

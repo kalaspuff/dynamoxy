@@ -223,23 +223,26 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `LoggingConfig(disabled=("stream.table_skipped",))`.
 - `Repository.rewrite(transform, segments=..., max_read_units=..., on_progress=...)` for backfills
   and migrations: it saves what `transform` returns for each stored item, in parallel segments, and
-  continues from its last cursor after a crash without missing an item. No change of another writer
+  continues from its last cursor after a crash without missing an item. Only the attributes that changed are written,
+  and nothing for an item that did not change. No change of another writer
   is lost and no item it deletes comes back, with or without a version, dynamoxy's or not: the item
-  is compared with what was read (the guide names the changes this cannot see); `on_decode_error` may
-  return an item converted, which replaces the one that does not decode. It returns a `RewriteResult` and emits `rewrite.progress`,
+  is compared with what was read, and attributes that no field declares stay. `keep_updated_at=True` leaves
+  `updated_at()` as it is; `on_decode_error` may return an item converted, which replaces the one that does not decode. It returns a `RewriteResult` and emits `rewrite.progress`,
   `rewrite.finished` and `item.rewrite_failed`
-  ([ADR 0049](docs/adr/0049-rewriting-stored-items.md),
-  [rewriting stored items](docs/guides/patterns.md#rewriting-stored-items), #194).
+  ([ADR 0049](docs/adr/0049-rewriting-stored-items.md), [ADR 0057](docs/adr/0057-edits-write-what-changed.md),
+  [rewriting stored items](docs/guides/patterns.md#rewriting-stored-items), #194, #412).
 - `Repository.patch(target, values, fields=...)` updates an item from a dict, as a PATCH request's body
   or an admin form gives it. Unknown names, keys and the fields key templates use, derived, automatic and
   immutable fields, names outside `fields=` and invalid values raise one `ValidationError` that lists them
   all, before any request; values are validated as assignments (pydantic's conversions and aliases
   included), `None` empties optional fields only, nested objects are replaced, and `{}` writes nothing
   and returns the item. `fields=` is required; `dynamoxy.ALL_FIELDS` allows every field an update can
-  change. Rules of the whole item (model validators) hold and `before_save` hooks run: such models are
-  read first, and written only while unchanged. It writes through `update()`; `patch_actions()` gives the actions for a transaction
+  change. It writes through `update()`; `patch_actions()` gives the actions for a transaction. For a model with rules of
+  the whole item (model validators) or `before_save` hooks it reads the item, assigns the values and calls `save()`, which
+  writes what changed only while the item is the one that was read: `after_save` hooks run, and `upsert=` and `token=` raise `TypeError`
   ([ADR 0050](docs/adr/0050-partial-updates-from-data-and-from-an-instance.md),
-  [partial updates](docs/guides/writing-data.md#partial-updates-from-a-dict), #193).
+  [ADR 0057](docs/adr/0057-edits-write-what-changed.md),
+  [partial updates](docs/guides/writing-data.md#partial-updates-from-a-dict), #193, #422).
 - `dynamoxy.changes(instance)` gives the update actions for what changed on a loaded instance, in place
   too: `await user.update(*dynamoxy.changes(user))` stores what `save()` would, validators and
   `before_save` hooks included, and leaves the fields that other writers changed alone
@@ -748,7 +751,7 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   ([ADR 0056](docs/adr/0056-what-a-used-token-says.md)).
 - A write with a `token=` that dynamoxy or its caller made again after a version conflict was refused with
   `IdempotentParameterMismatchError` for ten minutes, though it had not been applied: an `update()` or `delete()` of an
-  instance with an earlier write that was cut, a `patch()` that met another writer, a loop that loads the item again. It
+  instance with an earlier write that was cut, or a loop that loads the item again. It
   goes on with a token derived from yours, and is still applied once. Without a version, an `update()` or `delete()`
   with `token=` after a cut write of a unique field reads the item before it sends anything.
 

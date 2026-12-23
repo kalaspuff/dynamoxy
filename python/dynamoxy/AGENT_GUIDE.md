@@ -739,7 +739,7 @@ if changed := dynamoxy.changes(user):  # the SET/REMOVE actions of what changed;
     await user.update(*changed)
 ```
 
-`patch(target, values, fields=...)` is `update()` from a dict; `fields=` (required) names what the
+`patch(target, values, fields=...)` changes an item from a dict; `fields=` (required) names what the
 request may change (`dynamoxy.ALL_FIELDS`: everything, roles, balances and TTLs too: trusted data only). One `ValidationError` before any request lists every
 name that is unknown, a key (or used by a key template), automatic, derived, immutable or not in
 `fields=`, and every invalid value. Never build actions from request names with `getattr()`.
@@ -748,8 +748,11 @@ empties an `X | None` field and is refused by every other one, with a default or
 changes nothing, so pass `body.model_dump(exclude_unset=True)`. A nested object replaces the stored one
 (change one member with `User.address["city"].set(...)`). `{}` writes nothing and returns the item, after
 the checks of an update. Rules that span fields hold (`@dynamoxy.validator`, pydantic model validators,
-validators with a `ValidationInfo`), and `before_save` hooks run: a model with any of these is read
-first and written only while unchanged (retried otherwise); other models take one write. `update()`
+validators with a `ValidationInfo`), and `before_save` hooks run: for a model with any of these, `patch()` reads
+the item, assigns the values and calls `save()`, which writes the attributes that changed, only while the item is the one read
+(retried otherwise). So `after_save` hooks and an overridden `save()` see it (not `after_update`, `update()`), nothing is written when
+nothing changes, the whole item must be valid, and `upsert=` and `token=` raise `TypeError` (`create()` the item; `tx.save()`
+it in a transaction with a token). Other models take one `update()` and no read. `update()`
 checks each value alone and runs no `before_save`: its values are your code's.
 In a transaction: `tx.update(key, *users.patch_actions(body, fields=[User.name]), User.visits.add(1))`,
 with the fields your own actions change left out of `fields=`; models with such rules or hooks refuse
@@ -1460,7 +1463,7 @@ is rewritten. Drop a retired attribute with `update(item, F("old").remove())`. C
 key template is a new table.
 
 Rewrite stored items with `repository.rewrite()`, not with a scan loop of your own. It saves what a
-function returns for each item, in parallel segments, with a read capacity limit:
+function returns for each item, writing only the attributes that changed (nothing: the item is skipped), in parallel segments, with a read capacity limit:
 
 <!-- example: setup
 from dynamoxy import field
@@ -1506,7 +1509,7 @@ print(result.read, result.written, result.skipped, result.failed)
 ```
 
 - For a dry run, count in functions that return `None`, both the transform and `on_decode_error`
-  (what that one returns is written too). Items written get a new `updated_at()`.
+  (what that one returns is written too). Items written get a new `updated_at()`, unless `keep_updated_at=True`.
 - Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: write functions that can run twice on an item.
 - The function changes the instance and returns it, and must not write that same item in another way
@@ -1514,11 +1517,8 @@ print(result.read, result.written, result.skipped, result.failed)
   One that writes the item itself returns `None`. What it does to other items must bear being repeated.
 - Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
   attributes are compared, up to 100): a changed item is read and given again, a deleted one stays
-  deleted. Not seen, and lost: an attribute no field declares, added meanwhile (or any past the 100
-  compared, changed) by a write that leaves the write id (an older application, another tool,
-  `client.table()`, a batch write of dynamoxy before 0.9, a model with `write_ids=False`). Declare
-  what such writers store, or change the item in the function with a conditional `update()` by key
-  and return `None`.
+  deleted, and an attribute that no field declares stays. Only an item with more than 4 KB of update expression (some 300
+  attributes changed at once) is put whole.
 - A model without `entity=` in a shared table also gets the items of entity types whose models the
   process did not import: `on_decode_error` must check the item (`_type`, its key) before it
   converts it, or it stores them as its own model. It cannot change values the key is made from.

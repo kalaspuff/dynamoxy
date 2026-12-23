@@ -333,7 +333,7 @@ summary item in the same transaction as the write keeps them consistent and make
 ### Rewriting stored items
 
 `Repository.rewrite()` runs a backfill: it scans the model's items, gives each to a function, and
-saves what the function returns. Deploy code that reads both shapes and writes the new one first,
+saves what the function returns, writing only the attributes that changed. Deploy code that reads both shapes and writes the new one first,
 so that nothing brings the old shape back.
 
 <!-- example: setup
@@ -411,19 +411,44 @@ other items must bear being repeated: `put()` a copy, rather than add 1 to a tot
 **Other writers** keep their changes. An item is written only while it is the item that was read; one
 that changed is read again and given to the function again (up to 8 times), and one that was deleted
 stays deleted. What tells is the write id, which every write of a dynamoxy model changes, the version
-if there is one, the attributes of the fields (missing ones too) and the other attributes the item
-had, 100 attributes at most.
+if there is one, and up to 100 attributes: those that change, those of the other fields (missing ones too), and the
+others that the item had.
 
-A change between the read and the write by a writer that **leaves the write id** (and the version) is
-not seen, and is lost, in two places: an attribute that **no field declares** and the item did not have,
-and any attribute past the 100 compared. If an application that is not dynamoxy's keeps
-writing the table, declare every attribute it writes; if you cannot know them all, make the change in
-the function with an update by key, on condition that what it was computed from is unchanged, and
-return `None`: an update leaves the attributes it does not name alone.
+Only what changed is written, so an attribute that no field declares stays, also when another application added it a moment
+ago. Two limits are left, both for writers that **leave the write id** (other tools and applications,
+`client.table(...)`, PartiQL, models with `write_ids=False`, batch writes of dynamoxy before 0.9):
 
-Writes that leave the write id are those of other tools and applications,
-of `client.table(...)` and PartiQL, of models with `write_ids=False`, and the batch writes
-(`batch_put()`, `batch_writer()`) of processes that still run dynamoxy before 0.9.
+- An attribute that they change and that is not among the 100 compared is kept, but the function is not called again
+  for it. If the function reads more than that, compare what it read in an update by key, and return `None`.
+- When the changes of one item do not fit into an update expression (4 KB, about 300 attributes at once), the whole item is
+  put on the same condition. An attribute that no field declares, added since the item was read, is lost then.
+
+**What it writes and costs.** An item that the function returns unchanged is not written and counts as skipped: its version,
+its `updated_at` and its write id stay, and `after_save` hooks do not run. A field that a hook or a codec stores
+differently each time (encryption with a nonce) is always a change. A write costs the write units of a `put()` of the item, twice in the
+transaction of a model with unique fields, and those of the indexes that change. `max_read_units` does not limit writes. Each
+segment writes one item after the other, so `segments` does: start with one and add more while the table's write capacity allows it.
+
+**`updated_at()`** moves for each item written. With `keep_updated_at=True` it stays as stored, for a backfill that
+is no change to the item's readers; the version and the write id still change, for other writers.
+
+**A dry run** is a function that counts and returns `None`, as `on_decode_error` must then. `dynamoxy.changes(item)` says
+which fields it would write:
+
+```python
+wanted = 0
+
+
+def count(customer: Customer) -> None:
+    global wanted
+    changed = add_plan(customer)
+    if changed is not None and dynamoxy.changes(changed):
+        wanted += 1
+
+
+await customers.rewrite(count)
+print(wanted)
+```
 
 **Items that fail.** Without a handler, the first item that does not decode, or that the function, a
 hook or the write refuses, ends the rewrite with its error. `on_decode_error` may return the item
