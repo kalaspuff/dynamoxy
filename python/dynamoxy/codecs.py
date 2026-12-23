@@ -1243,6 +1243,12 @@ class JsonCodec(Codec[Any]):
 _UNDECLARED = "__dynamoxy_undeclared__"
 
 
+class _Undeclared(dict[str, Any]):
+    """The members under :data:`_UNDECLARED`: a type of its own, which input cannot give."""
+
+    __slots__ = ()
+
+
 class DocumentCodec(Codec[Any]):
     """A nested model (``dynamoxy.Document``, ``dynamoxy.Model`` or a pydantic model) as ``M``."""
 
@@ -1286,6 +1292,11 @@ class DocumentCodec(Codec[Any]):
         except ValidationError as error:  # without its .errors, whose paths are the nested model's
             raise validation_error(str(error)) from None  # the field that holds it adds its own name
         undeclared = getattr(value, "__dict__", {}).get(_UNDECLARED)
+        if undeclared is None:
+            # A pydantic class with extra="allow" and validate_assignment=True: an assignment moved the
+            # entry to the extra values, where input may have put anything else under its name.
+            extra = (getattr(value, "__pydantic_extra__", None) or {}).get(_UNDECLARED)
+            undeclared = extra if type(extra) is _Undeclared else None
         return {**undeclared, **encoded} if undeclared else encoded
 
     @override
@@ -1298,7 +1309,9 @@ class DocumentCodec(Codec[Any]):
         # the instance writes them back, as a loaded item keeps such attributes.
         declared = schema._stored_names
         if any(name not in declared for name in value):
-            instance.__dict__[_UNDECLARED] = {name: member for name, member in value.items() if name not in declared}
+            instance.__dict__[_UNDECLARED] = _Undeclared(
+                {name: member for name, member in value.items() if name not in declared}
+            )
         return instance
 
     @override

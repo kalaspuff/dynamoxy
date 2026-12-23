@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import enum
 from datetime import UTC, datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 import pydantic
 import pytest
@@ -339,3 +340,92 @@ async def test_values_given_outside_instances_run_the_fields_validators(client: 
     ).visits == 5
     with pytest.raises(pydantic.ValidationError, match="too many visits"):
         Member(handle="b", email="b@b", name="abc", visits=301)
+
+
+class Open(dynamoxy.PydanticModel, table="pydantic-open"):
+    """A model that keeps input no field declares."""
+
+    model_config = pydantic.ConfigDict(extra="allow")
+
+    id: Annotated[str, dynamoxy.PartitionKey()]
+    count: int = 0
+    version: Annotated[str | None, dynamoxy.Version()] = None
+
+    seen: ClassVar[list[tuple[bool, dict[str, Any] | None]]] = []
+
+    @pydantic.model_validator(mode="after")
+    def positive(self) -> Open:
+        self.seen.append((self.is_loaded, dict(self.model_extra or {})))
+        if self.count < 0:
+            raise ValueError("must not be negative")
+        return self
+
+
+async def test_assignments_keep_a_loaded_model_with_extra_values_loaded(client: dynamoxy.Client) -> None:
+    await client.create_tables(Open)
+    opened = client.model(Open)
+    await opened.create(Open(id="1"))
+    item: Any = await opened.get_or_raise(dynamoxy.attr(Open.id).eq("1"))
+    Open.seen.clear()
+    item.count = 1
+    assert Open.seen == [(True, {})], "validators see a loaded instance, and no extra value of dynamoxy's"
+    item.color = "red"  # an extra value, declared by no field
+    with pytest.raises(pydantic.ValidationError, match="must not be negative"):
+        item.count = -1
+    item.count = 1  # pydantic keeps a value that a validator with mode="after" refused
+    for copied in (item, copy.copy(item), copy.deepcopy(item), item.model_copy(), item.__replace__(count=1)):
+        assert copied.is_loaded
+        assert copied.model_extra == {"color": "red"}
+        assert copied.model_dump(exclude={"version"}) == {"id": "1", "count": 1, "color": "red"}
+    await item.save()  # checks the version it was loaded with, and writes to its repository
+    assert (await opened.get_or_raise(dynamoxy.attr(Open.id).eq("1"), consistent=True)).count == 1
+    with pytest.raises(AttributeError):
+        _ = item.__dynamoxy_assigning__
+    new: Any = Open(id="2")
+    new.color = "red"
+    assert not new.is_loaded
+    assert new.model_extra == {"color": "red"}
+
+
+class OpenPart(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="allow", validate_assignment=True)
+
+    size: int
+
+
+class Whole(dynamoxy.PydanticModel, table="pydantic-whole"):
+    id: Annotated[str, dynamoxy.PartitionKey()]
+    part: OpenPart
+
+
+async def test_assignments_in_a_nested_model_keep_its_undeclared_members(client: dynamoxy.Client) -> None:
+    await client.create_tables(Whole)
+    wholes = client.model(Whole)
+    await wholes.table.put({"id": "1", "part": {"size": 1, "newer": "kept"}})
+    whole = await wholes.get_or_raise(dynamoxy.attr(Whole.id).eq("1"), consistent=True)
+    whole.part.size = 2
+    await whole.save()
+    item = await wholes.table.get({"id": "1"}, consistent=True)
+    assert item is not None
+    assert item["part"] == {"size": 2, "newer": "kept"}
+    for copied in (copy.copy(whole), copy.deepcopy(whole), whole.model_copy(deep=True)):
+        assert copied.to_item()["part"] == {"size": 2, "newer": "kept"}
+
+
+@pytest.mark.parametrize("value", [{"note": "evil"}, "text", None])
+async def test_input_is_not_taken_for_what_dynamoxy_keeps(client: dynamoxy.Client, value: Any) -> None:
+    await client.create_tables(Whole, Open)
+    part = {"size": 1, "__dynamoxy_undeclared__": value, "__dynamoxy_state__": value}
+    whole = Whole.model_validate({"id": "2", "part": part})
+    whole.part.size = 2
+    await client.model(Whole).create(whole)
+    item = await client.model(Whole).table.get({"id": "2"}, consistent=True)
+    assert item is not None
+    assert item["part"] == {"size": 2}
+    opened = Open.model_validate({"id": "2", "__dynamoxy_assigning__": value, "__dynamoxy_state__": value})
+    assert not opened.is_loaded
+    assert opened.primary_key() == {"id": "2"}
+    await client.model(Open).create(opened)
+    opened.count = 1
+    assert opened.is_loaded
+    await opened.save()

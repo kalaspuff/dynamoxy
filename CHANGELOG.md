@@ -319,6 +319,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- An assignment to a loaded pydantic model with `extra="allow"` (`item.name = "Ada"`) made the instance forget
+  that it was loaded: `save()` failed for lack of a repository, or treated the item as new, and `model_dump()`
+  included dynamoxy's internal state with the stored item.
+  In a nested pydantic model with `extra="allow"` and `validate_assignment=True`, an assignment made the next
+  `save()` drop the map members that no field declares.
 - A parallel scan with a limit (`.segments(n).limit(k)`, and `.segments(n).first()`) dropped the
   cancellation or error a segment met (middleware that cancels its task or raises) when the other
   segments filled the limit before it reached the reader, and returned the items as if nothing
