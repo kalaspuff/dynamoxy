@@ -160,8 +160,9 @@ Such a marker says that one event was handled. It writes the item, so the stream
 for it. It does not fit a projection of values that change (an order's status): a record delivered
 again would put an old value back. Give the source items a number that every write adds 1 to, keep it
 in the projected item, and write on condition that there is none yet or that it is lower
-(`condition=Row.revision.not_exists() | (Row.revision < revision)`). A `version()` is random and says
-nothing about order.
+(`condition=Row.revision.not_exists() | (Row.revision < revision)`). Its `ConditionalCheckFailedError`
+says that the row is as new already: catch it and go on, or Lambda retries the record until it
+expires. A `version()` is random and says nothing about order.
 
 [examples/stream_handler.py](../../examples/stream_handler.py) runs such a handler on records
 built from the in-memory DynamoDB. Other ways to make effects idempotent are in

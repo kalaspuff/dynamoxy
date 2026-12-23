@@ -1162,7 +1162,7 @@ def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[
   `reason.code` is `"ConditionalCheckFailed"` (a `"TransactionConflict"` was not counted). A
   projection of values that change needs a number that every write of the source adds 1 to: write
   the projected item with `condition=Row.revision.not_exists() | (Row.revision < revision)`
-  (`version()` is random, not an order).
+  (`version()` is random, not an order), and take its `ConditionalCheckFailedError` as done.
 
 ## 12. Application patterns
 
