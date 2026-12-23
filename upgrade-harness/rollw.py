@@ -1,0 +1,92 @@
+"""worker: rollw.py PORT PREFIX LOG SECONDS SEED EXCLUDED_OPS(csv)"""
+import asyncio, json, os, random, sys, time, warnings, faulthandler
+warnings.simplefilter("ignore"); sys.path.insert(0,"/tmp/up/h")
+import dynamoxy as dx; from dynamoxy import attr; from roll_models import V,C,B
+port,pre,log,secs,seed,excl=sys.argv[1:7]; faulthandler.dump_traceback_later(float(secs)+20,exit=True)
+NEW=hasattr(dx.Repository,"rewrite"); me=("new" if NEW else "old")+seed; rnd=random.Random(seed); fd=os.open(log,os.O_CREAT|os.O_APPEND|os.O_WRONLY)
+L=lambda *a: os.write(fd,(json.dumps(a)+"\n").encode()); excl={x.split(":")[-1] for x in excl.split(",") if ":" not in x or x.startswith("new:" if NEW else "old:")}
+FAIL=(dx.VersionConflictError,dx.UniqueConstraintError,dx.TransactionCanceledError,dx.ConditionalCheckFailedError,dx.ItemNotFoundError,dx.ItemAlreadyExistsError,dx.TransportError,dx.TransactionConflictError)
+vk=lambda: f"v{rnd.randrange(8)}"; ck=lambda: f"c{rnd.randrange(6)}"; mail=lambda: f"m{rnd.randrange(14)}"; tokf=log+".tok"
+async def main():
+    c=dx.Client(endpoint_url=f"http://127.0.0.1:{port}",region="us-east-1",credentials=dx.Credentials("test","test"),table_prefix=pre)
+    v,co,b=c.model(V),c.model(C),c.model(B); ctr=0; end=time.time()+float(secs)
+    async def load(m,k): r=await m.batch_get([m.key(k)],consistent=True); return r[0] if r else None
+    async def vsave(i):
+        k=vk(); x=await load(v,k); 
+        if x is None: return
+        x.ops=x.ops|{i}; x.n+=1
+        if rnd.random()<.4: x.email=mail()
+        L("start",i,"vsave",[k]); await x.save()
+    async def vupd(i):
+        k=vk(); x=await load(v,k)
+        if x is None: return
+        a=[V.ops.add({i}),V.n.add(1)]; 
+        if rnd.random()<.4 and "upd_email" not in excl: a.append(V.email.set(mail()))
+        L("start",i,"vupd",[k]); await x.update(*a)
+    async def vupdkey(i): k=vk(); L("start",i,"vupdkey",[k]); await v.update(v.key(k),V.ops.add({i}),V.n.add(1))
+    async def vdel(i):
+        k=f"d{rnd.randrange(6)}"; x=await load(v,k)
+        if x is None: return
+        if rnd.random()<.25: L("start",i,"del",[k]); await (x.delete() if rnd.random()<.6 else v.delete(v.key(k))); return
+        x.ops=x.ops|{i}; x.n+=1; L("start",i,"dsave",[k])
+        await (x.save() if rnd.random()<.5 else x.update(V.ops.add({i}),V.n.add(1)))
+    async def vtx(i):
+        a,d=rnd.sample(range(8),2); x,y=await load(v,f"v{a}"),await load(v,f"v{d}"); 
+        if x is None or y is None: return
+        k=ck(); L("start",i,"vtx",[f"v{a}",f"v{d}",k]); t=c.transaction(token=pre+i if rnd.random()<.5 else None)
+        x.ops=x.ops|{i}; x.n+=1; t.save(x); t.update(y,V.ops.add({i}),V.n.add(1)); t.update(co.key(k),C.ops.add({i}),C.n.add(1),model=C); await t.commit()
+    async def vswap(i):  # moves an address from one item to another in one transaction is one write per guard: free it, then claim
+        k=vk(); x=await load(v,k)
+        if x is None: return
+        L("start",i,"vswap",[k]); t=c.transaction(); t.update(x,V.ops.add({i}),V.n.add(1),*([V.email.set(mail())] if "upd_email" not in excl else [])); await t.commit()
+    async def cupd(i): k=ck(); L("start",i,"cupd",[k]); await co.update(co.key(k),C.ops.add({i}),C.n.add(1),C.log.append([i]))
+    async def ctok(i):   # counters with tokens, repeated by any version
+        rep=None
+        if rnd.random()<.5 and os.path.exists(tokf):
+            ls=open(tokf).read().split("\n"); rep=rnd.choice(ls[-6:-1] or [None]) if len(ls)>1 else None
+        if rep: i,k=rep.split()
+        else: k=ck(); f=os.open(tokf,os.O_CREAT|os.O_APPEND|os.O_WRONLY); os.write(f,f"{i} {k}\n".encode()); os.close(f)
+        L("start",i,"ctok",[k]); t=c.transaction(token=pre+i); t.update(co.key(k),C.ops.add({i}),C.n.add(1),C.log.append([i]),model=C)
+        try: await t.commit()
+        except dx.IdempotentParameterMismatchError: L("mismatch",i,me); return
+        L("ack",i); return
+    async def batch(i):
+        nonlocal ctr; ctr+=1; ks=[f"{me}-{j}" for j in range(3)]; L("bstart",me,ctr); await b.batch_put([B(bid=k,seq=ctr) for k in ks]); L("back",me,ctr)
+    async def rewr(i):
+        def f(x): x.touched+=1; return x
+        for m in(co,b): await m.rewrite(f)
+        def g(x): x.note=i; return x
+        await v.rewrite(g,**({"on_error":lambda e,x:None}))
+    async def patch(i):
+        m,k,M=rnd.choice([(v,vk(),V),(co,ck(),C)]); await m.patch(m.key(k),{"note":i},fields=dx.ALL_FIELDS)
+    async def chg(i):
+        k=ck(); x=await load(co,k); x.note=i; await x.update(*dx.changes(x))
+    async def cut(i):  # cut after it may have been sent, then the same call again on the instance
+        if rnd.random()<.5: k=vk(); m=v
+        else: k=ck(); m=co
+        x=await load(m,k)
+        if x is None: return
+        M=type(x); L("start",i,"cut",[k]); up=M is C or rnd.random()<.5; acts=[M.ops.add({i}),M.n.add(1)]+([C.log.append([i])] if M is C else [])
+        if not up: x.ops=x.ops|{i}; x.n+=1
+        f=lambda:(x.update(*acts) if up else x.save()); was=False
+        for t in(.002+rnd.random()*.015,.002+rnd.random()*.02,None):
+            try:
+                async with asyncio.timeout(t): await f(); break
+            except TimeoutError: was=True
+            except FAIL as e:
+                if was: raise dx.WriteOutcomeUnknownError(str(e)) from None
+                raise
+    ops=[vsave,vsave,vupd,vupdkey,vdel,vtx,vswap,cupd,ctok,ctok,batch]+([rewr,patch,patch,chg] +[cut,cut] if NEW else [])
+    ops=[o for o in ops if o.__name__ not in excl]; j=0
+    async def loop(w):
+        nonlocal j
+        while time.time()<end:
+            j+=1; i=f"{me}-{j}"; o=rnd.choice(ops)
+            try: await o(i)
+            except dx.WriteOutcomeUnknownError as e: L('unk',i,o.__name__)
+            except FAIL as e: L("fail",i,o.__name__,type(e).__name__)
+            except dx.WriteOutcomeUnknownError as e: L("unk",i,o.__name__)
+            except Exception as e: L("err",i,o.__name__,f"{type(e).__name__}: {str(e)[:300]}")
+            else: L("ack",i,o.__name__) if o not in(ctok,) else None
+    await asyncio.gather(*(loop(w) for w in range(4))); await c.close()
+asyncio.run(main())
