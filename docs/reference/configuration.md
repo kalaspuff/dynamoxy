@@ -39,7 +39,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `max_attempts` | `4` | Attempts per request, the first included; `1` disables retries (`RetryPolicy.none()`) |
 | `base_delay` | `0.05` | Seconds before the first retry; doubles with every attempt, with full jitter (a `timedelta` is stored as float seconds) |
 | `max_delay` | `5.0` | Longest delay between attempts, in seconds |
-| `retry_timeouts` | `True` | Retry requests that timed out or lost their connection. Such a write may have been applied: writes that would apply twice are not sent again, and an answer the earlier attempt may have caused raises `WriteOutcomeUnknownError` (see [writes with unknown outcome](../guides/errors-and-retries.md#writes-with-unknown-outcome)). When `False`, nothing is sent again after a timeout: writes raise `WriteOutcomeUnknownError`, reads a retryable `TransportError`, and managed batches report the chunk's items in `UnprocessedItemsError` (`.error`) instead of sending them in a later round |
+| `retry_timeouts` | `True` | Retry requests that timed out, lost their connection or got an answer that cannot be read. Such a write may have been applied: writes that would apply twice are not sent again, and an answer the earlier attempt may have caused raises `WriteOutcomeUnknownError` (see [writes with unknown outcome](../guides/errors-and-retries.md#writes-with-unknown-outcome)). When `False`, nothing is sent again after such an attempt: writes raise `WriteOutcomeUnknownError`, reads a retryable `TransportError`, and managed batches report the chunk's items in `UnprocessedItemsError` (`.error`) instead of sending them in a later round |
 | `total_timeout` | `None` | Time limit of a call across its attempts and delays, in seconds: no retry starts when its delay would end past it, and the last attempt's timeout is cut to the time left; the call raises its last error, or `WriteOutcomeUnknownError` for a write that may have been applied. A managed batch is one call. `None`: only `max_attempts` and `timeout` bound a call, about 40 s for one whose attempts all hang (see [timeouts](../guides/errors-and-retries.md#timeouts)) |
 | `throttle_base_delay` | `1.0` | Seconds before the first retry after throttling, and before the second round of a managed batch's unprocessed items; doubles each time, with full jitter ([ADR 0033](../adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)) |
 | `throttle_max_delay` | `20.0` | Longest delay after throttling and between rounds of unprocessed items, in seconds |
@@ -303,3 +303,13 @@ It returns the `testing.Fault`: `triggered` (calls affected), `remaining`, `pend
 `fault.cancel()`. Mistakes (a misspelt operation or error shortcut, `times` below 1, a table name
 DynamoDB refuses or one without the client's `table_prefix`) raise `ValueError` before anything is
 stored.
+
+## Environment variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DYNAMOXY_WORKER_THREADS` | one per CPU, at least 2 and at most 4 | Threads that run the I/O of every client of the process (HTTP, TLS, signing, JSON), outside the GIL. A whole number of at least 1; anything else is ignored. Read once, when the process makes its first call. When to change it: [Deployment](../guides/deployment.md#worker-threads) |
+
+The AWS SDK reads its own variables (`AWS_REGION`, `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, ...;
+[Deployment](../guides/deployment.md) has the credential chain). `AWS_SDK_UA_APP_ID` names the application in the
+user agent of its requests (`app/<name>`), next to `lib/dynamoxy/<version>`, which dynamoxy adds.

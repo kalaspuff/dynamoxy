@@ -18,6 +18,7 @@ import json
 import math
 import random
 from collections import deque
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -42,13 +43,25 @@ from dynamoxy.results import RewriteResult
 from dynamoxy.schema import WRITE_ID_ATTRIBUTE
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Mapping
+    from collections.abc import Awaitable, Callable, Generator, Mapping
 
     from dynamoxy.query import Scan
     from dynamoxy.repository import Repository
     from dynamoxy.schema import ModelSchema
 
-__all__ = ["MAX_SEGMENTS", "ReadBudget", "Rewrite", "decode_rewrite_cursor", "encode_rewrite_cursor", "unchanged"]
+__all__ = [
+    "APPLIED_UPDATES",
+    "ATTEMPTS",
+    "MAX_SEGMENTS",
+    "ReadBudget",
+    "Rewrite",
+    "conflict_delay",
+    "conflicts",
+    "decode_rewrite_cursor",
+    "encode_rewrite_cursor",
+    "sending",
+    "unchanged",
+]
 
 #: The most segments of a rewrite: they run at once, and its cursor holds a place in each.
 MAX_SEGMENTS = 256
@@ -59,7 +72,7 @@ MAX_COMPARED = 100
 
 #: Times an item that other writers keep changing is written, each time from the item as stored
 #: then, and the bounds of the random delay between them.
-_ATTEMPTS = 8
+ATTEMPTS = 8
 _BASE_DELAY = 0.005
 _MAX_DELAY = 0.2
 
@@ -71,7 +84,7 @@ _PAGE_UNITS = 128
 _ITEM_UNITS = 50
 
 
-def unchanged(schema: ModelSchema, stored: Mapping[str, Any], *, leave: Collection[str] = ()) -> Condition:
+def unchanged(schema: ModelSchema, stored: Mapping[str, Any]) -> Condition:
     """The condition that an item is still ``stored``.
 
     It compares the write id (which every model write changes), the attributes of the model's
@@ -80,16 +93,12 @@ def unchanged(schema: ModelSchema, stored: Mapping[str, Any], *, leave: Collecti
     declares that was added since by a write that left the write id: one that is not a model's, or
     any on a model with ``write_ids=False``. A version is one of the fields, and not enough by itself:
     applications that are not dynamoxy's do not change it.
-
-    ``leave`` names attributes to leave out: ones whose value in ``stored`` may not be the stored one.
     """
     assert schema.partition_key is not None
     names = dict.fromkeys((WRITE_ID_ATTRIBUTE, *(spec.attribute for spec in schema.fields.values()), *stored))
     keys = schema._key_attribute_set
     parts: list[Condition] = [F(schema.partition_key.attribute).exists()]
     for name in [name for name in names if name not in keys][:MAX_COMPARED]:
-        if name in leave:
-            continue
         if name not in stored:
             parts.append(F(name).not_exists())
         elif stored[name] is None:
@@ -199,11 +208,26 @@ class ReadBudget:
 APPLIED_PUTS: ContextVar[list[Any] | None] = ContextVar("dynamoxy_applied_puts", default=None)
 
 
+#: The items (table and key) that updates changed, added as soon as each was applied: ``patch()`` tells by
+#: it that an error came after its write (an ``after_update`` hook's, an ``update()`` override's).
+APPLIED_UPDATES: ContextVar[list[Any] | None] = ContextVar("dynamoxy_applied_updates", default=None)
+
+
+@contextmanager
+def sending() -> Generator[None]:
+    """While a write is sent, the updates that middleware makes are not the ones ``patch()`` waits for."""
+    token = APPLIED_UPDATES.set(None)
+    try:
+        yield
+    finally:
+        APPLIED_UPDATES.reset(token)
+
+
 class _Loaded[M]:
     """An item that was read, and a copy of it as stored.
 
-    The instance shares nested values with the item it keeps, and ``after_load`` hooks and the
-    transform may change them in place: what a write is compared with is copied before they run.
+    What a write is compared with is copied before the application's code (validators, ``after_load``
+    hooks, the transform) runs.
     ``refused`` is what an ``after_load`` hook raised.
     """
 
@@ -232,7 +256,7 @@ def _of_one_item(error: Exception) -> bool:
     failure of the service, the network, the credentials or the client, which the next item meets
     too. A write whose outcome is unknown is one of those: the item is handled again.
     """
-    if not isinstance(error, DynamoxyError) or _conflicts(error):
+    if not isinstance(error, DynamoxyError) or conflicts(error):
         return True
     return isinstance(
         error,
@@ -240,7 +264,12 @@ def _of_one_item(error: Exception) -> bool:
     )
 
 
-def _conflicts(error: DynamoxyError) -> bool:
+def conflict_delay(attempt: int) -> float:
+    """The seconds to wait before an item that other writers changed is written again, at random."""
+    return random.uniform(0, min(_MAX_DELAY, _BASE_DELAY * 2**attempt))  # noqa: S311
+
+
+def conflicts(error: DynamoxyError) -> bool:
     """Whether a write failed because of another write of the item: reading the item again helps."""
     if isinstance(error, TransactionCanceledError):
         codes = {reason.code for reason in cancellation_reasons(error)}
@@ -423,7 +452,7 @@ class Rewrite[M]:
         """Rewrites one item, and counts what became of it."""
         repository = self._repository
         schema = repository.schema
-        for attempt in range(1, _ATTEMPTS + 1):
+        for attempt in range(1, ATTEMPTS + 1):
             if isinstance(item, _Undecoded):
                 assert self._on_decode_error is not None
                 key = schema.key_values(item.item)
@@ -465,29 +494,19 @@ class Rewrite[M]:
                 version = schema.version_field
                 tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
                 if current and any(current.get(name) != before.get(name) for name in tells):
-                    # The transform wrote or refreshed the instance itself. It shares its lists, maps and
-                    # sets with ``current``: one that differs may have been changed in place since, and only
-                    # the version, if there is one, tells whether the item still is the one it wrote.
-                    leave = [
-                        name
-                        for name, value in current.items()
-                        if version is not None
-                        and isinstance(value, (list, dict, set))
-                        and stored_identity(value) != stored_identity(before.get(name))
-                    ]
-                    condition = unchanged(schema, current, leave=leave)
+                    condition = unchanged(schema, current)  # the transform wrote or refreshed the instance itself
                 else:
                     condition = unchanged(schema, before)
             failure = await self._save(changed, condition)
             if failure is None:
                 return
             if attempt > 1:
-                await asyncio.sleep(random.uniform(0, min(_MAX_DELAY, _BASE_DELAY * 2**attempt)))  # noqa: S311
+                await asyncio.sleep(conflict_delay(attempt))
             raw = await repository._get_raw(key)
             if raw is None or repository._not_own(raw):
                 self._skipped += 1  # deleted meanwhile: it stays deleted
                 return
-            if attempt == _ATTEMPTS:
+            if attempt == ATTEMPTS:
                 await self._fail(failure, changed)
                 return
             item = self._read_item(raw)
@@ -500,7 +519,7 @@ class Rewrite[M]:
             await self._repository.save(instance, condition=condition)
         except Exception as error:  # noqa: BLE001 - raised by _fail() where it is not the item's
             written = any(one is instance for one in applied)  # what failed came after: an after_save hook
-            if not written and isinstance(error, DynamoxyError) and _conflicts(error):
+            if not written and isinstance(error, DynamoxyError) and conflicts(error):
                 return error
             await self._fail(error, instance, written=written)
         else:

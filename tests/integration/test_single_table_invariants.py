@@ -185,6 +185,7 @@ class Step:
     upsert: bool = False
     partial: bool = False
     loaded: Stored | None = None  # the item the instance was loaded with
+    patch: bool = False  # an update from a dict (Repository.patch)
 
     def __repr__(self) -> str:
         target = repr(self.held) if self.held is not None else f"{self.model}{self.ids}"
@@ -291,6 +292,9 @@ class Step:
                 return repository.put(instance)
             case "save":
                 return repository.save(instance)
+            case "update" if self.patch:
+                values = {action.name: action.value for action in self.chosen}
+                return repository.patch(self.target(), values, upsert=self.upsert, fields=dynamoxy.ALL_FIELDS)
             case "update":
                 return repository.update(
                     self.target(), *(action.build(model) for action in self.chosen), upsert=self.upsert
@@ -493,6 +497,12 @@ class SingleTableMachine(InvariantMachine):
         self.attempt(
             Operation([self.instance_step("update", held, chosen=tuple(data.draw(ACTIONS[model])), upsert=upsert)])
         )
+
+    @rule(held=held, data=st.data())
+    def patch(self, held: Held, data: st.DataObject) -> None:
+        """A partial update from a dict (#193): derived index keys follow, and the entity type stays."""
+        chosen = tuple(action for action in data.draw(ACTIONS[type(held.instance).__name__]) if not action.increment)
+        self.attempt(Operation([self.instance_step("update", held, chosen=chosen, patch=True)]))
 
     @rule(step=by_key_steps())
     def by_key(self, step: Step) -> None:
