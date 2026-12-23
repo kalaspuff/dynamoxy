@@ -1577,6 +1577,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   instance's next write settles it, whatever its kind: the same `create()` or `update()` returns
   without applying it twice, another write is made on the item it left. A write by key, or of an
   instance read again (a retried request), has nothing pending: see section 12, Web applications.
+  An instance keeps its last four cut writes: after more in a row, `refresh()` it.
   Bound request handlers with `with dynamoxy.deadline(seconds):` instead, which settles a write it cuts.
 
 ### Credentials and region
