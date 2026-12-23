@@ -416,6 +416,7 @@ def test_hours_of_it_leave_nothing_behind(
                 if client.metrics().in_flight:
                     violations.add(f"{client.metrics().in_flight} calls are still in flight")
             proxy.journal.clear()
+            capsys.readouterr()  # what dynamoxy logged: a line for each call it gave up, kept in memory
             sample = resources()
             samples.append(sample)
             requests, tally = sum(proxy.met.values()), result.tally
