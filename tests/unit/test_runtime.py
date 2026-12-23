@@ -196,7 +196,7 @@ async def test_a_call_cancelled_while_its_result_is_converted_drops_it() -> None
         await wait_until(lambda: client.metrics().in_flight == 1)
         # Finished: converting, in at least three turns of the loop. Counted in turns, since a timer may
         # take longer than the whole conversion (Windows' clock ticks about every 15 ms).
-        while client.metrics().in_flight:
+        while client.metrics().in_flight:  # noqa: ASYNC110 - polls client metrics (there is no event)
             await asyncio.sleep(0)
         await asyncio.sleep(0)  # the first step
         call.cancel()
