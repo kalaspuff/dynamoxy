@@ -2610,7 +2610,7 @@ class Repository[M]:
                 known.update(completion)  # an upsert that creates the item writes these values
             known.update(assigned)
             if stored_old is None:
-                known.update(self._key_field_values(target))  # a template may use them; a created item has them
+                known.update(self._key_field_values(key))  # a template may use them; a created item has them
             for spec in derived_specs:
                 rendered = schema.render_template(spec, known)
                 schema.check_key_values({spec.attribute: rendered})

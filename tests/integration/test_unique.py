@@ -1009,6 +1009,39 @@ async def test_an_upsert_by_key_guards_a_derived_value_made_from_the_key(
     assert (await users.verify_unique()).ok
 
 
+class Seat(Model, table="seats"):
+    """A key field stored under another name, in a unique template."""
+
+    seat_id: Attr[str] = partition_key(attribute_name="pk")
+    holder: Attr[str]
+    place: Attr[str] = field(template="{seat_id}#{holder}", unique=True)
+
+
+@pytest.mark.parametrize("target", ["instance", "values", "dict", "stored key"])
+async def test_an_upsert_guards_a_derived_value_made_from_the_key_for_every_target(
+    client: dynamoxy.Client, target: str
+) -> None:
+    await client.create_tables(Seat, TenantUser)
+    seats, users = client.model(Seat), client.model(TenantUser)
+    seat: Any = {
+        "instance": Seat(seat_id="s1", holder="x"),
+        "values": Seat.seat_id.eq("s1"),
+        "dict": {"seat_id": "s1"},
+        "stored key": {"pk": "s1"},
+    }[target]
+    # Computed by DynamoDB, not set outright.
+    assert (await seats.update(seat, Seat.holder.set_if_not_exists("Ada"), upsert=True)).place == "s1#Ada"
+    user: Any = {
+        "instance": TenantUser(tenant_id="t1", user_id="u1", email="x"),
+        "values": (TenantUser.tenant_id.eq("t1"), TenantUser.user_id.eq("u1")),
+    }.get(target, {"tenant_id": "t1", "user_id": "u1"})
+    created = await users.update(user, TenantUser.email.set_if_not_exists("a@x"), upsert=True)
+    assert created.email_key == "EMAIL#t1#a@x"
+    assert (len(await guards(seats)), len(await guards(users))) == (1, 1)
+    assert (await seats.verify_unique()).ok
+    assert (await users.verify_unique()).ok
+
+
 @pytest.mark.parametrize("deleted", [False, True])
 async def test_an_upsert_adds_no_derived_value_without_its_guard_to_an_older_item(
     client: dynamoxy.Client, deleted: bool
