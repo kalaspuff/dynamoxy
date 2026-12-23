@@ -535,10 +535,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   model's writes of such keys raise `ValidationError`.
 - `repair_unique()` of a model without an entity skipped, on every run, the guard item of a value
   whose owner is an item that another model of the table claims: it deletes the guard.
-- `dynamoxy.deadline()` takes a time below 0 as a deadline that has passed. The time a Lambda
-  invocation has left, less a margin, is below 0 when little is left, and the `ValueError` it raised
-  ended the handler with the whole batch failed: calls in the block now raise the retryable
-  `TransportError` of a passed deadline, and are not sent.
 
 ### Performance
 
