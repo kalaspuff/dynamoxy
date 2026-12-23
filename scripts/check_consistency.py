@@ -50,6 +50,37 @@ def parameters(target: Any) -> list[str]:
     return [name for name in inspect.signature(target).parameters if name not in ("self", "cls", "kwargs")]
 
 
+def defaults(target: Any) -> dict[str, Any]:
+    """The default of each documented parameter (``inspect.Parameter.empty``: required)."""
+    if not dataclasses.is_dataclass(target):
+        return {name: parameter.default for name, parameter in inspect.signature(target).parameters.items()}
+    found: dict[str, Any] = {}
+    for field in dataclasses.fields(target):
+        if field.default_factory is not dataclasses.MISSING:
+            found[field.name] = field.default_factory()
+        else:
+            found[field.name] = inspect.Parameter.empty if field.default is dataclasses.MISSING else field.default
+    return found
+
+
+def wrong_default(documented: str, default: Any) -> bool:
+    """Whether the default column of a parameter contradicts the code's default.
+
+    A value (`` `4` ``, `` `Telemetry()` ``) must be the code's. Words ("the field name", "required")
+    describe a default that the signature cannot show: ``None``, a sentinel or none at all. So
+    does a call (`` `RetryPolicy()` ``) for ``None``: the object made when none is given.
+    """
+    if re.fullmatch(r"`[^`]*`", documented) is None:
+        described = (
+            default is None or default is inspect.Parameter.empty or type(default).__module__ == "dynamoxy._utils"
+        )
+        return not described or (documented == "required" and default is not inspect.Parameter.empty)
+    if default is None and documented.endswith(")`"):
+        return False
+    names = {name: getattr(dynamoxy, name) for name in dynamoxy.__all__}
+    return bool(eval(documented.strip("`"), {"__builtins__": {}}, names) != default)
+
+
 #: Sections of docs/reference/configuration.md and the callables they document.
 CONFIGURATION: dict[str, Any] = {
     "`Client(...)`": dynamoxy.Client,
@@ -183,6 +214,13 @@ def configuration_reference() -> Iterator[str]:
                 yield f"docs/reference/configuration.md section {section} does not document `{name}`"
         for name in sorted(documented - set(names)):
             yield f"docs/reference/configuration.md section {section} documents unknown parameter `{name}`"
+        in_code = defaults(target)
+        for name, documented_default in re.findall(r"^\| `([a-z0-9_]+)` \| (.*?) \|", text, re.MULTILINE):
+            if name in in_code and wrong_default(documented_default, in_code[name]):
+                yield (
+                    f"docs/reference/configuration.md section {section} gives {documented_default} as the default "
+                    f"of `{name}`, the code {in_code[name]!r}"
+                )
     variables = docs.pop("Environment variables", "")
     documented = set(re.findall(r"^\| `(DYNAMOXY_[A-Z_]+)` \|", variables, re.MULTILINE))
     sources = [*(ROOT / "crates").glob("*/src/**/*.rs"), *(ROOT / "python/dynamoxy").rglob("*.py")]
@@ -200,6 +238,14 @@ def error_reference() -> Iterator[str]:
     for name in errors.__all__:
         if f"`{name}`" not in text:
             yield f"docs/reference/errors.md does not document `{name}`"
+    # "yes" and "no" are what the class says; anything else describes when an instance differs.
+    for name, retryable in re.findall(r"^\| `(\w+)` \| (.*?) \|", text, re.MULTILINE):
+        kind = getattr(errors, name, None)
+        if not (isinstance(kind, type) and issubclass(kind, errors.DynamoxyError)):
+            continue
+        word = re.match(r"(yes|no)\b", retryable)
+        if word is not None and (word[1] == "yes") != kind.retryable:
+            yield f"docs/reference/errors.md says {retryable!r} of `{name}`, whose .retryable is {kind.retryable}"
     exported = set(dynamoxy.__all__)
     for name in errors.__all__:
         if name not in exported:

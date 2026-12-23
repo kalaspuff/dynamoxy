@@ -159,6 +159,10 @@ dynamoxy.Client(retry=dynamoxy.RetryPolicy(max_attempts=8, base_delay=0.1, max_d
 dynamoxy.Client(retry=dynamoxy.RetryPolicy.none(), timeout=0.5)                          # tight latency budgets
 ```
 
+`max_attempts` counts the attempts of a request. A managed batch sends what a request left, or what
+failed with a retryable error, again in up to `Client(batch_max_rounds=8)` rounds: a batch without any
+retry needs `batch_max_rounds=1` too.
+
 The delay before retry *r* (the first retry is 1) is random between 0 and
 `min(max_delay, base_delay * 2^(r-1))`. After throttling (a transaction canceled because one
 of its operations was throttled too), and between the rounds of a managed batch's unprocessed
@@ -289,6 +293,7 @@ nothing, and a retry ends the call with the error it retried; `request.gave_up` 
 | The same, and every slot is taken by other hanging calls | 4 × (10 s wait + 10 s attempt), about 80 s |
 | A model write whose outcome stays unknown | the write, then one consistent read to settle it (bounded the same way) |
 | A managed batch whose items stay unprocessed | 8 rounds, up to 71 s of delays between them, plus its requests |
+| A managed batch whose attempts all hang | 8 rounds of 4 × 10 s, about 320 s, plus the delays |
 
 That suits batch jobs and workers, not a web request. `RetryPolicy(total_timeout=...)` bounds a
 call: no retry starts when its delay would end past the limit, a wait for a slot ends at it, and

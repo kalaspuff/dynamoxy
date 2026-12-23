@@ -128,7 +128,8 @@ class Event:
     Attributes:
         kind: What happened.
         message: Human readable summary.
-        fields: Structured context (names, ids, sizes, durations; never item contents).
+        fields: Structured context (names, ids, sizes, durations; never item contents): text in
+            the core's events, Python values in ``operation.*``.
         level: Severity (``"debug"``, ``"info"``, ``"warning"``, ``"error"``).
         timestamp: When the Python layer received the event (seconds since the epoch).
     """
