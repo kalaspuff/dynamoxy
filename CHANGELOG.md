@@ -531,10 +531,18 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An `after_save` hook that raised a plain `ConditionalCheckFailedError` (of a write of its own) on
   a model with unique attributes was taken for a conflict of the write it followed, which was made
   again with its hooks, several times. The hook's error is raised after the one write.
+- A model of a `SortKeyPrefix` that another model's longer one starts with (`"order#"` next to
+  `"order#line#"`) read that model's items as its own, in queries, scans, counts, reads by key,
+  `from_item()`, collections and `streams.changes()` without the other model, and could overwrite
+  them. The longest prefix wins there too, as documented: such items are left out, and the
+  model's writes of such keys raise `ValidationError`.
+- `repair_unique()` of a model without an entity skipped, on every run, the guard item of a value
+  whose owner is an item that another model of the table claims: it deletes the guard.
 - An integer above the largest float given to a `float` field, and a `datetime` whose offset puts it
   outside the years 1 to 9999 in UTC (`0001-01-01T00:00:00+02:00`), raise `ValidationError` as other
   invalid input does, in writes, keys, conditions and nested values; they raised `OverflowError`.
-  So do values that a `RootModel` or enum field refuses when it encodes them, which raised `ValueError`.
+  So do values that a `RootModel`, enum, nested document or JSON field refuses only when it encodes
+  them, which raised `ValueError` (or `TypeError`, from a JSON field).
 - A naive `datetime` in an instance of a nested pydantic model, or given to a path into a list or map
   (`Model.times[0] == value`, `Model.marks["start"].set(value)`), was taken for a time in the time zone of
   the process and stored so. It raises `ValidationError`, as naive datetimes of fields do.

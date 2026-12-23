@@ -563,3 +563,27 @@ def test_encoding_a_value_that_is_no_member_raises_validation_error() -> None:
     assert codec.encode("gold") == "gold"  # type: ignore[arg-type]
     with pytest.raises(dynamoxy.ValidationError, match="expected a Tier: one of 'gold'"):
         codec.encode("bronze")  # type: ignore[arg-type]
+
+
+class Percent(pydantic.RootModel[float]):
+    pass
+
+
+class Place(dynamoxy.Document):
+    city: dynamoxy.Attr[str]
+
+
+class PostalPlace(Place):
+    postcode: dynamoxy.Attr[str]
+
+
+def test_values_that_validation_has_not_seen_are_refused_by_encode_as_invalid_input() -> None:
+    # A value given to a path into a list or map (Model.percents[0] == value) is only encoded.
+    for codec, value, message in (
+        (resolve_codec(Percent), "abc", "valid number"),
+        (resolve_codec(Percent), Percent.model_construct(float("nan")), "cannot store nan"),
+        (resolve_codec(Place), PostalPlace(city="Lund", postcode="22100"), "expected Place, got PostalPlace"),
+        (codecs.JsonCodec(), {1, 2}, "not JSON-serializable"),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=message):
+            codec.encode(value)
