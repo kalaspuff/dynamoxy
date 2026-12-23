@@ -774,7 +774,7 @@ class _Reader[T]:
         """
         combined = self._filter
         for condition in conditions:
-            checked = as_condition(condition)
+            checked = self._checked_condition(condition)
             assert checked is not None
             _check_between_bounds(self._owner(), "filter", checked)
             if self._keys is not None and self._operation == "Query":
@@ -783,6 +783,14 @@ class _Reader[T]:
                 self._check_projected(checked)
             combined = checked if combined is None else combined & checked
         return self._replace(filter=combined)
+
+    def _checked_condition(self, condition: Condition | None) -> Condition | None:
+        """``condition``, refused where it names a field of the model that items do not store (``from_key``)."""
+        if self._model is None:
+            return as_condition(condition)
+        from dynamoxy.schema import schema_of
+
+        return schema_of(self._model).check_expression(condition)
 
     def _owner(self) -> str:
         """The call that built this read, for messages."""
@@ -1029,6 +1037,14 @@ class _Reader[T]:
             raise ValueError("project() needs at least one attribute")
         projected = tuple(path_of(path) for path in paths)
         requested = frozenset(str(path.elements[0]) for path in projected)
+        if self._model is not None:
+            from dynamoxy.schema import schema_of
+
+            schema = schema_of(self._model)
+            if schema.key_parsers:
+                for spec in schema.fields.values():
+                    if spec.from_key and spec.attribute in requested:
+                        raise schema.not_stored(spec)
         if as_model:
             if self._decode_partial is None:
                 raise TypeError("project(..., as_model=True) needs a model read (repository.query / repository.scan)")
@@ -1700,7 +1716,7 @@ class Query[T](_Reader[T]):
                 ``query()``), or several conditions are given: combine bounds with ``between()``.
                 ``.errors`` holds a :class:`FieldError` for the field.
         """
-        checked = [as_condition(condition) for condition in conditions]
+        checked = [self._checked_condition(condition) for condition in conditions]
         if not checked:
             return self
         owner = self._owner()

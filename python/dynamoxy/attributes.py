@@ -42,6 +42,7 @@ __all__ = [
     "AttributeName",
     "CreatedAt",
     "FieldPath",
+    "FromKey",
     "PartitionKey",
     "SortKey",
     "Unique",
@@ -110,6 +111,18 @@ class FieldPath(Path[_T, _O]):
     def encoder(self) -> Codec[Any] | None:  # type: ignore[override]
         """The field's codec (resolved lazily)."""
         return self.spec.codec
+
+    @override
+    def check_stored(self) -> None:
+        """Refuses a field that is read from the key (``from_key``) in an expression.
+
+        Raises:
+            ValidationError: DynamoDB cannot see the field, or not in every item; the message says what to do.
+        """
+        if self._options.get("from_key"):
+            from dynamoxy.schema import schema_of
+
+            raise schema_of(self.model).not_stored(self.spec)
 
     def _value(self, value: Any, codec: Codec[Any] | None = None) -> Any:
         """``value`` validated and encoded by ``codec`` (the field's own by default) as an operand."""
@@ -271,6 +284,7 @@ def field[T](
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
     unique: bool = False,
+    from_key: bool | Literal["if_missing"] = False,
     min_length: int | None = None,
     max_length: int | None = None,
     pattern: str | None = None,
@@ -290,6 +304,7 @@ def field[T](
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
     unique: bool = False,
+    from_key: bool | Literal["if_missing"] = False,
     min_length: int | None = None,
     max_length: int | None = None,
     pattern: str | None = None,
@@ -309,6 +324,7 @@ def field[T](
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
     unique: bool = False,
+    from_key: bool | Literal["if_missing"] = False,
     min_length: int | None = None,
     max_length: int | None = None,
     pattern: str | None = None,
@@ -327,6 +343,7 @@ def field(
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
     unique: bool = False,
+    from_key: bool | Literal["if_missing"] = False,
     min_length: int | None = None,
     max_length: int | None = None,
     pattern: str | None = None,
@@ -348,6 +365,7 @@ def field(
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
     unique: bool = False,
+    from_key: bool | Literal["if_missing"] = False,
     min_length: int | None = None,
     max_length: int | None = None,
     pattern: str | None = None,
@@ -382,6 +400,12 @@ def field(
         unique: No two items may have the same value (enforced with guard items in
             transactions; see the constraints guide). With ``template=``, the rendered value is
             unique: ``template="EMAIL#{tenant_id}#{email}"`` makes emails unique per tenant.
+        from_key: For tables whose items hold the value in their key only: read it from the key, whose
+            ``template=`` has the field. ``True``: the field is no attribute of the item. Writes do
+            not store it, and conditions, filters, projections and updates of it are refused, as DynamoDB
+            cannot see it. ``"if_missing"``: items without the attribute read the value from the key,
+            and writes of the whole item store it (to move a table to stored fields). The model is
+            refused with ``TypeError`` when its keys cannot be taken apart without doubt.
         min_length: Minimum length of strings, lists, sets and maps.
         max_length: Maximum length.
         pattern: Regular expression strings must match entirely.
@@ -403,6 +427,7 @@ def field(
         attribute_name=attribute_name,
         codec=codec,
         unique=unique,
+        from_key=from_key,
         min_length=min_length,
         max_length=max_length,
         pattern=pattern,
@@ -426,6 +451,7 @@ def _field(
     attribute_name: str | None = None,
     codec: Codec[Any] | None = None,
     unique: bool = False,
+    from_key: bool | Literal["if_missing"] = False,
     min_length: int | None = None,
     max_length: int | None = None,
     pattern: str | None = None,
@@ -451,6 +477,7 @@ def _field(
             attribute_name=attribute_name,
             codec=codec,
             unique=unique or None,
+            from_key=from_key or None,
             min_length=min_length,
             max_length=max_length,
             pattern=pattern,
@@ -828,6 +855,22 @@ class Template:
 
     def __repr__(self) -> str:
         return f"Template({self.template!r})"
+
+
+class FromKey:
+    """``Annotated`` marker: the field is read from the key, whose template has it.
+
+    ``FromKey()`` is ``field(from_key=True)``, and ``FromKey("if_missing")`` is ``field(from_key="if_missing")``
+    (see :func:`field`).
+    """
+
+    __slots__ = ("mode",)
+
+    def __init__(self, mode: Literal[True, "if_missing"] = True) -> None:
+        self.mode: Literal[True, "if_missing"] = mode
+
+    def __repr__(self) -> str:
+        return "FromKey()" if self.mode is True else f"FromKey({self.mode!r})"
 
 
 class CreatedAt:

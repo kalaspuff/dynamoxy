@@ -120,7 +120,12 @@ def _allowed(schema: ModelSchema, fields: Fields) -> set[str]:
     names: set[str] = set()
     for field in fields:
         if isinstance(field, Path):
-            spec = schema.attributes.get(str(field.elements[0])) if len(field.elements) == 1 else None
+            name = str(field.elements[0])
+            # (A field read from the key is no attribute: it is refused below as a part of the key.)
+            spec = schema.attributes.get(name) or next(
+                (spec for spec in schema.fields.values() if spec.attribute == name), None
+            )
+            spec = spec if len(field.elements) == 1 else None
         else:
             spec = schema.fields.get(field)
         if spec is None:
@@ -493,6 +498,11 @@ def _as_saved(
             item[attribute] = encoded
     if errors:
         raise _refused(schema, errors)
+    if schema.key_parsers and schema.addresses(base, schema.key_of(candidate)) is None:
+        raise ValueError(
+            f"{schema.model.__name__}: a before_save hook changed a value that the key is made from, and keys cannot "
+            "change"
+        )
     back = _held(schema, read_back(schema, item, repository, named), item)
     actions: list[UpdateAction] = []
     for attribute, (spec, encode, encoded, value) in encodings.items():

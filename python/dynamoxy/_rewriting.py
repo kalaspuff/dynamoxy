@@ -194,6 +194,8 @@ def _same_key(schema: ModelSchema, stored: Mapping[str, Any], instance: Any) -> 
         names = template.fields if template is not None else (spec.name,)
         attributes = [schema.fields[name].attribute for name in names]
         try:
+            if any(schema.fields[name].from_key for name in names):
+                attributes.append(spec.attribute)  # the item may hold them in its key only
             values = schema.decode_values({name: stored[name] for name in attributes if name in stored})
             value = template.render(values, schema.codecs) if template is not None else values[spec.name]
             if stored_identity(spec.codec.encode(value)) != wanted:

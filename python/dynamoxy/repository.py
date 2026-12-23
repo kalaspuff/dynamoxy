@@ -71,6 +71,7 @@ from dynamoxy._patching import (
 )
 from dynamoxy._rewriting import MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
 from dynamoxy._utils import MISSING, maybe_await, stored_identity
+from dynamoxy.attributes import FieldPath
 from dynamoxy.client import renewed_deadline
 from dynamoxy.constraints import (
     GUARD_PREFIX,
@@ -1743,7 +1744,7 @@ class Repository[M]:
                 parts.append(partition.exists() & version.not_exists())
             else:
                 parts.append(partition.not_exists())
-        user_condition = as_condition(condition)
+        user_condition = schema.check_expression(condition)
         if user_condition is not None:
             parts.append(user_condition)
         write_id = item[WRITE_ID_ATTRIBUTE] if schema.write_ids else None
@@ -2463,9 +2464,12 @@ class Repository[M]:
         first: list[Path[Any]] = []  # immutable attributes that get their first value
         removed: set[str] = set()  # fields whose attribute the update removes (their literal reads back)
         attributes = schema.attributes
+        schema.check_expression(condition)  # before anything is read
         for position, action in enumerate(actions_list):
             elements = action.path.elements
             spec = attributes.get(str(elements[0]))
+            if spec is None and isinstance(action.path._field, FieldPath) and not action.path._field.spec.stored:
+                spec = action.path._field.spec  # refused below as a part of the key
             if spec is None:
                 continue
             if spec.role is not None or spec.template is not None:
@@ -2560,7 +2564,7 @@ class Repository[M]:
         completion: dict[str, Any] = {}  # what an upsert writes when it creates the item
         rendered_from: dict[str, Any] | None = None
         if upsert:
-            provided = self._field_values_of(target) if instance is None else {}
+            provided = {**self._values_in_key(key), **self._field_values_of(target)} if instance is None else {}
             # What default factories that take data (pydantic) get: the key and the set values.
             known = {**self._key_field_values(target), **literals} if instance is None else {}
             completion_actions, completion = self._upsert_completion(instance, touched, provided, known)
@@ -2679,7 +2683,7 @@ class Repository[M]:
                 rendered_from = {}
                 for spec in derived_specs:
                     for name in spec.template.fields:  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
-                        if name not in assigned:
+                        if name not in assigned and schema.fields[name].stored:  # (its key cannot change)
                             attribute = schema.fields[name].attribute
                             rendered_from[attribute] = stored_old.get(attribute, MISSING)
                 parts.extend(_unchanged_conditions(rendered_from))
@@ -2707,7 +2711,7 @@ class Repository[M]:
             guarded = self._guarded(stored_old, unique_touched)
         elif absent:
             parts.append(schema._path(schema.partition_key.attribute).not_exists())
-        user_condition = as_condition(condition)
+        user_condition = schema.check_expression(condition)
         if user_condition is not None:
             parts.append(user_condition)
         # Guards of the values the instance was loaded with, and no version or caller's condition.
@@ -2874,6 +2878,20 @@ class Repository[M]:
                     continue
         return values
 
+    def _values_in_key(self, key: dict[str, Any]) -> dict[str, Any]:
+        """The values of the ``from_key`` fields in a stored key to write.
+
+        Raises:
+            ValidationError: They cannot be read from it: the model could not read an item with this key.
+        """
+        if not self.schema.key_parsers:
+            return {}
+        problems: list[FieldError] = []
+        values = self.schema._key_part(key, problems)
+        if problems:
+            raise validation_error(f"{self.model_class.__name__}.{problems[0]}", problems)
+        return values
+
     def _upsert_completion(
         self,
         instance: M | None,
@@ -2943,6 +2961,8 @@ class Repository[M]:
                     missing.append(spec.name)
                 continue
             values[spec.name] = value
+            if not spec.stored:
+                continue
             if spec.unique:
                 if loaded:  # the item and its guard existed when it was loaded
                     continue
@@ -3229,11 +3249,15 @@ class Repository[M]:
                 f"{model}.patch({what}): {model} has {rules}, so that its patches read the item, change it and "
                 f"save() it, which takes no {what}: {instead}"
             )
+        self.schema.check_expression(condition)
         actions, given = patch_actions(self.schema, values, fields, whole=rules is not None)
         if given and rules is not None:
             return await self._patch_whole(target, given, condition)
         if upsert and given and self._own(target) is None:  # without values, nothing is created
-            missing = missing_for_upsert(self.schema, given.keys() | self._field_values_of(target).keys())
+            known = given.keys() | self._field_values_of(target).keys()
+            if self.schema.key_parsers:
+                known |= self._values_in_key(self._target_key(target)).keys()
+            missing = missing_for_upsert(self.schema, known)
             if missing is not None:
                 raise missing
         # Through update(), whose overrides (auditing, tenant checks) see every patch, empty ones too.
@@ -3596,7 +3620,7 @@ class Repository[M]:
             expected = schema.adapter.get(instance, schema.version_field.name)
             if expected is not None:
                 parts.append(schema._path(schema.version_field.attribute) == expected)
-        user_condition = as_condition(condition)
+        user_condition = schema.check_expression(condition)
         if user_condition is not None:
             parts.append(user_condition)
         old: dict[str, Any] | None = None
@@ -4505,7 +4529,11 @@ def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> 
 
 def projects_every_field(schema: ModelSchema, spec: IndexSpec) -> bool:
     """Whether the entries of the index ``spec`` hold every attribute of the model."""
-    return all(projects_attribute(schema, spec, field.attribute) for field in schema.fields.values())
+    return all(
+        projects_attribute(schema, spec, field.attribute)
+        for field in schema.fields.values()
+        if not field.from_key  # every entry holds the table's key, which they are read from
+    )
 
 
 def _key_values_of(target: Any) -> tuple[Any, ...] | None:

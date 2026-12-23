@@ -85,6 +85,7 @@ from dynamoxy.schema import (
     ModelState,
     SortKeyPrefix,
     _IndexDeclaration,
+    check_keys,
     collect_hooks,
     make_field,
     register_model,
@@ -1584,6 +1585,7 @@ class Model(Document, _Persistence):
             write_ids=write_ids,
         )
         super().__init_subclass__(**kwargs)
+        check_keys(cls, cls.__dynamoxy_options__, cls.__dynamoxy_fields__.values())
         register_model(cls.__dynamoxy_options__, cls)
 
     def primary_key(self) -> dict[str, Any]:

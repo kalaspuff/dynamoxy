@@ -297,7 +297,7 @@ class Transaction:
             tx.check(Account, Account.account_id.eq("a1"), Account.status == "open")
         """
         repository = self._repository(model)
-        checked = as_condition(condition)
+        checked = repository.schema.check_expression(condition)
         if checked is None:
             raise ValueError("check() needs a condition")
 
