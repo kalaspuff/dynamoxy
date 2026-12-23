@@ -24,7 +24,7 @@
 //! │   └── InternalServerError
 //! ├── TransportError                   network failures and timeouts
 //! ├── WriteOutcomeUnknownError         a write that may have been applied (.item)
-//! ├── CredentialsError                 AWS credentials missing or invalid
+//! ├── CredentialsError                 no AWS credentials to sign with (nothing was sent)
 //! └── ShutdownError                    the client or the interpreter is shutting down
 //! ```
 //!
@@ -141,7 +141,7 @@ create_exception!(
     dynamoxy.errors,
     CredentialsError,
     DynamoxyError,
-    "AWS credentials are missing or could not be loaded."
+    "AWS credentials are missing or could not be loaded: nothing was sent. `.retryable` when their source was slow or down."
 );
 create_exception!(dynamoxy.errors, ShutdownError, DynamoxyError, "The client is closed or the interpreter is exiting.");
 
@@ -198,7 +198,7 @@ fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
         Error::Service(service) => service_class(service.kind)(service.to_string()),
         Error::Transport { .. } => TransportError::new_err(error.to_string()),
         Error::OutcomeUnknown { .. } => WriteOutcomeUnknownError::new_err(error.to_string()),
-        Error::Credentials(_) => CredentialsError::new_err(error.to_string()),
+        Error::Credentials { .. } => CredentialsError::new_err(error.to_string()),
         Error::Shutdown => ShutdownError::new_err(error.to_string()),
         other => DynamoxyError::new_err(other.to_string()),
     };
@@ -243,7 +243,7 @@ fn build(py: Python<'_>, error: Error) -> PyResult<PyErr> {
                 value.setattr(intern!(py, "item"), item_to_py(py, item)?)?;
             }
         }
-        Error::Validation(message) | Error::Config(message) | Error::Credentials(message) => {
+        Error::Validation(message) | Error::Config(message) | Error::Credentials { message, .. } => {
             value.setattr(intern!(py, "message"), message)?;
         }
         _ => {}

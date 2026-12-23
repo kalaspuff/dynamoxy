@@ -59,9 +59,15 @@ pub enum Error {
         /// old values), when there is one.
         item: Option<Item>,
     },
-    /// Credentials are missing or could not be loaded.
-    #[error("could not load AWS credentials: {0}")]
-    Credentials(String),
+    /// Credentials are missing or could not be loaded: nothing was sent.
+    #[error("could not load AWS credentials: {message}")]
+    Credentials {
+        /// What happened, and what to do about it. Never what a source answered or printed.
+        message: String,
+        /// Whether the same call may succeed later: the source did not answer, or failed. Not when
+        /// none is configured, or when it refused.
+        retryable: bool,
+    },
     /// The client is shut down.
     #[error("the dynamoxy client is shut down")]
     Shutdown,
@@ -306,6 +312,9 @@ pub struct ServiceError {
     /// from an earlier refusal (the client's one clock skew retry, or a managed batch's resend).
     /// No retry helps until the host's clock is fixed, so the error is not retryable.
     pub skew_persists: bool,
+    /// For `AccessDenied`: DynamoDB refused the credentials themselves (they expired, or were
+    /// revoked) and the client loads them again for its next attempt, so one retry may succeed.
+    pub credentials_renewable: bool,
 }
 
 /// A service message without the values DynamoDB quotes in it.
@@ -340,6 +349,7 @@ impl ServiceError {
             cancellation_reasons: Vec::new(),
             throttling_reasons: Vec::new(),
             skew_persists: false,
+            credentials_renewable: false,
         }
     }
 
@@ -408,6 +418,9 @@ impl ServiceError {
         }
         if self.kind == ErrorKind::ClockSkew {
             return !self.skew_persists;
+        }
+        if self.kind == ErrorKind::AccessDenied {
+            return self.credentials_renewable;
         }
         self.kind.is_retryable()
     }
@@ -480,7 +493,7 @@ impl Error {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Service(error) => error.is_retryable(),
-            Self::Transport { retryable, .. } => *retryable,
+            Self::Transport { retryable, .. } | Self::Credentials { retryable, .. } => *retryable,
             _ => false,
         }
     }
@@ -505,6 +518,22 @@ impl Error {
             && service.kind == ErrorKind::ClockSkew
         {
             service.skew_persists = true;
+        }
+        self
+    }
+
+    /// Whether DynamoDB refused the request's credentials and the next attempt gets new ones
+    /// ([`ServiceError::credentials_renewable`]).
+    pub fn renews_credentials(&self) -> bool {
+        self.as_service().is_some_and(|service| service.credentials_renewable)
+    }
+
+    /// Marks refused credentials as refused again after they were loaded anew: the error is no
+    /// longer retryable. Other errors are unchanged.
+    #[must_use]
+    pub fn with_credentials_refused_again(mut self) -> Self {
+        if let Self::Service(service) = &mut self {
+            service.credentials_renewable = false;
         }
         self
     }

@@ -668,6 +668,8 @@ dependencies = [
  "aws-lc-rs",
  "aws-runtime",
  "aws-sdk-dynamodb",
+ "aws-sdk-sso",
+ "aws-sdk-sts",
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "aws-types",

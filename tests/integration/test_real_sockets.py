@@ -290,7 +290,7 @@ def test_a_write_still_waiting_for_credentials_was_not_sent(
     async def main() -> None:
         retry = dynamoxy.RetryPolicy(max_attempts=2, base_delay=0, max_delay=0)
         async with dynamoxy.Client(endpoint_url=dynamodb.url, region="us-east-1", timeout=0.3, retry=retry) as client:
-            with pytest.raises(dynamoxy.TransportError, match="not sent") as caught:
+            with pytest.raises(dynamoxy.CredentialsError, match="nothing was sent") as caught:
                 await client.table("items").update({"pk": "a"}, F("n").add(1))
             assert caught.value.retryable
             assert caught.value.attempts == 2, "nothing was sent, so nothing can be applied twice"
@@ -472,9 +472,11 @@ def test_calls_for_credentials_are_retried_by_the_sdk(monkeypatch: pytest.Monkey
     async def main() -> None:
         server = await asyncio.start_server(unavailable, "127.0.0.1", 0)
         monkeypatch.setenv("AWS_ENDPOINT_URL_STS", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
-        async with server, dynamoxy.Client(region="us-east-1", timeout=60) as client:
-            with pytest.raises(dynamoxy.CredentialsError):
+        retry = dynamoxy.RetryPolicy(max_attempts=1)
+        async with server, dynamoxy.Client(region="us-east-1", timeout=60, retry=retry) as client:
+            with pytest.raises(dynamoxy.CredentialsError, match=r"AWS STS at .* answered 503") as caught:
                 await client.table("items").get({"pk": "a"})
+            assert caught.value.retryable
 
     asyncio.run(main())
     assert requests == 3

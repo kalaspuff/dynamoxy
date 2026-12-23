@@ -2,7 +2,8 @@
 //!
 //! Service errors keep DynamoDB's code, message, request id and HTTP status; conditional check
 //! failures keep the returned item and canceled transactions their reasons. Timeouts and I/O
-//! failures are retryable transport errors; credential problems are [`Error::Credentials`].
+//! failures are retryable transport errors; credentials that could not be loaded are
+//! [`Error::Credentials`], and ones that DynamoDB refused are loaded again for one retry.
 //! Failures to connect (refused, DNS, TLS, no file descriptors, connect timeout) sent nothing:
 //! their transport errors say so (`sent: false`), so a write may be sent again. A `200 OK` that
 //! cannot be read (cut short, damaged, a proxy's page) is a lost answer: DynamoDB may have applied
@@ -15,6 +16,8 @@ use aws_sdk_dynamodb::types as sdk;
 use std::time::{Duration, SystemTime};
 
 use super::convert::optional_item;
+use super::credentials::{Cache, LoadFailure};
+use crate::backend::Attempt;
 use crate::error::{CLOCK_SKEW_CODES, CancellationReason, Error, ErrorKind, ServiceError, ThrottlingReason};
 use crate::value::Item;
 
@@ -112,16 +115,11 @@ fn failed_to_connect(error: &(dyn std::error::Error + 'static)) -> bool {
     })
 }
 
-fn mentions_credentials(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("credential") || lower.contains("no identity") || lower.contains("identity resolver")
-}
-
 /// What went wrong in a transport failure, in a few words: the innermost error of the chain,
 /// which names the cause (`Connection refused (os error 111)`, `failed to lookup address
 /// information: ...`, `invalid peer certificate: ...`), with what it was doing when the SDK says
 /// so (`dns error`, `tcp connect error`). The SDK's `Debug` dump of the whole chain stays out.
-fn cause(error: &(dyn std::error::Error + 'static)) -> String {
+pub(super) fn cause(error: &(dyn std::error::Error + 'static)) -> String {
     let chain: Vec<&(dyn std::error::Error + 'static)> =
         std::iter::successors(Some(error), |error| error.source()).collect();
     let innermost = chain.last().map(ToString::to_string).unwrap_or_default();
@@ -152,20 +150,42 @@ fn unreadable(operation: &'static str, detail: &str) -> Error {
     }
 }
 
-/// Converts an SDK error. `endpoint` is where the request went (for failures to connect) and
+/// The error of a call that got no credentials ([`super::credentials`]).
+fn failed_load(error: &(dyn std::error::Error + 'static)) -> Option<Error> {
+    std::iter::successors(Some(error), |error| error.source()).find_map(|error| {
+        let failure = error.downcast_ref::<LoadFailure>()?;
+        Some(Error::Credentials { message: failure.message.clone(), retryable: failure.transient })
+    })
+}
+
+/// Whether a refusal is about the credentials themselves, and other ones may be accepted: they
+/// expired, or were revoked or rotated. DynamoDB applied nothing.
+fn refuses_credentials(code: &str) -> bool {
+    matches!(code, "ExpiredTokenException" | "ExpiredToken" | "UnrecognizedClientException" | "InvalidClientTokenId")
+}
+
+/// Where the requests of a client go, and what they are signed with.
+#[derive(Clone, Debug)]
+pub struct Origin {
+    /// For the messages of failures to connect: the `endpoint_url`, or DynamoDB's endpoint of the
+    /// region.
+    pub endpoint: std::sync::Arc<str>,
+    /// The credentials of the chain (`None`: static ones, which cannot be loaded again).
+    pub credentials: Option<Cache>,
+}
+
+/// Converts an SDK error. `origin` is where the request went and
 /// `extra` extracts code-specific details from the modeled error.
 pub fn map_error<E, R>(
-    endpoint: &str,
+    origin: &Origin,
     operation: &'static str,
     error: SdkError<E, R>,
     extra: impl FnOnce(&E) -> Extra,
 ) -> Error
 where
     E: ProvideErrorMetadata + RequestId + std::error::Error + Send + Sync + 'static,
-    R: std::fmt::Debug + HttpStatus,
+    R: std::fmt::Debug + HttpStatus + 'static,
 {
-    // The failure structs inside SdkError do not implement Error: the whole error is rendered
-    // where its text decides the kind (credentials), and only then.
     let render = |error: &SdkError<E, R>| DisplayErrorContext(error).to_string();
     match error {
         // The SDK reports a success it cannot parse as an error of the service without a code.
@@ -195,6 +215,11 @@ where
             {
                 service.kind = ErrorKind::ClockSkew;
             }
+            if refuses_credentials(&service.code)
+                && let (Some(credentials), Some(number)) = (&origin.credentials, Attempt::signed_with())
+            {
+                service.credentials_renewable = credentials.refused(number);
+            }
             if service.kind == ErrorKind::Throttling {
                 service.throttling_reasons = throttling_reasons(error);
             }
@@ -209,10 +234,10 @@ where
             Error::Transport { operation, message: "the request timed out".into(), retryable: true, sent: true }
         }
         SdkError::DispatchFailure(ref failure) => {
-            let rendered = render(&error);
-            if mentions_credentials(&rendered) {
-                return Error::Credentials(rendered);
+            if let Some(failure) = failed_load(&error) {
+                return failure;
             }
+            let endpoint = &origin.endpoint;
             let retryable = failure.is_io() || failure.is_timeout() || failure.is_other();
             let connector = failure.as_connector_error();
             let connect = connector.is_some_and(|error| failed_to_connect(error));
@@ -231,10 +256,7 @@ where
             let detail = std::error::Error::source(&error).map_or_else(|| "it was lost".to_owned(), cause);
             unreadable(operation, &detail)
         }
-        SdkError::ConstructionFailure(_) => {
-            let rendered = render(&error);
-            if mentions_credentials(&rendered) { Error::Credentials(rendered) } else { Error::Validation(rendered) }
-        }
+        SdkError::ConstructionFailure(_) => failed_load(&error).unwrap_or_else(|| Error::Validation(render(&error))),
         _ => {
             let rendered = render(&error);
             Error::Transport { operation, message: rendered, retryable: false, sent: true }
@@ -274,13 +296,6 @@ mod tests {
         let error = sdk::error::TransactionCanceledException::builder().cancellation_reasons(reason).build();
         let Extra::Reasons(reasons) = cancellation_reasons(&error) else { panic!("reasons") };
         assert_eq!(reasons[0].message.as_deref(), Some("lower bound operand: (values left out)"));
-    }
-
-    #[test]
-    fn credential_messages_are_recognized() {
-        assert!(mentions_credentials("failed to load credentials from the environment"));
-        assert!(mentions_credentials("no identity resolver was configured"));
-        assert!(!mentions_credentials("connection refused"));
     }
 
     #[test]
