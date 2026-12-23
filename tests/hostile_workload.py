@@ -378,6 +378,9 @@ class Life:
     pk: str
     may: set[Stored]
     unsettled: int = 0
+    #: What create()s with an unknown outcome wrote: such a request may still be on its way, and be
+    #: applied once a delete() has made its condition, that there is no such item, true again.
+    late: set[Stored] = dataclasses.field(default_factory=set)
     calls: list[str] = dataclasses.field(default_factory=list)
 
 
@@ -428,6 +431,8 @@ class MemberActor(Actor):
         if isinstance(outcome, Unknown):
             life.unsettled += 1
             life.may |= after
+            if what == "create()":
+                life.late |= after
             return outcome
         life.unsettled = 0
         stored = wanted((member.email, member.name))
@@ -481,7 +486,7 @@ class MemberActor(Actor):
 
     def saw(self, what: str, found: Member | None, life: Life) -> None:
         value = (found.email, found.name) if found is not None else None
-        if value not in life.may:
+        if value not in life.may and not (None in life.may and value in life.late):
             self.problem(f"{what}: the member is {value}, not one of {life.may}: {life.calls}")
 
     async def check(self, direct: dynamoxy.Client) -> None:

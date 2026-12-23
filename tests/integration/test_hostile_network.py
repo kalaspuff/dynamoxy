@@ -316,14 +316,42 @@ async def test_close_does_not_wait_for_an_outage(emulator_endpoint: str, prefix:
 # ---- for a long time ------------------------------------------------------------------------
 
 
+class _Mallinfo(ctypes.Structure):
+    """glibc's ``struct mallinfo2``."""
+
+    _fields_ = [
+        (name, ctypes.c_size_t)
+        for name in (
+            *("arena", "ordblks", "smblks", "hblks", "hblkhd"),
+            *("usmblks", "fsmblks", "uordblks", "fordblks", "keepcost"),
+        )
+    ]
+
+
+def native_memory() -> float:
+    """The bytes that C and Rust code allocated and did not free (glibc 2.33 and later, else 0)."""
+    mallinfo = getattr(ctypes.CDLL(None), "mallinfo2", None)
+    if mallinfo is None:
+        return 0.0
+    mallinfo.restype = _Mallinfo
+    info = mallinfo()
+    return float(info.uordblks + info.hblkhd)
+
+
 def resources() -> dict[str, float]:
-    """The process's memory (MB), open file descriptors and threads (Linux)."""
+    """The process's memory (MB) and Python objects (thousands), open file descriptors and threads (Linux).
+
+    The resident memory still grows where the memory in use does not: glibc keeps what was freed in
+    the heaps of the threads that come and go with each round.
+    """
     gc.collect()
     with contextlib.suppress(OSError, AttributeError):  # glibc: what was freed goes back to the system
         ctypes.CDLL(None).malloc_trim(0)
     pages = int(Path("/proc/self/statm").read_text().split()[1])
     return {
         "memory": pages * os.sysconf("SC_PAGE_SIZE") / 1e6,
+        "native": native_memory() / 1e6,
+        "blocks": sys.getallocatedblocks() / 1e3,
         "descriptors": len(os.listdir("/proc/self/fd")),
         "threads": threading.active_count(),
         "os_threads": len(os.listdir("/proc/self/task")),
@@ -361,7 +389,7 @@ def test_hours_of_it_leave_nothing_behind(
             watch(client, violations)
         say(
             "\n   time round seed       rate requests faults  done refused unknown cut longest  late memory "
-            "fds threads conns"
+            "native blocks fds threads conns"
         )
         while time.monotonic() < end or len(samples) < 3:
             asyncio.run(restart())
@@ -391,6 +419,7 @@ def test_hours_of_it_leave_nothing_behind(
                 f"{time.monotonic() - started:7.0f} {len(samples):5} {seed:<10} {rate:4} {requests:8} "
                 f"{requests - proxy.met[Fault.NONE]:6} {tally.done:5} {tally.refused:7} {tally.unknown:7} "
                 f"{tally.cancelled:3} {tally.longest:7.2f} {tally.overrun:5.2f} {sample['memory']:6.1f} "
+                f"{sample['native']:6.2f} {sample['blocks']:6.1f} "
                 f"{sample['descriptors']:3.0f} {sample['threads']:3.0f}/{sample['os_threads']:.0f} "
                 f"{proxy.connections:5} {kind or ''}"
             )
@@ -399,12 +428,10 @@ def test_hours_of_it_leave_nothing_behind(
             # write (as long again): seconds past it would be a call that does not see its deadline.
             assert tally.overrun < 5, f"seed {seed}: a call ended {tally.overrun:.2f} s after its deadline"
         asyncio.run(close_all(clients, proxy))
-    # The first rounds fill caches and pools; from then on nothing may grow. The memory is the
-    # proxy's too, which runs in this process: it creeps up by some 0.3 MB a round, while
-    # dynamoxy's own stays level over 200,000 such calls to a server in another process.
+    # The first rounds fill caches and pools; from then on nothing may grow.
     settled = samples[len(samples) // 4 :]
     half = max(1, len(settled) // 2)
-    for name, margin in (("memory", 25.0), ("descriptors", 150.0), ("os_threads", 8.0)):
+    for name, margin in (("native", 4.0), ("blocks", 30.0), ("descriptors", 150.0), ("os_threads", 8.0)):
         before = statistics.median(sample[name] for sample in settled[:half])
         after = statistics.median(sample[name] for sample in settled[-half:])
         assert after <= before + margin, f"{name} grew from {before} to {after}: {[s[name] for s in samples]}"
