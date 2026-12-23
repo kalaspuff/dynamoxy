@@ -8,7 +8,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
-## [0.9.0] - Unreleased
+## [0.9.0] - 2026-12-23
 
 This release makes dynamoxy's defaults safe for a production service, after a review of its retries,
 timeouts, inputs and stored keys. Calls are bounded (a retry budget, a backoff for throttling,
