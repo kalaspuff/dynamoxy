@@ -201,6 +201,8 @@ namespace that has it.
 ## Differences from native models
 
 - Assignments are validated: `PydanticModel` sets `validate_assignment=True` in its `model_config`.
+  So pydantic's "after" model validators run on every assignment, and one that assigns a field calls
+  itself without end (`RecursionError`): derive a stored value from others in a `before_save` hook.
 - pydantic's mypy plugin (`plugins = ["pydantic.mypy"]`) reads the models as it reads any pydantic
   model, inherited fields included. Declare indexes `ClassVar` (the plugin refuses unannotated
   class attributes), and set `init_typed = true` and `init_forbid_extra = true` in its

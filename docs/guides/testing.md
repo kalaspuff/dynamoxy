@@ -282,7 +282,9 @@ instead: on `PutItem` or `UpdateItem`, or on `TransactWriteItems` for a write th
 items (one that sets, changes or removes a `unique` field's value) and for a delete of a model
 with `unique` fields. A `client.transaction()` that puts or updates a model item settles too.
 Models declared with `write_ids=False`, deletes of other models, and deletes or transactions
-that check a version or a condition raise `WriteOutcomeUnknownError`:
+that check a version or a condition raise `WriteOutcomeUnknownError`. So does any model write whose
+item cannot be read to settle it: throttle the `GetItem` too (another `inject_fault()`, as each call
+injects one kind of fault):
 
 <!-- example: setup
 no_backoff = dynamoxy.RetryPolicy(throttle_base_delay=0, throttle_max_delay=0)
