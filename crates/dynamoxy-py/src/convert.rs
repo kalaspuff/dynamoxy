@@ -341,6 +341,14 @@ pub fn py_to_item(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Item> {
     }
 }
 
+/// [`py_to_item`] for one item of several: errors name it (`items[3].email: ...`).
+pub fn py_to_named_item(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Item> {
+    match value.cast::<PyDict>() {
+        Ok(dict) => dict_to_item(dict, &ValuePath::Item(name), 1),
+        Err(_) => py_to_item(value, name),
+    }
+}
+
 /// Converts attribute values to Python objects. Converting many items (a page of a query), it
 /// creates each attribute name string and each decimal once and shares them between the items
 /// (both are immutable in Python), which also saves Python from hashing every key again.

@@ -271,8 +271,9 @@ def submodules_typed() -> Iterator[str]:
         for alias in node.names
         if alias.asname == alias.name or alias.name in dynamoxy.__all__
     }
+    # Only pytest_plugin needs pytest: importing dynamoxy must not import it (nor tell checkers so).
     for path in sorted((ROOT / "python" / "dynamoxy").glob("*.py")):
-        if not path.stem.startswith("_") and path.stem not in bound:
+        if not path.stem.startswith("_") and path.stem not in {*bound, "pytest_plugin"}:
             yield f"python/dynamoxy/__init__.py must import `from dynamoxy import {path.stem} as {path.stem}`"
     if any(isinstance(node, ast.FunctionDef) and node.name == "__getattr__" for node in tree.body):
         yield "python/dynamoxy/__init__.py must define __getattr__ under `if not TYPE_CHECKING:`"
