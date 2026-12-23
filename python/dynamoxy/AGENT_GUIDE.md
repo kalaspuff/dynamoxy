@@ -1571,8 +1571,8 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   `client.transaction()` commits that put or update a model item, and `repair_unique()` fixes.
   Table operations check the table: a `create_tables()`, `delete_table()`, index or TTL change
   that its own lost attempt applied succeeds.
-- Otherwise (another writer wrote in between, other deletes, transactions that only delete or
-  check, the dict-level API, models declared with `write_ids=False`, `create_backup()` and
+- Otherwise (another writer wrote in between, other deletes, transactions that delete and
+  put or update nothing, the dict-level API, models declared with `write_ids=False`, `create_backup()` and
   restores) the call raises `WriteOutcomeUnknownError`, never a conflict error, a retryable
   `ThrottlingError`/`InternalServerError`, or the `AccessDeniedError` of a token that expired before a
   later attempt: read the item (`.item`), then decide.

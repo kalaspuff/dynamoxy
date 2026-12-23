@@ -606,8 +606,10 @@ stores in each item it puts or updates an id derived from its client request tok
 whose guard item is as the fix leaves it.
 
 The outcome stays unknown when another writer wrote in between, for deletes of models without
-`unique` fields and deletes that check a version or a condition, for transactions that only
-delete and check, for the dict-level API, and for models declared with `write_ids=False`.
+`unique` fields and deletes that check a version or a condition, for transactions that
+delete and put or update nothing, for the dict-level API, and for models declared with
+`write_ids=False`. A transaction that only checks conditions writes nothing: its outcome is never
+unknown, and it raises the last attempt's error.
 
 `WriteOutcomeUnknownError` is an error of its own
 ([ADR 0053](../adr/0053-an-unknown-outcome-is-no-transport-error.md)): no `ConditionalCheckFailedError`,

@@ -159,7 +159,7 @@ time: [a hot item](errors-and-retries.md#a-hot-item) says what an application do
 When a commit's attempts run out after one whose answer was lost, the outcome is unknown. If the
 transaction puts or updates a model item, `commit()` reads those items (consistently) and succeeds
 when one holds the write id the transaction stored in it: a transaction is applied whole or not
-at all. Otherwise (only deletes and checks, models with `write_ids=False`, another writer
+at all. Otherwise (deletes without a put or an update, models with `write_ids=False`, another writer
 wrote the items since, or simply the transaction was not applied: an item without the write id
 cannot tell a commit that was not applied from one another writer overwrote) it raises
 `WriteOutcomeUnknownError`
