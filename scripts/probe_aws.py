@@ -310,8 +310,9 @@ class Session:
             {"table": slow, "error": "throttling", "times": 3, "throttling_reasons": ["TableWriteProvisioned"]},
         ]
         while time.monotonic() < until:
-            fault = self.random.choice(kinds)
-            testing.inject_fault(self.store, **{"times": self.random.randrange(1, 4), **fault})
+            fault = dict(self.random.choice(kinds))
+            fault.setdefault("times", self.random.randrange(1, 4))
+            testing.inject_fault(self.store, **fault)
             await asyncio.sleep(0.01)
         testing.clear_faults(self.store)
 

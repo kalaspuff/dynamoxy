@@ -168,8 +168,9 @@ class Job:
 
     @classmethod
     def from_json(cls, text: str) -> Job:
-        values = json.loads(text)
-        return cls(**{**values, "budget": Budget(**values["budget"])})
+        values: dict[str, Any] = json.loads(text)
+        values["budget"] = Budget(**values["budget"])
+        return cls(**values)
 
     def to_json(self) -> str:
         return json.dumps(dataclasses.asdict(self))

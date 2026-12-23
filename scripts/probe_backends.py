@@ -1210,8 +1210,8 @@ def make_client(target: str, prefix: str, args: argparse.Namespace, **options: A
     if target == "aws":
         # A new on-demand table throttles bursts of large writes (eleven 390 KB items at once):
         # more attempts, longer backoff.
-        retry = dynamoxy.RetryPolicy(max_attempts=12, base_delay=0.5, max_delay=20)
-        return dynamoxy.Client(region=args.region, table_prefix=prefix, **{"retry": retry, **options})
+        options.setdefault("retry", dynamoxy.RetryPolicy(max_attempts=12, base_delay=0.5, max_delay=20))
+        return dynamoxy.Client(region=args.region, table_prefix=prefix, **options)
     endpoint = args.endpoint or DEFAULT_ENDPOINTS.get(target)
     if endpoint is None:
         raise SystemExit(f"--endpoint is needed for {target}")
