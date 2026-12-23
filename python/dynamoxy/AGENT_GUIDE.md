@@ -401,7 +401,7 @@ unannotated form works at runtime, but pydantic's mypy plugin refuses it). Marke
 the default `None`: `created_at` keeps any other. Class
 attributes are expression paths at runtime; wrap them in `dynamoxy.attr()` for static typing:
 `dynamoxy.attr(Wallet.balance) >= 10`. Install with `pip install 'dynamoxy[pydantic]'`.
-`use_enum_values=True`, forward references, `RootModel` fields (stored as their root value) and
+`use_enum_values=True`, forward references to classes declared later, `RootModel` fields (stored as their root value) and
 default factories that take the data work as in pydantic.
 Aliases (`Field(alias=...)`, `alias_generator`) rename fields in pydantic's input and output
 only: items store field names (or `AttributeName`); only an `AliasPath` validation alias needs `populate_by_name=True`.
@@ -532,7 +532,7 @@ dynamoxy.set_default_client(None)  # clears it
 - Instances read or written without a client stay bound to the client that did it, also after
   the block. Methods of instances nothing read or wrote use the current client.
 - Concurrent tasks do not see each other's blocks; a thread sees one only through a copied
-  context (`asyncio.to_thread` copies it).
+  context (`asyncio.to_thread` copies it, and `threading.Thread` does on free-threaded 3.14+).
 - Web applications set the process-wide default in the lifespan (section 12): a `use()` block
   there does not reach request handlers, which run in other tasks. Tests use a `use()` block per
   test (section 16), never the process-wide default.
@@ -635,11 +635,11 @@ short) and for models with an entity type or unique attributes (whose reads carr
 dynamoxy adds); only the items returned are decoded.
 
 `.prefetch(pages=1)` makes iteration, `pages()` and `all()` request up to `pages` pages ahead of your
-loop's work.
+loop's work; a read that stops early may have read them for nothing.
 
 One stored item that does not decode raises `ItemDecodeError` and stops a query, scan or
 `batch_get()`, before any item of its page is returned. Jobs that must read the others pass a
-handler (sync or async), which gets the error (`.errors`: `.path` and `.message` of each) and the item as stored:
+handler (sync or async), which gets the error (`.key`; `.errors`: `.path` and `.message` of each) and the item as stored:
 `users.scan().on_decode_error(handler)`, also on queries and collection reads, and
 `users.batch_get(keys, on_decode_error=handler)`. Each item left out emits `item.decode_failed`
 (no values or keys) and does not count toward `limit()`; cursors lose and repeat none; what the
@@ -747,7 +747,8 @@ name that is unknown, a key (or used by a key template), automatic, derived, imm
 Values are validated as assignments (pydantic models: as pydantic does, aliases included). `None`
 empties an `X | None` field and is refused by every other one, with a default or not; a name left out
 changes nothing, so pass `body.model_dump(exclude_unset=True)`. A nested object replaces the stored one
-(change one member with `User.address["city"].set(...)`). `{}` writes nothing and returns the item. Rules that span fields hold (`@dynamoxy.validator`, pydantic model validators,
+(change one member with `User.address["city"].set(...)`). `{}` writes nothing and returns the item, after
+the checks of an update. Rules that span fields hold (`@dynamoxy.validator`, pydantic model validators,
 validators with a `ValidationInfo`), and `before_save` hooks run: for a model with any of these, `patch()` reads
 the item, assigns the values at once and calls `save()`, which writes the attributes that changed, only while the item is the one read
 (retried otherwise). So `after_save` hooks and an overridden `save()` see it (not `after_update`, `update()`; pass its `condition=` on to whatever writes the item), nothing is written when
@@ -1518,10 +1519,11 @@ print(result.read, result.written, result.skipped, result.failed)
   never misses an item, but gives some again: functions must bear running twice on one.
 - The function changes the instance and returns it, and must not write that same item in another way
   (`save()`, an update by key, a transaction, a batch): it could be given the item again, up to 8 times.
-  One that writes the item itself returns `None`.
+  One that writes the item itself returns `None`. What it does to other items must bear being repeated.
 - Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
   attributes are compared, up to 100): a changed item is read and given again, a deleted one stays
   deleted. An attribute that no field declares stays, unseen by your functions: declare a renamed field's old name too.
+  Only an item with more than 4 KB of update expression (some 300 attributes changed at once) is put whole.
 - A model without `entity=` in a shared table also gets the items of entity types whose models the
   process did not import: `on_decode_error` must check the item (`_type`, its key) before
   converting it, or it stores them as its own model. It cannot change values the key is made from.
@@ -1565,13 +1567,14 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 
 - Retried, with exponential backoff and full jitter: throttling, server errors, transaction
   conflicts, replicated write conflicts of global tables, too many control-plane operations at
-  once (`LimitExceededException`, with throttling's backoff) and timeouts. A signature refused because the host's clock is off is retried
-  once, at once. Conditional and validation
+  once (`LimitExceededException`, with throttling's backoff; not the one online index a table
+  builds at a time) and timeouts. A signature refused because the host's clock is off is retried
+  once, at once (the AWS SDK corrects its clock from the response). Conditional and validation
   failures are never retried.
-- A failure to connect (refused, DNS, TLS, a timeout) sent
+- A failure to connect (refused, DNS, TLS, no file descriptors, a timeout while connecting) sent
   nothing: every write is sent again after it, increments too.
 - A write whose attempt timed out, lost its connection, got a 5xx or an answer that cannot be read
-  may have been applied: it is sent again only when it applies
+  (empty, cut short, a proxy's page) may have been applied: it is sent again only when it applies
   once even when sent twice (transactions, puts, deletes, `SET` updates; not number increments,
   `append()`, or a change of a list's element, such as `F("tags", 0).delete({"x"})`).
 - Model writes store a random write id (`_wid`) and settle such an outcome by reading the item:
@@ -1816,14 +1819,14 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   server errors (`"internal"`), `latency=0.5`, unprocessed batch items (`unprocessed=True`),
   lost responses of applied writes (`lose_response=True`) and connections refused before anything is
   sent (`refuse_connection=True`), one per call; `error="conflict"` on `TransactWriteItems` cancels a
-  transaction as another writer's does. Faults belong to the store (`client.store`), are used in the order injected, and
+  transaction as another writer's does. Faults belong to the store (`client.store`), so every client of it meets them; they are used in the order they were injected, and
   `testing.clear_faults(client)` drops the rest. `inject_fault()` returns the fault
   (`fault.triggered` calls affected, `fault.pending`, `fault.cancel()`),
   `testing.pending_faults(client)` those waiting: assert that one fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
   `table=User` names a model's table. A lost response followed by throttling
-  of every retry (`times=3`) leaves the outcome unknown; a model write settles it by a `GetItem`:
-  throttle it too (`times=None`) for a `WriteOutcomeUnknownError` (section 13). `create()`, `save()` and `put()` send a `PutItem`,
-  `update()`, `patch()` and `rewrite()` an `UpdateItem`, and writes with `token=` or guard items of `unique` fields a `TransactWriteItems`.
+  of every retry (`times=3`) leaves the outcome unknown: the writes that section 13 names settle it by a `GetItem`
+  (throttle it too, `times=None`, for a `WriteOutcomeUnknownError`), the others raise. `create()`, `save()` and `put()` send a `PutItem`,
+  `update()`, `patch()` and nearly every `rewrite()` an `UpdateItem`, and writes with `token=` or guard items of `unique` fields a `TransactWriteItems`.
 - Concurrent calls (`asyncio.gather`) interleave on the memory backend as on DynamoDB;
   `latency=` widens a race window.
 - `testing.purge_expired(client, at=...)` (synchronous; returns how many): deletes
