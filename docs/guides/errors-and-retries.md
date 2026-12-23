@@ -300,7 +300,9 @@ cancelled call leaves depends on when it was cut:
   applies on top, and a `delete()` deletes it. A `delete()` that finds the item gone after a cut
   delete returns as deleted. Until that write answers, the instance stays as it was before the
   call: if it is cut again, the instance keeps its old version, and its next write settles
-  again. This holds for an `update(token=...)` or `delete(token=...)` of the instance and for the
+  again. An instance keeps its last four pending writes: after more in a row were cut, the next one can
+  raise `VersionConflictError` for a write of its own, so `refresh()` it then. All this holds for an
+  `update(token=...)` or `delete(token=...)` of the instance and for the
   writes of a `client.transaction()` too. A `client.transaction()` settles
   nothing itself: a `tx.put()`/`tx.save()` of an instance whose cut `update()` was applied is
   canceled (`TransactionCanceledError`) rather than replace what the update did; write the

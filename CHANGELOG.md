@@ -575,6 +575,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `refresh()` addressed the item of that time. It raises `ValidationError`, as naive datetimes of fields
   do. The error of a value refused as it is encoded names its field, also in a key, a key template or a
   path into the field.
+- A write of an instance that settled an earlier one, cut after it was sent, raised `VersionConflictError`
+  when another cut write of the same instance reached DynamoDB in between, as if another writer had
+  changed the item. It settles that one too
+  ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)).
 
 ### Performance
 
