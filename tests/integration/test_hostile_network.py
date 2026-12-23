@@ -394,7 +394,9 @@ def test_hours_of_it_leave_nothing_behind(
             )
             assert not violations, report(str(seed), violations)
         asyncio.run(close_all(clients, proxy))
-    # The first rounds fill caches and pools; from then on nothing may grow.
+    # The first rounds fill caches and pools; from then on nothing may grow. The memory is the
+    # proxy's too, which runs in this process: it creeps up by some 0.3 MB a round, while
+    # dynamoxy's own stays level over 200,000 such calls to a server in another process.
     settled = samples[len(samples) // 4 :]
     half = max(1, len(settled) // 2)
     for name, margin in (("memory", 25.0), ("descriptors", 150.0), ("os_threads", 8.0)):

@@ -294,6 +294,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   commit raises `TransactionCanceledError` (`.retryable`, with the reason `TransactionConflict` for
   the first operation on the fault's table) where it raised `TransactionConflictError`, which no
   transaction meets in production. Other calls raise `TransactionConflictError` as before.
+- Retries after a conflict (`TransactionConflictException`, a transaction canceled only by conflicts,
+  a replicated write conflict) take nothing from the client's retry budget. About 35 of them, on one
+  popular item, emptied it, and then no call of the client retried, on other items either. They are
+  bounded by `max_attempts` and the backoff, and the errors guide says what an application does about
+  [a hot item](docs/guides/errors-and-retries.md#a-hot-item)
+  ([ADR 0051](docs/adr/0051-conflicts-take-nothing-from-the-retry-budget.md), #411).
 - Requests to AWS name dynamoxy in their user agent (`lib/dynamoxy/<version>`), so that CloudTrail and
   support cases tell its calls apart; nothing about the application is added, and a name set with
   `AWS_SDK_UA_APP_ID` stays. The SDK's defaults are pinned to a dated behavior version, which an SDK
@@ -343,6 +349,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   included dynamoxy's internal state with the stored item.
   In a nested pydantic model with `extra="allow"` and `validate_assignment=True`, an assignment made the next
   `save()` drop the map members that no field declares.
+- A loaded pydantic model with `revalidate_instances="always"`, validated again (`Model.model_validate(loaded)`,
+  or as a field of another model), put the stored item in `model_dump()` with `extra="allow"`, and in the text of a
+  `ValidationError` with `extra="forbid"`. What dynamoxy knows about a pydantic instance is no longer in its
+  `__dict__`; copies and pickles keep it, and pickles of earlier versions are read (#415).
 - A parallel scan with a limit (`.segments(n).limit(k)`, and `.segments(n).first()`) dropped the
   cancellation or error a segment met (middleware that cancels its task or raises) when the other
   segments filled the limit before it reached the reader, and returned the items as if nothing
@@ -608,7 +618,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)).
 - `update(key, ..., token=...)` whose read of the item after the update failed raised the read's error,
   often a retryable one that says nothing was applied. It raises `WriteOutcomeUnknownError`, whose
-  message says that the update was applied; the same call with the same token returns the item.
+  message says that the update was applied; the same call with the same token returns the item. So
+  does a repeat that is not the same request (a later timestamp) when the item that tells whether the
+  first was applied cannot be read, where it raised `IdempotentParameterMismatchError`.
 
 ### Performance
 
