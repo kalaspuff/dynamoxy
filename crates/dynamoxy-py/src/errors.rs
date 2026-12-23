@@ -24,7 +24,7 @@
 //! │   └── InternalServerError
 //! ├── TransportError                   network failures and timeouts
 //! ├── WriteOutcomeUnknownError         a write that may have been applied (.item)
-//! ├── CredentialsError                 AWS credentials missing or invalid
+//! ├── CredentialsError                 no AWS credentials to sign with (nothing was sent)
 //! └── ShutdownError                    the client or the interpreter is shutting down
 //! ```
 //!
@@ -141,7 +141,7 @@ create_exception!(
     dynamoxy.errors,
     CredentialsError,
     DynamoxyError,
-    "AWS credentials are missing or could not be loaded."
+    "AWS credentials are missing or could not be loaded: nothing was sent. `.retryable` when their source was slow or down."
 );
 create_exception!(dynamoxy.errors, ShutdownError, DynamoxyError, "The client is closed or the interpreter is exiting.");
 

@@ -1638,6 +1638,9 @@ provides credentials wins:
 - `profile=` only picks the profile of step 2: environment keys still win over it.
 - Credentials are resolved on the first request; missing credentials raise `CredentialsError`
   there, not when the client is created.
+- Expiring credentials are renewed about 15 minutes ahead (halfway for shorter lifetimes) without holding up
+  calls, and loaded again once when DynamoDB refuses them; don't write a refresh of your own or
+  recreate clients. `CredentialsError.retryable` is true when their source was slow or down (nothing was sent: answer 503).
 - Region: `region=`, else `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the profile's `region`,
   else EC2 instance metadata. None found → `ConfigurationError` on connect, except with
   `endpoint_url`, where `us-east-1` is used.
@@ -1687,7 +1690,8 @@ DynamoxyError
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
 | `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (`.item`; not `.retryable`, and no `TransportError`); or an update with `token=` was, and reading its item back failed (`refresh()` the instance: until then its `save()`, `put()` and batch puts raise `ConditionalCheckFailedError`) | Answer 504. Repeat the call with the same `token=`, or read the item, then decide; never repeat an increment blindly |
 | `AfterHookError` | The write was applied, then an `after_*` hook of it failed with a dynamoxy error (`.error`, `.hook`, `.function`, `.key`) | Never make the write again, also when `.error.retryable`: do the hook's work. Answer 500 |
-| `CredentialsError`, `AccessDeniedError` | Missing credentials; missing IAM permissions, or expired or invalid credentials | Fix configuration |
+| `CredentialsError` | No valid credentials, nothing was sent: none configured, or (`.retryable`) their source was slow or down | Fix configuration; answer 503 when `.retryable` |
+| `AccessDeniedError` | Missing IAM permissions, or credentials refused again after they were loaded anew | Fix configuration |
 | `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first; `.retryable` is false once that retry was refused too) | Synchronize the clock (NTP) |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |
 

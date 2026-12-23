@@ -75,6 +75,7 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | `ThrottlingError`, `TransportError`, `InternalServerError`, `ReplicatedWriteConflictError` | still failing after retries | 503, retry later |
 | `WriteOutcomeUnknownError` | a write may have been applied, and nothing says whether (not `.retryable`, and no `TransportError`) | 504, saying so: [repeat it with the same token, or read](#writes-with-unknown-outcome) |
 | `AfterHookError` | the write was applied, and then an `after_*` hook of it failed with the dynamoxy error in `.error` (not `.retryable`) | 500, and an alert: the write is done, [the hook's work](modeling.md#lifecycle-hooks) is not |
+| `CredentialsError` | no credentials: nothing was sent. `.retryable` when their source was slow or down, not when none is configured or the source refused | 503, retry later; else 500, and an alert: [fix the configuration](deployment.md#credentials-in-production) |
 | `ClockSkewError` | the host's clock is more than 5 minutes off, still after a retry (not `.retryable`) | 500, and an alert: fix the clock (NTP) |
 
 All dynamoxy errors are classes of `dynamoxy.errors` (also exported by `dynamoxy`), the module
@@ -136,12 +137,18 @@ The core retries retryable failures with exponential backoff and full jitter:
   so the attempt is retried once, at once; a second refusal raises `ClockSkewError`, which says
   to synchronize the clock (NTP), rather than `AccessDeniedError` (a managed batch then ends
   with its items unprocessed, rather than sending them again in new rounds),
+- credentials that DynamoDB refused (`ExpiredTokenException`, `UnrecognizedClientException`), unless they were given as
+  `Client(credentials=)`: they are loaded again and the attempt is retried once, at once; a second
+  refusal raises `AccessDeniedError`,
+- credentials that could not be loaded because their source was slow or down (a timeout, a refused
+  connection, a 5xx). This only happens without valid ones in hand: they are [renewed well
+  ahead](deployment.md#credentials-in-production),
 - timeouts, connection failures and answers that cannot be read (unless
   `RetryPolicy(retry_timeouts=False)`). A `200 OK` that is empty, cut short, damaged or not
   DynamoDB's (the page of a proxy or load balancer in between), or any answer that does not match
   the CRC32 DynamoDB sends with it, is such a lost answer, a `TransportError`, never a success.
 
-Conditional failures, validation errors and access errors are never retried, nor are the
+Conditional failures, validation errors and missing permissions are never retried, nor are missing credentials or the
 `LimitExceededException`s that waiting a few seconds does not fix: a table creates or deletes one
 online index at a time, which takes minutes (`ensure_tables()` waits for each index before the
 next), and quotas (tables per account, tags, throughput decreases a day) need a change. Each retry emits

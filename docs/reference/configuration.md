@@ -13,7 +13,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `region` | `None` | AWS region; default: `AWS_REGION`, `AWS_DEFAULT_REGION`, then the profile's ([Deployment](../guides/deployment.md#region)) |
 | `endpoint_url` | `None` | A DynamoDB-compatible endpoint (DynamoDB Local, MiniStack, VPC endpoint); must start with `http://` or `https://` and name a host in ASCII, without credentials (`user:password@`). Default: `AWS_ENDPOINT_URL_DYNAMODB` or `AWS_ENDPOINT_URL`, else AWS |
 | `profile` | `None` | Named AWS profile. Credentials and `AWS_REGION` of the environment win over it ([Deployment](../guides/deployment.md#credentials)) |
-| `credentials` | `None` | Static `Credentials`; default: the AWS credential chain (environment, profiles, SSO, web identity, container and instance roles) |
+| `credentials` | `None` | Static `Credentials`; default: the AWS credential chain (environment, profiles, SSO, web identity, container and instance roles), whose credentials are [renewed ahead of their expiry](../guides/deployment.md#credentials-in-production). Static ones are never renewed |
 | `timeout` | `10.0` | Time limit of one attempt of a request, connecting included |
 | `connect_timeout` | `3.1` | Time limit to establish a connection |
 | `max_connections` | `128` | Requests the client has in flight at once, and so its HTTP connections; an attempt waits for a slot before its `timeout` starts, for at most `timeout` (then a retryable `TransportError` that sent nothing) and never past `total_timeout`; a wait of 100 ms or longer, and one that ends without a slot, emits `request.queued`. `None`: no limit ([ADR 0035](../adr/0035-bounded-connections.md)) |

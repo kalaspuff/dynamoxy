@@ -346,7 +346,7 @@ class Client:
         region: AWS region (default: from the environment or profile).
         endpoint_url: A DynamoDB-compatible endpoint (DynamoDB Local, MiniStack, VPC endpoint).
         profile: Named AWS profile (credentials and ``AWS_REGION`` of the environment win over it).
-        credentials: Static credentials (default: the AWS credential chain).
+        credentials: Static credentials (default: the AWS credential chain, renewed ahead of its expiry).
         timeout: Time limit of one attempt of a request, connecting included (seconds or
             ``timedelta``; ``float("inf")``: no limit).
         connect_timeout: Time limit to establish a connection.

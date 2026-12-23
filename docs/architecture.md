@@ -97,8 +97,8 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
    event loop's thread (see the concurrency model).
 6. **Core, `client.rs`**: validate, send through the backend with a per-attempt timeout; wait for a
    `max_connections` slot; retry retryable errors (throttling, 5xx, transaction and replicated
-   write conflicts, concurrent-operation limits, timeouts, answers that cannot be read; a clock skew
-   error once, at once) with exponential backoff and full jitter (longer after throttling), while
+   write conflicts, concurrent-operation limits, timeouts, answers that cannot be read, a credential source that
+   was slow or down; a clock skew error, and refused credentials, once, at once) with exponential backoff and full jitter (longer after throttling), while
    `total_timeout` and, except after a conflict, the client's retry budget allow; emit events; record
    metrics; return the output with `OperationStats`. After an attempt that may have been applied (a timeout, a lost
    connection, a 5xx, an answer that cannot be read; not a failure to connect, which sent nothing:
@@ -109,7 +109,11 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
    settle a refusal of the next attempt, or no answer, by describing the table (`run_settled`: their
    own table exists, is gone, shows the change), and `CreateBackup` and restores are never sent
    again. `close()` refuses new calls; calls in progress finish their retries, and their lookups.
-7. **Backend**: AWS SDK call (errors classified in `aws/errors.rs`) or the in-memory backend.
+7. **Backend**: AWS SDK call (errors classified in `aws/errors.rs`) or the in-memory backend. Credentials of the
+   chain come from `aws/credentials.rs`, in place of the SDK's cache: a call starts their renewal well before they
+   expire and does not wait for it, one detached task loads them for all calls, and there is no timer
+   ([ADR 0063](adr/0063-credentials-are-renewed-ahead-by-no-call.md)). `aws/credential_source.rs` runs the SDK's chain
+   and says what its failures mean.
 8. **Python**: map failures to specific errors (`explain_failure`: `ItemAlreadyExistsError`,
    `VersionConflictError`, `UniqueConstraintError`, `ItemNotFoundError`), finalize the
    instance (assign the returned item, record it and the repository in its `ModelState`), run
