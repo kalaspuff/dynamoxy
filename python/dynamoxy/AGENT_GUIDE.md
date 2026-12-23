@@ -750,7 +750,7 @@ empties an `X | None` field and is refused by every other one, with a default or
 changes nothing, so pass `body.model_dump(exclude_unset=True)`. A nested object replaces the stored one
 (change one member with `User.address["city"].set(...)`). `{}` writes nothing and returns the item. Rules that span fields hold (`@dynamoxy.validator`, pydantic model validators,
 validators with a `ValidationInfo`), and `before_save` hooks run: for a model with any of these, `patch()` reads
-the item, assigns the values and calls `save()`, which writes the attributes that changed, only while the item is the one read
+the item, assigns the values at once and calls `save()`, which writes the attributes that changed, only while the item is the one read
 (retried otherwise). So `after_save` hooks and an overridden `save()` see it (not `after_update`, `update()`; pass its `condition=` on to whatever writes the item), nothing is written when
 nothing changes, the whole item must be valid, and `upsert=` and `token=` raise `TypeError` (`create()` the item; `tx.save()`
 it in a transaction with a token). Other models take one `update()` and no read. `update()`
