@@ -481,6 +481,24 @@ async def test_the_model_without_an_entity_takes_the_items_no_other_model_claims
     assert [change.key["sk"] for change in streams.changes(keys_only, Reply)] == ["0193ab"]
 
 
+def test_items_of_nested_sort_key_prefixes_are_the_longest_ones_also_when_its_model_is_not_given() -> None:
+    class Folder(Model, table="folders", entity=dynamoxy.SortKeyPrefix("folder#")):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+
+    class Page(Model, table="folders", entity=dynamoxy.SortKeyPrefix("folder#page#")):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+
+    items = [{"pk": "p", "sk": "folder#1"}, {"pk": "p", "sk": "folder#page#1"}]
+    images = {"Records": [record("INSERT", item, new=item, table="folders") for item in items]}
+    keys = {"Records": [record("REMOVE", item, view="KEYS_ONLY", table="folders") for item in items]}
+    for event in (images, keys):
+        assert [change.model for change in streams.changes(event, Folder, Page)] == [Folder, Page]
+        assert [change.model for change in streams.changes(event, Folder)] == [Folder], "the page's model has it"
+        assert [change.model for change in streams.changes(event, Page)] == [Page]
+
+
 async def test_records_of_a_table_that_no_model_is_stored_in_are_reported() -> None:
     # A handler with a wrong table_prefix would otherwise answer that it handled every record.
     async with testing.memory_client(table_prefix="qa-") as client:
