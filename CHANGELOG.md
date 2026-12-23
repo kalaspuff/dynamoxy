@@ -593,6 +593,18 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An `after_save` hook that raised a plain `ConditionalCheckFailedError` (of a write of its own) on
   a model with unique attributes was taken for a conflict of the write it followed, which was made
   again with its hooks, several times. The hook's error is raised after the one write.
+- A dynamoxy error raised in an `after_save`, `after_update` or `after_delete` hook, or in an `after_load`
+  hook on the item a write returned, looked like the write's own: code that tried again after the
+  `TransportError` of a hook's own call applied the write twice. The caller gets an `AfterHookError`, which is not
+  `.retryable`, says that the write was applied and which hook failed, and holds the hook's error in
+  `.error`. Code that caught a hook's error by its class around a write catches `AfterHookError` now;
+  exceptions that are not dynamoxy's pass through as before
+  ([ADR 0054](docs/adr/0054-an-after-hooks-error-is-not-the-writes.md)).
+- A write whose answer was lost and whose next attempt was refused (a token that expired in between,
+  permissions, a missing table, a limit) was reported as refused although it may have been applied. It settles
+  by its write id as after a timeout, or raises `WriteOutcomeUnknownError` with the refusal in its message
+  ([ADR 0055](docs/adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)).
+- `patch(key, {})` writes nothing, and no longer raises `WriteOutcomeUnknownError` after a lost answer.
 - A model of a `SortKeyPrefix` that another model's longer one starts with (`"order#"` next to
   `"order#line#"`) read that model's items as its own, in queries, scans, counts, reads by key,
   `from_item()`, collections and `streams.changes()` without the other model, and could overwrite

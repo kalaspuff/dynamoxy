@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from dynamoxy._utils import maybe_await
+from dynamoxy.errors import AfterHookError, DynamoxyError
 
 if TYPE_CHECKING:
     from dynamoxy.client import Client
@@ -99,6 +100,29 @@ class HookContext:
 
 
 type ClientHook = Callable[[Any, HookContext], Any]
+
+
+def _after_hook_error(
+    point: HookPoint, hook: Callable[..., Any], instance: Any, operation: str, error: DynamoxyError
+) -> AfterHookError:
+    """The error of a write that was applied, whose ``hook`` then failed with ``error`` (ADR 0054)."""
+    from dynamoxy.schema import schema_of
+
+    model = type(instance)
+    try:
+        key = schema_of(model).key_of(instance)
+    except Exception:  # noqa: BLE001 - the hook may have changed the instance: the key is only a help
+        key = None
+    function = getattr(hook, "__qualname__", None) or type(hook).__name__
+    return AfterHookError(
+        f"the {operation} of {model.__name__} was applied, and then its {point} hook {function} failed "
+        f"({type(error).__name__}: {error}): do not make the write again",
+        hook=point,
+        function=function,
+        model=model,
+        key=key,
+        error=error,
+    )
 
 
 class HookRegistry:
@@ -170,30 +194,50 @@ class HookRegistry:
         return list(self._matching(point, model))
 
     async def run(self, point: HookPoint, instance: Any, context: HookContext) -> None:
-        """Runs the model's own hooks, then the client's hooks."""
-        from dynamoxy.schema import schema_of
-
-        model = type(instance)
-        for method in schema_of(model).hooks.get(point, ()):
-            await maybe_await(method(instance))
-        for hook in self._matching(point, model):
-            await maybe_await(hook(instance, context))
-
-    def run_sync(self, point: HookPoint, instance: Any, context: HookContext) -> None:
-        """Runs ``after_load`` hooks, which must be synchronous.
+        """Runs the model's own hooks, then the client's hooks.
 
         Raises:
-            TypeError: A hook returned an awaitable.
+            AfterHookError: A hook that runs after a write failed with a dynamoxy error, which would
+                read as the write's own.
         """
         from dynamoxy.schema import schema_of
 
         model = type(instance)
-        hooks: list[Callable[[], Any]] = [
-            lambda method=method: method(instance) for method in schema_of(model).hooks.get(point, ())
+        hooks: list[tuple[Callable[..., Any], tuple[Any, ...]]] = [
+            (method, (instance,)) for method in schema_of(model).hooks.get(point, ())
         ]
-        hooks += [lambda hook=hook: hook(instance, context) for hook in self._matching(point, model)]
-        for call in hooks:
-            result = call()
+        hooks += [(hook, (instance, context)) for hook in self._matching(point, model)]
+        for hook, arguments in hooks:
+            try:
+                await maybe_await(hook(*arguments))
+            except DynamoxyError as error:
+                if point.startswith("before_"):
+                    raise
+                raise _after_hook_error(point, hook, instance, context.operation, error) from error
+
+    def run_sync(self, point: HookPoint, instance: Any, context: HookContext, *, written: str | None = None) -> None:
+        """Runs ``after_load`` hooks, which must be synchronous.
+
+        ``written``: the operation that wrote the item loaded, if one did.
+
+        Raises:
+            TypeError: A hook returned an awaitable.
+            AfterHookError: A hook failed with a dynamoxy error on an item just ``written``.
+        """
+        from dynamoxy.schema import schema_of
+
+        model = type(instance)
+        hooks: list[tuple[Callable[..., Any], tuple[Any, ...]]] = [
+            (method, (instance,)) for method in schema_of(model).hooks.get(point, ())
+        ]
+        hooks += [(hook, (instance, context)) for hook in self._matching(point, model)]
+        for hook, arguments in hooks:
+            try:
+                result = hook(*arguments)
+            except DynamoxyError as error:
+                if written is None:
+                    raise
+                raise _after_hook_error(point, hook, instance, written, error) from error
             if isinstance(result, Awaitable):
                 close = getattr(result, "close", None)
                 if close is not None:

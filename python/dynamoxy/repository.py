@@ -601,10 +601,10 @@ class Repository[M]:
         # Items come straight from responses: the instance's stored copy is the item itself.
         return schema._decode(item, item, self)
 
-    def _run_after_load(self, instance: M) -> None:
+    def _run_after_load(self, instance: M, *, written: str | None = None) -> None:
         hooks = self.client.hooks
         if hooks.has("after_load", self.model_class):
-            hooks.run_sync("after_load", instance, self._context("load"))
+            hooks.run_sync("after_load", instance, self._context("load"), written=written)
             if self.schema._remade:
                 self.schema.remember_made(instance)
 
@@ -651,9 +651,9 @@ class Repository[M]:
         return ItemNotFoundError(message, model=self.model_class, key=key)
 
     def _load_written(self, item: dict[str, Any], operation: str) -> M:
-        """:meth:`_load` of the item a write returned: a decode error says that the write was made."""
+        """:meth:`_load` of the item a write returned: its errors say that the write was made."""
         try:
-            return self._load(item)
+            instance = self._decode_own(item)
         except ItemDecodeError as error:
             problems = "; ".join(str(problem) for problem in error.errors) or str(error)
             written = ItemDecodeError(
@@ -664,6 +664,8 @@ class Repository[M]:
             )
             written.errors = error.errors
             raise written from None
+        self._run_after_load(instance, written=operation)
+        return instance
 
     def _load_page(self, items: list[dict[str, Any]]) -> list[M]:
         if self.client.hooks.has("after_load", self.model_class):

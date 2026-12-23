@@ -113,7 +113,8 @@ transaction's client), so instances stay bound to the repository that read them:
 `await account.save()` after the commit still goes through your `AccountRepository`.
 
 Update hooks (`before_update`/`after_update`) run for updates of instances, like save and delete
-hooks for theirs.
+hooks for theirs. `after_*` hooks run once the transaction is committed: a dynamoxy error of one
+raises `AfterHookError`, not `.retryable`, and the transaction was applied.
 
 ## When a transaction is canceled
 

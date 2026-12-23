@@ -367,6 +367,38 @@ hooks (`@client.hook("after_update", Customer)`, or without a model for every mo
 `(instance, HookContext)` (`operation`, `model`, `client`), run after the model's own and suit
 cross-cutting concerns such as auditing.
 
+An `after_*` hook runs when the write is done, so nothing it raises undoes the write. A dynamoxy
+error it raises, say of a call of its own that cannot connect, reaches the caller as `AfterHookError`
+([ADR 0054](../adr/0054-an-after-hooks-error-is-not-the-writes.md)): the message says that the write was
+applied and which hook failed, `.error` is the hook's error, and it is never `.retryable`, because
+making the write again would apply it twice. Your own exceptions pass through as they are. The hooks
+after the one that failed do not run:
+
+<!-- example: setup
+client = dynamoxy.testing.memory_client(tables=(Customer,))
+customer = await Customer.create(client, customer_id="c1", email="ada@example.com")
+retried: list[dict[str, object] | None] = []
+
+
+@client.hook("after_update", Customer)
+def count(customer: Customer, context: dynamoxy.HookContext) -> None:
+    raise dynamoxy.TransportError("unreachable")
+-->
+
+```python
+try:
+    await customer.increment(Customer.visits)
+except dynamoxy.AfterHookError as error:  # the visit was counted: don't count it again
+    retried.append(error.key)  # do what the hook should have done, later
+```
+
+<!-- example: setup
+assert (customer.visits, retried) == (1, [{"customer_id": "c1"}])
+-->
+
+What must happen with the write belongs in [its transaction](transactions.md) or in a consumer of the
+table's [stream](streams.md), not in an after hook.
+
 ## Names to avoid
 
 Field names cannot shadow the model API: `key`, `primary_key`, `is_loaded`, `to_item`,

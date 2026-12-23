@@ -150,4 +150,4 @@ assert await list_articles("a1", ["title"]) == []
   (400 or 422), whichever operation the value reached: a single write, a transaction, a batch or
   a PartiQL statement; `ItemNotFoundError` 404; `ConditionalCheckFailedError` 409; `ItemDecodeError`, a
   stored item that does not fit its model, 500; `WriteOutcomeUnknownError` 504 (the write may have been
-  applied), and others 503 when `.retryable`. Do not return `str(error)` of other errors to clients.
+  applied), `AfterHookError` 500 (it was applied, its hook failed), and others 503 when `.retryable`. Do not return `str(error)` of other errors to clients.

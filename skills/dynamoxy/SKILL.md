@@ -56,7 +56,8 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    `ValidationError` (`.errors`), `TransactionCanceledError` (`.cancellation_reasons`). Retries
    are built in (bound a call with `RetryPolicy(total_timeout=...)`, not `asyncio.timeout()`);
    `WriteOutcomeUnknownError` (no `TransportError`, not `.retryable`) means a write may have been
-   applied: answer 504, and repeat it with the same `token=` or read the item first. Other errors
+   applied: answer 504, and repeat it with the same `token=` or read the item first. `AfterHookError`: the write was applied and an
+   `after_*` hook of it failed, so never make it again (500). Other errors
    are a 503 when `.retryable`. A request that may be retried (web handlers, queue consumers) creates a record
    keyed by its idempotency key in the transaction of its writes, and answers a repeat from it (12);
    `token=` does that for 10 minutes only. Bound its calls with `dynamoxy.deadline()`.

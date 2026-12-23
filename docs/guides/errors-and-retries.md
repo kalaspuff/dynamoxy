@@ -74,6 +74,7 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | `TransactionCanceledError` | see `.cancellation_reasons` / `.errors` | depends |
 | `ThrottlingError`, `TransportError`, `InternalServerError`, `ReplicatedWriteConflictError` | still failing after retries | 503, retry later |
 | `WriteOutcomeUnknownError` | a write may have been applied, and nothing says whether (not `.retryable`, and no `TransportError`) | 504, saying so: [repeat it with the same token, or read](#writes-with-unknown-outcome) |
+| `AfterHookError` | the write was applied, and then an `after_*` hook of it failed with the dynamoxy error in `.error` (not `.retryable`) | 500, and an alert: the write is done, [the hook's work](modeling.md#lifecycle-hooks) is not |
 | `ClockSkewError` | the host's clock is more than 5 minutes off, still after a retry (not `.retryable`) | 500, and an alert: fix the clock (NTP) |
 
 All dynamoxy errors are classes of `dynamoxy.errors` (also exported by `dynamoxy`), the module
@@ -507,6 +508,11 @@ may have caused itself, and never applies a write twice:
   `ThrottlingError` or `InternalServerError`: those say that nothing was applied, and invite a retry
   that could apply the write twice. This holds for one attempt as well (`RetryPolicy.none()`), and
   for transactions, whose later attempts would only return the earlier one's result.
+- When a later attempt is refused for a reason that says nothing about the earlier one (a token that
+  expired in between, permissions, a table that is gone, a limit), the call raises
+  `WriteOutcomeUnknownError` with the refusal in its message, not `AccessDeniedError` or
+  `ResourceNotFoundError` ([ADR 0055](../adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)).
+  An invalid request, a used token and a canceled transaction do tell, and raise their own errors.
 
 Table operations follow the same rule, settled by looking at the table:
 

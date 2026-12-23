@@ -278,7 +278,7 @@ that is an `ItemDecodeError`: your data's problem, not the client's. A loaded in
 its values refuse the patch, the item is read, and a change of a versioned item is a `VersionConflictError`.
 Validators and hooks run on a deep copy of the instance, which shares only its client and a lock kept in an attribute of its own.
 An instance that holds anything else that cannot be copied (an open file, an index with a lock inside) raises `TypeError`.
-An error raised after the write, such as an `after_update` hook's, is raised as it is: the patch is stored.
+A dynamoxy error of an `after_update` hook is an `AfterHookError`: the patch is stored ([hooks](modeling.md#lifecycle-hooks)).
 
 A name left out and an explicit `None` (JSON's `null`) are different things:
 

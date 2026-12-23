@@ -239,12 +239,20 @@ unknown, conflict = dynamoxy.WriteOutcomeUnknownError("?"), dynamoxy.VersionConf
 assert (await answer(request, unknown)).status_code == 504
 assert (await answer(request, conflict)).status_code == 409
 assert (await answer(request, dynamoxy.TransportError("?"))).status_code == 503
+hook_failed = dynamoxy.AfterHookError("?", error=dynamoxy.TransportError("?"))
+try:
+    await answer(request, hook_failed)
+except dynamoxy.AfterHookError as error:
+    assert error is hook_failed
+else:
+    raise AssertionError
 -->
 
 A 504 leaves the outcome open: the caller repeats the request with the same idempotency key
 ([Retrying a request](errors-and-retries.md#retrying-a-request)), or reads what is there. What is
 left, `ItemDecodeError` among it, becomes a 500 that your monitoring sees: a stored item that does
-not fit its model is nothing a caller can fix.
+not fit its model is nothing a caller can fix. So does an `AfterHookError`, whatever the hook met: the
+write was applied, and a 503 would have it made again.
 
 ## Message consumers
 
