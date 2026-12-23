@@ -264,3 +264,28 @@ async def test_nested_datetimes_that_overflow_raise_validation_error(client: dyn
     ):
         await _refused(call, "outside the years 1 to 9999 in UTC")
     assert await shifts.scan().all() == [stored]
+
+
+class Ratio(RootModel[float]):
+    pass
+
+
+class Gauge(Model, table="gauges-root"):
+    gauge_id: Attr[str] = partition_key()
+    ratio: Attr[Ratio] = field(default=Ratio(0.0))
+
+
+async def test_values_refused_when_encoded_name_their_field(client: dynamoxy.Client) -> None:
+    await client.create_tables(Gauge)
+    gauges = client.model(Gauge)
+    gauge = await gauges.create(Gauge(gauge_id="g1"))
+    infinite = Ratio.model_construct(math.inf)
+    ratio: Any = Gauge.ratio  # type checkers take no RootModel for a number
+    for call in (
+        lambda: gauge.increment(ratio, math.inf),
+        lambda: gauges.update(gauge, Gauge.ratio.set(infinite)),
+        lambda: gauges.scan().filter(Gauge.ratio == infinite).all(),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=r"^Gauge\.ratio: DynamoDB cannot store inf") as caught:
+            await call()
+        assert [error.path for error in caught.value.errors] == ["ratio"]
