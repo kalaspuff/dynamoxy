@@ -442,6 +442,30 @@ async def test_a_transform_that_writes_the_instance_itself_is_no_conflict(notes:
     assert (await stored(notes))["n0"] == {"note_id": "n0", "level": 1, "text": "after", "labels": [], "extra": {}}
 
 
+class Tally(Model, table="rewrite-notes", write_ids=False):
+    """A version, and no write id."""
+
+    note_id: Attr[str] = partition_key()
+    level: Attr[int] = field(default=0)
+    version: Attr[str] = version()
+
+
+async def test_a_transform_that_writes_an_instance_without_write_ids_is_no_conflict(notes: Repository[Note]) -> None:
+    tallies = notes.client.model(Tally)
+    await store(tallies, 1)
+    calls = 0
+
+    async def transform(tally: Tally) -> Tally:
+        nonlocal calls
+        calls += 1
+        await tally.increment(Tally.level)
+        return tally
+
+    assert counts(await tallies.rewrite(transform)) == (1, 1, 0, 0)
+    assert calls == 1
+    assert (await stored(tallies))["n0"]["level"] == 1
+
+
 class NewerNote(Model, table="rewrite-notes"):
     """:class:`Note` in the version of the application deployed next."""
 

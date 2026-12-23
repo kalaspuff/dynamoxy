@@ -189,7 +189,7 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   and migrations: it saves what `transform` returns for each stored item, in parallel segments, and
   continues from its last cursor after a crash without missing an item. No change of another writer
   is lost and no item it deletes comes back, with or without a version, dynamoxy's or not: the item
-  is compared with what was read (the guide names the one change this cannot see); `on_decode_error` may return an item converted, which replaces the
+  is compared with what was read (the guide names the changes this cannot see); `on_decode_error` may return an item converted, which replaces the
   one that does not decode. It returns a `RewriteResult` and emits `rewrite.progress`,
   `rewrite.finished` and `item.rewrite_failed`
   ([ADR 0049](docs/adr/0049-rewriting-stored-items.md),

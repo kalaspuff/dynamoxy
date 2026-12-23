@@ -458,7 +458,9 @@ class Rewrite[M]:
                     return
                 self._check_returned(changed, key, "the transform")
                 current = repository._stored(changed)
-                if current and current.get(WRITE_ID_ATTRIBUTE) != before.get(WRITE_ID_ATTRIBUTE):
+                version = schema.version_field
+                tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
+                if current and any(current.get(name) != before.get(name) for name in tells):
                     before = current  # the transform wrote or refreshed the instance itself
                 condition = unchanged(schema, before)
             failure = await self._save(changed, condition)

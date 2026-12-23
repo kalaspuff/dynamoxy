@@ -364,8 +364,9 @@ stays deleted. What tells is the write id, which every write of a dynamoxy model
 if there is one, the attributes of the fields (missing ones too) and the other attributes the item
 had, 100 attributes at most.
 
-One change is not seen, and is lost: an attribute that **no field declares, added between the read and
-the write by a writer that leaves the write id**. If an application that is not dynamoxy's keeps
+A change between the read and the write by a writer that **leaves the write id** (and the version) is
+not seen, and is lost, in two places: an attribute that **no field declares** and the item did not have,
+and any attribute past the 100 compared. If an application that is not dynamoxy's keeps
 writing the table, declare every attribute it writes; if you cannot know them all, make the change in
 the function with an update by key, on condition that what it was computed from is unchanged, and
 return `None`: an update leaves the attributes it does not name alone.

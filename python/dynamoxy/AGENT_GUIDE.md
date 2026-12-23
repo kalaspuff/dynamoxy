@@ -1384,10 +1384,11 @@ print(result.read, result.written, result.skipped, result.failed)
   never misses an item, but gives some again: write functions that can run twice on an item.
 - Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
   attributes are compared, up to 100): a changed item is read and given again, a deleted one stays
-  deleted. Not seen, and lost: an attribute no field declares, added meanwhile by a write that leaves
-  the write id (an older application, another tool, `client.table()`, a batch write of dynamoxy before
-  0.9, a model with `write_ids=False`). Declare what such writers store, or change the item in the
-  function with a conditional `update()` by key and return `None`.
+  deleted. Not seen, and lost: an attribute no field declares, added meanwhile (or any past the 100
+  compared, changed) by a write that leaves the write id (an older application, another tool,
+  `client.table()`, a batch write of dynamoxy before 0.9, a model with `write_ids=False`). Declare
+  what such writers store, or change the item in the function with a conditional `update()` by key
+  and return `None`.
 - A model without `entity=` in a shared table also gets the items of entity types whose models the
   process did not import: `on_decode_error` must check the item (`_type`, its key) before it
   converts it, or it stores them as its own model. It cannot change values the key is made from.
