@@ -442,8 +442,13 @@ class Transaction:
         applied: list[_WritePlan] = []
         for position, plan in enumerate(plans):
             owner_state = plan.repository.schema.state(plan.owner) if plan.owner is not None else None
+            kept: list[_WritePlan] = []
             if owner_state is not None:
-                owner_state.pending = None  # its write is applied: what was pending is settled or not stored
+                pending = owner_state.pending or ()
+                if plan.write_id is not None and any(write.write_id == plan.write_id for write in pending):
+                    # A repeat with a token: a write cut after its first attempt may be stored on top of it.
+                    kept = [write for write in pending if write.write_id != plan.write_id]
+                owner_state.pending = None  # its write is applied: what else was pending is settled or not stored
             try:
                 if settled is not None and position in settled:
                     plan.gone = plan.gone or (self._alone and settled[position] is None and plan.unread is None)
@@ -454,8 +459,14 @@ class Transaction:
                 cancelled = error
             except Exception as error:  # noqa: BLE001 - raised once every instance is final
                 errors.append(error)
+                if plan.owner is not None and plan.mode == "update":
+                    plan.repository._fall_behind(plan.owner)  # the update was made, and it is not what it left
             else:
                 applied.append(plan)
+                if kept:
+                    plan.repository._stand_on(plan.owner, kept)
+            if kept and owner_state is not None:
+                owner_state.pending = kept
         if cancelled is not None:
             # The hooks do not run, and the caller cannot tell that the transaction was applied: the
             # next writes of its instances do (ADR 0046).

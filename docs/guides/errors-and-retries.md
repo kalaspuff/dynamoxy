@@ -380,6 +380,9 @@ cancelled call leaves depends on when it was cut:
 Only a call that was cut leaves a write pending: cancelled, past its deadline, or ended with
 `WriteOutcomeUnknownError`. An error that an `after_*` hook raises says that the write was made:
 nothing is pending then, and the same `update()` made again is another update, in a transaction too.
+So does an update whose item does not load: an `after_load` hook that raises, or an
+`ItemDecodeError`. Its instance does not hold what the update left, and
+[has to be refreshed](#an-instance-behind-its-item) before it is saved.
 
 A batch writer keeps the writes of a flush that was cancelled queued, and the next flush sends
 them again (batch writes are unconditional, so that is safe). Batch writes settle nothing: a
@@ -443,12 +446,8 @@ model without a version, reads the item back, and
 a delete returns `None` (a transaction returns no item). When that read fails, the update raises
 `WriteOutcomeUnknownError`, whose message says that it was applied: the same call returns the item
 (not of a model with `write_ids=False` and a timestamp or version: read it). An instance then holds
-its old values, which must not replace the new ones: until you `refresh()` it, or an `update()` of it
-answers with the item, every write of the whole item (`save()`, `put()`, a batch put, a put or save in
-a transaction) raises `ConditionalCheckFailedError`, or `VersionConflictError` for a model with a
-`version()`, without sending anything. Handle it as any conflict: `refresh()`, make the change again
-and save. When the item was deleted before
-it was read back, the update raises `ItemNotFoundError`. Within 10 minutes
+its old values, and [has to be refreshed](#an-instance-behind-its-item) before it is saved. When the
+item was deleted before it was read back, the update raises `ItemNotFoundError`. Within 10 minutes
 DynamoDB applies a
 token once, whatever other writers do meanwhile; a retry while the first attempt is still running
 waits for it. When the retry is not the same request (an `updated_at()` timestamp, a version
@@ -490,6 +489,26 @@ assert (await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True
 
 `create()` needs no token: its condition refuses a second item (`ItemAlreadyExistsError`), and
 a `save()` or `put()` writes the same values again.
+
+### An instance behind its item
+
+A transaction returns no item, so an update that runs as one reads the item back: an update with a
+token, one of a unique field, one in `client.transaction()` of a model without a version. When the
+update was applied and that read fails (throttled, no permission), or the item does not load, the
+instance does not hold what is stored, and saving it would take the update back, or another
+writer's change. Until it is read again, every write of the whole item (`save()`, `put()`, a batch
+put, a put or save in a transaction) raises `ConditionalCheckFailedError`, or `VersionConflictError`
+for a model with a `version()`, without sending anything. Handle it as any conflict: `refresh()`,
+make the change again and save.
+
+- The refusal can follow a call that returned normally: an update of a unique field, and a
+  transaction's commit, succeed when only their read back failed.
+- A consistent `refresh()` (the default) ends it, and so does an `update()` that answers with the
+  item, or a `delete()`. `refresh(consistent=False)` does not: such a read may predate the update.
+- `update()` and `delete()` are sent. With a `version()` they raise `VersionConflictError` when the
+  instance still holds the version from before the update that it is behind.
+- A role without `dynamodb:GetItem` can neither read back nor refresh: these updates leave each
+  instance so. Allow `GetItem`, or change the items with `update()` only.
 
 ## Writes with unknown outcome
 

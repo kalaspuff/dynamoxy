@@ -1576,7 +1576,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   instance's next write settles it, whatever its kind: the same `create()`, `save()` or `update()` (its
   condition too) returns without applying it twice, another write is made on the item it left. A write by key, or of an
   instance read again (a retried request), has nothing pending: see section 12, Web applications.
-  An error of an `after_*` hook is no cut: the write was made, and the same `update()` again is another one.
+  An error of an `after_*` or `after_load` hook is no cut: the write was made, and the same `update()` again is another one.
   An instance keeps its last four cut writes: after more in a row, `refresh()` it, or a model
   without a version may count an `update()` twice, or take it back with a `save()`, without an error.
   Bound request handlers with `with dynamoxy.deadline(seconds):` instead, which settles a write it cuts.
@@ -1635,7 +1635,7 @@ DynamoxyError
 | `ItemAlreadyExistsError` | `create()` of an existing key | Conflict; choose another key |
 | `VersionConflictError` | `save()`/`update()`/`delete()` of a stale instance | Reload, re-apply, retry |
 | `UniqueConstraintError` | A unique value is taken (`.field`, `.value`) | Conflict; ask for another value |
-| `ConditionalCheckFailedError` | Your `condition=` failed (`.item` is the stored item), or an earlier write of the instance could not be read back (the message says `refresh()`) | Business rule violated |
+| `ConditionalCheckFailedError` | Your `condition=` failed (`.item` is the stored item), or an earlier write of the instance was applied and could not be read back or loaded (the message says `refresh()`; it can follow an `update()` of a unique field or a commit that returned normally, and takes a consistent read, so `GetItem` permission) | Business rule violated |
 | `TransactionCanceledError` | A transaction was canceled; see `.cancellation_reasons`, `.errors` | Inspect reasons. When those that `.failed` have the code `ConditionalCheckFailed` (of a condition on what you read) or `TransactionConflict`, another writer was first: read again and decide again. `.retryable` is true only without failed conditions |
 | `TransactionConflictError` | A single write met a transaction on its item (retried first). A transaction that meets another one raises `TransactionCanceledError` with the reason `TransactionConflict` | Retry later (503). Bursts on one item: `RetryPolicy(max_attempts=8, total_timeout=...)`; more writes than one item takes: a conditional `update()` instead of a transaction, or split the item |
 | `ThrottlingError` | Throughput exceeded after every retry; `.reasons` (`ThrottlingReason`: `.reason` such as `TableWriteKeyRangeThroughputExceeded`, `.resource` the table or index ARN) says which limit | Back off; a `KeyRange` reason is a hot partition key (spread the keys), others need more capacity |

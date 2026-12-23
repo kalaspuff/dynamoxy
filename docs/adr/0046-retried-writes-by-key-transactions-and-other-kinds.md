@@ -83,10 +83,13 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
 * A transaction whose commit is cut once its request may have been sent (cancelled, or
   `WriteOutcomeUnknownError` that its write ids did not settle) keeps each instance's write
   pending on the instance, as a write alone does; so does one cancelled after it was applied, while
-  it reads its items back or runs its `after_*` hooks. An error of such a hook does not: it tells the
+  it reads its items back or runs its `after_*` hooks. An error of such a hook, or of loading the item
+  (an `after_load` hook, a value that does not decode), does not: it tells the
   caller that the write was made, so nothing stays pending, and the same call again is another
   write (alone and in a transaction, with a version or without). The instance's next write settles it by the
-  rules of ADR 0044. A commit that succeeds clears its instances' pending writes.
+  rules of ADR 0044. A commit that succeeds clears its instances' pending writes,
+  but for a repeat with a token of a write that was pending itself: those cut after its first attempt
+  may be stored on top of it, and stay pending.
 * Writes of an instance settle each other's, whatever their kind (the latest pending write that
   left the item as it is now):
   * a `create()`, `put()` or `save()` that finds a pending `update()` applied makes the instance
@@ -122,7 +125,9 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
 * An instance never carries a version, or passes for up to date, with values that it neither read nor
   computed from what is stored. When dynamoxy knows that a write of the instance was applied and
   cannot read its item back, the instance is behind it (`ModelState.behind`), and so is one that
-  an update answers with, evaluated on the item its plan read. Until it is read again, deleted, or a
+  an update answers with, evaluated on the item its plan read, and one whose update left an item that
+  does not load (an `after_load` hook that raises, a value that does not decode). An update of such an
+  instance is never evaluated on its values, also when its version is the item's. Until it is read again, deleted, or a
   write of it answers with the item, it refuses every write of the whole item: `save()`, `put()`,
   batch puts, and the puts and saves of a transaction. The error is a `ConditionalCheckFailedError`,
   with a version a `VersionConflictError`: what a conflict raises, so that a handler that refreshes
