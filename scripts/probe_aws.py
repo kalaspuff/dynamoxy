@@ -178,7 +178,8 @@ class Session:
             seconds=seconds,
             budget=SHARES[share][1],
             journal=str(self.report.journals / f"{name}.jsonl"),
-            seed=f"{self.args.seed}",
+            # Idempotency tokens come from it, which DynamoDB remembers for ten minutes: another run needs others.
+            seed=self.args.seed if self.store is not None else f"{self.args.seed}-{self.prefix}",
             region=self.args.region,
             endpoint=self.args.endpoint,
             secret=self.secret,

@@ -25,6 +25,7 @@ import random
 import re
 import signal
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -72,6 +73,7 @@ class Owned(Logged, table="owned"):
     """A unique handle and no version: only write ids and the conditions on what was read keep its writes apart."""
 
     handle: Attr[str] = field(unique=True)
+    mark: Attr[str | None] = field(default=None)
 
 
 class Named(Logged, table="named"):
@@ -290,6 +292,7 @@ class Writer:
         self.random = random.Random(f"{crew.job.seed}/{crew.job.name}/{number}")
         self.name = f"{crew.job.name}{number}"
         self.serial = 0
+        self.cuts = 0.1  # the share of calls that it gives up on
         self.orders: dict[str, set[str]] = collections.defaultdict(set)  # by customer: what was acknowledged
         self.large: dict[int, str] = {}  # the last write of each of its large items
         self.known: set[str] = set()
@@ -308,10 +311,10 @@ class Writer:
         chance = self.random.random()
         limit = self.crew.cut * self.random.random() ** 2
         try:
-            if chance < 0.05:
+            if chance < self.cuts / 2:
                 async with asyncio.timeout(limit):
                     result = await make()
-            elif chance < 0.1:
+            elif chance < self.cuts:
                 with dynamoxy.deadline(limit):
                     result = await make()
             else:
@@ -350,8 +353,12 @@ class Writer:
         base: Callable[[], str | None] = lambda: None,
         version: Callable[[Any], str | None] = lambda _: None,
         repeat: float = 0.0,
+        landing: float = 0.0,
     ) -> Told:
-        """A write, in the journal; made again after an unknown outcome or a passing failure (``repeat``: how often)."""
+        """A write, in the journal; made again after an unknown outcome or a passing failure (``repeat``: how often).
+
+        ``landing``: how long it waits at least before that, for a request that is still on its way.
+        """
         for attempt in range(5):
             self.ledger.start(op, kind, items, base())
             told = await self.call(kind, make, *expected)
@@ -359,7 +366,7 @@ class Writer:
             self.ledger.end(op, told.outcome, type(told.error).__name__ if told.error else None, known)
             if not told.again or attempt == 4 or self.random.random() >= repeat:
                 break
-            await asyncio.sleep(self.random.random() * 0.05)
+            await asyncio.sleep(max(landing, self.random.random() * 0.05))
         return told
 
     async def read(self, what: str, make: Callable[[], Awaitable[Any]]) -> Any:
@@ -380,7 +387,7 @@ class Writer:
             steps = [(self.slow, 1)]
         else:
             steps = [(self.versioned, 7), (self.by_key, 5), (self.transfer, 5), (self.order, 6), (self.named, 5)]
-            steps += [(self.owned, 5), (self.renamed, 3), (self.listing, 2), (self.many_named, 1)]
+            steps += [(self.owned, 5), (self.renamed, 5), (self.listing, 2), (self.many_named, 1)]
         kinds, weights = zip(*steps, strict=True)
         while time.monotonic() < until and not self.crew.stopped:
             await self.crew.turn()
@@ -467,6 +474,7 @@ class Writer:
             base=lambda: getattr(item, "version", None),
             version=lambda _: getattr(item, "version", None),
             repeat=repeat,
+            landing=self.crew.landing if model is Owned else 0.0,  # without a version, a late one is not refused
         )
 
     async def owned(self) -> None:
@@ -475,6 +483,13 @@ class Writer:
         A write whose outcome is unknown is looked for by another read: once it was seen, no later write of the
         instance, which did not read it, may take it back.
         """
+        self.cuts = 0.3
+        try:
+            await self.held()
+        finally:
+            self.cuts = 0.1
+
+    async def held(self) -> None:
         items = self.client.model(Owned)
         op = self.op()
         item = Owned(pk=op, n=1, log=[op], note=op, handle=f"own-{op}")
@@ -482,24 +497,37 @@ class Writer:
         first = {"note": op, "handle": item.handle}
         told = await self.write(op, "create", {key: first}, lambda: items.create(item), repeat=0.9)
         for _ in range(self.random.randrange(3, 7)):
-            if told.outcome == "unknown":
-                await self.look(item.pk)
-            elif told.outcome == "refused":
-                refreshed = await self.read("refresh()", lambda: items.refresh(item))
-                if refreshed is None:
+            if told.outcome == "refused":
+                if await self.read("refresh()", lambda: items.refresh(item)) is None:
                     return
+            elif told.outcome == "unknown" and not await self.settled(items, item):
+                return
             if self.random.random() < 0.7:
                 told = await self.instance(items, item, key)
             else:
                 told = await self.rename(items, item, key)
 
-    async def look(self, pk: str) -> None:
-        """Reads the item beside its instance, and says which writes it holds."""
-        found = await self.read("get()", lambda: self.client.model(Owned).get(Owned.pk.eq(pk), consistent=True))
-        if found is not None:
-            self.whole(found)
-            for op in found.log:
-                self.ledger.seen(op)
+    async def settled(self, items: Any, item: Any) -> bool:
+        """Whether the instance goes on after a write whose outcome is unknown.
+
+        When that was an update() that was applied, the instance does not have it in its log, and its next
+        write is a save() of another field: it must leave the update as it is, and take it over.
+        """
+        await asyncio.sleep(self.crew.landing)
+        found = await self.read("get()", lambda: items.get(Owned.pk.eq(item.pk), consistent=True))
+        if found is None:
+            return False
+        self.whole(found)
+        for op in found.log:
+            self.ledger.seen(op)
+        if set(found.log) <= set(item.log):
+            return True
+        item.mark = f"{found.note}-seen"
+        told = await self.call("save() of another field", lambda: items.save(item))
+        if told.outcome == "done" and item.log != found.log:
+            self.problem(f"a save() after an update that was applied left {item.log[-3:]}, not {found.log[-3:]}")
+        self.crew.counts.errors[f"an update settled by a save(): {told.outcome}"] += 1
+        return told.outcome == "done"
 
     async def rename(self, items: Any, item: Any, key: str) -> Told:
         """Another handle for an instance, by ``update()``."""
@@ -507,12 +535,17 @@ class Writer:
         values = {"note": op, "handle": f"own-{op}"}
         actions = (Owned.n.add(1), Owned.log.append([op]), Owned.note.set(op), Owned.handle.set(values["handle"]))
         return await self.write(
-            op, "update() of a handle", {key: values}, lambda: items.update(item, *actions), repeat=0.7
+            op,
+            "update() of a handle",
+            {key: values},
+            lambda: items.update(item, *actions),
+            repeat=0.7,
+            landing=self.crew.landing,
         )
 
     async def renamed(self) -> None:
         """Another handle for an item that everybody renames: one that is free, or one that others want too."""
-        key = self.shared("o", 4)
+        key = self.shared("o", 2)
         items = self.client.model(Owned)
         op = self.op()
         if key not in self.known:
@@ -522,7 +555,7 @@ class Writer:
             if told.outcome == "done" or isinstance(told.error, dynamoxy.ItemAlreadyExistsError):
                 self.known.add(key)
             return
-        handle = f"own-{op}" if self.random.random() < 0.6 else f"r{self.random.randrange(8)}"
+        handle = f"own-{op}" if self.random.random() < 0.6 else f"r{self.random.randrange(4)}"
         token = str(uuid.UUID(int=self.random.getrandbits(128))) if self.random.random() < 0.5 else None
         actions = (Owned.n.add(1), Owned.log.append([op]), Owned.note.set(op), Owned.handle.set(handle))
         await self.write(
@@ -890,6 +923,8 @@ class Crew:
         self.started = time.monotonic()
         #: Up to how many seconds a call is given that is cut: around the time that one takes.
         self.cut = 0.01 if job.target == "memory" else 0.12
+        #: For how long a request whose caller is gone may still be on its way.
+        self.landing = 0.02 if job.target == "memory" else 1.0
         self.bulk = 0.02
         self.bulk_size = 99 if job.budget.writes >= 30_000 else 14
         self.large_rounds = 2
@@ -1133,6 +1168,8 @@ def main(job: Job) -> int:
     """Runs a job in this process; SIGTERM ends it as its time does."""
     from tests.hostile import TUNNEL_FAULTS, HostileProxy, HostileTunnel, Script
 
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C reaches the whole group: the parent says when to stop
+    threading.Thread(target=_end_with_parent, daemon=True).start()
     endpoint = urlsplit(endpoint_of(job))
     proxy: Any = contextlib.nullcontext()
     if job.kind in ("tunnel", "network", "connections"):
@@ -1166,6 +1203,14 @@ def main(job: Job) -> int:
     return 0
 
 
+def _end_with_parent() -> None:
+    """Ends this process soon after the one that started it was killed, so that nothing writes to AWS any longer."""
+    parent = os.getppid()
+    while os.getppid() == parent:
+        time.sleep(1)
+    os._exit(4)
+
+
 def carried(proxy: Any) -> dict[str, Any]:
     """What a proxy saw: the faults it made, and the connections, by who ended them."""
     seen: dict[str, Any] = {"faults": {str(fault): times for fault, times in proxy.met.most_common()}}
@@ -1192,7 +1237,6 @@ async def _until_told(job: Job) -> None:
     assert task is not None
     with contextlib.suppress(NotImplementedError):  # Windows
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C reaches the whole group: the parent says when to stop
     with contextlib.suppress(asyncio.CancelledError):
         await work(job)
 
