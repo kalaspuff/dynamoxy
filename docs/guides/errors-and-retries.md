@@ -551,6 +551,10 @@ may have caused itself, and never applies a write twice:
   `WriteOutcomeUnknownError` with the refusal in its message, not `AccessDeniedError` or
   `ResourceNotFoundError` ([ADR 0055](../adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)).
   An invalid request, a used token and a canceled transaction do tell, and raise their own errors.
+- An unknown outcome may still change: a request that was cut can be on its way, and reach DynamoDB
+  after later calls. A version check or a condition refuses it then where the item changed, but an
+  unconditional `put()` replaces what was written since, and a `create()` stores its item once a
+  `delete()` removed the one a second `create()` stored.
 
 Table operations follow the same rule, settled by looking at the table:
 
