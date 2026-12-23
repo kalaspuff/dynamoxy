@@ -140,9 +140,11 @@ fn ends_batch(error: &Error) -> bool {
 
 /// The tokens a retry after `error` takes from the retry budget. A conflict costs none: DynamoDB
 /// answered, about items that others write too, which says nothing about the calls the budget is
-/// shared with ([`crate::ServiceError::is_conflict`]).
+/// shared with ([`crate::ServiceError::is_conflict`]). Nor does an attempt that got no credentials: it
+/// sent nothing, and the load it waited for is shared, with a rest of its own. Nor the one retry with
+/// credentials loaded anew, which every call in flight needs at the same time.
 fn retry_cost_of(error: &Error) -> u32 {
-    if error.is_conflict() {
+    if error.is_conflict() || matches!(error, Error::Credentials { .. }) || error.renews_credentials() {
         0
     } else if error.backs_off_as_throttling() {
         THROTTLING_RETRY_COST
@@ -1321,7 +1323,7 @@ impl Client {
                 break Err(error);
             }
             // Nor one the retry budget has no tokens left for: the dependency is failing for
-            // other calls too (a retry after a conflict needs none).
+            // other calls too (some retries need none: `retry_cost_of`).
             let cost = retry_cost_of(&error);
             if let Some(budget) = &self.inner.budget
                 && !budget.take(cost)

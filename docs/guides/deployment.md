@@ -152,7 +152,8 @@ Credentials of roles expire, and dynamoxy renews them ([ADR 0063](../adr/0063-cr
   EC2 instance roles are used past their expiry while the metadata service is down.
 - **When DynamoDB refuses them** (`ExpiredTokenException`, `UnrecognizedClientException`: a revoked session, rotated keys),
   the client loads them again and sends the request once more. So keys that a tool rotates in `~/.aws/credentials` are
-  picked up without a restart. A second refusal raises `AccessDeniedError`. Static `credentials=` cannot be
+  picked up without a restart. A second refusal raises `AccessDeniedError`; while DynamoDB
+  refuses everything, the source is asked again after 10 seconds, then less often, down to once a minute. Static `credentials=` cannot be
   loaded again: create a new client.
 - **A slow first load** counts against the first call's `timeout`. Load the credentials before you serve
   traffic, with a cheap read at startup, when their source takes long.

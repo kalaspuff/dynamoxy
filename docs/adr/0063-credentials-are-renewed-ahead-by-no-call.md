@@ -41,9 +41,13 @@ for credentials of the chain. Static `Credentials` stay with the SDK's.
   printed or answered: that may hold keys, tokens and URLs with secrets. Messages of STS and SSO are quoted for a
   few codes that are known to name only users, roles and times.
 * **Refused credentials are loaded again once.** `ExpiredTokenException` and `UnrecognizedClientException` applied
-  nothing, so the call loads the credentials again and is sent once more, at once. The same credentials are
-  not loaded again for this more than once in 30 seconds, so a role that was deleted does not turn every call into a
-  request to STS.
+  nothing, so the call loads the credentials again and is sent once more, at once. When DynamoDB refuses what came
+  too, the next load for a refusal rests 10 seconds, doubling up to 60, until 2 minutes passed without one. That
+  holds whatever keys come back: STS hands out new ones each time, and DynamoDB refuses them all in a region
+  that the account has not enabled, which must not turn every call into a request to STS.
+* **Neither costs retry budget** ([ADR 0033](0033-a-retry-budget-and-longer-backoff-for-throttling.md)). An attempt without
+  credentials sent nothing to DynamoDB, and the load it waited for has a rest of its own. The retry after a
+  refusal is needed by every call in flight at once, and each has only one. Attempts and deadlines still end them.
 * **Credentials of EC2 instance metadata outlast their expiry** while the service does not answer, and expired ones that a
   source hands out are used, and asked for again after 10 seconds: DynamoDB decides. The AWS SDKs call this
   static stability.

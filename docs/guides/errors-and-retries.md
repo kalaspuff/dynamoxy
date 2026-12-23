@@ -182,7 +182,7 @@ all; bound it with `total_timeout` where latency matters.
 
 A client also has a retry budget, shared by all its calls ([ADR
 0033](../adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)): `RetryPolicy(budget=500)`
-tokens, of which a retry after throttling takes 5, one after a conflict none and any other retry
+tokens, of which a retry after throttling takes 5, one after a conflict or for want of valid credentials none, and any other retry
 14. A call that succeeds gives one back (or, after retries, the tokens of its last retry that took
 any), and a call (or managed batch) that ends
 before it sends a retry it took tokens for, because it was cancelled in the backoff (an

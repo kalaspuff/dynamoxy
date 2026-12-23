@@ -284,12 +284,46 @@ async fn refused_credentials_are_loaded_again_once() {
     // The source has no others: they are not loaded for every refusal.
     source.does(Does::Repeats(60 * MINUTE));
     let second = number(&cache);
-    assert!(cache.refused(second));
-    assert_eq!(call(&cache).await.0, ok(2));
     assert!(!cache.refused(second) && !cache.refused(second));
-    assert_eq!((call(&cache).await.0, source.loads()), (ok(2), 1));
+    assert_eq!((call(&cache).await.0, source.loads()), (ok(2), 0));
     sleep(REFUSED_REST).await;
     assert!(cache.refused(second), "later they may be");
+    assert_eq!((call(&cache).await.0, source.loads()), (ok(2), 1));
+}
+
+/// Calls once a second for `time`, whose credentials DynamoDB refuses: the loads of their retries.
+async fn refused_for(cache: &Cache, source: &Fake, time: Duration) -> usize {
+    source.loads();
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        assert!(call(cache).await.0.is_ok());
+        if cache.refused(number(cache)) {
+            assert!(call(cache).await.0.is_ok());
+        }
+        sleep(SECOND).await;
+    }
+    source.loads()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_all_credentials_does_not_hammer_the_source() {
+    // STS hands out new keys each time, and DynamoDB may refuse them all (a region not enabled).
+    for does in [Does::Gives(60 * MINUTE, Duration::ZERO), Does::Repeats(60 * MINUTE)] {
+        let (cache, source) = cache(does);
+        assert!(call(&cache).await.0.is_ok());
+        let first = refused_for(&cache, &source, MINUTE).await;
+        assert!((2..=4).contains(&first), "{does:?}: {first}");
+        let later = refused_for(&cache, &source, 10 * MINUTE).await;
+        assert!((8..=11).contains(&later), "{does:?}: {later}");
+        // Once they were accepted for a while, a refusal is news again.
+        use_for(&cache, 5 * MINUTE).await;
+        source.loads();
+        assert!(cache.refused(number(&cache)));
+        assert!(call(&cache).await.0.is_ok());
+        assert_eq!(source.loads(), 1);
+        sleep(REFUSED_REST).await;
+        assert!(cache.refused(number(&cache)), "and the rest is short again");
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -157,11 +157,11 @@ class RetryPolicy:
             items, in seconds (or a ``timedelta``).
         budget: Tokens of the client's retry budget, shared by all its calls (``None`` disables
             it; at least 14). A retry after throttling takes 5 tokens, one after a conflict with
-            other writes of the same item none, any other retry 14 (a managed batch sending a
-            failed request again in a new round too); a call that succeeds at once gives one
-            back, one that succeeds after retries the tokens of its last retry that took any.
-            When too few are left, calls stop retrying and raise their error
-            (``request.gave_up`` with ``reason="retry_budget"``), so that an outage or heavy
+            other writes of the same item or for want of valid credentials none, any other retry
+            14 (a managed batch sending a failed request again in a new round too); a call that
+            succeeds at once gives one back, one that succeeds after retries the tokens of its
+            last retry that took any. When too few are left, calls stop retrying and raise their
+            error (``request.gave_up`` with ``reason="retry_budget"``), so that an outage or heavy
             throttling is not multiplied by ``max_attempts``.
     """
 

@@ -32,8 +32,8 @@ pub struct RetryConfig {
     /// Longest delay after throttling and between rounds of unprocessed items, in seconds.
     pub throttle_max_delay: f64,
     /// Tokens of the client's retry budget (`None`: no budget). A retry after throttling takes
-    /// [`crate::retry::THROTTLING_RETRY_COST`] tokens, one after a conflict none
-    /// ([`crate::ServiceError::is_conflict`]), any other retry [`crate::retry::RETRY_COST`]; a call
+    /// [`crate::retry::THROTTLING_RETRY_COST`] tokens, one after a conflict
+    /// ([`crate::ServiceError::is_conflict`]) or for want of valid credentials none, any other retry [`crate::retry::RETRY_COST`]; a call
     /// that succeeds at once gives one back, one that succeeds after retries the cost of its last
     /// retry that took any. When too few are left, calls stop
     /// retrying.

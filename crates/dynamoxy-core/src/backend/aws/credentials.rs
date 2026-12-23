@@ -14,7 +14,8 @@
 //!   ([`State::rest`]). They wait for a load, and fail with it, only without valid credentials.
 //! * All calls share one load. It belongs to none of them: one that is cancelled or times out leaves
 //!   it running for the others.
-//! * Credentials that DynamoDB refuses are loaded again, once per [`REFUSED_REST`].
+//! * Credentials that DynamoDB refuses are loaded again, at once the first time; when it refuses what
+//!   came too, after a rest that grows from [`REFUSED_REST`] to [`MAX_REST`].
 
 use std::fmt;
 use std::sync::{Arc, OnceLock, Weak};
@@ -46,8 +47,12 @@ const MAX_REST: Duration = Duration::from_secs(60);
 const MAX_REST_WITHOUT: Duration = Duration::from_secs(2);
 /// How long credentials that a source hands out after their expiry are used before it is asked again.
 const EXPIRED_REST: Duration = Duration::from_secs(10);
-/// How long the same credentials are not loaded again because DynamoDB refuses them.
-const REFUSED_REST: Duration = Duration::from_secs(30);
+/// The rest between the first and second load for a refusal by DynamoDB: it doubles with each up to
+/// [`MAX_REST`]. Also when the source hands out others each time, as STS does: DynamoDB may refuse
+/// them all (those of a region that the account has not enabled).
+const REFUSED_REST: Duration = Duration::from_secs(10);
+/// Without a load for a refusal for this long, the next one is the first again.
+const REFUSED_CALM: Duration = Duration::from_secs(2 * 60);
 
 /// Why credentials could not be loaded. The message is dynamoxy's own: what a source answered or
 /// printed may hold secrets.
@@ -103,8 +108,6 @@ struct Held {
     outlast: bool,
     /// DynamoDB refused them, and they were not loaded again yet.
     refused: bool,
-    /// When they were last loaded again because DynamoDB refused them.
-    reloaded: Option<Instant>,
 }
 
 /// One load, which any number of calls wait for.
@@ -125,6 +128,9 @@ struct State {
     /// Why the last one failed.
     failure: Option<String>,
     ended: Option<Instant>,
+    /// Loads in a row because DynamoDB refused the credentials, and when the last one was asked for.
+    reloads: u32,
+    reloaded: Option<Instant>,
     /// Credentials seen so far.
     numbers: u64,
 }
@@ -167,7 +173,7 @@ impl State {
     /// Takes the credentials of a load that succeeded.
     fn hold(&mut self, credentials: Credentials, now: SystemTime) {
         let key = (credentials.access_key_id().to_owned(), credentials.session_token().map(str::to_owned));
-        let earlier = self.held.take().filter(|held| held.key == key);
+        let same = self.held.as_ref().is_some_and(|held| held.key == key);
         let (until, refresh) = match credentials.expiry() {
             None => (None, None),
             Some(expiry) => match expiry.duration_since(now) {
@@ -178,7 +184,7 @@ impl State {
         };
         let features = credentials.get_property::<Vec<AwsCredentialFeature>>();
         let outlast = features.is_some_and(|features| features.contains(&AwsCredentialFeature::CredentialsImds));
-        if earlier.is_none() {
+        if !same {
             self.numbers += 1;
         }
         self.held = Some(Held {
@@ -189,7 +195,6 @@ impl State {
             refresh,
             outlast,
             refused: false,
-            reloaded: earlier.and_then(|held| held.reloaded),
         });
     }
 }
@@ -276,19 +281,24 @@ impl Cache {
     }
 
     /// DynamoDB refused the credentials numbered `number`. Whether to send the request again: the
-    /// next attempt gets others, or waits until these were loaded again. Not when that has just
-    /// brought the same ones.
+    /// next attempt gets others, or waits until these were loaded again. Not while that rests,
+    /// since the last load for a refusal did not help.
     pub fn refused(&self, number: u64) -> bool {
         let mut state = self.0.state.lock();
-        let Some(held) = &mut state.held else { return true };
+        let State { held, reloads, reloaded, .. } = &mut *state;
+        let Some(held) = held else { return true };
         if held.number != number || held.refused {
             return true;
         }
-        if held.reloaded.is_some_and(|reloaded| reloaded.elapsed() < REFUSED_REST) {
+        let since = reloaded.map_or(REFUSED_CALM, |reloaded| reloaded.elapsed());
+        if since >= REFUSED_CALM {
+            *reloads = 0;
+        } else if since < backoff(REFUSED_REST, *reloads).min(MAX_REST) {
             return false;
         }
         held.refused = true;
-        held.reloaded = Some(Instant::now());
+        *reloads += 1;
+        *reloaded = Some(Instant::now());
         true
     }
 

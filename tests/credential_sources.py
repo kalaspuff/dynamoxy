@@ -99,6 +99,7 @@ class FakeDynamoDB(Server):
         self.keys: list[str] = []
         self.refused: list[str] = []
         self.revoked: set[str] = set()
+        self.refuse_all = False
         self.refusal = "ExpiredTokenException"
 
     def answer(self, request: BaseHTTPRequestHandler, body: bytes) -> tuple[int, bytes] | None:
@@ -108,7 +109,7 @@ class FakeDynamoDB(Server):
             return 404, b"{}"
         key = authorization.split("Credential=")[1].split("/")[0]
         expiry = float(key.split("X")[1]) / 1000 if key.startswith("AKID") and "X" in key else float("inf")
-        if key in self.revoked or time.time() > expiry:
+        if self.refuse_all or key in self.revoked or time.time() > expiry:
             self.refused.append(key)
             message = "The security token included in the request is expired"
             return 400, json.dumps({"__type": f"com.amazon.coral.service#{self.refusal}", "message": message}).encode()

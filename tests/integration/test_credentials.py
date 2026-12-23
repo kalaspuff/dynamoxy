@@ -23,6 +23,8 @@ from dynamoxy.expressions import F
 from tests.credential_sources import SECRET, SOURCES, Environment, FakeAws, FakeDynamoDB, running
 
 ROOT = Path(__file__).parents[2]
+# Windows tries a refused connection to this host again for two seconds: the SDK's connect timeout ends first.
+UNREACHABLE = "(could not be reached|did not answer in time)" if sys.platform == "win32" else "could not be reached"
 
 
 class Note(dynamoxy.Model, table="notes"):
@@ -180,7 +182,7 @@ SAYS_A_SECRET = f"import sys; sys.stderr.write('{SECRET}'); print('{SECRET}'); s
         ("instance", "down", True, r"the EC2 instance metadata service at 127\.0\.0\.1:\d+ answered 500"),
         ("sso", "denied", False, "run `aws sso login`"),
         ("sso-expired", "ok", False, "run `aws sso login`"),
-        ("unreachable", "ok", True, "the container credentials endpoint at .* could not be reached"),
+        ("unreachable", "ok", True, f"the container credentials endpoint at .* {UNREACHABLE}"),
         ("forbidden-url", "ok", False, "AWS_CONTAINER_CREDENTIALS_FULL_URI .* cannot be used"),
         ("no-token-file", "ok", False, "a file with a token .* cannot be read"),
         ("process-fails", "ok", False, "credential_process failed: it ended with exit (status|code): 3"),
@@ -282,9 +284,49 @@ async def test_refused_credentials_are_loaded_again_for_the_next_call_and_batch(
         assert caught.value.retryable, "another call gets others"
         await table.get({"id": "a"})
         assert aws.loads == 2
+    async with connect(dynamodb, attempts=1) as client:
+        table = client.table("notes")
+        await table.get({"id": "a"})
         dynamodb.revoked.update(dynamodb.keys)
         await table.batch_write(puts=[{"id": str(n)} for n in range(25)])
-        assert aws.loads == 3
+        assert aws.loads == 4
+
+
+async def test_a_refusal_of_every_credential_does_not_hammer_the_source(
+    environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
+) -> None:
+    # As STS, the source hands out new keys at each load; DynamoDB refuses them all.
+    environment.use_container()
+    async with connect(dynamodb, attempts=4) as client:
+        table = client.table("notes")
+        await table.get({"id": "a"})
+        dynamodb.refuse_all = True
+        started = time.monotonic()
+        for _ in range(10):
+            calls = [table.get({"id": str(n)}) for n in range(20)]
+            for error in await asyncio.gather(*calls, return_exceptions=True):
+                assert isinstance(error, dynamoxy.AccessDeniedError)
+        # The first, one for the refusal, and more only on a machine so slow that the rest of 10 s passed.
+        assert aws.loads <= 2 + (time.monotonic() - started) / 10
+
+
+async def test_waiting_for_credentials_takes_nothing_from_the_retry_budget(
+    environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
+) -> None:
+    # A budget of one retry: what one call took would be missing for the others.
+    environment.use_container()
+    retry = dynamoxy.RetryPolicy(max_attempts=5, base_delay=0.01, budget=14)
+    async with dynamoxy.Client(region="eu-west-1", endpoint_url=dynamodb.url, retry=retry, timeout=30) as client:
+        table = client.table("notes")
+        aws.mode = "down"
+        calls = [asyncio.create_task(table.get({"id": str(n)})) for n in range(20)]
+        await wait_until(lambda: len(aws.requests) >= 4)  # after a failed load, of three requests
+        aws.mode = "ok"
+        await asyncio.gather(*calls)
+        # Nor does the one retry after a refusal, which every call in flight needs at once.
+        dynamodb.revoked.update(dynamodb.keys)
+        await asyncio.gather(*(table.get({"id": str(n)}) for n in range(20)))
+        assert len(dynamodb.refused) > 1
 
 
 async def test_refused_credentials_without_a_replacement_end_the_call(
