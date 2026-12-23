@@ -879,9 +879,12 @@ async def test_failures_of_the_service_always_end_the_rewrite() -> None:
             ({"error": "throttling"}, dynamoxy.ThrottlingError),
             ({"error": "AccessDeniedException"}, dynamoxy.AccessDeniedError),
             ({"refuse_connection": True}, dynamoxy.TransportError),
+            ({"lose_response": True}, dynamoxy.WriteOutcomeUnknownError),
         ):
             reports: list[Any] = []
             testing.inject_fault(client, operation="PutItem", **fault)  # type: ignore[arg-type]
+            if error is dynamoxy.WriteOutcomeUnknownError:  # and the read that would settle it fails
+                testing.inject_fault(client, operation="GetItem", error="throttling")
             with pytest.raises(error):
                 await notes.rewrite(raise_level, on_error=lambda error, note: reports.append(error))  # noqa: B023
             assert reports == []
