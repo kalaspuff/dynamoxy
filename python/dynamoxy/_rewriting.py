@@ -171,6 +171,20 @@ class ReadBudget:
 # ---- the rewrite ----------------------------------------------------------------------------
 
 
+class _Loaded[M]:
+    """An item that was read, and a copy of it as stored (``None``: ``save()`` checks its version).
+
+    The instance shares nested values with the item it keeps, and ``after_load`` hooks and the
+    transform may change them in place: what a write is compared with is copied before they run.
+    """
+
+    __slots__ = ("before", "instance")
+
+    def __init__(self, instance: M, before: dict[str, Any] | None) -> None:
+        self.instance = instance
+        self.before = before
+
+
 class _Undecoded:
     """A stored item that does not decode, and its error."""
 
@@ -228,9 +242,10 @@ class Rewrite[M]:
         self._on_decode_error = on_decode_error
         self._on_error = on_error
         self._on_progress = on_progress
-        scan = repository.scan(consistent=consistent).page_size(page_size)
+        scan: Scan[Any] = repository.scan(consistent=consistent).page_size(page_size)
+        scan = scan._replace(decode=self._read_item, decode_page=None)
         # Built (and the cursor of each checked) before any request.
-        self._scans: list[Scan[M]] = []
+        self._scans: list[Scan[Any]] = []
         for index, place in enumerate(places):
             segment = scan.segment(index, len(places))
             if isinstance(place, str):
@@ -298,23 +313,35 @@ class Rewrite[M]:
                 },
             )
 
+    def _read_item(self, item: dict[str, Any]) -> _Loaded[M] | _Undecoded:
+        """A stored item to rewrite.
+
+        Raises:
+            ItemDecodeError: It does not decode, and there is no ``on_decode_error``.
+        """
+        repository = self._repository
+        version = repository.schema.version_field
+        versioned = version is not None and bool(item.get(version.attribute))
+        before = None if versioned else copy.deepcopy(item)
+        try:
+            return _Loaded(repository._load(item), before)
+        except ItemDecodeError as error:
+            if self._on_decode_error is None:
+                raise
+            return _Undecoded(error, item)
+
     async def _segment(self, index: int) -> None:
         """Rewrites a segment from its place to its end, page by page."""
-        undecoded: list[_Undecoded] = []
         scan = self._scans[index]
-        if self._on_decode_error is not None:
-            scan = scan.on_decode_error(lambda error, item: undecoded.append(_Undecoded(error, item)))
-            scan = scan._replace(emits_decode_errors=False)  # _item() does, for those it leaves as they are
         while not self._stopped.is_set():
             reserved = await self._budget.reserve(self._stopped) if self._budget is not None else 0.0
             if self._stopped.is_set():
                 return
-            undecoded.clear()
             page = await scan.page()
             if self._budget is not None:
                 capacity = page.consumed_capacity
                 self._budget.settle(reserved, capacity.capacity_units if capacity is not None else 0.0)
-            for item in [*page.items, *undecoded]:
+            for item in page.items:
                 if self._stopped.is_set():
                     return  # the page is not done: the cursor stays before it
                 self._read += 1
@@ -328,14 +355,13 @@ class Rewrite[M]:
                 return
             scan = scan.after(page.cursor)
 
-    async def _item(self, item: M | _Undecoded) -> None:
+    async def _item(self, item: _Loaded[M] | _Undecoded) -> None:
         """Rewrites one item, and counts what became of it."""
         repository = self._repository
         schema = repository.schema
         for attempt in range(1, _ATTEMPTS + 1):
             if isinstance(item, _Undecoded):
-                if self._on_decode_error is None:
-                    raise item.error  # it was changed since the scan read it
+                assert self._on_decode_error is not None
                 key = schema.key_values(item.item)
                 condition: Condition | None = unchanged(schema, copy.deepcopy(item.item))
                 changed = await maybe_await(self._on_decode_error(item.error, item.item))
@@ -346,19 +372,14 @@ class Rewrite[M]:
                     return
                 self._check_returned(changed, key, "on_decode_error")
             else:
-                stored = repository._stored(item)
+                instance, before = item.instance, item.before
+                stored = repository._stored(instance)
                 assert stored is not None
                 key = schema.key_values(stored)
-                version = schema.version_field
-                versioned = version is not None and bool(stored.get(version.attribute))
-                # save() checks the version. An item without one is compared with a copy of what was
-                # read: the instance shares nested values with the item it keeps, and the transform
-                # may change them.
-                before = None if versioned else copy.deepcopy(stored)
                 try:
-                    changed = await maybe_await(self._transform(item))
+                    changed = await maybe_await(self._transform(instance))
                 except Exception as error:  # noqa: BLE001 - the application's code: on_error decides
-                    await self._fail(error, item)
+                    await self._fail(error, instance)
                     return
                 if changed is None:
                     self._skipped += 1
@@ -385,10 +406,7 @@ class Rewrite[M]:
             if raw is None or repository._not_own(raw):
                 self._skipped += 1  # deleted meanwhile: it stays deleted
                 return
-            try:
-                item = repository._load(raw)
-            except ItemDecodeError as error:
-                item = _Undecoded(error, raw)
+            item = self._read_item(raw)
 
     def _check_returned(self, changed: Any, key: dict[str, Any], who: str) -> None:
         """Refuses a result that is not the item given: saved, it would write another item, or none."""

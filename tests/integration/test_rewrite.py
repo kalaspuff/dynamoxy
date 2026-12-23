@@ -310,6 +310,38 @@ async def test_nested_values_changed_in_place_are_not_a_conflict(notes: Reposito
     assert (await stored(notes))["n1"]["extra"] == {"deep": {"n": 2}}
 
 
+async def test_an_after_load_hook_that_upgrades_nested_values_is_not_a_conflict(client: dynamoxy.Client) -> None:
+    class Profile(Model, table="rewrite-profiles"):
+        profile_id: Attr[str] = partition_key()
+        level: Attr[int] = field(default=0)
+        extra: Attr[dict[str, Any]] = field(default_factory=dict)
+
+        @dynamoxy.after_load
+        def upgrade(self) -> None:
+            address = self.extra["address"]
+            if "zip" in address:
+                address["postal_code"] = address.pop("zip")
+
+    await client.create_tables(Profile)
+    profiles = client.model(Profile)
+    for number in range(3):
+        await profiles.table.put({"profile_id": f"p{number}", "level": 0, "extra": {"address": {"zip": "1"}}})
+
+    # Another writer changes p1 before its write: it is read again, and upgraded again.
+    raced: list[str] = []
+
+    async def transform(profile: Profile) -> Profile:
+        if profile.profile_id == "p1" and not raced:
+            raced.append(profile.profile_id)
+            await profiles.table.update({"profile_id": "p1"}, dynamoxy.F("level").set(5))
+        return profile
+
+    assert counts(await profiles.rewrite(transform)) == (3, 3, 0, 0)
+    after = await stored(profiles)
+    assert [item["extra"] for item in after.values()] == [{"address": {"postal_code": "1"}}] * 3
+    assert after["p1"]["level"] == 5
+
+
 async def test_an_item_with_many_attributes_is_rewritten(notes: Repository[Note]) -> None:
     many = {f"attribute-{number}.x": number for number in range(400)}
     await notes.table.put({"note_id": "n1", **many})

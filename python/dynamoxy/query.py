@@ -736,7 +736,6 @@ class _Reader[T]:
         # A local index that does not hold every attribute: DynamoDB reads the rest from the table.
         self._select_all = select_all
         self._on_decode_error: DecodeErrorHandler | None = None  # see on_decode_error()
-        self._emits_decode_errors = True  # not for rewrite(), whose handler may convert the item
         self._prefetch = 0  # pages requested ahead of the one being read (see prefetch())
         # A query of a partition that holds no item of the model, such as a guard item's: it reads
         # nothing, and sends no request.
@@ -1260,8 +1259,7 @@ class _Reader[T]:
         else:
             return
         # Outside the except block: what the handler raises is not raised "during" the decode error.
-        if self._emits_decode_errors:
-            emit_decode_error(self._client, failure, table=self._table, operation=self._operation)
+        emit_decode_error(self._client, failure, table=self._table, operation=self._operation)
         await maybe_await(handler(failure, item))
 
     async def _key_after(self, entry: dict[str, Any], last: dict[str, Any] | None) -> dict[str, Any]:
