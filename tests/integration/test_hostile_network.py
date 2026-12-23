@@ -147,14 +147,25 @@ async def test_a_fault_is_reported_as_what_it_did(
         await stored.create(partition_key=("pk", "S"))
         await stored.batch_write(puts=[{"pk": pk, **ITEM} for pk in keys.values()])
         with HostileProxy(emulator_endpoint, script, late=60) as proxy:
-            async with emulator_client(
-                proxy.url,
-                table_prefix=prefix,
-                timeout=timeout,
-                retry=dynamoxy.RetryPolicy(max_attempts=attempts, **RETRY),
-            ) as client:
+            # A client, and so a connection, for each call: on a shared one, a call sent once another was
+            # answered would reuse its connection, and meet that call's fault instead of its own (#446).
+            async with contextlib.AsyncExitStack() as clients:
+                tables = [
+                    (
+                        await clients.enter_async_context(
+                            emulator_client(
+                                proxy.url,
+                                table_prefix=prefix,
+                                timeout=timeout,
+                                retry=dynamoxy.RetryPolicy(max_attempts=attempts, **RETRY),
+                            )
+                        )
+                    ).table("items")
+                    for _ in keys
+                ]
                 results = await asyncio.gather(
-                    *(calls(client.table("items"), pk) for pk in keys.values()), return_exceptions=True
+                    *(calls(table, pk) for table, pk in zip(tables, keys.values(), strict=True)),
+                    return_exceptions=True,
                 )
                 assert proxy.met[fault] >= len(OPERATIONS)
             await asyncio.to_thread(proxy.settle)
