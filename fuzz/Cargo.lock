@@ -682,6 +682,7 @@ dependencies = [
  "aws-types",
  "crc32fast",
  "fastrand",
+ "http",
  "hyper-util",
  "parking_lot",
  "serde",

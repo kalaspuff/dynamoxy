@@ -5,6 +5,8 @@
 //! disabled: [`crate::Client`] retries with its policy and reports every attempt.
 
 mod answer;
+#[cfg(test)]
+pub(crate) mod canned;
 mod convert;
 mod errors;
 mod sending;
@@ -31,7 +33,7 @@ use aws_types::service_config::ServiceConfigKey;
 use self::convert::{build_error, protocol_error};
 use self::errors::{Extra, cancellation_reasons, condition_item, map_error};
 use super::Backend;
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, endpoint_problem};
 use crate::error::{Error, Result};
 use crate::types::{
     BackupDescription, BackupDetails, BatchExecuteStatementInput, BatchExecuteStatementOutput, BatchGetItemInput,
@@ -80,6 +82,11 @@ impl AwsBackend {
     /// Credentials are resolved lazily, on the first request. With an `endpoint_url` and no
     /// region anywhere, `us-east-1` is used (local emulators ignore it).
     pub async fn connect(config: &ClientConfig) -> Result<Self> {
+        Self::connect_through(config, http_client(config)).await
+    }
+
+    /// [`Self::connect`] with the HTTP client that sends the requests.
+    async fn connect_through(config: &ClientConfig, http_client: SharedHttpClient) -> Result<Self> {
         // Given here too, so that the loader does not read `AWS_RETRY_MODE` and `AWS_MAX_ATTEMPTS`
         // (or a profile's settings): it panics on values it does not know, such as `legacy`. The SDK's
         // default, since the credential chain's calls to STS and SSO follow it: `Client` retries none
@@ -105,7 +112,7 @@ impl AwsBackend {
         }
         let shared = loader.load().await;
         let mut builder = aws_sdk_dynamodb::config::Builder::from(&shared)
-            .http_client(http_client(config))
+            .http_client(http_client)
             .interceptor(answer::CheckAnswer)
             .interceptor(sending::TrackSending)
             .retry_config(RetryConfig::disabled())
@@ -128,7 +135,16 @@ impl AwsBackend {
             }
         }
         let sdk_config = builder.build();
-        let endpoint = match (configured_endpoint(config, &shared), sdk_config.region()) {
+        let configured = configured_endpoint(config, &shared);
+        if let Some(endpoint) = &configured
+            && let Some(problem) = endpoint_problem(endpoint)
+        {
+            return Err(Error::Config(format!(
+                "the endpoint URL {endpoint:?} (of AWS_ENDPOINT_URL_DYNAMODB, AWS_ENDPOINT_URL or the AWS profile) \
+                 cannot be used: {problem}"
+            )));
+        }
+        let endpoint = match (configured, sdk_config.region()) {
             (Some(endpoint), _) => endpoint,
             (None, Some(region)) => format!("DynamoDB's endpoint in {region}"),
             (None, None) => "DynamoDB".to_owned(),

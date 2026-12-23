@@ -460,6 +460,7 @@ impl Index {
             index_size_bytes: self.size_bytes as i64,
             index_arn: Some(format!("{table_arn}/index/{}", self.name)),
             provisioned_throughput: self.provisioned_throughput,
+            on_demand_throughput: self.on_demand_throughput,
             backfilling: self.global && self.status == IndexStatus::Creating,
         }
     }

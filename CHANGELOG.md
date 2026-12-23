@@ -763,6 +763,18 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   does the flush of a batch writer whose `put_item()` got no `key=`. A batch of more than 25 writes
   asks for the table's key attributes once (`DescribeTable`); without permission for it the batch is
   written unchecked ([low-level access](docs/guides/low-level-access.md#batches-of-raw-items)).
+- `batch_get()` of more than 1 MB of one partition failed with `UnprocessedItemsError` after half a minute, on a
+  table that was not throttled: DynamoDB returns the rest of the keys unprocessed, which was taken for
+  throttling. A request that read some of its keys counts against `batch_max_rounds` no more, and the rest is
+  asked for at once or after a short delay. The in-memory backend returns such partial answers too, as
+  AWS documents them ([ADR 0058](docs/adr/0058-a-batch-read-that-read-something-was-not-throttled.md)).
+- A lost answer to `UpdateTable` with on-demand limits of an index passed for success when the limits had not been
+  set, and one to `CreateTable` when a table of that name was being deleted (`create_tables()` then waited until
+  its timeout): both raise DynamoDB's refusal.
+- An endpoint URL that no request can be sent to (`http://`, a space or a letter outside ASCII in the host, a port
+  over 65535) made every write raise `WriteOutcomeUnknownError`. `Client(endpoint_url=...)` raises `ValueError`, and
+  one from `AWS_ENDPOINT_URL` or a profile `ConfigurationError` when the client connects.
+- With `consumed_capacity="INDEXES"`, managed batches left out the capacity of the table and of each index.
 
 ### Performance
 

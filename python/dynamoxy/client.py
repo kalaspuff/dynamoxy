@@ -366,7 +366,9 @@ class Client:
         consumed_capacity: Capacity reporting requested from DynamoDB: ``"TOTAL"`` (default;
             powers metrics, spans and ``collect()``), ``"INDEXES"`` or ``"NONE"``.
         batch_concurrency: Requests of one managed batch sent in parallel.
-        batch_max_rounds: Rounds for unprocessed batch items before they are reported.
+        batch_max_rounds: Rounds for unprocessed batch items before they are reported. A request of
+            a ``batch_get()`` that read some of its keys counts as none: DynamoDB returns at most
+            1 MB of a partition and 16 MB in all.
         slow_operation_threshold: Requests slower than this emit ``request.slow`` (each one of a
             managed batch, not the batch).
         telemetry: OpenTelemetry settings (``None`` disables spans and OpenTelemetry metrics).
@@ -418,6 +420,8 @@ class Client:
             )
         if endpoint_url is not None and not endpoint_url.startswith(("http://", "https://")):
             raise ValueError(f"endpoint_url must start with http:// or https://, got {endpoint_url!r}")
+        if endpoint_url is not None and (problem := _core.endpoint_problem(endpoint_url)) is not None:
+            raise ValueError(f"endpoint_url {endpoint_url!r} cannot be used: {problem}")
         if consumed_capacity not in ("NONE", "TOTAL", "INDEXES"):
             raise ValueError(f"consumed_capacity must be 'NONE', 'TOTAL' or 'INDEXES', got {consumed_capacity!r}")
         if not isinstance(table_prefix, str):

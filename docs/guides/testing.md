@@ -5,7 +5,7 @@
 `dynamoxy.testing.memory_client()` returns a `Client` backed by an in-memory DynamoDB written in
 Rust. It implements the DynamoDB API with its semantics: key and item validation, the full
 expression language, conditional writes and `ReturnValues`, global and local indexes with
-projections, 1 MB pages and `Limit`, batches, transactions with cancellation reasons and
+projections, 1 MB pages and `Limit`, batches (a read returns at most 1 MB of a partition key value, the rest unprocessed), transactions with cancellation reasons and
 idempotency tokens, TTL, PartiQL (a subset, with `ORDER BY`), streams settings, backups,
 consumed capacity and DynamoDB's error codes and messages. Tests need no network, credentials,
 Docker or emulator. A table it creates reads `CREATING` in the first `DescribeTable` after it and

@@ -4575,3 +4575,43 @@ async fn values_of_the_wrong_type_are_refused_before_the_condition() {
         assert_eq!(code(&error), "ConditionalCheckFailedException", "{expression}");
     }
 }
+
+#[tokio::test]
+async fn a_batch_read_stops_at_one_megabyte_of_a_partition() {
+    // As AWS's API reference says ("more than 1MB per partition is requested"); not measured.
+    let backend = backend_with_table().await;
+    let large = "x".repeat(300 * 1024);
+    let key = |partition: &str, sort: i64| item([("pk", s(partition)), ("sk", n(sort))]);
+    for (partition, sort) in (0..6).map(|sort| ("p", sort)).chain((0..3).map(|sort| ("q", sort))) {
+        let mut row = key(partition, sort);
+        row.insert("data".into(), s(&large));
+        let put = PutItemInput { table_name: "items".into(), item: row, ..Default::default() };
+        backend.put_item(put).await.unwrap();
+    }
+    let read = |keys: Vec<Item>, projection: Option<&str>| {
+        let request = KeysAndAttributes {
+            keys,
+            consistent_read: true,
+            projection_expression: projection.map(Into::into),
+            ..Default::default()
+        };
+        backend.batch_get_item(BatchGetItemInput {
+            request_items: BTreeMap::from([("items".into(), request)]),
+            ..Default::default()
+        })
+    };
+    let of_p = || (0..6).map(|sort| key("p", sort)).collect::<Vec<_>>();
+    for projection in [None, Some("sk")] {
+        // The missing key and the other partition's come after the ones that fill the partition.
+        let mut keys = of_p();
+        keys.extend([key("p", 9), key("q", 0), key("q", 1), key("q", 2)]);
+        let output = read(keys, projection).await.unwrap();
+        let left = &output.unprocessed_keys["items"];
+        assert_eq!(left.keys, [key("p", 4), key("p", 5), key("p", 9)], "{projection:?}");
+        assert!(left.consistent_read);
+        assert_eq!(left.projection_expression.as_deref(), projection);
+        assert_eq!(output.responses["items"].len(), 7);
+        let rest = read(left.keys.clone(), projection).await.unwrap();
+        assert!(rest.unprocessed_keys.is_empty());
+    }
+}
