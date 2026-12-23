@@ -50,7 +50,7 @@ import typing
 import uuid
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from datetime import UTC, date, datetime, timedelta
+from datetime import MAXYEAR, MINYEAR, UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
 
@@ -277,7 +277,10 @@ class FloatCodec(Codec[float]):
     def validate(self, value: Any) -> float:
         if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
             raise _type_error("float", value)
-        result = float(value)
+        try:
+            result = float(value)
+        except OverflowError:  # an int above the largest float (Decimals become infinite instead)
+            raise ValueError("outside the range of float (magnitudes up to about 1.8E+308)") from None
         if result != result or result in (float("inf"), float("-inf")):
             raise ValueError(f"DynamoDB cannot store {result}")
         return result
@@ -433,6 +436,11 @@ class DateTimeCodec(Codec[datetime]):
             raise _type_error("datetime", value)
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("naive datetimes are ambiguous; use timezone-aware values such as datetime.now(UTC)")
+        if value.year in (MINYEAR, MAXYEAR):  # the offset may put it in the year 0 or 10000
+            try:
+                value.astimezone(UTC)
+            except OverflowError:
+                raise ValueError("outside the years 1 to 9999 in UTC, in which datetimes are stored") from None
         # Epoch formats store whole seconds or milliseconds: the value holds what a read returns.
         if self.format == "epoch" and value.microsecond:
             return value.replace(microsecond=0)

@@ -523,6 +523,21 @@ def test_models_refuse_numbers_outside_dynamodbs_range_from_requests() -> None:
     assert time.perf_counter() - started < 1
 
 
+def test_values_python_cannot_convert_are_invalid_not_overflows() -> None:
+    # float(10**400) and datetime.min.astimezone(UTC) of an offset raise OverflowError, no ValueError.
+    for number in (10**400, -(10**400)):
+        with pytest.raises(ValueError, match="outside the range of float"):
+            resolve_codec(float).validate(number)
+    east, west = timezone(timedelta(hours=2)), timezone(timedelta(hours=-2))
+    for format in ("iso", "iso_z", "epoch", "epoch_ms"):
+        codec = codecs.DateTimeCodec(format)
+        for value in (datetime(1, 1, 1, 1, tzinfo=east), datetime(9999, 12, 31, 23, tzinfo=west)):
+            with pytest.raises(ValueError, match="outside the years 1 to 9999 in UTC"):
+                codec.validate(value)
+        for value in (datetime(1, 1, 1, 2, tzinfo=east), datetime(9999, 12, 31, 21, tzinfo=west)):
+            assert codec.decode(codec.encode(codec.validate(value))) == value
+
+
 class Tier(enum.StrEnum):
     GOLD = "gold"
 

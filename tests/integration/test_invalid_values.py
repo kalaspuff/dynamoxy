@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Any, ClassVar
 
@@ -180,3 +181,44 @@ async def test_empty_binary_and_pydantic_key_values_are_refused(client: dynamoxy
             r"PydanticCustomer\.last_name: must not be empty: it is a key attribute of index 'by_last_name'",
         )
     assert collected.calls == 0
+
+
+class Reading(Model, table="readings-overflow"):
+    sensor_id: Attr[str] = partition_key()
+    taken_at: Attr[datetime] = dynamoxy.sort_key()
+    value: Attr[float] = field(default=0.0)
+
+
+class PydanticReading(dynamoxy.PydanticModel, table="readings-overflow"):
+    sensor_id: Annotated[str, dynamoxy.PartitionKey()]
+    taken_at: Annotated[datetime, dynamoxy.SortKey()]
+
+
+async def test_values_that_overflow_their_type_raise_validation_error(client: dynamoxy.Client) -> None:
+    # A JSON body may hold a 400-digit integer for a float field, or 0001-01-01T00:00:00+02:00 for a
+    # datetime (the year 0 in UTC): invalid input as any other, not an OverflowError.
+    await client.create_tables(Reading)
+    readings = client.model(Reading)
+    now, before_year_1 = datetime(2026, 1, 1, tzinfo=UTC), datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=2)))
+    stored = await readings.create(Reading(sensor_id="s1", taken_at=now))
+
+    async def assigned() -> None:
+        reading = stored.copy()
+        reading.value = 10**400
+        await readings.put(reading)
+
+    for call in (
+        assigned,
+        lambda: readings.create(Reading(sensor_id="s1", taken_at=now, value=10**400)),
+        lambda: readings.update(stored, Reading.value.set(10**400)),
+        lambda: readings.scan().filter(Reading.value > 10**400).all(),
+    ):
+        await _refused(call, "outside the range of float")
+    for call in (
+        lambda: readings.create(Reading(sensor_id="s1", taken_at=before_year_1)),
+        lambda: readings.get(Reading.sensor_id.eq("s1"), Reading.taken_at.eq(before_year_1)),
+        lambda: readings.query(Reading.sensor_id.eq("s1")).where(Reading.taken_at >= before_year_1).all(),
+        lambda: client.model(PydanticReading).create(PydanticReading(sensor_id="s1", taken_at=before_year_1)),
+    ):
+        await _refused(call, "outside the years 1 to 9999 in UTC")
+    assert await readings.scan().all() == [stored]

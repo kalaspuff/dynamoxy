@@ -528,6 +528,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An `after_save` hook that raised a plain `ConditionalCheckFailedError` (of a write of its own) on
   a model with unique attributes was taken for a conflict of the write it followed, which was made
   again with its hooks, several times. The hook's error is raised after the one write.
+- An integer above the largest float given to a `float` field, and a `datetime` whose offset puts it
+  outside the years 1 to 9999 in UTC (`0001-01-01T00:00:00+02:00`), raise `ValidationError` as other
+  invalid input does, in writes, keys and conditions; they raised `OverflowError`.
 
 ### Performance
 
