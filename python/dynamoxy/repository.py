@@ -50,12 +50,13 @@ import os
 import random
 import types
 import typing
-from collections.abc import Mapping
+from collections.abc import AsyncIterable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
+from dynamoxy._deleting import DeleteMany
 from dynamoxy._editing import Edit, Unchanged, differences, encoded, render, unchanged
 from dynamoxy._patching import (
     EMPTY_PATCH,
@@ -513,15 +514,15 @@ class _WritePlan:
             or any(stored_identity(item.get(name)) != stored_identity(value) for name, value in guarded.items())
         )
 
-    async def finalize(self, attributes: dict[str, Any] | None) -> None:
-        """Makes the instance the item the write left, then runs the ``after_*`` hooks."""
+    async def finalize(self, attributes: dict[str, Any] | None, *, hooks: bool = True) -> None:
+        """Makes the instance the item the write left, then runs the ``after_*`` hooks (unless its caller does)."""
         await self.apply(attributes)
         self.applied = True
-        if self.after is not None:
+        if hooks and self.after is not None:
             await self.after()
 
-    async def execute(self) -> dict[str, Any] | None:
-        """Runs the plan alone.
+    async def execute(self, *, hooks: bool = True) -> dict[str, Any] | None:
+        """Runs the plan alone (without its ``after_*`` hooks unless ``hooks``).
 
         Returns the item attributes the single operation returned (``ALL_NEW`` for updates,
         ``ALL_OLD`` for deletes), or ``None`` for transactions and plans without operations.
@@ -529,7 +530,7 @@ class _WritePlan:
         repository = self.repository
         client = repository.client
         if not self.plan.operations:  # nothing to write: a delete of an item that is not stored
-            await self.finalize(None)
+            await self.finalize(None, hooks=hooks)
             return None
         if len(self.plan.operations) == 1:
             operation = dict(self.plan.operations[0])
@@ -553,7 +554,7 @@ class _WritePlan:
             else:
                 attributes = output["attributes"]
             self.written = True
-            await self.finalize(attributes)
+            await self.finalize(attributes, hooks=hooks)
             return attributes
         try:
             await client.call(
@@ -571,11 +572,11 @@ class _WritePlan:
             attributes = await self._settle(error, "TransactWriteItems")
             self.written = True
             if attributes is not None:  # an update: the item as the consistent read found it
-                await self.finalize(attributes)
+                await self.finalize(attributes, hooks=hooks)
                 return attributes
         self.written = True
         if self.mode != "update":
-            await self.finalize(None)
+            await self.finalize(None, hooks=hooks)
         return None
 
     async def _settle(self, error: WriteOutcomeUnknownError, operation: str) -> dict[str, Any] | None:
@@ -860,6 +861,28 @@ class Repository[M]:
             consistent_read=consistent,
         )
         return output["item"]
+
+    async def _get_many(self, keys: list[dict[str, Any]]) -> dict[Any, dict[str, Any]]:
+        """The stored items of ``keys`` (each given once) by key identity, read with strong consistency.
+
+        Raises:
+            UnprocessedItemsError: DynamoDB left keys unprocessed after the retries.
+        """
+        if not keys:
+            return {}
+        table = self.table_name
+        output = await self.client.call(
+            "batch_get",
+            "BatchGetItem",
+            table=table,
+            model=self.model_class,
+            request_items={table: {"keys": keys, "consistent_read": True}},
+        )
+        left = output["unprocessed_keys"].get(table)
+        if left and left["keys"]:
+            raise unprocessed_items_error(f"keys of {table}", [("get", key) for key in left["keys"]], output)
+        identity = self.schema._key_identity
+        return {identity(item): item for item in output["items"].get(table, [])}
 
     # ---- reads ----------------------------------------------------------------------------
 
@@ -3611,6 +3634,7 @@ class Repository[M]:
         fresh: bool = False,
         standalone: bool = False,
         hooked: bool = False,
+        found: Any = MISSING,
     ) -> _WritePlan:
         """Plans a delete; a ``fresh`` plan is made again, from the item as stored now (its hooks ran already).
 
@@ -3620,7 +3644,8 @@ class Repository[M]:
         or the version): then it deletes the key on condition that still no item is stored, so
         the condition holds or fails for the missing item as it does for other models. In a
         transaction it always does: the transaction must not commit when another writer stored
-        the item after the read, as the delete would have deleted it then.
+        the item after the read, as the delete would have deleted it then. ``found``: what the
+        caller read already (``None``: no item), which spares the read of a target that was not loaded.
         """
         schema = self.schema
         instance = self._own(target)
@@ -3643,7 +3668,9 @@ class Repository[M]:
         only_guards = not parts  # no version, nor the caller's condition
         if schema.unique_fields:
             loaded = self._stored(instance) if instance is not None and not fresh else None
-            old = loaded if loaded is not None else await self._get_raw(key)
+            old = loaded
+            if old is None:
+                old = await self._get_raw(key) if found is MISSING else found
             stale = loaded is not None and not parts  # guards of the values as loaded, and nothing else
 
             if old is not None:
@@ -3765,12 +3792,24 @@ class Repository[M]:
             token, lambda tx: tx.delete(target, condition=condition, model=self.model_class), hooked=hooked
         )
 
-    async def _delete(self, target: Any, condition: Condition | None, *, settling: bool = False) -> M | None:
-        """:meth:`delete` without a token; ``settling``: as in :meth:`_write`."""
+    async def _delete(
+        self,
+        target: Any,
+        condition: Condition | None,
+        *,
+        settling: bool = False,
+        planned: _WritePlan | None = None,
+    ) -> M | None:
+        """:meth:`delete` without a token; ``settling``: as in :meth:`_write`.
+
+        ``planned``: the first plan, of :class:`~dynamoxy._deleting.DeleteMany`, which runs the hooks and
+        settles an earlier delete itself: what is raised is then the delete's own error, and nothing is returned.
+        """
+        many = planned is not None
         instance_state = self.schema.state(target) if isinstance(target, self.model_class) else None
         pending = list(instance_state.pending or ()) if instance_state is not None else []
         earlier = next((w for w in reversed(pending) if w.mode == "delete"), None)
-        write = await self._plan_delete(target, condition, standalone=True, hooked=settling)
+        write = planned or await self._plan_delete(target, condition, standalone=True, hooked=settling)
         # Another writer changed or deleted the item since the instance was loaded (or stored one
         # since the read found none): the delete is planned again from the item as stored now.
         # Not when the item is gone and an earlier delete of the instance was cut: that settles it.
@@ -3781,6 +3820,7 @@ class Repository[M]:
                 settled=lambda item: (
                     (item is None and earlier is not None) or self._own_pending(pending, item) is not None
                 ),
+                hooks=not many,
             )
         except ConditionalCheckFailedError as error:
             own = self._own_pending(pending, error.item)
@@ -3790,9 +3830,11 @@ class Repository[M]:
                 # An earlier put or update of the instance, cut after it was sent, was applied
                 # (ADR 0046): the delete is made again on the item it left.
                 instance = typing.cast("M", target)
-                return await self._settle_by_delete(instance, condition, instance_state, pending, own, error.item)
+                return await self._settle_by_delete(
+                    instance, condition, instance_state, pending, own, error.item, many=many
+                )
             # A condition that failed on no item (not a transaction cancelled for another reason).
-            if error.item is not None or earlier is None or instance_state is None:
+            if error.item is not None or earlier is None or instance_state is None or many:
                 raise
             # The instance's earlier delete, cut after it was sent, was applied (ADR 0044): the
             # item is gone, which is what this delete is for.
@@ -3806,6 +3848,8 @@ class Repository[M]:
             raise
         if instance_state is not None:
             instance_state.pending = None
+        if many:
+            return None
         if deleted is None and len(write.plan.operations) > 1:  # transactions return no item
             deleted = write.old
         return self._load_written(deleted, "delete") if deleted is not None else None
@@ -3820,6 +3864,7 @@ class Repository[M]:
         item: dict[str, Any],
         *,
         token: str | None = None,
+        many: bool = False,
     ) -> M | None:
         """A ``delete()`` that finds an earlier put or update of the instance applied (ADR 0046).
 
@@ -3835,14 +3880,15 @@ class Repository[M]:
             if token is not None:
                 await self._delete_with_token(target, condition, token, hooked=True)
                 return None
-            return await self._delete(target, condition, settling=True)
+            planned = await self._plan_delete(target, condition, standalone=True, hooked=True) if many else None
+            return await self._delete(target, condition, settling=True, planned=planned)
         except BaseException as error:
             if state.stored is None and isinstance(error, Exception):
                 raise  # deleted: what failed came after, an after_delete hook
             landed = self._unsettled(target, state, pending, earlier, before, settled, error)
             deleted = next((write for write in reversed(pending) if write.mode == "delete"), None)
             gone = isinstance(error, ConditionalCheckFailedError) and error.item is None
-            if landed is None and not (gone and deleted is not None):
+            if landed is None and (many or not (gone and deleted is not None)):
                 raise
         if landed is None:
             # An earlier delete of the instance, cut on its way, was applied meanwhile (ADR 0044).
@@ -3853,7 +3899,7 @@ class Repository[M]:
             return None
         # `earlier` stays with them: should that one fail as well, the instance is put back as it was.
         pending = list(state.pending or ())
-        return await self._settle_by_delete(target, condition, state, pending, *landed, token=token)
+        return await self._settle_by_delete(target, condition, state, pending, *landed, token=token, many=many)
 
     async def _execute_replanning(
         self,
@@ -3861,6 +3907,8 @@ class Repository[M]:
         replan: Callable[[], Awaitable[_WritePlan]],
         refuse: Callable[[_WritePlan], bool] | None = None,
         settled: Callable[[dict[str, Any] | None], bool] | None = None,
+        *,
+        hooks: bool = True,
     ) -> tuple[_WritePlan, dict[str, Any] | None]:
         """Executes ``write``, planned again from the item as stored now while it is outdated.
 
@@ -3872,7 +3920,7 @@ class Repository[M]:
         """
         for replans in itertools.count():
             try:
-                return write, await write.execute()
+                return write, await write.execute(hooks=hooks)
             except ConditionalCheckFailedError as error:
                 if (
                     write.applied
@@ -4450,12 +4498,15 @@ class Repository[M]:
         """Deletes many items by instance or key (managed ``BatchWriteItem``; not atomic).
 
         Raises:
-            TypeError: The model has unique attributes.
+            TypeError: The model has unique attributes (use :meth:`delete_many`).
             UnprocessedItemsError: Some deletes were not made: still unprocessed after every retry
                 round, or their request failed (``.error``).
         """
         if self.schema.unique_fields:
-            raise TypeError(f"{self.model_class.__name__} has unique attributes; delete items one by one")
+            raise TypeError(
+                f"{self.model_class.__name__} has unique attributes, whose guard items a batch write cannot delete "
+                "with their items: use delete_many()"
+            )
         targets = list(targets)
         hooks = self.client.hooks
         for target in targets:
@@ -4474,6 +4525,47 @@ class Repository[M]:
         for target in done:
             self._apply(target, {}, None)
         await self._run_hooks("after_delete", done, "batch_delete", left, output)
+
+    async def delete_many(
+        self, targets: Iterable[M | Mapping[str, Any] | Any] | AsyncIterable[M], *, concurrency: int = 4
+    ) -> int:
+        """Deletes many items as :meth:`delete` deletes each, in transactions of up to 100 operations.
+
+        For models with unique attributes, whose items are deleted with their guard items: an item with one unique
+        value takes two operations, so 50 items share a transaction. ``targets`` are instances or keys, as for
+        :meth:`delete`, or a query or scan::
+
+            deleted = await users.delete_many(users.query(User.tenant_id.eq("t1"), consistent=True))
+
+        Each delete has the conditions of ``delete()``: the version of an instance, the unique values, the owner of
+        each guard. An item that fails them is left out, and the rest of its transaction is sent again without it. So
+        the items are not deleted together: some may be deleted when the call raises. Making the same call again is
+        safe, also after an unknown outcome or a cancellation: what the first call deleted counts as deleted.
+
+        ``before_delete`` and ``after_delete`` hooks run for each instance as for ``delete()``; a ``before_delete`` hook
+        that raises keeps its item, which is reported. The items are not decoded, and ``after_load`` hooks don't run.
+        An item given twice is deleted once, for the first of its targets.
+
+        A model without unique attributes works too: that checks versions, which :meth:`batch_delete` does not, at twice
+        its write capacity.
+
+        Args:
+            targets: All of them are read (and their keys checked) before the first delete. For more items than fit into
+                memory, make a call for each of the query's ``pages()``.
+            concurrency: The most transactions in flight at once.
+
+        Returns:
+            How many items are deleted: every distinct target, those under whose key nothing was stored included.
+
+        Raises:
+            ItemsNotDeletedError: Some items were not deleted: ``.failed`` has the target and the error of each.
+            ValueError: A loaded instance's key changed, or ``concurrency`` is below 1; nothing was sent.
+            Exception: What an ``after_delete`` hook raised (the first one), once every item was deleted.
+        """
+        if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+            raise ValueError(f"concurrency must be a positive int, got {concurrency!r}")
+        given = [target async for target in targets] if isinstance(targets, AsyncIterable) else targets
+        return await DeleteMany(self, given, concurrency).run()
 
     async def _batch_write(
         self, requests: list[tuple[str, dict[str, Any]]]

@@ -28,6 +28,10 @@ and can make the next operation meet
   (a write cut before it was known to be applied), hold the values they had without their stored
   copy (a transaction's read-back cut), or match their items.
 
+``delete_many()`` has an outcome for each item, and :meth:`InvariantMachine.attempt_many` predicts each as the
+``delete()`` alone: every item is gone or as it was, with its guard items, whatever the call says of it; what it says
+was deleted is gone; and what it reports was refused for the reason ``delete()`` has, or met the fault.
+
 The normal suite runs a few examples of each machine; ``HYPOTHESIS_PROFILE=long`` (registered in
 tests/conftest.py, with ``HYPOTHESIS_MAX_EXAMPLES`` examples, 2000 by default) runs thousands.
 """
@@ -47,7 +51,7 @@ from hypothesis import HealthCheck, settings
 from hypothesis.stateful import RuleBasedStateMachine
 
 import dynamoxy
-from dynamoxy import PydanticModel, testing
+from dynamoxy import PydanticModel, _deleting, testing
 from dynamoxy.repository import _PENDING_WRITES
 from dynamoxy.schema import schema_of
 
@@ -582,27 +586,7 @@ class InvariantMachine(RuleBasedStateMachine):
                     raced = True
                     assert remove is not None
                     remove()
-                    race_operation = Operation([race])
-                    race_before, _ = await self.items()
-                    race_settling = self.settling(race_operation, race_before)
-                    expected = self.predict(
-                        race_operation, self.reference, self.versions_of(race_before), settling=race_settling
-                    )
-                    race_snapshots = [self.snapshot(instance) for instance in race_operation.instances]
-                    race_error: Exception | None = None
-                    try:
-                        await race.run(self)
-                    except Exception as caught:
-                        race_error = caught
-                    await self.settle(
-                        race_operation,
-                        expected,
-                        race_error,
-                        before_items=race_before,
-                        snapshots=race_snapshots,
-                        settled=race_settling,
-                    )
-                    self.race_items, _ = await self.items()
+                    await self.run_race(race)
                 return response
 
             remove = self.client.use(race_after_read)
@@ -667,6 +651,157 @@ class InvariantMachine(RuleBasedStateMachine):
                 before_items=before_items,
                 settled=settling,
             )
+
+    async def run_race(self, race: Any) -> None:
+        """Makes the other writer's write, checks it, and moves the reference on."""
+        operation = Operation([race])
+        before_items, _ = await self.items()
+        settling = self.settling(operation, before_items)
+        expected = self.predict(operation, self.reference, self.versions_of(before_items), settling=settling)
+        snapshots = [self.snapshot(instance) for instance in operation.instances]
+        error: Exception | None = None
+        try:
+            await race.run(self)
+        except Exception as caught:
+            error = caught
+        await self.settle(operation, expected, error, before_items=before_items, snapshots=snapshots, settled=settling)
+        self.race_items, _ = await self.items()
+
+    # ---- delete_many() --------------------------------------------------------------------------
+
+    def attempt_many(self, repository: Any, steps: list[Any], *, concurrency: int = 4, most: int = 100) -> None:
+        """``repository.delete_many()`` of the targets of ``steps`` (deletes of distinct items).
+
+        ``most``: the operations of a transaction, to have several of them for a few items.
+        """
+        limit, _deleting._MAX_OPERATIONS = _deleting._MAX_OPERATIONS, most
+        try:
+            self.run(self._attempt_many(repository, steps, concurrency))
+        finally:
+            _deleting._MAX_OPERATIONS = limit
+
+    async def _attempt_many(self, repository: Any, steps: list[Any], concurrency: int) -> None:
+        race, fault = self.race, self.fault
+        self.race = self.fault = None
+        before_items, _ = await self.items()
+        initial = self.reference
+        planned = self.predict_each(steps, before_items)
+        raced = False
+        racing: asyncio.Task[Any] | None = None
+        written = asyncio.Event()
+        remove: Callable[[], None] | None = None
+        if race is not None:
+
+            async def race_before_write(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+                nonlocal raced, racing
+                if racing is asyncio.current_task():
+                    return await call_next(request)  # the other writer's own
+                if request.operation in WRITES and not raced:  # every item of the first request was planned
+                    raced, racing = True, asyncio.current_task()
+                    try:
+                        await self.run_race(race)
+                    finally:
+                        racing = None
+                        written.set()
+                elif raced:  # the other transactions of the call wait, so that the race is checked by itself
+                    await written.wait()
+                return await call_next(request)
+
+            remove = self.client.use(race_before_write)
+        if fault is not None and fault in CANCELS:
+            remove = self.client.use(self.cancelling(fault, None))
+        elif fault is not None:
+            self.inject(fault)
+        snapshots = {step.key: self.snapshot(step.instance) for step in steps if step.instance is not None}
+        error: BaseException | None = None
+        deleted = 0
+        try:
+            deleted = await repository.delete_many([step.target() for step in steps], concurrency=concurrency)
+        except (Exception, asyncio.CancelledError) as caught:
+            error = caught
+        finally:
+            if remove is not None:
+                remove()
+            store = self.client.store
+            assert store is not None
+            store.clear_faults()
+        expected = self.predict_each(steps, self.race_items) if raced else planned
+        what = f"delete_many({steps}) (fault={fault}, raced={raced})"
+        event(f"delete_many{' raced' if raced else ''}{' fault' if fault else ''}: {type(error).__name__}")
+        reported: dict[Any, dynamoxy.FailedDelete] = {}
+        if isinstance(error, dynamoxy.ItemsNotDeletedError):
+            for failed in error.failed:
+                (reported_step,) = [step for step in steps if self.is_target(step, failed)]
+                reported[reported_step.key] = failed
+            assert error.deleted == len(steps) - len(reported), f"{what}: {error!r}"
+        elif isinstance(error, asyncio.CancelledError):
+            assert fault in CANCELS, f"{what} was cancelled without a cancellation"
+        else:
+            assert error is None, f"{what} raised {error!r}"
+            assert deleted == len(steps), what
+        actual = await self.actual()
+        after = dict(self.reference)
+        for step, first, then in zip(steps, planned, expected, strict=True):
+            key = step.key
+            gone = key not in actual
+            failure = reported.get(key)
+            if gone and key in self.reference:
+                assert isinstance(then, Ok), f"{what} deleted {step}: {then.why}"
+                del after[key]
+            unknown = failure is not None and isinstance(failure.error, dynamoxy.WriteOutcomeUnknownError)
+            if failure is not None:
+                refusals = tuple(e for outcome in (first, then) if isinstance(outcome, Fails) for e in outcome.errors)
+                assert fault is not None or isinstance(failure.error, refusals), f"{what} reports {failure.error!r}"
+                assert unknown or not gone or key not in self.reference, f"{what} deleted {step}, and reports it"
+            elif not isinstance(error, asyncio.CancelledError):
+                assert gone or (raced and key not in initial), f"{what} says that it deleted {step}"
+                assert isinstance(then, Ok) or (raced and isinstance(first, Ok)), f"{what} should not delete {step}"
+            if step.held is None:
+                continue
+            entry = Pending("delete", None, None, step.values)
+            if isinstance(error, asyncio.CancelledError):
+                self.keep_many(step, entry, gone=gone and key in self.reference, what=what)
+            elif unknown:
+                step.held.pending = [*step.held.pending, entry][-PENDING_WRITES:]
+            elif failure is None:
+                assert not step.instance.is_loaded, f"{what}: a deleted instance is no longer loaded"
+                step.held.pending = [entry] if error is not None else []
+            if failure is not None:
+                assert self.snapshot(step.instance) == snapshots[key], f"{what} reports {step}, and changed it"
+        await self.check_store(after)
+        self.reference = after
+
+    @staticmethod
+    def is_target(step: Any, failed: dynamoxy.FailedDelete) -> bool:
+        """Whether ``failed`` reports ``step``."""
+        if step.instance is not None:
+            return failed.target is step.instance
+        return repr(failed.target) == repr(step.target())
+
+    @staticmethod
+    def keep_many(step: Any, entry: Pending, *, gone: bool, what: str) -> None:
+        """A delete of a held instance in a ``delete_many()`` that was cut.
+
+        The next one has to find what the cut one deleted. Of an item that is stored, only the library knows whether
+        its delete was sent.
+        """
+        state = schema_of(type(step.instance)).state(step.instance)
+        kept = [write.mode for write in state.pending or ()] if state is not None else []
+        sent = kept.count("delete") > sum(pending.kind == "delete" for pending in step.held.pending)
+        assert not gone or "delete" in kept, f"{what} was cut, and {step} does not know of its delete"
+        if kept == ["delete"]:  # it was told that the item is gone, which ends what was pending
+            step.held.pending = [entry]
+        elif sent:
+            step.held.pending = [*step.held.pending, entry][-PENDING_WRITES:]
+
+    def predict_each(self, steps: list[Any], items: Mapping[Any, dict[str, Any]]) -> list[Outcome]:
+        """What the ``delete()`` alone of each step would do."""
+        outcomes = []
+        for step in steps:
+            operation = Operation([step])
+            settling = self.settling(operation, items)
+            outcomes.append(self.predict(operation, self.reference, self.versions_of(items), settling=settling))
+        return outcomes
 
     def cancelling(self, fault: str, settling: str | None) -> dynamoxy.Middleware:
         """Middleware that cancels the operation's task before its n-th call is sent, or after it answered.

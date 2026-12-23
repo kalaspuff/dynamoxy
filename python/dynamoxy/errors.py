@@ -29,6 +29,7 @@ DynamoDB also carry ``.code`` (e.g. ``"ConditionalCheckFailedException"``), ``.m
     │   ├── ClockSkewError               the host's clock is more than 5 minutes off
     │   ├── ResourceNotFoundError, ResourceInUseError, LimitExceededError, AccessDeniedError, ...
     ├── UnprocessedItemsError            a managed batch could not finish (.unprocessed, .error)
+    ├── ItemsNotDeletedError             delete_many() left items (.failed, .deleted, .error)
     ├── TransportError                   a network failure or a timeout: safe to try again
     ├── WriteOutcomeUnknownError         a write may have been applied, or not (.item)
     ├── AfterHookError                   an after_* hook failed; the write was applied (.hook, .error)
@@ -88,6 +89,7 @@ __all__ = [
     "CredentialsError",
     "DuplicateItemError",
     "DynamoxyError",
+    "FailedDelete",
     "FieldError",
     "IdempotentParameterMismatchError",
     "InternalServerError",
@@ -97,6 +99,7 @@ __all__ = [
     "ItemDecodeError",
     "ItemNotFoundError",
     "ItemTooLargeError",
+    "ItemsNotDeletedError",
     "LimitExceededError",
     "ReplicatedWriteConflictError",
     "ResourceInUseError",
@@ -534,6 +537,60 @@ def unprocessed_items_error(
     if stats is not None:  # None: a middleware answered the batch
         incomplete.attempts, incomplete.throttles, incomplete.requests, incomplete.duration = stats
     return incomplete
+
+
+@dataclass(frozen=True, slots=True)
+class FailedDelete:
+    """An item that ``delete_many()`` did not delete: one of :attr:`ItemsNotDeletedError.failed`.
+
+    Attributes:
+        target: The instance or key, as it was given.
+        key: The key of the item as stored.
+        error: Why it was not deleted, as ``delete()`` would raise it (:class:`VersionConflictError`,
+            :class:`UniqueConstraintError`, what its ``before_delete`` hook raised, ...). ``None``: it was not tried, as
+            the call stopped before (see :attr:`ItemsNotDeletedError.error`).
+    """
+
+    target: Any = field(repr=False)
+    key: dict[str, Any] = field(repr=False)
+    error: Exception | None = None
+
+
+class ItemsNotDeletedError(DynamoxyError):
+    """``delete_many()`` did not delete every item; the others were deleted, with their guard items.
+
+    Unlike :class:`UnprocessedItemsError`, whose writes are unconditional, it holds items whose conditions failed. Don't
+    send their keys to a batch write, which would leave their guard items. Making the same call again is safe. It
+    helps where ``.retryable`` is true; an item that another writer changed (:class:`VersionConflictError`) has to be
+    read again first.
+
+    Attributes:
+        failed: A :class:`FailedDelete` for each item that was not deleted, or may not have been
+            (:class:`WriteOutcomeUnknownError`).
+        deleted: How many items were deleted.
+        error: What stopped the call before every item was tried (throttling after the retries, a transport error, a
+            missing permission), also the exception's ``__cause__`` unless an ``after_delete`` hook failed, whose error
+            is the cause then. ``None``: every item was tried, and each one's own error says why it stays.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failed: Sequence[FailedDelete] = (),
+        deleted: int = 0,
+        error: Exception | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message: str | None = message
+        self.failed: tuple[FailedDelete, ...] = tuple(failed)
+        self.deleted = deleted
+        self.error = error
+        # Whether the same call may succeed later: an unknown outcome settles then, too.
+        reasons = [one.error if one.error is not None else error for one in self.failed]
+        self.retryable: bool = bool(reasons) and all(
+            isinstance(reason, WriteOutcomeUnknownError) or getattr(reason, "retryable", False) for reason in reasons
+        )
 
 
 @dataclass(frozen=True, slots=True)

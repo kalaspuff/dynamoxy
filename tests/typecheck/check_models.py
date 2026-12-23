@@ -246,6 +246,14 @@ async def transactions(client: dynamoxy.Client, ada: User, wallet: Wallet) -> No
             assert_type(kind, Literal["put", "delete", "get"])
             assert_type(item, dict[str, Any])
 
+    users = client.model(User)
+    try:
+        assert_type(await users.delete_many(users.query(User.user_id.eq("u1"))), int)
+        await users.delete_many([ada, User.user_id.eq("u1")], concurrency=2)
+    except dynamoxy.ItemsNotDeletedError as error:
+        assert_type(error.failed, tuple[dynamoxy.FailedDelete, ...])
+        assert_type(error.failed[0].error, Exception | None)
+
     user, other = await client.transact_get(
         Get(User, User.user_id.eq("u1")), Get(Wallet, dynamoxy.attr(Wallet.wallet_id).eq("w1"))
     )

@@ -16,6 +16,13 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   whose keys could be read in two ways are refused when the class is defined, a key in another form than the model writes
   is an `ItemDecodeError` naming the key's attribute, and conditions, filters and projections of such a field raise
   `ValidationError` instead of matching nothing ([guide](docs/guides/single-table-design.md#values-that-only-the-keys-hold), #281).
+- **Many items of a model with `unique` fields can be deleted in one call.** `users.delete_many(instances, keys or a query)`
+  deletes them with their guard items, in transactions of up to 100 operations, each item on the conditions of `delete()`: 1,000 items with one
+  unique value take 20 requests rather than 1,000, for the same write units. An item that another writer changed does not keep the others:
+  the call deletes the rest and raises `ItemsNotDeletedError`, whose `.failed` has each item left and why. Making the
+  same call again is safe, also after a lost answer or a cancellation. `batch_delete()` still refuses such models, and its error
+  names the new method ([guide](docs/guides/constraints-and-concurrency.md#unique-values),
+  [recipe for an item collection](docs/guides/single-table-design.md#deleting-an-item-collection), #282).
 
 ### Changed
 
