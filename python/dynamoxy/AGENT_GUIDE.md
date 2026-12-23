@@ -409,8 +409,8 @@ Derive a stored value from others in a `before_save` hook: pydantic's "after" mo
 validators run on every assignment, so one that assigns calls itself without end.
 A union of pydantic models (a discriminated union such as `list[Paragraph | Image]`) is not
 stored: the first use of the model raises `TypeError`; give the field a codec of its own
-(`UseCodec`, a `dynamoxy.codecs.Codec` around pydantic's `TypeAdapter`). mypy reads the models
-with and without pydantic's mypy plugin (`plugins = ["pydantic.mypy"]`); with the plugin, set
+(`UseCodec`, a `dynamoxy.codecs.Codec` around pydantic's `TypeAdapter`). With pydantic's
+mypy plugin (`plugins = ["pydantic.mypy"]`), set
 `init_typed = true` and `init_forbid_extra = true` in its `[pydantic-mypy]` section, or it types
 constructor values as `Any` and takes any keyword.
 
@@ -636,7 +636,7 @@ short) and for models with an entity type or unique attributes (whose reads carr
 dynamoxy adds); only the items returned are decoded.
 
 `.prefetch(pages=1)` makes iteration, `pages()` and `all()` request up to `pages` pages ahead of your
-loop's work (exports, migrations), with the same results, cursors and errors.
+loop's work, with the same results, cursors and errors.
 
 One stored item that does not decode raises `ItemDecodeError` and stops a query, scan or
 `batch_get()`, before any item of its page is returned. Jobs that must read the others pass a
