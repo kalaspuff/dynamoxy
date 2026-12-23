@@ -1673,6 +1673,7 @@ class Repository[M]:
             assert earlier.prepared is not None
             item, changed, _ = earlier.prepared
             if mode == "create" and self._same_values(item, written, changed):
+                state.pending = None  # the call succeeds: the next one is another write, not its retry
                 await earlier.finalize(None)  # the earlier attempt created it
                 return instance
         adapter = self.schema.adapter
@@ -1857,6 +1858,7 @@ class Repository[M]:
         stored, repository = state.stored, state.repository
         self._assign_written(instance, item, "update")
         if earlier.call is not None and self._same_update(earlier.call, (tuple(actions), condition, upsert)):
+            state.pending = None  # the call succeeds: the next one is another update, not its retry
             if earlier.after is not None:
                 await earlier.after()
             return instance
@@ -2932,8 +2934,17 @@ class Repository[M]:
         except BaseException as error:
             self._restore_unsettled(target, state, pending, kept, stored, repository)
             landed = self._landed(error, pending, earlier)
-            if landed is None:
+            deleted = next((write for write in reversed(pending) if write.mode == "delete"), None)
+            gone = isinstance(error, ConditionalCheckFailedError) and error.item is None
+            if landed is None and not (gone and deleted is not None):
                 raise
+        if landed is None:
+            # An earlier delete of the instance, cut on its way, was applied meanwhile (ADR 0044).
+            assert deleted is not None
+            state.pending = None
+            self._emit_settled("delete")
+            await deleted.finalize(None)
+            return None
         others = [write for write in state.pending or () if write is not earlier]
         return await self._settle_by_delete(target, condition, state, others, *landed, token=token)
 
