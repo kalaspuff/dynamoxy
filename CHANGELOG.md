@@ -24,6 +24,27 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   names the new method ([guide](docs/guides/constraints-and-concurrency.md#unique-values),
   [recipe for an item collection](docs/guides/single-table-design.md#deleting-an-item-collection), #282).
 
+### Changed
+
+- A call whose time runs out while it waits for credentials raises a `CredentialsError` that names their source and is
+  `.retryable`; it was a `TransportError`. `CredentialsError.retryable` is now true when the source was slow or down.
+- Credentials without an expiry (keys in the environment or a profile file) are loaded once, and again when DynamoDB
+  refuses them, instead of every 15 minutes.
+
+### Fixed
+
+- **Calls go on while the source of the AWS credentials is slow or down.** They were renewed in the calls themselves, seconds
+  before they expired, so a container endpoint, STS or metadata service that hung or failed stalled and failed every call, although
+  the credentials were still valid. They are now renewed 15 minutes ahead (halfway for shorter lifetimes) without holding up
+  any call, and a failure reaches calls only once they have expired ([guide](docs/guides/deployment.md#credentials-in-production)).
+- Credentials that DynamoDB refuses (a revoked session, rotated keys) are loaded again and the request is sent once more. They
+  were used until they expired.
+- With a `profile=` or `AWS_PROFILE` that does not exist, on a host with a role, the role's credentials were loaded
+  once and never renewed.
+- Requests to the container and instance metadata endpoints no longer go to the proxy of `HTTP_PROXY`.
+- `CredentialsError` says what failed and what to do, in a sentence. It was a dump of the SDK's error, which could hold the output of a
+  `credential_process` or the URL of the container endpoint.
+
 ## [0.9.1] - 2026-12-23
 
 This release fixes bugs that could store wrong data without an error: in upserts of models with `unique` fields,

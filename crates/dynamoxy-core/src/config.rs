@@ -18,7 +18,8 @@ pub struct RetryConfig {
     pub base_delay: f64,
     /// Longest delay between attempts, in seconds.
     pub max_delay: f64,
-    /// Retry requests that timed out, lost their connection or got an answer that cannot be read.
+    /// Retry requests that timed out, lost their connection or got an answer that cannot be read, or
+    /// got no credentials because their source was slow or down.
     /// Such a write may already have been applied: writes that would apply twice are not sent again (see [`crate::client`]).
     pub retry_timeouts: bool,
     /// Time limit of a call across all its attempts and backoff, in seconds (`None`: only
@@ -32,8 +33,8 @@ pub struct RetryConfig {
     /// Longest delay after throttling and between rounds of unprocessed items, in seconds.
     pub throttle_max_delay: f64,
     /// Tokens of the client's retry budget (`None`: no budget). A retry after throttling takes
-    /// [`crate::retry::THROTTLING_RETRY_COST`] tokens, one after a conflict none
-    /// ([`crate::ServiceError::is_conflict`]), any other retry [`crate::retry::RETRY_COST`]; a call
+    /// [`crate::retry::THROTTLING_RETRY_COST`] tokens, one after a conflict
+    /// ([`crate::ServiceError::is_conflict`]) or for want of valid credentials none, any other retry [`crate::retry::RETRY_COST`]; a call
     /// that succeeds at once gives one back, one that succeeds after retries the cost of its last
     /// retry that took any. When too few are left, calls stop
     /// retrying.

@@ -14,7 +14,7 @@ the pipelines and the invariants you must preserve.
 crates/dynamoxy-core/src/        Rust core (no Python)
   client.rs (+ client/tests.rs)  retries, timeouts, events, metrics, managed batches, waiters
   backend/mod.rs                 the Backend port (one method per DynamoDB operation)
-  backend/aws/                   AWS SDK adapter; errors.rs classifies every SDK error
+  backend/aws/                   AWS SDK adapter; errors.rs classifies every SDK error; credentials.rs renews credentials
   backend/memory/                in-memory DynamoDB (items, query, batch, transact, partiql, admin)
   expr/                          expression language: parser, eval, update, projection, reserved words
   value/ types/                  AttributeValue, Number, item sizes; operation inputs/outputs

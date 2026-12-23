@@ -132,12 +132,37 @@ dynamoxy.Client(credentials=dynamoxy.Credentials(access_key_id, secret_access_ke
 - `profile=` only selects the profile of step 2. Environment variables still come first: with
   `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` set, `profile="dev"` does not change the
   credentials, and its calls go to the account of those keys.
-- Credentials are resolved on the first request, not when the client is created or connects, and
-  the SDK refreshes temporary credentials before they expire. A `profile=` that does not exist
-  provides none, and the chain goes on: on a host with a role, calls use the role's credentials. When no
-  source provides any, the first request raises `CredentialsError` (never retried).
+- Credentials are resolved on the first request, not when the client is created or connects. A
+  `profile=` that does not exist provides none, and the chain goes on: on a host with a role, calls use
+  the role's credentials. When no source provides any, the first request raises `CredentialsError`
+  (not `.retryable`).
 
 Use roles (instance profiles, ECS task roles, IRSA, Lambda roles) rather than static keys.
+
+### Credentials in production
+
+Credentials of roles expire, and dynamoxy renews them ([ADR 0063](../adr/0063-credentials-are-renewed-ahead-by-no-call.md)):
+
+- **Well ahead**: 15 minutes before they expire, or halfway when they last less than 30 minutes. A call
+  starts the load and goes on without waiting for it. An idle client loads nothing; its next call after the expiry
+  waits for new ones.
+- **An outage of the source is not one of your calls.** While the credentials in hand are valid, calls use them and the
+  load is tried again every few seconds, up to a minute apart. Once they have expired, calls wait, retry like
+  any transient failure, and raise a `CredentialsError` that is `.retryable` and names the source. Credentials of
+  EC2 instance roles are used past their expiry while the metadata service is down.
+- **When DynamoDB refuses them** (`ExpiredTokenException`, `UnrecognizedClientException`: a revoked session, rotated keys),
+  the client loads them again and sends the request once more. So keys that a tool rotates in `~/.aws/credentials` are
+  picked up without a restart. A second refusal raises `AccessDeniedError`; while DynamoDB
+  refuses everything, the source is asked again after 10 seconds, then less often, down to once a minute. Static `credentials=` cannot be
+  loaded again: create a new client.
+- **A slow first load** counts against the first call's `timeout`. Load the credentials before you serve
+  traffic, with a cheap read at startup, when their source takes long.
+- **Proxies**: with `HTTPS_PROXY` or `HTTP_PROXY`, requests to the container and instance metadata addresses and to
+  `localhost` never go to the proxy; requests to STS and SSO do, unless `NO_PROXY` names them.
+- **`credential_process`** has 30 seconds. Give the command a timeout of its own: one that hangs blocks no call
+  longer than its `timeout`, but it is not killed.
+
+`CredentialsError` messages say what failed and what to do, and leave out what the source answered or printed.
 
 ## Region
 

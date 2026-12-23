@@ -138,11 +138,19 @@ fn ends_batch(error: &Error) -> bool {
     !error.is_retryable() || error.kind() == Some(ErrorKind::ClockSkew)
 }
 
+/// Whether `error` ends a call with `retry_timeouts` off: DynamoDB, or the source of the
+/// credentials, did not answer.
+fn is_unanswered(error: &Error) -> bool {
+    matches!(error, Error::Transport { .. } | Error::Credentials { .. })
+}
+
 /// The tokens a retry after `error` takes from the retry budget. A conflict costs none: DynamoDB
 /// answered, about items that others write too, which says nothing about the calls the budget is
-/// shared with ([`crate::ServiceError::is_conflict`]).
+/// shared with ([`crate::ServiceError::is_conflict`]). Nor does an attempt that got no credentials: it
+/// sent nothing, and the load it waited for is shared, with a rest of its own. Nor the one retry with
+/// credentials loaded anew, which every call in flight needs at the same time.
 fn retry_cost_of(error: &Error) -> u32 {
-    if error.is_conflict() {
+    if error.is_conflict() || matches!(error, Error::Credentials { .. }) || error.renews_credentials() {
         0
     } else if error.backs_off_as_throttling() {
         THROTTLING_RETRY_COST
@@ -627,7 +635,7 @@ fn answers_nothing(error: &Error) -> bool {
                 )
         }
         Error::OutcomeUnknown { .. } | Error::Config(_) => false,
-        Error::Validation(_) | Error::Transport { .. } | Error::Credentials(_) | Error::Shutdown => true,
+        Error::Validation(_) | Error::Transport { .. } | Error::Credentials { .. } | Error::Shutdown => true,
     }
 }
 
@@ -1132,6 +1140,8 @@ impl Client {
         let mut previous: Option<Error> = None;
         // Whether an attempt was retried after a clock skew error (only one is).
         let mut skew_retried = false;
+        // Whether an attempt was retried with credentials loaded anew (only one is).
+        let mut credentials_renewed = false;
         let result = loop {
             // Calls in progress finish their retries after `close()`; new calls are refused.
             if attempts == 0 && !safety.lookup && self.is_closed() && !is_admitted() {
@@ -1214,15 +1224,24 @@ impl Client {
             let result = match result {
                 Ok(result) => result.map_err(|error| error.with_operation(operation.as_str())),
                 Err(_) => {
-                    let sent = progress.may_have_sent();
-                    let what = if sent { "no response" } else { "not sent: no connection" };
-                    let message = if timeout < config.timeout() {
+                    let within = if timeout < config.timeout() {
                         let left = timeout.as_secs_f64();
-                        format!("{what} within the {left:.3} seconds left of {}", limit.describe(config))
+                        format!("within the {left:.3} seconds left of {}", limit.describe(config))
                     } else {
-                        format!("{what} within {} seconds (timeout)", config.timeout)
+                        format!("within {} seconds (timeout)", config.timeout)
                     };
-                    Err(Error::Transport { operation: operation.as_str(), message, retryable: true, sent })
+                    let sent = progress.may_have_sent();
+                    match progress.awaited_credentials() {
+                        Some(source) => Err(Error::Credentials {
+                            message: format!("they did not arrive {within}: {source} (nothing was sent to DynamoDB)"),
+                            retryable: true,
+                        }),
+                        None => {
+                            let what = if sent { "no response" } else { "not sent: no connection" };
+                            let message = format!("{what} {within}");
+                            Err(Error::Transport { operation: operation.as_str(), message, retryable: true, sent })
+                        }
+                    }
                 }
             };
             let error = match result {
@@ -1251,6 +1270,11 @@ impl Client {
             if skewed && std::mem::replace(&mut skew_retried, true) {
                 break Err(error.with_skew_persisting());
             }
+            // The same for refused credentials, which the next attempt loads again.
+            let renews = error.renews_credentials();
+            if renews && std::mem::replace(&mut credentials_renewed, true) {
+                break Err(error.with_credentials_refused_again());
+            }
             // Also on the last attempt: one that may have been applied leaves the outcome unknown
             // whether or not attempts are left.
             if error.may_have_been_applied() {
@@ -1274,7 +1298,7 @@ impl Client {
             }
             // `retry_timeouts=False`: the caller decides. A write that may have been applied is
             // settled below like one out of attempts, so it does not leave as a retryable error.
-            if matches!(error, Error::Transport { .. }) && !config.retry.retry_timeouts {
+            if is_unanswered(&error) && !config.retry.retry_timeouts {
                 break Err(error);
             }
             if attempts >= config.retry.max_attempts {
@@ -1290,7 +1314,7 @@ impl Client {
                 });
                 break Err(error);
             }
-            let delay = if skewed {
+            let delay = if skewed || renews {
                 Duration::ZERO
             } else if error.backs_off_as_throttling() {
                 throttle_backoff(&config.retry, attempts)
@@ -1305,7 +1329,7 @@ impl Client {
                 break Err(error);
             }
             // Nor one the retry budget has no tokens left for: the dependency is failing for
-            // other calls too (a retry after a conflict needs none).
+            // other calls too (some retries need none: `retry_cost_of`).
             let cost = retry_cost_of(&error);
             if let Some(budget) = &self.inner.budget
                 && !budget.take(cost)
@@ -2399,8 +2423,8 @@ impl Client {
     fn stop_reason(&self, error: &Error) -> &'static str {
         match error {
             error if ends_batch(error) => "not_retried",
-            // The batch's time was over before the request began.
-            Error::Transport { sent: false, .. } => {
+            // The batch's time was over before the request was sent.
+            Error::Transport { sent: false, .. } | Error::Credentials { .. } => {
                 self.past_deadline(Duration::ZERO).map_or("retry_timeouts", Limit::reason)
             }
             _ => "retry_timeouts",
@@ -2408,8 +2432,8 @@ impl Client {
     }
 
     /// Whether a managed batch sends a chunk again in its next round after its request failed
-    /// with `error` after `attempts` attempts: a retryable error, but no timeout or lost
-    /// connection with `retry_timeouts` off (nothing is sent again after one; the chunk is
+    /// with `error` after `attempts` attempts: a retryable error, but with `retry_timeouts` off
+    /// none that [`is_unanswered`] (nothing is sent again after one; the chunk is
     /// reported with the error, and the other chunks go on). A clock skew error is sent again
     /// once (`skew_resent`), and only when the request's own call did not retry it already
     /// (`max_attempts=1`, or its attempts ran out before it): the SDK corrected its clock from
@@ -2422,8 +2446,7 @@ impl Client {
             }
             return (false, error.with_skew_persisting());
         }
-        let resend = !ends_batch(&error)
-            && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }));
+        let resend = !ends_batch(&error) && (self.inner.config.retry.retry_timeouts || !is_unanswered(&error));
         (resend, error)
     }
 

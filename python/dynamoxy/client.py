@@ -140,7 +140,9 @@ class RetryPolicy:
             again; other writes, and answers that the earlier attempt may have caused (a failed
             condition, old values), raise ``WriteOutcomeUnknownError``. When ``False``, nothing is
             sent again after such an attempt: writes raise ``WriteOutcomeUnknownError``, reads,
-            batch writes and table operations a retryable ``TransportError``.
+            batch writes and table operations a retryable ``TransportError``. The same goes for
+            attempts that got no credentials because their source was slow or down: they sent
+            nothing, and with ``False`` the first one raises a retryable ``CredentialsError``.
         total_timeout: Time limit of a call across all its attempts and delays, in seconds (or a
             ``timedelta``); ``None`` (the default) leaves only ``max_attempts`` and each
             attempt's ``timeout`` to bound it. No retry starts when its delay would end past the
@@ -157,11 +159,11 @@ class RetryPolicy:
             items, in seconds (or a ``timedelta``).
         budget: Tokens of the client's retry budget, shared by all its calls (``None`` disables
             it; at least 14). A retry after throttling takes 5 tokens, one after a conflict with
-            other writes of the same item none, any other retry 14 (a managed batch sending a
-            failed request again in a new round too); a call that succeeds at once gives one
-            back, one that succeeds after retries the tokens of its last retry that took any.
-            When too few are left, calls stop retrying and raise their error
-            (``request.gave_up`` with ``reason="retry_budget"``), so that an outage or heavy
+            other writes of the same item or for want of valid credentials none, any other retry
+            14 (a managed batch sending a failed request again in a new round too); a call that
+            succeeds at once gives one back, one that succeeds after retries the tokens of its
+            last retry that took any. When too few are left, calls stop retrying and raise their
+            error (``request.gave_up`` with ``reason="retry_budget"``), so that an outage or heavy
             throttling is not multiplied by ``max_attempts``.
     """
 
@@ -346,7 +348,7 @@ class Client:
         region: AWS region (default: from the environment or profile).
         endpoint_url: A DynamoDB-compatible endpoint (DynamoDB Local, MiniStack, VPC endpoint).
         profile: Named AWS profile (credentials and ``AWS_REGION`` of the environment win over it).
-        credentials: Static credentials (default: the AWS credential chain).
+        credentials: Static credentials (default: the AWS credential chain, renewed ahead of its expiry).
         timeout: Time limit of one attempt of a request, connecting included (seconds or
             ``timedelta``; ``float("inf")``: no limit).
         connect_timeout: Time limit to establish a connection.
