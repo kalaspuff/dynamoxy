@@ -39,7 +39,9 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
 6. **Queries** (4): `where()` takes one sort key condition, other attributes go in `filter()`;
    mistakes DynamoDB would refuse raise `ValidationError` before the request. `KEYS_ONLY`/`INCLUDE`
    global indexes need `.hydrate()` or `.project(...)`. `consistent=True` to read your own
-   writes (not on a global index). Paginate with `page()`/`cursor`/`after(cursor)`.
+   writes (not on a global index). Paginate with `page()`/`cursor`/`after(cursor)`. One stored item
+   that does not decode stops a read with `ItemDecodeError`; jobs that must go on pass
+   `.on_decode_error(handler)` (`batch_get(keys, on_decode_error=handler)`).
 7. **Invariants** (6-8): `field(unique=True)`, `version()` for concurrent edits, `condition=` for
    business rules, `client.transaction()` for multi-item changes. After making a field with stored
    items unique, run `verify_unique()` and `repair_unique()`.

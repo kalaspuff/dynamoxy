@@ -1523,7 +1523,11 @@ class Deadline:
     @property
     def remaining(self) -> float | None:
         """The seconds left before the deadline (0 once it passed), or ``None`` before the block."""
-        return None if self._at is None else max(0.0, self._at - time.monotonic())
+        if self._at is None:
+            return None
+        # At most the block's length: (now + 30) - now can round to a hair above 30 when both
+        # clock reads fall in one tick (Windows' monotonic clock ticks about every 15 ms).
+        return min(self._seconds, max(0.0, self._at - time.monotonic()))
 
     @property
     def expired(self) -> bool:

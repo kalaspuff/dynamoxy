@@ -97,7 +97,14 @@ from dynamoxy.expressions import (
     as_condition,
     or_,
 )
-from dynamoxy.query import ItemCheck, Query, QueryKeys, Scan
+from dynamoxy.query import (
+    ItemCheck,
+    Query,
+    QueryKeys,
+    Scan,
+    check_decode_error_handler,
+    report_decode_error,
+)
 from dynamoxy.schema import (
     WRITE_ID_ATTRIBUTE,
     EntityClaims,
@@ -115,6 +122,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
 
     from dynamoxy.client import Client
+    from dynamoxy.query import DecodeErrorHandler
     from dynamoxy.schema import GlobalIndex, HookPoint, LocalIndex
     from dynamoxy.table import Table
 
@@ -1136,14 +1144,29 @@ class Repository[M]:
         return await self.scan(index=index, consistent=consistent).count()
 
     async def batch_get(
-        self, keys: Iterable[KeyValue[M] | tuple[KeyValue[M], ...] | Mapping[str, Any]], *, consistent: bool = False
+        self,
+        keys: Iterable[KeyValue[M] | tuple[KeyValue[M], ...] | Mapping[str, Any]],
+        *,
+        consistent: bool = False,
+        on_decode_error: DecodeErrorHandler | None = None,
     ) -> list[M]:
         """Reads many items by key; missing keys are skipped and order follows ``keys``.
 
         Keys are values of the key field (``User.user_id.eq("u1")``), tuples of them for keys of
         several fields, or stored keys (``User.key(...)``); plain values are deprecated. Keys
         whose item is another model's, or a guard item, are skipped as missing (see :meth:`get`).
+
+        ``on_decode_error`` is given each stored item that does not decode, once, with its
+        ``ItemDecodeError``, and the other items are returned (see
+        :meth:`dynamoxy.query.Query.on_decode_error`).
+
+        Raises:
+            ItemDecodeError: A stored item does not decode, and there is no ``on_decode_error``.
+            UnprocessedItemsError: DynamoDB left keys unprocessed after the retries. No item was
+                decoded, and ``on_decode_error`` not called.
         """
+        if on_decode_error is not None:
+            check_decode_error_handler(on_decode_error)
         keys = list(keys)
         for key in keys:
             first = key[0] if isinstance(key, tuple) and key else key
@@ -1172,9 +1195,24 @@ class Repository[M]:
         found = {identity(item): item for item in output["items"].get(self.table_name, [])}
         result: list[M] = []
         for key in stored:
-            instance = self._found(found.get(identity(key)))
-            if instance is not None:
-                result.append(instance)
+            try:
+                instance = self._found(found.get(identity(key)))
+            except ItemDecodeError as error:
+                if on_decode_error is None:
+                    raise
+                failure = error
+            else:
+                if instance is not None:
+                    result.append(instance)
+                continue
+            await report_decode_error(
+                self.client,
+                on_decode_error,
+                failure,
+                found.pop(identity(key)),  # reported once, also when its key is given twice
+                table=self.table_name,
+                operation="BatchGetItem",
+            )
         return result
 
     # ---- writes ---------------------------------------------------------------------------
