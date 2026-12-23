@@ -20,6 +20,12 @@ keeping the count in `put()` would not cover delete-and-create.
   `TypeError` when the model is used (its schema is built).
 * Updates set the new token (`SET version = :token`) instead of adding 1, so the new version is
   known without reading the item, also to templates that render it.
+* An update that is sent again after a lost answer (`UpdateItem` that only sets values) stores
+  another version with each attempt: the attempt's number is added to the token's last two digits.
+  An update by key checks no version, so its second attempt may follow another writer's write, and
+  would put the first one's version back on an item that holds more: an instance read in between
+  passed its check then and replaced that write. The write id stays the same, by which an unknown
+  outcome settles. A `put()` sent again stores the whole item that its version stands for.
 * The operations of a transaction with an idempotency token derive their tokens from the token
   and their position, so that the same transaction planned again (an application's retry) sends
   the same request, which DynamoDB requires of a repeated token.

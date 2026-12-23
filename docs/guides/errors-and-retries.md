@@ -576,7 +576,9 @@ may have caused itself, and never applies a write twice:
 - Transactions are sent again: their idempotency token makes the second attempt return the
   first one's result.
 - Writes that apply once even when sent twice are sent again: `put()`, `delete()`, and updates
-  that only `SET` values, `REMOVE` attributes or add to and remove from sets.
+  that only `SET` values, `REMOVE` attributes or add to and remove from sets. Each attempt of an
+  update stores a `version()` of its own, so that an instance read between two of them never passes
+  its version check on what another writer stored since.
 - Updates that would apply twice are not sent again (`add()` and `increment()` of numbers,
   `append()`, `SET n = n + 1` in PartiQL): the call raises `WriteOutcomeUnknownError`. So does
   every change of a list's element: `remove()` of one, and `delete()` of all that the set in it

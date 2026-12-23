@@ -997,7 +997,7 @@ impl PyCoreClient {
     }
 
     /// `UpdateItem`.
-    #[pyo3(signature = (table_name, key, *, update_expression = None, condition_expression = None, expression_attribute_names = None, expression_attribute_values = None, return_values = "NONE", return_values_on_condition_check_failure = "NONE", return_consumed_capacity = "NONE", return_item_collection_metrics = false))]
+    #[pyo3(signature = (table_name, key, *, update_expression = None, condition_expression = None, expression_attribute_names = None, expression_attribute_values = None, return_values = "NONE", return_values_on_condition_check_failure = "NONE", return_consumed_capacity = "NONE", return_item_collection_metrics = false, version = None))]
     #[allow(clippy::too_many_arguments)]
     fn update_item<'py>(
         &self,
@@ -1012,6 +1012,7 @@ impl PyCoreClient {
         return_values_on_condition_check_failure: &str,
         return_consumed_capacity: &str,
         return_item_collection_metrics: bool,
+        version: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let input = UpdateItemInput {
@@ -1034,7 +1035,7 @@ impl PyCoreClient {
             )?,
             return_item_collection_metrics,
         };
-        self.run(py, async move { finish(client.update_item(input).await, write_output) })
+        self.run(py, async move { finish(client.update_item_versioned(input, version.as_deref()).await, write_output) })
     }
 
     /// `DeleteItem`.

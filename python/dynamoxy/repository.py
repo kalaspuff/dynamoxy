@@ -197,6 +197,15 @@ def new_version(seed: str | None = None) -> str:
     return hashlib.sha256(seed.encode()).hexdigest()[:16]
 
 
+def _same_version(stored: Any, version: Any) -> bool:
+    """Whether ``stored`` is the ``version`` of an update, or the one that a later attempt of it stored.
+
+    The attempts of an update differ in the last two digits (``renewed_version`` in ``client.rs``): an
+    update applied twice must not put its version back over another writer's (ADR 0022).
+    """
+    return isinstance(stored, str) and isinstance(version, str) and stored[:-2] == version[:-2]
+
+
 def new_write_id(seed: str | None = None) -> str:
     """An id for one write (64 bits as hex text), stored in the item's ``_wid``.
 
@@ -413,6 +422,8 @@ class _WritePlan:
         # (encoded; None: the model has none), by which its next update() settles it (ADR 0044).
         self.call: tuple[tuple[UpdateAction, ...], Condition | None, bool] | None = None
         self.new_version: Any = None
+        # The version an update stores, of an instance or not; one sent again stores another (_same_version).
+        self.stores_version: str | None = None
         # The instance a write of an instance writes (also a put's or a delete's), on which a
         # transaction cut after it was sent keeps the write pending (ADR 0046).
         self.owner: Any = None
@@ -507,6 +518,8 @@ class _WritePlan:
             operation = dict(self.plan.operations[0])
             kind = operation.pop("kind")
             method, name, returns = _SINGLE_OPERATIONS[kind]
+            if kind == "update":  # each attempt stores a version of its own (ADR 0022)
+                operation["version"] = self.stores_version
             try:
                 output = await client.call(
                     method,
@@ -2185,7 +2198,7 @@ class Repository[M]:
         for write in reversed(pending):
             if write.mode != "update" or write.write_id is None or item.get(WRITE_ID_ATTRIBUTE) != write.write_id:
                 continue
-            if version is None or stored_identity(item.get(version.attribute)) == stored_identity(write.new_version):
+            if version is None or _same_version(item.get(version.attribute), write.new_version):
                 return write
         return None
 
@@ -2710,6 +2723,7 @@ class Repository[M]:
             guarded=guarded,
         )
         write.evaluated = evaluated
+        write.stores_version = stored_version
         if instance is not None:
             write.call = (tuple(actions), condition, upsert)
             write.new_version = stored_version
