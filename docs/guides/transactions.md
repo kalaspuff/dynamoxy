@@ -99,7 +99,8 @@ values it never saw. The commit succeeded either way, so `commit()` does not rai
 that read fails or the item is gone, the instance forgets its stored copy, as if it had not been
 loaded. After a read that failed it holds values from before the commit, so that `save()`, `put()`, a batch
 put, or a put or save in another transaction raises `ConditionalCheckFailedError`, or
-`VersionConflictError` for a model with a version, until you `refresh()` it.
+`VersionConflictError` for a model with a version, until you `refresh()` it
+([an instance behind its item](errors-and-retries.md#an-instance-behind-its-item)).
 
 Every instance is updated before the first `after_*` hook runs. When the commit is cancelled
 after DynamoDB applied it (`asyncio.timeout()`, a cancelled request), the instances are final

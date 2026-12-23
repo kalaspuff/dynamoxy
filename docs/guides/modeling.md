@@ -358,7 +358,7 @@ class Customer(dynamoxy.Model, table="customers"):
 | `before_save`, `after_save` | `create`, `put`, `save` (`customer.save()` too), batch puts, transactions | `before_save` may change the instance, and runs before validation; `patch()` and `dynamoxy.changes()` run it on a copy, to store what a save would ([partial updates](writing-data.md#partial-updates-from-a-dict)) |
 | `before_update`, `after_update` | `update()` of an instance, in repositories and transactions, and the instance's `update()`, `add()`, `increment()`, `decrement()` | the update writes its actions only, so changes `before_update` makes to the instance are not stored; `after_update` sees the refreshed instance |
 | `before_delete`, `after_delete` | `delete()` of an instance (`customer.delete()` too), batch deletes, transactions | |
-| `after_load` | every item a repository decodes | migrate old shapes in memory |
+| `after_load` | every item a repository decodes | migrate old shapes in memory; one that raises on the item an `update()` left does not undo the update: `refresh()` the instance before saving it |
 
 Raising in a `before_*` hook aborts the write (in a transaction, the whole transaction). Writes by
 key (`customers.update(Customer.customer_id.eq("c1"), ...)`,

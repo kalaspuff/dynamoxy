@@ -1860,3 +1860,213 @@ async def test_an_instance_behind_its_item_is_saved_after_it_was_deleted(client:
     await counters.delete(counter)
     await counters.save(counter)
     assert await _hits(client) == counter.hits == 0
+
+
+class Labelled(Model, table="retried-labelled"):
+    """A version, a unique field, and an attribute rendered from two others."""
+
+    slip_id: Attr[str] = partition_key()
+    name: Attr[str] = field(unique=True)
+    title: Attr[str] = field(default="old")
+    note: Attr[str] = field(default="none")
+    label: Attr[str] = field(template="{title}/{note}")
+    version: Attr[str] = dynamoxy.version()
+
+
+@pytest.mark.parametrize("read", ["", "applied, read refused"])
+@pytest.mark.parametrize("by", ["update", "transaction"])
+@pytest.mark.parametrize("model", [NamedSlip, Labelled])
+async def test_an_update_of_an_instance_behind_its_item_is_not_evaluated_on_its_values(
+    client: dynamoxy.Client, model: Any, by: str, read: str
+) -> None:
+    """Its version is the item's, but its values miss what another writer changed before that."""
+    late, slips, key = await _late(client, model), client.model(model), model.slip_id.eq("s1")
+    await slips.create(model(slip_id="s1", name="a"))
+    others = [lambda: slips.update(key, model.title.set("theirs"))]
+
+    async def between(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "TransactWriteItems" and others:
+            await others.pop()()  # after the read that the update plans with
+        return await call_next(request)
+
+    client.use(between)
+    late.script = ["applied, read refused"]
+    slip = await slips.update(key, model.name.set("b"))
+    assert (slip.name, slip.title) == ("b", "old")
+    action = model.name.set("c") if model is NamedSlip else model.note.set("n")
+    late.script = [read]
+    if by == "update":
+        await slips.update(slip, action)
+    else:
+        await client.transaction().update(slip, action).commit()
+    if read and late.next_read is None:  # read, and refused
+        with pytest.raises(dynamoxy.VersionConflictError, match="refresh"):
+            await slips.save(slip)
+        await slips.refresh(slip)
+    late.next_read = None
+    assert slip.title == "theirs"
+    await slips.save(slip)
+    stored = await slips.get_or_raise(key, consistent=True)
+    assert (stored.title, stored.name) == ("theirs", "c" if model is NamedSlip else "b")
+    assert model is NamedSlip or stored.label == "theirs/n"
+
+
+@pytest.mark.parametrize("again", ["the update", "a save"])
+@pytest.mark.parametrize("by", ["token", "transaction"])
+@pytest.mark.parametrize("model", [Counter, Named, Memo])
+async def test_a_token_made_again_keeps_the_writes_cut_after_it_pending(
+    client: dynamoxy.Client, model: Any, by: str, again: str
+) -> None:
+    late, repository = await _late(client, model), client.model(model)
+    counts = model is not Memo
+    values = {"counter_id": "c1"} if counts else {"memo_id": "m1", "note": "0"}
+    item = await repository.create(model(**values, **({"name": "a"} if model is Named else {})))
+    number = model.hits if counts else model.seen
+    token = t("first")
+
+    async def first() -> None:
+        if by == "token":
+            await repository.update(item, number.add(1), token=token)
+        else:
+            await client.transaction(token=token).update(item, number.add(1)).commit()
+
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await first()
+    late.script = ["", "applied and cut"]  # the second settles the first, and is cut
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, number.add(10))
+    late.script = []
+    await first()  # the same request: DynamoDB answers that it was applied
+    if again == "the update":
+        await repository.update(item, number.add(10))
+    elif model is Counter:
+        item.log = ["mine"]
+        await repository.save(item)
+    else:
+        setattr(item, "title" if model is Named else "note", "mine")
+        await repository.save(item)
+    assert (item.hits if counts else item.seen) == 11
+    await repository.refresh(item)
+    assert (item.hits if counts else item.seen) == 11
+
+
+@pytest.mark.parametrize(
+    ("model", "write"),
+    [(Counter, "save"), (Counter, "put"), (Counter, "update"), (Memo, "save"), (Memo, "delete"), (Memo, "token")],
+)
+async def test_a_write_whose_cut_update_does_not_load_can_be_made_again(
+    client: dynamoxy.Client, model: Any, write: str
+) -> None:
+    """The item it finds stored fails its ``after_load`` hook once: the update stays pending."""
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(Counter(counter_id="c1") if model is Counter else Memo(memo_id="m1", note="0"))
+    key, name = (Counter.counter_id.eq("c1"), "hits") if model is Counter else (Memo.memo_id.eq("m1"), "seen")
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, getattr(model, name).add(1))
+
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        raise RuntimeError("no key")
+
+    remove = client.hooks.add("after_load", fail, model)
+    if model is Counter:
+        item.log = ["mine"]
+    else:
+        item.note = "mine"
+    calls: dict[str, Callable[[], Awaitable[Any]]] = {
+        "save": lambda: repository.save(item),
+        "put": lambda: repository.put(item),
+        "delete": lambda: repository.delete(item),
+        "token": lambda: repository.delete(item, token=t("delete")),
+        "update": lambda: repository.update(item, getattr(model, name).add(1)),
+    }
+    with pytest.raises(RuntimeError, match="no key"):
+        await calls[write]()
+    remove()
+    assert getattr(await repository.get_or_raise(key, consistent=True), name) == 1
+    await calls[write]()
+    stored = await repository.get(key, consistent=True)
+    if write in ("delete", "token"):
+        assert stored is None
+    else:
+        assert stored is not None
+        assert getattr(stored, name) == getattr(item, name) == 1
+
+
+@pytest.mark.parametrize("settling", [False, True])
+@pytest.mark.parametrize("by", ["update", "token", "transaction"])
+@pytest.mark.parametrize("why", ["hook", "item"])
+@pytest.mark.parametrize("model", [Counter, Named])
+async def test_an_update_whose_item_does_not_load_was_made_and_its_instance_is_behind(
+    client: dynamoxy.Client, model: Any, why: str, by: str, settling: bool
+) -> None:
+    """The error says that it was made: the same update is another, and a save() does not take it back."""
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(model(counter_id="c1", **({"name": "a"} if model is Named else {})))
+    table, key = repository.table, {"counter_id": "c1"}
+    if settling:
+        if by == "transaction":
+            pytest.skip("a transaction settles nothing")
+        late.script = ["applied and cut"]
+        with pytest.raises(asyncio.CancelledError):
+            await repository.update(item, model.hits.add(100))
+    before = 100 if settling else 0
+    broken = "log" if model is Counter else "title"
+    loads = [0]
+
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        loads[0] += 1
+        if loads[0] > settling:  # not of the item that the cut update left
+            raise RuntimeError("no key")
+
+    removes: list[Callable[[], None]] = []
+    if why == "hook":
+        removes.append(client.hooks.add("after_load", fail, model))
+    elif settling:
+        pytest.skip("the item that the cut update left would not load")
+    else:
+        await table.update(key, dynamoxy.F(broken).set(5))
+
+    async def add(number: int) -> None:
+        if by == "transaction":
+            await client.transaction().update(item, model.hits.add(number)).commit()
+        else:
+            await repository.update(item, model.hits.add(number), token=t(f"add{number}") if by == "token" else None)
+
+    with pytest.raises(RuntimeError if why == "hook" else dynamoxy.ItemDecodeError):
+        await add(1)
+    for remove in removes:
+        remove()
+    if why == "item":
+        await table.update(key, dynamoxy.F(broken).remove())
+    for write in (repository.save, repository.put):
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="refresh"):
+            await write(item)
+    if by == "token":
+        await repository.update(item, model.hits.add(1), token=t("again"))
+    else:
+        await add(1)
+    assert (item.hits, await _hits(client, model)) == (before + 2, before + 2)
+    await repository.save(item)
+    assert await _hits(client, model) == before + 2
+
+
+async def test_a_patch_without_values_that_does_not_load_keeps_what_is_pending(client: dynamoxy.Client) -> None:
+    """It writes nothing: a cut update that lands later is still the instance's own."""
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = ["cut on its way"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(counter, Counter.hits.add(1))
+
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        raise RuntimeError("no key")
+
+    remove = client.hooks.add("after_load", fail, Counter)
+    with pytest.raises(RuntimeError, match="no key"):
+        await counters.patch(counter, {}, fields=dynamoxy.ALL_FIELDS)
+    remove()
+    await late.land()
+    await counters.update(counter, Counter.hits.add(1))
+    assert (counter.hits, await _hits(client)) == (1, 1)

@@ -770,7 +770,7 @@ class ModelState:
             store defaults for the other fields; ``update()``, ``delete()`` and ``refresh()``
             work as by this key.
         behind: Whether a write of the instance is known to have been applied, and its item could not
-            be read back: the instance refuses the writes of the whole item until it is read again
+            be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0046).
     """
 
