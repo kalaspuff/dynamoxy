@@ -11,6 +11,7 @@ import hashlib
 import os
 import uuid
 from decimal import Decimal
+from typing import ClassVar
 
 import pytest
 
@@ -806,3 +807,47 @@ async def test_a_create_made_again_with_other_values_keeps_its_condition(client:
         await tickets.create(ticket, condition=refused)
     stored = await tickets.get_or_raise(Ticket.ticket_id.eq("t1"), consistent=True)
     assert stored.seat == "1A"
+
+
+class Audited(Model, table="retried-audited"):
+    audit_id: Attr[str] = partition_key()
+    note: Attr[str] = field(default="")
+    ran: ClassVar[list[str]] = []
+
+    @dynamoxy.after_save
+    def after_save(self) -> None:
+        self.ran.append("save")
+
+    @dynamoxy.after_update
+    def after_update(self) -> None:
+        self.ran.append("update")
+
+    @dynamoxy.after_delete
+    def after_delete(self) -> None:
+        self.ran.append("delete")
+
+
+async def test_a_write_settled_by_its_repetition_returns_and_runs_its_after_hooks_once(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(Audited)
+    repository, events = client.model(Audited), settled_events(client)
+    Audited.ran.clear()
+    item = Audited(audit_id="a1")
+    await cut(client, "PutItem", repository.create(item))
+    assert Audited.ran == [], "the cut write's hooks did not run"
+    assert await repository.create(item) is item
+    assert Audited.ran == ["save"]
+
+    await cut(client, "UpdateItem", repository.update(item, Audited.note.set("n")))
+    assert await repository.update(item, Audited.note.set("n")) is item
+    assert (item.note, Audited.ran) == ("n", ["save", "update"])
+    # Nothing is pending any more: the same update made once more is another update.
+    assert await repository.update(item, Audited.note.set("n")) is item
+    assert Audited.ran == ["save", "update", "update"]
+
+    await cut(client, "DeleteItem", repository.delete(item))
+    await repository.delete(item)
+    assert Audited.ran == ["save", "update", "update", "delete"]
+    assert not await repository.exists(Audited.audit_id.eq("a1"), consistent=True)
+    assert len(events) >= 2

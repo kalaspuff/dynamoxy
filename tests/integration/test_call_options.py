@@ -12,7 +12,18 @@ from typing import Any
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, GlobalIndex, Model, Projection, created_at, field, partition_key, sort_key, testing
+from dynamoxy import (
+    Attr,
+    GlobalIndex,
+    Model,
+    Projection,
+    SortKeyPrefix,
+    created_at,
+    field,
+    partition_key,
+    sort_key,
+    testing,
+)
 
 
 class Page(Model, table="pages-options"):
@@ -226,3 +237,51 @@ async def test_collections_read_only_complete_items_of_their_models(client: dyna
         things.query(Pen.desk.eq(5))  # type: ignore[arg-type]
     with pytest.raises(dynamoxy.ValidationError, match="global"):
         await things.query(Pen.owner.eq("ada"), index="by_owner", consistent=True).all()
+
+
+class Ticket(Model, table="tickets-options", entity=SortKeyPrefix("ticket#")):
+    show: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    seat: Attr[str | None] = field(default=None)
+    code: Attr[str | None] = field(default=None, unique=True)
+
+    by_seat = GlobalIndex(partition_key=seat)
+
+
+async def test_a_count_of_an_index_counts_its_entries(client: dynamoxy.Client) -> None:
+    await client.create_tables(Ticket)
+    await Ticket.create(client, show="s", sk="ticket#1", seat="1A")
+    await Ticket.create(client, show="s", sk="ticket#2")  # not in the index: it has no seat
+    tickets = client.model(Ticket)
+    assert await tickets.count(index=Ticket.by_seat) == 1
+    assert await tickets.count() == 2
+
+
+async def test_stored_keys_outside_the_prefix_are_refused(client: dynamoxy.Client) -> None:
+    await client.create_tables(Ticket)
+    other = {"show": "s", "sk": "order#1"}
+    await client.table("tickets-options").put(other)
+    tickets = client.model(Ticket)
+    for call in (
+        lambda: tickets.delete(other),
+        lambda: tickets.update(other, Ticket.seat.set("1A")),
+        lambda: tickets.get(other),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match="must start with 'ticket#'"):
+            await call()
+    assert await client.table("tickets-options").get(other) == other
+
+
+async def test_unique_audits_scan_with_strong_consistency() -> None:
+    async with testing.memory_client(tables=(Ticket,)) as client:
+        asked: list[bool] = []
+
+        async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            if request.operation == "Scan":
+                asked.append(request.params["consistent_read"])
+            return await call_next(request)
+
+        client.use(record)
+        # A missed guard would be reported (and repaired) as missing.
+        assert (await client.model(Ticket).verify_unique(segments=2)).ok
+        assert asked == [True, True]
