@@ -4,6 +4,7 @@
 //! identity, ECS and EC2 metadata) unless the configuration sets them. The SDK's own retries are
 //! disabled: [`crate::Client`] retries with its policy and reports every attempt.
 
+mod answer;
 mod convert;
 mod errors;
 
@@ -99,6 +100,7 @@ impl AwsBackend {
         let shared = loader.load().await;
         let mut builder = aws_sdk_dynamodb::config::Builder::from(&shared)
             .http_client(http_client(config))
+            .interceptor(answer::CheckAnswer)
             .retry_config(RetryConfig::disabled())
             // `timeout` bounds the whole attempt, in `Client`: the SDK adds no limit of its own to
             // it (a read timeout, or stalled-stream protection, which would also cost CPU in every
