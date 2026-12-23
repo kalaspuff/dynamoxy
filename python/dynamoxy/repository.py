@@ -1386,9 +1386,8 @@ class Repository[M]:
         schema.check_prefix(item)
         schema.check_claims(item)
         if mode != "create":
-            state = schema.state(instance)
             stored = self._stored(instance)
-            if edited is not None and state is not None and not self.shares_table(state.repository):
+            if edited is not None and self._elsewhere(schema.state(instance)):
                 stored = edited.item  # it was written to another table since, whose item it holds
             if stored is not None:
                 kept = self._check_unchanged(stored, item)  # what changes no value stays as stored
@@ -1484,6 +1483,10 @@ class Repository[M]:
     def shares_table(self, other: Repository[Any] | None) -> bool:
         """Whether ``other`` reads and writes the same table by the same client."""
         return other is not None and self.client is other.client and self.table_name == other.table_name
+
+    def _elsewhere(self, state: ModelState | None) -> bool:
+        """Whether an instance was read or written last in another table (an unbound one was not)."""
+        return state is not None and state.repository is not None and not self.shares_table(state.repository)
 
     def _apply(self, instance: M, changes: Mapping[str, Any], item: dict[str, Any] | None) -> None:
         adapter = self.schema.adapter

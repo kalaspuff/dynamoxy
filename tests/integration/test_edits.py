@@ -6,6 +6,7 @@ import asyncio
 import copy
 import inspect
 import itertools
+import pickle
 import uuid
 import warnings
 from collections.abc import Awaitable, Callable
@@ -952,6 +953,28 @@ async def test_a_mirror_that_is_updated_gives_the_item_nothing(
     after = await raw(tickets) or {}
     assert (after["title"], after["legacy"], after["updated_at"]) == ("b", "mine", before["updated_at"])
     assert "theirs" not in after
+
+
+async def test_an_unbound_instance_is_not_another_tables(client: dynamoxy.Client) -> None:
+    """One that comes back from another process, or was made by ``Model.from_item()``."""
+    tickets = await make(client, Ticket, title="a")
+    repaired = datetime(2020, 1, 1, tzinfo=UTC)
+
+    def fix(ticket: Ticket) -> Ticket:
+        ticket.updated_at = repaired
+        return pickle.loads(pickle.dumps(ticket))
+
+    assert (await tickets.rewrite(fix, keep_updated_at=True)).written == 1
+    assert (await tickets.get_or_raise(Ticket.ticket_id.eq("1"), consistent=True)).updated_at == repaired
+
+    async def refresh(ticket: Ticket) -> Ticket:
+        await tickets.update(ticket, F("note").set("n"))
+        ticket.title = "b"
+        return pickle.loads(pickle.dumps(ticket))
+
+    assert (await tickets.rewrite(refresh)).written == 1
+    stored = await raw(tickets) or {}
+    assert (stored["title"], stored["note"]) == ("b", "n")
 
 
 async def test_a_function_that_mirrors_the_item_keeps_its_time(

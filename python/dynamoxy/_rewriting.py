@@ -384,9 +384,8 @@ class Rewrite[M]:
             self._skipped += 1
             return None
         self._check_returned(changed, key, "the transform")
-        state = schema.state(changed)  # another table's item is not what this one holds
-        ours = state is not None and repository.shares_table(state.repository)
-        current = repository._stored(changed) if ours else None
+        # Another table's item is not the one that this one holds.
+        current = None if repository._elsewhere(schema.state(changed)) else repository._stored(changed)
         version = schema.version_field
         tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
         if current and any(current.get(name) != before.get(name) for name in tells):

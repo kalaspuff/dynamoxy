@@ -149,7 +149,7 @@ class Edit[M]:
             before = repository._stored(instance)
             updated_at = schema.updated_at_field if self.keep_updated_at else None
             kept = None if updated_at is None else schema.adapter.get(instance, updated_at.name)
-            if updated_at is not None and self.state is not None and not repository.shares_table(self.state.repository):
+            if updated_at is not None and repository._elsewhere(self.state):
                 with contextlib.suppress(Exception):  # the function wrote it to another table, which set a time
                     kept = schema.decode_values({updated_at.attribute: self.item[updated_at.attribute]})[
                         updated_at.name
