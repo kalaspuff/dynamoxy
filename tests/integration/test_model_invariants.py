@@ -422,6 +422,10 @@ class Step:
     def key(self) -> str:
         return self.member_id
 
+    @property
+    def patches(self) -> bool:
+        return self.style == "patch"
+
     def run(self, machine: MemberMachine) -> Awaitable[Any]:
         model, repository = machine.model, machine.repository
         instance = self.instance
@@ -658,13 +662,13 @@ class MemberMachine(InvariantMachine):
     @rule(held=held, chosen=patch_lists, token=st.booleans())
     def patch(self, held: Held, chosen: list[Action], token: bool) -> None:
         """A partial update of an instance from a dict (maybe an empty one, which writes nothing), #193."""
-        new_token = self.label("token") if token and chosen else None
+        new_token = self.label("token") if token and chosen and not self.whole else None
         step = self.instance_step("update", held, chosen=tuple(chosen), style="patch", token=new_token)
         self.attempt(Operation([step]))
 
     @rule(member_id=st.sampled_from(IDS), chosen=patch_lists, upsert=st.booleans())
     def patch_by_key(self, member_id: str, chosen: list[Action], upsert: bool) -> None:
-        upsert = upsert and any(action.kind == "set_email" for action in chosen)
+        upsert = upsert and not self.whole and any(action.kind == "set_email" for action in chosen)
         self.attempt(Operation([Step("update", member_id, chosen=tuple(chosen), style="patch", upsert=upsert)]))
 
     @rule(held=held, token=st.booleans())
@@ -762,13 +766,27 @@ class MemberMachine(InvariantMachine):
         races=st.dictionaries(st.sampled_from(IDS), st.none() | action_lists, max_size=2),
         segments=st.sampled_from((1, 3)),
         page_size=st.sampled_from((1, 100)),
+        strangers=st.sets(st.sampled_from(IDS)),
+        lost=st.booleans(),
     )
-    def rewrite(self, chosen: set[str], races: dict[str, list[Action] | None], segments: int, page_size: int) -> None:
+    def rewrite(
+        self,
+        chosen: set[str],
+        races: dict[str, list[Action] | None],
+        segments: int,
+        page_size: int,
+        strangers: set[str],
+        lost: bool,
+    ) -> None:
         """A rewrite that counts a visit of some members, while another writer changes or deletes others.
 
-        No change of the other writer is lost, and no member it deletes comes back (#194).
+        No change of the other writer is lost, also not one of an attribute that the model does not declare
+        (``strangers``), and no member it deletes comes back (#194). ``lost``: the answer to a write is, and
+        the write is made once (without other writers, whose writes can hide how it ended).
         """
-        left = dict(races)
+        if lost:
+            races, strangers = {}, set()
+        left, met = dict(races), set(strangers)
         reference: Any = dict(self.reference)
 
         async def visit(member: Any) -> Any:
@@ -786,19 +804,30 @@ class MemberMachine(InvariantMachine):
                 else:
                     assert isinstance(outcome, Ok)
                     reference = outcome.after
+            if member_id in met:  # by another application, which leaves the write id
+                met.remove(member_id)
+                if member_id in reference:
+                    await self.repository.table.update({"member_id": member_id}, dynamoxy.F("seen_by").set("them"))
+                else:
+                    strangers.discard(member_id)
             if member_id not in chosen:
                 return None
             member.visits += 1
             return member
 
         read = len(reference)
+        if lost:
+            dynamoxy.testing.inject_fault(self.client, operation="UpdateItem", table=self.model, lose_response=True)
         result = self.run(self.repository.rewrite(visit, segments=segments, page_size=page_size))
+        dynamoxy.testing.clear_faults(self.client)
         written = chosen & set(reference)
         assert (result.read, result.written, result.failed) == (read, len(written), 0)
         for member_id in written:
             values = reference[member_id]
             reference = with_values(reference, member_id, dataclasses.replace(values, visits=values.visits + 1))
         self.reference = dict(reference)
+        items, _ = self.run(self.items())
+        assert all("seen_by" in items[member_id] for member_id in strangers - met if member_id in items)
 
     # ---- rules: interleavings and faults ------------------------------------------------------
 
@@ -829,7 +858,23 @@ class PydanticMemberMachine(MemberMachine):
     tables = (PydanticMember,)
 
 
+class RuledMemberMachine(MemberMachine):
+    """The same operations on a model with a hook: ``patch()`` reads the item, changes it and saves it."""
+
+    whole = True
+
+
+class RuledPydanticMemberMachine(PydanticMemberMachine):
+    """The same on a pydantic model."""
+
+    whole = True
+
+
 TestMembers = MemberMachine.TestCase
 TestMembers.settings = machine_settings(25)
 TestPydanticMembers = PydanticMemberMachine.TestCase
 TestPydanticMembers.settings = machine_settings(15)
+TestRuledMembers = RuledMemberMachine.TestCase
+TestRuledMembers.settings = machine_settings(25)
+TestRuledPydanticMembers = RuledPydanticMemberMachine.TestCase
+TestRuledPydanticMembers.settings = machine_settings(15)

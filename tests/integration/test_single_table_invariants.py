@@ -199,6 +199,10 @@ class Step:
         return key_of(self.model, self.ids)
 
     @property
+    def patches(self) -> bool:
+        return self.patch
+
+    @property
     def instance(self) -> Any:
         return self.held.instance if self.held is not None else None
 
@@ -570,7 +574,7 @@ class SingleTableMachine(InvariantMachine):
         reference: Any = dict(self.reference)
 
         def changed(value: Any) -> Any:
-            return f"{value}!"[:3] if model == "Memo" else value + 1
+            return ("a" if value != "a" else "b") if model == "Memo" else value + 1
 
         async def change(item: Any) -> Any:
             nonlocal reference
@@ -657,6 +661,16 @@ class SingleTableMachine(InvariantMachine):
 
 TestSingleTable = SingleTableMachine.TestCase
 TestSingleTable.settings = machine_settings(25)
+
+
+class RuledSingleTableMachine(SingleTableMachine):
+    """The same operations on models with a hook: ``patch()`` reads the item, changes it and saves it."""
+
+    whole = True
+
+
+TestRuledSingleTable = RuledSingleTableMachine.TestCase
+TestRuledSingleTable.settings = machine_settings(25)
 
 
 def test_a_transactions_update_after_a_cut_one_that_was_applied_is_canceled() -> None:
