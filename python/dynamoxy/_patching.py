@@ -291,7 +291,9 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             continue
         if as_read is None:
             as_read = _as_read(schema, state)
-        if identity == stored_identity(as_read.get(attribute)) or (value is None and spec.set_on_writes):
+        # (An attribute that as_read lacks could not be read: the instance's value is a change, None too.)
+        same = attribute in as_read and identity == stored_identity(as_read[attribute])
+        if same or (value is None and spec.set_on_writes):
             continue
         if spec.immutable:
             raise ValueError(f"{name}.{spec.name} is immutable: an update cannot change it")

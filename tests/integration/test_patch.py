@@ -266,6 +266,9 @@ async def test_an_empty_patch_checks_and_returns_the_item(
     assert hooks == []
     with pytest.raises(dynamoxy.ConditionalCheckFailedError):
         await profiles.patch(KEY, {}, condition=Profile.plan == "gold")
+    assert (await profiles.patch(KEY, {}, upsert=True)).name == "Ada", "it creates nothing: no field is missing"
+    with pytest.raises(dynamoxy.ItemNotFoundError):
+        await profiles.patch(Profile.tenant.eq("t9"), {}, upsert=True)
     missing = PageViews.page.eq("nowhere")
     await client.create_tables(PageViews)
     for upsert in (False, True):
@@ -561,6 +564,16 @@ async def test_what_reads_as_the_instance_holds_it_is_no_change(docs: dynamoxy.R
     assert (item["token"], item["title"], item["at"], item["x"]) == ("theirs", "u", "2026-01-01T01:00:00+01:00", 1)
     assert "count" in item
     assert "tags" not in item
+
+
+async def test_a_value_that_cannot_be_encoded_again_can_be_cleared(docs: dynamoxy.Repository[Doc]) -> None:
+    await docs.table.put({"id": "d5", "at": "0001-01-01T00:00:00+14:00", "token": "t"})
+    doc = await docs.get_or_raise(Doc.id.eq("d5"))
+    doc.at = None
+    actions = dynamoxy.changes(doc)
+    assert names(actions) == [("REMOVE", "at")]
+    await doc.update(*actions)
+    assert "at" not in await raw(docs, {"id": "d5"})
 
 
 class Secret(Model, table="patch-secrets"):

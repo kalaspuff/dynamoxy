@@ -2667,7 +2667,7 @@ class Repository[M]:
             DynamoxyError: As :meth:`update` raises.
         """
         actions, given = patch_actions(self.schema, values, fields)
-        if upsert and self._own(target) is None:
+        if upsert and given and self._own(target) is None:  # without values, nothing is created
             missing = missing_for_upsert(self.schema, given | self._field_values_of(target).keys())
             if missing is not None:
                 raise missing
