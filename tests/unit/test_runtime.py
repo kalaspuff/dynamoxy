@@ -184,7 +184,24 @@ async def test_large_results_are_converted_in_steps_between_which_other_tasks_ru
         assert ticks >= 3, f"other tasks ran {ticks} time(s) while the page was converted"
 
 
-async def test_a_call_cancelled_while_its_result_is_converted_drops_it() -> None:
+async def test_a_call_cancelled_while_its_result_is_converted_drops_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = asyncio.get_running_loop()
+    call_soon = loop.call_soon
+    steps_left = False  # whether a result is partly converted: the port scheduled its next step
+
+    def watched(callback: Callable[..., object], *args: Any, context: Any = None) -> asyncio.Handle:
+        if getattr(callback, "__name__", "") != "resume":
+            return call_soon(callback, *args, context=context)
+
+        def step() -> None:
+            nonlocal steps_left
+            steps_left = False
+            callback(*args)
+
+        nonlocal steps_left
+        steps_left = True
+        return call_soon(step, context=context)
+
     async with testing.memory_client() as client:
         read = await large_page(client)
         testing.inject_fault(client, operation="Query", latency=0.01)
@@ -192,16 +209,18 @@ async def test_a_call_cancelled_while_its_result_is_converted_drops_it() -> None
         async def query() -> Any:
             return await read()
 
-        call = asyncio.get_running_loop().create_task(query())
-        await wait_until(lambda: client.metrics().in_flight == 1)
-        # Finished: converting, in at least three turns of the loop. Counted in turns, since a timer may
-        # take longer than the whole conversion (Windows' clock ticks about every 15 ms).
-        while client.metrics().in_flight:  # noqa: ASYNC110 - polls client metrics (there is no event)
-            await asyncio.sleep(0)
-        await asyncio.sleep(0)  # the first step
+        monkeypatch.setattr(loop, "call_soon", watched)
+        call = loop.create_task(query())
+        async with asyncio.timeout(30):
+            # Turns of the loop, not a timer: it may take longer than the whole conversion (Windows'
+            # clock ticks about every 15 ms).
+            while not steps_left:  # noqa: ASYNC110 - there is no event for it
+                await asyncio.sleep(0)
+        assert not call.done()
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await call
+        monkeypatch.undo()
         (output, _), _ = await ticks_while(read())
         assert len(output["items"]) == 20_000
 
