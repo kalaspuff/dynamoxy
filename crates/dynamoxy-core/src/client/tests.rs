@@ -2408,3 +2408,22 @@ async fn a_transaction_canceled_for_throttling_counts_as_throttled() {
     assert_eq!(of(&events, EventKind::RequestThrottled, "reasons"), ["ThrottlingError"; 3]);
     assert_eq!(of(&events, EventKind::RequestThrottled, "code"), ["TransactionCanceledException"; 3]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn chunks_kept_back_by_the_deadline_say_so_without_retry_timeouts_too() {
+    let retry = RetryConfig { retry_timeouts: false, total_timeout: Some(0.5), ..config().retry };
+    let client = client_with_table(ClientConfig { retry, ..config() }).await;
+    kinds(&client);
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(latency("BatchWriteItem", 5, 1)).unwrap();
+    let call = client.batch_write(puts("items", "a", 60), ReturnConsumedCapacity::None).await;
+    assert_eq!(call.result.unwrap().unprocessed.len(), 60);
+    let events: Vec<_> = client.events().drain(1000);
+    let expected = ["retry_timeouts", "total_timeout", "total_timeout"];
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), expected);
+
+    backend.inject_fault(latency("BatchGetItem", 5, 1)).unwrap();
+    client.batch_get(keys("items", "a", 250), ReturnConsumedCapacity::None).await.result.unwrap();
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), expected);
+}
