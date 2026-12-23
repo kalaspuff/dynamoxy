@@ -2792,6 +2792,9 @@ class Repository[M]:
                 # one that lands before the patch is written is settled by it.
                 found = self._own_pending(pending, self._stored(own))
                 state.pending = [write for write in pending if write is not found] or None
+                for write in state.pending or ():
+                    # The instance was read again: only what changes from now on is a change since.
+                    write.snapshot = {name: _copied(schema.adapter.get(own, name)) for name in schema.fields}
         base = self._stored(own) if own is not None else None
         loaded = base is not None  # with the instance: it may be stale
         if base is None:
