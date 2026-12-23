@@ -219,8 +219,8 @@ count, such as an idempotency record.
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
 (equal, but its JSON differs). Where the exponent matters, such as prices in an API, quantize in
 a property or the API's response model; `field(validators=...)` and constraints (`min_length`,
-`ge`, ...) run on construction and assignment, not on reads (a `PydanticModel`'s `AfterValidator`
-does run on reads): `instance.validate()` checks a read instance.
+`ge`, ...) run on construction and assignment, not on reads (a `PydanticModel`'s validators, model
+validators too, do run on reads: an older item that breaks one does not decode): `instance.validate()` checks a read instance.
 
 Timestamp formats: `"iso"` (default, `2026-10-13T08:48:47.966937+00:00`), `"iso_z"`
 (`2026-10-13T08:48:47.966937Z`, the RFC 3339 style with a `Z` suffix), `"epoch"` and
@@ -254,6 +254,7 @@ Rules that are easy to miss:
 
 - Assigning a field validates it immediately (`user.age = -1` raises `ValidationError`), and so
   does the constructor. `ValidationError.errors` lists every `FieldError`.
+  Pydantic models' constructor and assignments raise pydantic's own `ValidationError` instead (`update()` and `patch()` raise dynamoxy's).
 - Field names cannot shadow the model API (`key`, `primary_key`, `to_item`, `from_item`,
   `create`, `get`, `get_or_raise`, `exists`, `batch_get`, `query`, `scan`, `save`, `delete`,
   `update`, `add`, `increment`, `decrement`, `refresh`, ...: `TypeError` at class creation), in
@@ -643,7 +644,7 @@ handler (sync or async), which gets the error (`.key`; `.errors`: `.path` and `.
 `users.scan().on_decode_error(handler)`, also on queries and collection reads, and
 `users.batch_get(keys, on_decode_error=handler)`. Each item left out emits `item.decode_failed`
 (no values or keys) and does not count toward `limit()`; cursors lose and repeat none; what the
-handler raises ends the read. `count()` and `exists()` count such items.
+handler raises ends the read. It is not given items that a `filter()` leaves out. `count()` and `exists()` count such items.
 
 A `batch_get()` that leaves keys unread raises `UnprocessedItemsError` and returns none of the items it
 read: for a partial answer, make a call for each 100 keys (`asyncio.gather()`), each with its own `except`.
@@ -950,7 +951,8 @@ except dynamoxy.TransactionCanceledError as error:
 `ConditionalCheckFailedError` with `.item`, `None` for a missing item). `.item` is the stored
 item as a dict (attribute names, plain numbers, `_wid` included), not an instance: decode it with
 `client.model(Account).from_item(error.item)`. Match reasons to your
-`tx.*()` calls by `reason.step`, their position: `reason.index` counts the guard items of unique
+`tx.*()` calls by `reason.step`, their position, and take only those with `code == "ConditionalCheckFailed"` as refused
+(a conflict's have steps too): `reason.index` counts the guard items of unique
 values too.
 
 dynamoxy's own retries of a commit reuse its idempotency token, so a retried commit is applied
@@ -1530,7 +1532,9 @@ print(result.read, result.written, result.skipped, result.failed)
   What it raises ends the rewrite, also with `on_error`: return `None` for what it cannot convert.
 - Until it is done, `update()` by key of an item in the old shape is applied and then raises `ItemDecodeError`:
   give the field a codec that reads both (`class PointsCodec(dynamoxy.codecs.IntCodec)` with its own
-  `decode`), and return each item as it is: those stored differently are written. `client.table(...).update()` leaves `version()` and the guards of
+  `decode`), and return each item as it is: those stored differently are written. Conditions, `add()` and a unique value's
+  guard still see what is stored (a number stored as text fails `Account.balance >= 5`, whatever the codec reads), and so must a dry run:
+  count over `client.table(...).scan()`. `client.table(...).update()` leaves `version()` and the guards of
   `unique` fields as they were, and creates a missing item.
 - The first item that does not decode, or whose write is refused, ends the rewrite, unless
   `on_decode_error`, or `on_error` (given the error and the instance), takes it; service failures always end it.
@@ -1538,6 +1542,7 @@ print(result.read, result.written, result.skipped, result.failed)
 Adding `unique=True` to a field with stored items (or renaming the entity type or a unique
 field's stored name): deploy the model, run `verify_unique()`, resolve its `duplicates`, then
 `repair_unique()` until `verify_unique().ok`; until then the stored values are not guarded.
+Values are compared as stored: where a validator normalizes them (lower case), `rewrite()` the items first.
 
 ## 13. Configuration cheat sheet
 
@@ -1816,7 +1821,7 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   create tables at once, without awaiting (`ACTIVE`, TTL enabled); `testing.clear(client_or_store)` empties every table and keeps its definition, and
   `testing.reset(...)` deletes the tables too.
 - `testing.inject_fault(client, operation="PutItem", error="throttling", times=2)`: throttling,
-  server errors (`"internal"`), `latency=0.5`, unprocessed batch items (`unprocessed=True`),
+  server errors (`"internal"`), any DynamoDB error code, `latency=0.5`, unprocessed batch items (`unprocessed=True`),
   lost responses of applied writes (`lose_response=True`) and connections refused before anything is
   sent (`refuse_connection=True`), one per call; `error="conflict"` on `TransactWriteItems` cancels a
   transaction as another writer's does. Faults belong to the store (`client.store`), so every client of it meets them; they are used in the order they were injected, and
