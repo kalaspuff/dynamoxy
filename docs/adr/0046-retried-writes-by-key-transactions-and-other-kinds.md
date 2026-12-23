@@ -75,10 +75,17 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
     a retry may hold an older copy than the one the first attempt changed, and would carry the
     item's version with values that are not the item's. A repeat answered as the same request
     returns as applied, as before.
+* The request of a transaction with a token names no pending writes of its instances: its repeat, whose
+  instance has others, or none as it was read again, must be the same request. An update in it
+  of an instance with pending updates reads the item before the transaction is sent, and raises
+  `ConditionalCheckFailedError` when one of them left it, which `update(token=)` settles. One that
+  lands between that read and the commit is not seen.
 * A transaction whose commit is cut once its request may have been sent (cancelled, or
   `WriteOutcomeUnknownError` that its write ids did not settle) keeps each instance's write
   pending on the instance, as a write alone does; so does one cancelled after it was applied, while
-  it reads its items back or runs its `after_*` hooks. The instance's next write settles it by the
+  it reads its items back or runs its `after_*` hooks. An error of such a hook does not: it tells the
+  caller that the write was made, so nothing stays pending, and the same call again is another
+  write (alone and in a transaction, with a version or without). The instance's next write settles it by the
   rules of ADR 0044. A commit that succeeds clears its instances' pending writes.
 * Writes of an instance settle each other's, whatever their kind (the latest pending write that
   left the item as it is now):
@@ -116,10 +123,13 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   computed from what is stored. When dynamoxy knows that a write of the instance was applied and
   cannot read its item back, the instance of a model with a version keeps its old one, whose check
   refuses its next write. One without a version is known to be behind (`ModelState.behind`, the
-  field values it had): its next `save()` or `put()`, also in a transaction, first reads the item and puts only
-  the fields changed since on top, and batch puts, which settle nothing, refuse it. Refusing
+  item it was last known to hold): its next `save()` or `put()` alone first reads the item and puts
+  only the fields the application changed since that item on top, also those it changed before the
+  update. Until that write answers the instance stays as it was, as for any settling write. Batch
+  puts and the puts and saves of a transaction, which settle nothing, refuse it. Refusing
   every write until a `refresh()` was the alternative: safe too, but it fails a handler for what one
-  read answers. An instance that
+  read answers. Only a caller that was told that the write was applied leaves an instance behind: a
+  write that was cut stays pending, which is enough to settle it. An instance that
   holds only the fields a projection read stays so until a write answers.
 * The call that settles a pending write and writes again on top of it runs its `before_*`
   hooks once, before the write that found the earlier one, as it runs its `after_*` hooks once

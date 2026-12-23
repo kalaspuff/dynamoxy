@@ -357,7 +357,8 @@ cancelled call leaves depends on when it was cut:
   `update(token=...)` or `delete(token=...)` of the instance and for the
   writes of a `client.transaction()` too. A `client.transaction()` settles
   nothing itself: a `tx.put()`/`tx.save()`/`tx.update()` of an instance whose cut `update()` was applied is
-  canceled (`TransactionCanceledError`) rather than replace what the update did, or apply it twice; write the
+  canceled (`TransactionCanceledError`; `ConditionalCheckFailedError` for an update in a transaction
+  with a `token=`) rather than replace what the update did, or apply it twice; write the
   instance alone first, or `refresh()` it, which ends its pending writes. A write after a cut
   `delete()` is not settled: it fails or succeeds as it would have had the delete answered. A
   write by key, or of an instance read again (the retry of a web request), has nothing pending:
@@ -368,6 +369,10 @@ cancelled call leaves depends on when it was cut:
   read was cut forgets its stored copy (its next write reads the item first), and the hooks
   that had not run yet do not run. Its writes stay pending as well, since the call did not say
   that they were applied: the same `update()` made again is not applied twice.
+
+Only a call that was cut leaves a write pending: cancelled, past its deadline, or ended with
+`WriteOutcomeUnknownError`. An error that an `after_*` hook raises says that the write was made:
+nothing is pending then, and the same `update()` made again is another update, in a transaction too.
 
 A batch writer keeps the writes of a flush that was cancelled queued, and the next flush sends
 them again (batch writes are unconditional, so that is safe). Batch writes settle nothing: a
@@ -432,8 +437,9 @@ a delete returns `None` (a transaction returns no item). When that read fails, t
 `WriteOutcomeUnknownError`, whose message says that it was applied: the same call returns the item
 (not of a model with `write_ids=False` and a timestamp or version: read it). An instance then holds
 its old values, and cannot write them over the new ones: its next `save()` or `put()` reads the item
-first and writes it with only the fields you changed since on top, and a batch put refuses it with
-a `ValueError`. Within 10 minutes
+first and writes it with only the fields you changed on top, and a batch put, or a put or save in a
+transaction, refuses it with a `ValueError` until you `refresh()` it. When the item was deleted before
+it was read back, the update raises `ItemNotFoundError`. Within 10 minutes
 DynamoDB applies a
 token once, whatever other writers do meanwhile; a retry while the first attempt is still running
 waits for it. When the retry is not the same request (an `updated_at()` timestamp, a version

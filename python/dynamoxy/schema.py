@@ -769,10 +769,10 @@ class ModelState:
             (``create``, ``put``, ``save``), upserts and ``copy()`` refuse it, since they would
             store defaults for the other fields; ``update()``, ``delete()`` and ``refresh()``
             work as by this key.
-        behind: For an instance of a model without a version whose item is known to have changed
-            since its values were read, by a write of its own that could not be read back: those
-            values. A write of the whole item reads the item first, and changes only what differs
-            from them (``None`` for other instances; ADR 0046).
+        behind: The item that an instance was last known to hold, when an update of it is known to
+            have been applied and could not be read back (``{}``: it was never loaded). ``put()``
+            and ``save()`` read the item first then, and change only what the application changed
+            since this one; other writes of the whole item refuse the instance (ADR 0046).
     """
 
     stored: dict[str, Any] | None = None

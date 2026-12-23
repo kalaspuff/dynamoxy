@@ -1575,6 +1575,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   instance's next write settles it, whatever its kind: the same `create()`, `save()` or `update()` (its
   condition too) returns without applying it twice, another write is made on the item it left. A write by key, or of an
   instance read again (a retried request), has nothing pending: see section 12, Web applications.
+  An error of an `after_*` hook is no cut: the write was made, and the same `update()` again is another one.
   An instance keeps its last four cut writes: after more in a row, `refresh()` it, or a model
   without a version may count an `update()` twice, or take it back with a `save()`, without an error.
   Bound request handlers with `with dynamoxy.deadline(seconds):` instead, which settles a write it cuts.
@@ -1644,7 +1645,7 @@ DynamoxyError
 | `UnprocessedItemsError` | A batch left items unprocessed after every round, or a request of it failed (`.error`) | Retry `.unprocessed` later; check `.error` when `.retryable` is false |
 | `ItemDecodeError` | A stored item does not match its model (another type, a fraction in an `int`) | A server error (500), not the caller's input: fix the data, or declare the stored types (`int \| str`) |
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
-| `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`); or an update with `token=` was, and reading its item back failed | Read the item, then decide; never repeat an increment blindly |
+| `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`); or an update with `token=` was, and reading its item back failed (`refresh()` the instance before a batch put or `tx.save()` of it) | Read the item, then decide; never repeat an increment blindly |
 | `CredentialsError`, `AccessDeniedError` | Missing credentials or IAM permissions | Fix configuration |
 | `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first; `.retryable` is false once that retry was refused too) | Synchronize the clock (NTP) |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |
