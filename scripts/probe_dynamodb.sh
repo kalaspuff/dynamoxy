@@ -1120,6 +1120,8 @@ probe empty-key-tget "TransactGetItems of the key pk = ''" transact-get-items --
 probe empty-key-batch-write "BatchWriteItem of an item with pk = ''" batch-write-item --request-items "file://$TMP/empty-key-batch-write.json"
 probe add-to-string "UpdateItem ADD a :one, a a string" update-item --table-name "$T" --key '{"pk": {"S": "ob"}}' \
     --update-expression "ADD a :one" --expression-attribute-values '{":one": {"N": "1"}}'
+probe add-string-value "UpdateItem ADD c :s, :s a string (a value of the wrong type for ADD)" update-item --table-name "$T" --key '{"pk": {"S": "ob"}}' \
+    --update-expression "ADD c :s" --expression-attribute-values '{":s": {"S": "s"}}'
 probe append-strings "UpdateItem SET c = list_append(:s, :s), :s a string" update-item --table-name "$T" --key '{"pk": {"S": "ob"}}' \
     --update-expression "SET c = list_append(:s, :s)" --expression-attribute-values '{":s": {"S": "s"}}'
 probe compare-list "UpdateItem with the condition :v < :l, :l a list" update-item --table-name "$T" --key '{"pk": {"S": "ob"}}' \
@@ -1128,8 +1130,8 @@ probe update-overlap "UpdateItem SET m = :v, m.x = :v (a path and a path inside 
     --update-expression "SET m = :v, m.x = :v" --expression-attribute-values '{":v": {"N": "1"}}'
 probe query-filter-key "Query with the filter pk = :x (a key attribute)" query --table-name "$T" --key-condition-expression "pk = :x" \
     --filter-expression "pk = :x" --expression-attribute-values '{":x": {"S": "x"}}'
-probe query-key-ne "Query with the key condition pk <> :x" query --table-name "$T" --key-condition-expression "pk <> :x" \
-    --expression-attribute-values '{":x": {"S": "x"}}'
+probe query-key-ne "Query with the key condition pk = :x AND sk <> :a (on the sort key)" query --table-name "$L" \
+    --key-condition-expression "pk = :x AND sk <> :a" --expression-attribute-values '{":x": {"S": "x"}, ":a": {"S": "2"}}'
 probe query-key-type "Query with the key condition pk = :n, :n a number" query --table-name "$T" --key-condition-expression "pk = :n" \
     --expression-attribute-values '{":n": {"N": "1"}}'
 probe query-between-reversed "Query with sk BETWEEN :b AND :a (bounds in the wrong order)" query --table-name "$L" \

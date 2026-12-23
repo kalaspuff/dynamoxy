@@ -1,12 +1,12 @@
-# dynamoxy DynamoDB probes, round 7, 2026-12-23T01:31:36Z, region us-east-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
-tables: dynamoxy-probe-18b146-*
-### setup: create dynamoxy-probe-18b146-r7
+# dynamoxy DynamoDB probes, round 7, 2026-12-23T01:38:16Z, region us-east-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
+tables: dynamoxy-probe-a5e5d3-*
+### setup: create dynamoxy-probe-a5e5d3-r7
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-18b146-r7", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797989497, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-18b146-r7", "TableId": "2442704b-5d0d-48a2-b97d-ae4eb4d83a8f", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-18b146-r7/index/gsi"}], "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-a5e5d3-r7", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797989897, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-a5e5d3-r7", "TableId": "8efae965-ae56-4864-b890-dbad613f7db1", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-a5e5d3-r7/index/gsi"}], "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
 
-### setup: create dynamoxy-probe-18b146-r7l
+### setup: create dynamoxy-probe-a5e5d3-r7l
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}, {"AttributeName": "lk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-18b146-r7l", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797989497, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-18b146-r7l", "TableId": "8f892ad7-5736-41e7-8811-461ff0dc3893", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "LocalSecondaryIndexes": [{"IndexName": "lsi", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "lk", "KeyType": "RANGE"}], "Projection": {"ProjectionType": "ALL"}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-18b146-r7l/index/lsi"}], "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}, {"AttributeName": "lk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-a5e5d3-r7l", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "ACTIVE", "CreationDateTime": 1797989898, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-a5e5d3-r7l", "TableId": "9dfc080a-188f-4714-b6ac-bbf799495351", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "LocalSecondaryIndexes": [{"IndexName": "lsi", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "lk", "KeyType": "RANGE"}], "Projection": {"ProjectionType": "ALL"}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:us-east-1:<account>:table/dynamoxy-probe-a5e5d3-r7l/index/lsi"}], "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
 
 ### setup: item x
 exit: 0
@@ -110,8 +110,8 @@ body: b'{"Item": {"pk": {"S": "tok-ok"}, "c": {"N": "1"}}}'
 ## Updates of an item that does not exist (round 6: REMOVE alone succeeds and stores nothing)
 ### missing-delete: UpdateItem DELETE s :s of an item that does not exist, ALL_NEW
 exit: 0
-out: {"ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}
-body: b'{"ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}'
+out: {"ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}
+body: b'{"ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}'
 
 ### missing-delete-get: GetItem of that item
 exit: 0
@@ -119,8 +119,8 @@ body: b'{}'
 
 ### missing-remove-add: UpdateItem REMOVE a ADD c :one of an item that does not exist, ALL_NEW
 exit: 0
-out: {"Attributes": {"pk": {"S": "gone-remove-add"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}
-body: b'{"Attributes": {"pk": {"S": "gone-remove-add"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}'
+out: {"Attributes": {"pk": {"S": "gone-remove-add"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}
+body: b'{"Attributes": {"pk": {"S": "gone-remove-add"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}'
 
 ### missing-remove-add-get: GetItem of that item
 exit: 0
@@ -129,8 +129,8 @@ body: b'{"Item": {"pk": {"S": "gone-remove-add"}, "c": {"N": "1"}}}'
 
 ### missing-remove-set: UpdateItem REMOVE a SET c = :one of an item that does not exist, ALL_NEW
 exit: 0
-out: {"Attributes": {"pk": {"S": "gone-remove-set"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}
-body: b'{"Attributes": {"pk": {"S": "gone-remove-set"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}'
+out: {"Attributes": {"pk": {"S": "gone-remove-set"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}
+body: b'{"Attributes": {"pk": {"S": "gone-remove-set"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}'
 
 ### missing-remove-set-get: GetItem of that item
 exit: 0
@@ -139,8 +139,8 @@ body: b'{"Item": {"pk": {"S": "gone-remove-set"}, "c": {"N": "1"}}}'
 
 ### missing-remove-nested: UpdateItem REMOVE q.x of an item that does not exist, ALL_NEW
 exit: 0
-out: {"ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}
-body: b'{"ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}'
+out: {"ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}
+body: b'{"ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}'
 
 ### missing-remove-nested-get: GetItem of that item
 exit: 0
@@ -148,8 +148,8 @@ body: b'{}'
 
 ### missing-remove-nested-set: UpdateItem REMOVE q.x SET c = :one of an item that does not exist, ALL_NEW
 exit: 0
-out: {"Attributes": {"pk": {"S": "gone-remove-nested-set"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}
-body: b'{"Attributes": {"pk": {"S": "gone-remove-nested-set"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}'
+out: {"Attributes": {"pk": {"S": "gone-remove-nested-set"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}
+body: b'{"Attributes": {"pk": {"S": "gone-remove-nested-set"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}'
 
 ### missing-remove-nested-set-get: GetItem of that item
 exit: 0
@@ -158,8 +158,8 @@ body: b'{"Item": {"pk": {"S": "gone-remove-nested-set"}, "c": {"N": "1"}}}'
 
 ### missing-remove-delete: UpdateItem REMOVE a DELETE s :s of an item that does not exist, ALL_NEW
 exit: 0
-out: {"ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}
-body: b'{"ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}'
+out: {"ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}
+body: b'{"ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}'
 
 ### missing-remove-delete-get: GetItem of that item
 exit: 0
@@ -167,8 +167,8 @@ body: b'{}'
 
 ### missing-no-expression: UpdateItem without an UpdateExpression of an item that does not exist, ALL_NEW
 exit: 0
-out: {"Attributes": {"pk": {"S": "gone-no-expression"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}
-body: b'{"Attributes": {"pk": {"S": "gone-no-expression"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 1.0}}'
+out: {"Attributes": {"pk": {"S": "gone-no-expression"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}
+body: b'{"Attributes": {"pk": {"S": "gone-no-expression"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 1.0}}'
 
 ### missing-no-expression-get: GetItem of that item
 exit: 0
@@ -213,13 +213,13 @@ body: b'{}'
 
 ### tx-missing-remove-add: TransactWriteItems: the same update (remove-add) of an item that does not exist, with its capacity
 exit: 0
-out: {"ConsumedCapacity": [{"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}
-body: b'{"ConsumedCapacity": [{"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}'
+out: {"ConsumedCapacity": [{"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}
+body: b'{"ConsumedCapacity": [{"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}'
 
 ### tx-missing-remove-nested-set: TransactWriteItems: the same update (remove-nested-set) of an item that does not exist, with its capacity
 exit: 0
-out: {"ConsumedCapacity": [{"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}
-body: b'{"ConsumedCapacity": [{"TableName": "dynamoxy-probe-18b146-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}'
+out: {"ConsumedCapacity": [{"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}
+body: b'{"ConsumedCapacity": [{"TableName": "dynamoxy-probe-a5e5d3-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}'
 
 ### tx-missing-get-1: GetItem of tx-gone-1
 exit: 0
@@ -260,8 +260,8 @@ body: b'{}'
 
 ### gk-batch-get: BatchGetItem projecting gk.x
 exit: 0
-out: {"Responses": {"dynamoxy-probe-18b146-r7": [{}]}, "UnprocessedKeys": {}}
-body: b'{"Responses": {"dynamoxy-probe-18b146-r7": [{}]}, "UnprocessedKeys": {}}'
+out: {"Responses": {"dynamoxy-probe-a5e5d3-r7": [{}]}, "UnprocessedKeys": {}}
+body: b'{"Responses": {"dynamoxy-probe-a5e5d3-r7": [{}]}, "UnprocessedKeys": {}}'
 
 ### gk-tget: TransactGetItems projecting gk.x
 exit: 0
@@ -383,118 +383,118 @@ err: An error occurred (TransactionCanceledException) when calling the TransactW
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
 
 ## Transactions: refused as a whole, or cancelled with a ValidationError reason
-### tx-put-gk-empty: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "p1"}, "gk": {"S": ""}}}}]
+### tx-put-gk-empty: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "p1"}, "gk": {"S": ""}}}}]
 exit: 255
 err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty string value. IndexName: gsi, IndexKey: gk
 body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty string value. IndexName: gsi, IndexKey: gk"}'
 
-### tx-put-gk-empty-condition: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "p1"}, "gk": {"S": ""}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+### tx-put-gk-empty-condition: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "p1"}, "gk": {"S": ""}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
 exit: 255
 err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty string value. IndexName: gsi, IndexKey: gk
 body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty string value. IndexName: gsi, IndexKey: gk"}'
 
-### tx-put-gk-type-condition: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "p1"}, "gk": {"N": "1"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+### tx-put-gk-type-condition: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "p1"}, "gk": {"N": "1"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"}]}'
 
-### tx-put-key-type: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"N": "1"}}}}]
+### tx-put-key-type: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"N": "1"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "One or more parameter values were invalid: Type mismatch for key pk expected: S actual: N"}]}'
 
-### tx-put-key-missing: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"a": {"S": "1"}}}}]
+### tx-put-key-missing: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"a": {"S": "1"}}}}]
 exit: 0
 body: b'{}'
 
-### tx-update-key-type: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"N": "1"}}, "UpdateExpression": "SET a = :v", "ExpressionAttributeValues": {":v": {"S": "v"}}}}]
+### tx-update-key-type: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"N": "1"}}, "UpdateExpression": "SET a = :v", "ExpressionAttributeValues": {":v": {"S": "v"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "The provided key element does not match the schema"}]}'
 
-### tx-update-grows: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "big"}}, "UpdateExpression": "SET y = :v", "ExpressionAttributeValues": {":v": {"S": "<153600 characters>"}}}}]
+### tx-update-grows: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "big"}}, "UpdateExpression": "SET y = :v", "ExpressionAttributeValues": {":v": {"S": "<153600 characters>"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "Item size to update has exceeded the maximum allowed size"}]}'
 
-### tx-put-big: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "p2"}, "z": {"S": "<409700 characters>"}}}}]
+### tx-put-big: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "p2"}, "z": {"S": "<409700 characters>"}}}}]
 exit: 255
 err: An error occurred (ValidationException) when calling the TransactWriteItems operation: Item size has exceeded the maximum allowed size
 body: b'{"__type": "ValidationException", "message": "Item size has exceeded the maximum allowed size"}'
 
-### tx-condition-then-big: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "p3"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}, {"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "p2"}, "z": {"S": "<409700 characters>"}}}}]
+### tx-condition-then-big: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "p3"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}, {"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "p2"}, "z": {"S": "<409700 characters>"}}}}]
 exit: 255
 err: An error occurred (ValidationException) when calling the TransactWriteItems operation: Item size has exceeded the maximum allowed size
 body: b'{"__type": "ValidationException", "message": "Item size has exceeded the maximum allowed size"}'
 
-### tx-gk-type-then-big-update: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "p4"}, "gk": {"N": "1"}}}}, {"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "big"}}, "UpdateExpression": "SET y = :v", "ExpressionAttributeValues": {":v": {"S": "<153600 characters>"}}}}]
+### tx-gk-type-then-big-update: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "p4"}, "gk": {"N": "1"}}}}, {"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "big"}}, "UpdateExpression": "SET y = :v", "ExpressionAttributeValues": {":v": {"S": "<153600 characters>"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, ValidationError]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"}, {"Code": "ValidationError", "Message": "Item size to update has exceeded the maximum allowed size"}]}'
 
-### tx-add-to-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "ADD a :one", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
+### tx-add-to-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "ADD a :one", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "An operand in the update expression has an incorrect data type"}]}'
 
-### tx-plus-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = a + :one", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
+### tx-plus-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = a + :one", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
 exit: 0
 body: b'{}'
 
-### tx-append-to-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET a = list_append(a, :l)", "ExpressionAttributeValues": {":l": {"L": [{"N": "1"}]}}}}]
+### tx-append-to-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET a = list_append(a, :l)", "ExpressionAttributeValues": {":l": {"L": [{"N": "1"}]}}}}]
 exit: 0
 body: b'{}'
 
-### tx-delete-from-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "DELETE a :s", "ExpressionAttributeValues": {":s": {"SS": ["s"]}}}}]
+### tx-delete-from-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "DELETE a :s", "ExpressionAttributeValues": {":s": {"SS": ["s"]}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "An operand in the update expression has an incorrect data type"}]}'
 
-### tx-distinct: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = :one", "ConditionExpression": "a = a", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
+### tx-distinct: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = :one", "ConditionExpression": "a = a", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
 exit: 0
 body: b'{}'
 
-### tx-put-overflow: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "p5"}, "n": {"N": "1E+126"}}}}]
+### tx-put-overflow: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "p5"}, "n": {"N": "1E+126"}}}}]
 exit: 255
 err: An error occurred (ValidationException) when calling the TransactWriteItems operation: Number overflow. Attempting to store a number with magnitude larger than supported range
 body: b'{"__type": "ValidationException", "message": "Number overflow. Attempting to store a number with magnitude larger than supported range"}'
 
-### tx-precision-condition: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = :a + :b", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":a": {"N": "1"}, ":b": {"N": "1E+125"}, ":no": {"S": "no"}}}}]
+### tx-precision-condition: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = :a + :b", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":a": {"N": "1"}, ":b": {"N": "1E+125"}, ":no": {"S": "no"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
 
-### tx-remove-missing-parent-condition: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "REMOVE q.x", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+### tx-remove-missing-parent-condition: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "REMOVE q.x", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
 
-### tx-gk-empty-fallback: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET gk = if_not_exists(q, :v)", "ExpressionAttributeValues": {":v": {"S": ""}}}}]
+### tx-gk-empty-fallback: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET gk = if_not_exists(q, :v)", "ExpressionAttributeValues": {":v": {"S": ""}}}}]
 exit: 255
 err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value.
 body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
 
-### tx-same-path: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET a = :v, a = :v", "ExpressionAttributeValues": {":v": {"S": "v"}}}}]
+### tx-same-path: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET a = :v, a = :v", "ExpressionAttributeValues": {":v": {"S": "v"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "Invalid UpdateExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a]"}]}'
 
-### tx-pk-update-condition: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = :one", "ConditionExpression": "attribute_exists(pk.x)", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
+### tx-pk-update-condition: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = :one", "ConditionExpression": "attribute_exists(pk.x)", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
 
-### tx-pk-update-operand: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = pk.x"}}]
+### tx-pk-update-operand: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = pk.x"}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "The provided expression refers to an attribute that does not exist in the item"}]}'
 
-### tx-gk-update-operand: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = gk.x"}}]
+### tx-gk-update-operand: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = gk.x"}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "The provided expression refers to an attribute that does not exist in the item"}]}'
 
-### tx-update-key: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET pk = :v", "ExpressionAttributeValues": {":v": {"S": "y"}}}}]
+### tx-update-key: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET pk = :v", "ExpressionAttributeValues": {":v": {"S": "y"}}}}]
 exit: 0
 body: b'{}'
 
@@ -586,25 +586,25 @@ exit: 255
 err: An error occurred (ConditionalCheckFailedException) when calling the UpdateItem operation: The conditional request failed
 body: b'{"__type": "ConditionalCheckFailedException", "message": "The conditional request failed"}'
 
-### tx-gk-big-put-holds: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "ob-gk-tx"}, "gk": {"S": "<2049 characters>"}}, "ConditionExpression": "attribute_not_exists(pk)"}}]
+### tx-gk-big-put-holds: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "ob-gk-tx"}, "gk": {"S": "<2049 characters>"}}, "ConditionExpression": "attribute_not_exists(pk)"}}]
 exit: 0
 body: b'{}'
 
-### tx-gk-big-put-fails: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "ob-gk-tx"}, "gk": {"S": "<2049 characters>"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+### tx-gk-big-put-fails: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "ob-gk-tx"}, "gk": {"S": "<2049 characters>"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
 
-### tx-gk-big-update-holds: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "ob"}}, "UpdateExpression": "SET gk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<2049 characters>"}}}}]
+### tx-gk-big-update-holds: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "ob"}}, "UpdateExpression": "SET gk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<2049 characters>"}}}}]
 exit: 0
 body: b'{}'
 
-### tx-gk-big-update-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "ob"}}, "UpdateExpression": "SET gk = :v", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":v": {"S": "<2049 characters>"}, ":no": {"S": "no"}}}}]
+### tx-gk-big-update-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "ob"}}, "UpdateExpression": "SET gk = :v", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":v": {"S": "<2049 characters>"}, ":no": {"S": "no"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
 
-### tx-gk-big-update-other-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7", "Key": {"pk": {"S": "ob"}}, "UpdateExpression": "SET gk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<2049 characters>"}}}}, {"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "p3"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+### tx-gk-big-update-other-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Key": {"pk": {"S": "ob"}}, "UpdateExpression": "SET gk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<2049 characters>"}}}}, {"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "p3"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [None, ConditionalCheckFailed]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [None, ConditionalCheckFailed]", "CancellationReasons": [{"Code": "None"}, {"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
@@ -640,25 +640,25 @@ exit: 255
 err: An error occurred (ConditionalCheckFailedException) when calling the UpdateItem operation: The conditional request failed
 body: b'{"__type": "ConditionalCheckFailedException", "message": "The conditional request failed"}'
 
-### tx-lk-big-put-holds: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7l", "Item": {"pk": {"S": "ob-lk-tx"}, "lk": {"S": "<1025 characters>"}, "sk": {"S": "1"}}, "ConditionExpression": "attribute_not_exists(pk)"}}]
+### tx-lk-big-put-holds: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7l", "Item": {"pk": {"S": "ob-lk-tx"}, "lk": {"S": "<1025 characters>"}, "sk": {"S": "1"}}, "ConditionExpression": "attribute_not_exists(pk)"}}]
 exit: 0
 body: b'{}'
 
-### tx-lk-big-put-fails: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-18b146-r7l", "Item": {"pk": {"S": "ob-lk-tx"}, "lk": {"S": "<1025 characters>"}, "sk": {"S": "1"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+### tx-lk-big-put-fails: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7l", "Item": {"pk": {"S": "ob-lk-tx"}, "lk": {"S": "<1025 characters>"}, "sk": {"S": "1"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
 
-### tx-lk-big-update-holds: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7l", "Key": {"pk": {"S": "ob"}, "sk": {"S": "1"}}, "UpdateExpression": "SET lk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<1025 characters>"}}}}]
+### tx-lk-big-update-holds: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7l", "Key": {"pk": {"S": "ob"}, "sk": {"S": "1"}}, "UpdateExpression": "SET lk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<1025 characters>"}}}}]
 exit: 0
 body: b'{}'
 
-### tx-lk-big-update-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7l", "Key": {"pk": {"S": "ob"}, "sk": {"S": "1"}}, "UpdateExpression": "SET lk = :v", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":v": {"S": "<1025 characters>"}, ":no": {"S": "no"}}}}]
+### tx-lk-big-update-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7l", "Key": {"pk": {"S": "ob"}, "sk": {"S": "1"}}, "UpdateExpression": "SET lk = :v", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":v": {"S": "<1025 characters>"}, ":no": {"S": "no"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
 
-### tx-lk-big-update-other-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-18b146-r7l", "Key": {"pk": {"S": "ob"}, "sk": {"S": "1"}}, "UpdateExpression": "SET lk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<1025 characters>"}}}}, {"Put": {"TableName": "dynamoxy-probe-18b146-r7", "Item": {"pk": {"S": "p3"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+### tx-lk-big-update-other-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-a5e5d3-r7l", "Key": {"pk": {"S": "ob"}, "sk": {"S": "1"}}, "UpdateExpression": "SET lk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<1025 characters>"}}}}, {"Put": {"TableName": "dynamoxy-probe-a5e5d3-r7", "Item": {"pk": {"S": "p3"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
 exit: 255
 err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [None, ConditionalCheckFailed]
 body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [None, ConditionalCheckFailed]", "CancellationReasons": [{"Code": "None"}, {"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
@@ -689,6 +689,11 @@ exit: 255
 err: An error occurred (ValidationException) when calling the UpdateItem operation: An operand in the update expression has an incorrect data type
 body: b'{"__type": "ValidationException", "message": "An operand in the update expression has an incorrect data type"}'
 
+### add-string-value: UpdateItem ADD c :s, :s a string (a value of the wrong type for ADD)
+exit: 255
+err: An error occurred (ValidationException) when calling the UpdateItem operation: Invalid UpdateExpression: Incorrect operand type for operator or function; operator: ADD, operand type: STRING, typeSet: ALLOWED_FOR_ADD_OPERAND
+body: b'{"__type": "ValidationException", "message": "Invalid UpdateExpression: Incorrect operand type for operator or function; operator: ADD, operand type: STRING, typeSet: ALLOWED_FOR_ADD_OPERAND"}'
+
 ### append-strings: UpdateItem SET c = list_append(:s, :s), :s a string
 exit: 0
 body: b'{}'
@@ -708,10 +713,10 @@ exit: 0
 out: {"Items": [], "Count": 0, "ScannedCount": 0, "ConsumedCapacity": null}
 body: b'{"Items": [], "Count": 0, "ScannedCount": 0}'
 
-### query-key-ne: Query with the key condition pk <> :x
-exit: 255
-err: An error occurred (ValidationException) when calling the Query operation: Query condition missed key schema element: pk
-body: b'{"__type": "ValidationException", "message": "Query condition missed key schema element: pk"}'
+### query-key-ne: Query with the key condition pk = :x AND sk <> :a (on the sort key)
+exit: 0
+out: {"Items": [{"pk": {"S": "x"}, "sk": {"S": "1"}, "lk": {"S": "l"}, "a": {"S": "s"}}], "Count": 1, "ScannedCount": 1, "ConsumedCapacity": null}
+body: b'{"Items": [{"pk": {"S": "x"}, "sk": {"S": "1"}, "lk": {"S": "l"}, "a": {"S": "s"}}], "Count": 1, "ScannedCount": 1}'
 
 ### query-key-type: Query with the key condition pk = :n, :n a number
 exit: 255
@@ -772,5 +777,5 @@ err: An error occurred (ValidationException) when calling the UpdateItem operati
 body: b'{"__type": "ValidationException", "message": "One or more parameter values were invalid: Cannot update attribute pk. This attribute is part of the key"}'
 
 ## cleanup
-deleted dynamoxy-probe-18b146-r7
-deleted dynamoxy-probe-18b146-r7l
+deleted dynamoxy-probe-a5e5d3-r7
+deleted dynamoxy-probe-a5e5d3-r7l
