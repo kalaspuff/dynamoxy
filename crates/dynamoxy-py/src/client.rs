@@ -24,7 +24,8 @@ use pythonize::depythonize;
 use crate::convert::{
     ItemsInSteps, PyItem, PyStrMap, PyValueList, PyValues, as_dict, backup_description, backup_details, backup_summary,
     capacities, collection_metrics, collection_metrics_map, continuous_backups, items_to_py, keys_and_attributes,
-    optional_capacity, optional_item, py_to_item, py_to_named_item, stats, table_description, ttl_to_py, write_request_to_py,
+    optional_capacity, optional_item, py_to_item, py_to_named_item, stats, table_description, ttl_to_py,
+    write_request_to_py,
 };
 use crate::errors::{ConfigurationError, ShutdownError, ValidationError, call_error_in, error_in, to_py_err};
 use crate::runtime::{Deferred, future_into_py, future_into_py_in, future_into_py_inline};
