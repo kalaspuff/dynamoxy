@@ -54,7 +54,7 @@ from dynamoxy import telemetry as telemetry
 from dynamoxy import transactions as transactions
 from dynamoxy._core import MemoryStore, from_wire, to_wire
 from dynamoxy._core import __version__ as __version__
-from dynamoxy._patching import changes
+from dynamoxy._patching import ALL_FIELDS, changes
 from dynamoxy.attributes import (
     TTL,
     Attr,
@@ -177,6 +177,7 @@ if TYPE_CHECKING:
     from dynamoxy._pydantic import PydanticModel
 
 __all__ = [
+    "ALL_FIELDS",
     "TTL",
     "AccessDeniedError",
     "Attr",

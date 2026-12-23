@@ -83,7 +83,8 @@ client = dynamoxy.Client(region="eu-west-1", cursor_secret=os.environ["CURSOR_SE
   `n` segments costs a request). Give
   text fields `max_length=` (a `pattern=` is checked after it, with Python's backtracking `re`).
 - **Say which fields a request may change.** `users.patch(key, body, fields=[User.name, User.nickname])`
-  refuses the others, and in any case keys, automatic, derived and immutable fields and unknown names.
+  refuses the others, and in any case keys, automatic, derived and immutable fields, unknown names, and
+  values that the model's validators refuse for the item as stored.
   `save()` of an instance whose attributes were set in a loop over the body checks none of that
   ([partial updates](writing-data.md#partial-updates-from-a-dict)).
 - **Choose attribute names from an allowlist.** A sort, filter or projection field taken from a

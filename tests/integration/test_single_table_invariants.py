@@ -294,7 +294,7 @@ class Step:
                 return repository.save(instance)
             case "update" if self.patch:
                 values = {action.name: action.value for action in self.chosen}
-                return repository.patch(self.target(), values, upsert=self.upsert)
+                return repository.patch(self.target(), values, upsert=self.upsert, fields=dynamoxy.ALL_FIELDS)
             case "update":
                 return repository.update(
                     self.target(), *(action.build(model) for action in self.chosen), upsert=self.upsert

@@ -56,8 +56,26 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
-from dynamoxy._patching import EMPTY_PATCH, CheckedSet, missing_for_upsert, patch_actions
-from dynamoxy._rewriting import APPLIED_PUTS, MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
+from dynamoxy._patching import (
+    EMPTY_PATCH,
+    AllFields,
+    CheckedSet,
+    Given,
+    missing_for_upsert,
+    patch_actions,
+    patched_actions,
+    whole_rules,
+)
+from dynamoxy._rewriting import (
+    APPLIED_PUTS,
+    ATTEMPTS,
+    MAX_SEGMENTS,
+    Rewrite,
+    conflict_delay,
+    conflicts,
+    decode_rewrite_cursor,
+    unchanged,
+)
 from dynamoxy._utils import MISSING, maybe_await, stored_identity
 from dynamoxy.client import renewed_deadline
 from dynamoxy.constraints import (
@@ -79,6 +97,7 @@ from dynamoxy.errors import (
     ItemDecodeError,
     ItemNotFoundError,
     TransactionCanceledError,
+    TransactionConflictError,
     UniqueConstraintError,
     VersionConflictError,
     WriteOutcomeUnknownError,
@@ -2582,6 +2601,12 @@ class Repository[M]:
             user = await users.update(user, User.visits.add(1), User.name.set("Ada"))
             await users.update(User.user_id.eq("u1"), User.tags.add({"admin"}), condition=User.active == True)
 
+        The values are the calling code's: each one that is set outright is validated alone. Rules
+        of several fields (``@dynamoxy.validator``, pydantic's model validators and validators
+        that take a ``ValidationInfo``) and ``before_save`` hooks do not run, so an update can
+        store an item that such a rule refuses, which a pydantic model then cannot read:
+        :meth:`patch` checks them, as does ``save()`` of an instance.
+
         ``token`` is an idempotency key of the application's (1 to 36 characters, such as the id of
         the request that asked for the write): the update runs as a transaction with that
         ``ClientRequestToken``, and the same update with the same token again (a retry after a
@@ -2629,7 +2654,7 @@ class Repository[M]:
         values: Mapping[str, Any],
         /,
         *,
-        fields: Iterable[Path[Any, M] | str] | None = None,
+        fields: Iterable[Path[Any, M] | str] | Literal[AllFields.ALL_FIELDS],
         condition: Condition[M] | None = None,
         upsert: bool = False,
         token: str | None = None,
@@ -2640,17 +2665,27 @@ class Repository[M]:
         not trusted. ``target``, ``condition``, ``upsert`` and ``token`` are :meth:`update`'s,
         which writes the item::
 
-            await users.patch(User.user_id.eq("u1"), body.model_dump(exclude_unset=True))
+            await users.patch(
+                User.user_id.eq("u1"), body.model_dump(exclude_unset=True), fields=[User.name, User.nickname]
+            )
             await users.patch(user, {"name": "Ada", "nickname": None}, fields=[User.name, User.nickname])
 
         * **Names** are the fields' Python names, or a pydantic model's aliases. ``fields`` is what
-          this call may change: give it unless something else decides which names arrive here.
-          Refused in any case: names that are no fields, key fields and the fields key templates
-          use, derived (templated), automatic (``created_at``, ``updated_at``, ``version``) and
-          immutable ones.
+          this call may change: a model also has fields that a client must not set (a role, a
+          balance, an expiry time). ``fields=dynamoxy.ALL_FIELDS`` allows every field that an
+          update can change. Refused in any case: names that are no fields, key fields and the
+          fields key templates use, derived (templated), automatic (``created_at``,
+          ``updated_at``, ``version``) and immutable ones.
         * **Values** are validated as an assignment to the field is, by pydantic for pydantic
           models. A value replaces the field's whole value: a nested object is not merged with
-          the stored one. Checks of several fields together (model validators) do not run.
+          the stored one.
+        * **Rules of the whole item** hold: a model with ``@dynamoxy.validator`` methods, pydantic
+          model validators or validators that take a ``ValidationInfo`` refuses values that do not
+          fit the item as stored, and ``before_save`` hooks run on it (so that a field they encrypt
+          is encrypted). For such models the item is read first (a loaded instance has it), and
+          written only while it is the one that was read; when another writer changed it, the
+          patch is made again from the item as stored then, a few times. Validators and hooks run
+          for each. Other models take one write and no read.
         * **None** empties a field that can be ``None``, and is refused by the others, also when
           they have a default. A name left out leaves the field as it is.
         * **No values** (``{}``) write nothing: ``updated_at``, the version and the write id stay,
@@ -2662,15 +2697,23 @@ class Repository[M]:
         Raises:
             ValidationError: ``values`` is no mapping, or names or values in it are refused, or an
                 upsert by key leaves a required field without a value (``.errors`` has them all,
-                by the names in ``values``).
+                by the names in ``values``), or the model's rules refuse the changed item.
+                Nothing was written.
+            ItemDecodeError: The model cannot read the item as it is stored, before the patch (only
+                models with rules or hooks of the whole item read it): an error of the data in the
+                table, not of ``values``.
+            ConditionalCheckFailedError: ``condition`` did not hold, or other writers kept changing
+                the item while the patch was made.
             ValueError: ``fields`` names something that is not a field.
             DynamoxyError: As :meth:`update` raises.
         """
         actions, given = patch_actions(self.schema, values, fields)
         if upsert and given and self._own(target) is None:  # without values, nothing is created
-            missing = missing_for_upsert(self.schema, given | self._field_values_of(target).keys())
+            missing = missing_for_upsert(self.schema, given.keys() | self._field_values_of(target).keys())
             if missing is not None:
                 raise missing
+        if given and whole_rules(self) is not None:
+            return await self._patch_whole(target, given, condition, upsert, token)
         # Through update(), whose overrides (auditing, tenant checks) see every patch, empty ones too.
         reset = EMPTY_PATCH.set(not actions)
         try:
@@ -2678,21 +2721,93 @@ class Repository[M]:
         finally:
             EMPTY_PATCH.reset(reset)
 
+    async def _patch_whole(
+        self,
+        target: M | KeyValue[M] | tuple[KeyValue[M], ...] | Mapping[str, Any],
+        given: Mapping[str, Given],
+        condition: Condition[M] | None,
+        upsert: bool,
+        token: str | None,
+    ) -> M:
+        """:meth:`patch` of a model whose rules or ``before_save`` hooks need the whole item (ADR 0050).
+
+        The item is written only while it is the one the actions were made for. When it is not, the
+        patch is made again from the item as stored then.
+        """
+        schema = self.schema
+        assert schema.partition_key is not None
+        own = self._own(target)
+        state = schema.state(own) if own is not None else None
+        key = self._write_key(target)
+        if own is not None and state is not None and state.pending:
+            # An earlier write, cut after it was sent, may have been applied (ADR 0046): settled
+            # first, since the item it left is what the patch must be made for.
+            await self._update(own, (), None, False)
+        base = self._stored(own) if own is not None else None
+        if base is None:
+            base = await self._get_raw(key)
+        attempt = 0
+        while True:
+            attempt += 1
+            if (base is None and not upsert) or (base is not None and self._not_own(base)):
+                raise self._not_found(key, base, "does not exist")
+            actions = await patched_actions(self, target, given, base)
+            same = (
+                unchanged(schema, base)
+                if base is not None
+                else schema._path(schema.partition_key.attribute).not_exists()
+            )
+            try:
+                return await self.update(
+                    target,
+                    *actions,
+                    condition=same if condition is None else and_(condition, same),
+                    upsert=upsert,
+                    token=token,
+                )
+            except DynamoxyError as error:
+                if isinstance(error, VersionConflictError) or not (
+                    conflicts(error) or (isinstance(error, ItemNotFoundError) and upsert)
+                ):
+                    raise
+                if attempt > 1:
+                    await asyncio.sleep(conflict_delay(attempt))
+                now = await self._get_raw(key)
+                transient = isinstance(error, (TransactionConflictError, TransactionCanceledError))
+                if attempt == ATTEMPTS or (not transient and stored_identity(now) == stored_identity(base)):
+                    raise  # the caller's condition does not hold, or the others are faster
+                base = now
+
     def patch_actions(
-        self, values: Mapping[str, Any], /, *, fields: Iterable[Path[Any, M] | str] | None = None
+        self,
+        values: Mapping[str, Any],
+        /,
+        *,
+        fields: Iterable[Path[Any, M] | str] | Literal[AllFields.ALL_FIELDS],
     ) -> list[UpdateAction[M]]:
         """The update actions :meth:`patch` writes for ``values``, for a transaction or with actions of your own.
 
         ::
 
-            tx.update(User.user_id.eq("u1"), *users.patch_actions(body), User.edits.add(1))
+            tx.update(User.user_id.eq("u1"), *users.patch_actions(body, fields=[User.name]), User.edits.add(1))
 
-        No values give no actions, which an update refuses unless it has others.
+        Leave the fields that your own actions change out of ``fields``: DynamoDB refuses two actions
+        on one attribute. No values give no actions, which an update refuses unless it has others.
 
         Raises:
             ValidationError: Names or values are refused (as :meth:`patch` raises).
             ValueError: ``fields`` names something that is not a field.
+            TypeError: The model has validators that need the whole item, or ``before_save`` hooks,
+                which actions made without the item would skip.
         """
+        rules = whole_rules(self)
+        if rules is not None:
+            model = self.model_class.__name__
+            raise TypeError(
+                f"{model}.patch_actions(): {model} has {rules}, which update actions made without the item would "
+                "skip: patch() the item, or for a transaction load it, assign the fields the request may change, and "
+                "tx.save() it"
+            )
         return patch_actions(self.schema, values, fields)[0]
 
     async def _update(

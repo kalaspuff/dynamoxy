@@ -8,7 +8,7 @@
 | `put(item)` | replaces whatever is stored | only on `condition=` | idempotent upserts of whole items |
 | `save(item)` | replaces | the stored version differs (`VersionConflictError`) | read-modify-write of versioned models |
 | `update(item_or_key, *actions)` | changes attributes in place | item missing (`ItemNotFoundError`, unless `upsert=True`) | counters, partial changes |
-| `patch(item_or_key, values)` | an update from a dict of field values | as `update()`; names or values that a request may not write (`ValidationError`) | PATCH endpoints, admin forms |
+| `patch(item_or_key, values, fields=...)` | an update from a dict of field values | as `update()`; names or values that a request may not write (`ValidationError`) | PATCH endpoints, admin forms |
 | `delete(item_or_key)` | removes it | version (instances) or `condition=` | deletes |
 
 All writes validate first, run hooks, maintain automatic and derived fields and unique guards,
@@ -218,13 +218,20 @@ Values you `set()` are validated like constructor arguments (type, constraints s
 (`add`, `increment`, `set(path + n)`) happens in DynamoDB and cannot be checked locally: guard it
 with a condition (`condition=Account.balance >= amount`).
 
+`update()` checks each value alone, since it trusts the code that calls it: rules of several fields
+(`@dynamoxy.validator`, pydantic's model validators and validators that take a `ValidationInfo`) and
+`before_save` hooks do not run. An update can store an item that such a rule refuses, and a pydantic model
+then cannot read it (`ItemDecodeError`). Where the model has such rules, use
+[`patch()`](#partial-updates-from-a-dict) or change an instance and `save()` it, or guard the update with
+a condition that says the rule (`Event.end.set(end), condition=Event.start <= end`).
+
 `update()` of an instance checks its version (for versioned models) and refreshes it; `update()` of
 a key (`User.user_id.eq("u1")`) only needs the key, so it suits hot counters. Keys can also be given
 as field values: `devices.update({"device_id": device_uuid}, ...)`.
 
 ## Partial updates from a dict
 
-`patch(target, values)` sets the fields that a dict names. It is the update for data whose names and
+`patch(target, values, fields=...)` sets the fields that a dict names. It is the update for data whose names and
 values are not trusted: the body of a PATCH request, an admin form, a message.
 
 ```python
@@ -238,18 +245,28 @@ It writes through `update()`, so unique guards, versions, `updated_at`, derived 
 follow as there, and `condition=`, `upsert=` and `token=` are the same. What it adds is what it refuses,
 all at once, in one `ValidationError` before any request (`.errors` lists each by the name in the dict):
 
+- **`fields=`** is what this call may change, and has no default: a model also has fields that a client must
+  not set, such as a role, a balance or an expiry time, and dynamoxy cannot know them. Where the data may
+  change everything (an administrator's form, a trusted service), say so with
+  `fields=dynamoxy.ALL_FIELDS`: every field that an update can change, `ttl()` fields included.
 - **Names** are the fields' Python names, or the aliases of a pydantic model. Refused whatever the call
   allows: names that are no fields, key fields and the fields a key template uses, derived (templated)
   fields, automatic ones (`created_at()`, `updated_at()`, `version()`) and immutable ones (also pydantic's
   `Field(frozen=True)`). The entity type and the write id are no fields.
-- **`fields=`** is what this call may change. A model also has fields that a client must not set, such as
-  a role or a balance, and dynamoxy cannot know them: name the fields here, or validate the body with a
-  class that declares only those (as a web framework does) and pass `body.model_dump(exclude_unset=True)`.
 - **Values** are validated as an assignment to the field is: its type, constraints and validators, and for
   a pydantic model what pydantic makes of the value (`"41"` is an `int` unless the field is strict, a JSON
-  list fills a set, `mode="before"` validators run). Checks of several fields together do not run, as in
-  `update()`: model validators, and pydantic validators that take a `ValidationInfo`. Where the model has
-  such rules, load the item, assign, and `save()` it.
+  list fills a set, `mode="before"` validators run).
+- **Rules of the whole item**: `@dynamoxy.validator` methods, pydantic's model validators and its field
+  validators that take a `ValidationInfo` run on the changed item. `{"end": 0}` is refused when the stored
+  `start` is 1 and the model wants them in order, so a patch never stores an item that its model refuses.
+
+For a model with such rules, or with `before_save` hooks (which may encrypt or normalize what is stored),
+`patch()` needs the item: it reads it, unless the target is a loaded instance, applies the values, runs
+the validators and the hooks, and writes the fields that changed (also the ones a validator or a hook
+derived from them) on condition that the item is still the one it validated. When another writer changed
+the item in between, it starts again from the item as stored then, a few times; validators and hooks run each
+time. Other models take one write and no read. If the stored item does not decode before the patch,
+that is an `ItemDecodeError`: your data's problem, not the client's.
 
 A name left out and an explicit `None` (JSON's `null`) are different things:
 
@@ -274,12 +291,21 @@ it creates nothing), the version of an instance and `condition=`, and returns th
 that names a field is a write, also when the value is the stored one.
 
 `users.patch_actions(values, fields=...)` gives the update actions alone, for a transaction or together
-with actions of your own:
+with actions of your own. Leave the fields that your own actions change out of `fields=`, as `visits` here:
+DynamoDB takes one action per attribute, and a client could make the call fail (`ValueError`).
 
 ```python
 async with client.transaction() as tx:
-    tx.update(User.user_id.eq("u1"), *users.patch_actions(body), User.visits.add(1))
+    tx.update(
+        User.user_id.eq("u1"),
+        *users.patch_actions(body, fields=[User.name, User.nickname]),
+        User.visits.add(1),
+    )
 ```
+
+Actions made without the item cannot check rules of the whole item or run `before_save` hooks:
+`patch_actions()` raises `TypeError` for a model that has any. Load the item, assign the fields that the
+request may change, and `tx.save()` it.
 
 ## Updating what changed on an instance
 
@@ -301,11 +327,14 @@ if changed := dynamoxy.changes(user):                 # [] when nothing changed,
 - A field is set as a whole: of two writers that change two members of one map, the last one wins. A counter
   changed with `user.visits += 1` sets the number; use `increment()` for counters.
 - A field changed when its value differs from what a read of the item as loaded gives. The comparison
-  decodes that item again and runs the `after_load` hooks on it, so that what they change (a decrypted
-  field) is no change. Values that a codec of your own returns must not share lists or dicts with what it was
+  decodes that item again and runs the `after_load` hooks on it, so that what they change (a field they
+  decrypt) is no change. Values that a codec of your own returns must not share lists or dicts with what it was
   given, or changes in place cannot be seen.
-- Changed values are validated, and the model's validators run, as for `save()`. An update runs the
-  `before_update` hooks, not `before_save`.
+- The actions store what `save()` would store in those fields. Changed values are validated, and when
+  something changed, the `before_save` hooks and the model's validators run, on a copy of the instance: a field
+  that a hook encrypts is written encrypted, and what a validator derives from a changed field (a slug)
+  is written with it. A field encrypted by code outside such hooks is your code's to encrypt here too.
+  Asynchronous `before_save` hooks cannot run in a function: it raises `TypeError` (`save()`, or `patch()`).
 - It raises `ValueError` for an instance that was not loaded, or holds only the fields a projection read,
   and when the key or an immutable field changed.
 

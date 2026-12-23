@@ -735,19 +735,26 @@ if changed := dynamoxy.changes(user):  # the SET/REMOVE actions of what changed;
     await user.update(*changed)
 ```
 
-`patch(target, values)` is `update()` from a dict: one `ValidationError` before any request lists every
+`patch(target, values, fields=...)` is `update()` from a dict; `fields=` (required) names what the
+request may change (`dynamoxy.ALL_FIELDS`: everything, roles, balances and TTLs too: trusted data only). One `ValidationError` before any request lists every
 name that is unknown, a key (or used by a key template), automatic, derived, immutable or not in
 `fields=`, and every invalid value. Never build actions from request names with `getattr()`.
 Values are validated as assignments (pydantic models: as pydantic does, aliases included). `None`
 empties an `X | None` field and is refused by every other one, with a default or not; a name left out
 changes nothing, so pass `body.model_dump(exclude_unset=True)`. A nested object replaces the stored one
 (change one member with `User.address["city"].set(...)`). `{}` writes nothing and returns the item, after
-the checks of an update. Model validators do not run: load, assign and `save()` where a rule spans
-fields. In a transaction: `tx.update(key, *users.patch_actions(body))`.
+the checks of an update. Rules that span fields hold (`@dynamoxy.validator`, pydantic model validators,
+validators with a `ValidationInfo`), and `before_save` hooks run: a model with any of these is read
+first and written only while unchanged (retried otherwise); other models take one write. `update()`
+checks each value alone and runs no `before_save`: its values are your code's.
+In a transaction: `tx.update(key, *users.patch_actions(body, fields=[User.name]), User.visits.add(1))`,
+with the fields your own actions change left out of `fields=`; models with such rules or hooks refuse
+it (`TypeError`): load, assign, `tx.save()`.
 
 `dynamoxy.changes(instance)` compares a loaded instance with its item as read: fields that others
 changed and the instance did not are not written. It sets whole fields (use `increment()` for counters),
-and refuses instances that were not loaded and changed keys (`ValueError`).
+stores what `save()` would (validators and `before_save` hooks run, on a copy; asynchronous ones raise
+`TypeError`), and refuses instances that were not loaded and changed keys (`ValueError`).
 
 ### Writing through an instance
 
@@ -1382,7 +1389,9 @@ async def patch_user(user_id: str, body: UserPatch) -> dict[str, str | None]:
         )
     except dynamoxy.ItemNotFoundError:
         raise HTTPException(404) from None
-    except dynamoxy.ValidationError as error:  # {"name": null}, {"name": ""}
+    except dynamoxy.ItemDecodeError:  # a ValidationError too, but of the stored item: a server error
+        raise
+    except dynamoxy.ValidationError as error:  # {"name": null}, {"name": ""}; nothing was written
         raise HTTPException(422, [{"field": e.path, "message": e.message} for e in error.errors]) from None
     return {"name": user.name, "bio": user.bio}
 

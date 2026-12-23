@@ -435,7 +435,7 @@ class Step:
                     return scoped(instance.delete(condition=condition, token=self.token))
         if self.style == "patch":
             values = {action.attribute: action.data for action in self.chosen}
-            return repository.patch(target, values, upsert=self.upsert, token=self.token)
+            return repository.patch(target, values, upsert=self.upsert, token=self.token, fields=dynamoxy.ALL_FIELDS)
         if self.style == "changes":
             changed = dynamoxy.changes(instance)
             assert [str(action.path) for action in changed] == [action.attribute for action in self.chosen]

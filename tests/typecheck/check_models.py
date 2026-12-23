@@ -538,12 +538,15 @@ async def model_owners(client: dynamoxy.Client, ada: User, admin: Admin, order: 
     await users.update(User.key(User.user_id.eq("u1")), Order.order_id.set("o1"))  # type: ignore[arg-type]
     # Partial updates from data: the values are data, the fields it may name are the model's.
     assert_type(await users.patch(User.user_id.eq("u1"), {"name": "Bo"}, fields=[User.name, "tags"]), User)
-    await users.patch(ada, {}, condition=User.visits < 10, token="t")
+    await users.patch(ada, {}, condition=User.visits < 10, token="t", fields=dynamoxy.ALL_FIELDS)
     # (fields=[Order.order_id] is refused by pyright, pyrefly and ty; mypy solves the list for both models.)
-    await users.patch(Order.order_id.eq("o1"), {"name": "Bo"})  # type: ignore[arg-type]
-    await users.patch(ada, {"name": "Bo"}, condition=Order.order_id.exists())  # type: ignore[arg-type]
-    await users.patch(ada, ["name"])  # type: ignore[arg-type]
-    assert_type(users.patch_actions({"name": "Bo"}), list[dynamoxy.UpdateAction[User]])
+    await users.patch(Order.order_id.eq("o1"), {"name": "Bo"}, fields=dynamoxy.ALL_FIELDS)  # type: ignore[arg-type]
+    await users.patch(ada, {"name": "Bo"}, condition=Order.order_id.exists(), fields=dynamoxy.ALL_FIELDS)  # type: ignore[arg-type]
+    await users.patch(ada, ["name"], fields=dynamoxy.ALL_FIELDS)  # type: ignore[arg-type]
+    assert_type(users.patch_actions({"name": "Bo"}, fields=dynamoxy.ALL_FIELDS), list[dynamoxy.UpdateAction[User]])
+    await users.patch(ada, {"name": "Bo"})  # type: ignore[call-arg]
+    users.patch_actions({"name": "Bo"})  # type: ignore[call-arg]
+    await users.patch(ada, {"name": "Bo"}, fields=None)  # type: ignore[arg-type]
     assert_type(dynamoxy.changes(ada), list[dynamoxy.UpdateAction[User]])
     await ada.update(*dynamoxy.changes(ada), User.visits.increment())
     dynamoxy.changes("u1")  # type: ignore[type-var]

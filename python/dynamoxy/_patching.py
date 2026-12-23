@@ -3,19 +3,27 @@
 They come from a dict of field values (:meth:`dynamoxy.Repository.patch`), or from what the
 application changed on an instance (:func:`dynamoxy.changes`).
 
-Both give one ``SET`` or ``REMOVE`` per field, of the whole field. Their values were validated here,
-once: they are :class:`CheckedSet` actions, whose validators the planner of the update does not run
-a second time (a validator that normalizes a value need not give the same result for its own).
+Both give one ``SET`` or ``REMOVE`` per field, of the whole field. Their values were validated here:
+they are :class:`CheckedSet` actions, whose validators the planner of the update does not run a second
+time (a validator that normalizes a value need not give the same result for its own).
+
+Rules that need the whole item (model validators) and ``before_save`` hooks, which may change what is
+stored (encrypt a field, normalize it), cannot run on a field's value alone. For models with either, both
+functions go through :func:`_as_saved`: the actions store what a ``save()`` of the changed instance would,
+and an item that the model could not read back is refused.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import copy
+import enum
+from collections.abc import Awaitable, Mapping
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from dynamoxy._core import to_wire
-from dynamoxy._utils import stored_identity
+from dynamoxy._utils import MISSING, stored_identity
 from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, validation_error
 from dynamoxy.expressions import Path, UpdateAction, Value
 from dynamoxy.schema import schema_of
@@ -25,9 +33,32 @@ if TYPE_CHECKING:
 
     from dynamoxy._pydantic import PydanticModel
     from dynamoxy.models import Model
-    from dynamoxy.schema import FieldSpec, ModelSchema, ModelState
+    from dynamoxy.repository import Repository
+    from dynamoxy.schema import FieldSpec, ModelSchema
 
-__all__ = ["EMPTY_PATCH", "CheckedSet", "changes", "missing_for_upsert", "patch_actions"]
+__all__ = [
+    "ALL_FIELDS",
+    "EMPTY_PATCH",
+    "AllFields",
+    "CheckedSet",
+    "Given",
+    "changes",
+    "missing_for_upsert",
+    "patch_actions",
+    "patched_actions",
+    "whole_rules",
+]
+
+
+class AllFields(enum.Enum):
+    """The type of :data:`ALL_FIELDS`."""
+
+    ALL_FIELDS = "ALL_FIELDS"
+
+
+#: ``fields=`` of ``patch()`` and ``patch_actions()`` for data that may change every field an update can
+#: change, roles, balances and expiry times (``ttl()``) included: an administrator's form, a trusted service.
+ALL_FIELDS: Final[Literal[AllFields.ALL_FIELDS]] = AllFields.ALL_FIELDS
 
 #: Set while ``patch()`` calls ``update()`` without actions, which checks the item and returns it.
 #: ``update()`` refuses such a call from anyone else: ``user.name = "Ada"; await user.update()``
@@ -36,6 +67,10 @@ EMPTY_PATCH: ContextVar[bool] = ContextVar("dynamoxy_empty_patch", default=False
 
 #: How much of a name that is no field's error messages show: it comes from the request.
 _SHOWN_NAME = 64
+
+#: How much of one problem, and how many problems, the message of an error shows. ``.errors`` has them all.
+_SHOWN_PROBLEM = 300
+_SHOWN_PROBLEMS = 20
 
 
 class CheckedSet(UpdateAction[Any]):
@@ -62,8 +97,13 @@ def _refusal(schema: ModelSchema, spec: FieldSpec) -> str | None:
     return None
 
 
-def _allowed(schema: ModelSchema, fields: Iterable[Path[Any, Any] | str]) -> set[str]:
+type Fields = Iterable[Path[Any, Any] | str] | Literal[AllFields.ALL_FIELDS]
+
+
+def _allowed(schema: ModelSchema, fields: Fields) -> set[str]:
     """The names of ``fields``: attributes of the model (``User.name``) or Python names."""
+    if fields is ALL_FIELDS:
+        return set(schema.fields)
     if isinstance(fields, (str, Path)):
         raise TypeError("fields= takes several fields: fields=[User.name, User.nickname]")
     names: set[str] = set()
@@ -90,7 +130,7 @@ def _checked(schema: ModelSchema, spec: FieldSpec, value: Any) -> Any:
     """The stored form of ``value``, validated as an assignment of the field validates it.
 
     Pydantic validates the value as given (it may convert it, or run ``mode="before"`` validators
-    first), and dynamoxy what comes out of it.
+    first), and dynamoxy what comes out of it. The stored form shares nothing with ``value``.
 
     Raises:
         ValueError: The field refuses the value.
@@ -104,11 +144,25 @@ def _checked(schema: ModelSchema, spec: FieldSpec, value: Any) -> Any:
         value = spec.outside_validator(value)
     if value is None and not spec.optional:
         raise ValueError("must not be None (null): leave it out to keep the stored value")
-    encoded = spec.codec.encode(spec.check(value))
+    encoded = schema.encoding(spec)(spec.check(value))
     if encoded is not None:
         schema.check_key_values({spec.attribute: encoded})
         to_wire({spec.attribute: encoded})  # what cannot be sent is refused here, by its field's name
+        _check_readable(schema, spec, encoded)
     return encoded
+
+
+def _check_readable(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> None:
+    """Refuses a value that would not read back: one changed in place inside a nested object, which nothing checked.
+
+    Raises:
+        ValueError: The value does not decode.
+    """
+    try:
+        schema.decode_values({spec.attribute: encoded})
+    except ItemDecodeError as error:
+        inside = "; ".join(str(problem) for problem in error.errors) or str(error)
+        raise ValueError(f"holds an invalid value: {inside}".replace("a stored ", "a ")) from None
 
 
 def _set_or_remove(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> UpdateAction:
@@ -117,15 +171,32 @@ def _set_or_remove(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> Update
 
 
 def _refused(schema: ModelSchema, errors: list[FieldError]) -> ValidationError:
-    return validation_error(
-        f"{schema.model.__name__} cannot be updated: " + "; ".join(str(problem) for problem in errors), errors
-    )
+    """One error of every problem. What comes from the data may be long: messages are cut, and show the first."""
+    errors = [
+        problem
+        if len(problem.message) <= _SHOWN_PROBLEM
+        else FieldError(problem.path, f"{problem.message[:_SHOWN_PROBLEM]}...", problem.value)
+        for problem in errors
+    ]
+    shown = "; ".join(str(problem) for problem in errors[:_SHOWN_PROBLEMS])
+    if len(errors) > _SHOWN_PROBLEMS:
+        shown += f"; and {len(errors) - _SHOWN_PROBLEMS} more (see .errors)"
+    return validation_error(f"{schema.model.__name__} cannot be updated: {shown}", errors)
+
+
+@dataclass(slots=True)
+class Given:
+    """A field that the data names: the key that named it as messages show it, its value, and the stored form."""
+
+    shown: str
+    value: Any
+    encoded: Any
 
 
 def patch_actions(
-    schema: ModelSchema, values: Mapping[str, Any], fields: Iterable[Path[Any, Any] | str] | None = None
-) -> tuple[list[UpdateAction], set[str]]:
-    """The update actions of a dict of field values, and the names of the fields they set.
+    schema: ModelSchema, values: Mapping[str, Any], fields: Fields
+) -> tuple[list[UpdateAction], dict[str, Given]]:
+    """The update actions of a dict of field values, and what it gives, by field name.
 
     Raises:
         ValidationError: Every name that is refused and every value that is invalid (``.errors``).
@@ -138,11 +209,12 @@ def patch_actions(
             )
         problem = f"expected an object of field values, got {type(values).__name__}"
         raise _refused(schema, [FieldError("__model__", problem, values)])
-    allowed = _allowed(schema, fields) if fields is not None else None
+    allowed = _allowed(schema, fields)
     aliases: Mapping[str, tuple[str, ...]] = getattr(schema.adapter, "aliases", {})
     actions: list[UpdateAction] = []
     errors: list[FieldError] = []
-    given: dict[str, str] = {}  # by field: the key that named it
+    given: dict[str, Given] = {}
+    named: dict[str, str] = {}  # by field: the key that named it, also of values that are refused
     for key, value in values.items():
         shown = _shown_name(key)
         names = {key} & schema.fields.keys() if isinstance(key, str) else set()
@@ -157,14 +229,14 @@ def patch_actions(
             continue
         spec = schema.fields[names.pop()]
         problem = _refusal(schema, spec)
-        if problem is None and allowed is not None and spec.name not in allowed:
+        if problem is None and spec.name not in allowed:
             problem = "cannot be changed here"
-        if problem is None and spec.name in given:
-            problem = f"names the same field as {given[spec.name]}"
+        if problem is None and spec.name in named:
+            problem = f"names the same field as {named[spec.name]}"
         if problem is not None:
             errors.append(FieldError(shown, problem, value))
             continue
-        given[spec.name] = shown
+        named[spec.name] = shown
         try:
             encoded = _checked(schema, spec, value)
         except (ValueError, TypeError, ArithmeticError) as error:
@@ -176,10 +248,11 @@ def patch_actions(
             own = [problem.message for problem in error.errors if problem.path == spec.name]
             errors.append(FieldError(shown, own[0] if len(error.errors) == len(own) == 1 else str(error), value))
         else:
+            given[spec.name] = Given(shown, value, encoded)
             actions.append(_set_or_remove(schema, spec, encoded))
     if errors:
         raise _refused(schema, errors)
-    return actions, set(given)
+    return actions, given
 
 
 def missing_for_upsert(schema: ModelSchema, known: Iterable[str]) -> ValidationError | None:
@@ -196,31 +269,196 @@ def missing_for_upsert(schema: ModelSchema, known: Iterable[str]) -> ValidationE
     return _refused(schema, errors) if errors else None
 
 
-def _as_read(schema: ModelSchema, state: ModelState) -> dict[str, Any]:
-    """The stored form of the values that a read of the stored item gives, ``after_load`` hooks included.
+# ---- rules and hooks that need the whole item ---------------------------------------------------
 
-    It differs from the stored item where a read does: another text of the same datetime, a default
-    of an attribute that is missing, what a pydantic validator or an ``after_load`` hook changes
-    (a hook that decrypts a field, whose plain text must not look like a change).
+
+def whole_rules(repository: Repository[Any]) -> str | None:
+    """What a write of single fields would skip on this model, for messages (``None``: nothing)."""
+    if repository.schema.validates_whole:
+        return "validators that need the whole item"
+    if repository.client.hooks.has("before_save", repository.model_class):
+        return "before_save hooks"
+    return None
+
+
+def _read(schema: ModelSchema, item: dict[str, Any], repository: Repository[Any] | None) -> Any:
+    """What a read of ``item`` gives, ``after_load`` hooks included.
+
+    Raises:
+        ItemDecodeError: The model cannot read it.
     """
-    assert state.stored is not None
-    try:
-        instance = schema.decode(state.stored)
-    except ItemDecodeError:
-        return {}  # converted by the application: everything it holds is a change
-    if state.repository is not None:
-        state.repository._run_after_load(instance)
+    instance = schema._decode(item, item, repository)
+    if repository is not None:
+        repository._run_after_load(instance)
     else:
         for hook in schema.hooks.get("after_load", ()):
             hook(instance)
-    read: dict[str, Any] = {}
+    return instance
+
+
+def _held(schema: ModelSchema, instance: Any) -> dict[str, Any]:
+    """The stored form of an instance's values by attribute, ``None`` for those stored as none.
+
+    A value that does not encode (an invalid default) is left out.
+    """
+    held: dict[str, Any] = {}
     for name, attribute, encode, _ in schema._encoders:
         value = schema.adapter.get(instance, name)
         try:
-            read[attribute] = None if value is None else encode(value)
-        except Exception:  # noqa: BLE001, S112 - an invalid default: the instance holds one too, which changes() reports
+            held[attribute] = None if value is None else encode(value)
+        except Exception:  # noqa: BLE001, S112 - codecs raise anything for a value of another type
             continue
-    return read
+    return held
+
+
+def _as_saved(
+    schema: ModelSchema,
+    base: Mapping[str, Any],
+    held: Mapping[str, Any],
+    candidate: Any,
+    named: Mapping[str, str],
+    repository: Repository[Any] | None,
+) -> list[UpdateAction]:
+    """The actions that store ``candidate`` over the item ``base``, once its ``before_save`` hooks ran.
+
+    They write the fields of ``named`` (with how messages call them), and those that the hooks or the
+    validators changed with them (a slug made from the name). ``held`` is what the instance held before:
+    a field that a hook only stores in another form each time (encrypted with a new nonce) reads back as
+    that, and is left alone.
+
+    Raises:
+        ValidationError: A validator refuses the result, or the model could not read it back.
+    """
+    errors: list[FieldError] = []
+    for check in schema.validators:
+        try:
+            check(candidate)
+        except ValueError as error:
+            errors.append(FieldError("__model__", str(error)))
+    if errors:
+        raise _refused(schema, errors)
+    item = dict(base)
+    encodings: dict[str, tuple[FieldSpec, Any]] = {}
+    for name, attribute, encode, spec in schema._encoders:
+        if spec.role is not None or spec.template is not None or spec.auto in ("updated_at", "version"):
+            continue
+        value = schema.adapter.get(candidate, name)
+        try:
+            encoded = None if value is None else encode(value)
+            if name in named and value is not None:
+                spec.check(value)
+        except Exception as error:  # noqa: BLE001 - a hook set anything
+            if name in named or attribute in held:
+                errors.append(FieldError(named.get(name, name), str(error), value))
+            continue
+        encodings[attribute] = spec, encoded
+        if encoded is None:
+            item.pop(attribute, None)
+        else:
+            item[attribute] = encoded
+    if errors:
+        raise _refused(schema, errors)
+    try:
+        back = _held(schema, _read(schema, copy.deepcopy(item), repository))
+    except ItemDecodeError as error:
+        problems = [FieldError(named.get(problem.path, problem.path), problem.message) for problem in error.errors]
+        raise _refused(
+            schema, problems or [FieldError("__model__", f"the model could not read the item back: {error}")]
+        ) from None
+    actions: list[UpdateAction] = []
+    for attribute, (spec, encoded) in encodings.items():
+        if spec.name not in named and (
+            attribute not in back
+            or attribute not in held
+            or stored_identity(back[attribute]) == stored_identity(held[attribute])
+        ):
+            continue
+        actions.append(_set_or_remove(schema, spec, encoded))
+    return actions
+
+
+async def patched_actions(
+    repository: Repository[Any],
+    target: Any,
+    given: Mapping[str, Given],
+    base: dict[str, Any] | None,
+) -> list[UpdateAction]:
+    """The actions of a patch for a model with rules or hooks of the whole item, made for the item ``base``.
+
+    As loading the item, assigning the values and saving it would store them: ``after_load`` hooks, every
+    validator on the changed instance, ``before_save`` hooks. ``None`` for ``base``: the patch creates the item.
+
+    Raises:
+        ItemDecodeError: The model cannot read the item as it is stored.
+        ValidationError: The model refuses the changed item (``.errors``, by the names in the data).
+    """
+    schema = repository.schema
+    instance = repository._own(target)
+    if base is not None:
+        loaded = _read(schema, copy.deepcopy(base), repository)
+    elif instance is not None:
+        loaded = copy.deepcopy(instance)  # an upsert creates the item with its other values
+    else:
+        loaded = None
+    held = _held(schema, loaded) if base is not None else {}
+    named = {name: entry.shown for name, entry in given.items()}
+    # New values for each attempt: validators and hooks may change them in place.
+    problems: list[FieldError]
+    if getattr(schema.adapter, "replaced", None) is not None:
+        adapter: Any = schema.adapter
+        values = {name: copy.deepcopy(entry.value) for name, entry in given.items()}
+        if loaded is not None:
+            candidate, problems = adapter.replaced(loaded, values)
+        else:
+            candidate, problems = adapter.constructed({**_key_values(repository, target), **values})
+        if problems:
+            raise _refused(
+                schema, [FieldError(named.get(one.path, one.path), one.message, one.value) for one in problems]
+            )
+    else:
+        values = {
+            name: schema.fields[name].codec.decode(None)
+            if entry.encoded is None
+            else schema.decode_values({schema.fields[name].attribute: copy.deepcopy(entry.encoded)})[name]
+            for name, entry in given.items()
+        }
+        if loaded is not None:
+            candidate = loaded
+            for name, value in values.items():
+                schema.adapter.set(candidate, name, value)
+        else:
+            made = {spec.name: _initial(spec) for spec in schema.fields.values() if not spec.default_factory_takes_data}
+            made.update(_key_values(repository, target))
+            made.update(values)
+            schema._fill_value_defaults(made)
+            candidate = schema.adapter.load(made)
+    hooks = repository.client.hooks
+    if hooks.has("before_save", repository.model_class):
+        await hooks.run("before_save", candidate, repository._context("update"))
+    if base is None:
+        # Every field is new: the defaults that the validators and hooks saw are the ones stored.
+        for spec in schema.fields.values():
+            if _refusal(schema, spec) is None and schema.adapter.get(candidate, spec.name) is not None:
+                named.setdefault(spec.name, spec.name)
+    return _as_saved(
+        schema, base if base is not None else repository._write_key(target), held, candidate, named, repository
+    )
+
+
+def _key_values(repository: Repository[Any], target: Any) -> dict[str, Any]:
+    """The field values that a key gives."""
+    return {**repository._key_field_values(target), **repository._field_values_of(target)}
+
+
+def _initial(spec: FieldSpec) -> Any:
+    """The value of a field that nothing gives, in a new native instance."""
+    if spec.set_on_writes or spec.template is not None:
+        return None
+    value = spec.initial()
+    return None if value is MISSING else value
+
+
+# ---- the changes of an instance -----------------------------------------------------------------
 
 
 def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
@@ -240,13 +478,18 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
     did to them stays. ``created_at``, ``updated_at``, ``version`` and derived attributes follow
     in the update itself. The list is empty when nothing changed.
 
-    Changed values are validated as ``save()`` validates them, model validators included. The
-    ``before_save`` hooks do not run: the update runs its own.
+    The actions store what ``save()`` would: changed values are validated, model validators
+    included, and the ``before_save`` hooks run, on a copy of the instance. What they change with
+    the fields the application changed (an encrypted field, a slug made from the name) is
+    included.
 
     Raises:
         ValueError: The instance was not loaded (it has no stored item to compare with, or holds
             only the fields a projection read), or its key or an immutable field changed.
-        ValidationError: A changed value is invalid (``.errors`` lists every problem).
+        ValidationError: A changed value is invalid (``.errors`` lists every problem), or the model
+            could not read the result back.
+        TypeError: The model has an asynchronous ``before_save`` hook, which this function cannot
+            run: ``save()`` or ``patch()`` can.
     """
     schema = schema_of(type(instance))
     name = schema.model.__name__
@@ -269,6 +512,8 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
     made = state.made[1] if state.made is not None and state.made[0] is stored else {}
     as_read: dict[str, Any] | None = None
     actions: list[UpdateAction[M]] = []
+    named: dict[str, str] = {}
+    held_values: dict[str, Any] = {}
     errors: list[FieldError] = []
     for field, attribute, encode, spec in schema._encoders:
         if spec.role is not None or spec.template is not None or spec.auto in ("updated_at", "version"):
@@ -284,13 +529,17 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             else:
                 errors.append(FieldError(field, f"cannot be stored: {error}", held))
             continue
+        held_values[attribute] = value
         identity = stored_identity(value)
         if identity == stored_identity(stored.get(attribute)):
             continue
         if attribute in made and identity == stored_identity(made[attribute]):
             continue
         if as_read is None:
-            as_read = _as_read(schema, state)
+            try:
+                as_read = _held(schema, _read(schema, stored, state.repository))
+            except ItemDecodeError:
+                as_read = {}  # converted by the application: everything it holds is a change
         # (An attribute that as_read lacks could not be read: the instance's value is a change, None too.)
         same = attribute in as_read and identity == stored_identity(as_read[attribute])
         if same or (value is None and spec.set_on_writes):
@@ -299,16 +548,49 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             raise ValueError(f"{name}.{spec.name} is immutable: an update cannot change it")
         try:
             spec.validate(held)
+            if value is not None:
+                _check_readable(schema, spec, value)
         except (ValueError, TypeError, ValidationError) as error:
             errors.append(FieldError(field, str(error), held))
             continue
+        named[field] = field
         actions.append(_set_or_remove(schema, spec, value))
-    if actions and not errors:  # model validators read valid values, as in save()
-        for check in schema.validators:
-            try:
-                check(instance)
-            except ValueError as error:
-                errors.append(FieldError("__model__", str(error)))
     if errors:
         raise _refused(schema, errors)
-    return actions
+    repository = state.repository
+    hooked = (
+        repository.client.hooks.has("before_save", type(instance))
+        if repository is not None
+        else bool(schema.hooks.get("before_save"))
+    )
+    if not actions or not (hooked or schema.validates_whole):
+        return actions
+    candidate = copy.deepcopy(instance)
+    if hooked:
+        _run_before_save(schema, candidate, repository)
+    return _as_saved(schema, stored, held_values, candidate, named, repository)
+
+
+def _run_before_save(schema: ModelSchema, instance: Any, repository: Repository[Any] | None) -> None:
+    """Runs the ``before_save`` hooks as ``save()`` does.
+
+    Raises:
+        TypeError: One of them is asynchronous.
+    """
+    calls: list[Any] = [lambda hook=hook: hook(instance) for hook in schema.hooks.get("before_save", ())]
+    if repository is not None:
+        context = repository._context("update")
+        calls += [
+            lambda hook=hook: hook(instance, context)
+            for hook in repository.client.hooks.matching("before_save", type(instance))
+        ]
+    for call in calls:
+        result = call()
+        if isinstance(result, Awaitable):
+            close = getattr(result, "close", None)
+            if close is not None:
+                close()
+            raise TypeError(
+                f"dynamoxy.changes() of a {schema.model.__name__}: a before_save hook is asynchronous, and what it "
+                "stores is only known once it ran: save() the instance, or patch() the item"
+            )

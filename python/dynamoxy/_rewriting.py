@@ -48,7 +48,17 @@ if TYPE_CHECKING:
     from dynamoxy.repository import Repository
     from dynamoxy.schema import ModelSchema
 
-__all__ = ["MAX_SEGMENTS", "ReadBudget", "Rewrite", "decode_rewrite_cursor", "encode_rewrite_cursor", "unchanged"]
+__all__ = [
+    "ATTEMPTS",
+    "MAX_SEGMENTS",
+    "ReadBudget",
+    "Rewrite",
+    "conflict_delay",
+    "conflicts",
+    "decode_rewrite_cursor",
+    "encode_rewrite_cursor",
+    "unchanged",
+]
 
 #: The most segments of a rewrite: they run at once, and its cursor holds a place in each.
 MAX_SEGMENTS = 256
@@ -59,7 +69,7 @@ MAX_COMPARED = 100
 
 #: Times an item that other writers keep changing is written, each time from the item as stored
 #: then, and the bounds of the random delay between them.
-_ATTEMPTS = 8
+ATTEMPTS = 8
 _BASE_DELAY = 0.005
 _MAX_DELAY = 0.2
 
@@ -227,7 +237,7 @@ def _of_one_item(error: Exception) -> bool:
     failure of the service, the network, the credentials or the client, which the next item meets
     too. A write whose outcome is unknown is one of those: the item is handled again.
     """
-    if not isinstance(error, DynamoxyError) or _conflicts(error):
+    if not isinstance(error, DynamoxyError) or conflicts(error):
         return True
     return isinstance(
         error,
@@ -235,7 +245,12 @@ def _of_one_item(error: Exception) -> bool:
     )
 
 
-def _conflicts(error: DynamoxyError) -> bool:
+def conflict_delay(attempt: int) -> float:
+    """The seconds to wait before an item that other writers changed is written again, at random."""
+    return random.uniform(0, min(_MAX_DELAY, _BASE_DELAY * 2**attempt))  # noqa: S311
+
+
+def conflicts(error: DynamoxyError) -> bool:
     """Whether a write failed because of another write of the item: reading the item again helps."""
     if isinstance(error, TransactionCanceledError):
         codes = {reason.code for reason in cancellation_reasons(error)}
@@ -421,7 +436,7 @@ class Rewrite[M]:
         """Rewrites one item, and counts what became of it."""
         repository = self._repository
         schema = repository.schema
-        for attempt in range(1, _ATTEMPTS + 1):
+        for attempt in range(1, ATTEMPTS + 1):
             if isinstance(item, _Undecoded):
                 assert self._on_decode_error is not None
                 key = schema.key_values(item.item)
@@ -468,12 +483,12 @@ class Rewrite[M]:
             if failure is None:
                 return
             if attempt > 1:
-                await asyncio.sleep(random.uniform(0, min(_MAX_DELAY, _BASE_DELAY * 2**attempt)))  # noqa: S311
+                await asyncio.sleep(conflict_delay(attempt))
             raw = await repository._get_raw(key)
             if raw is None or repository._not_own(raw):
                 self._skipped += 1  # deleted meanwhile: it stays deleted
                 return
-            if attempt == _ATTEMPTS:
+            if attempt == ATTEMPTS:
                 await self._fail(failure, changed)
                 return
             item = self._read_item(raw)
@@ -486,7 +501,7 @@ class Rewrite[M]:
             await self._repository.save(instance, condition=condition)
         except Exception as error:  # noqa: BLE001 - raised by _fail() where it is not the item's
             written = any(one is instance for one in applied)  # what failed came after: an after_save hook
-            if not written and isinstance(error, DynamoxyError) and _conflicts(error):
+            if not written and isinstance(error, DynamoxyError) and conflicts(error):
                 return error
             await self._fail(error, instance, written=written)
         else:

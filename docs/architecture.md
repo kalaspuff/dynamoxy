@@ -198,7 +198,10 @@ see it, which may change nested values in place, and `APPLIED_PUTS` tells a writ
 
 `_patching.py` turns a dict, or the difference between an instance and its item as a read gives it, into
 update actions; `Repository.update()` plans and writes them ([ADR 0050](adr/0050-partial-updates-from-data-and-from-an-instance.md)).
-Their values are validated there, once: `_plan_update` does not validate a `CheckedSet` again. A plan without
+Their values are validated there: `_plan_update` does not validate a `CheckedSet` again. For a model with
+`before_save` hooks or rules of the whole item (`ModelSchema.validates_whole`), `_as_saved()` makes the actions from
+the item as a `save()` would store it and refuses one that would not read back; `Repository._patch_whole()`
+writes it on condition that the item is unchanged (`_rewriting.unchanged()`), or starts again. A plan without
 actions (an empty patch) is an `UpdateItem` with a condition and no update expression, which changes nothing.
 What an instance holds shares no list, map or set with `ModelState.stored` (`schema._shares`), so that changes
 in place show.

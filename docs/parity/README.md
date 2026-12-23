@@ -312,6 +312,11 @@ query mistakes), and the 4 MB limits of `TransactGetItems` and `TransactWriteIte
 (items of 4,194,304 bytes in all, and one byte more).
 [MiniStack 1.6.4's answers](ministack-1.6.4-round7.log) are in.
 
+A question for the round after 7: whether a nested map may hold a member with an empty name
+(`{"data": {"M": {"": {"N": "1"}}}}`) in an item, in `ExpressionAttributeValues` and in a transaction. The
+in-memory backend refuses it (`Empty attribute name for key :v0`), and MiniStack 1.6.4 accepts it in a
+transaction.
+
 [Round 4](../../scripts/probe_dynamodb.sh) also asks what the in-memory backend took from
 MiniStack or from DynamoDB's messages without a measurement: `DeleteTable` while a global index is
 being created (MiniStack's message), `GetItem`, `PutItem`, `Query` and `Scan` of a table still

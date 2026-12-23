@@ -43,6 +43,7 @@ from dynamoxy.codecs import (
     DocumentCodec,
     EnumCodec,
     IntCodec,
+    JsonValueCodec,
     ListCodec,
     LiteralCodec,
     OptionalCodec,
@@ -1693,6 +1694,15 @@ class ModelSchema:
             state.repository = repository
         return instance
 
+    def encoding(self, spec: FieldSpec) -> Callable[[Any], Any]:
+        """``spec.codec.encode``, giving values that share no list, map or set with what they were given."""
+        return _encoding(spec.codec)
+
+    @functools.cached_property
+    def validates_whole(self) -> bool:
+        """Whether rules of the model need the whole item: ``@dynamoxy.validator`` methods, or pydantic's own."""
+        return bool(self.validators) or bool(getattr(self.adapter, "validates_whole", False))
+
     @functools.cached_property
     def _remade(self) -> tuple[tuple[FieldSpec, bool], ...]:
         """The fields that may hold a default each read makes anew, and whether it is inside a document."""
@@ -2357,8 +2367,8 @@ def _makes_values(codec: Codec[Any], seen: set[type[Any]]) -> bool:
     return isinstance(inner, Codec) and _makes_values(inner, seen)
 
 
-def _shares(codec: Codec[Any]) -> bool:
-    """Whether a codec may hand on lists, maps or sets of the value it is given, in either direction.
+def _shares(codec: Codec[Any], *, decoding: bool = False) -> bool:
+    """Whether a codec may hand on lists, maps or sets of the value it is given (to ``encode``, or ``decoding``).
 
     ``AnyCodec`` does, also as the codec of a collection's elements, and codecs of the application
     may. An instance would share them with the stored item it remembers, and changing one in place
@@ -2367,8 +2377,10 @@ def _shares(codec: Codec[Any]) -> bool:
     """
     kind = type(codec)
     if kind in (OptionalCodec, ListCodec, DictCodec):
-        return _shares(codec.inner)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-    if kind is AnyCodec:
+        return _shares(codec.inner, decoding=decoding)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if kind in (AnyCodec, JsonValueCodec):
+        if decoding and codec.numbers == "float":  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            return False  # converting the numbers makes new lists, maps and sets
         return not codec.allowed  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     return kind not in _UNSHARING and codec.dynamo_type not in ("S", "N", "B", "BOOL")
 
@@ -2379,8 +2391,13 @@ _UNSHARING = frozenset({DocumentCodec, SetCodec, EnumCodec, LiteralCodec})
 
 def _unshared(value: Any) -> Any:
     """A stored value with plain lists, maps and sets of its own (the values in them never change)."""
-    if value.__class__ in _SHARED_DEFAULTS:
+    kind = value.__class__
+    if kind in _SHARED_DEFAULTS:
         return value
+    if kind is dict:  # what reads give
+        return {key: _unshared(element) for key, element in value.items()}
+    if kind is list:
+        return [_unshared(element) for element in value]
     if isinstance(value, Mapping):  # an application's defaultdict or Counter too
         return {key: _unshared(element) for key, element in value.items()}
     if isinstance(value, (list, tuple)):
@@ -2420,7 +2437,7 @@ def _decoding(codec: Codec[Any]) -> tuple[Callable[[Any], Any] | None, type | No
     inner = codec.inner if type(codec) is OptionalCodec else codec
     if _decodes_unchanged(inner):  # also when optional: None decodes to None
         return (_unshared, None) if _shares(inner) else (None, None)
-    if _shares(inner):
+    if _shares(inner, decoding=True):
         decode = codec.decode
         return (lambda value: decode(_unshared(value))), None
     return _decoder(codec), _UNCHANGED.get(type(inner))

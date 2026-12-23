@@ -199,11 +199,14 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   immutable fields, names outside `fields=` and invalid values raise one `ValidationError` that lists them
   all, before any request; values are validated as assignments (pydantic's conversions and aliases
   included), `None` empties optional fields only, nested objects are replaced, and `{}` writes nothing
-  and returns the item. It writes through `update()`; `patch_actions()` gives the actions for a transaction
+  and returns the item. `fields=` is required; `dynamoxy.ALL_FIELDS` allows every field an update can
+  change. Rules of the whole item (model validators) hold and `before_save` hooks run: such models are
+  read first, and written only while unchanged. It writes through `update()`; `patch_actions()` gives the actions for a transaction
   ([ADR 0050](docs/adr/0050-partial-updates-from-data-and-from-an-instance.md),
   [partial updates](docs/guides/writing-data.md#partial-updates-from-a-dict), #193).
 - `dynamoxy.changes(instance)` gives the update actions for what changed on a loaded instance, in place
-  too: `await user.update(*dynamoxy.changes(user))` leaves the fields that other writers changed alone
+  too: `await user.update(*dynamoxy.changes(user))` stores what `save()` would, validators and
+  `before_save` hooks included, and leaves the fields that other writers changed alone
   ([updating what changed](docs/guides/writing-data.md#updating-what-changed-on-an-instance), #193).
 
 ### Changed
