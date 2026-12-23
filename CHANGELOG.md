@@ -144,13 +144,19 @@ where it answered 400. `ValidationError` is not a `ValueError`.
   returned normally (an update of a unique field, a transaction). Handle it as any conflict:
   `refresh()` the instance, change it again and save
   ([an instance behind its item](docs/guides/errors-and-retries.md#an-instance-behind-its-item)).
-- **`Table.batch_write()` with two writes of one key**, and a batch writer of a table that got no
-  `key=`, raise `ValidationError` before anything is sent; more than 25 writes apart, either one
-  could win.
+- **`Table.batch_write()` of more than 25 writes with two writes of one key**, and a batch writer
+  flush of that size with a key queued twice by `put_item()` without `key=`, raise `ValidationError`
+  before anything is sent; 0.8.1 could let either one win. Smaller ones raise
+  `UnprocessedItemsError`, as before.
+- **Stored keys must have the form of their template**: with
+  `partition_key(template="SHOP#{shop_id}")`, `shops.get("s1")`, `update("s1", ...)`, `delete("s1")`
+  and `get({"pk": "s1"})` raise `ValidationError`, where they found no item. Give the stored key
+  (`"SHOP#s1"`) or the field's value (`Shop.shop_id.eq("s1")`).
 - **Cursors of another query raise `InvalidCursorError` before the request**: of another partition
-  or sort key range, and of another segment, number of segments or a whole scan given to
-  `scan().segment(i, n)`
-  ([ADR 0043](docs/adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
+  or sort key range, and a cursor of `scan().segment(i, n)` given to another segment, another number
+  of segments or a whole scan
+  ([ADR 0043](docs/adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)). A
+  plain cursor of a whole scan records no segment: don't give it to one.
 - **Model calls without a client raise `RuntimeError`**, where the classmethods raised `TypeError`.
 - **A conflict cancels a transaction**, as it always did on DynamoDB: `TransactionCanceledError`
   with `.retryable` set is one to try again, not a failed condition (`"full"`,
@@ -172,10 +178,11 @@ where it answered 400. `ValidationError` is not a `ValueError`.
   one string where a list of names belongs (`LoggingConfig(disabled="batch.*")`, which turned off
   every event) raise a `ValueError` or `TypeError` when the client or its settings are built, not at
   the first call.
-- **A role that updates instances without a version in transactions now needs `dynamodb:GetItem`**
-  (updates of unique fields did already): without it the transaction is applied, and the instance
-  refuses its next `save()` (step 2). `Table.batch_write()` of more than 25 writes uses
-  `dynamodb:DescribeTable` to compare keys, and goes on without it.
+- **A role that updates instances without a version in transactions, or commits them with `token=`,
+  now needs `dynamodb:GetItem`** (updates of unique fields did already). Without it, a repeat with a
+  token that differs from the first raises `WriteOutcomeUnknownError`, and such an update is applied
+  but its instance refuses its next `save()` (step 2). `Table.batch_write()` of more than 25 writes
+  uses `dynamodb:DescribeTable` to compare keys, and goes on without it.
 
 **4. Change your tests.**
 
@@ -211,9 +218,9 @@ turn warnings into errors, run them with `-W ignore::DeprecationWarning` until t
 
 Keys given as a `dict` (`users.get({"user_id": "u1"})`) stay as they are, and so do keys given to
 writes themselves (`users.update("u1", ...)`, `users.delete("u1")`), though not a `User.key("u1")`
-in them. A key of two fields takes two values:
-`Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`, in the list of a `batch_get()` as
-a tuple.
+in them (all of them stored keys, in their template's form: step 2). A key of two fields takes two
+values: `Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`, in the list of a
+`batch_get()` as a tuple.
 
 **6. Run your type checkers.** Annotations are stricter, and nothing here changes at runtime
 ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
@@ -262,8 +269,10 @@ Once no 0.8.1 process is left:
 1. **Run `repair_unique()` for each model with unique fields.** An `update()` by 0.8.1 of a field
    that a unique *template* reads (`email_key = field(template="{tenant}#{email}", unique=True)`)
    left the old value reserved and the new one free. 0.9.0 writes such items without an error, but
-   leaves the old guards: `verify_unique()` shows what is wrong, and `repair_unique()` fixes it
-   ([constraints](docs/guides/constraints-and-concurrency.md)).
+   leaves the old guards: `verify_unique()` shows what is wrong. If another item has taken a freed
+   value since, change the items in the report's `.duplicates` first: `repair_unique()` raises
+   `ValueError` and fixes nothing while two items hold one value (`skip_duplicates=True` fixes the
+   others). Then run it ([constraints](docs/guides/constraints-and-concurrency.md)).
 2. List the refused values again (step 1): 0.8.1 may have stored more of them meanwhile.
 3. Turn on `cursor_secret`, if you want sealed cursors: clients that hold a plain cursor get
    `InvalidCursorError` and start from the first page
