@@ -27,7 +27,7 @@ from tests.models import Customer, Event, LineItem, Order, User
     ("options", "message"),
     [
         ({"endpoint_url": "localhost:8000"}, "must start with http"),
-        ({"endpoint_url": "http://"}, "cannot be used: invalid"),
+        ({"endpoint_url": "http://"}, "'http://' cannot be used: "),
         ({"endpoint_url": "http://exa mple:80"}, "cannot be used: invalid uri character"),
         ({"endpoint_url": "http://é.invalid"}, "xn-- form"),
         ({"endpoint_url": "http://localhost:99999"}, "is no port"),
@@ -50,7 +50,7 @@ def test_invalid_options_fail_early(options: dict[str, Any], message: str) -> No
 async def test_a_configured_endpoint_that_no_request_can_reach_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AWS_ENDPOINT_URL", "http://exa mple:80")
     client = dynamoxy.Client(region="us-east-1", credentials=dynamoxy.Credentials("key", "secret"))
-    with pytest.raises(dynamoxy.ConfigurationError, match="AWS_ENDPOINT_URL.* cannot be used: invalid uri character"):
+    with pytest.raises(dynamoxy.ConfigurationError, match=r"AWS_ENDPOINT_URL.* cannot be used: invalid uri character"):
         await client.table("users").put({"pk": "a"})
     await client.close()
     monkeypatch.setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true")

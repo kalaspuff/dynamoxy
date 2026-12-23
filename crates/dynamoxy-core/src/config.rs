@@ -288,6 +288,7 @@ impl ClientConfig {
 pub fn endpoint_problem(endpoint: &str) -> Option<String> {
     let uri: http::Uri = match endpoint.parse() {
         Ok(uri) => uri,
+        Err(error) if endpoint.is_ascii() => return Some(error.to_string()),
         Err(error) => return Some(format!("{error} (a host name with other letters than ASCII needs its xn-- form)")),
     };
     if !matches!(uri.scheme_str(), Some("http" | "https")) {

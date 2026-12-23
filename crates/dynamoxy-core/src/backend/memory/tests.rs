@@ -4615,3 +4615,24 @@ async fn a_batch_read_stops_at_one_megabyte_of_a_partition() {
         assert!(rest.unprocessed_keys.is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_description_shows_the_on_demand_limits_of_an_index() {
+    let backend = backend_with_table().await;
+    let limits = crate::types::OnDemandThroughput { max_read_request_units: Some(40), max_write_request_units: None };
+    let update = GlobalSecondaryIndexUpdate::Update {
+        index_name: "by_status".into(),
+        provisioned_throughput: None,
+        on_demand_throughput: Some(limits),
+    };
+    backend
+        .update_table(UpdateTableInput {
+            table_name: "items".into(),
+            global_secondary_index_updates: vec![update],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let described = wait_until_active(&backend, "items").await;
+    assert_eq!(described.global_secondary_indexes[0].on_demand_throughput, Some(limits));
+}
