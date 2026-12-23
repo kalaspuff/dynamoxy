@@ -255,7 +255,6 @@ def patch_actions(
         raise _refused(schema, [FieldError("__model__", problem, values)])
     allowed = _allowed(schema, fields)
     aliases: Mapping[str, tuple[str, ...]] = getattr(schema.adapter, "aliases", {})
-    informed: frozenset[str] = getattr(schema.adapter, "informed", frozenset())
     actions: list[UpdateAction] = []
     errors: list[FieldError] = []
     given: dict[str, Given] = {}
@@ -282,10 +281,6 @@ def patch_actions(
             errors.append(FieldError(shown, problem, value))
             continue
         named[spec.name] = shown
-        if spec.name in informed and value is not None:
-            # Only the whole item can tell (patched_actions()): such a validator may also convert the value.
-            given[spec.name] = Given(shown, value, None)
-            continue
         try:
             encoded = _checked(schema, spec, value)
         except (ValueError, TypeError, ArithmeticError) as error:

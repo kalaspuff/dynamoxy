@@ -134,14 +134,6 @@ class PydanticAdapter:
         except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout: unknown
             return True
 
-    @functools.cached_property
-    def informed(self) -> frozenset[str]:
-        """The fields with a validator that takes a ``ValidationInfo``: only an instance can be validated for them."""
-        try:
-            return _informed(self.model)
-        except (KeyError, TypeError, AttributeError, StopIteration):  # a core schema of another layout
-            return frozenset()
-
     def replaced(self, instance: Any, values: Mapping[str, Any]) -> tuple[Any, list[FieldError]]:
         """A copy of ``instance`` with new ``values``, given as pydantic's input, validated as a whole.
 
@@ -603,18 +595,6 @@ def _has_whole_rules(model: type[BaseModel]) -> bool:
 
     Nested models keep theirs where one field's value is validated: only this model's count.
     """
-    definitions, fields = _core_fields(model)
-    return fields is None or any(_takes_info(field["schema"]) for field in fields.values()) or _takes_info(definitions)
-
-
-def _informed(model: type[BaseModel]) -> frozenset[str]:
-    """The fields with a validator that takes a ``ValidationInfo`` (outside nested models)."""
-    _, fields = _core_fields(model)
-    return frozenset(name for name, field in (fields or {}).items() if _takes_info(field["schema"]))
-
-
-def _core_fields(model: type[BaseModel]) -> tuple[list[Any], dict[str, Any] | None]:
-    """The definitions and the fields of the model's core schema (``None``: other rules are around them)."""
     definitions: list[Any] = []
     node: Any = model.__pydantic_core_schema__
     while node["type"] != "model":
@@ -625,11 +605,11 @@ def _core_fields(model: type[BaseModel]) -> tuple[list[Any], dict[str, Any] | No
             reference = node["schema_ref"]
             node = next(entry for entry in definitions if entry.get("ref") == reference)
         else:  # a model validator, or a layout this does not know
-            return definitions, None
+            return True
     fields = node["schema"]
     if node.get("custom_init") or fields["type"] != "model-fields":  # function-*: mode="before"
-        return definitions, None
-    return definitions, fields["fields"]
+        return True
+    return any(_takes_info(field["schema"]) for field in fields["fields"].values()) or _takes_info(definitions)
 
 
 def _takes_info(node: Any) -> bool:

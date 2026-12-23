@@ -499,7 +499,7 @@ class Rewrite[M]:
                 version = schema.version_field
                 tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
                 wrote = (repository.table_name, stored_identity(key)) in writes
-                if wrote and stored_identity(current) == stored_identity(before):
+                if wrote and current is stored:  # not by the instance: that one holds the item it wrote
                     # Given the item again, the transform would write it again.
                     name = repository.model_class.__name__
                     refused = ValueError(

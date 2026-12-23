@@ -1211,3 +1211,19 @@ async def test_a_transform_that_writes_the_item_by_its_key_is_not_repeated(
     assert (await items.rewrite(add, on_error=lambda error, item: failures.append(error))).failed == 1
     assert len(failures) == 1
     assert [item.level for item in await items.scan(consistent=True).all()] == [3], "once each time"
+
+
+@pytest.mark.parametrize("model", [Bare, Note])
+@pytest.mark.parametrize("how", ["update", "save"])
+async def test_a_transform_whose_own_write_changes_nothing(notes: Repository[Note], model: type[Any], how: str) -> None:
+    client = notes.client
+    await client.create_tables(Bare)
+    items: Any = client.model(model)
+    await items.create(model(note_id="1", level=1))
+
+    async def again(item: Any) -> Any:
+        await (item.save() if how == "save" else item.update(model.level.set(1)))
+        return item
+
+    result = await items.rewrite(again)
+    assert (result.written, result.failed) == (1, 0)

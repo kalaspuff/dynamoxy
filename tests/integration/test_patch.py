@@ -1586,33 +1586,6 @@ async def test_an_upsert_leaves_an_empty_immutable_set_out(client: dynamoxy.Clie
     assert (await items.patch(key, {"name": "y"}, fields=ALL_FIELDS, upsert=True)).labels == {"a"}
 
 
-class Ruled(PydanticModel, table="patch-ruled"):
-    """A field that a validator with a ValidationInfo converts."""
-
-    id: Annotated[str, dynamoxy.PartitionKey()]
-    tags: list[str] = pydantic.Field(default_factory=list)
-
-    @pydantic.field_validator("tags", mode="before")
-    @classmethod
-    def split(cls, value: Any, info: pydantic.ValidationInfo) -> Any:
-        return value.split(",") if isinstance(value, str) and "id" in info.data else value
-
-
-async def test_a_validator_with_info_may_convert_the_value(client: dynamoxy.Client) -> None:
-    await client.create_tables(Ruled)
-    items = client.model(Ruled)
-    key = dynamoxy.attr(Ruled.id).eq("1")
-    created = await items.patch(key, {"tags": "a,b"}, fields=ALL_FIELDS, upsert=True)
-    assert created.tags == ["a", "b"]
-    for target in (key, created):
-        assert (await items.patch(target, {"tags": "c,d"}, fields=ALL_FIELDS)).tags == ["c", "d"]
-    for refused in (5, [1], None):
-        with pytest.raises(dynamoxy.ValidationError) as caught:
-            await items.patch(key, {"tags": refused}, fields=ALL_FIELDS)
-        assert [problem.path for problem in caught.value.errors] == ["tags"]
-    assert (await raw(items, {"id": "1"}))["tags"] == ["c", "d"]
-
-
 async def test_what_a_hook_changes_is_checked_as_save_checks_it(client: dynamoxy.Client) -> None:
     class Coded(Model, table="patch-hook-rules"):
         id: Attr[str] = partition_key()
