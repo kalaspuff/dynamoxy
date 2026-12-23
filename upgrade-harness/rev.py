@@ -12,6 +12,7 @@ async def main():
     async with testing.memory_client() as c:
         await c.create_tables(S,P,U); s,p=c.model(S),c.model(P)
         await att("get('s1')",lambda:s.get("s1")); await att("get dict",lambda:s.get({"pk":"s1"})); await att("update('s1')",lambda:s.update("s1",S.n.add(1))); await att("delete('s1')",lambda:s.delete("s1"))
+        await att("get field dict",lambda:s.get({"shop_id":"s1"})); await att("delete field dict",lambda:s.delete({"shop_id":"s1"}))
         await att("update('SHOP#s1')",lambda:s.update("SHOP#s1",S.n.add(1)))
         async def tx():
             t=c.transaction(token="tok"); t.update({"k":"1"},P.n.add(1),model=P); await t.commit()
