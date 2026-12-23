@@ -32,3 +32,4 @@ Log records carry the event as `record.dynamoxy`. Change levels or disable kinds
 | `item.rewrite_failed` | `dynamoxy.item` | warning | Python | The transform, a hook or the save of an item failed in a rewrite() with an on_error handler (model, table, error class, and whether the item was written: an after_save hook fails after the write). |
 | `rewrite.progress` | `dynamoxy.rewrite` | debug | Python | A rewrite() handled a page of a segment (model, table, segment, items read, written, skipped and failed so far). |
 | `rewrite.finished` | `dynamoxy.rewrite` | info | Python | A rewrite() reached the end of the table (model, table, items read, written, skipped and failed, duration). |
+| `stream.table_skipped` | `dynamoxy.stream` | warning | Python | streams.changes(client=...) skipped the records of a table that none of its models is stored in (table, the tables expected), once for each table of a call: often a wrong table_prefix or table_names. |

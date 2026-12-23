@@ -134,7 +134,7 @@ values are stored (see `dynamoxy.codecs`):
 | `dict[str, X]` | `M` |
 | a `dynamoxy.Document` or pydantic model | `M` |
 | `X \| None`, `Literal[..., None]` | `X`, or nothing when `None`, which reads back as `None` (also with a `codec=` of its own) |
-| `Any` | as given; numbers read back as `int` when whole, else as `Decimal`, or as `float` with `field(codec=AnyCodec(numbers="float"))` (`DictCodec(AnyCodec(numbers="float"))` for a `dict[str, Any]`; both in `dynamoxy.codecs`) |
+| `Any` | as given (`None` only with `default=None` or as `Any \| None`); numbers read back as `int` when whole, else as `Decimal`, or as `float` with `field(codec=AnyCodec(numbers="float"))` (`DictCodec(AnyCodec(numbers="float"))` for a `dict[str, Any]`; both in `dynamoxy.codecs`) |
 | `dynamoxy.JsonValue`, `pydantic.JsonValue` (`dict[str, JsonValue]`, ...) | `M`, `L`, `N`, `S`, `BOOL` (`NULL` inside); numbers read back as `int` or `float`, as JSON gives them |
 
 Reading is exact: a stored value of another type, or one the field's type cannot hold (`2.5` in an
@@ -1150,8 +1150,9 @@ def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[
   records without images (`KEYS_ONLY`) by key templates. `change.new`/`change.old` follow the
   stream's view type (`None` when it leaves the image out); `change.key` is the stored key.
 - `client=` binds instances to the client's repositories (`save()` works, `after_load` hooks
-  run, versions are checked) and reads only the records of the models' tables. Without it,
-  instances are unbound and no client is needed.
+  run, versions are checked) and reads only the records of the models' tables (a
+  `stream.table_skipped` warning names each other table: often a wrong `table_prefix`). Without
+  it, instances are unbound and no client is needed.
 - One image: `client.model(User).from_item(dynamoxy.from_wire(image))` (bound) or
   `User.from_item(...)` (unbound); both refuse guard items and other models' items
   (`ItemDecodeError`).

@@ -69,6 +69,7 @@ class EventKind(StrEnum):
     ITEM_REWRITE_FAILED = "item.rewrite_failed"
     REWRITE_PROGRESS = "rewrite.progress"
     REWRITE_FINISHED = "rewrite.finished"
+    STREAM_TABLE_SKIPPED = "stream.table_skipped"
 
 
 #: Default level and description of the kinds the Python layer emits (the Rust kinds come from
@@ -107,6 +108,11 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
     EventKind.REWRITE_FINISHED: (
         "info",
         "A rewrite() reached the end of the table (model, table, items read, written, skipped and failed, duration).",
+    ),
+    EventKind.STREAM_TABLE_SKIPPED: (
+        "warning",
+        "streams.changes(client=...) skipped the records of a table that none of its models is stored in (table, the "
+        "tables expected), once for each table of a call: often a wrong table_prefix or table_names.",
     ),
 }
 

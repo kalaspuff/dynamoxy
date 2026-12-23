@@ -176,8 +176,9 @@ With `client=`:
   `VersionConflictError`.
 - records are routed by table: only the records of the tables of the models given (by
   `eventSourceARN`, with the client's `table_prefix` and `table_names`) are read, so models of
-  several tables without an entity type can be given together. Without a client, every record
-  is read as one of the models.
+  several tables without an entity type can be given together. Each other table is reported as
+  `stream.table_skipped`, a warning in the logs: a handler with a wrong prefix handles nothing.
+  Without a client, every record is read as one of the models.
 
 Without `client=`, instances are not bound to a repository (as from `Model.from_item()`), and
 reading needs no client at all.

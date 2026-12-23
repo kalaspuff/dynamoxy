@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 from dynamoxy._core import from_wire
 from dynamoxy.constraints import GUARD_PREFIX
 from dynamoxy.errors import ItemDecodeError, StreamRecordError, ValidationError
+from dynamoxy.events import EventKind
 from dynamoxy.schema import model_of_prefix, schema_of
 
 if TYPE_CHECKING:
@@ -155,7 +156,8 @@ def changes(event: StreamEvent, *models: type[Any], client: Client | None = None
         client: Decode into instances bound to this client's repositories (``save()`` and
             ``update()`` on them write through it; ``after_load`` hooks run), and route records
             by their table: only records of the tables of ``models`` (by ``eventSourceARN``, with
-            the client's table names) are read. Without it, instances are unbound and every
+            the client's table names) are read, and a skipped table is reported as a
+            ``stream.table_skipped`` event (a warning in the logs). Without it, instances are unbound and every
             record is read as one of ``models``.
 
     Raises:
@@ -330,6 +332,7 @@ class _Router:
         self.client = client
         self.groups: dict[str | None, _Group] = {}
         self.repositories: dict[type[Any], Repository[Any]] = {}
+        self.skipped: set[str | None] = set()  # tables of records that no model is stored in
         for model in dict.fromkeys(models):
             if not isinstance(model, type):
                 raise TypeError(f"streams.changes() takes model classes, not {model!r}")
@@ -359,6 +362,19 @@ class _Router:
             )
         return self.groups.get(table)
 
+    def _report_skipped(self, table: str | None) -> None:
+        """Tells, once a table, that its records are none of the models'."""
+        if self.client is None or table in self.skipped:
+            return
+        self.skipped.add(table)
+        expected = ", ".join(sorted(str(name) for name in self.groups))
+        self.client.events.emit(
+            EventKind.STREAM_TABLE_SKIPPED,
+            f"streams.changes() skips the records of table {table}: its models are stored in {expected} (with the "
+            "client's table_prefix and table_names)",
+            {"table": table, "expected": expected},
+        )
+
     def _change(self, record: Any) -> Change[Any] | None:
         if not isinstance(record, Mapping):
             raise StreamRecordError(f"a stream record is a mapping, not a {type(record).__name__}")
@@ -381,7 +397,8 @@ class _Router:
         table = _table_of(record.get("eventSourceARN"))
         group = self._group(table, error)
         if group is None:
-            return None  # a table none of the models is stored in
+            self._report_skipped(table)
+            return None
 
         keys = _image(data, "Keys", error)
         new_item = _image(data, "NewImage", error)

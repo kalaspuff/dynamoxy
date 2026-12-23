@@ -252,13 +252,15 @@ For a limit of some calls only, or one that depends on the request (the time a w
 a Lambda invocation has left), use `dynamoxy.deadline(seconds)` ([ADR
 0044](../adr/0044-call-deadlines.md)): every call that starts in its block, and in tasks created
 inside it, ends by the deadline as by `total_timeout` (whichever comes first), with the same
-errors and `reason="deadline"`. Blocks nest, and the earliest deadline wins. The read that
+errors and `reason="deadline"`. Blocks nest, and the earliest deadline wins. A time below 0 has
+passed: its calls raise a retryable `TransportError` and are not sent. The read that
 settles a model write cut at the deadline gets the block's length again, so such a write takes
 up to twice it.
 
 ```python
 async def rename(user: User, name: str, remaining: float) -> None:
-    with dynamoxy.deadline(remaining - 0.5):  # what the request has left, less time to answer
+    # What the request has left, less a total_timeout (2.5 s, to settle a cut write) and 0.5 s to answer.
+    with dynamoxy.deadline(remaining - 3):
         user.name = name
         await user.save()
 ```
