@@ -256,6 +256,10 @@ async def errors(client: dynamoxy.Client) -> None:
         assert_type(error, dynamoxy.DynamoxyError)
 
 
+def bad_request(error: dynamoxy.ValidationError) -> None:
+    """Bad data in the table is no invalid input: a decode error does not fit."""
+
+
 def stream_changes(event: dict[str, Any], client: dynamoxy.Client) -> None:
     for change in dynamoxy.streams.changes(event, Customer, Order):
         assert_type(change, dynamoxy.streams.Change[Customer | Order])
@@ -271,6 +275,8 @@ def stream_changes(event: dict[str, Any], client: dynamoxy.Client) -> None:
         next(dynamoxy.streams.changes(event, User))
     except dynamoxy.StreamRecordError as error:
         assert_type(error.sequence_number, str | None)
+        assert_type(error.errors, tuple[dynamoxy.FieldError, ...])
+        bad_request(error)  # type: ignore[arg-type]
 
 
 class Session(Model, table="typing-sessions"):

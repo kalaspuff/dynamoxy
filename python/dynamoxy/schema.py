@@ -1075,6 +1075,12 @@ def table_claims(table: str, model: type[Any]) -> EntityClaims | None:
     return EntityClaims(typed, prefixes) if typed or prefixes else None
 
 
+def unreadable(error: ItemDecodeError) -> str:
+    """What is wrong with a value the caller gave, which a read could not decode, as the message of its error."""
+    inside = "; ".join(str(problem) for problem in error.errors) or str(error)
+    return f"holds an invalid value: {inside}".replace("a stored ", "a ")
+
+
 class ModelSchema:
     """Everything dynamoxy needs to persist one model class."""
 
@@ -1594,6 +1600,18 @@ class ModelSchema:
         detail = f" ({', '.join(missing)})" if missing else ""
         raise ValueError(f"{self.model.__name__}.{spec.name} (a key attribute) has no value{detail}")
 
+    def decode_given(self, spec: FieldSpec, value: Any) -> Any:
+        """The Python value of ``value``, the stored form of one the caller gave for ``spec``.
+
+        Raises:
+            ValidationError: It would not read back (a nested object that was changed in place, whose
+                own validators refuse it): the caller's mistake, not the stored item's.
+        """
+        try:
+            return spec.codec.decode(value)
+        except ItemDecodeError as error:
+            raise self._refused(spec, value, ValidationError(unreadable(error))) from None
+
     def decode_values(self, item: Mapping[str, Any]) -> dict[str, Any]:
         """Python values by field name of the attributes present in a stored item."""
         values: dict[str, Any] = {}
@@ -1850,7 +1868,7 @@ class ModelSchema:
                 raw = item[attribute]
                 try:
                     values[spec.name] = spec.codec.decode(raw)
-                except (ValueError, TypeError, ArithmeticError):
+                except _DECODE_ERRORS:
                     expected = spec.codec.describe()
                     errors.append(
                         FieldError(spec.name, f"cannot decode a stored {type(raw).__name__} as {expected}", raw)
@@ -1910,7 +1928,7 @@ class ModelSchema:
                 continue
             try:
                 values[name] = decode(raw)
-            except (ValueError, TypeError, ArithmeticError):
+            except _DECODE_ERRORS:
                 # Not the error's text, which may quote the value (int("x"), Enum("x")): values may be
                 # personal data, and messages end up in logs.
                 expected = self.fields[name].codec.describe()
@@ -2487,7 +2505,9 @@ def _decoding(codec: Codec[Any]) -> tuple[Callable[[Any], Any] | None, type | No
 _PARTIAL_DECODERS = 64
 
 #: What the generated decoders catch: the errors that :meth:`ModelSchema._decoded_values` reports.
-_DECODE_ERRORS = (ValueError, TypeError, ArithmeticError)
+#: A codec of the application's may refuse a stored value with dynamoxy's ValidationError: that says that
+#: the item is wrong, not the caller's input.
+_DECODE_ERRORS = (ValueError, TypeError, ArithmeticError, ValidationError)
 
 
 def _compile_decoder(

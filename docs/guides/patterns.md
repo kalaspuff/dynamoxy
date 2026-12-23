@@ -207,10 +207,10 @@ class DefaultClient:
 
 Map errors to responses in one exception handler (`ItemNotFoundError` → 404,
 `UniqueConstraintError`/`ItemAlreadyExistsError`/`VersionConflictError` → 409,
-`ItemDecodeError` → 500, before `ValidationError` → 400 or 422 with `.errors`, since a stored item
-that does not decode is a `ValidationError` too and not the caller's fault, `TransactionCanceledError` by its first specific
-error in `.errors` when it has one, else 503 when `.retryable`; it is not a
-`ConditionalCheckFailedError` itself).
+`ValidationError` → 400 or 422 with `.errors`, `TransactionCanceledError` by its first specific error
+in `.errors` when it has one, else 503 when `.retryable`; it is not a `ConditionalCheckFailedError`
+itself). Leave `ItemDecodeError` to become a 500 that your monitoring sees: a stored item does not fit
+its model, which no caller can fix.
 
 ## Message consumers
 

@@ -147,6 +147,7 @@ from dynamoxy.schema import (
     prefix_of,
     registry_generation,
     schema_of,
+    unreadable,
 )
 
 if TYPE_CHECKING:
@@ -1362,7 +1363,7 @@ class Repository[M]:
         value = operand.default.value
         if value is None:
             return
-        decoded = spec.codec.decode(value)
+        decoded = self.schema.decode_given(spec, value)
         try:
             spec.validate(decoded)
         except ValueError as error:
@@ -2088,7 +2089,7 @@ class Repository[M]:
             if len(elements) == 1:
                 is_literal, value = action.literal()
                 if is_literal and value is not None:
-                    literals[spec.name] = spec.codec.decode(value)
+                    literals[spec.name] = schema.decode_given(spec, value)
                 elif is_literal or action.kind == "REMOVE":
                     # No attribute: the item reads back what the field reads a missing attribute as.
                     literals[spec.name] = self._after_removal(spec)
@@ -2219,7 +2220,12 @@ class Repository[M]:
                 # (an increment starts from nothing), also for an instance, whose untouched values
                 # the completion actions write, not the values of the fields the actions change.
                 base = stored_old if stored_old is not None else {}
-                known.update(schema.decode_values(self._evaluate(base, actions_list)))
+                evaluated = self._evaluate(base, actions_list)
+                try:
+                    known.update(schema.decode_values(evaluated))
+                except ItemDecodeError as error:
+                    schema.decode_values(base)  # raises when what is stored is wrong, not what the actions make of it
+                    raise validation_error(f"{self.model_class.__name__}: the update {unreadable(error)}") from None
             elif stored_old is not None:
                 known.update(schema.decode_values(stored_old))
             elif values_from is not None:
@@ -2797,10 +2803,10 @@ class Repository[M]:
                 raise self._not_found(key, base, "does not exist")
             try:
                 actions, made = await patched_actions(self, target, given, base)
-            except ValidationError:
+            except (ValidationError, ItemDecodeError):
                 if not loaded:
                     raise
-                # What refuses the values may have changed since the instance was loaded.
+                # What refuses the values, or does not decode, may have changed since the instance was loaded.
                 loaded, now = False, await self._get_raw(key)
                 if stored_identity(now) == stored_identity(base):
                     raise
