@@ -289,7 +289,7 @@ and TTL settings and never deletes anything.
 | `target` | required | An in-memory client or `MemoryStore` |
 | `operation` | `None` | DynamoDB operation (`"PutItem"`, one `dynamoxy operations` lists); every operation when omitted |
 | `table` | `None` | Physical table name, or a model class (its table's name in `target`); every table when omitted. It need not exist yet. A call matches when it uses the table, also among others (a batch or transaction of several tables, a PartiQL statement on it) |
-| `error` | `None` | `"throttling"`, `"request_limit"`, `"internal"`, `"unavailable"`, `"conflict"`, `"replicated_write_conflict"`, `"access_denied"` or any DynamoDB error code (with `message`, a clock skew error is `error="InvalidSignatureException", message="Signature expired: ..."`) |
+| `error` | `None` | `"throttling"`, `"request_limit"`, `"internal"`, `"unavailable"`, `"conflict"`, `"replicated_write_conflict"`, `"access_denied"` or any DynamoDB error code (with `message`, a clock skew error is `error="InvalidSignatureException", message="Signature expired: ..."`). `"conflict"` cancels a transaction, as DynamoDB does (`TransactionCanceledError`, the reason of its first operation on `table` being `TransactionConflict`), and fails other calls with `TransactionConflictError` |
 | `message` | `None` | Error message |
 | `unprocessed` | `False` | Batch operations return requests unprocessed: those of `table` when it is given (the others are processed), else every request |
 | `latency` | `None` | Seconds to wait before the call runs |
