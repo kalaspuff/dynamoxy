@@ -1212,7 +1212,10 @@ class JsonCodec(Codec[Any]):
 
     @override
     def encode(self, value: Any) -> str:
-        return self._dumps(value)
+        try:
+            return self._dumps(value)
+        except (TypeError, ValueError) as error:  # a value validate() has not seen, see _validated()
+            raise validation_error(f"not JSON-serializable: {error}") from None
 
     @override
     def decode(self, value: Any) -> Any:
@@ -1272,7 +1275,7 @@ class DocumentCodec(Codec[Any]):
     @override
     def encode(self, value: Any) -> dict[str, Any]:
         if self._exact and type(value) is not self.model and isinstance(value, self.model):
-            raise self._subclass_error(value)
+            raise validation_error(str(self._subclass_error(value)))
         encoded = self._schema().encode(value, include_type=False)
         undeclared = getattr(value, "__dict__", {}).get(_UNDECLARED)
         return {**undeclared, **encoded} if undeclared else encoded
@@ -1332,7 +1335,7 @@ class RootModelCodec(Codec[Any]):
 
     @override
     def encode(self, value: Any) -> Any:
-        root = value.root if isinstance(value, self.model) else self._model(value).root
+        root = _validated(self, value).root
         return self.inner.encode(_validated(self.inner, root))
 
     @override
