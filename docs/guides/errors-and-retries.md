@@ -74,6 +74,7 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | `TransactionCanceledError` | see `.cancellation_reasons` / `.errors` | depends |
 | `ThrottlingError`, `TransportError`, `InternalServerError`, `ReplicatedWriteConflictError` | still failing after retries | 503, retry later |
 | `WriteOutcomeUnknownError` | a write may have been applied, and nothing says whether (not `.retryable`, and no `TransportError`) | 504, saying so: [repeat it with the same token, or read](#writes-with-unknown-outcome) |
+| `AfterHookError` | the write was applied, and then an `after_*` hook of it failed with the dynamoxy error in `.error` (not `.retryable`) | 500, and an alert: the write is done, [the hook's work](modeling.md#lifecycle-hooks) is not |
 | `ClockSkewError` | the host's clock is more than 5 minutes off, still after a retry (not `.retryable`) | 500, and an alert: fix the clock (NTP) |
 
 All dynamoxy errors are classes of `dynamoxy.errors` (also exported by `dynamoxy`), the module
@@ -545,6 +546,11 @@ may have caused itself, and never applies a write twice:
   `ThrottlingError` or `InternalServerError`: those say that nothing was applied, and invite a retry
   that could apply the write twice. This holds for one attempt as well (`RetryPolicy.none()`), and
   for transactions, whose later attempts would only return the earlier one's result.
+- When a later attempt is refused for a reason that says nothing about the earlier one (a token that
+  expired in between, permissions, a table that is gone, a limit), the call raises
+  `WriteOutcomeUnknownError` with the refusal in its message, not `AccessDeniedError` or
+  `ResourceNotFoundError` ([ADR 0055](../adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)).
+  An invalid request, a used token and a canceled transaction do tell, and raise their own errors.
 - An unknown outcome may still change: a request that was cut can be on its way, and reach DynamoDB
   after later calls. A version check or a condition refuses it then where the item changed, but an
   unconditional `put()` replaces what was written since, and a `create()` stores its item once a
@@ -600,8 +606,10 @@ stores in each item it puts or updates an id derived from its client request tok
 whose guard item is as the fix leaves it.
 
 The outcome stays unknown when another writer wrote in between, for deletes of models without
-`unique` fields and deletes that check a version or a condition, for transactions that only
-delete and check, for the dict-level API, and for models declared with `write_ids=False`.
+`unique` fields and deletes that check a version or a condition, for transactions that
+delete and put or update nothing, for the dict-level API, and for models declared with
+`write_ids=False`. A transaction that only checks conditions writes nothing: its outcome is never
+unknown, and it raises the last attempt's error.
 
 `WriteOutcomeUnknownError` is an error of its own
 ([ADR 0053](../adr/0053-an-unknown-outcome-is-no-transport-error.md)): no `ConditionalCheckFailedError`,

@@ -1976,6 +1976,150 @@ async fn a_clock_skew_error_after_a_lost_response_leaves_the_outcome_unknown() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_lost_response_leaves_the_outcome_unknown() {
+    // An expired token, a table or permission taken away, a limit: they refuse this attempt, and
+    // say nothing about the earlier one, which wrote the item.
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let codes = [
+        "ExpiredTokenException",
+        "UnrecognizedClientException",
+        "AccessDeniedException",
+        "ResourceNotFoundException",
+        "LimitExceededException",
+        "ItemCollectionSizeLimitExceededException",
+        "SomethingNewException",
+    ];
+    for code in codes {
+        kinds(&client);
+        backend.inject_fault(lose("PutItem")).unwrap();
+        backend.inject_fault(fail("PutItem", code, 1)).unwrap();
+        let call = client.put_item(put(code)).await;
+        assert!(unknown_message(&call).contains(code), "{:?}", call.result);
+        assert_eq!(kinds(&client), [EventKind::RequestRetry, EventKind::RequestOutcomeUnknown], "{code}");
+        assert!(stored(&client, code).await.is_some());
+
+        let transaction = || TransactWriteItemsInput {
+            transact_items: vec![TransactWriteItem::Put {
+                target: TransactTarget { table_name: "items".into(), ..Default::default() },
+                item: put(&format!("tx-{code}")).item,
+            }],
+            ..Default::default()
+        };
+        backend.inject_fault(lose("TransactWriteItems")).unwrap();
+        backend.inject_fault(fail("TransactWriteItems", code, 1)).unwrap();
+        assert!(unknown_message(&client.transact_write_items(transaction()).await).contains(code));
+
+        // Without an earlier attempt that may have been applied, the refusal is the answer.
+        backend.inject_fault(fail("PutItem", code, 1)).unwrap();
+        let error = client.put_item(put("refused")).await.result.unwrap_err();
+        assert_eq!(error.as_service().map(|service| service.code.as_str()), Some(code));
+        backend.inject_fault(refuse("PutItem", 1)).unwrap();
+        backend.inject_fault(fail("PutItem", code, 1)).unwrap();
+        let error = client.put_item(put("refused")).await.result.unwrap_err();
+        assert_eq!(error.as_service().map(|service| service.code.as_str()), Some(code));
+    }
+    assert!(stored(&client, "refused").await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_invalid_request_after_a_lost_response_is_an_answer_unless_the_item_may_be_the_reason() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let lost_then_invalid = |operation: &str| {
+        backend.inject_fault(lose(operation)).unwrap();
+        backend.inject_fault(fail(operation, "ValidationException", 1)).unwrap();
+    };
+    lost_then_invalid("PutItem");
+    assert_eq!(client.put_item(put("a")).await.result.unwrap_err().kind(), Some(ErrorKind::Validation));
+    lost_then_invalid("UpdateItem");
+    let call = client.update_item(update("a", "SET m = :v", AttributeValue::s("x"))).await;
+    assert!(unknown_message(&call).contains("ValidationException"), "{:?}", call.result);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_that_writes_nothing_has_no_unknown_outcome() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    client.put_item(put("a")).await.result.unwrap();
+    let check = |key: &str, condition: &str| UpdateItemInput {
+        table_name: "items".into(),
+        key: item([("pk", AttributeValue::s(key))]),
+        condition_expression: Some(condition.into()),
+        expression_attribute_names: BTreeMap::from([("#pk".to_owned(), "pk".to_owned())]),
+        ..Default::default()
+    };
+    let exists = "attribute_exists(#pk) AND attribute_not_exists(gone)";
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    backend.inject_fault(throttle("UpdateItem", 10)).unwrap();
+    let error = client.update_item(check("a", exists)).await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::Throttling), "{error:?}");
+    backend.clear_faults();
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    let error = client.update_item(check("missing", exists)).await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::ConditionalCheckFailed), "no earlier attempt can have caused it");
+    // One that may create the item writes.
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    backend.inject_fault(throttle("UpdateItem", 10)).unwrap();
+    unknown_item(&client.update_item(check("new", "attribute_not_exists(#pk)")).await);
+    backend.clear_faults();
+    assert!(stored(&client, "new").await.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transaction_that_only_checks_has_no_unknown_outcome() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    client.put_item(put("a")).await.result.unwrap();
+    let target = || TransactTarget {
+        table_name: "items".into(),
+        condition_expression: Some("attribute_exists(pk)".into()),
+        ..Default::default()
+    };
+    let check = || TransactWriteItem::ConditionCheck { target: target(), key: item([("pk", AttributeValue::s("a"))]) };
+    let write = || TransactWriteItem::Put { target: target(), item: item([("pk", AttributeValue::s("a"))]) };
+    for (items, unknown) in [(vec![check()], false), (vec![check(), write()], true)] {
+        backend.inject_fault(lose("TransactWriteItems")).unwrap();
+        backend.inject_fault(fail("TransactWriteItems", "AccessDeniedException", 1)).unwrap();
+        let input = TransactWriteItemsInput { transact_items: items, ..Default::default() };
+        let error = client.transact_write_items(input).await.result.unwrap_err();
+        assert_eq!(matches!(error, Error::OutcomeUnknown { .. }), unknown, "{error:?}");
+        backend.clear_faults();
+    }
+    let exists = "EXISTS(SELECT * FROM items WHERE pk = 'a')";
+    backend.inject_fault(lose("ExecuteTransaction")).unwrap();
+    backend.inject_fault(fail("ExecuteTransaction", "AccessDeniedException", 1)).unwrap();
+    let input = ExecuteTransactionInput {
+        transact_statements: vec![ParameterizedStatement { statement: exists.into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let error = client.execute_transaction(input).await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::AccessDenied), "{error:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_lost_response_of_a_table_operation_is_settled_by_describing_the_table() {
+    let client = active_client(&[table_input("old", false), table_input("kept", false)]).await;
+    let backend = client.memory_backend().unwrap();
+    for (operation, code) in [("CreateTable", "ExpiredTokenException"), ("DeleteTable", "LimitExceededException")] {
+        backend.inject_fault(lose(operation)).unwrap();
+        backend.inject_fault(fail(operation, code, 1)).unwrap();
+    }
+    assert_eq!(client.create_table(table_input("made", false)).await.result.unwrap().table_name, "made");
+    assert_eq!(client.delete_table("old").await.result.unwrap().table_status, TableStatus::Deleting);
+
+    // The table shows that nothing was applied: the refusal stands. Without a table, nobody knows.
+    for operation in ["CreateTable", "DeleteTable"] {
+        backend.inject_fault(fail(operation, "InternalServerError", 1)).unwrap();
+        backend.inject_fault(fail(operation, "AccessDeniedException", 1)).unwrap();
+    }
+    let error = client.delete_table("kept").await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::AccessDenied));
+    let message = unknown_message(&client.create_table(table_input("never", false)).await);
+    assert!(message.contains("a later attempt was refused (AccessDeniedException"), "{message}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_clock_skew_error_is_retried_once_at_once() {
     let client = client_with_table(retry(RetryConfig { max_attempts: 5, budget: Some(100), ..config().retry })).await;
     kinds(&client);

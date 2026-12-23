@@ -734,11 +734,13 @@ async def test_an_item_whose_after_save_hook_raises_was_written(
     with testing.capture_events(repository.client, "item.rewrite_failed") as events:
         result = await repository.rewrite(add_one, on_error=lambda error, item: failures.append(error))
     assert counts(result) == (1, 1, 0, 0)
-    assert failures == [error]
+    assert [failure.error if isinstance(failure, dynamoxy.AfterHookError) else failure for failure in failures] == [
+        error
+    ]
     assert [event.fields["written"] for event in events] == [True]
     (item,) = (await stored(repository)).values() if not unique else [(await stored(docs))["d0"]]
     assert item["level"] == 1, "saved once"
-    with pytest.raises(type(error)):
+    with pytest.raises(LookupError if isinstance(error, LookupError) else dynamoxy.AfterHookError):
         await repository.rewrite(add_one)
 
 

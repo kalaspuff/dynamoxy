@@ -278,7 +278,7 @@ that is an `ItemDecodeError`: your data's problem, not the client's. A loaded in
 its values refuse the patch, the item is read, and a change of a versioned item is a `VersionConflictError`.
 Validators and hooks run on a deep copy of the instance, which shares only its client and a lock kept in an attribute of its own.
 An instance that holds anything else that cannot be copied (an open file, an index with a lock inside) raises `TypeError`.
-An error raised after the write, such as an `after_update` hook's, is raised as it is: the patch is stored.
+A dynamoxy error of an `after_update` hook is an `AfterHookError`: the patch is stored ([hooks](modeling.md#lifecycle-hooks)).
 
 A name left out and an explicit `None` (JSON's `null`) are different things:
 
@@ -441,6 +441,9 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
   tasks queue afterwards (it no longer flushes at `flush_size`), and `await batch.flush()`
   writes it. After that `flush()`, or entering the writer again with `async with`, it flushes
   at `flush_size` again.
+  An `after_*` hook that fails stops the block too: its `AfterHookError` says that the item of `.key` was
+  written, and so were the others of its flush, but not what came after them. Batch writes are unconditional,
+  so writing the whole block again is safe while nobody else changed the items.
 - Refused for models with unique attributes (use transactions or single writes).
 - `before_save` hooks run for batch puts; conditions and versions do not apply.
 

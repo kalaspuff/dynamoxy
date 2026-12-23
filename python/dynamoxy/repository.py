@@ -654,10 +654,10 @@ class Repository[M]:
         # Items come straight from responses: the instance's stored copy is the item itself.
         return schema._decode(item, item, self)
 
-    def _run_after_load(self, instance: M) -> None:
+    def _run_after_load(self, instance: M, *, written: str | None = None) -> None:
         hooks = self.client.hooks
         if hooks.has("after_load", self.model_class):
-            hooks.run_sync("after_load", instance, self._context("load"))
+            hooks.run_sync("after_load", instance, self._context("load"), written=written)
             if self.schema._remade:
                 self.schema.remember_made(instance)
 
@@ -703,10 +703,18 @@ class Repository[M]:
             message += f": the item with this key is {whose} ({why})"
         return ItemNotFoundError(message, model=self.model_class, key=key)
 
-    def _load_written(self, item: dict[str, Any], operation: str) -> M:
-        """:meth:`_load` of the item a write returned: a decode error says that the write was made."""
-        try:
+    def _load_written(self, item: dict[str, Any], operation: str, *, applied: bool = True) -> M:
+        """:meth:`_load` of the item a write returned: its errors say that the write was made.
+
+        Not ``applied``: the call has sent nothing that was applied, and its errors are a read's. The
+        item is the one an update without actions found, or the one an earlier write of the instance
+        left. That write stays pending then, also when it is what the call asks for: made again, the
+        call finds it, and does not write twice (ADR 0046).
+        """
+        if not applied:
             return self._load(item)
+        try:
+            instance = self._decode_own(item)
         except ItemDecodeError as error:
             problems = "; ".join(str(problem) for problem in error.errors) or str(error)
             written = ItemDecodeError(
@@ -717,6 +725,8 @@ class Repository[M]:
             )
             written.errors = error.errors
             raise written from None
+        self._run_after_load(instance, written=operation)
+        return instance
 
     def _load_page(self, items: list[dict[str, Any]]) -> list[M]:
         if self.client.hooks.has("after_load", self.model_class):
@@ -940,8 +950,8 @@ class Repository[M]:
             self._fall_behind(instance)
         return instance
 
-    def _assign_written(self, instance: M, item: dict[str, Any], operation: str) -> None:
-        """Sets ``instance`` to the item a write returned (see :meth:`_load_written`).
+    def _assign_written(self, instance: M, item: dict[str, Any], operation: str, *, applied: bool = True) -> None:
+        """Sets ``instance`` to the item a write returned (``applied``: see :meth:`_load_written`).
 
         Decoded straight into the instance when nothing else needs to see it decoded first: no
         ``after_load`` hooks, an adapter that can (native models: pydantic models validate a new
@@ -967,7 +977,7 @@ class Repository[M]:
                     if schema._remade:
                         schema.remember_made(instance)
                     return
-        self._assign(instance, self._load_written(item, operation), item)
+        self._assign(instance, self._load_written(item, operation, applied=applied), item)
 
     def _assign(self, instance: M, source: M, item: dict[str, Any]) -> None:
         adapter = self.schema.adapter
@@ -1851,7 +1861,7 @@ class Repository[M]:
                 earlier.call is not None and self._same_update(earlier.call, ((), condition, False))
             )
             if same and (self._same_values(item, written, changed) or self._unchanged_since(instance, earlier)):
-                self._assign_written(instance, item, mode)
+                self._assign_written(instance, item, mode, applied=False)
                 await self._end_settled(instance, state, others, earlier)
                 return instance
         before = _Before(self.schema, instance, state)
@@ -1860,7 +1870,8 @@ class Repository[M]:
         changes = {
             name: value for name, value in before.values.items() if name in snapshot and _differs(value, snapshot[name])
         }
-        self._assign_written(instance, item, "update" if earlier.mode == "update" else mode)
+        found = "update" if earlier.mode == "update" else mode
+        self._assign_written(instance, item, found, applied=False)  # the call's own write comes next
         state.pending = others or None  # not before: an item that does not load leaves the instance as it was
         for name, value in changes.items():
             self.schema.adapter.set(instance, name, value)
@@ -2097,7 +2108,7 @@ class Repository[M]:
         self._emit_settled("update")
         others = [write for write in pending if not write.is_same(earlier)]
         before = _Before(self.schema, instance, state)
-        self._assign_written(instance, item, "update")
+        self._assign_written(instance, item, "update", applied=False)
         settled = state.stored
         call = earlier.call if earlier.mode == "update" else None  # patch() settles a save by one without actions
         if call is not None and self._same_update(call, (tuple(actions), condition, upsert)):
@@ -2562,7 +2573,7 @@ class Repository[M]:
                     write, stored_old, instance, actions_list, rendered_update, exact=exact, read=read
                 )
             if attributes is not None:
-                self._assign_written(instance, attributes, "update")
+                self._assign_written(instance, attributes, "update", applied=bool(actions_list))
 
         async def after() -> None:
             if changing and instance is not None and hooks.has("after_update", type(instance)):
@@ -3035,7 +3046,7 @@ class Repository[M]:
             if earlier is not None and earlier.patch is not None and self._same_update(earlier.patch, call):
                 assert stored is not None
                 self._emit_settled("update")
-                self._assign_written(own, stored, "update")
+                self._assign_written(own, stored, "update", applied=False)
                 others = [write for write in state.pending if not write.is_same(earlier)]
                 await self._end_settled(own, state, others, earlier)
                 return own
@@ -3222,7 +3233,7 @@ class Repository[M]:
         if own is not None:
             return own
         assert attributes is not None
-        loaded = self._load_written(attributes, "update")
+        loaded = self._load_written(attributes, "update", applied=bool(actions))
         if write.unread is not None or write.gone:  # evaluated on the item that the plan read
             self._fall_behind(loaded)
         return loaded
@@ -3542,7 +3553,7 @@ class Repository[M]:
         """
         self._emit_settled("delete")
         before = _Before(self.schema, target, state)
-        self._assign_written(target, item, "delete")
+        self._assign_written(target, item, "delete", applied=False)  # the delete is yet to be sent
         state.pending = [write for write in pending if not write.is_same(earlier)] or None
         settled = state.stored
         try:
@@ -3551,6 +3562,8 @@ class Repository[M]:
                 return None
             return await self._delete(target, condition, settling=True)
         except BaseException as error:
+            if state.stored is None and isinstance(error, Exception):
+                raise  # deleted: what failed came after, an after_delete hook
             landed = self._unsettled(target, state, pending, earlier, before, settled, error)
             deleted = next((write for write in reversed(pending) if write.mode == "delete"), None)
             gone = isinstance(error, ConditionalCheckFailedError) and error.item is None

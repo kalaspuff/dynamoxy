@@ -1,6 +1,6 @@
 # 0036: Model writes that run as transactions settle their unknown outcome by write id
 
-Status: Accepted (amends [0016](0016-writes-store-a-write-id.md))
+Status: Accepted, amended by [0055](0055-a-refusal-after-a-lost-answer-settles-nothing.md) (refusals after a lost answer) (amends [0016](0016-writes-store-a-write-id.md))
 
 ## Context
 

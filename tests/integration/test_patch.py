@@ -1150,8 +1150,9 @@ async def test_an_error_after_the_write_does_not_write_again(client: dynamoxy.Cl
         for body in bodies:
             for token in (None, uuid.uuid4().hex):
                 calls.clear()
-                with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+                with pytest.raises(dynamoxy.AfterHookError) as caught:
                     await slots.patch(slot, body, fields=ALL_FIELDS, token=token)
+                assert isinstance(caught.value.error, dynamoxy.ConditionalCheckFailedError)
                 assert calls == [body["end"]]
                 assert (await raw(slots, {"id": "1"}))["end"] == body["end"]
 

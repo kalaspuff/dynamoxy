@@ -143,7 +143,11 @@ def before_save[F: Callable[..., Any]](function: F) -> F:
 
 
 def after_save[F: Callable[..., Any]](function: F) -> F:
-    """Marks a method (sync or async) that runs after the instance was written (see :func:`before_save`)."""
+    """Marks a method (sync or async) that runs after the instance was written (see :func:`before_save`).
+
+    A dynamoxy error it raises reaches the caller as :class:`~dynamoxy.AfterHookError`, which says
+    that the write was applied; other exceptions pass through as they are.
+    """
     return _mark(function, "after_save")
 
 
@@ -159,7 +163,10 @@ def before_update[F: Callable[..., Any]](function: F) -> F:
 
 
 def after_update[F: Callable[..., Any]](function: F) -> F:
-    """Marks a method (sync or async) that runs after an update, on the refreshed instance."""
+    """Marks a method (sync or async) that runs after an update, on the refreshed instance.
+
+    Its errors reach the caller as those of :func:`after_save` do.
+    """
     return _mark(function, "after_update")
 
 
@@ -169,7 +176,10 @@ def before_delete[F: Callable[..., Any]](function: F) -> F:
 
 
 def after_delete[F: Callable[..., Any]](function: F) -> F:
-    """Marks a method (sync or async) that runs after the instance was deleted."""
+    """Marks a method (sync or async) that runs after the instance was deleted.
+
+    Its errors reach the caller as those of :func:`after_save` do.
+    """
     return _mark(function, "after_delete")
 
 

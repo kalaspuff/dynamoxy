@@ -739,6 +739,8 @@ class Client:
         Points: ``before_save``, ``after_save``, ``before_update``, ``after_update``,
         ``before_delete``, ``after_delete`` and ``after_load``. The hook receives
         ``(instance, context)`` and may be sync or async (``after_load`` hooks must be sync).
+        A dynamoxy error of a hook that runs after a write is raised as
+        :class:`~dynamoxy.AfterHookError`: the write was applied.
 
         Example::
 

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from dynamoxy._utils import maybe_await, stored_identity
 from dynamoxy.errors import (
+    AfterHookError,
     ConditionalCheckFailedError,
     DynamoxyError,
     ItemAlreadyExistsError,
@@ -256,6 +257,8 @@ def _of_one_item(error: Exception) -> bool:
     failure of the service, the network, the credentials or the client, which the next item meets
     too. A write whose outcome is unknown is one of those: the item is handled again.
     """
+    if isinstance(error, AfterHookError) and error.error is not None:
+        return _of_one_item(error.error)  # what the hook met, the next item's hook may meet too
     if not isinstance(error, DynamoxyError) or conflicts(error):
         return True
     return isinstance(

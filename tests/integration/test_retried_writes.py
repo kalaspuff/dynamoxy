@@ -1531,7 +1531,7 @@ async def test_a_hook_that_fails_after_a_settling_write_leaves_the_instance_as_s
         if fails and fails.pop():
             raise dynamoxy.ValidationError("the hook's")
 
-    with pytest.raises(dynamoxy.ValidationError, match="the hook's"):
+    with pytest.raises(dynamoxy.AfterHookError, match="the hook's"):
         await memos.update(memo, Memo.note.set("2"))
     assert memo.note == "2"
     memo.seen = 1
