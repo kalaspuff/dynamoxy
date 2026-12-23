@@ -2403,7 +2403,9 @@ class Repository[M]:
                 raise ItemNotFoundError(
                     f"{self.model_class.__name__} does not exist (see .key)", model=self.model_class, key=key
                 )
-            if stored_old is None and state is not None and state.behind and state.loaded and expected is None:
+            untouched = any(spec not in unique_touched for spec in schema.unique_fields)
+            behind = state is not None and state.behind and state.loaded
+            if stored_old is None and behind and untouched and expected is None:
                 # The completion left out the unique values that the actions do not set, as those of a
                 # loaded instance have guards: they went with the item.
                 raise condition_failed(
