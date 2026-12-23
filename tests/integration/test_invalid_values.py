@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Any, ClassVar
 
 import pytest
+from pydantic import BaseModel, RootModel
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key
@@ -180,3 +182,110 @@ async def test_empty_binary_and_pydantic_key_values_are_refused(client: dynamoxy
             r"PydanticCustomer\.last_name: must not be empty: it is a key attribute of index 'by_last_name'",
         )
     assert collected.calls == 0
+
+
+class Reading(Model, table="readings-overflow"):
+    sensor_id: Attr[str] = partition_key()
+    taken_at: Attr[datetime] = dynamoxy.sort_key()
+    value: Attr[float] = field(default=0.0)
+
+
+class PydanticReading(dynamoxy.PydanticModel, table="readings-overflow"):
+    sensor_id: Annotated[str, dynamoxy.PartitionKey()]
+    taken_at: Annotated[datetime, dynamoxy.SortKey()]
+
+
+async def test_values_that_overflow_their_type_raise_validation_error(client: dynamoxy.Client) -> None:
+    # A JSON body may hold a 400-digit integer for a float field, or 0001-01-01T00:00:00+02:00 for a
+    # datetime (the year 0 in UTC): invalid input as any other, not an OverflowError.
+    await client.create_tables(Reading)
+    readings = client.model(Reading)
+    now, before_year_1 = datetime(2026, 1, 1, tzinfo=UTC), datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=2)))
+    stored = await readings.create(Reading(sensor_id="s1", taken_at=now))
+
+    async def assigned() -> None:
+        reading = stored.copy()
+        reading.value = 10**400
+        await readings.put(reading)
+
+    for call in (
+        assigned,
+        lambda: readings.create(Reading(sensor_id="s1", taken_at=now, value=10**400)),
+        lambda: readings.update(stored, Reading.value.set(10**400)),
+        lambda: readings.scan().filter(Reading.value > 10**400).all(),
+    ):
+        await _refused(call, "outside the range of float")
+    for call in (
+        lambda: readings.create(Reading(sensor_id="s1", taken_at=before_year_1)),
+        lambda: readings.get(Reading.sensor_id.eq("s1"), Reading.taken_at.eq(before_year_1)),
+        lambda: readings.query(Reading.sensor_id.eq("s1")).where(Reading.taken_at >= before_year_1).all(),
+        lambda: client.model(PydanticReading).create(PydanticReading(sensor_id="s1", taken_at=before_year_1)),
+    ):
+        await _refused(call, "outside the years 1 to 9999 in UTC")
+    assert await readings.scan().all() == [stored]
+
+
+class Span(BaseModel):
+    begins: datetime
+
+
+class Times(RootModel[list[datetime]]):
+    pass
+
+
+class Shift(Model, table="shifts-overflow"):
+    shift_id: Attr[str] = partition_key()
+    span: Attr[Span | None] = field(default=None)
+    breaks: Attr[list[datetime]] = field(default_factory=list)
+    marks: Attr[dict[str, datetime]] = field(default_factory=dict)
+    times: Attr[Times | None] = field(default=None)
+
+
+async def test_nested_datetimes_that_overflow_raise_validation_error(client: dynamoxy.Client) -> None:
+    # Instances of pydantic models and values given to paths into lists and maps are encoded as they are.
+    await client.create_tables(Shift)
+    shifts = client.model(Shift)
+    stored = await shifts.create(Shift(shift_id="s1"))
+    value = datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=2)))
+    span = Span(begins=value)
+    for call in (
+        lambda: shifts.create(Shift(shift_id="s2", span=span)),
+        lambda: shifts.batch_put([Shift(shift_id="s2", span=span)]),
+        lambda: shifts.update(stored, Shift.span.set(span)),
+        lambda: shifts.scan().filter(Shift.span == span).all(),
+        lambda: shifts.scan().filter(Shift.span["begins"] == value).all(),
+        lambda: shifts.create(Shift(shift_id="s2", times=Times([value]))),
+        lambda: shifts.update(stored, Shift.times.set(Times([value]))),
+        lambda: shifts.scan().filter(Shift.times == Times([value])).all(),
+        lambda: shifts.scan().filter(Shift.breaks[0].between(value, value)).all(),
+        lambda: shifts.scan().filter(Shift.breaks.contains(value)).all(),
+        lambda: shifts.update(stored, Shift.marks["start"].set(value)),
+        lambda: shifts.update(stored, Shift.marks["start"].set_if_not_exists(value)),
+    ):
+        await _refused(call, "outside the years 1 to 9999 in UTC")
+    assert await shifts.scan().all() == [stored]
+
+
+class Ratio(RootModel[float]):
+    pass
+
+
+class Gauge(Model, table="gauges-root"):
+    gauge_id: Attr[str] = partition_key()
+    ratio: Attr[Ratio] = field(default=Ratio(0.0))
+
+
+async def test_values_refused_when_encoded_name_their_field(client: dynamoxy.Client) -> None:
+    await client.create_tables(Gauge)
+    gauges = client.model(Gauge)
+    gauge = await gauges.create(Gauge(gauge_id="g1"))
+    infinite = Ratio.model_construct(math.inf)
+    ratio: Any = Gauge.ratio  # type checkers take no RootModel for a number
+    for call in (
+        lambda: gauge.increment(ratio, math.inf),
+        lambda: gauges.update(gauge, Gauge.ratio.set(infinite)),
+        lambda: gauges.scan().filter(Gauge.ratio == infinite).all(),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=r"^Gauge\.ratio: DynamoDB cannot store inf") as caught:
+            await call()
+        assert [error.path for error in caught.value.errors] == ["ratio"]
