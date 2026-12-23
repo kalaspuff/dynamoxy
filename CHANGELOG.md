@@ -102,6 +102,14 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   item, and answer a 504 rather than a 503. Where the two shared a handler on purpose, write
   `except (dynamoxy.TransportError, dynamoxy.WriteOutcomeUnknownError)`. `.item`, `.retryable` (`False`) and the
   message are unchanged ([ADR 0053](docs/adr/0053-an-unknown-outcome-is-no-transport-error.md)).
+- **An instance behind its item refuses `save()`, `put()` and batch puts**, before anything is sent, with
+  `ConditionalCheckFailedError` (`VersionConflictError` for a model with a version): an earlier write of it
+  was applied, and its item could not be read back or loaded. That call may have returned normally (an
+  update of a unique field, a transaction). Handle it as any conflict: `refresh()` the instance (with a
+  consistent read, the default), change it again and save. `update(instance, token=...)` raises
+  `WriteOutcomeUnknownError` there rather than return old values. A role that updates unique fields or
+  passes tokens needs `dynamodb:GetItem`
+  ([an instance behind its item](docs/guides/errors-and-retries.md#an-instance-behind-its-item)).
 
 ### Added
 
@@ -646,13 +654,14 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An instance could take back a change that it never read, or apply its own twice (#434):
   - `update(instance, ..., token=...)` of a model without a version returned the old values when the read
     of the item after it failed, and the next `save()` stored them. It raises `WriteOutcomeUnknownError`
-    as an update by key does. An instance whose write was applied and could not be read back, also by a
-    transaction, now refuses `save()`, `put()` and batch puts with `ConditionalCheckFailedError`
+    as an update by key does. An instance whose write was applied and could not be read back or loaded (an
+    `after_load` hook that raises, an item that does not decode), also by a transaction, now refuses `save()`, `put()` and batch puts with `ConditionalCheckFailedError`
     (`VersionConflictError` for a model with a version) until you `refresh()` it. An update settled by its
     token takes the item as stored, not what an older copy of the instance would have become.
   - A cut `update()` made again with `token=` or in a transaction, or cut in its read back or its
-    `after_update` hook, was applied twice. An error that the hook itself raises still says that the
-    update was made: the same one made again is another.
+    `after_update` hook, was applied twice, and so was one made again after an earlier call was repeated
+    with its token. An error that the hook itself raises, or an `after_load` hook, says that the update was
+    made: the same one made again is another.
   - After a settling write was refused or cut, a partial instance passed for a whole one, whose `save()`
     stored defaults, and other cut writes of the instance were forgotten; a `patch()` that failed dropped
     the instance's unsaved fields.
