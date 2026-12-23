@@ -188,12 +188,17 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `Repository.rewrite(transform, segments=..., max_read_units=..., on_progress=...)` for backfills
   and migrations: it saves what `transform` returns for each stored item, in parallel segments, and
   continues from its last cursor after a crash without missing an item. No change of another writer
-  is lost and no item it deletes comes back, also for models without a version, whose items are
-  compared with what was read (the guide lists the writes this cannot see); `on_decode_error` may return an item converted, which replaces the
-  one that does not decode. It returns a `RewriteResult` and emits `rewrite.progress`,
+  is lost and no item it deletes comes back, with or without a version, dynamoxy's or not: the item
+  is compared with what was read (the guide names the changes this cannot see); `on_decode_error` may
+  return an item converted, which replaces the one that does not decode. It returns a `RewriteResult` and emits `rewrite.progress`,
   `rewrite.finished` and `item.rewrite_failed`
   ([ADR 0049](docs/adr/0049-rewriting-stored-items.md),
   [rewriting stored items](docs/guides/patterns.md#rewriting-stored-items), #194).
+- `streams.changes(event, ..., client=client)` reports a table whose records it skips, since none of
+  its models is stored there, as a `stream.table_skipped` event (a warning in the logs). A stream
+  handler with a wrong `table_prefix` or `table_names` answered that it had handled every record. A
+  function that reads other tables' records on purpose keeps it out of the logs with
+  `LoggingConfig(disabled=("stream.table_skipped",))`.
 
 ### Changed
 
@@ -539,6 +544,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   model's writes of such keys raise `ValidationError`.
 - `repair_unique()` of a model without an entity skipped, on every run, the guard item of a value
   whose owner is an item that another model of the table claims: it deletes the guard.
+- `dynamoxy.deadline()` takes a time below 0 as a deadline that has passed. The time a Lambda
+  invocation has left, less a margin, is below 0 when little is left, and the `ValueError` it raised
+  ended the handler with the whole batch failed: calls in the block now raise the retryable
+  `TransportError` of a passed deadline, and are not sent.
+- An `Any` field with `default=None` can be `None`, as an `X | None` field: its constructor refused its
+  own default (`must not be None`), and `set(None)` and `remove()` were refused with the advice to
+  give the field a default.
 
 ### Performance
 
