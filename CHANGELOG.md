@@ -179,6 +179,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   hook matched started a task without a limit (26,667 tasks and +134 MB with a slow hook under
   20,000 concurrent gets). Past it, events are dropped for async hooks, counted in
   `client.events.dropped_hooks`, with a logged warning (#344).
+- Reads that go on past stored items that do not decode: `.on_decode_error(handler)` on queries,
+  scans and collection reads, and `batch_get(keys, on_decode_error=handler)`, give the handler the
+  `ItemDecodeError` and the item as stored instead of raising at the first one. Each emits the new
+  event `item.decode_failed`, takes no place in a `limit()`, and is never lost or read twice by a
+  cursor ([ADR 0048](docs/adr/0048-reads-report-items-that-do-not-decode.md),
+  [items that do not decode](docs/guides/reading-data.md#items-that-do-not-decode), #194).
 
 ### Changed
 

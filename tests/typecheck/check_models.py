@@ -343,6 +343,30 @@ async def query_builders(client: dynamoxy.Client) -> None:
     async for page in query.pages():
         assert_type(page.items, list[Account])
     assert_type(Account.labels.append(["x"]), dynamoxy.UpdateAction[Account])
+
+
+async def decode_errors(client: dynamoxy.Client) -> None:
+    def report(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> None: ...
+
+    async def report_later(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> None: ...
+
+    def no_item(error: dynamoxy.ItemDecodeError) -> None: ...
+
+    def another_error(error: dynamoxy.ItemNotFoundError, item: dict[str, Any]) -> None: ...
+
+    handler: dynamoxy.DecodeErrorHandler = report_later
+    keys = [User.user_id.eq("u1")]
+    assert_type(User.scan(client).on_decode_error(report), dynamoxy.Scan[User])
+    assert_type(await User.query(client, keys[0]).on_decode_error(report_later).first(), User | None)
+    assert_type(await client.collection(Customer, Order).scan().on_decode_error(handler).all(), list[Customer | Order])
+    assert_type(await User.batch_get(client, keys, on_decode_error=report), list[User])
+    assert_type(await User.batch_get(keys, on_decode_error=report_later), list[User])
+    assert_type(await client.model(User).batch_get(keys, on_decode_error=report_later), list[User])
+    User.scan(client).on_decode_error(lambda error, item: print(error.key, item["user_id"]))
+    User.scan(client).on_decode_error(no_item)  # type: ignore[arg-type]
+    User.scan(client).on_decode_error(another_error)  # type: ignore[arg-type]
+    User.scan(client).on_decode_error("collect")  # type: ignore[arg-type]
+    await client.model(User).batch_get(keys, on_decode_error=no_item)  # type: ignore[arg-type]
     assert_type(Account.opened.between(datetime.now(), datetime.now()), dynamoxy.Condition[Account])
     assert_type((Account.balance > 3) & Account.account_id.begins_with("a"), dynamoxy.Condition[Account])
     assert_type(dynamoxy.attr(Wallet.balance).is_in([1, 2]), dynamoxy.Condition[object])

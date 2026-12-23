@@ -635,6 +635,14 @@ the next round trip overlaps with decoding, hydration and your loop's work (expo
 migrations). Results, cursors and errors are the same; a read that stops early may have read up to
 `pages` pages for nothing.
 
+One stored item that does not decode raises `ItemDecodeError` and stops a query, scan or
+`batch_get()`, before any item of its page is returned. Jobs that must read the others pass a
+handler (sync or async), which gets the error (`.key`, `.errors`) and the item as stored:
+`users.scan().on_decode_error(handler)`, also on queries and collection reads, and
+`users.batch_get(keys, on_decode_error=handler)`. Each item left out emits `item.decode_failed`
+(no values or keys) and does not count toward `limit()`; cursors lose and repeat none; what the
+handler raises ends the read. `count()` and `exists()` decode nothing, so they count such items.
+
 ### Scans
 
 ```python
@@ -1325,7 +1333,8 @@ and `save()`, which keeps attributes no field declares (section 5); drop a retir
 `update(item, F("old").remove())`.
 Changing a field's type: items stored with the old type raise `ItemDecodeError`, so rewrite them
 first, or declare both types (`Attr[int | str]`) until every item is rewritten. `after_load` runs
-only on items that decode, and a model scan raises at the first one that does not, so a
+only on items that decode, and a model scan raises at the first one that does not
+(`scan().on_decode_error(handler)` reads on and hands it over, section 4), so a
 backfill of such items scans dicts (`repository.table.scan()`), converts each, binds it with
 `repository.from_item(converted)` (keep the item's `version`: `save()` then checks it; an item
 without one is saved only while it still has none), calls `instance.validate()`, and

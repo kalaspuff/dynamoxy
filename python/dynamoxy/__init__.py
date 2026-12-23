@@ -142,7 +142,7 @@ from dynamoxy.models import (
     before_update,
     validator,
 )
-from dynamoxy.query import Query, Scan
+from dynamoxy.query import DecodeErrorHandler, Query, Scan
 from dynamoxy.repository import Repository
 from dynamoxy.results import (
     Backup,
@@ -200,6 +200,7 @@ __all__ = [
     "Credentials",
     "CredentialsError",
     "Deadline",
+    "DecodeErrorHandler",
     "Document",
     "DuplicateItemError",
     "DuplicateValue",

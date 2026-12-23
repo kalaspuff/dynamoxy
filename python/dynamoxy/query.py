@@ -29,8 +29,16 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload, override
 
 from dynamoxy import _core
-from dynamoxy._utils import number_text, request_identity, stored_identity
-from dynamoxy.errors import DynamoxyError, FieldError, InvalidCursorError, ValidationError, validation_error
+from dynamoxy._utils import maybe_await, number_text, request_identity, stored_identity
+from dynamoxy.errors import (
+    DynamoxyError,
+    FieldError,
+    InvalidCursorError,
+    ItemDecodeError,
+    ValidationError,
+    validation_error,
+)
+from dynamoxy.events import EventKind
 from dynamoxy.expressions import (
     And,
     Between,
@@ -56,7 +64,16 @@ if TYPE_CHECKING:
 
     from dynamoxy.client import Client
 
-__all__ = ["CollectionQuery", "CollectionScan", "Query", "Scan", "cursor_keys", "decode_cursor", "encode_cursor"]
+__all__ = [
+    "CollectionQuery",
+    "CollectionScan",
+    "DecodeErrorHandler",
+    "Query",
+    "Scan",
+    "cursor_keys",
+    "decode_cursor",
+    "encode_cursor",
+]
 
 
 def encode_cursor(key: dict[str, Any] | None) -> str | None:
@@ -337,6 +354,49 @@ def _equalities(condition: Condition | None) -> list[tuple[str, Any]]:
 #: The key attribute names of what a read targets (the table's key, plus the index key for index
 #: reads), or an async function that looks them up (dict-level reads of any table).
 type KeyNames = tuple[str, ...] | Callable[[], Awaitable[tuple[str, ...]]]
+
+
+#: What a read does with a stored item that does not decode (``on_decode_error``): a sync or async
+#: function of the error and the item as stored, whose result is not used.
+type DecodeErrorHandler = Callable[[ItemDecodeError, dict[str, Any]], object]
+
+
+def check_decode_error_handler(handler: object) -> None:
+    """Refuses a handler that is not callable, before the read.
+
+    Raises:
+        TypeError: ``handler`` is not callable.
+    """
+    if not callable(handler):
+        raise TypeError(
+            f"on_decode_error takes a function of the ItemDecodeError and the stored item, got {type(handler).__name__}"
+        )
+
+
+async def report_decode_error(
+    client: Client,
+    handler: DecodeErrorHandler,
+    error: ItemDecodeError,
+    item: dict[str, Any],
+    *,
+    table: str,
+    operation: str,
+) -> None:
+    """Emits ``item.decode_failed`` for an item a read leaves out, and gives it to the read's handler.
+
+    The event names the model and the fields: no values, and not the error's text, which may quote
+    what a validator said about them.
+    """
+    kind = EventKind.ITEM_DECODE_FAILED
+    if client.events.wants(kind):
+        model = error.model.__name__ if error.model is not None else "item"
+        names = ", ".join(dict.fromkeys(problem.path for problem in error.errors))
+        client.events.emit(
+            kind,
+            f"{operation} of {table} left out a stored {model} that does not decode" + (f" ({names})" if names else ""),
+            {"operation": operation, "table": table, "model": model, "fields": names},
+        )
+    await maybe_await(handler(error, item))
 
 
 #: The most segments a parallel scan can have (DynamoDB's ``TotalSegments`` limit).
@@ -683,6 +743,7 @@ class _Reader[T]:
         self._partial = partial
         # A local index that does not hold every attribute: DynamoDB reads the rest from the table.
         self._select_all = select_all
+        self._on_decode_error: DecodeErrorHandler | None = None  # see on_decode_error()
         self._prefetch = 0  # pages requested ahead of the one being read (see prefetch())
         # A query of a partition that holds no item of the model, such as a guard item's: it reads
         # nothing, and sends no request.
@@ -825,6 +886,33 @@ class _Reader[T]:
         if pages < 1:
             raise ValueError(f"prefetch needs at least 1 page, got {pages}")
         return self._replace(prefetch=pages)
+
+    def on_decode_error(self, handler: DecodeErrorHandler) -> Self:
+        """Gives stored items that do not decode to ``handler``, and goes on with the read.
+
+        Without it, the first such item raises its ``ItemDecodeError``, before any item of its page
+        is returned. With it, the read leaves the item out: it emits ``item.decode_failed`` and calls
+        ``handler(error, item)`` with the ``ItemDecodeError`` (``.key``, ``.errors``, ``.model``) and
+        the item as stored (a dict; what the read returned of it, for a projection). The handler
+        may be async; what it returns is not used, and what it raises ends the read. It is called
+        when the read decodes the item, before the items of its page are returned, for one item at
+        a time (one per segment in a parallel scan).
+
+        An item left out does not count toward ``limit()``, and a page's cursor is never past an
+        item that was neither returned nor given to the handler. ``count()`` and ``exists()``
+        decode nothing: they count such items. So do dict-level reads and projections to dicts,
+        which never fail to decode.
+
+        Example::
+
+            async for user in users.scan().on_decode_error(lambda error, item: broken.append(error.key)):
+                ...
+
+        Raises:
+            TypeError: ``handler`` is not callable.
+        """
+        check_decode_error_handler(handler)
+        return self._replace(on_decode_error=handler)
 
     def consistent(self, consistent: bool = True) -> Self:
         """Strongly consistent reads (twice the read cost), like ``consistent=True``.
@@ -1116,12 +1204,26 @@ class _Reader[T]:
         """
         entries, items = await self._checked(output)
         last = output["last_evaluated_key"]
-        if keep is not None and len(items) > keep:
-            items = items[:keep]
-            last = await self._key_after(entries[keep - 1], last)
+        if self._on_decode_error is not None:
+            # The items up to the one that fills the page: those after it, that do not decode
+            # too, are left to the page that continues from the cursor.
+            decoded: list[T] = []
+            taken = 0
+            for item in items:
+                if keep is not None and len(decoded) >= keep:
+                    break
+                taken += 1
+                await self._decode_into(decoded, item)
+            if taken < len(items):
+                last = await self._key_after(entries[taken - 1], last)
+        else:
+            if keep is not None and len(items) > keep:
+                items = items[:keep]
+                last = await self._key_after(entries[keep - 1], last)
+            decoded = self._decoded(items)
         capacity = output["consumed_capacity"]
         return Page(
-            items=self._decoded(items),
+            items=decoded,
             cursor=self._encode_cursor(last),
             count=output["count"],
             scanned_count=output["scanned_count"],
@@ -1152,6 +1254,20 @@ class _Reader[T]:
         """Stored items decoded (model reads run ``after_load`` hooks)."""
         decode_page = self._decode_page
         return decode_page(items) if decode_page is not None else [self._decode(item) for item in items]
+
+    async def _decode_into(self, decoded: list[T], item: dict[str, Any]) -> None:
+        """Decodes ``item`` into ``decoded``, or reports it (reads with :meth:`on_decode_error`)."""
+        try:
+            decoded.append(self._decode(item))
+        except ItemDecodeError as error:
+            handler = self._on_decode_error
+            if handler is None:
+                raise
+            failure = error
+        else:
+            return
+        # Outside the except block: what the handler raises is not raised "during" the decode error.
+        await report_decode_error(self._client, handler, failure, item, table=self._table, operation=self._operation)
 
     async def _key_after(self, entry: dict[str, Any], last: dict[str, Any] | None) -> dict[str, Any]:
         """The start key that continues right after ``entry``: the last item of a page cut at a limit.
@@ -1281,14 +1397,29 @@ class _Reader[T]:
                 remaining = None if limit is None else limit - claimed
                 output = await self._request(start, self._request_limit(remaining, growth), segment=(segment, split))
                 _, items = await self._checked(output)
-                kept = items if limit is None else items[: limit - claimed]
-                claimed += len(kept)  # no await since `limit - claimed` was read: no other segment ran
-                for item in self._decoded(kept):
-                    await queue.put(("item", item))
+                found = len(items)
+                if self._on_decode_error is None:
+                    kept = items if limit is None else items[: limit - claimed]
+                    claimed += len(kept)  # no await since `limit - claimed` was read: no other segment ran
+                    for item in self._decoded(kept):
+                        await queue.put(("item", item))
+                else:
+                    # One by one, claiming the items that decode: one that does not leaves its place
+                    # in the limit to the next, also of another segment.
+                    found = 0
+                    for item in items:
+                        if limit is not None and claimed >= limit:
+                            break
+                        decoded: list[T] = []
+                        await self._decode_into(decoded, item)  # awaits nothing for an item that decodes
+                        if decoded:
+                            found += 1
+                            claimed += 1
+                            await queue.put(("item", decoded[0]))
                 start = output["last_evaluated_key"]
                 if start is None:
                     break
-                if len(items) < output["scanned_count"]:
+                if found < output["scanned_count"]:
                     growth = min(growth * _GROWTH, _MAX_REQUEST_LIMIT)
 
         tasks = [asyncio.get_running_loop().create_task(worker()) for _ in range(workers)]
@@ -1305,8 +1436,10 @@ class _Reader[T]:
                     yield value
                     if remaining is not None:
                         remaining -= 1
-                        if remaining == 0:
+                        if remaining == 0 and self._on_decode_error is None:
                             return
+                        # With a handler, the segments end by themselves (the limit is claimed):
+                        # returning would cancel a handler another segment is running.
         finally:
             stopping = True
             for task in tasks:
@@ -1317,10 +1450,11 @@ class _Reader[T]:
         """The first item, or ``None``."""
         reader = self.limit(1)
         if self._segments is not None:
+            found: T | None = None
             async with contextlib.aclosing(reader.__aiter__()) as items:
-                async for item in items:
-                    return item
-            return None
+                async for item in items:  # one item at most: the scan ends itself after it
+                    found = item
+            return found
         async with contextlib.aclosing(reader.pages()) as pages:
             async for page in pages:
                 if page.items:

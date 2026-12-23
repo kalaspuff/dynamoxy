@@ -176,6 +176,10 @@ The transaction was applied, so none of this makes `commit()` raise.
    ahead of the page being read, while the reader hydrates, decodes and hands over pages in
    order; it uses an answer only when its `Limit` is the one the reader would have sent (checks
    on the client may have removed items), and makes the requests itself otherwise.
+   With `on_decode_error(handler)` (ADR 0048), a page's items are decoded one by one: one that
+   does not decode is reported (`query.report_decode_error`: `item.decode_failed`, then the
+   handler) and takes no place in the limit; a page the limit cuts ends after its last item
+   returned, so its cursor leaves the items not decoded yet to the next page.
 
 ### Events
 

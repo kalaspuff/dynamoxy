@@ -411,6 +411,52 @@ cursor, `.segment(index, total).after(cursor)`. A segment's cursor continues onl
 another segment, another number of segments or a whole scan refuses it with `InvalidCursorError`
 before any request (an unsealed cursor records its segment, a sealed one is bound to it).
 
+## Items that do not decode
+
+Stored values decode exactly or not at all ([ADR 0015](../adr/0015-stored-values-decode-exactly.md)):
+an item written with another type, or without a required field, raises `ItemDecodeError`, and a
+query, scan or `batch_get()` that meets one stops there, before it returns any item of that page.
+A migration, an export or a report that must read the others gives such items to a handler:
+
+<!-- example: setup
+from typing import Any
+
+await users.table.put({"user_id": "u3", "email": "cy@example.com", "visits": "many"})  # another writer
+-->
+
+```python
+set_aside: list[dict[str, Any]] = []
+
+
+async def report(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> None:
+    set_aside.append(item)  # as stored; error.key and error.errors say which item and what is wrong
+
+
+readable = await users.scan().on_decode_error(report).all()
+found = await users.batch_get([User.user_id.eq("u1"), User.user_id.eq("u3")], on_decode_error=report)
+```
+
+<!-- example: setup
+assert [item["user_id"] for item in set_aside] == ["u3", "u3"]
+assert [user.user_id for user in found] == ["u1"]
+await users.table.delete({"user_id": "u3"})
+-->
+
+- Queries, scans and the reads of a collection take `.on_decode_error(handler)`, `batch_get()` an
+  argument of that name. The handler is a function of the error and the item as stored, sync or
+  async; it is called for one item at a time (one per segment in a parallel scan), when the page
+  that holds the item is decoded, before the page's items are returned.
+- Each item left out also emits `item.decode_failed` (a warning) with the table, the model and the
+  names of the fields: never values or keys.
+- An item left out does not count toward `limit()`, so `first()` returns the first item that
+  decodes. A cursor is never past an item that was neither returned nor given to the handler:
+  reading on from it loses none, and repeats none.
+- What the handler raises ends the read, before its page is returned: continue from the cursor of
+  the page before, and the handler is given that page's items again. Leaving a parallel scan early
+  (`break`) cancels the handlers its other segments are running; reaching its limit waits for them.
+- `count()` and `exists()` decode nothing, and count such items too. A `batch_get()` whose keys
+  DynamoDB left unprocessed raises `UnprocessedItemsError` before it calls the handler.
+
 ## Counting
 
 `await users.count()` scans the model's items; `await orders.count(Order.customer_id.eq("c1"))`

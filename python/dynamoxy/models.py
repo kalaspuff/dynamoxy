@@ -98,7 +98,7 @@ if TYPE_CHECKING:
     from datetime import timedelta
 
     from dynamoxy.codecs import Codec, DateTimeFormat
-    from dynamoxy.query import Query, Scan
+    from dynamoxy.query import DecodeErrorHandler, Query, Scan
     from dynamoxy.repository import Repository
     from dynamoxy.schema import GlobalIndex, LocalIndex
 
@@ -905,6 +905,7 @@ class _Persistence:
         /,
         *,
         consistent: bool = False,
+        on_decode_error: DecodeErrorHandler | None = None,
     ) -> list[Self]: ...
     @overload
     @classmethod
@@ -914,9 +915,18 @@ class _Persistence:
         /,
         *,
         consistent: bool = False,
+        on_decode_error: DecodeErrorHandler | None = None,
     ) -> list[Self]: ...
     @classmethod
-    async def batch_get(cls, client: Any, keys: Any = MISSING, /, *, consistent: bool = False) -> list[Self]:
+    async def batch_get(
+        cls,
+        client: Any,
+        keys: Any = MISSING,
+        /,
+        *,
+        consistent: bool = False,
+        on_decode_error: DecodeErrorHandler | None = None,
+    ) -> list[Self]:
         """Reads many items by key (``client.model(Model).batch_get``): missing keys are skipped.
 
         The instances come in the order of ``keys``, which are given as for
@@ -929,7 +939,11 @@ class _Persistence:
             with dynamoxy.use(client):
                 orders = await Order.batch_get([(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))])
 
+        ``on_decode_error`` is given the stored items that do not decode, instead of raising the
+        first one's ``ItemDecodeError`` (``Repository.batch_get``).
+
         Raises:
+            ItemDecodeError: A stored item does not decode, and there is no ``on_decode_error``.
             ValidationError: A key value its field refuses, or ``None``, before any I/O.
             TypeError: ``client`` is not a ``dynamoxy.Client``, the keys are missing, or the model
                 is not stored in a table, before any I/O.
@@ -941,7 +955,9 @@ class _Persistence:
                 raise TypeError(
                     f"{cls.__name__}.batch_get() takes the keys after the client: " + _usage(cls, "batch_get")
                 )
-        return await _model_on(cls, client, "batch_get").batch_get(keys, consistent=consistent)
+        return await _model_on(cls, client, "batch_get").batch_get(
+            keys, consistent=consistent, on_decode_error=on_decode_error
+        )
 
     @overload
     @classmethod
