@@ -679,6 +679,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `projection=`.
 - The error of an answer that holds a malformed number names its operation, and an error to connect
   names the endpoint that `AWS_ENDPOINT_URL_DYNAMODB`, `AWS_ENDPOINT_URL` or the profile gave.
+- `AWS_RETRY_MODE=legacy`, which boto3 and the AWS CLI take, or a value of `AWS_MAX_ATTEMPTS` that is no
+  positive number made every call raise a `DynamoxyError` (`a dynamoxy task panicked`). dynamoxy ignores both
+  variables, and the same settings of a profile: `RetryPolicy` decides.
 
 ### Performance
 

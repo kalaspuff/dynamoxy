@@ -1,24 +1,27 @@
 # Errors reference
 
-Every exception dynamoxy raises derives from `dynamoxy.DynamoxyError` and is exported from
-`dynamoxy` (and `dynamoxy.errors`). `scripts/check_consistency.py` verifies that every name in
-`dynamoxy.errors.__all__` is documented here.
+Errors of calls and of data derive from `dynamoxy.DynamoxyError` and are exported from `dynamoxy`
+(and `dynamoxy.errors`). Mistakes in the calling code raise Python's `ValueError` or `TypeError`: a bad
+option, an `update()` without actions or of an immutable field, an unknown index.
+`scripts/check_consistency.py` verifies that every name in `dynamoxy.errors.__all__` is documented
+here, with the `.retryable` of its class.
 
 Every error has `.retryable`: whether the same call may succeed later, without a change in the
 call or the host: whether retrying can help. dynamoxy already retried retryable errors according
 to the client's `RetryPolicy` before raising them; a clock skew error its own retry did not fix
 is not retryable (only fixing the host's clock helps). Errors returned by
-DynamoDB also carry `.code` (`"ConditionalCheckFailedException"`), `.message`, `.operation`
+DynamoDB also carry `.code` (`"ConditionalCheckFailedException"`, or
+`"TransactionCanceledException"` when a model's unique fields made the write a transaction), `.message`, `.operation`
 (`"PutItem"`), `.request_id` and `.status_code`; errors of a call carry `.attempts`,
 `.throttles` (attempts DynamoDB throttled), `.requests` (requests sent: 1 for a single call,
 several for a managed batch) and `.duration` (seconds, retries included).
 
 Messages name models, fields, attributes and types, but never keys, unique values or stored
-values: those may be personal data, and messages end up in logs. The errors carry them as
+values (except the random tokens of a `version()`): those may be personal data, and messages end up in logs. The errors carry them as
 attributes (`.key`, `.item`, `.value`, `FieldError.value`), and the messages say where to look
 (`User does not exist (see .key)`). DynamoDB's own messages (`.message` of service errors) are
-passed on as DynamoDB words them; a few quote values of the request, such as a `BETWEEN` whose
-bounds are in the wrong order.
+passed on as DynamoDB words them, without the attribute values they quote (`(values left out)`); a
+few quote other parts of the request (`Value 'b' at 'backupName' failed to satisfy constraint`).
 
 ```text
 DynamoxyError
@@ -59,7 +62,7 @@ DynamoxyError
 
 | Error | Retryable | Raised when |
 | --- | --- | --- |
-| `ConfigurationError` | no | The client configuration is invalid (the native layer refused it) |
+| `ConfigurationError` | no | The client cannot connect with its configuration, usually because no region is configured. Options that are wrong by themselves raise `ValueError` or `TypeError` in `Client(...)` |
 | `ValidationError` | no | A value, key, expression or request is invalid: model validation (before any I/O; `.errors` lists every `FieldError`), local checks (limits, sizes, names; query mistakes such as a `where()` on another attribute than the sort key, `is_in()` in it, or a query filter on a key attribute, with a `FieldError` for the field and a message that says what to write instead), names and values that `patch()` refuses (a `FieldError` for each, by the name in the dict) or DynamoDB's `ValidationException` |
 | `InvalidCursorError` | no | `query.after(cursor)` got a cursor that dynamoxy did not produce (or one longer than any key needs), or one of another partition, or one whose key is outside the query's sort key condition (another entity's listing of the partition, another range; checked when the query runs) (for model reads, also one without the key attributes of the query), or one of a segment of a parallel scan given to another segment, another number of segments, a whole scan or a query; with `Client(cursor_secret=...)` also any cursor not sealed by one of its secrets, or sealed for another operation, table, index, partition or scan segment; raised before any request, with a `FieldError` for `cursor` (without its value) in `.errors`. A `ValidationError`: answer it as invalid input (400) |
 | `ItemTooLargeError` | no | A whole item that a model write, a transaction or a batch writes is over DynamoDB's 400 KB limit: refused before any request (`a Blob item is too large: 500,021 bytes, ...`; a batch writer refuses it in `put()` for models without a `before_save` hook, else in the flush that runs the hook, and keeps the other writes queued). Otherwise DynamoDB refused an item over its 400 KB limit, which counts the item's entries in the table's local indexes too (`Item size has exceeded the maximum allowed size`, or `... to update ...` for `UpdateItem`); a `ValidationError`. A transaction that DynamoDB canceled for it carries one in the operation's `CancellationReason.error` and in `.errors`, and a batch in `UnprocessedItemsError.error`. Store large values elsewhere (S3) and keep a reference |
@@ -72,9 +75,9 @@ DynamoxyError
 
 | Error | Retryable | Raised when |
 | --- | --- | --- |
-| `ConditionalCheckFailedError` | no | A `condition=` did not hold; `.item` is the stored item when DynamoDB returned it, `.key` the key of the item a model write targeted |
+| `ConditionalCheckFailedError` | no | A `condition=` did not hold; `.item` is the stored item when DynamoDB returned it, `.key` the key of the item a model write targeted. Also a `save()`, `put()` or batch put of an instance whose earlier write was applied and could not be read back or loaded (`.item` is `None`; nothing was sent): `refresh()` it (`consistent=False` is not enough) and try again |
 | `ItemAlreadyExistsError` | no | `create()` found an item with the same key; `.model`, `.key`, `.item` |
-| `VersionConflictError` | no | Optimistic locking failed: the stored version is not the one the instance was loaded with, or the item was deleted; `.model`, `.key`, `.expected_version`, `.item`. Reload, re-apply, save again |
+| `VersionConflictError` | no | Optimistic locking failed: the stored version is not the one the instance was loaded with, or the item was deleted, or an earlier write of the instance was applied and could not be read back or loaded; `.model`, `.key`, `.expected_version`, `.item`. Reload, re-apply, save again |
 | `UniqueConstraintError` | no | A value of a `unique=True` attribute is used by another item; `.model`, `.field`, `.value`. Also raised by a write that would delete the guard item of a value another item owns (two items hold it); `.item` is that guard |
 | `TransactionCanceledError` | only when every failed operation hit a conflict or throttling (retried first) | DynamoDB canceled a transaction. `.cancellation_reasons` (or `dynamoxy.cancellation_reasons(error)`) lists a `CancellationReason` per operation; `.errors` holds the specific error of each failed condition: those of model operations, and a `ConditionalCheckFailedError` for a failed `tx.check()` or `condition=` |
 | `CancellationReason` | — | Not an exception: `.index`, `.code` (`"None"` when that operation did not fail, `"ConditionalCheckFailed"`, `"TransactionConflict"`, `"DuplicateItem"`, ...), `.message`, `.item`, `.error`, `.operation`, `.step` (the position of the `tx.*()` call that planned it; `.index` counts the guard items of unique values too), `.failed` |
@@ -91,7 +94,7 @@ DynamoxyError
 | `ThrottlingError` | yes | DynamoDB throttled the request (`ProvisionedThroughputExceededException`, `ThrottlingException`, `RequestLimitExceeded`) on every attempt; `.reasons` holds a `ThrottlingReason` for each limit DynamoDB names (empty when it names none), and the message ends with them |
 | `ThrottlingReason` | — | Not an exception: `.reason`, `<Table\|Index><Read\|Write><Limit>` with the limit `KeyRangeThroughputExceeded` (a hot partition key), `ProvisionedThroughputExceeded`, `AccountLimitExceeded` or `MaxOnDemandThroughputExceeded` (`"TableWriteKeyRangeThroughputExceeded"`), and `.resource`, the ARN of the table or index (`None` when DynamoDB leaves it out) |
 | `UnprocessedItemsError` | yes, unless `.error` is not | A managed batch still had unprocessed items after `batch_max_rounds` rounds, or a request of it failed (`.error`: a retryable error in every round, or one that stops the batch: one that is not retried, or a clock skew error its own retry or the batch's resend did not fix, which is not retryable); `.unprocessed` lists the `(kind, item_or_key)` pairs that were not done |
-| `ResourceNotFoundError` | no | The table, index or backup does not exist. For item, query, batch, transaction and `DescribeTable`/`DeleteTable` calls the message names the table (its physical name, the model and logical name with the `table_prefix` that gave it), where it was looked for (region, endpoint or the in-memory store) and what to do (create it; for `DescribeTable`, `DeleteTable` and `DescribeTimeToLive`, check its name); `.table` is the physical name when the call names one table, and `.message` stays DynamoDB's. A managed batch (`batch_put()`, `batch_get()`, `batch_writer()`) of a missing table raises `UnprocessedItemsError` with such an error in `.error` |
+| `ResourceNotFoundError` | no | The table does not exist, or the index that `delete_index()` names (a query or scan of a missing index raises `ValidationError`, backups `BackupError`). For item, query, batch, transaction and `DescribeTable`/`DeleteTable` calls the message names the table (its physical name, the model and logical name with the `table_prefix` that gave it), where it was looked for (region, endpoint or the in-memory store) and what to do (create it; for `DescribeTable`, `DeleteTable` and `DescribeTimeToLive`, check its name); `.table` is the physical name when the call names one table, and `.message` stays DynamoDB's. A managed batch (`batch_put()`, `batch_get()`, `batch_writer()`) of a missing table raises `UnprocessedItemsError` with such an error in `.error` |
 | `ResourceInUseError` | no | The table exists already or is being created, updated or deleted |
 | `LimitExceededError` | when operations run at once | `LimitExceededException`. Too many control-plane operations at once (`Only 10 tables can be created, updated, or deleted simultaneously`, the account's 500): retried with throttling's backoff, raised when still refused. Not retried: one online index at a time per table (`Only 1 online index can be created or deleted simultaneously per table`: wait for the index to become active, as `ensure_tables()` does), and quotas (tables per account, 50 tags, throughput decreases a day) |
 | `ItemCollectionSizeLimitExceededError` | no | An item collection of a table with local indexes exceeds 10 GB |
@@ -101,10 +104,10 @@ DynamoxyError
 
 | Error | Retryable | Raised when |
 | --- | --- | --- |
-| `AccessDeniedError` | no | The credentials are not allowed to perform the request (IAM), or DynamoDB refused their signature for another reason than the clock |
+| `AccessDeniedError` | no | The credentials are not allowed to perform the request (IAM), or DynamoDB refused them: expired, invalid, or a wrong signature for another reason than the clock. A proxy's 403 is a `ServiceError` with the code `UnknownError`, or a `TransportError` when it refuses the tunnel to an `https://` endpoint such as AWS's |
 | `ClockSkewError` | until its retry was refused | DynamoDB refused the request's signature because the host's clock differs from DynamoDB's by more than 5 minutes (`InvalidSignatureException: Signature expired: ...` or `Signature not yet current: ...`, or a signature error other than `AccessDeniedException` whose response's `Date` is more than 5 minutes off the local clock). The AWS SDK corrects its clock from the response and the attempt is retried once, at once; this error is raised when that retry is refused too, with `.retryable` `False`: retrying cannot help until the clock is fixed. It is `True` only when the call ended before its clock skew retry (`max_attempts=1`, the attempts or the retry budget ran out, `total_timeout`), as the next request is signed with the corrected clock. Synchronize the host's clock (NTP) |
 | `CredentialsError` | no | AWS credentials are missing or could not be loaded |
-| `InternalServerError` | yes | DynamoDB failed internally (HTTP 5xx) on every attempt |
-| `TransportError` | yes | A network failure, a timeout (`timeout`, `connect_timeout`) or an answer that cannot be read (empty, cut short, not DynamoDB's) on every attempt. A failure to connect says so in one line with the endpoint and the cause (`GetItem failed: cannot connect to http://localhost:8000: Connection refused (os error 111)`, `DNS lookup failed: ...`, a TLS failure), not the AWS SDK's chain of errors |
-| `WriteOutcomeUnknownError` | no | A write may have been applied, and no answer said whether it was: an attempt timed out, lost its connection, got a 5xx or an answer that cannot be read, and the write was not sent again (it would apply twice: `ADD` of a number, `list_append`), or the next attempt failed its condition, or returned old values, which the earlier attempt may have caused, or the attempts ran out without an answer (throttled, or the last one timed out or got a 5xx). Also a write with a `token=` whose item could not be read after it: an update by key that was applied, as the message says, or a repeat that is not the same request. `.item` is the item DynamoDB returned to that next attempt, or, after a model write's settlement read, the item as stored now. Neither a `TransportError` nor a `ConditionalCheckFailedError`: trying again as after those may apply the write twice. Answer a 504, and repeat the call with its `token=`, or read the item |
+| `InternalServerError` | yes | DynamoDB failed internally (HTTP 5xx) on every attempt of a read (a write may have been applied: `WriteOutcomeUnknownError`) |
+| `TransportError` | yes, but not for an answer with a malformed value | A network failure, a timeout (`timeout`, `connect_timeout`) or an answer that cannot be read (empty, cut short, not DynamoDB's) on every attempt of a read, or of a write that was never sent (one that may have been applied: `WriteOutcomeUnknownError`). Also a `wait_until_active()` that timed out. A failure to connect says so in one line with the endpoint and the cause (`GetItem failed: cannot connect to http://localhost:8000: Connection refused (os error 111)`, `DNS lookup failed: ...`, a TLS failure), not the AWS SDK's chain of errors |
+| `WriteOutcomeUnknownError` | no | A write may have been applied, and no answer said whether it was: an attempt timed out, lost its connection, got a 5xx or an answer that cannot be read, and the write was not sent again (it would apply twice: `ADD` of a number, `list_append`), or the next attempt failed its condition, or returned old values, which the earlier attempt may have caused, or the attempts ran out without an answer (throttled, or the last one timed out or got a 5xx). Also a write with a `token=` whose item could not be read after it: an update that was applied, as the message says, or a repeat that is not the same request. `.item` is the item DynamoDB returned to that next attempt, or, after a model write's settlement read, the item as stored now. Neither a `TransportError` nor a `ConditionalCheckFailedError`: trying again as after those may apply the write twice. Answer a 504, and repeat the call with its `token=`, or read the item |
 | `ShutdownError` | no | The client was closed, or the interpreter is exiting; create a new client |

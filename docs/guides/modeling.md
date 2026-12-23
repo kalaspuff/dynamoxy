@@ -113,7 +113,9 @@ class Product(dynamoxy.Model, table="products"):
 The constraints (`pattern`, which must match the whole value, unlike pydantic's and FastAPI's,
 `min_length`, `ge`, ...) check the value as given, and then the validators run in order, each
 taking what the one before returned: a validator that normalizes (`str.strip`) runs after
-`pattern`, so check the format of the normalized value in the validator itself.
+`pattern`, so check the format of the normalized value in the validator itself. Only a write of the
+whole item checks the constraints on what the validators returned: with `min_length=1`, a name `" "`
+stripped to `""` passes the constructor and `update()`, and `put()`, `create()` and `save()` refuse it.
 
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
 and `Decimal("2.000")` as `Decimal("2")`, equal values but not the same text. Where the exponent
@@ -206,7 +208,7 @@ await accounts.query(index=Account.by_email, key={"email": "Ada@Example.com"}).a
 
 | Specifier | Behaviour |
 | --- | --- |
-| `created_at()` | Set on the first write (`create`, `put` of a new item, upserts) |
+| `created_at()` | Set on the first write (`create`, `put` of a new instance, also over a stored item, upserts) |
 | `updated_at()` | Set on every write, including `update()` |
 | `version()` | a random token (`str`), new on every write; enables optimistic locking |
 
@@ -358,7 +360,7 @@ class Customer(dynamoxy.Model, table="customers"):
 | `before_save`, `after_save` | `create`, `put`, `save` (`customer.save()` too), batch puts, transactions | `before_save` may change the instance, and runs before validation; `patch()` and `dynamoxy.changes()` run it on a copy, to store what a save would ([partial updates](writing-data.md#partial-updates-from-a-dict)) |
 | `before_update`, `after_update` | `update()` of an instance, in repositories and transactions, and the instance's `update()`, `add()`, `increment()`, `decrement()` | the update writes its actions only, so changes `before_update` makes to the instance are not stored; `after_update` sees the refreshed instance |
 | `before_delete`, `after_delete` | `delete()` of an instance (`customer.delete()` too), batch deletes, transactions | |
-| `after_load` | every item a repository decodes | migrate old shapes in memory |
+| `after_load` | every item a repository decodes | migrate old shapes in memory; one that raises on the item an `update()` left does not undo the update: `refresh()` the instance before saving it |
 
 Raising in a `before_*` hook aborts the write (in a transaction, the whole transaction). Writes by
 key (`customers.update(Customer.customer_id.eq("c1"), ...)`,

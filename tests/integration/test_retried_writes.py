@@ -7,10 +7,13 @@ their instances' next writes, and writes of one kind settled by a write of anoth
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
 import hashlib
 import itertools
 import os
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, ClassVar
@@ -983,8 +986,20 @@ class Late:
     def __init__(self) -> None:
         self.script: list[str] = []
         self.on_their_way: list[tuple[dynamoxy.Request, dynamoxy.CallNext]] = []
+        self.next_read: BaseException | None = None
+        self.reads_before = 0  # that are let through before next_read
+        self.before_read: Callable[[], Awaitable[object]] | None = None
 
     async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "GetItem" and self.before_read is not None:
+            before, self.before_read = self.before_read, None
+            await before()
+        if request.operation == "GetItem" and self.next_read is not None:
+            if self.reads_before:
+                self.reads_before -= 1
+                return await call_next(request)
+            failed, self.next_read = self.next_read, None
+            raise failed
         step = self.script.pop(0) if self.script and request.operation in self.WRITES else ""
         if step == "cut on its way":  # it was sent, and reaches DynamoDB later
             self.on_their_way.append((request, call_next))
@@ -992,10 +1007,25 @@ class Late:
         if step == "after the late one":
             late, call_late = self.on_their_way.pop()
             await call_late(late)
+        if step == "refused":
+            raise dynamoxy.ThrottlingError("slow down")
+        if step == "lost":
+            raise dynamoxy.WriteOutcomeUnknownError("no answer")
         response = await call_next(request)
         if step == "applied and cut":
             raise asyncio.CancelledError
+        if step == "applied, read cut":
+            self.next_read = asyncio.CancelledError()
+        if step == "applied, second read cut":
+            self.next_read, self.reads_before = asyncio.CancelledError(), 1
+        if step == "applied, read refused":
+            self.next_read = dynamoxy.ThrottlingError("slow down")
         return response
+
+    async def land(self) -> None:
+        """The request on its way reaches DynamoDB."""
+        request, call_next = self.on_their_way.pop()
+        await call_next(request)
 
 
 async def _write_note(repository: dynamoxy.Repository[Any], memo: Memo | Slip, kind: str, note: str) -> None:
@@ -1087,8 +1117,10 @@ async def test_a_write_cut_after_it_settled_a_late_one_is_settled_by_the_next(cl
 
 
 @pytest.mark.parametrize("first", ["update", "create"])
-async def test_nothing_stays_pending_once_a_write_settled_the_same_one(client: dynamoxy.Client, first: str) -> None:
-    """A write cut before it, which lands only after it, is not what the next call repeats."""
+async def test_a_write_that_settled_the_same_one_leaves_only_the_others_pending(
+    client: dynamoxy.Client, first: str
+) -> None:
+    """Another one, cut on its way, may still land on the item; the one that was settled is over."""
     await client.create_tables(Counter)
     late, repository = Late(), client.model(Counter)
     client.use(late)
@@ -1098,15 +1130,21 @@ async def test_nothing_stays_pending_once_a_write_settled_the_same_one(client: d
         make = lambda: repository.update(counter, Counter.hits.add(1), condition=Counter.log == [])  # noqa: E731
     else:
         make = lambda: repository.create(counter)  # noqa: E731
-    late.script = ["applied and cut", "cut on its way"]
+    # The second update finds the first one stored, and is made again on it; an update checks no pending create().
+    late.script = ["applied and cut", *[""] * (first == "update"), "cut on its way"]
     with pytest.raises(asyncio.CancelledError):
         await make()
     with pytest.raises(asyncio.CancelledError):
-        await repository.update(counter, Counter.hits.add(1))
+        await repository.update(counter, Counter.hits.add(5))
     await make()  # finds the first one applied
     state = repository.schema.state(counter)
     assert state is not None
-    assert not state.pending
+    assert [write.new_version for write in state.pending or ()] == [None]
+    await late.land()
+    await repository.update(counter, Counter.hits.add(5))
+    assert (await repository.get_or_raise(Counter.counter_id.eq("c1"), consistent=True)).hits == (
+        6 if first == "update" else 5
+    )
 
 
 class HookedMemo(Model, table="retried-hooked-memos"):
@@ -1151,7 +1189,7 @@ async def test_a_patch_settles_a_cut_write_that_lands_at_any_time(
 
 
 async def test_a_save_after_a_failed_patch_keeps_a_cut_write_that_lands_between_them(client: dynamoxy.Client) -> None:
-    """The patch read the item again: what the instance holds since is no change to make on the late write."""
+    """The patch put the instance back as it was: the late write is what it holds, and settles as that."""
     await client.create_tables(HookedMemo)
     late, repository = Late(), client.model(HookedMemo)
     client.use(late)
@@ -1162,7 +1200,7 @@ async def test_a_save_after_a_failed_patch_keeps_a_cut_write_that_lands_between_
         await repository.save(memo)
     with pytest.raises(dynamoxy.ConditionalCheckFailedError):
         await repository.patch(memo, {"seen": 5}, fields={"seen"}, condition=HookedMemo.seen == 1)
-    assert memo.note == "0"
+    assert memo.note == "late"
     late.script = ["after the late one"]
     memo.seen = 7
     await repository.save(memo)
@@ -1170,3 +1208,1194 @@ async def test_a_save_after_a_failed_patch_keeps_a_cut_write_that_lands_between_
     assert stored is not None
     assert (stored.note, stored.seen, stored.version) == ("late", 7, memo.version)
     assert memo.note == "late"
+
+
+# ---- instances never take back what they did not read (#434) --------------------------------------
+
+
+class Named(Model, table="retried-named"):
+    """No version and a unique field: updates of the name are transactions, which return no item."""
+
+    counter_id: Attr[str] = partition_key()
+    name: Attr[str] = field(unique=True)
+    title: Attr[str] = field(default="old")
+    hits: Attr[int] = field(default=0)
+
+
+async def _late(client: dynamoxy.Client, *models: type[Model]) -> Late:
+    await client.create_tables(*models)
+    late = Late()
+    client.use(late)
+    return late
+
+
+async def _hits(client: dynamoxy.Client, model: Any = Counter) -> int:
+    item = await client.model(model).get_or_raise(model.counter_id.eq("c1"), consistent=True)
+    return item.hits
+
+
+async def test_an_update_settled_by_its_token_does_not_take_back_another_writers_change(
+    client: dynamoxy.Client,
+) -> None:
+    """The retry read its instance before the other writer: that copy is not what the first attempt updated."""
+    late, memos = await _late(client, Memo), client.model(Memo)
+    key = Memo.memo_id.eq("m1")
+    await memos.create(Memo(memo_id="m1", note="old"))
+    stale = await memos.get_or_raise(key)
+    await memos.update(key, Memo.note.set("another writer's"))
+    first = await memos.get_or_raise(key, consistent=True)
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await memos.update(first, Memo.seen.add(1), token=t("req-1"))
+    late.script = ["lost"]
+    await memos.update(stale, Memo.seen.add(1), token=t("req-1"))
+    assert (stale.note, stale.seen) == ("another writer's", 1)
+    stale.seen = 5
+    await memos.save(stale)
+    stored = await memos.get_or_raise(key, consistent=True)
+    assert (stored.note, stored.seen) == ("another writer's", 5)
+
+
+@pytest.mark.parametrize("another", [False, True])
+async def test_an_instance_whose_update_cannot_be_read_back_does_not_take_it_back(
+    client: dynamoxy.Client, another: bool
+) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    unknown: list[dynamoxy.Event] = []
+    client.on("request.outcome_unknown", unknown.append)
+    late.script = ["applied, read refused"]
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match="was applied") as caught:
+        await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+    assert not caught.value.retryable
+    assert len(unknown) == 1
+    if another:  # its write id replaces the one that would settle the update
+        await counters.update(Counter.counter_id.eq("c1"), Counter.hits.add(10))
+    for instance in (counter, copy.deepcopy(counter)):
+        instance.log = ["changed"]
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="refresh"):
+            await counters.save(instance)
+        await counters.refresh(instance)
+        instance.log = [*instance.log, "changed"]
+        await counters.save(instance)
+        assert instance.hits == (11 if another else 1)
+        await counters.update(instance, Counter.log.set([]))
+    assert await _hits(client) == (11 if another else 1)
+
+
+@pytest.mark.parametrize("token", [True, False])
+async def test_an_update_that_could_not_be_read_back_is_not_applied_again(client: dynamoxy.Client, token: bool) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = ["applied, read refused"]
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+    await counters.update(counter, Counter.hits.add(1), token=t("req-1") if token else None)
+    assert (counter.hits, await _hits(client)) == (1, 1)
+    await counters.update(counter, Counter.hits.add(1))  # another one
+    assert (counter.hits, await _hits(client)) == (2, 2)
+
+
+@pytest.mark.parametrize("read", ["applied, read refused", "applied, read cut"])
+async def test_a_transactions_instance_that_could_not_be_read_back_does_not_take_it_back(
+    client: dynamoxy.Client, read: str
+) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = [read]
+    commit = client.transaction().update(counter, Counter.hits.add(1)).commit()
+    if "cut" in read:
+        with pytest.raises(asyncio.CancelledError):
+            await commit
+        # Made again, it is refused rather than applied twice: a transaction settles nothing.
+        with pytest.raises(dynamoxy.TransactionCanceledError):
+            await client.transaction().update(counter, Counter.hits.add(1)).commit()
+        with pytest.raises(dynamoxy.TransactionCanceledError):
+            await client.transaction().save(counter).commit()
+        added = 1
+    else:
+        await commit
+        await counters.update(Counter.counter_id.eq("c1"), Counter.hits.add(10))
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="refresh"):
+            await counters.save(counter)
+        await counters.refresh(counter)
+        added = 11
+    counter.log = ["changed"]
+    await counters.save(counter)
+    assert (counter.hits, counter.log, await _hits(client)) == (added, ["changed"], added)
+
+
+@pytest.mark.parametrize("retry", ["token", "transaction"])
+async def test_a_cut_update_made_again_as_a_transaction_is_applied_once(client: dynamoxy.Client, retry: str) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(counter, Counter.hits.add(1))
+    if retry == "token":
+        await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+        assert counter.hits == 1
+    else:
+        with pytest.raises(dynamoxy.TransactionCanceledError):
+            await client.transaction().update(counter, Counter.hits.add(1)).commit()
+    assert await _hits(client) == 1
+
+
+async def test_a_cut_token_made_again_is_the_same_request_after_another_writer(client: dynamoxy.Client) -> None:
+    """The pending write asks for no other condition than its token's, or DynamoDB would refuse the repeat."""
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+    await counters.update(Counter.counter_id.eq("c1"), Counter.hits.add(10))
+    await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+    assert (counter.hits, await _hits(client)) == (11, 11)
+
+
+@pytest.mark.parametrize("settling", ["refused", "applied and cut", "lost"])
+async def test_a_partial_instance_stays_partial_when_its_settling_write_fails(
+    client: dynamoxy.Client, settling: str
+) -> None:
+    late, tickets = await _late(client, Transfer, Counter), client.model(Counter)
+    await tickets.create(Counter(counter_id="c1", hits=100))
+    (partial,) = [c async for c in tickets.query(Counter.counter_id.eq("c1")).project(Counter.log, as_model=True)]
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await tickets.update(partial, Counter.log.set(["a"]))
+    if settling == "refused":
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+            await tickets.update(partial, Counter.log.set(["b"]), condition=Counter.hits < 5)
+    else:
+        late.script = ["", settling]
+        with pytest.raises((asyncio.CancelledError, dynamoxy.WriteOutcomeUnknownError)):
+            await tickets.update(partial, Counter.log.set(["b"]))
+    with pytest.raises(ValueError, match="only the fields a projection"):
+        await tickets.save(partial)
+    await tickets.update(partial, Counter.log.set(["b"]))
+    assert (partial.log, partial.hits, await _hits(client)) == (["b"], 100, 100)
+
+
+@pytest.mark.parametrize("read", ["applied, read cut", "applied, read refused"])
+@pytest.mark.parametrize("settling", [False, True])
+async def test_an_update_with_guards_cut_in_its_read_back_is_applied_once(
+    client: dynamoxy.Client, settling: bool, read: str
+) -> None:
+    late, repository = await _late(client, Named), client.model(Named)
+    named = await repository.create(Named(counter_id="c1", name="a"))
+    both = Named.hits.add(1), Named.name.set("b")
+    if settling:
+        late.script = ["applied and cut"]
+        with pytest.raises(asyncio.CancelledError):
+            await repository.update(named, Named.hits.add(10))
+    late.script = [*[""] * settling, read]
+    expected = 11 if settling else 1
+    if "cut" in read:
+        with pytest.raises(asyncio.CancelledError):
+            await repository.update(named, *both)
+        await repository.update(named, *both)
+    else:
+        await repository.update(named, *both)
+    assert (named.hits, named.name, await _hits(client, Named)) == (expected, "b", expected)
+    assert (await repository.verify_unique()).ok
+
+
+async def test_an_update_evaluated_without_its_read_back_does_not_undo_what_it_did_not_see(
+    client: dynamoxy.Client,
+) -> None:
+    late, repository = await _late(client, Named), client.model(Named)
+    named = await repository.create(Named(counter_id="c1", name="a"))
+    await repository.update(Named.counter_id.eq("c1"), Named.hits.add(10))
+    late.script = ["applied, read refused"]
+    await repository.update(named, Named.name.set("b"))
+    assert named.name == "b"
+    named.title = "new"
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="refresh"):
+        await repository.save(named)
+    await repository.refresh(named)
+    named.title = "new"
+    await repository.save(named)
+    assert (named.hits, named.title, await _hits(client, Named)) == (10, "new", 10)
+
+
+@pytest.mark.parametrize("model", [Memo, Slip])
+async def test_a_cut_write_that_lands_after_the_one_before_it_was_made_again_is_settled(
+    client: dynamoxy.Client, model: Any
+) -> None:
+    late, repository = await _late(client, model), client.model(model)
+    memo = await repository.create(model(memo_id="m1", note="0"))
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(memo, model.note.set("1"))
+    late.script = ["", "cut on its way"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(memo, model.note.set("2"))
+    await repository.update(memo, model.note.set("1"))
+    await late.land()
+    memo.seen = 7
+    await repository.save(memo)  # the late one's note, and what changed since
+    stored = await repository.get_or_raise(model.memo_id.eq("m1"), consistent=True)
+    assert (stored.note, stored.seen, stored.version) == ("2", 7, memo.version)
+
+
+@pytest.mark.parametrize("model", [Memo, Slip, Counter])
+@pytest.mark.parametrize("kind", ["save", "put"])
+async def test_a_conditional_write_made_again_after_it_was_applied_returns(
+    client: dynamoxy.Client, model: Any, kind: str
+) -> None:
+    late, repository = await _late(client, model), client.model(model)
+    events = settled_events(client)
+    counts = model is Counter
+    item = await repository.create(Counter(counter_id="c1") if counts else model(memo_id="m1", note="old"))
+    if counts:
+        item.hits, condition = 1, Counter.hits == 0
+    else:
+        item.note, condition = "paid", model.note == "old"
+    write = repository.save if kind == "save" else repository.put
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await write(item, condition=condition)
+    assert await write(item, condition=condition) is item
+    assert len(events) == 1
+    # Another one is made on the item, and its condition holds or fails for that.
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await write(item, condition=condition)
+    if counts:
+        item.hits += 1
+    else:
+        item.note = "sent"
+    await write(item)
+
+
+@pytest.mark.parametrize("step", ["lost", "cut on its way"])
+async def test_a_patch_that_fails_keeps_what_its_instance_did_not_save(client: dynamoxy.Client, step: str) -> None:
+    late, memos = await _late(client, HookedMemo), client.model(HookedMemo)
+    memo = await memos.create(HookedMemo(memo_id="m1", note="0"))
+    memo.note = "mine"
+    late.script = ["lost"]
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await memos.save(memo)
+    late.script = ["", step]
+    with pytest.raises((asyncio.CancelledError, dynamoxy.WriteOutcomeUnknownError)):
+        await memos.patch(memo, {"seen": 5}, fields={"seen"})
+    assert (memo.note, memo.seen) == ("mine", 0)
+    await memos.save(memo)
+    stored = await memos.get_or_raise(HookedMemo.memo_id.eq("m1"), consistent=True)
+    assert (stored.note, stored.version) == ("mine", memo.version)
+
+
+async def test_an_update_by_key_settled_past_its_deadline_returns_its_item() -> None:
+    async with testing.memory_client(tables=(Counter,)) as client:
+        counters, events = client.model(Counter), settled_events(client)
+        await counters.create(Counter(counter_id="c1"))
+        testing.inject_fault(client, operation="TransactWriteItems", lose_response=True)
+        testing.inject_fault(client, operation="TransactWriteItems", latency=60)
+        with dynamoxy.deadline(0.5):
+            counter = await counters.update(Counter.counter_id.eq("c1"), Counter.hits.add(1), token="req-1")
+        assert (counter.hits, len(events)) == (1, 1)
+
+
+@pytest.mark.parametrize("model", [Memo, Slip, Counter, Named])
+async def test_an_update_cut_in_its_hook_is_applied_once(client: dynamoxy.Client, model: Any) -> None:
+    await client.create_tables(model)
+    repository = client.model(model)
+    counts = model in (Counter, Named)
+    values = {"counter_id": "c1"} if counts else {"memo_id": "m1", "note": "0"}
+    item = await repository.create(model(**values, **({"name": "a"} if model is Named else {})))
+    cancels = [True]
+
+    @client.hook("after_update", model)
+    def cancel(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        if cancels and cancels.pop():
+            raise asyncio.CancelledError
+
+    action = model.hits.add(1) if counts else model.seen.add(1)
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, action)
+    await repository.update(item, action)
+    assert (item.hits if counts else item.seen) == 1
+    await repository.refresh(item)
+    assert (item.hits if counts else item.seen) == 1
+
+
+async def test_a_hook_that_fails_after_a_settling_write_leaves_the_instance_as_stored(client: dynamoxy.Client) -> None:
+    late, memos = await _late(client, Memo), client.model(Memo)
+    memo = await memos.create(Memo(memo_id="m1", note="0"))
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await memos.update(memo, Memo.note.set("1"))
+    fails = [True]
+
+    @client.hook("after_update", Memo)
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        if fails and fails.pop():
+            raise dynamoxy.ValidationError("the hook's")
+
+    with pytest.raises(dynamoxy.ValidationError, match="the hook's"):
+        await memos.update(memo, Memo.note.set("2"))
+    assert memo.note == "2"
+    memo.seen = 1
+    await memos.save(memo)
+    stored = await memos.get_or_raise(Memo.memo_id.eq("m1"), consistent=True)
+    assert (stored.note, stored.seen) == ("2", 1)
+
+
+async def test_a_fifth_cut_update_in_a_row_without_a_version_is_applied_again() -> None:
+    """The guides say so: an instance keeps its last four pending writes, and nothing else tells."""
+    async with testing.memory_client(tables=(Counter,)) as client:
+        late = Late()
+        client.use(late)
+        counters = client.model(Counter)
+        counter = await counters.create(Counter(counter_id="c1"))
+        for lost in (3, 4):
+            before = await _hits(client)
+            late.script = ["applied and cut", *["lost"] * lost]
+            for _ in range(lost + 1):
+                with pytest.raises((asyncio.CancelledError, dynamoxy.WriteOutcomeUnknownError)):
+                    await counters.update(counter, Counter.hits.add(1))
+            await counters.update(counter, Counter.hits.add(1))
+            assert await _hits(client) - before == (1 if lost == 3 else 2)
+
+
+@pytest.mark.parametrize("model", [Memo, Slip, Counter, Named])
+@pytest.mark.parametrize("settling", [False, True])
+async def test_an_update_whose_hook_failed_was_made_and_the_same_one_is_another(
+    client: dynamoxy.Client, model: Any, settling: bool
+) -> None:
+    """The caller was told the hook's error, not that the outcome is unknown."""
+    late, repository = await _late(client, model), client.model(model)
+    counts = model in (Counter, Named)
+    values = {"counter_id": "c1"} if counts else {"memo_id": "m1", "note": "0"}
+    item = await repository.create(model(**values, **({"name": "a"} if model is Named else {})))
+    action = model.hits.add(1) if counts else model.seen.add(1)
+    if settling:  # the failing hook is that of the cut update, which the same one finds applied
+        late.script = ["applied and cut"]
+        with pytest.raises(asyncio.CancelledError):
+            await repository.update(item, action)
+    fails = [True]
+
+    @client.hook("after_update", model)
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        if fails and fails.pop():
+            raise RuntimeError("the hook's")
+
+    with pytest.raises(RuntimeError, match="the hook's"):
+        await repository.update(item, action)
+    await repository.update(item, action)
+    assert (item.hits if counts else item.seen) == 2
+    await repository.refresh(item)
+    assert (item.hits if counts else item.seen) == 2
+
+
+@pytest.mark.parametrize("model", [Memo, Counter, Named])
+async def test_a_transaction_whose_hook_failed_was_made_and_the_same_one_is_another(
+    client: dynamoxy.Client, model: Any
+) -> None:
+    repository = client.model(model)
+    await client.create_tables(model)
+    values = {"memo_id": "m1", "note": "0"} if model is Memo else {"counter_id": "c1"}
+    item = await repository.create(model(**values, **({"name": "a"} if model is Named else {})))
+    action = model.seen.add(1) if model is Memo else model.hits.add(1)
+    fails = [True]
+
+    @client.hook("after_update", model)
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        if fails and fails.pop():
+            raise RuntimeError("the hook's")
+
+    with pytest.raises(RuntimeError, match="the hook's"):
+        await client.transaction().update(item, action).commit()
+    await client.transaction().update(item, action).commit()
+    await repository.refresh(item)
+    assert (item.seen if model is Memo else item.hits) == 2
+
+
+async def test_a_late_write_after_an_instance_caught_up_is_not_taken_back(client: dynamoxy.Client) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(counter, Counter.hits.add(1))
+    late.script = ["", "cut on its way"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(counter, Counter.hits.add(5))
+    counter.log = ["mine"]
+    late.script = ["refused"]
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await counters.save(counter)
+    await late.land()
+    await counters.save(counter)
+    assert (counter.hits, counter.log, await _hits(client)) == (6, ["mine"], 6)
+
+
+@pytest.mark.parametrize("by_key", [False, True])
+async def test_an_instance_that_was_behind_its_deleted_item_is_created_again(
+    client: dynamoxy.Client, by_key: bool
+) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = ["applied, read refused"]
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+    await counters.delete(Counter.counter_id.eq("c1") if by_key else counter)
+    await counters.create(counter)
+    await counters.batch_put([counter])  # it is up to date again
+    assert await _hits(client) == counter.hits
+
+
+@pytest.mark.parametrize("model", [Counter, Named])
+@pytest.mark.parametrize("cut_in", ["hook", "another item's read"])
+async def test_a_save_after_two_cut_updates_keeps_both(client: dynamoxy.Client, model: Any, cut_in: str) -> None:
+    """The instance held what the first left as the second was cut."""
+    late, repository = await _late(client, model), client.model(model)
+    names = {"name": "a"} if model is Named else {}
+    item = await repository.create(model(counter_id="c1", **names))
+    if cut_in == "hook":
+        cuts = [True]
+
+        @client.hook("after_update", model)
+        def cut(_instance: Any, _context: dynamoxy.HookContext) -> None:
+            if cuts and cuts.pop():
+                raise asyncio.CancelledError
+
+        with pytest.raises(asyncio.CancelledError):
+            await repository.update(item, model.hits.add(1))
+    else:
+        other = await repository.create(model(counter_id="c2", **({"name": "b"} if names else {})))
+        late.script = ["applied, second read cut"]
+        with pytest.raises(asyncio.CancelledError):
+            await client.transaction().update(item, model.hits.add(1)).update(other, model.hits.add(1)).commit()
+    late.script = ["", "applied and cut"]  # it finds the first
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, model.hits.add(10))
+    await repository.save(item)
+    stored = await repository.get_or_raise(model.counter_id.eq("c1"), consistent=True)
+    assert (item.hits, stored.hits) == (11, 11)
+
+
+@pytest.mark.parametrize(
+    ("model", "first"), [*itertools.product([Counter, Named], ["update", "transaction"]), (Memo, "update")]
+)
+async def test_a_cut_update_is_settled_after_saves_that_failed(client: dynamoxy.Client, model: Any, first: str) -> None:
+    late, repository = await _late(client, model), client.model(model)
+    values = {"memo_id": "m1", "note": "0"} if model is Memo else {"counter_id": "c1"}
+    item = await repository.create(model(**values, **({"name": "a"} if model is Named else {})))
+    action = model.seen.add(1) if model is Memo else model.hits.add(1)
+    late.script = ["applied and cut" if first == "update" else "applied, read cut"]
+    transaction = client.transaction().update(item, action)
+    with pytest.raises(asyncio.CancelledError):
+        await (repository.update(item, action) if first == "update" else transaction.commit())
+    for script in (["", "refused"], ["refused"]):  # as the save is made on top of the first, and before it is found
+        late.script = script
+        with pytest.raises(dynamoxy.ThrottlingError):
+            await repository.save(item)
+        assert not late.script
+    await repository.update(item, action)
+    assert (item.seen if model is Memo else item.hits) == 1
+    await repository.refresh(item)
+    assert (item.seen if model is Memo else item.hits) == 1
+
+
+async def test_a_batch_put_replaces_the_item_after_a_save_that_failed_to_settle(client: dynamoxy.Client) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(counter, Counter.hits.add(1))
+    late.script = ["", "refused"]
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await counters.save(counter)
+    await counters.batch_put([counter])
+    assert await _hits(client) == counter.hits == 0
+
+
+async def test_a_create_is_settled_after_it_failed_to_settle(client: dynamoxy.Client) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = Counter(counter_id="c1")
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.create(counter)
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(counter, Counter.hits.add(1))
+    late.script = ["", "refused"]
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await counters.create(counter)
+    await counters.create(counter)
+    assert await _hits(client) == counter.hits == 1
+
+
+async def test_a_token_repeats_the_same_request_whatever_was_cut_before_or_since(client: dynamoxy.Client) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    key = Counter.counter_id.eq("c1")
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = ["lost"]
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await counters.update(counter, Counter.hits.add(100))  # never arrives
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+    await counters.update(key, Counter.hits.add(10))  # another writer
+    fresh = await counters.get_or_raise(key, consistent=True)
+    await counters.update(fresh, Counter.hits.add(1), token=t("req-1"))
+    assert fresh.hits == 11
+
+    # An update cut after the one with the token, which is asked for again.
+    await counters.update(fresh, Counter.hits.add(100), token=t("req-2"))
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(fresh, Counter.hits.add(1000))
+    await counters.update(fresh, Counter.hits.add(100), token=t("req-2"))
+    assert (fresh.hits, await _hits(client)) == (1111, 1111)
+
+
+async def test_an_update_with_a_token_whose_item_is_deleted_before_it_is_read_back_says_so(
+    client: dynamoxy.Client,
+) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.before_read = lambda: counters.delete(Counter.counter_id.eq("c1"))
+    with pytest.raises(dynamoxy.ItemNotFoundError):
+        await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+
+
+async def test_a_transaction_with_a_token_refuses_an_instance_whose_cut_update_is_stored(
+    client: dynamoxy.Client,
+) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(counter, Counter.hits.add(1))
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="refresh"):
+        await client.transaction(token=t("req-1")).update(counter, Counter.hits.add(1)).commit()
+    assert await _hits(client) == 1
+    await counters.refresh(counter)
+    await client.transaction(token=t("req-1")).update(counter, Counter.hits.add(1)).commit()
+    assert (counter.hits, await _hits(client)) == (2, 2)
+
+
+async def test_a_patch_that_settles_a_cut_save_is_made_when_hooks_fail(client: dynamoxy.Client) -> None:
+    """The save's ``after_save`` hook does not run for the patch, so that its error cannot stop the patch."""
+    late, memos = await _late(client, HookedMemo), client.model(HookedMemo)
+    memo = await memos.create(HookedMemo(memo_id="m1", note="0"))
+    memo.note = "saved"
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await memos.save(memo)
+
+    @client.hook("after_save", HookedMemo)
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        raise RuntimeError("the hook's")
+
+    await memos.patch(memo, {"seen": 1}, fields={"seen"})
+    stored = await memos.get_or_raise(HookedMemo.memo_id.eq("m1"), consistent=True)
+    assert (stored.note, stored.seen) == (memo.note, memo.seen) == ("saved", 1)
+
+
+class NamedSlip(Model, table="retried-named-slips"):
+    """A version and a unique field."""
+
+    slip_id: Attr[str] = partition_key()
+    name: Attr[str] = field(unique=True)
+    title: Attr[str] = field(default="old")
+    version: Attr[str] = dynamoxy.version()
+
+
+async def test_an_evaluated_answer_with_a_version_is_not_saved_over_another_writers_change(
+    client: dynamoxy.Client,
+) -> None:
+    """An update by key returns no older version, whose check would refuse the save."""
+    late, slips = await _late(client, NamedSlip), client.model(NamedSlip)
+    key = NamedSlip.slip_id.eq("s1")
+    await slips.create(NamedSlip(slip_id="s1", name="a"))
+    late.script = ["applied, read refused"]
+    slip = await slips.update(key, NamedSlip.name.set("b"))
+    assert late.next_read is None  # it was not read back
+    slip.title = "mine"
+    with pytest.raises(dynamoxy.VersionConflictError, match="refresh"):
+        await slips.save(slip)
+    await slips.refresh(slip)
+    assert (slip.name, slip.title) == ("b", "old")
+
+
+async def _behind(client: dynamoxy.Client, model: Any, by: str) -> tuple[dynamoxy.Repository[Any], Any]:
+    """An instance whose last update was applied, and whose item could not be read back."""
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(model(counter_id="c1") if model is Counter else model(slip_id="s1", name="a"))
+    if by == "an instance never loaded":
+        item = model(counter_id="c1") if model is Counter else model(slip_id="s1", name="a")
+    action = Counter.hits.add(1) if model is Counter else NamedSlip.title.set("updated")
+    late.script = ["applied, read refused"]
+    if by == "transaction":
+        if model is NamedSlip:  # one that checks a version needs no read
+            item = model(slip_id="s1", name="a")
+        await client.transaction().update(item, action).commit()
+    else:
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match="was applied"):
+            await repository.update(item, action, token=t("behind"))
+    return repository, item
+
+
+@pytest.mark.parametrize(
+    ("model", "by"),
+    [
+        (Counter, "token"),
+        (Counter, "transaction"),
+        (Counter, "an instance never loaded"),
+        (NamedSlip, "transaction"),
+        (NamedSlip, "an instance never loaded"),
+    ],
+)
+async def test_an_instance_behind_its_item_is_not_written_whole(client: dynamoxy.Client, model: Any, by: str) -> None:
+    repository, item = await _behind(client, model, by)
+    hooks: list[Any] = []
+    client.hook("before_save", model)(lambda instance, _context: hooks.append(instance))
+    writes: list[Callable[[Any], Awaitable[Any]]] = [
+        repository.save,
+        repository.put,
+        lambda one: repository.save(one, condition=repository.schema._path("nothing").not_exists()),
+        lambda one: client.transaction().save(one).commit(),
+        lambda one: client.transaction().put(one).commit(),
+    ]
+    if model is Counter:  # not of a model with unique fields
+        writes.append(lambda one: repository.batch_put([one]))
+    for write in writes:
+        for one in (item, copy.deepcopy(item)):
+            with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="refresh") as caught:
+                await write(one)
+            assert isinstance(caught.value, dynamoxy.VersionConflictError) == (model is NamedSlip)
+            assert not caught.value.retryable
+            assert caught.value.key == ({"counter_id": "c1"} if model is Counter else {"slip_id": "s1"})
+    assert not hooks
+    await repository.refresh(item)  # and it is as any other
+    for write in writes:
+        await write(item)
+    assert item.hits == 1 if model is Counter else item.title == "updated"
+
+
+@pytest.mark.parametrize("by", ["token", "transaction"])
+async def test_an_instance_behind_its_item_is_written_again_once_a_write_of_it_answered(
+    client: dynamoxy.Client, by: str
+) -> None:
+    counters, counter = await _behind(client, Counter, by)
+    await counters.update(counter, Counter.hits.add(10))
+    counter.log = ["changed"]
+    await counters.save(counter)
+    assert (counter.hits, await _hits(client)) == (11, 11)
+
+
+async def test_an_instance_behind_its_item_is_saved_after_it_was_deleted(client: dynamoxy.Client) -> None:
+    counters, counter = await _behind(client, Counter, "token")
+    await counters.delete(counter)
+    await counters.save(counter)
+    assert await _hits(client) == counter.hits == 0
+
+
+class Labelled(Model, table="retried-labelled"):
+    """A version, a unique field, and an attribute rendered from two others."""
+
+    slip_id: Attr[str] = partition_key()
+    name: Attr[str] = field(unique=True)
+    title: Attr[str] = field(default="old")
+    note: Attr[str] = field(default="none")
+    label: Attr[str] = field(template="{title}/{note}")
+    version: Attr[str] = dynamoxy.version()
+
+
+@pytest.mark.parametrize("read", ["", "applied, read refused"])
+@pytest.mark.parametrize("by", ["update", "transaction"])
+@pytest.mark.parametrize("model", [NamedSlip, Labelled])
+async def test_an_update_of_an_instance_behind_its_item_is_not_evaluated_on_its_values(
+    client: dynamoxy.Client, model: Any, by: str, read: str
+) -> None:
+    """Its version is the item's, but its values miss what another writer changed before that."""
+    late, slips, key = await _late(client, model), client.model(model), model.slip_id.eq("s1")
+    await slips.create(model(slip_id="s1", name="a"))
+    others = [lambda: slips.update(key, model.title.set("theirs"))]
+
+    async def between(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "TransactWriteItems" and others:
+            await others.pop()()  # after the read that the update plans with
+        return await call_next(request)
+
+    client.use(between)
+    late.script = ["applied, read refused"]
+    slip = await slips.update(key, model.name.set("b"))
+    assert (slip.name, slip.title) == ("b", "old")
+    action = model.name.set("c") if model is NamedSlip else model.note.set("n")
+    late.script = [read]
+    if by == "update":
+        await slips.update(slip, action)
+    else:
+        await client.transaction().update(slip, action).commit()
+    if read and late.next_read is None:  # read, and refused
+        with pytest.raises(dynamoxy.VersionConflictError, match="refresh"):
+            await slips.save(slip)
+        await slips.refresh(slip)
+    late.next_read = None
+    assert slip.title == "theirs"
+    await slips.save(slip)
+    stored = await slips.get_or_raise(key, consistent=True)
+    assert (stored.title, stored.name) == ("theirs", "c" if model is NamedSlip else "b")
+    assert model is NamedSlip or stored.label == "theirs/n"
+
+
+@pytest.mark.parametrize("again", ["the update", "a save"])
+@pytest.mark.parametrize("by", ["token", "transaction"])
+@pytest.mark.parametrize("model", [Counter, Named, Memo])
+async def test_a_token_made_again_keeps_the_writes_cut_after_it_pending(
+    client: dynamoxy.Client, model: Any, by: str, again: str
+) -> None:
+    late, repository = await _late(client, model), client.model(model)
+    counts = model is not Memo
+    values = {"counter_id": "c1"} if counts else {"memo_id": "m1", "note": "0"}
+    item = await repository.create(model(**values, **({"name": "a"} if model is Named else {})))
+    number = model.hits if counts else model.seen
+    token = t("first")
+
+    async def first() -> None:
+        if by == "token":
+            await repository.update(item, number.add(1), token=token)
+        else:
+            await client.transaction(token=token).update(item, number.add(1)).commit()
+
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await first()
+    late.script = ["", "applied and cut"]  # the second settles the first, and is cut
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, number.add(10))
+    late.script = []
+    await first()  # the same request: DynamoDB answers that it was applied
+    if again == "the update":
+        await repository.update(item, number.add(10))
+    elif model is Counter:
+        item.log = ["mine"]
+        await repository.save(item)
+    else:
+        setattr(item, "title" if model is Named else "note", "mine")
+        await repository.save(item)
+    assert (item.hits if counts else item.seen) == 11
+    await repository.refresh(item)
+    assert (item.hits if counts else item.seen) == 11
+
+
+@pytest.mark.parametrize(
+    ("model", "write"),
+    [(Counter, "save"), (Counter, "put"), (Counter, "update"), (Memo, "save"), (Memo, "delete"), (Memo, "token")],
+)
+async def test_a_write_whose_cut_update_does_not_load_can_be_made_again(
+    client: dynamoxy.Client, model: Any, write: str
+) -> None:
+    """The item it finds stored fails its ``after_load`` hook once: the update stays pending."""
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(Counter(counter_id="c1") if model is Counter else Memo(memo_id="m1", note="0"))
+    key, name = (Counter.counter_id.eq("c1"), "hits") if model is Counter else (Memo.memo_id.eq("m1"), "seen")
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, getattr(model, name).add(1))
+
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        raise RuntimeError("no key")
+
+    remove = client.hooks.add("after_load", fail, model)
+    if model is Counter:
+        item.log = ["mine"]
+    else:
+        item.note = "mine"
+    calls: dict[str, Callable[[], Awaitable[Any]]] = {
+        "save": lambda: repository.save(item),
+        "put": lambda: repository.put(item),
+        "delete": lambda: repository.delete(item),
+        "token": lambda: repository.delete(item, token=t("delete")),
+        "update": lambda: repository.update(item, getattr(model, name).add(1)),
+    }
+    with pytest.raises(RuntimeError, match="no key"):
+        await calls[write]()
+    remove()
+    assert getattr(await repository.get_or_raise(key, consistent=True), name) == 1
+    await calls[write]()
+    stored = await repository.get(key, consistent=True)
+    if write in ("delete", "token"):
+        assert stored is None
+    else:
+        assert stored is not None
+        assert getattr(stored, name) == getattr(item, name) == 1
+
+
+@pytest.mark.parametrize("settling", [False, True])
+@pytest.mark.parametrize("by", ["update", "token", "transaction"])
+@pytest.mark.parametrize("why", ["hook", "item"])
+@pytest.mark.parametrize("model", [Counter, Named])
+async def test_an_update_whose_item_does_not_load_was_made_and_its_instance_is_behind(
+    client: dynamoxy.Client, model: Any, why: str, by: str, settling: bool
+) -> None:
+    """The error says that it was made: the same update is another, and a save() does not take it back."""
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(model(counter_id="c1", **({"name": "a"} if model is Named else {})))
+    table, key = repository.table, {"counter_id": "c1"}
+    if settling:
+        if by == "transaction":
+            pytest.skip("a transaction settles nothing")
+        late.script = ["applied and cut"]
+        with pytest.raises(asyncio.CancelledError):
+            await repository.update(item, model.hits.add(100))
+    before = 100 if settling else 0
+    broken = "log" if model is Counter else "title"
+    loads = [0]
+
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        loads[0] += 1
+        if loads[0] > settling:  # not of the item that the cut update left
+            raise RuntimeError("no key")
+
+    removes: list[Callable[[], None]] = []
+    if why == "hook":
+        removes.append(client.hooks.add("after_load", fail, model))
+    elif settling:
+        pytest.skip("the item that the cut update left would not load")
+    else:
+        await table.update(key, dynamoxy.F(broken).set(5))
+
+    async def add(number: int) -> None:
+        if by == "transaction":
+            await client.transaction().update(item, model.hits.add(number)).commit()
+        else:
+            await repository.update(item, model.hits.add(number), token=t(f"add{number}") if by == "token" else None)
+
+    with pytest.raises(RuntimeError if why == "hook" else dynamoxy.ItemDecodeError):
+        await add(1)
+    for remove in removes:
+        remove()
+    if why == "item":
+        await table.update(key, dynamoxy.F(broken).remove())
+    for write in (repository.save, repository.put):
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="refresh"):
+            await write(item)
+    if by == "token":
+        await repository.update(item, model.hits.add(1), token=t("again"))
+    else:
+        await add(1)
+    assert (item.hits, await _hits(client, model)) == (before + 2, before + 2)
+    await repository.save(item)
+    assert await _hits(client, model) == before + 2
+
+
+async def test_a_patch_without_values_that_does_not_load_keeps_what_is_pending(client: dynamoxy.Client) -> None:
+    """It writes nothing: a cut update that lands later is still the instance's own."""
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = ["cut on its way"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(counter, Counter.hits.add(1))
+
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        raise RuntimeError("no key")
+
+    remove = client.hooks.add("after_load", fail, Counter)
+    with pytest.raises(RuntimeError, match="no key"):
+        await counters.patch(counter, {}, fields=dynamoxy.ALL_FIELDS)
+    remove()
+    await late.land()
+    await counters.update(counter, Counter.hits.add(1))
+    assert (counter.hits, await _hits(client)) == (1, 1)
+
+
+@pytest.mark.parametrize("hook", [False, True])
+@pytest.mark.parametrize("by", ["token", "transaction"])
+@pytest.mark.parametrize("model", [Counter, Named])
+async def test_a_token_repeated_after_a_refresh_keeps_a_later_cut_update_pending(
+    client: dynamoxy.Client, model: Any, by: str, hook: bool
+) -> None:
+    """The first call is not pending any more; its repeat writes nothing on top of the later one."""
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(model(counter_id="c1", **({"name": "a"} if model is Named else {})))
+    token = t("first")
+
+    async def first() -> None:
+        if by == "token":
+            await repository.update(item, model.hits.add(1), token=token)
+        else:
+            await client.transaction(token=token).update(item, model.hits.add(1)).commit()
+
+    await first()
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, model.hits.add(10))
+    if by == "transaction":  # which does not settle the later one, but finds it by a read
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="earlier update"):
+            await first()
+    else:
+        fails = [hook]
+
+        @client.hook("after_update", model)
+        def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+            if fails.pop() if fails else False:
+                raise RuntimeError("the hook's")
+
+        with pytest.raises(RuntimeError) if hook else contextlib.nullcontext():
+            await first()
+    await repository.update(item, model.hits.add(10))
+    assert (item.hits, await _hits(client, model)) == (11, 11)
+
+
+@pytest.mark.parametrize("write", ["save", "update", "token", "delete"])
+async def test_a_write_that_fails_after_a_late_one_landed_keeps_every_cut_write_pending(
+    client: dynamoxy.Client, write: str
+) -> None:
+    """It settles the first one, then the one that landed meanwhile, and is refused: a put() takes back neither."""
+    late, memos = await _late(client, Memo), client.model(Memo)
+    memo = await memos.create(Memo(memo_id="m1", note="0"))
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await memos.update(memo, Memo.seen.add(1))
+    late.script = ["", "cut on its way"]
+    memo.note = "1"
+    with pytest.raises(asyncio.CancelledError):
+        await memos.save(memo)  # settles the update, and its own put is on its way
+    calls: dict[str, Callable[[], Awaitable[Any]]] = {
+        "save": lambda: memos.save(memo),
+        "update": lambda: memos.update(memo, Memo.seen.add(10)),
+        "token": lambda: memos.update(memo, Memo.seen.add(10), token=t("update")),
+        "delete": lambda: memos.delete(memo),
+    }
+    memo.note = "2"
+    # A write with a token finds the first one by a read, and sends nothing before it settled that.
+    late.script = [*([] if write == "token" else [""]), "after the late one", "refused"]
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await calls[write]()
+    late.script = []
+    await memos.put(memo)
+    stored = await memos.get_or_raise(Memo.memo_id.eq("m1"), consistent=True)
+    assert (stored.seen, stored.note) == (1, "2")
+    assert memo.seen == 1
+
+
+class Paired(Model, table="retried-paired"):
+    """Two unique fields: an update of one says nothing of the other."""
+
+    pair_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    handle: Attr[str] = field(unique=True)
+
+
+@pytest.mark.parametrize("by", ["update", "token", "transaction"])
+@pytest.mark.parametrize("behind", [False, True])
+@pytest.mark.parametrize("when", ["before the read", "before the write"])
+async def test_an_upsert_does_not_create_a_deleted_item_without_its_other_unique_values(
+    client: dynamoxy.Client, when: str, behind: bool, by: str
+) -> None:
+    late, pairs, key = await _late(client, Paired), client.model(Paired), Paired.pair_id.eq("p1")
+    pair = await pairs.create(Paired(pair_id="p1", email="a", handle="h"))
+    if behind:
+        late.script = ["applied, read refused"]
+        pair = await pairs.update(key, Paired.email.set("b"))
+    deletes = [True]
+
+    async def between(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "TransactWriteItems" and deletes:
+            deletes.pop()
+            await pairs.delete(key)
+        return await call_next(request)
+
+    if when == "before the read":
+        await pairs.delete(key)
+    else:
+        client.use(between)
+    action = Paired.email.set("c")
+    upserts: dict[str, Callable[[], Awaitable[Any]]] = {
+        "update": lambda: pairs.update(pair, action, upsert=True),
+        "token": lambda: pairs.update(pair, action, upsert=True, token=t("upsert")),
+        "transaction": lambda: client.transaction().update(pair, action, upsert=True).commit(),
+    }
+    with pytest.raises((dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError)):
+        await upserts[by]()
+    assert await pairs.table.scan(consistent=True).all() == []  # nor a guard
+    await pairs.create(pair)
+
+
+class Rendered(Model, table="retried-rendered"):
+    """No unique field, and an attribute rendered from two others."""
+
+    pair_id: Attr[str] = partition_key()
+    first: Attr[str] = field(default="a")
+    second: Attr[str] = field(default="b")
+    both: Attr[str] = field(template="{first}/{second}")
+
+
+@pytest.mark.parametrize("model", [Paired, Rendered])
+async def test_an_upsert_through_an_instance_behind_its_deleted_item_creates_a_whole_one(
+    client: dynamoxy.Client, model: Any
+) -> None:
+    """The actions set every unique value, or there is none."""
+    late, repository, key = await _late(client, model), client.model(model), model.pair_id.eq("p1")
+    values = {"email": "a", "handle": "h"} if model is Paired else {}
+    item = await repository.create(model(pair_id="p1", **values))
+    if model is Paired:
+        late.script = ["applied, read refused"]
+        item = await repository.update(key, Paired.email.set("b"))
+        actions = [Paired.email.set("c"), Paired.handle.set("i")]
+    else:
+        client.hooks.add("after_load", _raise_once(), Rendered)
+        with pytest.raises(RuntimeError):
+            await repository.update(item, Rendered.first.set("x"))
+        actions = [Rendered.first.set("c")]
+    await repository.delete(key)
+    await repository.update(item, *actions, upsert=True)
+    stored = await repository.get_or_raise(key, consistent=True)
+    assert stored == item
+    assert (stored.email, stored.handle) == ("c", "i") if model is Paired else stored.both == "c/b"
+
+
+def _raise_once() -> Callable[[Any, dynamoxy.HookContext], None]:
+    fails = [True]
+
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        if fails and fails.pop():
+            raise RuntimeError("no key")
+
+    return fail
+
+
+async def test_a_cut_delete_that_was_not_applied_does_not_claim_another_writers(client: dynamoxy.Client) -> None:
+    """An update with a token in between keeps cut updates and puts pending, not deletes."""
+    late, memos = await _late(client, Memo), client.model(Memo)
+    memo = await memos.create(Memo(memo_id="m1", note="0"))
+    late.script = ["lost"]
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await memos.delete(memo)
+    await memos.update(memo, Memo.seen.add(1), token=t("update"))
+    await memos.delete(Memo.memo_id.eq("m1"))
+    deleted: list[Any] = []
+    client.hook("after_delete", Memo)(lambda one, _context: deleted.append(one))
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await memos.delete(memo)
+    assert not deleted
+
+
+@pytest.mark.parametrize("write", ["save", "put", "update", "token", "patch", "refused delete"])
+@pytest.mark.parametrize("model", [Memo, Slip, Counter])
+async def test_a_write_after_a_token_that_was_cut_twice_settles_it_once(
+    client: dynamoxy.Client, model: Any, write: str
+) -> None:
+    """The instance keeps both attempts, which store one write id."""
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(Counter(counter_id="c1") if model is Counter else model(memo_id="m1", note="0"))
+    number = model.hits if model is Counter else model.seen
+    token = t("cut")
+    for _ in range(2):
+        late.script = ["applied and cut"]
+        with pytest.raises(asyncio.CancelledError):
+            await repository.update(item, number.add(1), token=token)
+    calls: dict[str, Callable[[], Awaitable[Any]]] = {
+        "save": lambda: repository.save(item),
+        "put": lambda: repository.put(item),
+        "update": lambda: repository.update(item, number.add(10)),
+        "token": lambda: repository.update(item, number.add(10), token=t("another")),
+        "patch": lambda: repository.patch(
+            item, {"hits" if model is Counter else "seen": 11}, fields=dynamoxy.ALL_FIELDS
+        ),
+        "refused delete": lambda: repository.delete(item, condition=number > 100),
+    }
+    sent: list[str] = []
+
+    async def count(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        sent.append(request.operation)
+        return await call_next(request)
+
+    client.use(count)
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError) if "refused" in write else contextlib.nullcontext():
+        await calls[write]()
+    assert len(sent) < 8
+    await repository.refresh(item)
+    assert (item.hits if model is Counter else item.seen) == (11 if write in ("update", "token", "patch") else 1)
+
+
+@pytest.mark.parametrize("second", ["applied and cut", "applied, read cut", "cut on its way"])
+@pytest.mark.parametrize("by", ["token", "transaction"])
+@pytest.mark.parametrize("model", [Memo, Slip, Counter])
+async def test_a_change_made_between_two_cut_attempts_of_a_token_is_saved(
+    client: dynamoxy.Client, model: Any, by: str, second: str
+) -> None:
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(Counter(counter_id="c1") if model is Counter else model(memo_id="m1", note="0"))
+    number = model.hits if model is Counter else model.seen
+    token = t("cut")
+
+    async def add() -> None:
+        if by == "token":
+            await repository.update(item, number.add(1), token=token)
+        else:
+            await client.transaction(token=token).update(item, number.add(1)).commit()
+
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await add()
+    if model is Counter:
+        item.log.append("mine")
+    else:
+        item.note = "mine"
+    late.script = [second]
+    if second == "applied, read cut" and model is not Counter:
+        pytest.skip("the version was checked: nothing is read back")
+    with pytest.raises(asyncio.CancelledError):
+        await add()
+    late.script = []
+    await repository.save(item)
+    await repository.refresh(item)
+    assert (item.hits if model is Counter else item.seen) == 1
+    assert item.log == ["mine"] if model is Counter else item.note == "mine"
+
+
+@pytest.mark.parametrize("second", ["applied and cut", "applied, read cut"])
+@pytest.mark.parametrize("by", ["save", "create"])
+@pytest.mark.parametrize("model", [Memo, Slip])
+async def test_a_value_set_back_after_two_cut_puts_with_a_token_is_saved(
+    client: dynamoxy.Client, model: type[Memo | Slip], by: str, second: str
+) -> None:
+    """The second attempt is the one that was stored: what it held is what a later change is compared with."""
+    late, repository = await _late(client, model), client.model(model)
+    item = model(memo_id="m1", note="a") if by == "create" else await repository.create(model(memo_id="m1", note="a"))
+    token = t("cut")
+    for note, step in (("a", "cut on its way"), ("b", second)):
+        item.note, late.script = note, [step]
+        tx = client.transaction(token=token)
+        (tx.create if by == "create" else tx.save)(item)
+        with contextlib.suppress(asyncio.CancelledError):
+            await tx.commit()
+    late.script, late.next_read = [], None
+    item.note = "a"
+    await repository.save(item)
+    assert item.note == "a"
+    await repository.refresh(item)
+    assert item.note == "a"
+
+
+@pytest.mark.parametrize("model", [Memo, Slip, Counter])
+async def test_a_change_is_saved_after_a_repeated_token_that_settled_another_cut_update(
+    client: dynamoxy.Client, model: Any
+) -> None:
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(Counter(counter_id="c1") if model is Counter else model(memo_id="m1", note="0"))
+    number = model.hits if model is Counter else model.seen
+    token = t("cut")
+    late.script = ["cut on its way"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, number.add(1), token=token)
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, number.add(10))
+    if model is Counter:
+        item.log.append("mine")
+    else:
+        item.note = "mine"
+    # With a version, its first request is refused: it is planned again on what the cut update left.
+    late.script = ["applied and cut"] if model is Counter else ["", "applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, number.add(1), token=token)
+    late.script = []
+    await repository.save(item)
+    await repository.refresh(item)
+    assert (item.hits if model is Counter else item.seen) == 11
+    assert item.log == ["mine"] if model is Counter else item.note == "mine"
