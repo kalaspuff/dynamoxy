@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
+import ctypes
 import gc
 import os
 import random
@@ -314,6 +316,8 @@ async def test_close_does_not_wait_for_an_outage(emulator_endpoint: str, prefix:
 def resources() -> dict[str, float]:
     """The process's memory (MB), open file descriptors and threads (Linux)."""
     gc.collect()
+    with contextlib.suppress(OSError, AttributeError):  # glibc: what was freed goes back to the system
+        ctypes.CDLL(None).malloc_trim(0)
     pages = int(Path("/proc/self/statm").read_text().split()[1])
     return {
         "memory": pages * os.sysconf("SC_PAGE_SIZE") / 1e6,
@@ -375,6 +379,7 @@ def test_hours_of_it_leave_nothing_behind(
             for client in clients:
                 if client.metrics().in_flight:
                     violations.add(f"{client.metrics().in_flight} calls are still in flight")
+            proxy.journal.clear()
             sample = resources()
             samples.append(sample)
             requests, tally = sum(proxy.met.values()), result.tally

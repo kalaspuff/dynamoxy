@@ -588,6 +588,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An error that an application kept (a logger, `sys.last_exc`) kept the client that raised it alive
   in its traceback, and with it the pooled HTTP connections after `client.close()`, until their
   idle timeout.
+- A write of an instance that settled an earlier one, cut after it was sent, raised `VersionConflictError`
+  when another cut write of the same instance reached DynamoDB in between, as if another writer had
+  changed the item. It settles that one too
+  ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)).
 
 ### Performance
 

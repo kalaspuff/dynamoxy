@@ -90,7 +90,9 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   values the instance still holds, that is the instance's values, as ADR 0044 had it. A settling
   write that is cut in turn counts as called with the instance as it was before the call, which
   it is restored to. Until the new write answers the instance stays as it was, and a cut leaves
-  both pending. A
+  both pending. The request of a cut write may still be on its way, and be applied on the item an
+  earlier pending write left just before the settling write: that one then fails its condition,
+  and the instance is put back as it was and settles the write that landed instead. A
   write after a cut `delete()` is not settled: the item is gone, and the write fails or succeeds
   as it would had the delete answered.
 * An `update(token=)` or `delete(token=)` of an instance settles its pending writes as the
