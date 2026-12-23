@@ -66,6 +66,9 @@ class EventKind(StrEnum):
     EVENTS_DROPPED = "events.dropped"
     REQUEST_OUTCOME_SETTLED = "request.outcome_settled"
     ITEM_DECODE_FAILED = "item.decode_failed"
+    ITEM_REWRITE_FAILED = "item.rewrite_failed"
+    REWRITE_PROGRESS = "rewrite.progress"
+    REWRITE_FINISHED = "rewrite.finished"
 
 
 #: Default level and description of the kinds the Python layer emits (the Rust kinds come from
@@ -90,6 +93,20 @@ PYTHON_EVENT_KINDS: dict[EventKind, tuple[str, str]] = {
         "warning",
         "A read with an on_decode_error handler left out a stored item that does not decode (model, table, "
         "operation, the fields that failed).",
+    ),
+    EventKind.ITEM_REWRITE_FAILED: (
+        "warning",
+        "A rewrite() with an on_error handler left an item as it was: its transform or its save failed (model, "
+        "table, error class).",
+    ),
+    EventKind.REWRITE_PROGRESS: (
+        "debug",
+        "A rewrite() handled a page of a segment (model, table, segment, items read, written, skipped and failed "
+        "so far).",
+    ),
+    EventKind.REWRITE_FINISHED: (
+        "info",
+        "A rewrite() reached the end of the table (model, table, items read, written, skipped and failed, duration).",
     ),
 }
 

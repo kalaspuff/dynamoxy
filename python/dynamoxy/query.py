@@ -84,7 +84,7 @@ def encode_cursor(key: dict[str, Any] | None) -> str | None:
     """
     if key is None:
         return None
-    return _b64encode(_key_json(key))
+    return cursor_text(_key_json(key))
 
 
 def _key_json(key: dict[str, Any]) -> bytes:
@@ -92,7 +92,8 @@ def _key_json(key: dict[str, Any]) -> bytes:
     return json.dumps(wire, separators=(",", ":"), sort_keys=True).encode()
 
 
-def _b64encode(data: bytes) -> str:
+def cursor_text(data: bytes) -> str:
+    """The URL-safe base64 text of a cursor's bytes."""
     return base64.urlsafe_b64encode(data).decode().rstrip("=")
 
 
@@ -146,17 +147,17 @@ def _seal_cursor(keys: tuple[bytes, ...], key: dict[str, Any] | None, context: b
     """A sealed cursor of ``key``: encrypted and authenticated, bound to ``context``."""
     if key is None:
         return None
-    return _b64encode(_core.seal(keys[0], context, _key_json(key)))
+    return cursor_text(_core.seal(keys[0], context, _key_json(key)))
 
 
 def _open_cursor(keys: tuple[bytes, ...], cursor: str, context: bytes) -> dict[str, Any]:
     """The key of a cursor :func:`_seal_cursor` sealed with one of ``keys`` for ``context``."""
-    sealed = _cursor_bytes(cursor)
+    sealed = cursor_bytes(cursor)
     for key in keys:
         text = _core.unseal(key, context, sealed)
         if text is not None:
             return _key_of(text)
-    raise _cursor_error(
+    raise cursor_error(
         "it is not a cursor this query returned (cursors are sealed with the client's cursor_secret, "
         "and continue only the query, table, index, partition and scan segment whose page returned them)"
     )
@@ -194,12 +195,12 @@ def _encode_segment_cursor(key: dict[str, Any] | None, segment: tuple[int, int])
     if key is None:
         return None
     wire = _core.to_wire(key, base64_binary=True)
-    return _b64encode(json.dumps({"key": wire, "segment": list(segment)}, separators=(",", ":")).encode())
+    return cursor_text(json.dumps({"key": wire, "segment": list(segment)}, separators=(",", ":")).encode())
 
 
 def _decode_cursor(cursor: str) -> tuple[dict[str, Any], tuple[int, int] | None]:
     """The key of an unsealed cursor, and the scan segment it continues (``None``: not recorded)."""
-    wire = _cursor_json(_cursor_bytes(cursor))
+    wire = cursor_json(cursor_bytes(cursor))
     segment: tuple[int, int] | None = None
     if set(wire) == {"key", "segment"} and isinstance(wire["segment"], list):
         recorded = wire["segment"]
@@ -208,44 +209,44 @@ def _decode_cursor(cursor: str) -> tuple[dict[str, Any], tuple[int, int] | None]
             or not all(type(part) is int for part in recorded)
             or not 0 <= recorded[0] < recorded[1] <= MAX_SEGMENTS
         ):
-            raise _cursor_error("it does not hold a segment that dynamoxy encoded")
+            raise cursor_error("it does not hold a segment that dynamoxy encoded")
         segment = (recorded[0], recorded[1])
         wire = wire["key"]
         if not isinstance(wire, dict):
-            raise _cursor_error("it does not hold a key that dynamoxy encoded")
+            raise cursor_error("it does not hold a key that dynamoxy encoded")
     return _key_from_wire(wire), segment
 
 
-def _cursor_bytes(cursor: str) -> bytes:
+def cursor_bytes(cursor: str, *, limit: int | None = MAX_CURSOR_LENGTH) -> bytes:
     """The bytes of a cursor's base64url text, refusing text no cursor has before decoding."""
     if not isinstance(cursor, str):
-        raise _cursor_error(f"a cursor is a str, got {type(cursor).__name__}")
-    if len(cursor) > MAX_CURSOR_LENGTH:
-        raise _cursor_error(f"longer than {MAX_CURSOR_LENGTH} characters, which no key needs")
+        raise cursor_error(f"a cursor is a str, got {type(cursor).__name__}")
+    if limit is not None and len(cursor) > limit:
+        raise cursor_error(f"longer than {limit} characters, which no key needs")
     if _CURSOR_TEXT.fullmatch(cursor) is None:
-        raise _cursor_error("not URL-safe base64")
+        raise cursor_error("not URL-safe base64")
     unpadded = cursor.rstrip("=")
     try:
         return base64.urlsafe_b64decode((unpadded + "=" * (-len(unpadded) % 4)).encode())
     except ValueError as error:
-        raise _cursor_error(str(error)) from None
+        raise cursor_error(str(error)) from None
 
 
 def _key_of(text: bytes) -> dict[str, Any]:
     """The key in a cursor's JSON."""
-    return _key_from_wire(_cursor_json(text))
+    return _key_from_wire(cursor_json(text))
 
 
-def _cursor_json(text: bytes) -> dict[str, Any]:
+def cursor_json(text: bytes) -> dict[str, Any]:
     """The JSON object of a cursor."""
     try:
         wire = json.loads(text)
     except RecursionError:  # JSON nested too deeply for the parser: no cursor dynamoxy encoded
-        raise _cursor_error("it does not hold a key that dynamoxy encoded") from None
+        raise cursor_error("it does not hold a key that dynamoxy encoded") from None
     except ValueError as error:
-        raise _cursor_error(str(error)) from None
+        raise cursor_error(str(error)) from None
     if not isinstance(wire, dict):
-        raise _cursor_error("not an object")
+        raise cursor_error("not an object")
     return wire
 
 
@@ -255,7 +256,7 @@ def _key_from_wire(wire: dict[str, Any]) -> dict[str, Any]:
         return _core.from_wire(wire)
     except (ValueError, TypeError, DynamoxyError):
         # Not the detail: a cursor holds key values, which stay out of messages.
-        raise _cursor_error("it does not hold a key that dynamoxy encoded") from None
+        raise cursor_error("it does not hold a key that dynamoxy encoded") from None
 
 
 def _identity_bytes(value: Any) -> bytes:
@@ -325,7 +326,7 @@ def _outside_sort_condition(condition: Condition, start: dict[str, Any]) -> bool
     return operator in checks and not checks[operator]
 
 
-def _cursor_error(problem: str) -> InvalidCursorError:
+def cursor_error(problem: str) -> InvalidCursorError:
     """The error of a cursor, with a field error for ``cursor`` (without its value)."""
     message = f"invalid cursor: {problem}"
     error = InvalidCursorError(message)
@@ -373,16 +374,8 @@ def check_decode_error_handler(handler: object) -> None:
         )
 
 
-async def report_decode_error(
-    client: Client,
-    handler: DecodeErrorHandler,
-    error: ItemDecodeError,
-    item: dict[str, Any],
-    *,
-    table: str,
-    operation: str,
-) -> None:
-    """Emits ``item.decode_failed`` for an item a read leaves out, and gives it to the read's handler.
+def emit_decode_error(client: Client, error: ItemDecodeError, *, table: str, operation: str) -> None:
+    """Emits ``item.decode_failed`` for an item a read leaves out.
 
     The event names the model and the fields: no values, and not the error's text, which may quote
     what a validator said about them.
@@ -396,6 +389,19 @@ async def report_decode_error(
             f"{operation} of {table} left out a stored {model} that does not decode" + (f" ({names})" if names else ""),
             {"operation": operation, "table": table, "model": model, "fields": names},
         )
+
+
+async def report_decode_error(
+    client: Client,
+    handler: DecodeErrorHandler,
+    error: ItemDecodeError,
+    item: dict[str, Any],
+    *,
+    table: str,
+    operation: str,
+) -> None:
+    """Emits ``item.decode_failed`` for an item a read leaves out, and gives it to the read's handler."""
+    emit_decode_error(client, error, table=table, operation=operation)
     await maybe_await(handler(error, item))
 
 
@@ -952,7 +958,7 @@ class _Reader[T]:
                 start, segment = _decode_cursor(cursor)
                 if segment is not None and segment != self._segment:
                     index, total = segment
-                    raise _cursor_error(
+                    raise cursor_error(
                         f"it continues segment {index} of a parallel scan of {total} segments, "
                         f"not {self._segment_text()}; give a cursor only to the segment whose page returned it"
                     )
@@ -962,7 +968,7 @@ class _Reader[T]:
             name not in start or request_identity(start[name]) != stored_identity(value)
             for name, value in _equalities(self._key_condition)
         ):
-            raise _cursor_error(
+            raise cursor_error(
                 "it continues a query of another partition (or of another table or index); "
                 "give a cursor only to the query whose page returned it"
             )
@@ -1018,7 +1024,7 @@ class _Reader[T]:
         if self._operation == "Query" and sort is not None and _outside_sort_condition(sort, start):
             # A cursor of another query of the partition (another entity's listing, another
             # range): DynamoDB refuses it with a ValidationException that no API maps to a cursor.
-            raise _cursor_error(
+            raise cursor_error(
                 "its key is outside this query's sort key condition, so another query returned it; "
                 "give a cursor only to the query whose page returned it"
             )
@@ -1026,7 +1032,7 @@ class _Reader[T]:
         if self._client._cursor_keys or not isinstance(names, tuple):
             return start
         if set(start) != set(names):
-            raise _cursor_error(
+            raise cursor_error(
                 "it does not hold the key attributes of what this query reads; "
                 "give a cursor only to the query whose page returned it"
             )

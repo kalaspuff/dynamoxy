@@ -103,8 +103,10 @@ from dynamoxy.query import (
     QueryKeys,
     Scan,
     check_decode_error_handler,
+    cursor_error,
     report_decode_error,
 )
+from dynamoxy.rewriting import MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
 from dynamoxy.schema import (
     WRITE_ID_ATTRIBUTE,
     EntityClaims,
@@ -123,6 +125,8 @@ if TYPE_CHECKING:
 
     from dynamoxy.client import Client
     from dynamoxy.query import DecodeErrorHandler
+    from dynamoxy.results import RewriteResult
+    from dynamoxy.rewriting import Place
     from dynamoxy.schema import GlobalIndex, HookPoint, LocalIndex
     from dynamoxy.table import Table
 
@@ -3119,6 +3123,115 @@ class Repository[M]:
         if segments is not None:
             scan = scan.segments(segments)
         return audit(schema, await scan.all())
+
+    async def rewrite(
+        self,
+        transform: Callable[[M], M | Awaitable[M | None] | None],
+        *,
+        segments: int | None = None,
+        after: str | None = None,
+        max_read_units: float | None = None,
+        page_size: int = 100,
+        consistent: bool = False,
+        on_decode_error: Callable[[ItemDecodeError, dict[str, Any]], M | Awaitable[M | None] | None] | None = None,
+        on_error: Callable[[Exception, M], object] | None = None,
+        on_progress: Callable[[RewriteResult], object] | None = None,
+    ) -> RewriteResult:
+        """Rewrites the stored items of the model, for backfills and migrations.
+
+        Scans the table and calls ``transform`` with each item: it changes and returns the instance
+        to have it written with :meth:`save`, or returns ``None`` to leave the item as it is.
+        Every item is handled at least once: a run that continues from a cursor, and a write that met
+        another writer's, give an item to ``transform`` again, so ``transform`` must recognise an
+        item that needs nothing any more.
+
+        Example::
+
+            def upgrade(user: User) -> User | None:
+                if user.plan is not None:
+                    return None  # done already
+                user.plan = "free"
+                return user
+
+
+            result = await users.rewrite(upgrade, segments=4, max_read_units=200, on_progress=store_cursor)
+
+        A write replaces only the item that was read. An item with a version is checked by it; of
+        one without, the write id and the attributes are compared (up to 100: an attribute that no
+        field declares and that something other than a dynamoxy model added since is not seen). An
+        item that changed is read again and given to ``transform`` again, up to 8 times, and one
+        that was deleted stays deleted.
+
+        Args:
+            transform: Sync or async. Return the instance given (or a ``copy.replace()`` of it).
+            segments: How many segments of the table to read and write at once, 1 to 256 (1 by
+                default; with ``after``, the cursor's). Each writes one item at a time.
+            after: Continue from the ``cursor`` of an earlier run's :class:`RewriteResult`.
+            max_read_units: The read capacity units per second the scan may consume, over all
+                segments. Items read again after a conflict, and writes, are not counted.
+            page_size: Items read per request: also how many per segment may be handled again
+                after a crash.
+            consistent: Scan with strong consistency (twice the read units). Writes are safe without
+                it; it includes items written right before the scan reached them.
+            on_decode_error: Given each item that does not decode, with its error (see
+                :meth:`dynamoxy.query.Query.on_decode_error`). It may return the item converted,
+                ``repository.from_item(converted)``, which is written in place of the stored one
+                (``transform`` is not called for it), or ``None``: the item counts as failed.
+                Without it, such an item ends the rewrite.
+            on_error: Given what ``transform``, a hook or the write of an item raised
+                (``ValidationError``, ``UniqueConstraintError``, a ``VersionConflictError`` of an
+                item that kept changing, ...) and the instance: the item counts as failed and the
+                rewrite goes on. Without it, such an error ends the rewrite. Failures that are not
+                the item's (throttling, the network, credentials, an unknown outcome) always do.
+            on_progress: Called after each page that was handled, one call at a time: store
+                ``.cursor`` to be able to continue after a crash.
+
+        Returns:
+            The counts of this run; ``cursor`` is ``None``: the whole table was handled.
+
+        Raises:
+            InvalidCursorError: ``after`` is not a cursor of a rewrite of this model and table, or
+                ``segments`` is not its number, before any request.
+            ValueError: An argument is out of range, or ``max_read_units`` is given to a client with
+                ``consumed_capacity="NONE"``.
+            TypeError: ``transform`` or ``on_decode_error`` returned something other than the item's
+                instance or ``None``.
+            Exception: What ended the rewrite. Continue from the last ``on_progress`` cursor.
+        """
+        places = self._rewrite_places(after, segments)
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+            raise ValueError(f"page_size must be a positive int, got {page_size!r}")
+        if max_read_units is not None:
+            if not max_read_units > 0:
+                raise ValueError(f"max_read_units must be above 0, got {max_read_units!r}")
+            if self.client.consumed_capacity == "NONE":
+                raise ValueError("max_read_units needs a client that asks for consumed capacity (not 'NONE')")
+        return await Rewrite(
+            self,
+            transform,
+            places=places,
+            max_read_units=max_read_units,
+            page_size=page_size,
+            consistent=consistent,
+            on_decode_error=on_decode_error,
+            on_error=on_error,
+            on_progress=on_progress,
+        ).run()
+
+    def _rewrite_places(self, after: str | None, segments: int | None) -> list[Place]:
+        """Where each segment of a :meth:`rewrite` starts."""
+        if segments is not None and (
+            isinstance(segments, bool) or not isinstance(segments, int) or not 1 <= segments <= MAX_SEGMENTS
+        ):
+            raise ValueError(f"segments must be an int from 1 to {MAX_SEGMENTS}, got {segments!r}")
+        if after is None:
+            return [False] * (segments or 1)
+        places = decode_rewrite_cursor(after, self.table_name, self.model_class.__name__)
+        if segments is not None and segments != len(places):
+            raise cursor_error(
+                f"it continues a rewrite of {len(places)} segments, not {segments}: leave out segments= to continue it"
+            )
+        return places
 
     async def repair_unique(
         self,
