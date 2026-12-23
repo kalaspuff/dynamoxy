@@ -31,7 +31,7 @@ import itertools
 from typing import TYPE_CHECKING, Any, Self, overload
 
 from dynamoxy._utils import request_identity, stored_identity
-from dynamoxy.errors import check_item_size, unprocessed_items_error
+from dynamoxy.errors import check_item_size, unprocessed_items_error, validation_error
 from dynamoxy.schema import bound_repository, key_model
 
 if TYPE_CHECKING:
@@ -140,7 +140,13 @@ class BatchWriter:
         await self._queue(repository.table_name, "delete", key, self._identity(key), instance)
 
     async def put_item(self, table: str, item: Mapping[str, Any], *, key: Mapping[str, Any] | None = None) -> None:
-        """Queues a raw item for a table (logical name). Give its ``key`` to de-duplicate."""
+        """Queues a raw item for a table (logical name). Give its ``key`` to de-duplicate.
+
+        Without it, a second write of the same key fails the flush: DynamoDB refuses both in one
+        request, and a flush of more than 25 writes raises ``ValidationError`` before anything is
+        sent, dropping the second one (it looks up the table's key attributes once, with
+        ``DescribeTable``; without permission for that, either write may win).
+        """
         physical = self.client.table_name(table)
         check_item_size(item, f"an item of {table}")
         identity = self._identity(key) if key is not None else f"#{next(self._anonymous)}"
@@ -198,6 +204,17 @@ class BatchWriter:
                         finalizers.append((repository, instance, {}, None, "after_delete", (table, kind, item), slot))
                 requests.append((table, kind, item))
                 slots.append(slot)
+            if any(isinstance(identity, str) for _, identity in slots):  # raw items queued without their key
+                failed = None  # a lookup that fails is no write's fault: all stay queued
+                repeated = await self.client._repeated_key(requests)
+                if repeated is not None:
+                    first, second = repeated
+                    failed = slots[second]
+                    raise validation_error(  # noqa: TRY301 - handled as any write refused before the request
+                        f"write {second} of the flush has the same key as write {first} (a put_item() without key= is "
+                        "not de-duplicated, and DynamoDB makes a batch's writes in no set order): give put_item() the "
+                        "item's key=, and the last write wins (nothing was written)"
+                    )
         except Exception:
             # Nothing was sent: the other writes stay queued (the exception reports this one).
             self._requeue(pending, taken, without=failed)

@@ -338,6 +338,83 @@ async fn old_values_after_an_attempt_that_may_have_been_applied_are_unknown() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn set_changes_of_list_elements_are_not_sent_again() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let tags = |tags: &[&str]| AttributeValue::Ss(tags.iter().map(|&tag| tag.to_owned()).collect());
+    let stored_list =
+        |list: &[AttributeValue]| item([("pk", AttributeValue::s("a")), ("l", AttributeValue::L(list.to_vec()))]);
+    // (the list, the clause, the statement, the list with it applied once)
+    let cases = [
+        (
+            vec![tags(&["x"]), tags(&["x", "y"])],
+            "DELETE l[0] :v",
+            "UPDATE items SET l[0] = set_delete(l[0], <<'x'>>) WHERE pk = 'a'",
+            vec![tags(&["x", "y"])],
+        ),
+        (
+            vec![AttributeValue::n(1)],
+            "ADD l[5] :v",
+            "UPDATE items SET l[5] = set_add(l[5], <<'x'>>) WHERE pk = 'a'",
+            vec![AttributeValue::n(1), tags(&["x"])],
+        ),
+    ];
+    for (before, clause, statement, after) in cases {
+        let before = PutItemInput { item: stored_list(&before), ..put("a") };
+        client.put_item(before.clone()).await.result.unwrap();
+        backend.inject_fault(lose("UpdateItem")).unwrap();
+        let call = client.update_item(update("a", clause, tags(&["x"]))).await;
+        unknown_item(&call);
+        assert_eq!(call.stats.attempts, 1, "{clause}");
+        assert_eq!(stored(&client, "a").await, Some(stored_list(&after)), "{clause}");
+
+        client.put_item(before).await.result.unwrap();
+        backend.inject_fault(lose("ExecuteStatement")).unwrap();
+        let input = ExecuteStatementInput { statement: statement.into(), ..Default::default() };
+        let call = client.execute_statement(input).await;
+        unknown_item(&call);
+        assert_eq!(call.stats.attempts, 1, "{statement}");
+        assert_eq!(stored(&client, "a").await, Some(stored_list(&after)), "{statement}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn updated_old_values_after_a_lost_answer_are_unknown_unless_none_can_be_missing() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let tags = AttributeValue::Ss(vec!["x".into()]);
+    let coupon = item([("pk", AttributeValue::s("a")), ("code", AttributeValue::s("SECRET")), ("tags", tags.clone())]);
+    let updated_old = |expression: &str| UpdateItemInput {
+        return_values: ReturnValues::UpdatedOld,
+        ..update("a", expression, tags.clone())
+    };
+
+    // The first attempt took the values away, so the second one finds none to return.
+    for expression in ["REMOVE code", "DELETE tags :v", "REMOVE code DELETE tags :v"] {
+        client.put_item(PutItemInput { item: coupon.clone(), ..put("a") }).await.result.unwrap();
+        backend.inject_fault(lose("UpdateItem")).unwrap();
+        let mut input = updated_old(expression);
+        if !expression.contains(":v") {
+            input.expression_attribute_values.clear();
+        }
+        let call = client.update_item(input).await;
+        assert_eq!(unknown_item(&call), None, "{expression}");
+        assert_eq!(call.stats.attempts, 2, "{expression}");
+    }
+
+    // The second attempt returns what the first one wrote.
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    let call = client.update_item(updated_old("SET label = :v")).await;
+    assert_eq!(unknown_item(&call), Some(item([("label", tags.clone())])));
+
+    // None after a SET: an attempt that was applied would have left a value, so none was before.
+    backend.inject_fault(fail("UpdateItem", "InternalServerError", 1)).unwrap();
+    let call = client.update_item(updated_old("SET note = :v REMOVE gone")).await;
+    assert_eq!(call.stats.attempts, 2);
+    assert_eq!(call.result.unwrap().attributes, None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn transactions_are_sent_again_with_their_token() {
     let client = client_with_table(config()).await;
     client.memory_backend().unwrap().inject_fault(lose("TransactWriteItems")).unwrap();

@@ -577,13 +577,16 @@ may have caused itself, and never applies a write twice:
 - Writes that apply once even when sent twice are sent again: `put()`, `delete()`, and updates
   that only `SET` values, `REMOVE` attributes or add to and remove from sets.
 - Updates that would apply twice are not sent again (`add()` and `increment()` of numbers,
-  `append()`, `SET n = n + 1` in PartiQL): the call raises `WriteOutcomeUnknownError`.
+  `append()`, `SET n = n + 1` in PartiQL): the call raises `WriteOutcomeUnknownError`. So does
+  every change of a list's element: `remove()` of one, and `delete()` of all that the set in it
+  holds, move the next element into its place, and `set()` and `add()` past the end append.
+  Changes inside a map in a list (`F("lines", 0, "tags").add({"new"})`) are sent again.
 - When the next attempt fails its condition (`create()`, version checks, `condition=`, a
   PartiQL `INSERT`), the earlier attempt may have caused it: the call raises
   `WriteOutcomeUnknownError`, whose `.item` is the item DynamoDB returned, instead of
   `ItemAlreadyExistsError` or `VersionConflictError`. Old values that the next attempt returns
-  (`return_old=True`) may be the earlier attempt's own write, or the absence of the item it
-  deleted, and raise it too.
+  (`return_old=True`, `return_values="ALL_OLD"` or `"UPDATED_OLD"`) may be the earlier attempt's
+  own write, or the absence of the item it deleted or of the values it removed, and raise it too.
 - When the attempts run out without an answer that says whether the write was applied (the
   later attempts were throttled, or the last attempt itself timed out, got a 5xx or an answer that
   cannot be read), the call raises `WriteOutcomeUnknownError` too, not the last attempt's

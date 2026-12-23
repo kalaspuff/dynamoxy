@@ -15,9 +15,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from dynamoxy._utils import seconds
 from dynamoxy.errors import (
+    DynamoxyError,
     LimitExceededError,
     ResourceInUseError,
     ResourceNotFoundError,
+    ShutdownError,
     ValidationError,
     _copy_service_fields,
     check_item_size,
@@ -514,7 +516,14 @@ class Table:
     ) -> None:
         """Writes any number of items and deletes (managed ``BatchWriteItem``; not atomic).
 
+        Each key once: DynamoDB refuses a request (25 writes) that names one twice, and makes the
+        requests of a larger batch in no set order. For more than 25 writes the client looks up
+        the table's key attributes, once per table (``DescribeTable``); without permission to
+        describe the table, two writes of one key in different requests are not noticed.
+
         Raises:
+            ValidationError: Two writes have the same key (named by their positions, ``puts[i]`` and
+                ``deletes[i]``, in a batch of more than 25 writes): nothing is sent.
             ItemTooLargeError: A put is over DynamoDB's 400 KB item limit (named by its position,
                 ``puts[i]``): nothing is sent.
             UnprocessedItemsError: Some writes were not made: still unprocessed after every retry
@@ -523,9 +532,27 @@ class Table:
         requests = [(self.physical_name, "put", dict(item)) for item in puts]
         for position, (_, _, item) in enumerate(requests):  # one such item would fail its whole chunk
             check_item_size(item, f"puts[{position}]")
+        put_count = len(requests)
         requests += [(self.physical_name, "delete", dict(key)) for key in deletes]
         if not requests:
             return
+        try:
+            repeated = await self.client._repeated_key(requests)
+        except (ShutdownError, ValidationError):  # the latter: a key DynamoDB refuses, whenever it is sent
+            raise
+        except DynamoxyError as error:  # looking up the key failed, as the writes would have: none was sent
+            left: list[tuple[Any, dict[str, Any]]] = [(kind, item) for _, kind, item in requests]
+            stats = (error.attempts, error.throttles, error.requests, error.duration)
+            raise unprocessed_items_error("writes", left, {"error": error, "stats": stats}) from error
+        if repeated is not None:
+            first, second = (
+                f"puts[{position}]" if position < put_count else f"deletes[{position - put_count}]"
+                for position in repeated
+            )
+            raise validation_error(
+                f"{second} has the same key as {first}: batch_write() writes a key once, since DynamoDB makes a "
+                "batch's writes in no set order; leave one of them out (nothing was written)"
+            )
         output = await self.client.call("batch_write", "BatchWriteItem", table=self.physical_name, requests=requests)
         if output["unprocessed"]:
             raise unprocessed_items_error("writes", [(kind, item) for _, kind, item in output["unprocessed"]], output)

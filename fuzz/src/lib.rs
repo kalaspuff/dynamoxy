@@ -150,6 +150,14 @@ pub fn sample_item() -> Item {
                 AttributeValue::L(vec![]),
             ]),
         ),
+        // Sets in a list: emptying one removes the element, and ADD past the end appends one.
+        (
+            "sets".to_owned(),
+            AttributeValue::L(vec![
+                AttributeValue::Ss(vec!["a".into()]),
+                AttributeValue::Ss(vec!["a".into(), "b".into()]),
+            ]),
+        ),
         (
             "doc".to_owned(),
             map(vec![

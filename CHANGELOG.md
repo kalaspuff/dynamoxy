@@ -754,6 +754,18 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   instance with an earlier write that was cut, or a loop that loads the item again. It
   goes on with a token derived from yours, and is still applied once. Without a version, an `update()` or `delete()`
   with `token=` after a cut write of a unique field reads the item before it sends anything.
+- `add()` and `delete()` of a set that is an element of a list (`F("l")[0].delete({"x"})`, PartiQL's
+  `set_add()` and `set_delete()` too) were sent again after a lost answer and applied twice, and the call
+  succeeded: a delete that empties the set removes the element, and the second one changed the next
+  element; an add past the end appended two. They are not sent again now and raise
+  `WriteOutcomeUnknownError`, as `remove()` and `set()` of an element do.
+- `table.update(..., return_values="UPDATED_OLD")` that removes attributes returned `None` after a lost
+  answer, as if there had been nothing to remove. It raises `WriteOutcomeUnknownError`.
+- `Table.batch_write()` with two writes of one key more than 25 writes apart could store the earlier one,
+  without an error. It raises `ValidationError`, which gives their positions, before anything is sent; so
+  does the flush of a batch writer whose `put_item()` got no `key=`. A batch of more than 25 writes
+  asks for the table's key attributes once (`DescribeTable`); without permission for it the batch is
+  written unchecked ([low-level access](docs/guides/low-level-access.md#batches-of-raw-items)).
 
 ### Performance
 

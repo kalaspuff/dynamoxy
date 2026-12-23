@@ -1140,6 +1140,10 @@ rows = await client.execute('SELECT * FROM "legacy" WHERE pk IN [?, ?] ORDER BY 
 await client.execute_transaction([("INSERT INTO \"legacy\" VALUE {'pk': ?, 'sk': ?}", ["b", 1])])
 ```
 
+`batch_write()` takes each key once: two writes of one key raise an error (`ValidationError` naming
+their positions in a batch of over 25 writes, looked up with one `DescribeTable` per table). Give the batch writer's
+`put_item()` the item's `key=` where the last write is to win.
+
 Values are plain Python values (`str`, `int`, `Decimal`, `bytes`, `bool`, `None`, `list`,
 `dict`, `set`). PartiQL statements take physical table names. `dynamoxy.to_wire()` and
 `dynamoxy.from_wire()` convert items to and from DynamoDB's typed JSON (boto3, Streams, exports).
@@ -1566,7 +1570,8 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   nothing: every write is sent again after it, increments too.
 - A write whose attempt timed out, lost its connection, got a 5xx or an answer that cannot be read
   (empty, cut short, a proxy's page) may have been applied: it is sent again only when it applies
-  once even when sent twice (transactions, puts, deletes, `SET` updates).
+  once even when sent twice (transactions, puts, deletes, `SET` updates; not number increments,
+  `append()`, or a change of a list's element, such as `F("tags", 0).delete({"x"})`).
 - Model writes store a random write id (`_wid`) and settle such an outcome by reading the item:
   a `create()`, `put()`, `save()`, `update()` or `increment()` that was applied succeeds, applied
   once, also when it writes the guard items of `unique` fields. So do deletes of models with
