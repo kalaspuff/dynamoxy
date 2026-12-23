@@ -372,7 +372,9 @@ async def test_close_does_not_wait_for_an_outage(emulator_endpoint: str, prefix:
         # In flight, waiting to retry and waiting for a connection slot.
         running = [asyncio.create_task(table.get({"pk": str(number)})) for number in range(12)]
         running.append(asyncio.create_task(table.batch_write(puts=[{"pk": str(number)} for number in range(60)])))
-        await wait_until(lambda: client.metrics().in_flight >= len(running))
+        # Not until all are in flight at once: a retry's delay can be next to none, and its call over by then.
+        await wait_until(lambda: client.metrics().in_flight > 0)
+        await asyncio.sleep(0.02)
         await client.close()
         assert not all(task.done() for task in running), "close() waited for the calls in progress"
         ended = await asyncio.gather(*running, return_exceptions=True)
