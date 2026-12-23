@@ -55,7 +55,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
 
 from dynamoxy._utils import number_out_of_range
-from dynamoxy.errors import validation_error
+from dynamoxy.errors import ValidationError, validation_error
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -416,6 +416,7 @@ def _check_datetime_format(format: Any, what: str) -> DateTimeFormat:
     return format
 
 
+_NAIVE = "naive datetimes are ambiguous; use timezone-aware values such as datetime.now(UTC)"
 _OUTSIDE_UTC_YEARS = "outside the years 1 to 9999 in UTC, in which datetimes are stored"
 
 
@@ -451,7 +452,7 @@ class DateTimeCodec(Codec[datetime]):
         if not isinstance(value, datetime):
             raise _type_error("datetime", value)
         if value.tzinfo is None or value.utcoffset() is None:
-            raise ValueError("naive datetimes are ambiguous; use timezone-aware values such as datetime.now(UTC)")
+            raise ValueError(_NAIVE)
         if value.year in (MINYEAR, MAXYEAR):  # the offset may put it in the year 0 or 10000
             try:
                 value.astimezone(UTC)
@@ -466,9 +467,13 @@ class DateTimeCodec(Codec[datetime]):
 
     @override
     def encode(self, value: datetime) -> Any:
+        # Values that validate() has not seen: in an instance of a nested pydantic model, or given to
+        # a path into a list or map.
+        if value.utcoffset() is None:  # astimezone() would take it for the process's local time
+            raise validation_error(_NAIVE)
         try:
             utc = value.astimezone(UTC)
-        except OverflowError:  # not validated: in a nested pydantic model, or given to a path into a list or map
+        except OverflowError:
             raise validation_error(f"a datetime is {_OUTSIDE_UTC_YEARS}") from None
         if self.format == "iso":
             return utc.isoformat(timespec="microseconds")
@@ -1276,7 +1281,10 @@ class DocumentCodec(Codec[Any]):
     def encode(self, value: Any) -> dict[str, Any]:
         if self._exact and type(value) is not self.model and isinstance(value, self.model):
             raise validation_error(str(self._subclass_error(value)))
-        encoded = self._schema().encode(value, include_type=False)
+        try:
+            encoded = self._schema().encode(value, include_type=False)
+        except ValidationError as error:  # without its .errors, whose paths are the nested model's
+            raise validation_error(str(error)) from None  # the field that holds it adds its own name
         undeclared = getattr(value, "__dict__", {}).get(_UNDECLARED)
         return {**undeclared, **encoded} if undeclared else encoded
 
