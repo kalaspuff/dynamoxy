@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import os
 import uuid
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import ClassVar
 
@@ -612,7 +613,19 @@ async def test_a_repeated_put_does_not_replace_a_later_write_of_its_transaction(
         assert (await counters.get_or_raise(Counter.counter_id.eq("c2"))).hits == 11, "applied once"
 
 
-async def test_an_item_written_since_is_forgotten_by_a_settled_transactions_instance(client: dynamoxy.Client) -> None:
+@pytest.mark.parametrize("later", [True, False], ids=["later", "same-instant"])
+async def test_a_transactions_instance_never_overwrites_an_item_written_since(
+    client: dynamoxy.Client, monkeypatch: pytest.MonkeyPatch, later: bool
+) -> None:
+    """The clock is the test's: with an equal ``updated_at`` the repeat is the same request to DynamoDB.
+
+    A later repeat is another request, which the write ids settle: the items are read, and an
+    instance whose item is another writer's forgets its stored copy. The same request is answered
+    by DynamoDB as applied, so its instances hold what the transaction wrote (ADR 0046).
+    """
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(client, "_utcnow", lambda: now)
+    events = settled_events(client)
     await client.create_tables(Player)
     players = client.model(Player)
     for player_id in ("p0", "p1", "p2"):
@@ -630,11 +643,14 @@ async def test_an_item_written_since_is_forgotten_by_a_settled_transactions_inst
     await request(await load("p0"), await load("p1"), await load("p2"))
     # Another writer writes p2; the request is made again with instances read before the first.
     await players.update(Player.key(Player.player_id.eq("p2")), Player.name.set("Bo"))
+    if later:
+        now += timedelta(milliseconds=1)
     await request(gone, stale_first, stale_second)
+    assert len(events) == later
     first, second = await load("p1"), await load("p2")
     assert (first.score, second.score) == (1, 1), "applied once"
     assert (stale_first.score, stale_first.version, stale_first.is_loaded) == (1, first.version, True)
-    assert not stale_second.is_loaded, "its item is another writer's now"
+    assert stale_second.is_loaded is not later, "forgotten once it was read as another writer's"
     assert not gone.is_loaded
     with pytest.raises(dynamoxy.VersionConflictError):
         await stale_second.save()
