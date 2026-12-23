@@ -18,7 +18,8 @@ pub struct RetryConfig {
     pub base_delay: f64,
     /// Longest delay between attempts, in seconds.
     pub max_delay: f64,
-    /// Retry requests that timed out, lost their connection or got an answer that cannot be read.
+    /// Retry requests that timed out, lost their connection or got an answer that cannot be read, or
+    /// got no credentials because their source was slow or down.
     /// Such a write may already have been applied: writes that would apply twice are not sent again (see [`crate::client`]).
     pub retry_timeouts: bool,
     /// Time limit of a call across all its attempts and backoff, in seconds (`None`: only

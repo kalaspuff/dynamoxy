@@ -138,6 +138,12 @@ fn ends_batch(error: &Error) -> bool {
     !error.is_retryable() || error.kind() == Some(ErrorKind::ClockSkew)
 }
 
+/// Whether `error` ends a call with `retry_timeouts` off: DynamoDB, or the source of the
+/// credentials, did not answer.
+fn is_unanswered(error: &Error) -> bool {
+    matches!(error, Error::Transport { .. } | Error::Credentials { .. })
+}
+
 /// The tokens a retry after `error` takes from the retry budget. A conflict costs none: DynamoDB
 /// answered, about items that others write too, which says nothing about the calls the budget is
 /// shared with ([`crate::ServiceError::is_conflict`]). Nor does an attempt that got no credentials: it
@@ -1292,7 +1298,7 @@ impl Client {
             }
             // `retry_timeouts=False`: the caller decides. A write that may have been applied is
             // settled below like one out of attempts, so it does not leave as a retryable error.
-            if matches!(error, Error::Transport { .. }) && !config.retry.retry_timeouts {
+            if is_unanswered(&error) && !config.retry.retry_timeouts {
                 break Err(error);
             }
             if attempts >= config.retry.max_attempts {
@@ -2427,7 +2433,7 @@ impl Client {
 
     /// Whether a managed batch sends a chunk again in its next round after its request failed
     /// with `error` after `attempts` attempts: a retryable error, but no timeout or lost
-    /// connection with `retry_timeouts` off (nothing is sent again after one; the chunk is
+    /// connection, or without credentials, with `retry_timeouts` off (nothing is sent again after one; the chunk is
     /// reported with the error, and the other chunks go on). A clock skew error is sent again
     /// once (`skew_resent`), and only when the request's own call did not retry it already
     /// (`max_attempts=1`, or its attempts ran out before it): the SDK corrected its clock from
@@ -2440,8 +2446,7 @@ impl Client {
             }
             return (false, error.with_skew_persisting());
         }
-        let resend = !ends_batch(&error)
-            && (self.inner.config.retry.retry_timeouts || !matches!(error, Error::Transport { .. }));
+        let resend = !ends_batch(&error) && (self.inner.config.retry.retry_timeouts || !is_unanswered(&error));
         (resend, error)
     }
 

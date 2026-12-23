@@ -141,7 +141,7 @@ The core retries retryable failures with exponential backoff and full jitter:
   `Client(credentials=)`: they are loaded again and the attempt is retried once, at once; a second
   refusal raises `AccessDeniedError`,
 - credentials that could not be loaded because their source was slow or down (a timeout, a refused
-  connection, a 5xx). This only happens without valid ones in hand: they are [renewed well
+  connection, a 5xx; unless `RetryPolicy(retry_timeouts=False)`). This only happens without valid ones in hand: they are [renewed well
   ahead](deployment.md#credentials-in-production),
 - timeouts, connection failures and answers that cannot be read (unless
   `RetryPolicy(retry_timeouts=False)`). A `200 OK` that is empty, cut short, damaged or not
@@ -775,7 +775,7 @@ assert (await accounts.get_or_raise(Account.account_id.eq("a3"), consistent=True
 -->
 
 `RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout, a lost connection or
-an answer that cannot be read.
+an answer that cannot be read, nor after an attempt that got no credentials (a `CredentialsError`, which sent nothing).
 A write whose attempt may have been applied raises `WriteOutcomeUnknownError`, which model writes
 settle by their write id as above; reads and batch writes raise the attempt's `TransportError`, which is `.retryable`
 because sending them again is safe. Table operations describe the table first, as above, and

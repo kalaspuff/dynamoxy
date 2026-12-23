@@ -317,6 +317,28 @@ async def test_a_refusal_of_every_credential_does_not_hammer_the_source(
         assert aws.loads <= 2 + (time.monotonic() - started) / 10
 
 
+@pytest.mark.parametrize("mode", ["down", "hang"])
+async def test_retry_timeouts_off_ends_a_call_that_got_no_credentials(
+    mode: str,
+    environment: Environment,
+    aws: FakeAws,
+    dynamodb: FakeDynamoDB,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    aws.mode = mode
+    environment.use_container()
+    retry = dynamoxy.RetryPolicy(max_attempts=3, base_delay=0.01, retry_timeouts=False)
+    timeout = 0.3 if mode == "hang" else 30
+    async with dynamoxy.Client(region="eu-west-1", endpoint_url=dynamodb.url, retry=retry, timeout=timeout) as client:
+        with pytest.raises(dynamoxy.CredentialsError) as caught:
+            await client.table("notes").get({"id": "a"})
+        assert (caught.value.attempts, caught.value.retryable) == (1, True)
+        with pytest.raises(dynamoxy.UnprocessedItemsError) as unprocessed:
+            await client.table("notes").batch_write(puts=[{"id": "a"}])
+        assert isinstance(unprocessed.value.error, dynamoxy.CredentialsError)
+    assert "reason=retry_timeouts" in caplog.text, "the batch has no other round"
+
+
 async def test_waiting_for_credentials_takes_nothing_from_the_retry_budget(
     environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
 ) -> None:
@@ -387,12 +409,12 @@ async def test_requests_for_metadata_and_this_host_pass_by_the_proxy(
             await client.table("notes").get({"id": "a"})
         assert (aws.loads, proxy.requests) == (1, ["DynamoDB_20120810.GetItem"])
         proxy.requests.clear()
-        # Nothing answers at these addresses (or something else, on a CI machine in a cloud).
+        # Nothing answers at these addresses, or another cloud's metadata service, which knows no role (404).
         for variable in ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_EC2_METADATA_DISABLED"):
             monkeypatch.delenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", raising=False)
             environment.setenv(variable, "/creds" if "URI" in variable else "false")
             async with connect(dynamodb, timeout=0.3) as client:
-                with pytest.raises(dynamoxy.CredentialsError, match=r"169\.254\."):
+                with pytest.raises(dynamoxy.CredentialsError, match=r"169\.254\.|no source provides any"):
                     await client.table("notes").get({"id": "a"})
             monkeypatch.delenv(variable)
         assert not proxy.requests
