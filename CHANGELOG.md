@@ -570,6 +570,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `refresh()` addressed the item of that time. It raises `ValidationError`, as naive datetimes of fields
   do. The error of a value refused as it is encoded names its field, also in a key, a key template or a
   path into the field.
+- A `200 OK` that is not DynamoDB's answer is a lost answer, retried like a lost connection, and a
+  write it answered has an unknown outcome when no retry settles it. An empty one (a proxy or load
+  balancer in between) passed for a success: a write that never reached DynamoDB was reported as
+  done, a read found nothing and a query ended early. One cut short or damaged raised a
+  `ServiceError` with the code `UnknownError` that was not retried, also for a write that had been
+  applied. An error page without DynamoDB's error says its HTTP status (`HTTP 502 without an error
+  of DynamoDB's`), where the message was empty.
 
 ### Performance
 

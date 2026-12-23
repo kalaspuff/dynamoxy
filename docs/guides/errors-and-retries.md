@@ -130,7 +130,9 @@ The core retries retryable failures with exponential backoff and full jitter:
   so the attempt is retried once, at once; a second refusal raises `ClockSkewError`, which says
   to synchronize the clock (NTP), rather than `AccessDeniedError` (a managed batch then ends
   with its items unprocessed, rather than sending them again in new rounds),
-- timeouts and connection failures (unless `RetryPolicy(retry_timeouts=False)`).
+- timeouts and connection failures (unless `RetryPolicy(retry_timeouts=False)`), and answers that
+  cannot be read: a `200 OK` that is empty, cut short, damaged or not DynamoDB's (the page of a
+  proxy or load balancer in between) is a lost answer, a `TransportError`, never a success.
 
 Conditional failures, validation errors and access errors are never retried, nor are the
 `LimitExceededException`s that waiting a few seconds does not fix: a table creates or deletes one
@@ -416,8 +418,8 @@ a `save()` or `put()` writes the same values again.
 
 ## Writes with unknown outcome
 
-An attempt that times out, loses its connection or gets a 5xx may have been applied (DynamoDB:
-"the operation may have succeeded or failed"). A throttled or refused attempt applies nothing,
+An attempt that times out, loses its connection, gets a 5xx or an answer that cannot be read may
+have been applied (DynamoDB: "the operation may have succeeded or failed"). A throttled or refused attempt applies nothing,
 and neither does one that never left the process: a failure to connect (connection refused, DNS,
 TLS handshake, connect timeout, no file descriptors for the socket). Such attempts are sent
 again whatever the write, increments too, and never leave the outcome unknown; when all of them

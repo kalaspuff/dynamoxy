@@ -1092,9 +1092,6 @@ impl Client {
                     if reasons.is_empty() { event } else { event.field("reasons", reasons) }
                 });
             }
-            if !error.is_retryable() {
-                break Err(error);
-            }
             // The SDK corrected its clock from the response: one retry, at once, fixes a clock
             // skew error. Another one means the clock is still off.
             let skewed = error.kind() == Some(ErrorKind::ClockSkew);
@@ -1116,6 +1113,11 @@ impl Client {
                     });
                 }
                 uncertain = Some((reason(&error), attempts));
+            }
+            // After the lines above: an answer that makes no sense is not worth a retry, but the
+            // write it answers may have been applied.
+            if !error.is_retryable() {
+                break Err(error);
             }
             // `retry_timeouts=False`: the caller decides. A write that may have been applied is
             // settled below like one out of attempts, so it does not leave as a retryable error.
