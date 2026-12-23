@@ -580,6 +580,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - Answers are checked against DynamoDB's checksum of them (`x-amz-crc32`), as the AWS SDKs for Java
   and Go do and the one for Rust does not: a body damaged on the way that was still valid JSON was
   returned as read, with another value than the stored one. It is a lost answer now, retried as one.
+- An error that an application kept (a logger, `sys.last_exc`) kept the client that raised it alive
+  in its traceback, and with it the pooled HTTP connections after `client.close()`, until their
+  idle timeout.
 
 ### Performance
 
