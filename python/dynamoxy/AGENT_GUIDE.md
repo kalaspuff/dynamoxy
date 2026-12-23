@@ -916,7 +916,9 @@ To make *your* retries idempotent (a client repeating a request), create a recor
 request's id in the transaction (section 12, Web applications). `client.transaction(token=request_id)`
 does it for 10 minutes without a record: a repeat that is no longer the same request (a new
 `updated_at()`) is settled by the write ids the token derives, or raises
-`IdempotentParameterMismatchError` ("applied already") when another writer wrote the items since.
+`IdempotentParameterMismatchError` when another writer wrote the items since. That means "applied
+already" only while the token names this one transaction: another transaction or write with a used
+token raises it too, and nothing of it is applied.
 
 Updates and deletes by key take the model from the key values:
 `tx.update(Account.account_id.eq("a1"), Account.balance.add(5))`,
@@ -1132,6 +1134,7 @@ async def handle(event: streams.StreamEvent) -> dict[str, list[dict[str, str | N
             elif change.expired:  # a REMOVE by Time to Live
                 ...
     except dynamoxy.StreamRecordError as error:  # an image that does not fit, a malformed record
+        logging.exception("record %s does not decode", error.sequence_number)
         return {"batchItemFailures": [{"itemIdentifier": error.sequence_number}]}
     except dynamoxy.DynamoxyError:
         logging.exception("record %s failed", current)  # Lambda retries it, and logs nothing itself
@@ -1158,7 +1161,8 @@ def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[
   condition=Order.counted_at.not_exists())`), and skip the change only when the marker's own
   `reason.code` is `"ConditionalCheckFailed"` (a `"TransactionConflict"` was not counted). A
   projection of values that change needs a number that every write of the source adds 1 to: write
-  the projected item on condition that its number is lower (`version()` is random, not an order).
+  the projected item with `condition=Row.revision.not_exists() | (Row.revision < revision)`
+  (`version()` is random, not an order).
 
 ## 12. Application patterns
 
@@ -1405,7 +1409,8 @@ result = await members.rewrite(
 print(result.read, result.written, result.skipped, result.failed)
 ```
 
-- For a dry run, count in a function that returns `None`. Items written get a new `updated_at()`.
+- For a dry run, count in functions that return `None`, both the transform and `on_decode_error`
+  (what that one returns is written too). Items written get a new `updated_at()`.
 - Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: write functions that can run twice on an item.
 - Other writers keep their changes, also on models without a `version()` (the item's attributes are
