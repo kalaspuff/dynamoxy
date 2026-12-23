@@ -362,6 +362,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - CI and the release workflows pin every action to a commit, audit locked Rust and Python
   dependencies (`cargo deny`, `uv audit`), and fuzz the expression language, PartiQL, numbers and
   cursor decoding weekly, with stateful property tests of model operations.
+- Converting items to Python no longer takes quadratic time for map keys or numbers chosen to
+  collide: users whose JSON an application stores could block its event loop for seconds with the
+  names in a few items (131,072 names in 22 items: 3.6 s, now as fast as any others). `batch_get()`
+  and `batch_put()` of number keys chosen to collide take no longer than others either. Give sets
+  of numbers and `UUID`s that clients fill a `max_length=`: Python's own hash of them can't be keyed
+  ([security](docs/guides/security.md#what-the-application-must-do)).
 
 ### Fixed
 

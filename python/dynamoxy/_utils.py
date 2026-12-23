@@ -227,7 +227,7 @@ def number_text(value: float | Decimal) -> str:
     (its shortest representation breaks ties differently from ``repr()``).
     """
     if isinstance(value, int):
-        return str(value)
+        return int.__repr__(value)  # str() of an (int, Enum) member is its name
     if isinstance(value, float):
         from dynamoxy import _core
 
