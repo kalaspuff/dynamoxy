@@ -1034,3 +1034,44 @@ async def test_nothing_stays_pending_once_a_write_settled_the_same_one(client: d
     state = repository.schema.state(counter)
     assert state is not None
     assert not state.pending
+
+
+class HookedMemo(Model, table="retried-hooked-memos"):
+    """A ``patch()`` of it reads the whole item, and settles an earlier write before it writes its own."""
+
+    memo_id: Attr[str] = partition_key()
+    note: Attr[str]
+    seen: Attr[int] = field(default=0)
+    version: Attr[str] = dynamoxy.version()
+
+    @dynamoxy.before_save
+    def before(self) -> None:
+        self.note = self.note.strip()
+
+
+@pytest.mark.parametrize("step", [1, 2, 3])
+@pytest.mark.parametrize("applied", [False, True])
+@pytest.mark.parametrize("model", [Memo, HookedMemo])
+async def test_a_patch_settles_a_cut_write_that_lands_at_any_time(
+    client: dynamoxy.Client, model: type[Memo | HookedMemo], applied: bool, step: int
+) -> None:
+    await client.create_tables(model)
+    late, repository = Late(), client.model(model)
+    client.use(late)
+    memo = await repository.create(model(memo_id="m1", note="0"))
+    if applied:
+        late.script = ["applied and cut"]
+        memo.note = "1"
+        with pytest.raises(asyncio.CancelledError):
+            await repository.save(memo)
+    late.script = ["", "cut on its way"] if applied else ["cut on its way"]
+    memo.note = "2"
+    with pytest.raises(asyncio.CancelledError):
+        await repository.save(memo)
+    late.script = ["-"] * (step - 1) + ["after the late one"]  # it lands just before this write
+    await repository.patch(memo, {"seen": 5}, fields={"seen"})
+    stored = await repository.get({"memo_id": "m1"}, consistent=True)
+    assert stored is not None
+    assert (stored.note, stored.seen, stored.version) == (memo.note, 5, memo.version)
+    if not late.on_their_way:
+        assert stored.note == "2"
