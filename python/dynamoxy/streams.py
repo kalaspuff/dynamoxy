@@ -257,15 +257,17 @@ class _Group:
         for attribute, prefixes in self.prefixed.items():
             model = model_of_prefix(prefixes, item.get(attribute))
             if model is not None:
-                return model
-        if other_entity or self.plain is None or self._claimed(item):
+                return None if self._claimed(item, model) else model
+        if other_entity or self.plain is None or self._claimed(item, self.plain):
             return None
         return self.plain
 
-    def _claimed(self, item: Mapping[str, Any]) -> bool:
-        """Whether another model of the table, not given, claims an item (or a key) of the model without an entity."""
-        assert self.plain is not None
-        return schema_of(self.plain).other_entity(item) is not None
+    def _claimed(self, item: Mapping[str, Any], model: type[Any]) -> bool:
+        """Whether another model of the table, not given, claims an item (or a key) that would be ``model``'s.
+
+        ``model`` is the one without an entity, or of a sort key prefix that a longer one starts with.
+        """
+        return schema_of(model).other_entity(item) is not None
 
     def key_models(self, key: Mapping[str, Any]) -> list[type[Any]]:
         """The models whose keys ``key`` fits (by attributes, types, key templates and sort key prefixes).
@@ -278,11 +280,11 @@ class _Group:
         for attribute, prefixes in self.prefixed.items():
             model = model_of_prefix(prefixes, key.get(attribute))
             if model is not None and _key_fits(schema_of(model), key):
-                return [model]
+                return [] if self._claimed(key, model) else [model]
         return [
             model
             for model, schema in self.models
-            if _key_fits(schema, key) and not (model is self.plain and self._claimed(key))
+            if _key_fits(schema, key) and not (model is self.plain and self._claimed(key, model))
         ]
 
 
