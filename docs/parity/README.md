@@ -139,7 +139,7 @@ measured in rounds 1 and 2; an update of a key attribute stays bare), and refuse
 | `TransactGetItems` of eleven (4.3 MB) | `Payload in response is too large.` | accepted | the same message with the size appended (`too large.4393159`) |
 | `TransactGetItems` of eleven 300 KB binary items (4.4 MB as base64), or of 4,000,900 bytes of items | accepted: the limit counts the items | accepted | accepted |
 | `TransactGetItems` of eleven items of 4,194,304 bytes (4 MiB) in all, or one byte more (round 7) | `Payload in response is too large.` for both: the limit lies above 4,000,900 bytes and below 4 MiB | accepted | not asked |
-| `TransactWriteItems` of eleven `Put`s whose items come to 4,194,304 bytes (round 7) | accepted; one byte more: `Transaction payload size cannot exceed 4MB. Payload Size: 4194305` | accepted | not asked |
+| `TransactWriteItems` of eleven `Put`s whose items come to 4,194,304 bytes (round 7) | accepted; one byte more: `Transaction payload size cannot exceed 4MB. Payload Size: 4194305` | both refused: `Transaction request exceeds the 4MB transaction size limit` | not asked |
 | `TransactWriteItems` of ten `Update`s writing 390 KB each | accepted | accepted | accepted |
 | the same with eleven | `Transaction payload size cannot exceed 4MB. Payload Size: 4393445` | `Transaction request exceeds the 4MB transaction size limit` | `... Payload Size: 4393214` |
 
@@ -220,11 +220,11 @@ polls until they are active sees them.
 | `DeleteTable` of a table still `CREATING` | `ResourceInUseException: Attempt to change a resource which is still in use: Table is being created: <name>` | deleted |
 | `DescribeTable` after `UpdateTable` added a global index | the table `UPDATING` and the index `CREATING` while DynamoDB allocates it, then the table `ACTIVE` and the index `CREATING` while it backfills | the index `CREATING` |
 | `UpdateTable` deleting that index while the table is `UPDATING` | `ResourceInUseException: Attempt to change a resource which is still in use: Index creation is in resource allocation phase. Retry deletion during backfilling phase or when the index is active. Table: <name> Index: gsi` | deleted |
-| the same while it backfills | taken: the index is `DELETING` | deleted |
+| the same while it backfills | taken: the index is `DELETING` | not asked: it does not backfill |
 | `UpdateTable` deleting another, active index meanwhile | `LimitExceededException: Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table` | deleted |
-| `DeleteTable` while the index is `CREATING`, also once the table is `ACTIVE` again | `ResourceInUseException: Attempt to change a resource which is still in use: Cannot delete table while indexes are being created, updated, or deleted.` | the same |
+| `DeleteTable` while the index is `CREATING`, also once the table is `ACTIVE` again | `ResourceInUseException: Attempt to change a resource which is still in use: Cannot delete table while indexes are being created, updated, or deleted.` | the same, then deleted |
 | `UpdateTimeToLive`: enable, disable at once, enable again | taken (`DescribeTimeToLive` says `ENABLED` at once); `Time to live has been modified multiple times within a fixed interval`; `TimeToLive is already enabled` | the same |
-| `DescribeContinuousBackups` 20 s after enabling point-in-time recovery | the earliest and the latest restorable time are both when it was enabled, in whole seconds | the latest is the current time |
+| `DescribeContinuousBackups` 20 s after enabling point-in-time recovery | the earliest and the latest restorable time are both when it was enabled, in whole seconds | same |
 | `RestoreTableToPointInTime` at the current time then | taken, though it is after the latest restorable time | taken |
 
 The in-memory backend answers like DynamoDB. A table or index is described as being created once
@@ -302,26 +302,26 @@ The in-memory backend answers each as DynamoDB does (`backend/memory/tests.rs` n
 
 | Request (table `pk`, global index on `gk`, local index on `lk`) | DynamoDB | MiniStack 1.6.4 |
 | --- | --- | --- |
-| a `TransactWriteItems` cancelled for its condition, then the identical request with its `ClientRequestToken` | evaluated anew: cancelled again, or applied once the condition holds | cancelled again |
-| the same, then another request with that token | `IdempotentParameterMismatchException: Specified idempotent token was used with different request parameters within the idempotency window`, though nothing was written (the same as after a transaction that was applied) | evaluated |
+| a `TransactWriteItems` cancelled for its condition, then the identical request with its `ClientRequestToken` | evaluated anew: cancelled again, or applied once the condition holds | same |
+| the same, then another request with that token | `IdempotentParameterMismatchException: Specified idempotent token was used with different request parameters within the idempotency window`, though nothing was written (the same as after a transaction that was applied) | evaluated, and cancelled for its condition |
 | `DELETE s :s`, `REMOVE a DELETE s :s`, `REMOVE q.x` of an item that does not exist, alone and in a transaction | taken, nothing stored; 1 write unit, 2 in a transaction | taken; no units in a transaction |
 | `REMOVE a SET c = :one`, `REMOVE a ADD c :one`, no expression | the item is created | same |
 | `REMOVE q.x SET c = :one` of an item that does not exist | `The document path provided in the update expression is invalid for update`; in a transaction a `ValidationError` reason | the item is created |
 | `Query` or `Scan` of the table with `gk.x` or `gk[0]` in its projection or filter; `GetItem`, `BatchGetItem` and `TransactGetItems` projecting it | taken, matches nothing | same |
 | `Query` or `Scan` of the index with `gk.x` in its projection or filter | `Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key: gk` | taken |
-| `UpdateItem` `SET c = gk.x`, `SET gk.x = :one`, `REMOVE gk.x`; `gk.x` in the condition of any single write | refused, `Key: gk` | read as missing |
+| `UpdateItem` `SET c = gk.x`, `SET gk.x = :one`, `REMOVE gk.x`; `gk.x` in the condition of any single write | refused, `Key: gk` | read as missing (`SET gk.x` and `REMOVE gk.x` refused for the document path) |
 | `UpdateItem` `SET c = if_not_exists(gk.x, :one)` | refused, `IndexKey: gk` | taken |
-| the same paths in a `TransactWriteItems` action, and `pk.x` | cancelled, reason `ValidationError`: `... not allowed: IndexKey: gk`, or `Key: pk` | `ConditionalCheckFailed`, or taken |
-| a transaction's `Put` with `pk` missing or a number, `Update` with a key that is a number, `Update` `SET pk = :v` | cancelled, reason `ValidationError`: `One or more parameter values were invalid: Missing the key pk in the item`, `... Type mismatch for key pk expected: S actual: N`, `The provided key element does not match the schema`, `... Cannot update attribute pk. This attribute is part of the key` | mostly refused as a whole |
-| a transaction's `Put` with `gk` `''`, or over 400 KB (also after an action whose condition fails), a condition `a = a`, `SET a = :v, a = :v` | refused as a whole | |
-| a transaction's `Update` growing an item over 400 KB, `ADD` to a string, `SET c = a + :one` and `list_append(a, :l)` of a string `a` | cancelled, reason `ValidationError`: `Item size to update has exceeded the maximum allowed size`, `An operand in the update expression has an incorrect data type` | |
-| `gk` of 2,049 bytes, or `lk` of 1,025, in a `PutItem` or `UpdateItem`, whether the condition holds or not | `One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi` | accepted |
-| the same in a transaction | cancelled with that message as the `ValidationError` reason | accepted |
+| the same paths in a `TransactWriteItems` action, and `pk.x` | cancelled, reason `ValidationError`: `IndexKey: gk`, or `Key: pk` | cancelled as for a missing attribute |
+| a transaction's `Put` with `pk` missing or a number, `Update` with a key that is a number, `Update` `SET pk = :v` | cancelled, reason `ValidationError`: `One or more parameter values were invalid: Missing the key pk in the item`, `... Type mismatch for key pk expected: S actual: N`, `The provided key element does not match the schema`, `... Cannot update attribute pk. This attribute is part of the key` | same for a number; the missing key and `SET pk` taken |
+| a transaction's `Put` with `gk` `''`, or over 400 KB (also after an action whose condition fails), a condition `a = a`, `SET a = :v, a = :v` | refused as a whole | same, but takes `a = a` and cancels for the paths |
+| a transaction's `Update` growing an item over 400 KB, `ADD` to a string, `SET c = a + :one` and `list_append(a, :l)` of a string `a` | cancelled, reason `ValidationError`: `Item size to update has exceeded the maximum allowed size`, `An operand in the update expression has an incorrect data type` | same, but takes `+` and `list_append` |
+| `gk` of 2,049 bytes, or `lk` of 1,025, in a `PutItem` or `UpdateItem`, whether the condition holds or not | `One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi` | accepted when the condition holds |
+| the same in a transaction | cancelled with that message as the `ValidationError` reason | accepted when the condition holds |
 | `UpdateItem` `SET gk = ''` or a number with a failing condition | refused for the index key | `ConditionalCheckFailedException` |
 | arithmetic past 38 digits or a missing parent with a failing condition | the condition fails first | same |
 | `1 + 1E+50`, `1 + 1E-100`, `ADD n :b` alike | `Number overflow. Attempting to store a number with magnitude larger than supported range` | stored |
-| an invalid action beside a `Put` whose condition fails | `[ValidationError, None]` with both on one table, `[ValidationError, ConditionalCheckFailed]` on two (round 6: also on one) | `[ValidationError, None]` |
-| `ADD c :s` with a string; `list_append(:s, :s)` | `1 validation error detected: Invalid UpdateExpression: Incorrect operand type for operator or function; operator: ADD, operand type: STRING, typeSet: ALLOWED_FOR_ADD_OPERAND`; `... operator or function: list_append, operand type: S` | taken, or refused as it is applied |
+| an invalid action beside a `Put` whose condition fails | `[ValidationError, None]` with both on one table, `[ValidationError, ConditionalCheckFailed]` on two (round 6: also on one) | `[ValidationError, None]` (round 6; it takes the index key over the limit) |
+| `ADD c :s` with a string; `list_append(:s, :s)` | `1 validation error detected: Invalid UpdateExpression: Incorrect operand type for operator or function; operator: ADD, operand type: STRING, typeSet: ALLOWED_FOR_ADD_OPERAND`; `... operator or function: list_append, operand type: S` | the first without the envelope; the second taken |
 | `pk = :x AND sk <> :a` as a key condition | `Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression` | accepted |
 
 The in-memory backend answers each as DynamoDB does, with two exceptions. It gives every
@@ -422,4 +422,5 @@ documentation:
   deleted between pages make it skip as many), and refuses some of what DynamoDB refuses and 1.5
   accepted: `DeleteTable` while a global index is being created, a second `UpdateTimeToLive`
   within an hour, and point-in-time restores to the latest restorable time, five minutes behind.
-  DynamoDB refuses the first two with the same messages (round 4, above).
+  DynamoDB refuses the first two with the same messages (round 4, above; the first also during the
+  backfill, where MiniStack deletes the table).
