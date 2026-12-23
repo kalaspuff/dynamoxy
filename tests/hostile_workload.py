@@ -925,6 +925,10 @@ class HookError(Exception):
     """An ``after_*`` hook failed: the write it follows was made, and its caller knows."""
 
 
+class LoadError(Exception):
+    """An ``after_load`` hook failed: the write that returned the item was made, if the call sent one."""
+
+
 @dataclasses.dataclass(eq=False)
 class Entry:
     """A call of a :class:`JournalActor`: ``name`` is what its updates append to the log of each item."""
@@ -966,6 +970,7 @@ class JournalActor(Actor):
         self.pending = [0, 0]  # calls of each instance cut since one was answered
         self.unread = [False, False]  # its last update was applied, and its item not read
         self.repeat: Entry | None = None
+        self.tokens: list[Entry] = []  # calls with a token that were cut: made again after others, too
         self.serial = 0
 
     async def raw(self, number: int) -> dict[str, Any]:
@@ -1028,12 +1033,17 @@ class JournalActor(Actor):
         for number in range(2):
             if self.pending[number] >= SheetActor.ATTEMPTS or (self.unread[number] and self.model in VERSIONED):
                 await self.refresh(number)
-        entry = self.repeat
+        entry, later = self.repeat, self.repeat
         if entry is None or not self.repeatable(entry) or self.random.random() < 0.4:
             entry = self.next()
+        # The first of two cut calls again, by its token: the later one stays pending.
+        earlier = [one for one in self.tokens if one is not self.repeat]
+        again = bool(earlier) and not self.cuts.late and self.random.random() < 0.3
+        if again:
+            entry = self.random.choice(earlier)
         self.repeat = None
         saves = "save()" in entry.kind or "a save" in entry.kind or entry.kind == "put()"
-        if saves or self.random.random() < 0.2:  # an update may find a change that was not saved
+        if saves or (not again and self.random.random() < 0.2):  # an update may find a change that was not saved
             self.items[entry.items[0]].note = f"{SECRET} note {entry.name}"
         notes = [self.items[number].note for number in entry.items]
         if entry.kind == "patch()":
@@ -1045,7 +1055,10 @@ class JournalActor(Actor):
         # Refused before it is sent: a write of the whole of an item whose instance is behind it.
         whole = [saves] + ["a save" not in entry.kind and saves] * (len(behind) - 1)
         refused = any(one and all_of_it for one, all_of_it in zip(behind, whole, strict=True))
-        expected: list[type[Exception]] = [HookError]
+        expected: list[type[Exception]] = [HookError, LoadError]
+        if again:  # others wrote since, and the token may not tell any more
+            expected += [dynamoxy.IdempotentParameterMismatchError, dynamoxy.ConditionalCheckFailedError]
+            expected += [dynamoxy.TransactionCanceledError]
         if refused:
             expected.append(dynamoxy.ConditionalCheckFailedError)
         if entry.kind == "refused save()":
@@ -1053,13 +1066,24 @@ class JournalActor(Actor):
         if entry.kind.startswith("transaction"):  # which settle nothing
             expected += [dynamoxy.TransactionCanceledError] * cut
             expected += [dynamoxy.ConditionalCheckFailedError] * (cut and entry.token is not None)
+        before = [self.stored[number] for number in entry.items]
         outcome = await self.call(
             f"{entry.kind} {entry.name} of {entry.items}", lambda: self.make(entry, notes), *expected, write=True
         )
         failed = outcome.error if isinstance(outcome, Refused | Unknown) else None
         if failed is not None and not isinstance(failed, HookError):
-            if isinstance(outcome, Unknown):
+            if isinstance(failed, LoadError):
+                # Told that the write was made; or an earlier one was found, and nothing was sent.
+                made = any(one is not self.stored[number] for one, number in zip(before, entry.items, strict=True))
+                self.repeat = None if made else entry
+                for number in entry.items:
+                    self.pending[number] += 1
+                    state = self.repository.schema.state(self.items[number])
+                    self.unread[number] |= made or (state is not None and state.behind)
+            elif isinstance(outcome, Unknown):
                 self.repeat = entry
+                if entry.token is not None and entry not in self.tokens:
+                    self.tokens = [*self.tokens[-2:], entry]
                 for number in entry.items:
                     self.pending[number] += 1
                     self.unread[number] |= "was applied" in str(failed)
@@ -1073,6 +1097,15 @@ class JournalActor(Actor):
             self.problem(f"{entry.kind} {entry.name} of an instance behind its item was answered")
         if entry.kind == "refused save()":
             self.problem("a save() whose condition is false was answered")
+        self.tokens = [one for one in self.tokens if one is not entry]
+        if again:
+            for number in entry.items:
+                if entry.name not in self.logs[number]:
+                    self.problem(f"{entry.kind} {entry.name} did not reach item {number} when it was made again")
+                state = self.repository.schema.state(self.items[number])
+                self.unread[number] |= state is not None and state.behind
+            self.repeat = later
+            return
         for position, number in enumerate(entry.items):
             self.answered(entry, position, number, notes[position])
 
@@ -1096,7 +1129,7 @@ class JournalActor(Actor):
         await self.cuts.land()
         item, failed = self.items[number], True
         while failed:
-            outcome = await self.call("refresh()", lambda: self.repository.refresh(item), write=False)
+            outcome = await self.call("refresh()", lambda: self.repository.refresh(item), LoadError, write=False)
             failed = isinstance(outcome, Refused | Unknown)
         self.pending[number], self.unread[number] = 0, False
         self.repeat = None
@@ -1177,7 +1210,8 @@ class Cuts:
         #: The call that requests are for, and what is told of it after each write that was applied.
         self.call: Any = None
         self.wrote = wrote
-        self.hook_errors = 0.0  # the share of hooks that fail by themselves
+        self.hook_errors = 0.0  # the share of after_* hooks that fail by themselves
+        self.load_errors = 0.0  # and of after_load hooks
         self.late: list[Callable[[], Awaitable[Any]]] = []
         client.use(self)
         for model in SHEETS:
@@ -1189,6 +1223,10 @@ class Cuts:
             raise asyncio.CancelledError
         if self.hook_errors and self.random.random() < self.hook_errors:
             raise HookError
+
+    def load(self, _instance: Any, _context: Any) -> None:
+        if self.random.random() < self.load_errors:
+            raise LoadError
 
     async def land(self) -> None:
         """The requests that are on their way arrive."""
@@ -1249,6 +1287,10 @@ async def run_journals(
     actor.direct = direct
     actor.cuts = Cuts(client, seed, rate, wrote=actor.wrote)
     actor.cuts.hook_errors = 0.05
+    if actor.random.random() < 0.5:  # without such hooks, items are decoded into the instance itself
+        actor.cuts.load_errors = 0.05
+        for model in SHEETS:
+            client.hook("after_load", model)(actor.cuts.load)
     await actor.start()
     await actor.run(steps, None)
     return result
