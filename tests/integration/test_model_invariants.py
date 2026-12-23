@@ -21,10 +21,11 @@ After every step a raw scan of the table must hold what the reference model hold
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Iterable, Iterator
 from datetime import datetime
 from typing import Annotated, Any, ClassVar
 
+import pytest
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, invariant, rule
 
@@ -833,3 +834,42 @@ TestMembers = MemberMachine.TestCase
 TestMembers.settings = machine_settings(25)
 TestPydanticMembers = PydanticMemberMachine.TestCase
 TestPydanticMembers.settings = machine_settings(15)
+
+
+def refused_then_updated(machine: MemberMachine) -> Held:
+    """The steps of #449: an update of a unique field, cut while its item is read back, on an instance never loaded."""
+    values = Values("b@x", "h1")
+    other = Held("other", machine.new("m3", values))
+    machine.race_next(Step("create", "m3", held=other, values=values))
+    held = Held("held", machine.new("m3", Values(EMAILS[0])))
+    machine.attempt(Operation([machine.instance_step("save", held)]))  # refused: the other writer created the item
+    assert not held.instance.is_loaded
+    machine.fault_next("cancel_after_call_3")
+    chosen = (Action("remove_handle"), Action("increment", 1))
+    machine.attempt(Operation([machine.instance_step("update", held, chosen=chosen)]))
+    assert (held.instance.handle, held.instance.visits) == (None, 1), "it took what the update left"
+    return held
+
+
+@pytest.fixture
+def members() -> Iterator[MemberMachine]:
+    machine = MemberMachine()
+    yield machine
+    machine.teardown()
+
+
+def test_a_create_settles_an_update_cut_while_its_item_is_read_back(members: MemberMachine) -> None:
+    held = refused_then_updated(members)
+    before = members.reference
+    members.attempt(Operation([members.instance_step("create", held)]))
+    assert members.reference == before, "it wrote nothing"
+    members.consistent()
+
+
+def test_an_update_cut_while_its_item_is_read_back_counts_once_when_it_is_made_again(members: MemberMachine) -> None:
+    held = refused_then_updated(members)
+    for visits in (1, 2):  # the same call again is the cut one; a third is another
+        chosen = (Action("remove_handle"), Action("increment", 1))
+        members.attempt(Operation([members.instance_step("update", held, chosen=chosen)]))
+        assert members.reference["m3"].visits == visits
+    members.consistent()
