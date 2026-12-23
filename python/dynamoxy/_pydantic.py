@@ -643,6 +643,15 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
         # with extra="allow", revalidate_instances="always").
         __slots__ = (_STATE,)
 
+        def copy(self, *, include: Any = None, **options: Any) -> Self:
+            # Pydantic's deprecated copy(), which does not go through __copy__(). As long as pydantic has it, its
+            # copies are loaded and partial as the instance is; one of some fields only (include=) is a new instance.
+            clone = super().copy(include=include, **options)
+            state = state_of(self)
+            if state is not None and include is None:
+                _set_state(clone, copy.copy(state))
+            return clone
+
     # Copies and pickles are made by pydantic, which does not know the slot.
 
     @override
@@ -758,7 +767,10 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
 #: Names of the model API (methods and properties of ``PydanticModel``), which fields cannot take.
 #: Pydantic's own names (``model_*``) are pydantic's to protect.
 _MODEL_API = frozenset(
-    name for klass in (PydanticModel, _Persistence) for name in vars(klass) if not name.startswith(("_", "model_"))
+    name
+    for klass in (PydanticModel, _Persistence)
+    for name in vars(klass)
+    if not name.startswith(("_", "model_")) and name != "copy"  # pydantic's own too
 )
 
 

@@ -508,6 +508,32 @@ async def test_every_kind_of_copy_keeps_a_state_of_its_own(client: dynamoxy.Clie
         assert not one.is_loaded
 
 
+@pytest.mark.filterwarnings("ignore:The `copy` method is deprecated", "ignore:Field name .copy. in")
+async def test_pydantics_deprecated_copy_keeps_the_state(client: dynamoxy.Client) -> None:
+    await client.create_tables(Forbidding)
+    items = client.model(Forbidding)
+    state: Any = schema_of(Forbidding).state
+    loaded = await items.create(Forbidding(id="1", secret="a", tags=["x"]))
+    options: list[dict[str, Any]] = [{}, {"deep": True}, {"update": {"tags": ["y"]}}, {"exclude": {"tags"}}]
+    for clone in [loaded.copy(**given) for given in options]:  # ty: ignore[deprecated]
+        assert clone.is_loaded
+        assert state(clone) is not state(loaded)
+        assert state(clone).repository is state(loaded).repository
+    assert not loaded.copy(include={"id"}).is_loaded  # ty: ignore[deprecated]
+    clone = loaded.copy(update={"secret": "b"})  # ty: ignore[deprecated]
+    await clone.save()
+    assert (await items.get_or_raise(dynamoxy.attr(Forbidding.id).eq("1"), consistent=True)).secret == "b"
+    [partial] = await items.scan().project(dynamoxy.attr(Forbidding.tags), as_model=True).all()
+    with pytest.raises(ValueError, match="only the fields a projection read"):
+        await items.save(partial.copy())  # ty: ignore[deprecated]
+
+    class Named(dynamoxy.PydanticModel, table="pydantic-named-copy"):
+        id: Annotated[str, dynamoxy.PartitionKey()]
+        copy: str = "a field may have the name"  # type: ignore[assignment]  # pyrefly: ignore
+
+    assert Named(id="1").copy == "a field may have the name"
+
+
 async def test_pickles_of_earlier_versions_are_read(client: dynamoxy.Client) -> None:
     await client.create_tables(Forbidding)
     loaded = await client.model(Forbidding).create(Forbidding(id="1"))
