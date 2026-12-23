@@ -47,6 +47,8 @@ from dynamoxy.codecs import (
     ListCodec,
     LiteralCodec,
     OptionalCodec,
+    RefusedByPydanticError,
+    RootModelCodec,
     SetCodec,
     _check_datetime_format,
     _decoder,
@@ -1571,6 +1573,29 @@ class ModelSchema:
             item[self.type_attribute] = self.entity
         return item
 
+    @functools.cached_property
+    def _documents(self) -> tuple[FieldSpec, ...]:
+        return tuple(spec for spec in self.fields.values() if _holds_documents(spec.codec))
+
+    def check_documents(self, item: Mapping[str, Any]) -> None:
+        """Refuses an ``item`` to write whose nested documents could not be read back.
+
+        They were validated when they were made, and nothing saw what changed in place inside them since
+        (``box.inner.sizes.append("x")``).
+
+        Raises:
+            ValidationError: Naming every such field.
+        """
+        errors: list[FieldError] = []
+        for spec in self._documents:
+            encoded = item.get(spec.attribute)
+            if encoded is not None and (problem := unreadable(spec.codec, encoded)) is not None:
+                errors.append(FieldError(spec.name, problem))
+        if errors:
+            raise validation_error(
+                f"{self.model.__name__} is invalid: " + "; ".join(str(problem) for problem in errors), errors
+            )
+
     def encode_field(self, spec: FieldSpec, value: Any) -> Any:
         """``value`` of a field in its stored form.
 
@@ -2782,3 +2807,27 @@ def collect_hooks(model: type[Any]) -> tuple[list[Callable[[Any], None]], dict[H
             else:
                 hooks[mark].append(function)
     return validators, hooks
+
+
+def _holds_documents(codec: object) -> bool:
+    inner = getattr(codec, "inner", None)
+    return isinstance(codec, (DocumentCodec, RootModelCodec)) or (isinstance(inner, Codec) and _holds_documents(inner))
+
+
+def unreadable(codec: Any, encoded: Any) -> str | None:
+    """Why ``codec`` could not read back a value it encoded, if that holds nested documents (``None``: it can).
+
+    The text quotes no value, which may be personal data.
+    """
+    if not _holds_documents(codec):
+        return None
+    try:
+        codec.decode(encoded)
+    except (ValueError, TypeError, ArithmeticError, ValidationError) as error:
+        if isinstance(error, ValidationError) and error.errors:
+            problem = "; ".join(map(str, error.errors)).replace("a stored ", "a ")
+        else:
+            told = next((one for one in (error, error.__cause__) if isinstance(one, RefusedByPydanticError)), None)
+            problem = str(told) if told is not None else f"it does not read back as {codec.describe()}"
+        return f"holds an invalid value: {problem}"
+    return None

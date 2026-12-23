@@ -125,6 +125,7 @@ from dynamoxy.expressions import (
     and_,
     as_condition,
     or_,
+    stored_literals,
 )
 from dynamoxy.query import (
     ItemCheck,
@@ -147,6 +148,7 @@ from dynamoxy.schema import (
     prefix_of,
     registry_generation,
     schema_of,
+    unreadable,
 )
 
 if TYPE_CHECKING:
@@ -1327,6 +1329,7 @@ class Repository[M]:
             if value is not None and (stored := codec.validate(value)) is not value:
                 changes[name] = stored  # the instance holds what a read returns
         item = schema._encode_rendered(values)
+        schema.check_documents(item)
         schema.check_prefix(item)
         schema.check_claims(item)
         if mode != "create":
@@ -1348,6 +1351,18 @@ class Repository[M]:
             item[WRITE_ID_ATTRIBUTE] = new_write_id(write_seed)
         check_item_size(item, f"a {self.model_class.__name__} item")
         return item, changes, expected
+
+    def _check_readable(self, spec: FieldSpec, codec: object, encoded: Any) -> None:
+        """Refuses a value that an update stores in ``spec`` and that could not be read back (see :func:`unreadable`).
+
+        Raises:
+            ValidationError: It holds a nested document with an invalid value, changed in place.
+        """
+        problem = unreadable(codec, encoded)
+        if problem is not None:
+            raise validation_error(
+                f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)]
+            )
 
     def _check_default(self, spec: FieldSpec, action: UpdateAction) -> None:
         """Checks the value ``set_if_not_exists()`` would store as a value set outright is checked.
@@ -2085,6 +2100,9 @@ class Repository[M]:
                     raise ValueError(f"{self.model_class.__name__}.{spec.name} is immutable")
                 first.append(action.path)
             touched[spec.name] = spec
+            encoder = spec.codec if len(elements) == 1 else action.path._encoder
+            for codec, value in stored_literals(action.operand, encoder) if action.kind == "SET" else ():
+                self._check_readable(spec, codec, value)
             if len(elements) == 1:
                 is_literal, value = action.literal()
                 if is_literal and value is not None:
@@ -2511,6 +2529,7 @@ class Repository[M]:
             encoded = schema.encode_field(spec, value)
             if encoded is None or (isinstance(encoded, (set, frozenset)) and not encoded):
                 continue
+            self._check_readable(spec, spec.codec, encoded)
             actions.append(schema._path(spec.attribute).set_if_not_exists(encoded))
         if missing:
             names = ", ".join(missing)

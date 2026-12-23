@@ -593,6 +593,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An `Any` field with `default=None` can be `None`, as an `X | None` field: its constructor refused its
   own default (`must not be None`), and `set(None)` and `remove()` were refused with the advice to
   give the field a default.
+- `save()`, `put()`, `create()` and `update()`, also in batches and transactions, stored an invalid value that was
+  put into a nested document in place (`box.inner.sizes.append("x")`), and the item did not decode any more. They
+  raise `ValidationError` naming the field, as for the model's own lists (#416).
 - A naive `datetime` in an instance of a nested pydantic model, or given to a path into a list or map
   (`Model.times[0] == value`, `Model.marks["start"].set(value)`), was taken for a time in the time zone of
   the process and stored so; in the key of a pydantic model's instance, `delete()`, `update()` and
