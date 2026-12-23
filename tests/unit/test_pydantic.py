@@ -59,7 +59,7 @@ def test_replace_validates_changes_and_keeps_the_stored_item() -> None:
     changed = stored.__replace__(folders=["archive"])
     assert (changed.folders, stored.folders) == (["archive"], ["inbox", "work"])
     assert changed.is_loaded, "a duplicate of a loaded instance, like copy.copy() and model_copy()"
-    assert changed.__dict__["__dynamoxy_state__"] is not stored.__dict__["__dynamoxy_state__"]
+    assert schema_of(Mailbox).state(changed) is not schema_of(Mailbox).state(stored)
     with pytest.raises(pydantic.ValidationError):
         stored.__replace__(folders="not a list")  # pydantic's own __replace__ validates nothing
     with pytest.raises(TypeError, match=r"copy\.replace\(\) of a Mailbox got unexpected field\(s\) 'nope'"):

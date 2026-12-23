@@ -532,6 +532,14 @@ def _deep(value: Any, memo: dict[int, Any]) -> Any:
     return _copy.deepcopy(value, memo)
 
 
+def state_of(instance: Any) -> ModelState | None:
+    """The persistence state of a native instance (in its ``__dict__``) or a pydantic one (in a slot), if it has any."""
+    try:
+        return object.__getattribute__(instance, _STATE)  # not getattr(): pydantic would look at extra values
+    except AttributeError:
+        return None
+
+
 def _refuse_partial_copy(instance: Any) -> None:
     """Refuses ``copy.replace()`` of an instance that holds only the fields a projection read.
 
@@ -540,7 +548,7 @@ def _refuse_partial_copy(instance: Any) -> None:
     Raises:
         ValueError: The instance is partial.
     """
-    state = instance.__dict__.get(_STATE)
+    state = state_of(instance)
     if state is not None and state.partial:
         raise ValueError(
             f"copy.replace() of a {type(instance).__name__}: this instance holds only the fields a projection read "
@@ -1361,7 +1369,7 @@ def _repository_of(instance: Any, method: str, repository_method: str) -> Reposi
     Raises:
         RuntimeError: No repository read or wrote the instance, and no client is set.
     """
-    state = instance.__dict__.get(_STATE)
+    state = state_of(instance)
     repository = state.repository if state is not None else None
     if repository is None:
         model = type(instance)

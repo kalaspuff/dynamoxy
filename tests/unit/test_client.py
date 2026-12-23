@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import logging
+import sys
+import traceback
 import typing
 import warnings
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
 from typing import Any, assert_type
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
 
 import dynamoxy
-from dynamoxy import _utils, testing
+from dynamoxy import _core, _utils, testing
 from dynamoxy._utils import deprecated_backport
 from tests.models import Customer, Event, LineItem, Order, User
 
@@ -691,3 +696,87 @@ async def test_async_hooks_are_bounded_by_hook_tasks(caplog: pytest.LogCaptureFi
     await client.events.drain()
     assert len(started) == bound + 1, "below the bound again: delivered"
     await client.close()
+
+
+@pytest.mark.parametrize("traced", [False, True])
+async def test_an_error_keeps_no_core_client(traced: bool) -> None:
+    """An error the application keeps (a logger, ``sys.last_exc``) must not keep the connections of a closed client."""
+    client = testing.memory_client(telemetry=dynamoxy.Telemetry(tracer_provider=TracerProvider()) if traced else None)
+    table = client.table("missing")
+    testing.inject_fault(client, operation="Scan", latency=60)
+
+    async def cancelled() -> None:
+        async with asyncio.timeout(0.01):
+            await table.scan().all()
+
+    async def raised(call: Awaitable[object]) -> BaseException:
+        with pytest.raises((dynamoxy.DynamoxyError, TimeoutError)) as caught:
+            await call
+        return caught.value
+
+    hold = asyncio.Event()
+
+    @client.on("operation.failed")
+    async def slow_hook(event: dynamoxy.Event) -> None:
+        await hold.wait()
+
+    async def cancelled_hooks() -> None:
+        async with asyncio.timeout(0.01):
+            await client.wait_for_hooks()
+
+    async def cancelled_close() -> None:
+        async with asyncio.timeout(0.01):
+            await client.close()
+
+    errors: list[BaseException | None] = [
+        await raised(table.get({"pk": "a"})),
+        await raised(table.wait_until_active(timeout=0)),
+        await raised(cancelled()),
+        await raised(cancelled_hooks()),
+        await raised(cancelled_close()),
+    ]
+    seen = 0
+    while errors:
+        error = errors.pop()
+        if error is None:
+            continue
+        errors += [error.__cause__, error.__context__]
+        for frame, _ in traceback.walk_tb(error.__traceback__):
+            seen += 1
+            kept = [name for name, value in frame.f_locals.items() if isinstance(value, _core.CoreClient)]
+            assert not kept, f"{frame.f_code.co_qualname} keeps the core client in {kept}"
+    assert seen > 10
+
+
+async def test_a_cancelled_close_keeps_no_core_client() -> None:
+    """Also not through the event pump it was ending, whose task keeps the traceback it ended with."""
+    async with testing.memory_client() as client:
+        core = client._core_client
+        assert core is not None
+        client.on("operation.failed", lambda event: asyncio.sleep(60))
+        with pytest.raises(dynamoxy.ResourceNotFoundError):
+            await client.table("missing").get({"pk": "a"})
+
+        kept: list[BaseException] = []
+        try:
+            async with asyncio.timeout(0.01):
+                await client.close()
+        except TimeoutError as error:
+            kept.append(error)
+        assert kept
+        assert client.closed
+        references = sys.getrefcount(core)
+        kept.clear()
+        gc.collect()  # the error and the frame of close() refer to each other
+        assert sys.getrefcount(core) == references, "the error of close() kept the core client"
+
+
+async def test_a_call_refused_while_the_client_closes_keeps_no_core_client() -> None:
+    """``close()`` refuses calls before it has dropped the core client: their errors must not keep it."""
+    client = testing.memory_client()
+    await client.connect()
+    client._closed = True  # as close() has it while it waits for the event pump to end
+    with pytest.raises(dynamoxy.ShutdownError) as caught:
+        await client.table("items").get({"pk": "a"})
+    frames = [frame for frame, _ in traceback.walk_tb(caught.value.__traceback__)]
+    assert not [frame for frame in frames for value in frame.f_locals.values() if isinstance(value, _core.CoreClient)]
