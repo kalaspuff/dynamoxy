@@ -10,7 +10,9 @@
 # PartiQL errors for items that exist, PartiQL pages, Time to Live of a table created again, item
 # collection metrics and binary values. ROUND 4 asks what MiniStack 1.6 began to refuse:
 # DeleteTable while a table or an index is being created, a second UpdateTimeToLive within the
-# hour, and the window of point-in-time restores (about 10 minutes, waiting for an index). ROUND 5
+# hour, and the window of point-in-time restores; it also asks how a table answers reads and
+# writes while it is being created, and whether an index can be deleted while another is being
+# created. ROUND 5
 # asks what a parallel scan does with an ExclusiveStartKey another segment returned (issue #328):
 # DynamoDB's documentation says a Scan "must specify the same segment whose previous Scan returned"
 # it, not whether it refuses another (dynamoxy refuses such cursors before the request). ROUND 6
@@ -22,15 +24,17 @@
 # DynamoDB keeps the ClientRequestToken of a transaction it cancelled (issue #381, ADR 0046),
 # updates of an item that does not exist, paths into index keys in every kind of read and write,
 # which validation errors of a transaction refuse it as a whole and which cancel it with a reason,
-# index keys over the key size limits in single writes and transactions, and the emulators'
-# remaining disagreements (docs/parity, "Differential fuzzing").
+# index keys over the key size limits in single writes and transactions, the 4 MB limits of
+# transactions at the byte, and the emulators' remaining disagreements (docs/parity,
+# "Differential fuzzing").
 #
 # It creates a few tables named dynamoxy-probe-<random>-*, writes to them, and deletes them at the
 # end (also when interrupted: Ctrl-C once, then let the cleanup finish; it lists any table it could
 # not delete, with the command that does). It costs cents: on-demand tables (round 1 also has one provisioned
 # at 1 read and 1 write unit for a few minutes). Round 1 takes 15-30 minutes, mostly waiting for
-# index creation and billing switches; round 2 about 5; round 4 about 15 (point-in-time restores);
-# rounds 5, 6 and 7 a few minutes each, mostly waiting for their tables. Every request and answer goes to
+# index creation and billing switches; round 2 about 5; round 4 15-40 (two indexes and a
+# point-in-time restore); rounds 5, 6 and 7 a few minutes each, mostly waiting for their tables.
+# Rounds use tables of their own, so several may run at the same time. Every request and answer goes to
 # dynamoxy-probe-<round>-<time>.log, with 12-digit numbers (account ids) replaced by <account>;
 # send that file back.
 #
@@ -643,13 +647,47 @@ probe binary-300k "PutItem of an item with 300 KB of binary (400 KB as base64)" 
 }
 
 round4() {
-log "## DeleteTable while the table is CREATING"
-create "$P-del" --billing-mode PAY_PER_REQUEST --attribute-definitions AttributeName=pk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH
+log "## DeleteTable while the table is CREATING (the table has a global index gsi0 from the start)"
+local del_args=(--billing-mode PAY_PER_REQUEST --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=g0,AttributeType=S
+    --key-schema AttributeName=pk,KeyType=HASH
+    --global-secondary-indexes '[{"IndexName": "gsi0", "KeySchema": [{"AttributeName": "g0", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}}]')
+create "$P-del" "${del_args[@]}"
 probe del-creating "DeleteTable of a table still CREATING" delete-table --table-name "$P-del"
 log "status: $(status "$P-del")"
 if [ "$(status "$P-del")" = "MISSING" ]; then # deleted (an emulator, whose tables are active at once)
-    probe setup "create $P-del again" create-table --table-name "$P-del" --billing-mode PAY_PER_REQUEST \
-        --attribute-definitions AttributeName=pk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH >/dev/null
+    probe setup "create $P-del again" create-table --table-name "$P-del" "${del_args[@]}" >/dev/null
+fi
+
+log "## Reads and writes of a table still CREATING"
+create "$P-new" --billing-mode PAY_PER_REQUEST --attribute-definitions AttributeName=pk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH
+probe creating-describe "DescribeTable right after CreateTable" describe-table --table-name "$P-new"
+probe creating-put "PutItem into the table still CREATING" put-item --table-name "$P-new" --item '{"pk": {"S": "a"}}'
+probe creating-get "GetItem of the table still CREATING" get-item --table-name "$P-new" --key '{"pk": {"S": "a"}}'
+probe creating-query "Query of the table still CREATING" query --table-name "$P-new" --key-condition-expression "pk = :a" \
+    --expression-attribute-values '{":a": {"S": "a"}}'
+probe creating-scan "Scan of the table still CREATING" scan --table-name "$P-new"
+log "status after them: $(status "$P-new")"
+wait_active "$P-new"
+probe creating-get-active "GetItem of that item once the table is ACTIVE" get-item --table-name "$P-new" --key '{"pk": {"S": "a"}}' --consistent-read
+probe setup "add an index to $P-new" update-table --table-name "$P-new" --attribute-definitions AttributeName=g,AttributeType=S \
+    --global-secondary-index-updates '[{"Create": {"IndexName": "gsi", "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}}}]' >/dev/null
+log "status: $(status "$P-new")"
+probe del-index-itself-creating "UpdateTable deleting that index while it is still CREATING" update-table --table-name "$P-new" \
+    --global-secondary-index-updates '[{"Delete": {"IndexName": "gsi"}}]'
+log "status: $(status "$P-new")"
+local st
+for _ in $(seq 900); do # until the index is backfilling (DynamoDB's guide: deletable then), ACTIVE or gone
+    st=$(status "$P-new")
+    case "$st" in *" gsi=CREATING/backfilling"* | *" gsi=ACTIVE"* | *" gsi=DELETING"* | MISSING) break ;; *" gsi="*) ;; *) break ;; esac
+    sleep 1
+done
+log "status: $st"
+if [[ "$st" == *" gsi=CREATING/backfilling"* ]]; then
+    probe del-index-itself-backfilling "UpdateTable deleting that index while it is backfilling" update-table --table-name "$P-new" \
+        --global-secondary-index-updates '[{"Delete": {"IndexName": "gsi"}}]'
+    log "status: $(status "$P-new")"
+else
+    log "(del-index-itself-backfilling not asked: the index was not seen backfilling)"
 fi
 wait_active "$P-del"
 
@@ -658,8 +696,11 @@ probe setup "add an index" update-table --table-name "$P-del" --attribute-defini
     --global-secondary-index-updates '[{"Create": {"IndexName": "gsi", "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}}}]' >/dev/null
 probe del-index-creating "DeleteTable while the index is CREATING" delete-table --table-name "$P-del"
 log "status: $(status "$P-del")"
+probe del-other-index-creating "UpdateTable deleting gsi0 (ACTIVE) while gsi is CREATING" update-table --table-name "$P-del" \
+    --global-secondary-index-updates '[{"Delete": {"IndexName": "gsi0"}}]'
+log "status: $(status "$P-del")"
 for _ in $(seq 300); do # until the table is ACTIVE again, the index still CREATING (or gone)
-    case "$(status "$P-del")" in "ACTIVE gsi=CREATING"* | MISSING | "ACTIVE gsi=ACTIVE") break ;; esac
+    case "$(status "$P-del")" in "ACTIVE"*" gsi=CREATING"* | MISSING | "ACTIVE"*" gsi=ACTIVE"*) break ;; esac
     sleep 2
 done
 log "status: $(status "$P-del")"
@@ -933,6 +974,21 @@ for name, (table, too_long, longest) in oversized.items():
     write(f"tx-{name}-big-update-fails", [update(ob, f"SET {name} = :v", fails[0], {":v": s(too_long), **fails[1]}, table=table)])
     write(f"tx-{name}-big-update-other-fails", [update(ob, f"SET {name} = :v", holds_update, {":v": s(too_long)}, table=table), put({"pk": s("p3")}, *fails)])
 
+# The 4 MB limits of transactions at the byte, as 4 MiB (4,194,304 bytes) of item sizes: items
+# m00..m10 come to exactly 4 MiB (each pk "mNN" and z: 6 bytes and the z's), m11 is m10 one byte
+# larger, so m00..m09 with m11 come to 4 MiB and one byte.
+def mib_item(i, extra=0):
+    return {"pk": s(f"m{i:02}"), "z": s("z" * ((381_304 if i >= 10 else 381_300) - 6 + extra))}
+mib = [mib_item(i) for i in range(11)]
+mib_plus = mib[:10] + [mib_item(11, 1)]
+assert sum(2 + 3 + 1 + len(i["z"]["S"]) for i in mib) == 4_194_304
+write("tw-4mib", [put(i) for i in mib])
+write("tw-4mib-plus", [put(i) for i in mib_plus])
+for i, item in enumerate(mib + mib_plus[-1:]):
+    write(f"item-m{i:02}", item)
+write("tget-4mib", [{"Get": {"TableName": t, "Key": {"pk": i["pk"]}}} for i in mib])
+write("tget-4mib-plus", [{"Get": {"TableName": t, "Key": {"pk": i["pk"]}}} for i in mib_plus])
+
 # What QUIRKS still takes from the documentation or DynamoDB Local alone.
 write("empty-key-tget", [{"Get": {"TableName": t, "Key": key("")}}])
 write("empty-key-batch-write", {t: [{"PutRequest": {"Item": {"pk": s(""), "a": s("s")}}}]})
@@ -1113,6 +1169,17 @@ for name in gk lk; do
     probe "$name-big-count" "Scan counting the items stored with $name over the limit" scan --table-name "$table" --consistent-read \
         --select COUNT --filter-expression "size($name) > :n" --expression-attribute-values "{\":n\": {\"N\": \"$([ "$name" = gk ] && echo 2048 || echo 1024)\"}}"
 done
+
+log "## The 4 MB limits of transactions at the byte (4 MiB of item sizes, and one byte more)"
+for id in 00 01 02 03 04 05 06 07 08 09 10 11; do
+    probe setup "item m$id (381 KB)" put-item --table-name "$T" --item "file://$TMP/item-m$id.json" >/dev/null
+done
+r7_tx tw-4mib "TransactWriteItems of eleven Puts (m00..m10, written again) whose items come to 4,194,304 bytes" tw-4mib
+r7_tx tw-4mib-plus "TransactWriteItems of eleven Puts (m00..m09, m11) whose items come to 4,194,305 bytes" tw-4mib-plus
+probe tget-4mib "TransactGetItems of eleven items of 4,194,304 bytes in all" transact-get-items --transact-items "file://$TMP/tget-4mib.json" \
+    --query 'length(Responses)'
+probe tget-4mib-plus "TransactGetItems of eleven items of 4,194,305 bytes in all" transact-get-items --transact-items "file://$TMP/tget-4mib-plus.json" \
+    --query 'length(Responses)'
 
 log "## What QUIRKS takes from the documentation or DynamoDB Local alone"
 probe empty-key-get "GetItem of the key pk = ''" get-item --table-name "$T" --key '{"pk": {"S": ""}}'

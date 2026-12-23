@@ -1023,7 +1023,8 @@ class Order(Model, table="app", entity="Order"):
 - `client.create_tables(Customer, Order)` creates the shared table once, with every index.
 - Existing layouts without `_type`: `entity=dynamoxy.SortKeyPrefix("round#")` (the model's items
   are those whose sort key starts with it: queries add `begins_with`, scans filter, writes and keys
-  without the prefix, `get()`'s too, raise `ValidationError`) or
+  without the prefix, `get()`'s too, raise `ValidationError`; of nested prefixes, `order#` and
+  `order#line#`, the longest has an item, and the other model neither reads nor writes it) or
   `entity=dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
   index key, declared `field(template="plan")`). Collections, `from_item()` and
   `streams.changes()` tell items apart the same way. When the old items do not store the values
