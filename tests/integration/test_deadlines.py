@@ -42,7 +42,7 @@ async def test_calls_after_the_deadline_are_not_sent(
         assert not block.expired
         remaining = block.remaining
         assert remaining is not None
-        assert 29 < remaining <= 30
+        assert 29 < remaining <= 30, "never more than the block's length, even when both clock reads fall in one tick"
         assert await events.get(Event.stream.eq("s"), Event.seq.eq(1), consistent=True) is not None
 
 
@@ -64,6 +64,17 @@ async def test_every_call_of_a_table_ends_by_the_deadline(
                 await call
     await table.tag({"team": "a"})
     assert await table.tags() == {"team": "a"}
+
+
+def test_the_remaining_time_never_exceeds_the_blocks_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Both clock reads in one tick (Windows' monotonic clock ticks about every 15 ms): at this
+    # reading, (now + 30) - now is 30.000000000000455.
+    now = 4087.501721
+    assert (now + 30) - now > 30
+    monkeypatch.setattr(dynamoxy.client.time, "monotonic", lambda: now)
+    with dynamoxy.deadline(30) as block:
+        assert block.remaining == 30
+        assert not block.expired
 
 
 async def test_nested_deadlines_keep_the_earliest() -> None:
