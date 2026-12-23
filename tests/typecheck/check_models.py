@@ -374,6 +374,36 @@ async def decode_errors(client: dynamoxy.Client) -> None:
     await client.model(User).batch_get(keys, on_decode_error=no_item)  # type: ignore[arg-type]
 
 
+async def rewrites(client: dynamoxy.Client) -> None:
+    def upgrade(user: User) -> User | None: ...
+
+    async def upgrade_later(user: User) -> User:
+        return user
+
+    def another_model(order: Order) -> Order | None: ...
+
+    def another_result(user: User) -> Order:
+        return Order(customer_id=user.user_id, order_id="o1")
+
+    async def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> User | None: ...
+
+    def report(error: Exception, user: User) -> None: ...
+
+    async def progress(result: dynamoxy.RewriteResult) -> None: ...
+
+    users = client.model(User)
+    result = await users.rewrite(upgrade, segments=4, max_read_units=12.5, after=None, on_error=report)
+    assert_type(result, dynamoxy.RewriteResult)
+    assert_type((result.read, result.cursor), tuple[int, str | None])
+    await users.rewrite(upgrade_later, on_decode_error=convert, on_progress=progress)
+    await users.rewrite(lambda user: None, on_decode_error=lambda error, item: users.from_item(item))
+    await client.model(Wallet).rewrite(lambda wallet: wallet if wallet.balance else None)
+    await users.rewrite(another_model)  # type: ignore[arg-type]
+    await users.rewrite(another_result)  # type: ignore[arg-type]
+    await users.rewrite(upgrade, on_decode_error=upgrade)  # type: ignore[arg-type]
+    await users.rewrite(upgrade, after=3)  # type: ignore[arg-type]
+
+
 class Status(StrEnum):
     OPEN = "open"
     CLOSED = "closed"

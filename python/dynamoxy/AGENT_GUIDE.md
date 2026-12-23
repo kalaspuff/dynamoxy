@@ -1327,19 +1327,73 @@ For queue consumers that may see a message twice, make the write conditional on 
 ### Migrations of stored data
 
 Add new fields with defaults (old items decode with the default; `X | None` and set fields read
-them as `None` and an empty set, so backfill the default with `set_if_not_exists()` if they need
-it). Upgrade old shapes in `@dynamoxy.after_load`, and rewrite items in the background with a scan
-and `save()`, which keeps attributes no field declares (section 5); drop a retired attribute with
-`update(item, F("old").remove())`.
-Changing a field's type: items stored with the old type raise `ItemDecodeError`, so rewrite them
-first, or declare both types (`Attr[int | str]`) until every item is rewritten. `after_load` runs
-only on items that decode, and a model scan raises at the first one that does not
-(`scan().on_decode_error(handler)` reads on and hands it over, section 4), so a
-backfill of such items scans dicts (`repository.table.scan()`), converts each, binds it with
-`repository.from_item(converted)` (keep the item's `version`: `save()` then checks it; an item
-without one is saved only while it still has none), calls `instance.validate()`, and
-`save(condition=...)`s it on the old values it converted from; a `VersionConflictError` or
-`ConditionalCheckFailedError` means a live writer changed the item: read and convert it again. Changing a key or a key template is a new table.
+them as `None` and an empty set, so backfill those that need it). Upgrade old shapes in
+`@dynamoxy.after_load`, which runs only on items that decode. Changing a field's type: items stored
+with the old type raise `ItemDecodeError`; declare both types (`Attr[int | str]`) until every item
+is rewritten. Drop a retired attribute with `update(item, F("old").remove())`. Changing a key or a
+key template is a new table.
+
+Rewrite stored items with `repository.rewrite()`, not with a scan loop of your own. It saves what a
+function returns for each item, in parallel segments, with a read capacity limit:
+
+<!-- example: setup
+from dynamoxy import field
+
+
+class Member(dynamoxy.Model, table="guide-members"):
+    member_id: Attr[str] = partition_key()
+    level: Attr[int]
+    plan: Attr[str | None] = field(default=None)
+
+
+members = dynamoxy.testing.memory_client(tables=(Member,)).model(Member)
+await members.table.put({"member_id": "m1", "level": 1})
+await members.table.put({"member_id": "m2", "level": "2"})
+await members.table.put({"member_id": "m3", "level": "3", "plan": "enterprise"})
+cursors: list[str | None] = []
+
+
+async def store_cursor(progress: dynamoxy.RewriteResult) -> None:
+    cursors.append(progress.cursor)
+-->
+
+```python
+def upgrade(member: Member) -> Member | None:
+    if member.plan is not None:
+        return None  # nothing to do: an item may be given again
+    member.plan = "free"
+    return member  # the instance given, changed (not a copy())
+
+
+def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Member | None:
+    # An item that does not decode: return it converted, or None to leave it (it counts as failed).
+    if not isinstance(item.get("level"), str):
+        return None  # not the old shape: convert only what you recognise
+    member = members.from_item({**item, "level": int(item["level"])})  # nothing but what does not decode
+    return upgrade(member) or member
+
+
+result = await members.rewrite(
+    upgrade, segments=4, max_read_units=200, on_decode_error=convert, on_progress=store_cursor
+)
+print(result.read, result.written, result.skipped, result.failed)
+```
+
+- Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
+  never misses an item, but gives some again: write functions that can run twice on an item.
+- Other writers keep their changes, also on models without a `version()` (the item's attributes are
+  compared): a changed item is read and given again, a deleted one stays deleted. Not seen without a
+  version: an attribute no field declares, added by a write that leaves the write id (another tool,
+  `client.table()`, a batch write of dynamoxy before 0.9, any writer of a model with
+  `write_ids=False`), and such writes' changes past the item's first 100 attributes. Not seen on a
+  versioned item: any write that leaves the version.
+- A model without `entity=` in a shared table also gets the items of entity types whose models the
+  process did not import: `on_decode_error` must check the item (`_type`, its key) before it
+  converts it, or it stores them as its own model. It cannot change values the key is made from.
+  What it raises ends the rewrite, also with `on_error`: return `None` for what it cannot convert.
+- The first item that does not decode, or whose write is refused, ends the rewrite, unless
+  `on_decode_error`, or `on_error` (given the error and the instance), takes it; failures of the service always end it.
+
 Adding `unique=True` to a field with stored items (or renaming the entity type or a unique
 field's stored name): deploy the model, run `verify_unique()`, resolve its `duplicates`, then
 `repair_unique()` until `verify_unique().ok`; until then the stored values are not guarded.

@@ -31,7 +31,9 @@ applied, or `create()` and `save()` fail for every timeout of a write that did h
   `WriteOutcomeUnknownError.item` is the item as stored now.
 * Transactions and batch writes store no id: a transaction's token makes its retries exact, and
   the same transaction sent again with the same token must be identical. Their items keep the
-  id of an earlier write, which no later write can match.
+  id of an earlier write, which no later write can match. (Since then, transactions store the id
+  their token derives, ADR 0036, and since 0.9 each item of a batch write a new random one, though
+  nothing settles by it: a new id tells `rewrite()` that the item was written, ADR 0049.)
 * `write_ids=False` (a class keyword, inherited) stores no id; such models raise
   `WriteOutcomeUnknownError` for these writes. A field stored as `_wid` requires it.
 

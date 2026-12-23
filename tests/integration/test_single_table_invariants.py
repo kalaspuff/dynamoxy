@@ -545,6 +545,48 @@ class SingleTableMachine(InvariantMachine):
             self.run(self.check_store(after))
             self.reference = after
 
+    @rule(data=st.data(), model=model_names, segments=st.sampled_from((1, 3)), page_size=st.sampled_from((1, 100)))
+    def rewrite(self, data: st.DataObject, model: str, segments: int, page_size: int) -> None:
+        """A rewrite of one model's items, while another writer updates or deletes some of them.
+
+        Baskets and memos have no version: their attributes are compared (#194). No change of the
+        other writer is lost, no item it deletes comes back, and other models' items stay as they are.
+        """
+        ids = ids_strategy(model)
+        changes = data.draw(st.dictionaries(ids, st.none() | ACTIONS[model], max_size=2))
+        races = {key_of(model, key): (key, change) for key, change in changes.items()}
+        chosen = {key_of(model, key) for key in data.draw(st.sets(ids))}
+        field_name = {"Shopper": "credit", "Basket": "total", "Memo": "text"}[model]
+        reference: Any = dict(self.reference)
+
+        def changed(value: Any) -> Any:
+            return f"{value}!"[:3] if model == "Memo" else value + 1
+
+        async def change(item: Any) -> Any:
+            nonlocal reference
+            key = (item.pk, item.sk)
+            if key in races:
+                target, actions = races.pop(key)
+                step = Step("delete" if actions is None else "update", model, target, chosen=tuple(actions or ()))
+                outcome = step.predict(reference, {})
+                assert isinstance(outcome, Ok)
+                await step.run(self)
+                reference = outcome.after
+            if key not in chosen:
+                return None
+            setattr(item, field_name, changed(getattr(item, field_name)))
+            return item
+
+        mine = [key for key, value in reference.items() if value.kind == model]
+        rewriting = self.client.model(MODELS[model]).rewrite(change, segments=segments, page_size=page_size)
+        result = self.run(rewriting)
+        written = [key for key in mine if key in chosen and key in reference]
+        assert (result.read, result.written, result.failed) == (len(mine), len(written), 0)
+        after = dict(reference)
+        for key in written:
+            after[key] = after[key].replace(**{field_name: changed(after[key].get(field_name))})
+        self.reference = after
+
     # ---- rules: interleavings and faults ------------------------------------------------------
 
     @rule(step=by_key_steps())

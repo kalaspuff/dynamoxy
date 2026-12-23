@@ -185,6 +185,15 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   event `item.decode_failed`, takes no place in a `limit()`, and is never lost or read twice by a
   cursor ([ADR 0048](docs/adr/0048-reads-report-items-that-do-not-decode.md),
   [items that do not decode](docs/guides/reading-data.md#items-that-do-not-decode), #194).
+- `Repository.rewrite(transform, segments=..., max_read_units=..., on_progress=...)` for backfills
+  and migrations: it saves what `transform` returns for each stored item, in parallel segments, and
+  continues from its last cursor after a crash without missing an item. No change of another writer
+  is lost and no item it deletes comes back, also for models without a version, whose items are
+  compared with what was read (the guide lists the writes this cannot see); `on_decode_error` may return an item converted, which replaces the
+  one that does not decode. It returns a `RewriteResult` and emits `rewrite.progress`,
+  `rewrite.finished` and `item.rewrite_failed`
+  ([ADR 0049](docs/adr/0049-rewriting-stored-items.md),
+  [rewriting stored items](docs/guides/patterns.md#rewriting-stored-items), #194).
 
 ### Changed
 
@@ -256,6 +265,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   update action of another model than the key's, raise `ValueError`.
 - A stored key may be any `Mapping` wherever it is typed as one: `batch_get()` and writes by key
   took a `dict` only.
+- `batch_put()` and `batch_writer()` store a new write id (`_wid`) in each item, as every other model
+  write does. They kept the one of the loaded item, by which `rewrite()` could not tell that the item
+  had been written ([ADR 0016](docs/adr/0016-writes-store-a-write-id.md), #194).
 
 ### Deprecated
 
@@ -511,6 +523,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   one; DynamoDB counts the digits before and after the decimal point apart, and a byte more for
   a negative number (`-1` 3 bytes, `1.5` 3, `0` 1; measured by dynoxide-rs), so items near
   400 KB that DynamoDB refuses were taken, and capacity and page sizes were off by those bytes.
+- A write that changed only the type of a unique value (the number `5` to the text `"5"`, which share
+  a guard item) was refused by DynamoDB: its transaction deleted and put that item. It keeps it.
+- An `after_save` hook that raised a plain `ConditionalCheckFailedError` (of a write of its own) on
+  a model with unique attributes was taken for a conflict of the write it followed, which was made
+  again with its hooks, several times. The hook's error is raised after the one write.
 
 ### Performance
 

@@ -29,3 +29,6 @@ Log records carry the event as `record.dynamoxy`. Change levels or disable kinds
 | `events.dropped` | `dynamoxy.events` | warning | Python | Core events were dropped because the event buffer was full. |
 | `request.outcome_settled` | `dynamoxy.request` | info | Python | A model write or a transaction commit found that a write with an unknown outcome was applied by an earlier attempt (its write id is stored, or the item a delete removes with its guards is gone), and completed the call. |
 | `item.decode_failed` | `dynamoxy.item` | warning | Python | A read with an on_decode_error handler left out a stored item that does not decode (model, table, operation, the fields that failed). |
+| `item.rewrite_failed` | `dynamoxy.item` | warning | Python | The transform, a hook or the save of an item failed in a rewrite() with an on_error handler (model, table, error class, and whether the item was written: an after_save hook fails after the write). |
+| `rewrite.progress` | `dynamoxy.rewrite` | debug | Python | A rewrite() handled a page of a segment (model, table, segment, items read, written, skipped and failed so far). |
+| `rewrite.finished` | `dynamoxy.rewrite` | info | Python | A rewrite() reached the end of the table (model, table, items read, written, skipped and failed, duration). |

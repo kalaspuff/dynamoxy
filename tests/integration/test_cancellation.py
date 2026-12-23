@@ -325,9 +325,10 @@ async def test_a_settled_create_runs_its_after_save_hooks_and_keeps_its_timestam
     assert created.is_loaded
 
 
-async def test_another_writers_batch_put_that_keeps_the_write_id_is_still_a_conflict(client: dynamoxy.Client) -> None:
-    # A batch put of a loaded instance keeps the item's write id (ADR 0016): the stored item is
-    # not this instance's write, though it holds the id of its cancelled save.
+async def test_another_writers_put_that_keeps_the_write_id_is_still_a_conflict(client: dynamoxy.Client) -> None:
+    # A copy of the item put through the table keeps its write id, as a batch put of dynamoxy before
+    # 0.9 did (ADR 0016): the stored item is not this instance's write, though it holds the id of
+    # its cancelled save.
     await client.create_tables(Player)
     players = client.model(Player)
     player = await players.create(Player(player_id="p1", name="Ada"))
@@ -336,10 +337,9 @@ async def test_another_writers_batch_put_that_keeps_the_write_id_is_still_a_conf
     with pytest.raises(asyncio.CancelledError):
         await player.save()
     remove()
-    other = await players.get(Player.player_id.eq("p1"), consistent=True)
-    assert other is not None
-    other.name = "Cy"
-    await players.batch_put([other])
+    item = await players.table.get({"player_id": "p1"}, consistent=True)
+    assert item is not None
+    await players.table.put({**item, "name": "Cy", "version": "theirs"})
     player.name = "Di"
     with pytest.raises(dynamoxy.VersionConflictError):
         await player.save()

@@ -177,9 +177,22 @@ The transaction was applied, so none of this makes `commit()` raise.
    order; it uses an answer only when its `Limit` is the one the reader would have sent (checks
    on the client may have removed items), and makes the requests itself otherwise.
    With `on_decode_error(handler)` (ADR 0048), a page's items are decoded one by one: one that
-   does not decode is reported (`query.report_decode_error`: `item.decode_failed`, then the
+   does not decode is reported (`query.emit_decode_error`: `item.decode_failed`, then the
    handler) and takes no place in the limit; a page the limit cuts ends after its last item
    returned, so its cursor leaves the items not decoded yet to the next page.
+
+### A rewrite (`repository.rewrite(transform)`)
+
+`_rewriting.py` runs one task per segment of a parallel scan: read a page, rewrite its items one
+after the other through `Repository.save()`, then move the segment's place in the cursor, report,
+and read the next ([ADR 0049](adr/0049-rewriting-stored-items.md)). `save()` checks an item's
+version; for an item without one, and for one that `on_decode_error` converted, `unchanged()` adds a
+condition that compares the item with what was read. A failed condition reads the item again
+(consistently) and starts it over; an item that is gone is skipped. The first error stops the other
+segments after the item they are at. `ReadBudget` spaces the scan's requests: each reserves the most
+a page can cost until its answer says what it did. An item is copied before its validators and hooks
+see it, which may change nested values in place, and `APPLIED_PUTS` tells a write that failed from an
+`after_save` hook that did.
 
 ### Events
 

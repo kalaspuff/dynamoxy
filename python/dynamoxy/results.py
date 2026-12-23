@@ -21,6 +21,7 @@ __all__ = [
     "OperationMetrics",
     "OperationRecord",
     "Page",
+    "RewriteResult",
     "TableDescription",
     "TimeToLive",
 ]
@@ -361,6 +362,31 @@ class Page[T]:
     def has_more(self) -> bool:
         """Whether another page may follow."""
         return self.cursor is not None
+
+
+@dataclass(frozen=True, slots=True)
+class RewriteResult:
+    """What :meth:`dynamoxy.Repository.rewrite` did, or did so far (``on_progress``).
+
+    The counts are of one run: a run that continues from a cursor starts at 0.
+
+    Attributes:
+        read: Items read, each counted once however often it was read again after a conflict. At
+            the end, the sum of the other three.
+        written: Items written.
+        skipped: Items left as they are: the transform returned ``None``, or another writer
+            deleted the item meanwhile.
+        failed: Items that ``on_decode_error`` returned ``None`` for, or given to ``on_error`` unwritten.
+        cursor: Where to continue (``rewrite(..., after=cursor)``): every item before it was
+            handled. ``None`` when the whole table was. It holds key values, which are sealed when
+            the client has a ``cursor_secret``.
+    """
+
+    read: int
+    written: int
+    skipped: int
+    failed: int
+    cursor: str | None
 
 
 @dataclass(frozen=True, slots=True)

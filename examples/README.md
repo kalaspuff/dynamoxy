@@ -28,4 +28,5 @@ asyncio.run(quickstart.main(dynamoxy.Client(endpoint_url="http://localhost:4566"
 | [observability.py](observability.py) | Event hooks, middleware, request cost accounting with `collect()`, metrics |
 | [testing_with_faults.py](testing_with_faults.py) | The in-memory DynamoDB, injected throttling, captured events, TTL purging |
 | [stream_handler.py](stream_handler.py) | A DynamoDB Streams handler for AWS Lambda: changes of models from stream records, partial batch failures |
+| [backfill.py](backfill.py) | Rewriting stored items after a model changed: converting items that no longer decode, a read capacity limit, a cursor to continue from |
 | [raw_tables.py](raw_tables.py) | Tables without models: dict-level items, PartiQL, DynamoDB's typed JSON |

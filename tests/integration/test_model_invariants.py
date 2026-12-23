@@ -4,7 +4,8 @@ Members have two unique fields (one optional), a version, timestamps, a counter 
 native and as a pydantic model. The machines create, put, save, update and delete fresh, loaded,
 stale and partial instances (``project(..., as_model=True)``), through repositories and through
 instance methods under ``dynamoxy.use()``; update, upsert and delete by key (on condition);
-commit transactions of two or three such writes; and make the next write meet a race or a fault.
+commit transactions of two or three such writes; rewrite the table while another writer changes
+it; and make the next write meet a race or a fault.
 After every step a raw scan of the table must hold what the reference model holds:
 
 * the items hold exactly the values the operations that succeeded wrote (the counter counts
@@ -663,6 +664,49 @@ class MemberMachine(InvariantMachine):
         applied = item is not None and item.get("_wid") == new_write_id(f"{token}#0")
         self.tokens[token] = self.tokens.get(token, False) or applied
         self.last_token = step
+
+    @rule(
+        chosen=st.sets(st.sampled_from(IDS)),
+        races=st.dictionaries(st.sampled_from(IDS), st.none() | action_lists, max_size=2),
+        segments=st.sampled_from((1, 3)),
+        page_size=st.sampled_from((1, 100)),
+    )
+    def rewrite(self, chosen: set[str], races: dict[str, list[Action] | None], segments: int, page_size: int) -> None:
+        """A rewrite that counts a visit of some members, while another writer changes or deletes others.
+
+        No change of the other writer is lost, and no member it deletes comes back (#194).
+        """
+        left = dict(races)
+        reference: Any = dict(self.reference)
+
+        async def visit(member: Any) -> Any:
+            nonlocal reference
+            member_id = member.member_id
+            if member_id in left:
+                actions_left = left.pop(member_id)
+                kind = "delete" if actions_left is None else "update"
+                race = Step(kind, member_id, chosen=tuple(actions_left or ()))
+                outcome = race.predict(reference, {})
+                try:
+                    await race.run(self)
+                except dynamoxy.UniqueConstraintError:
+                    assert isinstance(outcome, Fails)
+                else:
+                    assert isinstance(outcome, Ok)
+                    reference = outcome.after
+            if member_id not in chosen:
+                return None
+            member.visits += 1
+            return member
+
+        read = len(reference)
+        result = self.run(self.repository.rewrite(visit, segments=segments, page_size=page_size))
+        written = chosen & set(reference)
+        assert (result.read, result.written, result.failed) == (read, len(written), 0)
+        for member_id in written:
+            values = reference[member_id]
+            reference = with_values(reference, member_id, dataclasses.replace(values, visits=values.visits + 1))
+        self.reference = dict(reference)
 
     # ---- rules: interleavings and faults ------------------------------------------------------
 

@@ -54,7 +54,8 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
-from dynamoxy._utils import MISSING, stored_identity
+from dynamoxy._rewriting import APPLIED_PUTS, MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
+from dynamoxy._utils import MISSING, maybe_await, stored_identity
 from dynamoxy.client import renewed_deadline
 from dynamoxy.constraints import (
     GUARD_PREFIX,
@@ -103,7 +104,8 @@ from dynamoxy.query import (
     QueryKeys,
     Scan,
     check_decode_error_handler,
-    report_decode_error,
+    cursor_error,
+    emit_decode_error,
 )
 from dynamoxy.schema import (
     WRITE_ID_ATTRIBUTE,
@@ -121,8 +123,10 @@ from dynamoxy.schema import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
 
+    from dynamoxy._rewriting import Place
     from dynamoxy.client import Client
     from dynamoxy.query import DecodeErrorHandler
+    from dynamoxy.results import RewriteResult
     from dynamoxy.schema import GlobalIndex, HookPoint, LocalIndex
     from dynamoxy.table import Table
 
@@ -233,8 +237,8 @@ def _own_write(pending: list[_WritePlan], item: Any) -> _WritePlan | None:
     """The earlier write of ``pending`` that stored ``item`` as it is now, if any.
 
     The item must be exactly the one that write stored, its write id included: a write of
-    another writer that keeps the id (a batch put of a loaded instance, ADR 0016) changes the
-    version or other values.
+    another writer that keeps the id (a copy of the item through ``client.table()``, a batch put
+    of dynamoxy before 0.9; ADR 0016) changes the version or other values.
     """
     if not isinstance(item, dict) or not pending:
         return None
@@ -323,6 +327,8 @@ class _WritePlan:
         # guard conditions require still, as read or loaded: a failure that returns an item with
         # others, or none, means that another writer changed or deleted the item since.
         self.guarded = guarded
+        # The write was applied and answered: what its call raises now is an after_* hook's error.
+        self.applied: bool = False
         # An update's result evaluated on the item its plan read (when reading it back fails).
         self.evaluated: Callable[[], dict[str, Any]] | None = None
         # An update of an instance: the call (actions, condition, upsert) and the version it stores
@@ -398,6 +404,10 @@ class _WritePlan:
     async def finalize(self, attributes: dict[str, Any] | None) -> None:
         """Makes the instance the item the write left, then runs the ``after_*`` hooks."""
         await self.apply(attributes)
+        self.applied = True
+        applied = APPLIED_PUTS.get()
+        if applied is not None and self.mode in ("create", "put", "save"):
+            applied.append(self.owner)
         if self.after is not None:
             await self.after()
 
@@ -529,15 +539,22 @@ class Repository[M]:
         return self.client.hook_context(operation, self.model_class)
 
     def _load(self, item: dict[str, Any]) -> M:
+        instance = self._decode_own(item)
+        self._run_after_load(instance)
+        return instance
+
+    def _decode_own(self, item: dict[str, Any]) -> M:
+        """:meth:`_load` before the ``after_load`` hooks."""
         schema = self.schema
         if schema.type_attribute is not None or schema.sort_key_prefix is not None or schema.rest_claims() is not None:
             self._check_entity(item)
         # Items come straight from responses: the instance's stored copy is the item itself.
-        instance = schema._decode(item, item, self)
+        return schema._decode(item, item, self)
+
+    def _run_after_load(self, instance: M) -> None:
         hooks = self.client.hooks
         if hooks.has("after_load", self.model_class):
             hooks.run_sync("after_load", instance, self._context("load"))
-        return instance
 
     def _check_entity(self, item: dict[str, Any]) -> None:
         """Refuses an item that another model of the table stores (see :meth:`ModelSchema.other_entity`).
@@ -1205,14 +1222,9 @@ class Repository[M]:
                 if instance is not None:
                     result.append(instance)
                 continue
-            await report_decode_error(
-                self.client,
-                on_decode_error,
-                failure,
-                found.pop(identity(key)),  # reported once, also when its key is given twice
-                table=self.table_name,
-                operation="BatchGetItem",
-            )
+            item = found.pop(identity(key))  # reported once, also when its key is given twice
+            emit_decode_error(self.client, failure, table=self.table_name, operation="BatchGetItem")
+            await maybe_await(on_decode_error(failure, item))
         return result
 
     # ---- writes ---------------------------------------------------------------------------
@@ -1226,15 +1238,13 @@ class Repository[M]:
         instance: M,
         mode: str,
         *,
-        standalone: bool = False,
         version_seed: str | None = None,
         write_seed: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
         """Validates and computes the stored item. Returns (item, changes to apply, expected version).
 
         Except for creates, the item keeps the attributes of the loaded item that no field declares.
-        A ``standalone`` write (not part of a transaction or batch) stores a new write id; one of a
-        transaction stores the id its ``write_seed`` derives.
+        It holds a new write id, also in a batch; in a transaction, the one its ``write_seed`` derives.
         """
         schema = self.schema
         if self._own(instance) is None:
@@ -1279,7 +1289,7 @@ class Repository[M]:
                         if fields[name].template is not None
                     )
                 item = self._with_undeclared(stored, item)
-        if (standalone or write_seed is not None) and schema.write_ids:
+        if schema.write_ids:
             # Replaces the id of the write that stored the loaded item.
             item[WRITE_ID_ATTRIBUTE] = new_write_id(write_seed)
         check_item_size(item, f"a {self.model_class.__name__} item")
@@ -1375,6 +1385,11 @@ class Repository[M]:
             # As DynamoDB compares them: a float read back is the Decimal that was stored.
             if stored_identity(before) == stored_identity(after):
                 continue
+            guard = guard_item(schema, spec, after, key) if after is not None else None
+            if guard is not None and before is not None:
+                own = guard_key(schema, spec, before)
+                if all(guard[name] == value for name, value in own.items()):
+                    continue  # the number 5 and the text "5" have one guard item, which the item owns
             if before is not None:
                 # Only the item's own guard: when stored data breaks the constraint (items stored
                 # before the field became unique, or by other writers), another item may own it.
@@ -1393,13 +1408,13 @@ class Repository[M]:
                     },
                     ("owned guard", spec, before),
                 )
-            if after is not None:
+            if guard is not None:
                 builder = ExpressionBuilder()
                 plan.add(
                     {
                         "kind": "put",
                         "table_name": self.table_name,
-                        "item": guard_item(schema, spec, after, key),
+                        "item": guard,
                         "condition_expression": builder.condition(
                             schema._path(schema.partition_key.attribute).not_exists()
                         ),
@@ -1489,9 +1504,7 @@ class Repository[M]:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
             if not hooked and hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context(mode))
-            prepared = self._prepare(
-                instance, mode, standalone=standalone, version_seed=version_seed, write_seed=write_seed
-            )
+            prepared = self._prepare(instance, mode, version_seed=version_seed, write_seed=write_seed)
         item, changes, expected = prepared
         key = schema.key_values(item)
         state = schema.state(instance)
@@ -1514,11 +1527,10 @@ class Repository[M]:
         user_condition = as_condition(condition)
         if user_condition is not None:
             parts.append(user_condition)
-        stores_id = (standalone or write_seed is not None) and schema.write_ids
-        write_id = item.get(WRITE_ID_ATTRIBUTE) if stores_id else None
+        write_id = item[WRITE_ID_ATTRIBUTE] if schema.write_ids else None
         if repeat_guard and write_id is not None:
             parts.append(_repeat_guard(write_id))
-        if state is not None and state.pending and stores_id:
+        if state is not None and state.pending and schema.write_ids:
             # The condition that fails when an earlier update of the instance (cut after it was
             # sent) was applied and nothing wrote the item since: the put then settles it (in a
             # transaction, which settles nothing, the transaction is canceled), rather than
@@ -2940,7 +2952,8 @@ class Repository[M]:
                 return write, await write.execute()
             except ConditionalCheckFailedError as error:
                 if (
-                    type(error) is not ConditionalCheckFailedError
+                    write.applied
+                    or type(error) is not ConditionalCheckFailedError
                     or not write.outdated(error.item)
                     or (refuse is not None and refuse(write))
                     or (settled is not None and settled(error.item))
@@ -3119,6 +3132,123 @@ class Repository[M]:
         if segments is not None:
             scan = scan.segments(segments)
         return audit(schema, await scan.all())
+
+    async def rewrite(
+        self,
+        transform: Callable[[M], M | Awaitable[M | None] | None],
+        *,
+        segments: int | None = None,
+        after: str | None = None,
+        max_read_units: float | None = None,
+        page_size: int = 100,
+        consistent: bool = False,
+        on_decode_error: Callable[[ItemDecodeError, dict[str, Any]], M | Awaitable[M | None] | None] | None = None,
+        on_error: Callable[[Exception, M], object] | None = None,
+        on_progress: Callable[[RewriteResult], object] | None = None,
+    ) -> RewriteResult:
+        """Rewrites the stored items of the model, for backfills and migrations.
+
+        Scans the table and calls ``transform`` with each item: it changes and returns the instance
+        to have it written with :meth:`save`, or returns ``None`` to leave the item as it is.
+        Every item is handled at least once: a run that continues from a cursor, and a write that met
+        another writer's, give an item to ``transform`` again, so ``transform`` must recognise an
+        item that needs nothing any more.
+
+        Example::
+
+            def upgrade(user: User) -> User | None:
+                if user.plan is not None:
+                    return None  # done already
+                user.plan = "free"
+                return user
+
+
+            result = await users.rewrite(upgrade, segments=4, max_read_units=200, on_progress=store_cursor)
+
+        A write replaces only the item that was read. An item with a version is checked by it; of
+        one without, the write id and the attributes are compared (up to 100). Not seen is an
+        attribute that no field declares, added since by a write that leaves the write id: any that
+        is not a dynamoxy model's, and every write of a model with ``write_ids=False``. An
+        item that changed is read again and given to ``transform`` again, up to 8 times, and one
+        that was deleted stays deleted.
+
+        Args:
+            transform: Sync or async. Return the instance given (or a ``copy.replace()`` of it).
+            segments: How many segments of the table to read and write at once, 1 to 256 (1 by
+                default; with ``after``, the cursor's). Each writes one item at a time.
+            after: Continue from the ``cursor`` of an earlier run's :class:`RewriteResult`.
+            max_read_units: The read capacity units per second the scan may consume, over all
+                segments: no second takes more, except for the rest of one page (at most 1 MB, 128
+                units; twice that with ``consistent``). A low limit lets fewer segments read at
+                once. Items read again after a conflict, and writes, are not counted.
+            page_size: Items read per request: also how many per segment may be handled again
+                after a crash.
+            consistent: Scan with strong consistency (twice the read units). Writes are safe without
+                it; it includes items written right before the scan reached them.
+            on_decode_error: Given each item that does not decode, with its error (see
+                :meth:`dynamoxy.query.Query.on_decode_error`). It may return the item converted,
+                ``repository.from_item(converted)``, which is written in place of the stored one
+                (``transform`` is not called for it), or ``None``: the item counts as failed.
+                Without it, such an item ends the rewrite. Convert only what you recognise: a model
+                without an ``entity`` in a shared table is also given items of entity types that no
+                model imported in this process declares, and a converted one is stored as this model.
+                What it raises (``from_item()`` too, for an item that still does not decode) ends the
+                rewrite, also with ``on_error``: return ``None`` for an item it cannot convert.
+            on_error: Given what ``transform``, a hook or the write of an item raised
+                (``ValidationError``, ``UniqueConstraintError``, a ``VersionConflictError`` of an
+                item that kept changing, ...) and the instance: the item counts as failed and the
+                rewrite goes on. An item that was written before its ``after_save`` hook raised
+                counts as written. Without it, such an error ends the rewrite. Failures that are not
+                the item's (throttling, the network, credentials, an unknown outcome) always do.
+            on_progress: Called after each page that was handled, one call at a time: store
+                ``.cursor`` to be able to continue after a crash.
+
+        Returns:
+            The counts of this run; ``cursor`` is ``None``: the whole table was handled.
+
+        Raises:
+            InvalidCursorError: ``after`` is not a cursor of a rewrite of this model and table, or
+                ``segments`` is not its number, before any request.
+            ValueError: An argument is out of range, or ``max_read_units`` is given to a client with
+                ``consumed_capacity="NONE"``.
+            TypeError: ``transform`` or ``on_decode_error`` returned something other than the item's
+                instance or ``None``.
+            Exception: What ended the rewrite. Continue from the last ``on_progress`` cursor.
+        """
+        places = self._rewrite_places(after, segments)
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+            raise ValueError(f"page_size must be a positive int, got {page_size!r}")
+        if max_read_units is not None:
+            if not max_read_units > 0:
+                raise ValueError(f"max_read_units must be above 0, got {max_read_units!r}")
+            if self.client.consumed_capacity == "NONE":
+                raise ValueError("max_read_units needs a client that asks for consumed capacity (not 'NONE')")
+        return await Rewrite(
+            self,
+            transform,
+            places=places,
+            max_read_units=max_read_units,
+            page_size=page_size,
+            consistent=consistent,
+            on_decode_error=on_decode_error,
+            on_error=on_error,
+            on_progress=on_progress,
+        ).run()
+
+    def _rewrite_places(self, after: str | None, segments: int | None) -> list[Place]:
+        """Where each segment of a :meth:`rewrite` starts."""
+        if segments is not None and (
+            isinstance(segments, bool) or not isinstance(segments, int) or not 1 <= segments <= MAX_SEGMENTS
+        ):
+            raise ValueError(f"segments must be an int from 1 to {MAX_SEGMENTS}, got {segments!r}")
+        if after is None:
+            return [False] * (segments or 1)
+        places = decode_rewrite_cursor(after, self.table_name, self.model_class.__name__)
+        if segments is not None and segments != len(places):
+            raise cursor_error(
+                f"it continues a rewrite of {len(places)} segments, not {segments}: leave out segments= to continue it"
+            )
+        return places
 
     async def repair_unique(
         self,

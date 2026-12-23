@@ -154,6 +154,7 @@ from dynamoxy.results import (
     OperationMetrics,
     OperationRecord,
     Page,
+    RewriteResult,
     TableDescription,
     TimeToLive,
 )
@@ -251,6 +252,7 @@ __all__ = [
     "ResourceNotFoundError",
     "Response",
     "RetryPolicy",
+    "RewriteResult",
     "Scan",
     "ServiceError",
     "ShutdownError",
