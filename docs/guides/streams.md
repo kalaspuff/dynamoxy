@@ -107,10 +107,12 @@ transaction with a marker that refuses the second time:
 
 ```python
 import asyncio
+import logging
 
 import dynamoxy
 from dynamoxy import streams
 
+logger = logging.getLogger(__name__)
 client = dynamoxy.Client()
 
 
@@ -122,8 +124,10 @@ async def handle(event: streams.StreamEvent) -> dict[str, list[dict[str, str | N
             if change.event_name == "INSERT" and change.new is not None:
                 await count(change.new)
     except dynamoxy.StreamRecordError as error:      # a record that does not decode
+        logger.exception("record %s does not decode", error.sequence_number)
         return {"batchItemFailures": [{"itemIdentifier": error.sequence_number}]}
     except dynamoxy.DynamoxyError:                   # a write of the handler failed
+        logger.exception("record %s failed", current)
         return {"batchItemFailures": [{"itemIdentifier": current}]}
     return {"batchItemFailures": []}
 
@@ -134,8 +138,9 @@ async def count(order: Order) -> None:
             tx.update(order, Order.counted_at.set(datetime.now(UTC)), condition=Order.counted_at.not_exists())
             tx.update({"customer_id": order.customer_id}, Customer.orders.add(1), model=Customer)
     except dynamoxy.TransactionCanceledError as error:
-        if not any(reason.failed and reason.step == 0 for reason in error.cancellation_reasons):
-            raise  # another failure: the marker's own means the order was counted already
+        marker = [reason.code for reason in error.cancellation_reasons if reason.step == 0]
+        if marker != ["ConditionalCheckFailed"]:
+            raise  # a conflict or throttling, or the customer's update: not counted yet, so try again
 
 
 def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[str, str | None]]]:
@@ -150,6 +155,12 @@ assert await handle(placed) == {"batchItemFailures": []}
 assert await handle(placed) == {"batchItemFailures": []}  # delivered again: counted once
 assert (await client.model(Customer).get_or_raise(Customer.customer_id.eq("c1"))).orders == 1
 -->
+
+Such a marker says that one event was handled. It writes the item, so the stream delivers a `MODIFY`
+for it. It does not fit a projection of values that change (an order's status): a record delivered
+again would put an old value back. Give the source items a number that every write adds 1 to, keep it
+in the projected item, and write only on condition that the stored number is lower. A `version()` is
+random and says nothing about order.
 
 [examples/stream_handler.py](../../examples/stream_handler.py) runs such a handler on records
 built from the in-memory DynamoDB. Other ways to make effects idempotent are in
