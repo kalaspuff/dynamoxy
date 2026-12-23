@@ -712,12 +712,27 @@ async def test_an_error_keeps_no_core_client(traced: bool) -> None:
             await call
         return caught.value
 
+    hold = asyncio.Event()
+
+    @client.on("operation.failed")
+    async def slow_hook(event: dynamoxy.Event) -> None:
+        await hold.wait()
+
+    async def cancelled_hooks() -> None:
+        async with asyncio.timeout(0.01):
+            await client.wait_for_hooks()
+
+    async def cancelled_close() -> None:
+        async with asyncio.timeout(0.01):
+            await client.close()
+
     errors: list[BaseException | None] = [
         await raised(table.get({"pk": "a"})),
         await raised(table.wait_until_active(timeout=0)),
         await raised(cancelled()),
+        await raised(cancelled_hooks()),
+        await raised(cancelled_close()),
     ]
-    await client.close()
     seen = 0
     while errors:
         error = errors.pop()
@@ -729,3 +744,14 @@ async def test_an_error_keeps_no_core_client(traced: bool) -> None:
             kept = [name for name, value in frame.f_locals.items() if isinstance(value, _core.CoreClient)]
             assert not kept, f"{frame.f_code.co_qualname} keeps the core client in {kept}"
     assert seen > 10
+
+
+async def test_a_call_refused_while_the_client_closes_keeps_no_core_client() -> None:
+    """``close()`` refuses calls before it has dropped the core client: their errors must not keep it."""
+    client = testing.memory_client()
+    await client.connect()
+    client._closed = True  # as close() has it while it waits for the event pump to end
+    with pytest.raises(dynamoxy.ShutdownError) as caught:
+        await client.table("items").get({"pk": "a"})
+    frames = [frame for frame, _ in traceback.walk_tb(caught.value.__traceback__)]
+    assert not [frame for frame in frames for value in frame.f_locals.values() if isinstance(value, _core.CoreClient)]
