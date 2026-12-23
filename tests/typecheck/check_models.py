@@ -343,6 +343,11 @@ async def query_builders(client: dynamoxy.Client) -> None:
     async for page in query.pages():
         assert_type(page.items, list[Account])
     assert_type(Account.labels.append(["x"]), dynamoxy.UpdateAction[Account])
+    assert_type(Account.opened.between(datetime.now(), datetime.now()), dynamoxy.Condition[Account])
+    assert_type((Account.balance > 3) & Account.account_id.begins_with("a"), dynamoxy.Condition[Account])
+    assert_type(dynamoxy.attr(Wallet.balance).is_in([1, 2]), dynamoxy.Condition[object])
+    _ = Account.opened > "yesterday"  # type: ignore[operator]
+    Account.query(client, Account.account_id.eq("a1")).where(Account.opened > datetime.now()).limit("3")  # type: ignore[arg-type]
 
 
 async def decode_errors(client: dynamoxy.Client) -> None:
@@ -367,11 +372,6 @@ async def decode_errors(client: dynamoxy.Client) -> None:
     User.scan(client).on_decode_error(another_error)  # type: ignore[arg-type]
     User.scan(client).on_decode_error("collect")  # type: ignore[arg-type]
     await client.model(User).batch_get(keys, on_decode_error=no_item)  # type: ignore[arg-type]
-    assert_type(Account.opened.between(datetime.now(), datetime.now()), dynamoxy.Condition[Account])
-    assert_type((Account.balance > 3) & Account.account_id.begins_with("a"), dynamoxy.Condition[Account])
-    assert_type(dynamoxy.attr(Wallet.balance).is_in([1, 2]), dynamoxy.Condition[object])
-    _ = Account.opened > "yesterday"  # type: ignore[operator]
-    Account.query(client, Account.account_id.eq("a1")).where(Account.opened > datetime.now()).limit("3")  # type: ignore[arg-type]
 
 
 class Status(StrEnum):
