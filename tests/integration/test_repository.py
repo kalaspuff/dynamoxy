@@ -1483,6 +1483,25 @@ class PydanticImported(dynamoxy.PydanticModel, table="pydantic-imported"):
     anything: Any = None
 
 
+type Payload = Any
+
+
+def test_any_behind_an_alias_or_annotated_can_default_to_none() -> None:
+    class Aliased(Model, table="aliased"):
+        aliased_id: Attr[str] = partition_key()
+        alias: Attr[Payload] = field(default=None)
+        annotated: Attr[Annotated[Payload, "a note"]] = field(default=None)
+
+    class PydanticAliased(dynamoxy.PydanticModel, table="aliased"):
+        aliased_id: Annotated[str, dynamoxy.PartitionKey()]
+        alias: Payload = None
+
+    item = Aliased(aliased_id="a1")
+    assert (item.alias, item.annotated) == (None, None)
+    assert Aliased.alias.set(None) is not None
+    assert dynamoxy.attr(PydanticAliased.alias).set(None) is not None
+
+
 async def test_any_fields_that_default_to_none_are_optional(client: dynamoxy.Client) -> None:
     await client.create_tables(Imported, PydanticImported)
     items = client.model(Imported)
