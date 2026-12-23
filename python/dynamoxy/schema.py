@@ -773,6 +773,9 @@ class ModelState:
             (``create``, ``put``, ``save``), upserts and ``copy()`` refuse it, since they would
             store defaults for the other fields; ``update()``, ``delete()`` and ``refresh()``
             work as by this key.
+        behind: Whether a write of the instance is known to have been applied, and its item could not
+            be read back or did not load: the instance refuses the writes of the whole item until it is read again
+            or a write answers with its item (ADR 0046).
     """
 
     stored: dict[str, Any] | None = None
@@ -782,6 +785,7 @@ class ModelState:
     #: ``(stored, values)``: the stored form, by attribute, of the fields that hold defaults which each
     #: read makes anew (``uuid4``), as this one made them. Of the stored item it names only.
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
+    behind: bool = False
 
     @property
     def loaded(self) -> bool:
@@ -789,7 +793,7 @@ class ModelState:
         return self.stored is not None
 
     def __copy__(self) -> ModelState:
-        return ModelState(self.stored, self.repository, self.partial, made=self.made)
+        return ModelState(self.stored, self.repository, self.partial, made=self.made, behind=self.behind)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ModelState:
         return ModelState(
@@ -797,10 +801,11 @@ class ModelState:
             self.repository,
             copy.deepcopy(self.partial, memo),
             made=copy.deepcopy(self.made, memo),  # the memo keeps the stored item the same object
+            behind=self.behind,
         )
 
     def __reduce__(self) -> tuple[type[ModelState], tuple[Any, ...]]:
-        return ModelState, (self.stored, None, self.partial, None, self.made)
+        return ModelState, (self.stored, None, self.partial, None, self.made, self.behind)
 
 
 class ModelAdapter(Protocol):

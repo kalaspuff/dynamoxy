@@ -171,6 +171,11 @@ the write raises a `ConditionalCheckFailedError` that says so and to retry.
 - Batch writes are refused (they cannot be transactional).
 - `update()` must set unique fields with `set()` or `remove()`. A removed value has no guard,
   also when the field reads back its default.
+- An `update()` of a unique field reads the item back, unless the instance's version was checked. When
+  only that read fails, the update returns normally, and a later `save()` or `put()` of the instance
+  raises `ConditionalCheckFailedError` (`VersionConflictError` with a version) until you `refresh()` it;
+  without the `dynamodb:GetItem` permission you never can
+  ([an instance behind its item](errors-and-retries.md#an-instance-behind-its-item)).
 - Guards are skipped by repository reads; dict-level scans and exports see them (`pk` starts with
   `_unique#`).
 - Only writes made by dynamoxy maintain guards. If other services write the table, they must
