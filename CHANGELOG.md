@@ -11,10 +11,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 ## [0.9.1] - 2026-12-23
 
 This release fixes bugs that could store wrong data without an error: in upserts of models with `unique` fields,
-and in instances whose writes lost their answer several times in a row. No migration is needed. If you upsert a
-model that has a unique templated field (`field(template=..., unique=True)`), run `verify_unique()` for it after the
-upgrade: earlier versions could store such values without their guard, and so twice. Resolve the
-`.duplicates` it reports, then run `repair_unique()` ([constraints](docs/guides/constraints-and-concurrency.md)).
+and in instances whose writes lost their answer several times in a row. No migration is needed.
+
+**If you upsert a model that has a unique templated field** (`field(template=..., unique=True)`), check its
+items once after the upgrade. Earlier versions could store the value without its guard, or leave it out when the
+template uses a key field, so two items may hold one value:
+
+1. Run `verify_unique()`, resolve the `.duplicates` it reports, then run `repair_unique()`.
+2. If the template uses a key field, also save every item: `verify_unique()` does not see values that were left out. With
+   `users.rewrite(lambda user: user, on_error=handler)`, each missing value is stored with its guard, and the handler is given a
+   `UniqueConstraintError` and the item for each one whose value another item holds. Without `on_error=`, the first
+   such item ends the rewrite.
+
+The [constraints guide](docs/guides/constraints-and-concurrency.md) describes `verify_unique()` and `repair_unique()`.
 
 ### Added
 
