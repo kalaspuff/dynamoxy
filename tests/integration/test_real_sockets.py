@@ -164,6 +164,23 @@ class AnsweringServer(SilentServer):
         super()._hold(connection)
 
 
+def use_role_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Leaves a role as the only source of credentials: they come from STS."""
+    (tmp_path / "token").write_text("token")
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in {
+        "AWS_CONFIG_FILE": str(tmp_path / "none"),
+        "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "none"),
+        "AWS_WEB_IDENTITY_TOKEN_FILE": str(tmp_path / "token"),
+        "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/app",
+        "AWS_ROLE_SESSION_NAME": "test",
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "AWS_MAX_ATTEMPTS": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+
 def silent_client(server: SilentServer, **options: Any) -> dynamoxy.Client:
     """A client of the silent server: one attempt per call, so that nothing is retried."""
     return dynamoxy.Client(
@@ -260,6 +277,30 @@ def test_a_write_that_never_connected_is_retried_and_leaves_no_unknown_outcome(
             assert unknown.value.attempts == 1, "an ADD is not sent twice"
 
     run(new_loop, main)
+
+
+def test_a_write_still_waiting_for_credentials_was_not_sent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, silent: SilentServer
+) -> None:
+    # The credentials' service never answers: resolving them counts within the attempt's timeout.
+    use_role_credentials(monkeypatch, tmp_path)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_STS", silent.url)
+    dynamodb = SilentServer()
+
+    async def main() -> None:
+        retry = dynamoxy.RetryPolicy(max_attempts=2, base_delay=0, max_delay=0)
+        async with dynamoxy.Client(endpoint_url=dynamodb.url, region="us-east-1", timeout=0.3, retry=retry) as client:
+            with pytest.raises(dynamoxy.TransportError, match="not sent") as caught:
+                await client.table("items").update({"pk": "a"}, F("n").add(1))
+            assert caught.value.retryable
+            assert caught.value.attempts == 2, "nothing was sent, so nothing can be applied twice"
+
+    try:
+        asyncio.run(main())
+        assert silent.accepted
+        assert not dynamodb.accepted
+    finally:
+        dynamodb.close()
 
 
 def test_a_response_that_stalls_in_its_body_ends_by_the_timeout_or_deadline(new_loop: LoopFactory) -> None:
@@ -426,19 +467,7 @@ def test_calls_for_credentials_are_retried_by_the_sdk(monkeypatch: pytest.Monkey
         await writer.drain()
         writer.close()
 
-    (tmp_path / "token").write_text("token")
-    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
-        monkeypatch.delenv(name, raising=False)
-    for name, value in {
-        "AWS_CONFIG_FILE": str(tmp_path / "none"),
-        "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "none"),
-        "AWS_WEB_IDENTITY_TOKEN_FILE": str(tmp_path / "token"),
-        "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/app",
-        "AWS_ROLE_SESSION_NAME": "test",
-        "AWS_EC2_METADATA_DISABLED": "true",
-        "AWS_MAX_ATTEMPTS": "1",
-    }.items():
-        monkeypatch.setenv(name, value)
+    use_role_credentials(monkeypatch, tmp_path)
 
     async def main() -> None:
         server = await asyncio.start_server(unavailable, "127.0.0.1", 0)

@@ -617,6 +617,11 @@ mod tests {
         assert_eq!(ErrorKind::from_code("ConditionalCheckFailedException"), ErrorKind::ConditionalCheckFailed);
         assert_eq!(ErrorKind::from_code("MissingAuthenticationTokenException"), ErrorKind::AccessDenied);
         assert_eq!(ErrorKind::from_code("DuplicateItem"), ErrorKind::DuplicateItem, "DynamoDB Local's code");
+        let limit = ErrorKind::from_code("ItemCollectionSizeLimitExceededException");
+        assert_eq!(limit, ErrorKind::ItemCollectionSizeLimitExceeded);
+        for code in ["PointInTimeRecoveryUnavailableException", "ContinuousBackupsUnavailableException"] {
+            assert_eq!(ErrorKind::from_code(code), ErrorKind::ContinuousBackups);
+        }
         assert_eq!(ErrorKind::from_code("SomethingNew"), ErrorKind::Other);
         assert!(ErrorKind::Throttling.is_retryable());
         assert!(!ErrorKind::Validation.is_retryable());
