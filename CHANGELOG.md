@@ -778,6 +778,7 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   over 65535) made every write raise `WriteOutcomeUnknownError`. `Client(endpoint_url=...)` raises `ValueError`, and
   one from `AWS_ENDPOINT_URL` or a profile `ConfigurationError` when the client connects.
 - With `consumed_capacity="INDEXES"`, managed batches left out the capacity of the table and of each index.
+- `batch.incomplete` gave `batch_max_rounds` as its reason when the batch's `total_timeout` or deadline had cut off the last round.
 
 ### Performance
 
