@@ -125,7 +125,8 @@ class RetryPolicy:
     """How failed requests are retried (throttling, 5xx errors, transaction conflicts, timeouts).
 
     Attributes:
-        max_attempts: Attempts per request, the first included (1 disables retries).
+        max_attempts: Attempts per request, the first included (1 disables retries; a
+            managed batch still has its ``batch_max_rounds``).
         base_delay: Seconds (or a ``timedelta``) before the first retry; doubles each time, with
             full jitter. Stored as float seconds.
         max_delay: Longest delay between attempts, in seconds (or a ``timedelta``).
@@ -197,7 +198,7 @@ class RetryPolicy:
 
     @classmethod
     def none(cls) -> RetryPolicy:
-        """No retries."""
+        """One attempt per request (``batch_max_rounds=1`` also ends the rounds of a managed batch)."""
         return cls(max_attempts=1)
 
     def to_core(self) -> dict[str, Any]:
@@ -340,7 +341,7 @@ class Client:
     Args:
         region: AWS region (default: from the environment or profile).
         endpoint_url: A DynamoDB-compatible endpoint (DynamoDB Local, MiniStack, VPC endpoint).
-        profile: Named AWS profile.
+        profile: Named AWS profile (credentials and ``AWS_REGION`` of the environment win over it).
         credentials: Static credentials (default: the AWS credential chain).
         timeout: Time limit of one attempt of a request, connecting included (seconds or
             ``timedelta``; ``float("inf")``: no limit).
@@ -362,7 +363,8 @@ class Client:
             powers metrics, spans and ``collect()``), ``"INDEXES"`` or ``"NONE"``.
         batch_concurrency: Requests of one managed batch sent in parallel.
         batch_max_rounds: Rounds for unprocessed batch items before they are reported.
-        slow_operation_threshold: Calls slower than this emit ``request.slow``.
+        slow_operation_threshold: Requests slower than this emit ``request.slow`` (each one of a
+            managed batch, not the batch).
         telemetry: OpenTelemetry settings (``None`` disables spans and OpenTelemetry metrics).
         logging: How events are logged (default: every event to ``dynamoxy.*`` loggers).
         event_buffer: Core events buffered for hooks before new ones are dropped.
