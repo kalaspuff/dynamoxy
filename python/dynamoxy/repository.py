@@ -2290,9 +2290,10 @@ class Repository[M]:
         user_condition = as_condition(condition)
         if user_condition is not None:
             parts.append(user_condition)
-        if standalone and state is not None and state.pending and schema.version_field is None:
-            # Without a version, the condition that fails when an earlier update of the instance
-            # (cut after it was sent) was applied and nothing wrote the item since (ADR 0044).
+        if standalone and state is not None and state.pending and expected is None:
+            # Without a version to check (an instance that was never loaded has none either), the
+            # condition that fails when an earlier update of the instance (cut after it was sent)
+            # was applied and nothing wrote the item since (ADR 0044).
             earlier_ids = [w.write_id for w in state.pending if w.mode == "update" and w.write_id is not None]
             if earlier_ids:
                 parts.append(~F(WRITE_ID_ATTRIBUTE).is_in(earlier_ids))
@@ -2669,6 +2670,8 @@ class Repository[M]:
             ValueError: ``upsert=True`` with an instance that holds only the fields a projection read
                 (``project(..., as_model=True)``), whose creation would store made-up values.
             ValueError: ``token`` is empty or longer than 36 characters.
+            WriteOutcomeUnknownError: The update may have been applied, and no answer said whether;
+                or, by key with ``token``, it was, and reading the item back failed.
             IdempotentParameterMismatchError: ``token`` was used for another write within 10
                 minutes, and no item holds the id it derives (see ADR 0046).
         """
@@ -3015,7 +3018,15 @@ class Repository[M]:
         if isinstance(target, model):
             return target
         key = self._write_key(target)
-        item = await self._get_raw(key, consistent=True)
+        try:
+            item = await self._get_raw(key, consistent=True)
+        except DynamoxyError as error:
+            # The read's own error would say that nothing was applied, and may be retryable.
+            again = "the same update with the same token returns the item" if self.schema.write_ids else "read the item"
+            raise self.client._outcome_unknown(
+                f"the update of {model.__name__} was applied, but reading the item back failed: {error}; {again}",
+                table=self.table_name,
+            ) from error
         if item is None:  # deleted by another writer since
             raise ItemNotFoundError(f"{model.__name__} does not exist (see .key)", model=model, key=key)
         return self._load_written(item, "update")

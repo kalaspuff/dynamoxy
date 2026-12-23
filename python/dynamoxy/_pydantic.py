@@ -55,7 +55,7 @@ from dynamoxy.attributes import (
 )
 from dynamoxy.codecs import DateTimeCodec, RefusedByPydanticError, UseCodec
 from dynamoxy.errors import FieldError
-from dynamoxy.models import _STATE, _Persistence, _refuse_partial_copy
+from dynamoxy.models import _STATE, _Persistence, _refuse_partial_copy, state_of
 from dynamoxy.schema import (
     LIBRARY_BASES,
     FieldValue,
@@ -196,7 +196,7 @@ class PydanticAdapter:
         """``load``, recording ``stored`` as the instance's stored item read by ``repository``.
 
         One step per item: pydantic's validator builds the instance, and its state goes straight
-        into ``__dict__`` (where :meth:`state` finds it).
+        into its slot (where :meth:`state` finds it).
 
         Raises:
             ValueError: Pydantic refused the values (the message leaves out the input values).
@@ -206,7 +206,7 @@ class PydanticAdapter:
         except PydanticValidationError as error:
             raise _without_inputs(error, self.model) from None
         if self._tracks_state:
-            instance.__dict__[_STATE] = ModelState(stored, repository)
+            _set_state(instance, ModelState(stored, repository))
         return instance
 
     def load_partial(self, values: dict[str, Any], state: ModelState, unset: list[str]) -> Any:
@@ -222,32 +222,18 @@ class PydanticAdapter:
             instance.__dict__.pop(name, None)
             instance.__pydantic_fields_set__.discard(name)
         if self._tracks_state:
-            instance.__dict__[_STATE] = state
+            _set_state(instance, state)
         return instance
 
     def state(self, instance: Any) -> ModelState | None:
         if not isinstance(instance, PydanticModel):
             return None
-        # In the instance __dict__, as for native models, and not as a pydantic private attribute:
-        # pydantic compares private attributes in ==, but ignores non-field __dict__ entries there,
-        # in serialization and in repr, and keeps them when it validates an assignment.
-        state = _state_of(instance)
+        # In a slot (see PydanticModel), and not as a pydantic private attribute, which == compares.
+        state = state_of(instance)
         if state is None:
             state = ModelState()
-            instance.__dict__[_STATE] = state
+            _set_state(instance, state)
         return state
-
-
-def _state_of(instance: Any) -> ModelState | None:
-    """The persistence state of an instance, also while pydantic validates an assignment to it."""
-    state = instance.__dict__.get(_STATE)
-    if state is not None:
-        return state
-    try:
-        # Not getattr(): pydantic answers for a slot that is not set, with an extra value of that name.
-        return object.__getattribute__(instance, "__dynamoxy_assigning__")
-    except AttributeError:
-        return None
 
 
 def _input_keys(model: type[BaseModel]) -> dict[str, str]:
@@ -442,6 +428,21 @@ class _PydanticFieldPath[T](FieldPath[T]):
         if instance is None and _BUILDING.get():
             raise AttributeError(self.field_name)
         return super().__get__(instance, owner)
+
+
+class _CopyMethod(property):
+    """``PydanticModel.copy``, hidden while pydantic builds a class.
+
+    Pydantic knows its own ``copy()`` and does not take it for the default of a field ``copy: str``: this one it
+    would. A property, since it refuses other attributes without an annotation.
+    """
+
+    @override
+    def __get__(self, instance: Any, owner: type[Any] | None = None) -> Any:
+        if instance is None and _BUILDING.get():
+            raise AttributeError("copy")
+        function: Any = self.fget
+        return function if instance is None else function.__get__(instance, owner)
 
 
 def _field_options(info: FieldInfo) -> dict[str, Any]:
@@ -686,6 +687,10 @@ def build_plain_schema(model: type[BaseModel]) -> ModelSchema:
     return _build(model, ModelOptions(abstract=True))
 
 
+def _set_state(instance: Any, state: ModelState) -> None:
+    object.__setattr__(instance, _STATE, state)  # not pydantic's, which takes any name for a field
+
+
 class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
     """A pydantic model stored in DynamoDB. Class keywords are the same as :class:`dynamoxy.Model`'s.
 
@@ -758,32 +763,53 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
         return _build(cls, cls.__dynamoxy_options__)
 
     if not TYPE_CHECKING:  # as pydantic does: checkers would allow any attribute
-        # Where the persistence state is while pydantic validates an assignment (extra="allow" only).
-        __slots__ = ("__dynamoxy_assigning__",)
+        # The persistence state (see ModelState) has a slot, outside the __dict__ where native models hold
+        # it: pydantic takes all of a __dict__ for input when it validates an instance again (assignments
+        # with extra="allow", revalidate_instances="always").
+        __slots__ = (_STATE,)
 
-        def __setattr__(self, name: str, value: Any) -> None:
-            own = self.__dict__
-            if self.model_config.get("extra") != "allow" or _STATE not in own:
-                super().__setattr__(name, value)
-                return
-            # Pydantic validates the instance's whole __dict__ with the assignment, and what no field
-            # declares would become an extra value, which validators see and model_dump() returns.
-            state = own.pop(_STATE)
-            object.__setattr__(self, "__dynamoxy_assigning__", state)
-            try:
-                super().__setattr__(name, value)
-            finally:
-                self.__dict__[_STATE] = state  # pydantic may have replaced the __dict__
-                object.__delattr__(self, "__dynamoxy_assigning__")
+        @_CopyMethod
+        def copy(self, *, include: Any = None, **options: Any) -> Self:
+            # Pydantic's deprecated copy(), which does not go through __copy__(). As long as pydantic has it, its
+            # copies are loaded and partial as the instance is; one of some fields only (include=) is a new instance.
+            clone = super().copy(include=include, **options)
+            state = state_of(self)
+            if state is not None and include is None:
+                _set_state(clone, copy.copy(state))
+            return clone
+
+    # Copies and pickles are made by pydantic, which does not know the slot.
 
     @override
     def __copy__(self) -> Self:
         # model_copy() and copy.copy(): a persistence state of its own, as for native models.
         clone = super().__copy__()
-        state = self.__dict__.get(_STATE)
+        state = state_of(self)
         if state is not None:
-            clone.__dict__[_STATE] = copy.copy(state)
+            _set_state(clone, copy.copy(state))
         return clone
+
+    @override
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        memo = {} if memo is None else memo
+        clone = super().__deepcopy__(memo)
+        state = state_of(self)
+        if state is not None:
+            _set_state(clone, copy.deepcopy(state, memo))
+        return clone
+
+    @override
+    def __getstate__(self) -> dict[Any, Any]:
+        state = state_of(self)
+        return super().__getstate__() if state is None else {**super().__getstate__(), _STATE: state}
+
+    @override
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        # Pickles of dynamoxy 0.8.1 and earlier have it in the __dict__.
+        own = self.__dict__.pop(_STATE, None) or state.get(_STATE)
+        if own is not None:
+            _set_state(self, own)
 
     # pydantic defines __replace__ outside TYPE_CHECKING (checkers synthesize it from 3.13 on), so
     # ty, which checks against Python 3.12 here, finds nothing to override.
@@ -860,14 +886,17 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
     @property
     def is_loaded(self) -> bool:
         """Whether this instance was read from or written to DynamoDB."""
-        state = _state_of(self)
+        state = state_of(self)
         return state is not None and state.loaded
 
 
 #: Names of the model API (methods and properties of ``PydanticModel``), which fields cannot take.
 #: Pydantic's own names (``model_*``) are pydantic's to protect.
 _MODEL_API = frozenset(
-    name for klass in (PydanticModel, _Persistence) for name in vars(klass) if not name.startswith(("_", "model_"))
+    name
+    for klass in (PydanticModel, _Persistence)
+    for name in vars(klass)
+    if not name.startswith(("_", "model_")) and name != "copy"  # pydantic's own too
 )
 
 

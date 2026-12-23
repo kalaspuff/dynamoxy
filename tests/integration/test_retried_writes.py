@@ -104,6 +104,50 @@ async def test_an_update_by_key_with_a_token_is_applied_once_when_retried(client
     assert again.score == 10
 
 
+async def test_an_update_by_key_with_a_token_whose_read_back_fails_says_it_may_be_applied() -> None:
+    """The update was applied: the error of the read after it, which says to try again, would hide that."""
+    client = testing.memory_client(tables=(Counter,), retry=dynamoxy.RetryPolicy.none())
+    counters = client.model(Counter)
+    await counters.create(Counter(counter_id="c1"))
+    testing.inject_fault(client, operation="GetItem", error="ThrottlingException")
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match="was applied") as caught:
+        await counters.update(Counter.counter_id.eq("c1"), Counter.hits.add(1), token="req-1")
+    assert not caught.value.retryable
+    assert isinstance(caught.value.__cause__, dynamoxy.ThrottlingError)
+    assert "c1" not in str(caught.value)
+    # The same call with its token returns the item, and applies nothing again.
+    counter = await counters.update(Counter.counter_id.eq("c1"), Counter.hits.add(1), token="req-1")
+    assert counter.hits == 1
+
+
+async def test_a_retry_with_a_token_whose_settling_read_fails_can_be_made_again() -> None:
+    """Another request by its timestamp, which DynamoDB refuses for the token; only the item tells it is the same."""
+    client = testing.memory_client(tables=(Player, Counter), retry=dynamoxy.RetryPolicy.none())
+    players, unknown = client.model(Player), []
+    client.on("request.outcome_unknown", unknown.append)
+    await players.create(Player(player_id="p1", name="Ada"))
+
+    async def add() -> Player:
+        return await players.update(Player.player_id.eq("p1"), Player.score.add(5), token="req-1")
+
+    for told in ("was applied", "made before"):
+        # The first read is the plan's: the item its index key is rendered from.
+        testing.inject_fault(client, operation="GetItem", error="ThrottlingException", after=1)
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match=told):
+            await add()
+    assert len(unknown) == 2
+    assert (await add()).score == 5
+
+    # A delete stores no id: its items being gone tell.
+    ada = await players.get_or_raise(Player.player_id.eq("p1"))
+    await cut(client, "TransactWriteItems", players.delete(ada, token="req-2"))
+    ada = Player(player_id="p1", name="Ada")
+    testing.inject_fault(client, operation="GetItem", error="ThrottlingException")
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match="made before"):
+        await players.delete(ada, token="req-2")
+    await players.delete(ada, token="req-2")
+
+
 @pytest.mark.usefixtures("tables")
 async def test_an_update_by_key_with_a_token_that_answered_is_not_applied_again(client: dynamoxy.Client) -> None:
     counters = client.model(Counter)
@@ -867,3 +911,22 @@ async def test_a_write_settled_by_its_repetition_returns_and_runs_its_after_hook
     assert Audited.ran == ["save", "update", "update", "delete"]
     assert not await repository.exists(Audited.audit_id.eq("a1"), consistent=True)
     assert len(events) >= 2
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_update_of_a_versioned_instance_that_was_never_loaded_is_applied_once(client: dynamoxy.Client) -> None:
+    """It checks no version, so only the write id tells that the cut update was applied."""
+    users = client.model(User)
+    await users.create(User(user_id="u1", email="ada@x", name="Ada"))
+    unloaded = User(user_id="u1", email="ada@x", name="Ada")
+    assert unloaded.version is None
+    await cut(client, "UpdateItem", users.update(unloaded, User.visits.add(1)))
+    assert await users.update(unloaded, User.visits.add(1)) is unloaded
+    assert unloaded.visits == 1
+    assert (await users.get_or_raise(User.user_id.eq("u1"), consistent=True)).visits == 1
+
+    # Another update than the cut one is applied on the item that one left.
+    unloaded = User(user_id="u1", email="ada@x", name="Ada")
+    await cut(client, "UpdateItem", users.update(unloaded, User.visits.add(1)))
+    await users.update(unloaded, User.visits.add(5))
+    assert (await users.get_or_raise(User.user_id.eq("u1"), consistent=True)).visits == 7
