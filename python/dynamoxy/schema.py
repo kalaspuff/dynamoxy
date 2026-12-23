@@ -1700,8 +1700,8 @@ class ModelSchema:
                 value = self.adapter.get(instance, spec.name)
                 try:
                     values[spec.attribute] = None if value is None else _encoding(spec.codec)(value)
-                except _DECODE_ERRORS:
-                    continue  # an invalid default: the write that stores it says so
+                except Exception:  # noqa: BLE001, S112 - codecs raise anything for a value of another type
+                    continue  # an invalid default: the write that stores it says so, not the read
         state.made = (state.stored, values)
 
     def decode_partial(

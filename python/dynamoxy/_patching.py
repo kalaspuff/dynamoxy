@@ -213,12 +213,14 @@ def _as_read(schema: ModelSchema, state: ModelState) -> dict[str, Any]:
     else:
         for hook in schema.hooks.get("after_load", ()):
             hook(instance)
-    values = schema.values(instance)
-    return {
-        attribute: encode(values[name]) if values[name] is not None else None
-        for name, attribute, encode, spec in schema._encoders
-        if spec.template is None
-    }
+    read: dict[str, Any] = {}
+    for name, attribute, encode, _ in schema._encoders:
+        value = schema.adapter.get(instance, name)
+        try:
+            read[attribute] = None if value is None else encode(value)
+        except Exception:  # noqa: BLE001, S112 - an invalid default: the instance holds one too, which changes() reports
+            continue
+    return read
 
 
 def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:

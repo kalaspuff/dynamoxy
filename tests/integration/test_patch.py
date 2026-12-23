@@ -8,7 +8,7 @@ import pickle
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Annotated, Any, override
+from typing import Annotated, Any, cast, override
 
 import pydantic
 import pytest
@@ -668,6 +668,21 @@ async def test_members_that_each_read_makes_are_no_change(client: dynamoxy.Clien
     await kit.save()
     kit.parts[0].part_id = made
     assert names(dynamoxy.changes(kit)) == [("SET", "parts")], "back to an earlier value is a change"
+
+
+async def test_a_default_of_the_wrong_type_fails_writes_not_reads(client: dynamoxy.Client) -> None:
+    class Made(Model, table="patch-made"):
+        id: Attr[str] = partition_key()
+        title: Attr[str] = field(default="")
+        made_on: Attr[datetime] = field(default_factory=lambda: cast("datetime", datetime.now(UTC).date()))
+
+    await client.create_tables(Made)
+    mades = client.model(Made)
+    await mades.table.put({"id": "1"})
+    made = await mades.get_or_raise(Made.id.eq("1"))
+    made.title = "x"
+    with pytest.raises(dynamoxy.ValidationError, match="made_on: "):
+        dynamoxy.changes(made)
 
 
 async def test_an_upsert_needs_a_required_set(client: dynamoxy.Client) -> None:
