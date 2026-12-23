@@ -218,9 +218,11 @@ turn warnings into errors, run them with `-W ignore::DeprecationWarning` until t
 
 Keys given as a `dict` (`users.get({"user_id": "u1"})`) stay as they are, and so do keys given to
 writes themselves (`users.update("u1", ...)`, `users.delete("u1")`), though not a `User.key("u1")`
-in them (all of them stored keys, in their template's form: step 2). A key of two fields takes two
-values: `Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`, in the list of a
-`batch_get()` as a tuple.
+in them. A value given without a field's name, or under the key field's own name
+(`{"pk": "SHOP#s1"}`), is the stored key (step 2); a `dict` of the fields that its template reads
+(`{"shop_id": "s1"}`) renders it. A key of two fields takes two values:
+`Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`, in the list of a `batch_get()` as
+a tuple.
 
 **6. Run your type checkers.** Annotations are stricter, and nothing here changes at runtime
 ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
