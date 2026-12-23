@@ -195,8 +195,8 @@ where it answered 400. `ValidationError` is not a `ValueError`.
   `throttle_max_delay=0`; `testing.memory_client()` already waits only briefly.
 - The in-memory backend follows DynamoDB's table rules (one TTL change an hour, no `DeleteTable`
   while an index is being created, no point-in-time restores to a time in the future, no reads or
-  writes of a table being created): tests that toggle TTL twice, restore to such a time, or use a table created with `wait=False` before `wait_until_active()`
-  (`ResourceNotFoundError`) need to change.
+  writes of a table being created): tests that toggle TTL twice, restore to such a time, or use a
+  table created with `wait=False` before `wait_until_active()` (`ResourceNotFoundError`) need to change.
 - The in-memory backend keeps the `token=` of a transaction it canceled, as DynamoDB does: a test
   that asks again with the token gets `IdempotentParameterMismatchError` when the request is not the
   same.
@@ -944,7 +944,8 @@ Once no 0.8.1 process is left:
 - `batch_get()` of more than 1 MB of one partition failed with `UnprocessedItemsError` after half a minute, on a
   table that was not throttled: DynamoDB returns the rest of the keys unprocessed, which was taken for
   throttling. A request that read some of its keys counts against `batch_max_rounds` no more, and the rest is
-  asked for at once or after a short delay. The in-memory backend returns such partial answers too ([ADR 0058](docs/adr/0058-a-batch-read-that-read-something-was-not-throttled.md)).
+  asked for at once or after a short delay. The in-memory backend returns such partial answers too
+  ([ADR 0058](docs/adr/0058-a-batch-read-that-read-something-was-not-throttled.md)).
 - A lost answer to `UpdateTable` with on-demand limits of an index passed for success when the limits had not been
   set, and one to `CreateTable` when a table of that name was being deleted (`create_tables()` then waited until
   its timeout): both raise DynamoDB's refusal.
