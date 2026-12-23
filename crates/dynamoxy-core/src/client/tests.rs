@@ -4,6 +4,7 @@ use std::time::Duration;
 use super::*;
 use crate::backend::memory::{Fault, FaultKind, MemoryBackend};
 use crate::config::RetryConfig;
+use crate::error::CancellationReason;
 use crate::events::EventKind;
 use crate::expr::Names;
 use crate::types::{
@@ -110,6 +111,15 @@ fn unknown_item<T: std::fmt::Debug>(call: &Call<T>) -> Option<Item> {
 
 fn kinds(client: &Client) -> Vec<EventKind> {
     client.events().drain(1000).into_iter().map(|event| event.kind).collect()
+}
+
+/// The values of `field` in the events of `kind`.
+fn of<'a>(events: &'a [Event], kind: EventKind, field: &str) -> Vec<&'a str> {
+    events
+        .iter()
+        .filter(|event| event.kind == kind)
+        .filter_map(|event| event.fields.iter().find(|(name, _)| *name == field).map(|(_, value)| value.as_str()))
+        .collect()
 }
 
 #[tokio::test(start_paused = true)]
@@ -660,6 +670,9 @@ async fn an_error_that_is_not_retried_stops_a_batch_and_reports_what_is_left() {
     expected.extend(["items"; 10]);
     assert_eq!(tables_of(&result.unprocessed), expected, "the failed chunk, then the one never sent");
     assert_eq!(call.stats.requests, 2);
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["not_retried", "stopped"]);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "count"), ["25", "10"]);
     assert!(stored(&client, "a24").await.is_some(), "the chunk before is written");
     assert!(stored(&client, "c0").await.is_none());
 
@@ -670,6 +683,9 @@ async fn an_error_that_is_not_retried_stops_a_batch_and_reports_what_is_left() {
     assert_eq!(result.items["items"].len(), 25);
     assert_eq!(result.unprocessed["missing"].keys.len(), 100);
     assert_eq!(result.unprocessed["other"].keys.len(), 3, "never sent");
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["not_retried", "stopped"]);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "count"), ["100", "3"]);
     assert_eq!(result.error.as_ref().and_then(Error::kind), Some(ErrorKind::ResourceNotFound));
 }
 
@@ -731,6 +747,9 @@ async fn batches_send_nothing_again_after_a_timeout_without_retry_timeouts() {
     let call = client.batch_write(writes, ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert_eq!(call.stats.requests, 2, "the chunk that lost its response is not sent again");
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["retry_timeouts"]);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "count"), ["25"]);
     assert_eq!(tables_of(&result.unprocessed), ["other"; 25]);
     assert!(matches!(result.error, Some(Error::Transport { retryable: true, .. })));
     assert!(stored(&client, "a9").await.is_some(), "the other chunks go on");
@@ -1653,6 +1672,11 @@ async fn a_wait_for_a_slot_ends_after_the_attempts_timeout_without_total_timeout
     assert!(matches!(error, Error::Transport { sent: false, retryable: true, .. }), "{error:?}");
     assert!(error.to_string().contains("max_connections slots (1) was free within timeout (3 seconds)"), "{error}");
     assert_eq!(third.stats.attempts, 0);
+    // The worst saturation is no less visible than a wait that ended with a slot.
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::RequestQueued, "wait_ms"), ["2000", "3000"]);
+    assert_eq!(of(&events, EventKind::RequestGaveUp, "reason"), ["max_connections"]);
+    assert_eq!(of(&events, EventKind::RequestGaveUp, "attempts"), ["0"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1684,6 +1708,7 @@ async fn a_retry_that_gets_no_slot_within_its_timeout_ends_with_the_error_it_ret
 async fn a_wait_for_a_slot_ends_at_total_timeout() {
     let client =
         client_with_table(ClientConfig { max_connections: Some(1), timeout: 10.0, ..with_total_timeout(1.0, 3) }).await;
+    kinds(&client);
     client.memory_backend().unwrap().inject_fault(latency("GetItem", 5, 1)).unwrap();
     let started = Instant::now();
     let (first, second) = tokio::join!(client.get_item(get("a")), client.get_item(get("b")));
@@ -1694,6 +1719,9 @@ async fn a_wait_for_a_slot_ends_at_total_timeout() {
     assert!(matches!(error, Error::Transport { sent: false, retryable: true, .. }), "{error:?}");
     assert!(error.to_string().contains("max_connections"), "{error}");
     assert_eq!(second.stats.attempts, 0);
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::RequestQueued, "wait_ms"), ["1000"]);
+    assert_eq!(of(&events, EventKind::RequestGaveUp, "reason"), ["total_timeout", "total_timeout"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2327,4 +2355,56 @@ async fn a_batch_cancelled_while_its_resend_is_in_flight_keeps_the_tokens() {
     let batch = client.batch_write(puts("items", "k", 10), ReturnConsumedCapacity::None);
     assert!(tokio::time::timeout(Duration::from_millis(500), batch).await.is_err());
     assert_eq!(client.retry_budget().unwrap().available(), 100 - THROTTLING_RETRY_COST, "the resend was sent");
+}
+
+/// Runs into the time limit of its attempt, `sent` or not.
+fn stuck(sent: bool) -> impl Future<Output = Result<WriteItemOutput>> {
+    Attempt::sending(move || sent);
+    std::future::pending()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_that_timed_out_before_it_was_sent_is_retried_and_leaves_no_unknown_outcome() {
+    // As an ADD, which is never sent twice when it may have been applied.
+    let client = client_with_table(config()).await;
+    kinds(&client);
+    let once = || Safety::once("sending it again could apply it twice".to_owned());
+    let unsent = client.run(Operation::PutItem, Some("items"), once(), || async { stuck(false).await }).await;
+    assert_eq!(unsent.stats.attempts, 3);
+    let error = unsent.result.unwrap_err();
+    assert!(matches!(error, Error::Transport { sent: false, retryable: true, .. }), "{error:?}");
+    assert!(error.to_string().contains("not sent: no connection within 1 seconds (timeout)"), "{error}");
+    assert_eq!(gave_up_reasons(&client), ["max_attempts"]);
+
+    let sent = client.run(Operation::PutItem, Some("items"), once(), || async { stuck(true).await }).await;
+    assert_eq!(sent.stats.attempts, 1);
+    assert!(matches!(sent.result, Err(Error::OutcomeUnknown { .. })), "{:?}", sent.result);
+
+    // A backend that says nothing may have sent it.
+    let silent = client.run(Operation::PutItem, Some("items"), once(), std::future::pending::<Result<_>>).await;
+    assert_eq!(silent.stats.attempts, 1);
+    assert!(matches!(silent.result, Err(Error::OutcomeUnknown { .. })), "{:?}", silent.result);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transaction_canceled_for_throttling_counts_as_throttled() {
+    let client = client_with_table(config()).await;
+    kinds(&client);
+    let canceled = || {
+        Error::Service(Box::new(ServiceError {
+            cancellation_reasons: ["None", "ThrottlingError"]
+                .map(|code| CancellationReason { code: code.into(), message: None, item: None })
+                .into(),
+            ..ServiceError::new("TransactionCanceledException", "canceled")
+        }))
+    };
+    let call = client
+        .run(Operation::TransactWriteItems, None, Safety::transaction(), || {
+            std::future::ready(Err::<TransactWriteItemsOutput, _>(canceled()))
+        })
+        .await;
+    assert_eq!((call.stats.attempts, call.stats.throttles), (3, 3));
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::RequestThrottled, "reasons"), ["ThrottlingError"; 3]);
+    assert_eq!(of(&events, EventKind::RequestThrottled, "code"), ["TransactionCanceledException"; 3]);
 }

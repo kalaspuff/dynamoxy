@@ -462,18 +462,24 @@ class UnprocessedItemsError(DynamoxyError):
 
 
 def unprocessed_items_error(
-    what: str, unprocessed: list[tuple[str, dict[str, Any]]], error: DynamoxyError | None
+    what: str, unprocessed: list[tuple[str, dict[str, Any]]], output: Mapping[str, Any]
 ) -> UnprocessedItemsError:
     """The error of a managed batch that left ``unprocessed`` (``what``: ``"writes of users"``).
 
     ``unprocessed`` pairs a kind the core or the batch named (``"put"``, ``"delete"`` or ``"get"``)
-    with the item or key.
+    with the item or key. ``output`` is the batch's: the ``error`` of its request that failed, if
+    one did, and its ``stats`` (attempts, throttles, requests, duration), which the error carries.
     """
+    error: DynamoxyError | None = output.get("error")
     reason = "throttling" if error is None else str(error)
     kinds = cast("list[tuple[Literal['put', 'delete', 'get'], dict[str, Any]]]", unprocessed)
-    return UnprocessedItemsError(
+    incomplete = UnprocessedItemsError(
         f"{len(unprocessed)} {what} stayed unprocessed ({reason})", unprocessed=kinds, error=error
     )
+    stats = output.get("stats")
+    if stats is not None:  # None: a middleware answered the batch
+        incomplete.attempts, incomplete.throttles, incomplete.requests, incomplete.duration = stats
+    return incomplete
 
 
 @dataclass(frozen=True, slots=True)
