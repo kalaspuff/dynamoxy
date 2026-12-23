@@ -205,12 +205,46 @@ class DefaultClient:
             await self.app(scope, receive, send)
 ```
 
-Map errors to responses in one exception handler (`ItemNotFoundError` → 404,
-`UniqueConstraintError`/`ItemAlreadyExistsError`/`VersionConflictError` → 409,
-`ValidationError` → 400 or 422 with `.errors`, `TransactionCanceledError` by its first specific error
-in `.errors` when it has one, else 503 when `.retryable`; it is not a `ConditionalCheckFailedError`
-itself). Leave `ItemDecodeError` to become a 500 that your monitoring sees: a stored item does not fit
-its model, which no caller can fix.
+Map errors to responses in one exception handler:
+
+<!-- example: setup
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+app = FastAPI()
+-->
+
+```python
+@app.exception_handler(dynamoxy.DynamoxyError)
+async def answer(request: Request, error: dynamoxy.DynamoxyError) -> JSONResponse:
+    reason = error
+    if isinstance(error, dynamoxy.TransactionCanceledError) and error.errors:
+        reason = error.errors[0]  # the condition that failed: a tx.create() of an existing key, say
+    if isinstance(reason, dynamoxy.ItemNotFoundError):
+        return JSONResponse({"error": "not found"}, 404)
+    if isinstance(reason, dynamoxy.ConditionalCheckFailedError):  # also exists, version conflict, value taken
+        return JSONResponse({"error": "conflict"}, 409)
+    if isinstance(reason, dynamoxy.ValidationError):
+        return JSONResponse({"errors": [{"field": e.path, "message": e.message} for e in reason.errors]}, 422)
+    if isinstance(reason, dynamoxy.WriteOutcomeUnknownError):
+        return JSONResponse({"error": "the change may have been made: repeat it with the same key, or look"}, 504)
+    if reason.retryable:  # the same request may succeed later
+        return JSONResponse({"error": "try again later"}, 503, headers={"Retry-After": "1"})
+    raise error
+```
+
+<!-- example: setup
+request = Request({"type": "http"})
+unknown, conflict = dynamoxy.WriteOutcomeUnknownError("?"), dynamoxy.VersionConflictError("?")
+assert (await answer(request, unknown)).status_code == 504
+assert (await answer(request, conflict)).status_code == 409
+assert (await answer(request, dynamoxy.TransportError("?"))).status_code == 503
+-->
+
+A 504 leaves the outcome open: the caller repeats the request with the same idempotency key
+([Retrying a request](errors-and-retries.md#retrying-a-request)), or reads what is there. What is
+left, `ItemDecodeError` among it, becomes a 500 that your monitoring sees: a stored item that does
+not fit its model is nothing a caller can fix.
 
 ## Message consumers
 

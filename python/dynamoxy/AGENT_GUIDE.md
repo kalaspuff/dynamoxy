@@ -39,7 +39,7 @@ optimistic locking · transactions · single-table design · tables · the dict-
    `UniqueConstraintError` and `ItemNotFoundError` say what went wrong; `ValidationError` is
    raised before any request for invalid values, keys and queries. Throttling, server errors
    and timeouts are retried for you; `WriteOutcomeUnknownError` means a write may have been
-   applied (section 13).
+   applied: repeat it with the same `token=`, or read (section 13).
 8. **Paginate with cursors.** `await query.page()` returns `items` and an opaque `cursor`;
    `query.after(cursor)` continues. `all()` reads every page: use it only for bounded results.
 9. **Treat request data as untrusted** (docs/guides/security.md): decide access from the
@@ -1302,8 +1302,9 @@ invalid input with), `ItemDecodeError` (stored data that does not fit its model)
 `TransactionCanceledError` by its first specific error when it has one (`error.errors[0]`: an
 `ItemAlreadyExistsError` of a `tx.create()` is a 409 too; it is not a
 `ConditionalCheckFailedError` itself; `.errors` is empty for conflicts and throttling, a 503 when
-`.retryable`), retryable errors to 503 and `WriteOutcomeUnknownError` to
-504 (section 14). Measure what a request costs with
+`.retryable`), `WriteOutcomeUnknownError` to 504 (the write may have been applied: the caller
+repeats it with the same `token=` or idempotency key, or reads) and other errors to 503 when
+`.retryable`, else 500 (section 14; docs/guides/patterns.md has the handler). Measure what a request costs with
 `dynamoxy.collect()` (section 15) and expose it in logs.
 
 A request the client sends again (a timeout, a dropped connection, a queue's redelivery) must
@@ -1608,9 +1609,9 @@ Every error derives from `dynamoxy.DynamoxyError` and has `.retryable`. Service 
 `.code`, `.message`, `.operation`, `.request_id`, `.status_code`, `.attempts`, `.throttles`,
 `.requests` and `.duration`. Catch the specific ones first: `ItemAlreadyExistsError`,
 `VersionConflictError` and `UniqueConstraintError` are `ConditionalCheckFailedError`s,
-`InvalidCursorError` and `ItemTooLargeError` are `ValidationError`s, `WriteOutcomeUnknownError` is a
-`TransportError`. `ItemDecodeError` is not a `ValidationError`: the stored data is wrong, not the
-input. No dynamoxy error is a `ValueError` (the `ValueError`s dynamoxy raises are
+`InvalidCursorError` and `ItemTooLargeError` are `ValidationError`s. `WriteOutcomeUnknownError` is no
+`TransportError`: that one can be tried again, a write that may have been applied cannot.
+`ItemDecodeError` is not a `ValidationError`: the stored data is wrong, not the input. No dynamoxy error is a `ValueError` (the `ValueError`s dynamoxy raises are
 mistakes in the calling code, such as an unknown index):
 
 ```text
@@ -1622,7 +1623,7 @@ DynamoxyError
 │   ├── ConditionalCheckFailedError (ItemAlreadyExistsError, VersionConflictError, UniqueConstraintError)
 │   ├── TransactionCanceledError, ThrottlingError (.reasons), ResourceNotFoundError, ClockSkewError, ...
 ├── UnprocessedItemsError
-├── TransportError (WriteOutcomeUnknownError)
+├── TransportError, WriteOutcomeUnknownError
 └── ConfigurationError, CredentialsError, ShutdownError
 ```
 
@@ -1645,7 +1646,7 @@ DynamoxyError
 | `UnprocessedItemsError` | A batch left items unprocessed after every round, or a request of it failed (`.error`) | Retry `.unprocessed` later; check `.error` when `.retryable` is false |
 | `ItemDecodeError` | A stored item does not match its model (another type, a fraction in an `int`) | A server error (500), not the caller's input: fix the data, or declare the stored types (`int \| str`) |
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
-| `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`); or an update with `token=` was, and reading its item back failed (`refresh()` the instance before a batch put or `tx.save()` of it) | Read the item, then decide; never repeat an increment blindly |
+| `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (`.item`; not `.retryable`, and no `TransportError`); or an update with `token=` was, and reading its item back failed (`refresh()` the instance before a batch put or `tx.save()` of it) | Answer 504. Repeat the call with the same `token=`, or read the item, then decide; never repeat an increment blindly |
 | `CredentialsError`, `AccessDeniedError` | Missing credentials or IAM permissions | Fix configuration |
 | `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first; `.retryable` is false once that retry was refused too) | Synchronize the clock (NTP) |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |
