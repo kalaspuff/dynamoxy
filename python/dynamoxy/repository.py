@@ -2002,6 +2002,37 @@ class Repository[M]:
                 return found
         return None
 
+    def _may_be_renamed(self, instance: M, pending: list[_WritePlan]) -> bool:
+        """Whether a cut write of ``instance`` may have replaced the unique values that it was loaded with.
+
+        A write guarded on those values is canceled then, and has no version that tells that it can never
+        be applied: its token would be refused to the write planned again (ADR 0056).
+        """
+        return (
+            bool(self.schema.unique_fields)
+            and self.schema.version_field is None
+            and self._stored(instance) is not None
+            and any(write.mode != "delete" for write in pending)
+        )
+
+    async def _look_for_pending(
+        self, operation: Literal["update", "delete"], instance: M, pending: list[_WritePlan], token: str
+    ) -> tuple[_WritePlan, dict[str, Any]] | None:
+        """The write of ``pending`` that is stored, and its item, read before a write with ``token`` is sent.
+
+        The ``before_*`` hooks of the write run first, as they do for every write: it is ``hooked`` after.
+        """
+        from dynamoxy.transactions import check_token
+
+        check_token(token)
+        hooks = self.client.hooks
+        point: HookPoint = "before_delete" if operation == "delete" else "before_update"
+        if hooks.has(point, type(instance)):
+            await hooks.run(point, instance, self._context(operation))
+        item = await self._get_raw(self._write_key(instance))
+        found = self._own_pending(pending, item)
+        return None if found is None or item is None else (found, item)
+
     def _settled_instance(self, write: _WritePlan, item: dict[str, Any] | None) -> None:
         """Makes the instance of ``write``, in a transaction found applied before, its item as stored (ADR 0046).
 
@@ -2936,8 +2967,15 @@ class Repository[M]:
             own = target if isinstance(target, self.model_class) else None
             state = self.schema.state(own) if own is not None else None
             pending = list(state.pending or ()) if state is not None else []
+            looked = own is not None and self._may_be_renamed(own, pending)
+            if looked and own is not None and state is not None:
+                found = await self._look_for_pending("update", own, pending, token)
+                if found is not None:
+                    return await self._settle_update(
+                        own, actions, condition, upsert, state, pending, *found, token=token
+                    )
             try:
-                return await self._update_with_token(target, actions, condition, upsert, token)
+                return await self._update_with_token(target, actions, condition, upsert, token, hooked=looked)
             except ConditionalCheckFailedError as error:
                 # The instance's own earlier write, cut after it was sent, was applied (ADR 0046).
                 earlier = self._own_pending(pending, error.item)
@@ -3491,8 +3529,15 @@ class Repository[M]:
         if token is not None:
             state = self.schema.state(target) if isinstance(target, self.model_class) else None
             pending = list(state.pending or ()) if state is not None else []
+            own_instance = typing.cast("M", target)  # when it has a state
+            looked = state is not None and self._may_be_renamed(own_instance, pending)
+            if looked and state is not None:
+                found = await self._look_for_pending("delete", own_instance, pending, token)
+                if found is not None:
+                    await self._settle_by_delete(own_instance, condition, state, pending, *found, token=token)
+                    return None
             try:
-                await self._delete_with_token(target, condition, token)
+                await self._delete_with_token(target, condition, token, hooked=looked)
             except ConditionalCheckFailedError as error:
                 # The instance's own earlier put or update, cut after it was sent, was applied
                 # (ADR 0046): the delete is made again on the item it left, with the token.

@@ -50,6 +50,10 @@ Option 4, and the guides lead with the record of option 3.
 - Any other failed condition (`balance >= amount`, an item that has to exist or not) may hold later. Its
   token stays the application's: the identical request is evaluated again, and another one is refused. A
   `patch()` raises the refusal in this case rather than send another request.
+- An instance without a version whose earlier write was cut may hold unique values that the write replaced, and
+  its next write is guarded on them. Values can come back, so a request canceled for them is not used up. With a
+  `token=`, `update()` and `delete()` read the item first and settle the earlier write, so that the first request
+  sent with the token is the right one. When the earlier write lands only after that read, the token is refused.
 - Deletes store no write id. That every item is gone still answers a repeat that deletes them and asks
   for nothing else, whoever deleted them. It does not when the transaction has another operation, a condition or a
   version: the earlier one may have been refused, and another writer have deleted the items since. The instance whose

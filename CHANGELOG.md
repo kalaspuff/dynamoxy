@@ -749,7 +749,8 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - A write with a `token=` that dynamoxy or its caller made again after a version conflict was refused with
   `IdempotentParameterMismatchError` for ten minutes, though it had not been applied: an `update()` or `delete()` of an
   instance with an earlier write that was cut, a `patch()` that met another writer, a loop that loads the item again. It
-  goes on with a token derived from yours, and is still applied once.
+  goes on with a token derived from yours, and is still applied once. Without a version, an `update()` or `delete()`
+  with `token=` after a cut write of a unique field reads the item before it sends anything.
 
 ### Performance
 
