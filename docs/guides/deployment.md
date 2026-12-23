@@ -76,6 +76,25 @@ opened 500 sockets without a limit, and 128 with the default.
 - `max_connections=None` removes the limit, as before; a burst then opens as many
   connections as it has calls.
 
+### Worker threads
+
+Two to four threads per process (one per CPU) do the I/O of all its clients outside the GIL: HTTP,
+TLS, signing and JSON. `DYNAMOXY_WORKER_THREADS` sets another number, read at the process's first
+call. The default suits most services, and with one CPU the number makes no difference. Measured
+against a local server on two CPUs, per call of the whole process:
+
+| | 1 worker | 2 workers | 4 workers |
+| --- | --- | --- | --- |
+| `GetItem`, one call at a time: CPU | 119 µs | 129 µs | 129 µs |
+| `GetItem`, 100 at once: calls per second | 21,300 | 25,800 | 31,400 |
+| `Query` of 100 items, 100 at once: pages per second | 2,300 | 3,300 | 3,700 |
+
+- Set it to `1` where calls come one after another and CPU time is what limits them, such as an
+  AWS Lambda function with a fraction of a CPU (the default is at least 2 there as well): each
+  call wakes one thread less, about 8% of a small call's CPU.
+- Leave it for services with concurrent calls: with one worker, their responses wait for each other.
+- In the shell or the function's configuration, not in Python code after the first call.
+
 ## Credentials
 
 Without `credentials=`, dynamoxy uses the AWS SDK's default credential chain, the same one the AWS
