@@ -22,7 +22,8 @@
 # DynamoDB keeps the ClientRequestToken of a transaction it cancelled (issue #381, ADR 0046),
 # updates of an item that does not exist, paths into index keys in every kind of read and write,
 # which validation errors of a transaction refuse it as a whole and which cancel it with a reason,
-# and the emulators' remaining disagreements (docs/parity, "Differential fuzzing").
+# index keys over the key size limits in single writes and transactions, and the emulators'
+# remaining disagreements (docs/parity, "Differential fuzzing").
 #
 # It creates a few tables named dynamoxy-probe-<random>-*, writes to them, and deletes them at the
 # end (also when interrupted: Ctrl-C once, then let the cleanup finish; it lists any table it could
@@ -837,13 +838,13 @@ def write(name, data):
         json.dump(data, f)
 def key(pk): return {"pk": s(pk)}
 def update(pk, expression=None, condition=None, values=None, table=t):
-    action = {"TableName": table, "Key": key(pk) if table == t else pk}
+    action = {"TableName": table, "Key": key(pk) if isinstance(pk, str) else pk}
     if expression: action["UpdateExpression"] = expression
     if condition: action["ConditionExpression"] = condition
     if values: action["ExpressionAttributeValues"] = values
     return {"Update": action}
-def put(item, condition=None, values=None):
-    action = {"TableName": t, "Item": item}
+def put(item, condition=None, values=None, table=t):
+    action = {"TableName": table, "Item": item}
     if condition: action["ConditionExpression"] = condition
     if values: action["ExpressionAttributeValues"] = values
     return {"Put": action}
@@ -903,6 +904,39 @@ write("tx-precision-condition", [update("x", "SET c = :a + :b", fails[0], {":a":
 write("tx-remove-missing-parent-condition", [update("x", "REMOVE q.x", *fails)])
 write("tx-gk-empty-fallback", [update("x", "SET gk = if_not_exists(q, :v)", values={":v": s("")})])
 write("tx-same-path", [update("x", "SET a = :v, a = :v", values={":v": s("v")})])
+write("tx-pk-update-condition", [update("x", "SET c = :one", "attribute_exists(pk.x)", {":one": n("1")})])
+write("tx-pk-update-operand", [update("x", "SET c = pk.x")])
+write("tx-gk-update-operand", [update("x", "SET c = gk.x")])
+
+# Index keys over the key size limits: gk, the global index's partition key (2048 bytes), and lk,
+# the local index's sort key (1024 bytes), in a Put and an Update whose condition holds or fails.
+# The updates change item ob of each table, which no other probe reads.
+oversized = {"gk": (t, "g" * 2049, "g" * 2048), "lk": (l, "l" * 1025, "l" * 1024)}
+for name, (table, too_long, longest) in oversized.items():
+    def item_of(pk, value):
+        item = {"pk": s(pk), name: s(value)}
+        if table == l: item["sk"] = s("1")
+        return item
+    ob = {"pk": s("ob")} if table == t else {"pk": s("ob"), "sk": s("1")}
+    write(f"item-ob-{name}", {**ob, "a": s("s")})
+    for case in ("", "-holds", "-fails"):
+        write(f"{name}-big-item{case}", item_of(f"ob-{name}-p{case}", too_long))
+    write(f"{name}-limit-item", item_of(f"ob-{name}-limit", longest))
+    write(f"{name}-big-key", ob)
+    write(f"{name}-big-value", {":v": s(too_long)})
+    write(f"{name}-big-value-fails", {":v": s(too_long), **fails[1]})
+    holds_put, holds_update = "attribute_not_exists(pk)", "attribute_exists(a)"
+    big_put = item_of(f"ob-{name}-tx", too_long)
+    write(f"tx-{name}-big-put-holds", [put(big_put, holds_put, table=table)])
+    write(f"tx-{name}-big-put-fails", [put(big_put, *fails, table=table)])
+    write(f"tx-{name}-big-update-holds", [update(ob, f"SET {name} = :v", holds_update, {":v": s(too_long)}, table=table)])
+    write(f"tx-{name}-big-update-fails", [update(ob, f"SET {name} = :v", fails[0], {":v": s(too_long), **fails[1]}, table=table)])
+    write(f"tx-{name}-big-update-other-fails", [update(ob, f"SET {name} = :v", holds_update, {":v": s(too_long)}, table=table), put({"pk": s("p3")}, *fails)])
+
+# What QUIRKS still takes from the documentation or DynamoDB Local alone.
+write("empty-key-tget", [{"Get": {"TableName": t, "Key": key("")}}])
+write("empty-key-batch-write", {t: [{"PutRequest": {"Item": {"pk": s(""), "a": s("s")}}}]})
+write("list-value", {":v": n("1"), ":l": {"L": [n("1")]}})
 def short(value):
     if isinstance(value, str) and len(value) > 40:
         return f"<{len(value)} characters>"
@@ -921,6 +955,8 @@ PY
 probe setup "item x" put-item --table-name "$T" --item "file://$TMP/item-x.json" >/dev/null
 probe setup "item x of the table with a local index" put-item --table-name "$L" --item "file://$TMP/item-l.json" >/dev/null
 probe setup "a 300 KB item" put-item --table-name "$T" --item "file://$TMP/item-big.json" >/dev/null
+probe setup "item ob" put-item --table-name "$T" --item "file://$TMP/item-ob-gk.json" >/dev/null
+probe setup "item ob of the table with a local index" put-item --table-name "$L" --item "file://$TMP/item-ob-lk.json" >/dev/null
 
 log "## ClientRequestToken of a transaction cancelled for its condition (#381, ADR 0046; within 10 minutes)"
 local case token
@@ -1025,6 +1061,7 @@ log "## Transactions: refused as a whole, or cancelled with a ValidationError re
 for id in tx-put-gk-empty tx-put-gk-empty-condition tx-put-gk-type-condition tx-put-key-type tx-put-key-missing tx-update-key-type \
     tx-update-grows tx-put-big tx-condition-then-big tx-gk-type-then-big-update tx-add-to-string tx-plus-string \
     tx-append-to-string tx-delete-from-string tx-distinct tx-put-overflow tx-precision-condition tx-remove-missing-parent-condition tx-gk-empty-fallback tx-same-path \
+    tx-pk-update-condition tx-pk-update-operand tx-gk-update-operand \
     tx-update-key; do # last: an emulator may take it, and change item x
     r7_tx "$id" "TransactWriteItems $(cat "$TMP/$id.desc")" "$id"
 done
@@ -1052,6 +1089,55 @@ probe precision-overflow-single "UpdateItem SET c = :a + :b, 1 + 1E+125 (as roun
     --update-expression "SET c = :a + :b" --expression-attribute-values '{":a": {"N": "1"}, ":b": {"N": "1E+125"}}'
 probe update-grows "UpdateItem growing the 300 KB item past 400 KB" update-item --table-name "$T" --key '{"pk": {"S": "big"}}' \
     --update-expression "SET y = :v" --expression-attribute-values "file://$TMP/grows.json"
+
+log "## Index keys over the key size limits (gk: a global index's partition key, 2049 bytes; lk: a local index's sort key, 1025 bytes)"
+local name table
+for name in gk lk; do
+    table=$T
+    [ "$name" = lk ] && table=$L
+    probe "put-$name-limit" "PutItem of $name at the limit ($([ "$name" = gk ] && echo 2048 || echo 1024) bytes)" put-item --table-name "$table" --item "file://$TMP/$name-limit-item.json"
+    probe "put-$name-big" "PutItem of $name over the limit" put-item --table-name "$table" --item "file://$TMP/$name-big-item.json"
+    probe "put-$name-big-holds" "PutItem of $name over the limit, condition attribute_not_exists(pk) holds" put-item --table-name "$table" \
+        --item "file://$TMP/$name-big-item-holds.json" --condition-expression "attribute_not_exists(pk)"
+    probe "put-$name-big-fails" "PutItem of $name over the limit, condition a = :no fails" put-item --table-name "$table" \
+        --item "file://$TMP/$name-big-item-fails.json" --condition-expression "a = :no" --expression-attribute-values '{":no": {"S": "no"}}'
+    probe "update-$name-big-holds" "UpdateItem SET $name over the limit, condition attribute_exists(a) holds" update-item --table-name "$table" \
+        --key "file://$TMP/$name-big-key.json" --update-expression "SET $name = :v" --condition-expression "attribute_exists(a)" \
+        --expression-attribute-values "file://$TMP/$name-big-value.json"
+    probe "update-$name-big-fails" "UpdateItem SET $name over the limit, condition a = :no fails" update-item --table-name "$table" \
+        --key "file://$TMP/$name-big-key.json" --update-expression "SET $name = :v" --condition-expression "a = :no" \
+        --expression-attribute-values "file://$TMP/$name-big-value-fails.json"
+    for id in put-holds put-fails update-holds update-fails update-other-fails; do
+        r7_tx "tx-$name-big-$id" "TransactWriteItems $(cat "$TMP/tx-$name-big-$id.desc")" "tx-$name-big-$id"
+    done
+    probe "$name-big-count" "Scan counting the items stored with $name over the limit" scan --table-name "$table" --consistent-read \
+        --select COUNT --filter-expression "size($name) > :n" --expression-attribute-values "{\":n\": {\"N\": \"$([ "$name" = gk ] && echo 2048 || echo 1024)\"}}"
+done
+
+log "## What QUIRKS takes from the documentation or DynamoDB Local alone"
+probe empty-key-get "GetItem of the key pk = ''" get-item --table-name "$T" --key '{"pk": {"S": ""}}'
+probe empty-key-tget "TransactGetItems of the key pk = ''" transact-get-items --transact-items "file://$TMP/empty-key-tget.json"
+probe empty-key-batch-write "BatchWriteItem of an item with pk = ''" batch-write-item --request-items "file://$TMP/empty-key-batch-write.json"
+probe add-to-string "UpdateItem ADD a :one, a a string" update-item --table-name "$T" --key '{"pk": {"S": "ob"}}' \
+    --update-expression "ADD a :one" --expression-attribute-values '{":one": {"N": "1"}}'
+probe add-string-value "UpdateItem ADD c :s, :s a string (a value of the wrong type for ADD)" update-item --table-name "$T" --key '{"pk": {"S": "ob"}}' \
+    --update-expression "ADD c :s" --expression-attribute-values '{":s": {"S": "s"}}'
+probe append-strings "UpdateItem SET c = list_append(:s, :s), :s a string" update-item --table-name "$T" --key '{"pk": {"S": "ob"}}' \
+    --update-expression "SET c = list_append(:s, :s)" --expression-attribute-values '{":s": {"S": "s"}}'
+probe compare-list "UpdateItem with the condition :v < :l, :l a list" update-item --table-name "$T" --key '{"pk": {"S": "ob"}}' \
+    --update-expression "SET c = :v" --condition-expression ":v < :l" --expression-attribute-values "file://$TMP/list-value.json"
+probe update-overlap "UpdateItem SET m = :v, m.x = :v (a path and a path inside it)" update-item --table-name "$T" --key '{"pk": {"S": "ob"}}' \
+    --update-expression "SET m = :v, m.x = :v" --expression-attribute-values '{":v": {"N": "1"}}'
+probe query-filter-key "Query with the filter pk = :x (a key attribute)" query --table-name "$T" --key-condition-expression "pk = :x" \
+    --filter-expression "pk = :x" --expression-attribute-values '{":x": {"S": "x"}}'
+probe query-key-ne "Query with the key condition pk = :x AND sk <> :a (on the sort key)" query --table-name "$L" \
+    --key-condition-expression "pk = :x AND sk <> :a" --expression-attribute-values '{":x": {"S": "x"}, ":a": {"S": "2"}}'
+probe query-key-type "Query with the key condition pk = :n, :n a number" query --table-name "$T" --key-condition-expression "pk = :n" \
+    --expression-attribute-values '{":n": {"N": "1"}}'
+probe query-between-reversed "Query with sk BETWEEN :b AND :a (bounds in the wrong order)" query --table-name "$L" \
+    --key-condition-expression "pk = :x AND sk BETWEEN :b AND :a" --expression-attribute-values '{":x": {"S": "x"}, ":a": {"S": "1"}, ":b": {"S": "2"}}'
+probe attribute-type-unknown "Scan filter attribute_type(a, :t), :t an unknown type name" scan --table-name "$T" \
+    --filter-expression "attribute_type(a, :t)" --expression-attribute-values '{":t": {"S": "STRING"}}'
 
 log "## Other answers the emulators disagree on"
 probe clause-twice "UpdateItem SET a = :v SET b = :v (a clause twice)" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \

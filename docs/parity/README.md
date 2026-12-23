@@ -263,7 +263,9 @@ The in-memory backend answers each as DynamoDB does (`backend/memory/tests.rs` n
 Where round 6 did not ask, it reads paths into index keys in filters and updates like conditions
 (refused, `Key: gk`), refuses a transaction's path into the table's key as a whole, checks a single
 `UpdateItem`'s condition before its index key values, and takes `DELETE` alone like `REMOVE`
-alone; round 7 asks each of these.
+alone; round 7 asks each of these. A transaction's index key over the key size limits cancels it
+with a `ValidationError` reason, as before round 6, which measured only the empty value; round 7
+asks that too.
 
 The differential test also found that the in-memory backend undercounted numbers in item sizes.
 It now counts them as dynoxide-rs measured against DynamoDB (byte-exact, at the 400 KB limit):
@@ -276,20 +278,20 @@ MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out 
 
 | Request | DynamoDB (source) | MiniStack 1.6.4 |
 | --- | --- | --- |
-| an empty string or binary as a key value (`GetItem`, `TransactGetItems`, `BatchWriteItem`) | refused (Developer Guide, Supported data types) | accepted |
-| a value of the wrong type for an operator or function (`ADD` of a string, `list_append` of strings, `:v < :list`) | refused in the request (API reference; DynamoDB Local) | taken, or refused only as it is applied |
+| an empty string or binary as a key value (`GetItem`, `TransactGetItems`, `BatchWriteItem`) | refused (Developer Guide, Supported data types; round 7 asks) | accepted |
+| a value of the wrong type for an operator or function (`ADD` of a string, `list_append` of strings, `:v < :list`) | refused in the request (API reference; DynamoDB Local; round 7 asks) | taken, or refused only as it is applied |
 | a function of an item's attribute of another type (`begins_with(n, :s)` where `n` is a number) | false (Developer Guide, Comparison operator and function reference) | `Incorrect operand type` |
 | two missing attributes compared (`q = r`, `q <> r`) | `=` false, `<>` true (round 6) | `=` true, `<>` false |
 | `a = a`, `a IN (b, a)`, `begins_with(a, a)`, `attribute_type(a, a)` | `The first operand must be distinct from the remaining operands ...` (round 6) | evaluated (refuses `contains` only) |
 | a path into a table key (`pk.x`) anywhere, or into an index key (`gk.x`) in a condition, filter or update | `Key attributes must be scalars; ...: Key: pk` (round 6; a transaction's condition cancels with `IndexKey: gk`) | read as missing |
 | a projection naming a path twice, or a path and a path inside it, in `TransactGetItems` | refused (Developer Guide; round 6 for `GetItem`) | `InternalError` |
-| a clause twice in an update expression (`SET a = :v SET b = :v`) | refused (Developer Guide; DynamoDB Local) | accepted |
+| a clause twice in an update expression (`SET a = :v SET b = :v`) | refused (Developer Guide; DynamoDB Local; round 7 asks) | accepted |
 | `SET pk = :v` with a failing condition | refused for the key (round 6) | the condition fails first |
 | a transaction with an action that fails validation and another whose condition fails | reasons `[ValidationError, ConditionalCheckFailed]` (round 6) | `[ValidationError, None]` |
 | `size(n)` of a number in a condition or filter (`size(n) >= :zero`) | no value: the comparison is false (round 6) | a size: true |
 | arithmetic beyond 38 significant digits (also with a key attribute of an item the update creates: `1E+125 + sk`) | refused (Developer Guide, Number; round 6) | stored |
 | `contains(b, :v)` of a binary value in a binary attribute that holds it (`b'\x01'` in `b'\x01\x02'`, or `b''`) | true (API reference, Condition expressions; DynamoDB Local; round 7 asks) | false |
-| a query filter on a key attribute, `<>` in a key condition, a key condition value of another type, an unknown `attribute_type` name, `BETWEEN` bounds in the wrong order | refused (API reference, Query; Developer Guide) | accepted |
+| a query filter on a key attribute, `<>` in a key condition, a key condition value of another type, an unknown `attribute_type` name, `BETWEEN` bounds in the wrong order | refused (API reference, Query; Developer Guide; round 7 asks) | accepted |
 | items over 400 KB with their local index entries (each entry the attributes it holds, so 409,552 bytes with a 50-byte `INCLUDE` entry are too many) | refused (round 1) | accepted |
 | `ConsumedCapacity` of `TransactWriteItems` and others | returned (API reference) | left out |
 | the capacity of a transaction's update of a missing item that only removes (nothing stored by either) | two write units, as for every item a transaction writes (Developer Guide; round 7 asks) | none |
@@ -301,8 +303,12 @@ MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out 
 assumes it does not), updates of missing items beyond `REMOVE` alone (`DELETE`, `REMOVE` with
 `SET` or `ADD`, no expression, in transactions, and their capacity), paths into index keys in
 every read and write, which other transaction problems refuse the request as a whole, whether a
-single write checks an index key's value before its condition, arithmetic that loses precision
-inside the range (`1 + 1E+50`), and the emulator disagreements still resting on DynamoDB Local.
+single write checks an index key's value before its condition, index keys over the key size
+limits (a global index's partition key of 2,049 bytes, a local index's sort key of 1,025) in
+single writes and transactions whose conditions hold or fail, arithmetic that loses precision
+inside the range (`1 + 1E+50`), and the emulator disagreements still resting on DynamoDB Local or
+the documentation alone (empty key values, operands of the wrong type, overlapping update paths,
+query mistakes).
 [MiniStack 1.6.4's answers](ministack-1.6.4-round7.log) are in.
 
 ## The emulators
