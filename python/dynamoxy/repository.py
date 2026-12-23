@@ -3166,10 +3166,10 @@ class Repository[M]:
 
             result = await users.rewrite(upgrade, segments=4, max_read_units=200, on_progress=store_cursor)
 
-        A write replaces only the item that was read. An item with a version is checked by it; of
-        one without, the write id and the attributes are compared (up to 100). Not seen is an
-        attribute that no field declares, added since by a write that leaves the write id: any that
-        is not a dynamoxy model's, and every write of a model with ``write_ids=False``. An
+        A write replaces only the item that was read: its version, if it has one, the write id and
+        the attributes are compared (up to 100). Not seen, and lost, is an attribute that no field
+        declares, added since, or a change past those 100, by a write that leaves the write id:
+        any that is not a dynamoxy model's, and every write of a model with ``write_ids=False``. An
         item that changed is read again and given to ``transform`` again, up to 8 times, and one
         that was deleted stays deleted.
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import uuid
+from decimal import Decimal
+from typing import Any
 
 import pytest
 
@@ -282,3 +284,37 @@ async def test_a_cursor_of_another_query_of_the_partition_is_refused(
     # The query that returned it continues.
     rest = await members.query(Member.tenant_id.eq("t1")).after(page.cursor).all()
     assert [member.member_id for member in rest] == ["m1", "m2"]
+
+
+class NumberBox(Model, table="sealed-numbers"):
+    box: Attr[Decimal] = partition_key()
+    seq: Attr[int] = sort_key()
+
+
+class DigestBox(Model, table="sealed-digests"):
+    box: Attr[bytes] = partition_key()
+    seq: Attr[int] = sort_key()
+
+
+@pytest.mark.parametrize(
+    ("model", "box", "same", "other"),
+    [
+        (NumberBox, Decimal("1.5"), Decimal("1.50"), Decimal("-1.5")),
+        (NumberBox, Decimal(100), Decimal("1E+2"), Decimal(1000)),
+        (DigestBox, b"\x00\xff", b"\x00\xff", b"\x00"),
+    ],
+)
+async def test_sealed_cursors_are_bound_to_number_and_binary_partitions(
+    client_factory: ClientFactory, model: type[Any], box: object, same: object, other: object
+) -> None:
+    client = client_factory(cursor_secret=SECRET)
+    await client.create_tables(model)
+    boxes = client.model(model)
+    await boxes.batch_put([model(box=value, seq=seq) for value in (box, other) for seq in range(3)])
+    page = await boxes.query(model.box.eq(box)).page_size(2).page()
+    assert page.cursor is not None
+    # However the value of the partition is written, it is the same partition.
+    rest = await boxes.query(model.box.eq(same)).after(page.cursor).all()
+    assert [item.seq for item in rest] == [2]
+    with pytest.raises(dynamoxy.InvalidCursorError):
+        boxes.query(model.box.eq(other)).after(page.cursor)

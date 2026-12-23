@@ -379,3 +379,64 @@ async def test_commits_refresh_instances_whose_version_was_not_checked(client_wi
         tx.update(loaded, Event.kind.set("changed"))
     assert loaded == await events.get_or_raise(Event.stream.eq("s1"), Event.seq.eq(1))
     assert loaded.payload == {"by": "other"}
+
+
+async def test_a_transaction_takes_one_hundred_operations_and_no_more(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    events = client.model(Event)
+    tx = client.transaction()
+    for seq in range(100):
+        tx.put(Event(stream="s", seq=seq, kind="a"))
+    await tx.commit()
+    gets = [dynamoxy.Get(Event, Event.stream.eq("s"), Event.seq.eq(seq)) for seq in range(101)]
+    found = await client.transact_get(*gets[:100])
+    assert [event.seq for event in found if event is not None] == list(range(100))
+    with pytest.raises(ValueError, match="at most 100 items, got 101"):
+        await client.transact_get(*gets)
+    tx = client.transaction()
+    for seq in range(101):
+        tx.delete(Event.key(Event.stream.eq("s"), Event.seq.eq(seq)), model=Event)
+    with pytest.raises(dynamoxy.ValidationError, match="101 operations"):
+        await tx.commit()
+    assert await events.count(Event.stream.eq("s"), consistent=True) == 100
+
+
+async def test_a_committed_transaction_takes_no_operations_and_no_second_commit(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    tx = client.transaction().put(Event(stream="s", seq=1, kind="a"))
+    await tx.commit()
+    with pytest.raises(RuntimeError, match="committed already"):
+        tx.put(Event(stream="s", seq=2, kind="a"))  # would never be written
+    with pytest.raises(RuntimeError, match="committed already"):
+        await tx.commit()
+    for token in ("x", "x" * 36):
+        assert client.transaction(token=token).token == token
+
+
+async def test_failed_conditions_of_raw_writes_hold_the_stored_item(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    stored = {"stream": "s", "seq": 1, "kind": "a"}
+    await client.table("events").put(stored)
+    key = {"stream": "s", "seq": 1}
+    missing = dynamoxy.F("stream").not_exists()
+    for tx in (
+        client.transaction().put_item("events", stored, condition=missing),
+        client.transaction().update_item("events", key, dynamoxy.F("kind").set("b"), condition=missing),
+        client.transaction().delete_item("events", key, condition=missing),
+        client.transaction().check_item("events", key, missing),
+    ):
+        with pytest.raises(dynamoxy.TransactionCanceledError) as caught:
+            await tx.commit()
+        (error,) = caught.value.errors
+        assert isinstance(error, dynamoxy.ConditionalCheckFailedError)
+        assert error.item == stored
+
+
+async def test_two_operations_on_one_item_are_refused_also_after_a_raw_put(client: dynamoxy.Client) -> None:
+    # The key of a raw put is not known, which must not end the check of the operations after it.
+    await client.create_tables(Event)
+    tx = client.transaction().put_item("events", {"stream": "s", "seq": 9, "kind": "raw"})
+    tx.put(Event(stream="s", seq=1, kind="a")).put(Event(stream="s", seq=1, kind="b"))
+    with pytest.raises(dynamoxy.ValidationError, match="writes one Event item twice"):
+        await tx.commit()
+    assert await client.table("events").scan(consistent=True).all() == []
