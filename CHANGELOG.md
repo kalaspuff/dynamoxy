@@ -90,6 +90,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `batch_get()` (pydantic models: `dynamoxy.attr(Account.account_id).eq("a1")`). The old forms work
   until 0.10 with a `DeprecationWarning`; type checkers refuse them now
   ([ADR 0047](docs/adr/0047-typed-key-values.md)).
+- **`ItemDecodeError` is no longer a `ValidationError`**: `except dynamoxy.ValidationError` does not catch
+  a stored item that does not fit its model any more, nor a `StreamRecordError`. Web handlers that answer
+  a `ValidationError` with a 400 or 422 need no change, and now leave such an item to be the server error
+  it is; an `except ItemDecodeError: raise` before them can go. Where you relied on catching both, write
+  `except (dynamoxy.ValidationError, dynamoxy.ItemDecodeError)`. `.errors`, `.key`, `.model` and the message
+  are unchanged ([ADR 0052](docs/adr/0052-a-stored-item-that-does-not-decode-is-no-validation-error.md)).
 
 ### Added
 
@@ -305,6 +311,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `AWS_SDK_UA_APP_ID` stays. The SDK's defaults are pinned to a dated behavior version, which an SDK
   upgrade no longer changes. `DYNAMOXY_WORKER_THREADS`, the number of I/O threads, is documented
   ([deployment](docs/guides/deployment.md#worker-threads)) (#180).
+- [**breaking**] `ItemDecodeError`, and with it `StreamRecordError`, derives from `DynamoxyError` instead of
+  `ValidationError` (see [Upgrading](#upgrading-to-090)). A codec that refuses a stored value with
+  dynamoxy's `ValidationError` makes the item undecodable (`ItemDecodeError`), and an update that sets a
+  nested object which would not read back raises `ValidationError` naming the field, where it raised an
+  `ItemDecodeError` about a "stored" value.
 
 ### Deprecated
 
@@ -612,8 +623,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - Answers are checked against DynamoDB's checksum of them (`x-amz-crc32`), as the AWS SDKs for Java
   and Go do and the one for Rust does not: a body damaged on the way that was still valid JSON was
   returned as read, with another value than the stored one. It is a lost answer now, retried as one.
-- An update that renders derived attributes from a stored item that no longer decodes raises
-  `ItemDecodeError` naming every such field, where it raised a plain `ValueError` (#428).
 
 ### Performance
 

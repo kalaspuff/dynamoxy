@@ -260,7 +260,13 @@ def _of_one_item(error: Exception) -> bool:
         return True
     return isinstance(
         error,
-        (ValidationError, ConditionalCheckFailedError, ItemNotFoundError, ItemCollectionSizeLimitExceededError),
+        (
+            ValidationError,
+            ItemDecodeError,
+            ConditionalCheckFailedError,
+            ItemNotFoundError,
+            ItemCollectionSizeLimitExceededError,
+        ),
     )
 
 

@@ -27,7 +27,7 @@ from dynamoxy._utils import MISSING, stored_identity
 from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, validation_error
 from dynamoxy.expressions import Path, UpdateAction, Value
 from dynamoxy.models import _current_client, _Persistence
-from dynamoxy.schema import schema_of
+from dynamoxy.schema import schema_of, unreadable
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -185,8 +185,7 @@ def _check_readable(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> None:
     try:
         read = schema.decode_values(_as_stored({spec.attribute: encoded}))
     except ItemDecodeError as error:
-        inside = "; ".join(str(problem) for problem in error.errors) or str(error)
-        raise ValueError(f"holds an invalid value: {inside}".replace("a stored ", "a ")) from None
+        raise ValueError(unreadable(error)) from None
     if validate is not None:
         _validate_read(validate, read[spec.name])
 
