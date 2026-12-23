@@ -2491,6 +2491,8 @@ def make_field(
         _check_version_codec(codec, where)
     if auto in _SET_ON_WRITES or template is not None:
         codec = _optional(codec)
+    if (annotation is Any or annotation is object) and options.get("default", MISSING) is None:
+        codec = _optional(codec)  # Any takes None: a default of None says that it may be missing
     attribute = options.get("attribute_name") or name
     if not isinstance(attribute, str):
         raise TypeError(f"{where}: attribute_name must be a str, got {type(attribute).__name__}")

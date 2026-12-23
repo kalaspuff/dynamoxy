@@ -1473,6 +1473,32 @@ async def test_updates_validate_values_they_set(client: dynamoxy.Client) -> None
     assert (user.age, user.visits) == (None, -5)
 
 
+class Imported(Model, table="imported"):
+    imported_id: Attr[str] = partition_key()
+    anything: Attr[Any] = field(default=None)  # Any takes None, for type checkers too
+
+
+class PydanticImported(dynamoxy.PydanticModel, table="pydantic-imported"):
+    imported_id: Annotated[str, dynamoxy.PartitionKey()]
+    anything: Any = None
+
+
+async def test_any_fields_that_default_to_none_are_optional(client: dynamoxy.Client) -> None:
+    await client.create_tables(Imported, PydanticImported)
+    items = client.model(Imported)
+    item = await items.create(Imported(imported_id="i1"))
+    assert item.anything is None
+    assert "anything" not in (await items.table.get({"imported_id": "i1"}) or {})
+    for action in (Imported.anything.set(None), Imported.anything.remove()):
+        assert (await items.update(item, Imported.anything.set({"a": [1]}))).anything == {"a": [1]}
+        assert (await items.update(item, action)).anything is None
+    item.anything = None
+    await item.save()
+    pydantic_items = client.model(PydanticImported)
+    other = await pydantic_items.create(PydanticImported(imported_id="i1", anything=1))
+    assert (await pydantic_items.update(other, dynamoxy.attr(PydanticImported.anything).remove())).anything is None
+
+
 async def test_set_none_removes_attributes(users: dynamoxy.Repository[User]) -> None:
     user = await users.create(make_user(age=30))
     await users.update(user, User.age.set(None))

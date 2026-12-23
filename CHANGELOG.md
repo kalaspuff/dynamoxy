@@ -528,6 +528,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An `after_save` hook that raised a plain `ConditionalCheckFailedError` (of a write of its own) on
   a model with unique attributes was taken for a conflict of the write it followed, which was made
   again with its hooks, several times. The hook's error is raised after the one write.
+- An `Any` field with `default=None` can be `None`, as an `X | None` field: its constructor refused its
+  own default (`must not be None`), and `set(None)` and `remove()` were refused with the advice to
+  give the field a default.
 
 ### Performance
 
