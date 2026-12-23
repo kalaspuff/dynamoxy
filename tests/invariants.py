@@ -308,7 +308,6 @@ class InvariantMachine(RuleBasedStateMachine):
         self.fault: str | None = None
         self.counter = 0
         self.cancel_planned = False  # whether the last cancellation came once the write was planned
-        self.cancel_at_write = False  # whether it cut a write request (not a read after it)
         # The values a create/put/save that settles an earlier update writes, by operation (id).
         self.merged: dict[int, Any] = {}
 
@@ -417,8 +416,8 @@ class InvariantMachine(RuleBasedStateMachine):
     def settling(self, operation: Operation, items: Mapping[Any, dict[str, Any]]) -> str | None:
         """Whether the operation settles one of its instance's pending writes (ADR 0044, ADR 0046).
 
-        ``"nothing"``: it returns as the earlier write left the item (a create of the values it
-        stored, the same update again, a delete of an item that is gone, a repeat of a write by
+        ``"nothing"``: it returns as the earlier write left the item (a create or save of the
+        values it stored, the same update again, a delete of an item that is gone, a repeat of a write by
         key with a token that was applied); ``"write"``: it writes on the item the earlier write
         left (a create/put/save that settles an update writes that item with the fields changed
         since the update was called, :attr:`merged`); ``None``: it finds no pending write of its own.
@@ -450,7 +449,11 @@ class InvariantMachine(RuleBasedStateMachine):
         match = matches[-1]
         if kind == "delete":
             return "write"
-        if step.kind == "create" and match.kind == "put" and step.values == self.value_of(current):
+        if (
+            step.kind in ("create", "save")  # a put() checks no version: nothing tells it of the earlier write
+            and match.kind == "put"
+            and step.values in (self.value_of(current), match.snapshot)
+        ):
             return "nothing"
         if step.kind == "update" and match.kind == "update" and match.call == self.call_of(step):
             return "nothing"
@@ -476,7 +479,7 @@ class InvariantMachine(RuleBasedStateMachine):
         race, fault = self.race, self.fault
         self.race = self.fault = None
         initial = self.reference
-        self.cancel_planned = self.cancel_at_write = False
+        self.cancel_planned = False
         settling = self.settling(operation, before_items)
         planned = self.predict(operation, initial, self.versions_of(before_items), settling=settling)
         raced = written = False
@@ -595,9 +598,6 @@ class InvariantMachine(RuleBasedStateMachine):
             hit = calls == target
             if hit:
                 self.cancel_planned = wrote or request.operation in WRITES
-                # A cut of a later read (an update read back) comes once the write answered: its
-                # outcome is known, and nothing is kept pending.
-                self.cancel_at_write = request.operation in WRITES
             if hit and when == "before":
                 current = asyncio.current_task()
                 assert current is not None
@@ -658,7 +658,7 @@ class InvariantMachine(RuleBasedStateMachine):
                 assert actual == before, f"{what}: neither applied nor unchanged after a cancellation: {actual}"
             await self.check_store(self.reference)
             await self.check_cancelled(operation, snapshots)
-            if self.cancel_planned and self.cancel_at_write:
+            if self.cancel_planned:
                 await self.keep_pending(holders, operation, before_items, snapshots)
             return
         if isinstance(error, dynamoxy.WriteOutcomeUnknownError):
