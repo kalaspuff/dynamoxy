@@ -2,6 +2,17 @@
 import asyncio, json, os, random, sys, time, warnings, faulthandler
 warnings.simplefilter("ignore"); sys.path.insert(0,"/tmp/up/h")
 import dynamoxy as dx; from dynamoxy import attr; from roll_models import V,C,B
+V2=C2=B2=None
+if hasattr(dx.Repository,"rewrite"):  # models with a hook: patch() reads, runs it and saves the difference
+    class V2(V,table="v"):
+        @dx.before_save
+        async def hook(self): await asyncio.sleep(random.random()*.01)
+    class C2(C,table="c"):
+        @dx.before_save
+        async def hook(self): await asyncio.sleep(random.random()*.01)
+    class B2(B,table="b"):
+        @dx.before_save
+        async def hook(self): await asyncio.sleep(random.random()*.01)
 port,pre,log,secs,seed,excl=sys.argv[1:7]; faulthandler.dump_traceback_later(float(secs)+20,exit=True)
 NEW=hasattr(dx.Repository,"rewrite"); me=("new" if NEW else "old")+seed; rnd=random.Random(seed); fd=os.open(log,os.O_CREAT|os.O_APPEND|os.O_WRONLY)
 L=lambda *a: os.write(fd,(json.dumps(a)+"\n").encode()); excl={x.split(":")[-1] for x in excl.split(",") if ":" not in x or x.startswith("new:" if NEW else "old:")}
@@ -9,7 +20,7 @@ FAIL=(dx.VersionConflictError,dx.UniqueConstraintError,dx.TransactionCanceledErr
 vk=lambda: f"v{rnd.randrange(8)}"; ck=lambda: f"c{rnd.randrange(6)}"; mail=lambda: f"m{rnd.randrange(14)}"; tokf=log+".tok"
 async def main():
     c=dx.Client(endpoint_url=f"http://127.0.0.1:{port}",region="us-east-1",credentials=dx.Credentials("test","test"),table_prefix=pre)
-    v,co,b=c.model(V),c.model(C),c.model(B); ctr=0; blk=asyncio.Lock(); end=time.time()+float(secs)
+    v,co,b=c.model(V),c.model(C),c.model(B); v2,co2,b2=(c.model(V2),c.model(C2),c.model(B2)) if NEW else (0,0,0); ctr=acked=0; blk=asyncio.Lock(); end=time.time()+float(secs)
     async def load(m,k): r=await m.batch_get([m.key(k)],consistent=True); return r[0] if r else None
     async def vsave(i):
         k=vk(); x=await load(v,k); 
@@ -50,16 +61,30 @@ async def main():
         try: await t.commit()
         except dx.IdempotentParameterMismatchError: L("mismatch",i,me); return
         L("ack",i); return
-    async def batch(i):
-        nonlocal ctr
-        async with blk: ctr+=1; ks=[f"{me}-{j}" for j in range(3)]; L("bstart",me,ctr); await b.batch_put([B(bid=k,seq=ctr) for k in ks]); L("back",me,ctr)
+    async def batch(i):  # this worker alone writes seq of its items, in every way; main's rewrite() and patch() write their other fields
+        nonlocal ctr,acked
+        async with blk:
+            ks=[f"{me}-{j}" for j in range(3)]; have={x.bid:x for x in await b.batch_get([b.key(k) for k in ks],consistent=True)}
+            for k in ks:
+                if acked and (k not in have or have[k].seq<acked): L("err",i,"batch",f"OVERWRITTEN {k} {have.get(k)} acked {acked}")
+            ctr+=1; how=rnd.choice(["batch","batch","save","put","upd","tx","txupd"]) if len(have)==3 else "batch"; L("bstart",me,ctr)
+            for x in have.values(): x.seq=ctr
+            if how=="batch": await b.batch_put([B(bid=k,seq=ctr) for k in ks])
+            elif how in("tx","txupd"):
+                t=c.transaction(); [t.put(have[k]) if how=="tx" else t.update(b.key(k),B.seq.set(ctr),model=B) for k in ks]; await t.commit()
+            else:
+                for k in ks: await (have[k].save() if how=="save" else b.put(have[k]) if how=="put" else b.update(b.key(k),B.seq.set(ctr)))
+            acked=ctr; L("back",me,ctr)
     async def rewr(i):
-        def f(x): x.touched+=1; return x
+        async def f(x): await asyncio.sleep(random.random()*.005); x.touched+=1; return x
         for m in(co,b): await m.rewrite(f)
         def g(x): x.note=i; return x
         await v.rewrite(g,**({"on_error":lambda e,x:None}))
     async def patch(i):
-        m,k,M=rnd.choice([(v,vk(),V),(co,ck(),C)]); await m.patch(m.key(k),{"note":i},fields=dx.ALL_FIELDS)
+        z=rnd.choice([f"{a}{n}-{j}" for a in("old","new") for n in range(1,10) for j in range(3)]) if B2 else None
+        m,k,M=rnd.choice([(v,vk(),V),(co,ck(),C),(v2,vk(),V),(co2,ck(),C),(b2,z,B2)])
+        if M is B2: await m.patch({"bid":k},{"touched":rnd.randrange(99)},fields=dx.ALL_FIELDS); return
+        await m.patch(m.key(k),{"note":i},fields=dx.ALL_FIELDS)
     async def chg(i):
         k=ck(); x=await load(co,k); x.note=i; await x.update(*dx.changes(x))
     async def cut(i):  # cut after it may have been sent, then the same call again on the instance
@@ -79,7 +104,7 @@ async def main():
                 raise
     async def read(i):  # everything the other version wrote so far decodes
         for m in(v,co,b): [x async for x in m.scan()]
-    ops=[read,vsave,vsave,vupd,vupdkey,vdel,vtx,vswap,cupd,ctok,ctok,batch]+([rewr,patch,patch,chg] +[cut,cut] if NEW else [])
+    ops=[read,vsave,vsave,vupd,vupdkey,vdel,vtx,vswap,cupd,ctok,ctok,batch]+([rewr,patch,patch,chg] +[rewr,patch,patch,cut,cut] if NEW else [])
     ops=[o for o in ops if o.__name__ not in excl]; j=0
     async def loop(w):
         nonlocal j

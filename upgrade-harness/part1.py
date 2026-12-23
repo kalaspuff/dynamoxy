@@ -35,3 +35,6 @@ r=par(lambda v:run(v,pf[v],"save")); [print("  own save",v,k,x) for v in r for k
 b=par(lambda v:dump(pf[v])); diff(b["old"],b["new"],"RAW final old/new",skip=())
 r=par(lambda v:run(other[v],pf[v],"delete")); [print("  delete",v,"by other",k,x) for v in r for k,x in r[v].items() if isinstance(x,str)]
 print("left after delete", {v:list(dump(pf[v])) for v in b}); print("took",round(time.time()-t0,1))
+
+for v in pf:  # leaves nothing behind
+    for t in TABLES: db.delete_table(TableName=pf[v]+t)

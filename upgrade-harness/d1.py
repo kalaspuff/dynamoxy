@@ -3,12 +3,18 @@ sys.path.insert(0,"/tmp/up/h")
 PORT=sys.argv[1]
 db=boto3.client("dynamodb",endpoint_url=f"http://127.0.0.1:{PORT}",region_name="us-east-1",aws_access_key_id="test",aws_secret_access_key="test")
 import time
+DUMP=12
 def run(v,prefix,cmd):
-    t=time.time()
-    p=subprocess.run([f"/tmp/up/{__import__('os').environ.get('NEWENV','new') if v=='new' else v}/bin/python","/tmp/up/h/w1.py",PORT,prefix,cmd],capture_output=True,text=True,timeout=20)
+    t=time.time(); py=f"/tmp/up/{__import__('os').environ.get('NEWENV','new') if v=='new' else v}/bin/python"
+    p=subprocess.Popen([py,"/tmp/up/h/w1.py",PORT,prefix,cmd],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    try: out,err=p.communicate(timeout=DUMP)
+    except subprocess.TimeoutExpired:  # hanging: the stacks of every thread, Python and native
+        d=subprocess.run(["/home/agent/.local/bin/py-spy","dump","--native","--pid",str(p.pid)],capture_output=True,text=True); g=subprocess.run(["cat",*__import__("glob").glob(f"/proc/{p.pid}/task/*/stat"),f"/proc/{p.pid}/net/tcp"],capture_output=True,text=True)
+        open(f"/tmp/up/hang-{p.pid}.txt","w").write(f"{v} {cmd} {prefix}\n{d.stdout}{d.stderr}\n{g.stdout}"); print(f"HANG {v} {cmd} {prefix} /tmp/up/hang-{p.pid}.txt",flush=True)
+        out,err=p.communicate(timeout=60)
     print(f"[{v} {cmd} {prefix} {time.time()-t:.1f}s]",flush=True)
-    if p.returncode: print(p.stderr[-3000:]); raise SystemExit(f"{v} {cmd} failed")
-    return json.loads(p.stdout)
+    if p.returncode: print(err[-3000:]); raise SystemExit(f"{v} {cmd} failed")
+    return json.loads(out)
 def norm(v):  # sets have no order
     if isinstance(v,dict):
         return {k:(sorted(norm(x),key=str) if k in("SS","NS","BS") else norm(x)) for k,x in v.items()}

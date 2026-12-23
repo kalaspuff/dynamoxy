@@ -1,6 +1,6 @@
 """worker: python w1.py PORT PREFIX CMD ; prints JSON"""
 import asyncio, json, sys, warnings, faulthandler
-faulthandler.dump_traceback_later(15,exit=True)
+faulthandler.dump_traceback_later(30,exit=True)
 warnings.simplefilter("ignore")
 sys.path.insert(0,"/tmp/up/h")
 import dynamoxy as dx, kinds as K
