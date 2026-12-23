@@ -1299,7 +1299,8 @@ class Repository[M]:
         Raises:
             ItemDecodeError: A stored item does not decode, and there is no ``on_decode_error``.
             UnprocessedItemsError: DynamoDB left keys unprocessed after the retries. No item was
-                decoded, and ``on_decode_error`` not called.
+                decoded, and ``on_decode_error`` not called: for the items that were read, make a
+                call for each 100 keys, and handle the error of each.
         """
         if on_decode_error is not None:
             check_decode_error_handler(on_decode_error)

@@ -397,14 +397,14 @@ class Wallet(dynamoxy.PydanticModel, table="wallets"):
 
 Pydantic validates; dynamoxy maps. Declare indexes of pydantic models `ClassVar` as above (the
 unannotated form works at runtime, but pydantic's mypy plugin refuses it). Markers: `PartitionKey`, `SortKey`, `Unique`,
-`AttributeName`, `Template`, `CreatedAt`, `UpdatedAt`, `Version`, `TTL`, `UseCodec`. Class
+`AttributeName`, `Template`, `CreatedAt`, `UpdatedAt`, `Version`, `TTL`, `UseCodec`. Give automatic fields
+the default `None`: `created_at` keeps any other. Class
 attributes are expression paths at runtime; wrap them in `dynamoxy.attr()` for static typing:
 `dynamoxy.attr(Wallet.balance) >= 10`. Install with `pip install 'dynamoxy[pydantic]'`.
-`use_enum_values=True`, forward references to classes declared later, `RootModel` fields
-(stored as their root value) and default factories that take the data work as in pydantic.
+`use_enum_values=True`, forward references, `RootModel` fields (stored as their root value) and
+default factories that take the data work as in pydantic.
 Aliases (`Field(alias=...)`, `alias_generator`) rename fields in pydantic's input and output
-only: items store field names (or `AttributeName`), and read back with or without
-`populate_by_name`; only an `AliasPath` validation alias needs `populate_by_name=True`.
+only: items store field names (or `AttributeName`); only an `AliasPath` validation alias needs `populate_by_name=True`.
 Derive a stored value from others in a `before_save` hook: pydantic's "after" model
 validators run on every assignment, so one that assigns calls itself without end.
 A union of pydantic models (a discriminated union such as `list[Paragraph | Image]`) is not
@@ -636,8 +636,7 @@ short) and for models with an entity type or unique attributes (whose reads carr
 dynamoxy adds); only the items returned are decoded.
 
 `.prefetch(pages=1)` makes iteration, `pages()` and `all()` request up to `pages` pages ahead of your
-loop's work (exports, migrations). Results, cursors and errors are the same; a read that stops early
-may have read up to `pages` pages for nothing.
+loop's work (exports, migrations), with the same results, cursors and errors.
 
 One stored item that does not decode raises `ItemDecodeError` and stops a query, scan or
 `batch_get()`, before any item of its page is returned. Jobs that must read the others pass a
@@ -646,6 +645,9 @@ handler (sync or async), which gets the error (`.errors`: `.path` and `.message`
 `users.batch_get(keys, on_decode_error=handler)`. Each item left out emits `item.decode_failed`
 (no values or keys) and does not count toward `limit()`; cursors lose and repeat none; what the
 handler raises ends the read. `count()` and `exists()` count such items.
+
+A `batch_get()` that leaves keys unread raises `UnprocessedItemsError` and returns none of the items it
+read: for a partial answer, make a call for each 100 keys (`asyncio.gather()`), each with its own `except`.
 
 ### Scans
 
@@ -807,7 +809,7 @@ async with client.batch_writer() as batch:  # buffers and flushes every 100 oper
 ```
 
 Batch writes are unconditional and not atomic, and DynamoDB allows no two writes to the same key
-in one request: `batch_put()`, `batch_delete()` and the batch writer keep the last one. They are
+in one request: the last one is kept. They are
 refused for models with unique attributes (guard items need transactions). If items stay
 unprocessed after every retry round, or their request failed (a retryable error in every round,
 or one that stops the batch: not retried, or a clock skew error), `UnprocessedItemsError.unprocessed` lists
@@ -816,9 +818,9 @@ key), and `.error` holds the request's error; only the writes that were made upd
 instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
 validation raised) keeps the other writes queued; what its `UnprocessedItemsError` reports is no
 longer queued. A block that raises writes nothing more (also no automatic flush of what other tasks
-queue afterwards); `await batch.flush()` writes what is still queued. That includes a block stopped by the
-`AfterHookError` of an `after_*` hook: its flush was written, the rest was not, and writing the whole
-block again is safe while nobody else changed the items. Tasks can share a writer: a
+queue afterwards); `await batch.flush()` writes what is still queued. After the
+`AfterHookError` of a flush, that flush was written and the rest was not; writing the whole block again is
+safe while nobody else changed the items. Tasks can share a writer: a
 flush waits for an earlier one still sending the same key, so the last write queued wins.
 
 A put (`put()`, batch puts) replaces the whole item, attributes that other writers set by
