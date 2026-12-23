@@ -497,3 +497,19 @@ def test_items_of_nested_sort_key_prefixes_are_the_longest_ones_also_when_its_mo
         assert [change.model for change in streams.changes(event, Folder, Page)] == [Folder, Page]
         assert [change.model for change in streams.changes(event, Folder)] == [Folder], "the page's model has it"
         assert [change.model for change in streams.changes(event, Page)] == [Page]
+
+
+async def test_records_of_a_table_that_no_model_is_stored_in_are_reported() -> None:
+    # A handler with a wrong table_prefix would otherwise answer that it handled every record.
+    async with testing.memory_client(table_prefix="qa-") as client:
+        event = {"Records": [record("INSERT", {"user_id": "u1"}, new=user_item(), table="users") for _ in range(2)]}
+        with testing.capture_events(client, "stream.*") as events:
+            assert list(streams.changes(event, User, client=client)) == []
+        [skipped] = events  # once for a table
+        assert (skipped.kind, skipped.level) == ("stream.table_skipped", "warning")
+        assert skipped.fields == {"table": "users", "expected": "qa-users"}
+        assert "table_prefix" in skipped.message
+        with testing.capture_events(client, "stream.*") as events:
+            named = record("INSERT", {"user_id": "u1"}, new=user_item(), table="qa-users")
+            assert len(list(streams.changes(named, User, client=client))) == 1
+        assert events == []
