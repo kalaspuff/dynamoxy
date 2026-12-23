@@ -25,6 +25,8 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any, Generic, Literal, Never, Protocol, TypeVar, overload, override
 
+from dynamoxy.errors import ValidationError
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
     from datetime import timedelta
@@ -328,7 +330,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
         F("tags")[0].exists()
     """
 
-    __slots__ = ("_elements", "_encoder", "_hidden")
+    __slots__ = ("_elements", "_encoder", "_field", "_hidden")
 
     if not TYPE_CHECKING:
         # ``Attr[int]`` in an annotation that runs (models' annotations are read at runtime) gives
@@ -339,7 +341,11 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
             return super().__class_getitem__(params)
 
     def __init__(
-        self, *elements: str | int, encoder: ValueEncoder | None = None, hidden: tuple[int, ...] | None = None
+        self,
+        *elements: str | int,
+        encoder: ValueEncoder | None = None,
+        hidden: tuple[int, ...] | None = None,
+        field: Path[Any] | None = None,
     ) -> None:
         if not elements or not isinstance(elements[0], str):
             raise ValueError("a path starts with an attribute name")
@@ -350,6 +356,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
                 raise ValueError(f"list indexes must be non-negative integers, got {element!r}")
         self._elements: tuple[str | int, ...] = tuple(elements)
         self._encoder = encoder
+        self._field: Path[Any] | None = field  # the model field the path is in, which errors name
         # The positions of the steps that may be keys of maps, which messages leave out (see
         # shown()); without a codec that tells, every member below the attribute.
         self._hidden: tuple[int, ...] = (
@@ -382,7 +389,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
         if self._encoder is not None:
             encoder = self._encoder.element() if isinstance(key, int) else self._encoder.member(key)
         hidden = self._hidden if is_field_step(self._encoder, key, encoder) else (*self._hidden, len(self._elements))
-        return Path(*self._elements, key, encoder=encoder, hidden=hidden)
+        return Path(*self._elements, key, encoder=encoder, hidden=hidden, field=self._field)
 
     @override
     def compile(self, builder: ExpressionBuilder) -> str:
@@ -419,7 +426,14 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
         return hash(self._elements)
 
     def _value(self, value: Any) -> Operand:
-        return _operand(value, self._encoder)
+        try:
+            return _operand(value, self._encoder)
+        except ValidationError as error:
+            raise self._refused(value, error) from None
+
+    def _refused(self, value: Any, error: Exception) -> Exception:
+        """``error`` of encoding ``value`` for this path, with the name of the model field it is in."""
+        return self._field._refused(value, error) if self._field is not None else error
 
     def _none_is_missing(self) -> bool:
         """Whether ``None`` means "no attribute" here (model fields), rather than DynamoDB's ``NULL``."""
@@ -551,7 +565,10 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     def contains(self, value: Any) -> Condition[_O]:
         """``contains(path, value)``: substring, set member or list element."""
         encoder = self._encoder.element() if self._encoder is not None else None
-        operand = value if isinstance(value, Operand) else Value(encoder.encode(value) if encoder else value)
+        try:
+            operand = value if isinstance(value, Operand) else Value(encoder.encode(value) if encoder else value)
+        except ValidationError as error:
+            raise self._refused(value, error) from None
         return Function("contains", self, operand)
 
     def exists(self) -> Condition[_O]:
