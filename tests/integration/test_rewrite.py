@@ -280,7 +280,7 @@ async def test_each_kind_of_concurrent_change_of_an_item_without_a_version_is_se
 
         assert (await notes.rewrite(transform)).written == 1, what
         assert calls == 2, what
-        expected = {**key, "text": "t", "level": 0, "labels": ["x"], "legacy": 1, "nothing": None}
+        expected: dict[str, Any] = {**key, "text": "t", "level": 0, "labels": ["x"], "legacy": 1, "nothing": None}
         name = str(action.path.elements[0])
         if action.kind == "REMOVE":
             expected.pop(name)
@@ -537,7 +537,7 @@ async def test_failures_of_the_service_always_end_the_rewrite() -> None:
             reports: list[Any] = []
             testing.inject_fault(client, operation="PutItem", **fault)  # type: ignore[arg-type]
             with pytest.raises(error):
-                await notes.rewrite(raise_level, on_error=lambda *report, reports=reports: reports.append(report))
+                await notes.rewrite(raise_level, on_error=lambda error, note: reports.append(error))  # noqa: B023
             assert reports == []
         testing.inject_fault(client, operation="PutItem", lose_response=True)
         assert (await notes.rewrite(raise_level)).failed == 0, "settled by its write id"

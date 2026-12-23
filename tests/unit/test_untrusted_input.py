@@ -22,6 +22,7 @@ from hypothesis import strategies as st
 
 import dynamoxy
 from dynamoxy import _core
+from dynamoxy._rewriting import decode_rewrite_cursor
 from dynamoxy.query import _open_cursor, cursor_keys, decode_cursor, encode_cursor
 
 #: The type descriptors of DynamoDB's typed JSON, and a few near misses.
@@ -117,6 +118,18 @@ def _refused_as_documented(call: Any, allowed: tuple[type[BaseException], ...]) 
 @given(cursors)
 def test_any_cursor_decodes_or_raises_invalid_cursor_error(cursor: str) -> None:
     _refused_as_documented(lambda: decode_cursor(cursor), (dynamoxy.InvalidCursorError,))
+
+
+@given(
+    st.one_of(
+        cursors,
+        st.fixed_dictionaries(
+            {"rewrite": st.just("User"), "table": st.just("users"), "segments": st.lists(json_values, max_size=3)}
+        ).map(_cursor_of),
+    )
+)
+def test_any_rewrite_cursor_decodes_or_raises_invalid_cursor_error(cursor: str) -> None:
+    _refused_as_documented(lambda: decode_rewrite_cursor(cursor, "users", "User"), (dynamoxy.InvalidCursorError,))
 
 
 _KEYS = cursor_keys("k" * 32)

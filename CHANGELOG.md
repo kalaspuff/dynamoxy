@@ -185,6 +185,15 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   event `item.decode_failed`, takes no place in a `limit()`, and is never lost or read twice by a
   cursor ([ADR 0048](docs/adr/0048-reads-report-items-that-do-not-decode.md),
   [items that do not decode](docs/guides/reading-data.md#items-that-do-not-decode), #194).
+- `Repository.rewrite(transform, segments=..., max_read_units=..., on_progress=...)` for backfills
+  and migrations: it saves what `transform` returns for each stored item, in parallel segments, and
+  continues from its last cursor after a crash without missing an item. No change of another writer
+  is lost and no item it deletes comes back, also for models without a version, whose items are
+  compared with what was read; `on_decode_error` may return an item converted, which replaces the
+  one that does not decode. It returns a `RewriteResult` and emits `rewrite.progress`,
+  `rewrite.finished` and `item.rewrite_failed`
+  ([ADR 0049](docs/adr/0049-rewriting-stored-items.md),
+  [rewriting stored items](docs/guides/patterns.md#rewriting-stored-items), #194).
 
 ### Changed
 

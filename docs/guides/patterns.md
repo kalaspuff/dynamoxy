@@ -265,26 +265,16 @@ summary item in the same transaction as the write keeps them consistent and make
 
 - Adding a field: give it a default; old items decode with it. `X | None` and set fields read
   old items as `None` and an empty set instead, which is how they store those values: to give
-  old items the default, backfill it with a scan job
-  (`await item.update(Model.field.set_if_not_exists(default))` for each item).
+  old items the default, [rewrite them](#rewriting-stored-items).
 - Renaming a field: keep the stored name with `attribute_name=`.
 - Changing a field's type: items stored with the old type raise `ItemDecodeError` (reading is
-  exact). Rewrite them first (a scan of `repository.table` returns dicts), or declare both types
-  (`Attr[int | str]`), or a `codec=` that converts, until every item is rewritten.
+  exact). Convert them with a rewrite, and until it is done declare both types
+  (`Attr[int | str]`) or a `codec=` that converts, so that the application reads both.
 - Changing a shape: upgrade in `@dynamoxy.after_load`, write back lazily on the next save, and
-  backfill with a scan job (`scan().segment(i, n)` per worker, `save()` each item).
-- Items the new model cannot decode (a required field missing, a value its enum lacks): hooks
-  run only after a successful decode, and a model scan raises `ItemDecodeError` at the first such
-  item (`scan().on_decode_error(handler)` reads the others and gives such items to `handler`,
-  [items that do not decode](reading-data.md#items-that-do-not-decode)). To rewrite them, scan the
-  table's dicts (`repository.table.scan().segment(i, n)`), convert each one,
-  bind it with `repository.from_item(converted)` keeping its `version` (so `save()` checks the
-  version; an item without one is saved only while it still has none), call
-  `instance.validate()` (reads check no constraints), and `save(condition=...)` on the old
-  values it was converted from. A `VersionConflictError` or `ConditionalCheckFailedError` means
-  the live application changed the item meanwhile: read it and convert again. Deploy readers of
-  both shapes before the backfill, so old writers don't bring the old shape back. A model of the
-  old shape with the same `entity=` (`class CustomerV1(Model, table="crm", entity="Customer")`)
+  rewrite the rest (a transform that returns every item).
+- Items the new model cannot decode (a required field missing, a value its enum lacks): hooks run
+  only after a successful decode, so a rewrite gives such items to `on_decode_error`. A model of
+  the old shape with the same `entity=` (`class CustomerV1(Model, table="crm", entity="Customer")`)
   reads the old items on its own; don't give both to one `client.collection()` or
   `streams.changes()`, which refuse two models of one entity type with `TypeError`.
 - Changing keys or templates: create a new table (or new items), dual-write, backfill, switch
@@ -292,6 +282,104 @@ summary item in the same transaction as the write keeps them consistent and make
 - Changing a timestamp format (`datetime_format`, `format=`): ISO text in either style is read,
   so attributes that are only read and written switch freely (each item is rewritten on its next
   save). Keys, templates, conditions and unique values compare stored text: change those like keys.
+
+### Rewriting stored items
+
+`Repository.rewrite()` runs a backfill: it scans the model's items, gives each to a function, and
+saves what the function returns. Deploy code that reads both shapes and writes the new one first,
+so that nothing brings the old shape back.
+
+<!-- example: setup
+from typing import Any
+
+from dynamoxy import field
+
+
+class Customer(dynamoxy.Model, table="crm-customers"):
+    customer_id: Attr[str] = partition_key()
+    credit: Attr[Decimal]
+    plan: Attr[str | None] = field(default=None)
+
+
+class Run(dynamoxy.Model, table="backfills"):
+    name: Attr[str] = partition_key()
+    cursor: Attr[str | None] = field(default=None)
+
+
+client = dynamoxy.testing.memory_client(tables=(Customer, Run))
+customers = client.model(Customer)
+await customers.table.put({"customer_id": "c1", "credit": 5})
+await customers.table.put({"customer_id": "c2", "credit": "7.50"})  # the old type
+-->
+
+```python
+def add_plan(customer: Customer) -> Customer | None:
+    if customer.plan is not None:
+        return None  # leave it as it is: it has one, or an earlier run gave it one
+    customer.plan = "free"
+    return customer
+
+
+def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Customer | None:
+    if not isinstance(item["credit"], str):
+        return None  # something else is wrong with it: it counts as failed
+    return customers.from_item({**item, "credit": Decimal(item["credit"]), "plan": "free"})
+
+
+async def keep_cursor(progress: dynamoxy.RewriteResult) -> None:
+    await client.model(Run).put(Run(name="plans", cursor=progress.cursor))
+
+
+result = await customers.rewrite(
+    add_plan,
+    segments=4,  # segments of the table read and written at once
+    max_read_units=200,  # per second, for all of them, so that production traffic keeps its capacity
+    on_decode_error=convert,
+    on_progress=keep_cursor,
+)
+print(result.read, result.written, result.skipped, result.failed)
+```
+
+<!-- example: setup
+assert (result.read, result.written, result.cursor) == (2, 2, None)
+-->
+
+**After a crash**, pass the last cursor that `on_progress` was given: `rewrite(..., after=cursor)`
+continues with the segments of the run that made it. A cursor is never past an item that was not
+handled. The pages in progress when the run ended (at most `page_size` items per segment) are given
+to the function again, and so is an item that another writer changed meanwhile. The function must
+therefore recognise an item that needs nothing any more, as `add_plan` does; one that adds 1 to a
+counter would add it twice. A cursor of `None` means that the whole table was handled.
+
+**Other writers** keep their changes. An item is written only while it is the item that was read; one
+that changed is read again and given to the function again (up to 8 times), and one that was deleted
+stays deleted. What tells that an item is unchanged depends on the model:
+
+| The stored item | What is checked | What is not seen |
+| --- | --- | --- |
+| has a version (`version()`) | the version, as `save()` does | a write that does not change the version: one by a tool, or through `client.table(...)` |
+| has none | the write id, the attributes of the fields (missing ones too), and the other attributes it had | an attribute no field declares, added by something other than a dynamoxy model; changes by such writers past the first 100 attributes |
+| was converted by `on_decode_error` | both | the same as without a version |
+
+**Items that fail.** Without a handler, the first item that does not decode, or that the function, a
+hook or the write refuses, ends the rewrite with its error. `on_decode_error` may return the item
+converted (`repository.from_item(converted)`), which replaces the stored one, or `None`, which
+leaves it and counts it as failed. `on_error` is given the error and the instance of the others
+(`ValidationError`, `UniqueConstraintError`, an item that kept changing, what the function raised),
+and the rewrite goes on. Throttling after the retries, network failures, missing permissions and
+unknown outcomes always end it: continue from the cursor.
+
+**Cost.** Every item is read, and each one returned is written with `save()`: version, timestamps,
+unique guards and hooks as documented, and attributes no field declares are kept. `max_read_units`
+limits the scan, not the writes: each segment writes one item at a time, so `segments` bounds
+those. The scan is eventually consistent; `consistent=True` doubles its cost. Progress is also
+logged as `rewrite.progress` and `rewrite.finished`, and each failed item as `item.decode_failed` or
+`item.rewrite_failed`, without values or keys.
+
+To rewrite items over several processes, or with a filter, use a scan of your own
+(`scan().segment(i, n)`), and guard the `save()` of a model without a version with a condition:
+alone, it brings deleted items back. [examples/backfill.py](../../examples/backfill.py) is a
+complete backfill that continues where it stopped.
 
 ## Multi-tenancy
 

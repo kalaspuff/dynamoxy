@@ -1,0 +1,63 @@
+# 0049: Rewriting stored items
+
+Status: Accepted
+
+## Context
+
+A model changes, and the items stored before have to follow. The guides told applications to scan and
+`save()` each item, or, for items that no longer decode, to scan dicts, convert, bind, validate and
+save them on a condition (#194). Each application then wrote pagination, parallel segments, a
+capacity limit, conflict retries and resumption by hand, and two mistakes were easy:
+
+* `save()` of a model without a version has no condition. A backfill that writes an item some time
+  after it read it replaces what another writer changed in between, and stores again an item that was
+  deleted.
+* A cursor stored when a page was read, not when its items were written, skips them after a crash.
+
+## Decision
+
+`Repository.rewrite(transform, ...)` scans the model's items and saves what `transform` returns
+(`None`: the item stays as it is).
+
+* **It writes with `save()`**, one item at a time per segment. Batch writes would be cheaper to
+  send, but take no conditions, guards or versions.
+* **An item is written only while it is the one that was read.** An item with a version is checked by
+  it, as every `save()` is. For one without, the write carries a condition on the write id (which
+  every model write changes), on the attributes of the fields, missing ones included, and on the
+  other attributes read. Alternatives: the write id alone misses writers that are not dynamoxy models,
+  and items stored without one; `attribute_exists` of the key alone only keeps deleted items deleted.
+  The condition compares 100 attributes at most, since DynamoDB takes 300 operators in an expression.
+  It cannot tell that an attribute no field declares was *added* by something other than a model:
+  DynamoDB has no condition for "no other attributes". The guides say so.
+* **A conflict reads the item again** (consistently) and gives it to `transform` again, up to 8 times
+  with a short random delay. An item that is gone is skipped.
+* **Items are handled at least once.** The cursor holds a place per segment, which moves on once
+  every item of a page was handled. It is reported to `on_progress` after each page, since a process
+  that dies returns nothing. Exactly once would need a marker written with each item; a `transform`
+  that recognises an item it changed is simpler, and the guides ask for it.
+* **The cursor fixes the split**: it records the model, the table and each segment's scan cursor, so a
+  run that continues takes the number of segments from it. The scan cursors are sealed as any other
+  when the client has a `cursor_secret`. A rewrite has 256 segments at most: they run at once, and
+  the cursor grows with them.
+* **Errors end the rewrite unless a handler takes them**, as reads do (ADR 0048). `on_decode_error` is
+  the reads' handler with one addition: it may return the item converted
+  (`repository.from_item(converted)`), which is written on the condition that the stored item is still
+  the one it was given. A rewrite is what such items are waiting for, and only here is there a write
+  for a replacement to go to. `on_error` gets what the transform, a hook or the write of one item
+  raised. Failures of the service, the network, credentials and unknown outcomes always end the run:
+  the next item would meet them too, and going on would move the cursor past every item.
+* **`max_read_units`** is per second over all segments, measured from the capacity DynamoDB reports.
+  A page reserves what the last one cost. Pages are 100 items by default, not 1 MB: that keeps bursts
+  small, the time between an item's read and its write short, and what a crash repeats little.
+* **On the repository only**, like `count()` and `verify_unique()`: it is a maintenance job.
+
+## Consequences
+
+* A backfill is a function and one call, also for items the new model cannot decode, and the same
+  code continues after a crash.
+* A write of an item without a version sends the item twice (as the new item and as the condition's
+  values); write capacity is that of a plain `PutItem`.
+* Versioned items are as safe as `save()` makes them: a writer that does not change the version is not
+  seen.
+* Each run has its own counts. A rewrite over several processes, or of a filtered part of a table, is
+  still a scan of the application's own.

@@ -54,6 +54,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
+from dynamoxy._rewriting import MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
 from dynamoxy._utils import MISSING, maybe_await, stored_identity
 from dynamoxy.client import renewed_deadline
 from dynamoxy.constraints import (
@@ -106,7 +107,6 @@ from dynamoxy.query import (
     cursor_error,
     emit_decode_error,
 )
-from dynamoxy.rewriting import MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
 from dynamoxy.schema import (
     WRITE_ID_ATTRIBUTE,
     EntityClaims,
@@ -123,10 +123,10 @@ from dynamoxy.schema import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
 
+    from dynamoxy._rewriting import Place
     from dynamoxy.client import Client
     from dynamoxy.query import DecodeErrorHandler
     from dynamoxy.results import RewriteResult
-    from dynamoxy.rewriting import Place
     from dynamoxy.schema import GlobalIndex, HookPoint, LocalIndex
     from dynamoxy.table import Table
 
