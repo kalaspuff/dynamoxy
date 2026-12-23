@@ -15,9 +15,10 @@ Three measurements:
   (interpreter startup excluded).
 
 Figures are medians: of the mean time per call over the rounds, and of the runs for cold starts.
-The summary at the end has the README's format. The README's numbers come from the extension
-built as it is published (``uv run`` uses a quicker, slightly slower build) on an otherwise idle
-machine; the script warns when the load is high:
+The summary at the end has the README's format. Replace the README's table, the figures below it and
+the "Measured with" line together. The README's numbers come from the extension built as it is
+published (``uv run`` uses a quicker, slightly slower build), or from the released wheel, on an
+otherwise idle machine; the script warns when the load is high:
 
     maturin build --locked --profile dist --out target/benchmark
     uv venv -p 3.14 target/benchmark/venv
@@ -564,7 +565,17 @@ def summary(results: Results) -> str:
         parts = [(MEMORY_GET, "a get()"), (MEMORY_CREATE, "a create()"), (MEMORY_QUERY, "a query of 100 items")]
         timings = ", ".join(f"{label} {rounded(results.memory[name])}" for name, label in parts)
         lines.append(f"In memory: {timings}.")
+    lines += ["", measured_with(datetime.now(UTC))]
     return "\n".join(lines)
+
+
+def measured_with(now: datetime) -> str:
+    """The README's line on what was measured, and when: it goes with the numbers above it."""
+    others = {name: importlib.metadata.version(name).split(".")[:2] for name in LIBRARIES[1:] if installed(name)}
+    versions = [f"dynamoxy {dynamoxy.__version__}", *(f"{name} {'.'.join(short)}" for name, short in others.items())]
+    python = ".".join(platform.python_version_tuple()[:2])
+    machine = f"{platform.machine()} {platform.system()}"
+    return f"Measured with {', '.join(versions)} on Python {python}, {machine}, {now:%B %Y}."
 
 
 def rounded(seconds: float) -> str:
