@@ -107,15 +107,15 @@ async def test_create_get_and_automatic_fields(users: dynamoxy.Repository[User])
     assert user.created_at >= before
     assert user.updated_at == user.created_at
     assert user.is_loaded
-    fetched = await users.get("u1")
+    fetched = await users.get(User.user_id.eq("u1"))
     assert fetched == user
     assert fetched is not None
     assert fetched.is_loaded
-    assert await users.get("missing") is None
-    assert await users.exists("u1")
-    assert not await users.exists(user_id="missing")
+    assert await users.get(User.user_id.eq("missing")) is None
+    assert await users.exists(User.user_id.eq("u1"))
+    assert not await users.exists(User.user_id.eq("missing"))
     with pytest.raises(dynamoxy.ItemNotFoundError, match="does not exist"):
-        await users.get_or_raise("missing")
+        await users.get_or_raise(User.user_id.eq("missing"))
 
 
 async def test_create_refuses_existing_keys(users: dynamoxy.Repository[User]) -> None:
@@ -129,7 +129,7 @@ async def test_create_refuses_existing_keys(users: dynamoxy.Repository[User]) ->
 
 async def test_put_replaces_and_save_checks_versions(users: dynamoxy.Repository[User]) -> None:
     user = await users.create(make_user())
-    stale = await users.get_or_raise("u1")
+    stale = await users.get_or_raise(User.user_id.eq("u1"))
     created_version = user.version
     user.name = "Ada"
     await users.save(user)
@@ -138,7 +138,7 @@ async def test_put_replaces_and_save_checks_versions(users: dynamoxy.Repository[
     with pytest.raises(dynamoxy.VersionConflictError) as caught:
         await users.save(stale)
     assert caught.value.expected_version == created_version
-    assert (await users.get_or_raise("u1")).name == "Ada"
+    assert (await users.get_or_raise(User.user_id.eq("u1"))).name == "Ada"
     await users.refresh(stale)
     assert stale.name == "Ada"
     assert stale.version == user.version
@@ -146,7 +146,7 @@ async def test_put_replaces_and_save_checks_versions(users: dynamoxy.Repository[
     await users.save(stale)
     replacement = make_user(name="Replaced")
     await users.put(replacement)
-    assert (await users.get_or_raise("u1")).name == "Replaced"
+    assert (await users.get_or_raise(User.user_id.eq("u1"))).name == "Replaced"
 
 
 async def test_save_of_a_new_versioned_item_requires_absence(users: dynamoxy.Repository[User]) -> None:
@@ -159,7 +159,7 @@ async def test_stale_instances_never_match_a_version_again(users: dynamoxy.Repos
     # Versions are random tokens (ADR 0022): a counter restarted at 1 on a put() of an instance
     # that was not loaded and on delete-and-create, so a stale instance passed its check again.
     await users.create(make_user())
-    stale = await users.get_or_raise("u1")
+    stale = await users.get_or_raise(User.user_id.eq("u1"))
     await users.put(make_user(name="Replaced"))  # not loaded: a new item over the old one
     stale.name = "Stale"
     with pytest.raises(dynamoxy.VersionConflictError):
@@ -174,10 +174,13 @@ async def test_stale_instances_never_match_a_version_again(users: dynamoxy.Repos
         await users.save(stale)
     with pytest.raises(dynamoxy.VersionConflictError):
         await users.delete(stale)
-    assert (await users.get_or_raise("u1")).name == "Created again"
+    assert (await users.get_or_raise(User.user_id.eq("u1"))).name == "Created again"
     for user_id in ("u2", "u3"):
         await users.create(make_user(user_id))
-    versions = {user.version for user in await users.batch_get(["u1", "u2", "u3"])}
+    versions = {
+        user.version
+        for user in await users.batch_get([User.user_id.eq("u1"), User.user_id.eq("u2"), User.user_id.eq("u3")])
+    }
     assert None not in versions
     assert len(versions) == 3, "every write has a token of its own"
 
@@ -186,7 +189,7 @@ async def test_numeric_versions_are_not_read(users: dynamoxy.Repository[User]) -
     # Counters stored before versions were tokens (ADR 0022) are not migrated.
     await users.table.put({"user_id": "u1", "email": "u1@example.com", "name": "U1", "version": 3})
     with pytest.raises(dynamoxy.ItemDecodeError, match=r"version: cannot decode a stored int as str"):
-        await users.get("u1")
+        await users.get(User.user_id.eq("u1"))
 
 
 def test_version_fields_hold_text() -> None:
@@ -212,7 +215,7 @@ async def test_copies_save_like_new_instances(users: dynamoxy.Repository[User]) 
     assert clone.version not in (None, original.version)
     assert clone.created_at is not None
     assert clone.created_at > at(1), "not the original's"
-    assert (await users.get_or_raise("u1")).version == original.version, "the original is unchanged"
+    assert (await users.get_or_raise(User.user_id.eq("u1"))).version == original.version, "the original is unchanged"
     with pytest.raises(dynamoxy.VersionConflictError):
         await users.save(original.copy(name="Same key"))  # like a new instance: the key must be free
     kept = original.copy(user_id="u3", email="u3@example.com", created_at=original.created_at)
@@ -232,14 +235,14 @@ async def test_update_actions(users: dynamoxy.Repository[User]) -> None:
     )
     assert returned is user
     assert (user.visits, user.tags, user.name, user.age) == (2, {"a", "b", "c"}, "Ada", 36)
-    assert user.version == (await users.get_or_raise(user.user_id)).version
+    assert user.version == (await users.get_or_raise(User.user_id.eq(user.user_id))).version
     assert user.created_at == created
     assert user.updated_at is not None
     assert user.updated_at >= created
     await users.update(user, User.tags.delete({"a", "b"}), User.age.remove(), User.visits.set(User.visits + 10))
-    stored = await users.get_or_raise("u1")
+    stored = await users.get_or_raise(User.user_id.eq("u1"))
     assert (stored.tags, stored.age, stored.visits, stored.version) == ({"c"}, None, 12, user.version)
-    by_key = await users.update(User.key("u1"), User.visits.decrement(2))
+    by_key = await users.update(User.key(User.user_id.eq("u1")), User.visits.decrement(2))
     assert by_key.visits == 10
     assert by_key.version not in (None, user.version)
 
@@ -259,14 +262,17 @@ async def test_upserts_that_create_render_derived_attributes_from_the_new_item(c
 
 async def test_update_requires_the_item_unless_upsert(events: dynamoxy.Repository[Event]) -> None:
     with pytest.raises(dynamoxy.ItemNotFoundError):
-        await events.update(Event.key("s", 1), Event.kind.set("x"))
-    created = await events.update(Event.key("s", 1), Event.kind.set("x"), upsert=True)
+        await events.update(Event.key(Event.stream.eq("s"), Event.seq.eq(1)), Event.kind.set("x"))
+    created = await events.update(Event.key(Event.stream.eq("s"), Event.seq.eq(1)), Event.kind.set("x"), upsert=True)
     assert (created.stream, created.seq, created.kind) == ("s", 1, "x")
     assert created.payload == {}, "untouched fields get their defaults"
     with pytest.raises(ValueError, match=r"Event\.kind\.set_if_not_exists"):
-        await events.update(Event.key("s", 1), Event.payload["n"].set(1), upsert=True)
+        await events.update(Event.key(Event.stream.eq("s"), Event.seq.eq(1)), Event.payload["n"].set(1), upsert=True)
     again = await events.update(
-        Event.key("s", 1), Event.payload["n"].set(1), Event.kind.set_if_not_exists("y"), upsert=True
+        Event.key(Event.stream.eq("s"), Event.seq.eq(1)),
+        Event.payload["n"].set(1),
+        Event.kind.set_if_not_exists("y"),
+        upsert=True,
     )
     assert (again.kind, again.payload) == ("x", {"n": 1}), "existing items keep their values"
 
@@ -275,34 +281,42 @@ async def test_upserts_create_complete_items(client: dynamoxy.Client) -> None:
     await client.create_tables(User, Customer, Order)
     users = client.model(User)
     with dynamoxy.collect() as collected, pytest.raises(ValueError, match=r"required field\(s\) email, name"):
-        await users.update(User.key("u1"), User.visits.add(1), upsert=True)
+        await users.update(User.key(User.user_id.eq("u1")), User.visits.add(1), upsert=True)
     with pytest.raises(ValueError, match="must set it in the actions"):
         await users.update(make_user("u2"), User.visits.add(1), upsert=True)
     assert collected.calls == 0, "refused before any I/O"
     created = await users.update(
-        User.key("u3"), User.email.set("u3@example.com"), User.name.set("Ann"), User.visits.add(2), upsert=True
+        User.key(User.user_id.eq("u3")),
+        User.email.set("u3@example.com"),
+        User.name.set("Ann"),
+        User.visits.add(2),
+        upsert=True,
     )
     assert (created.visits, created.status, created.tags) == (2, Status.ACTIVE, set())
     assert created.version is not None
     assert created.created_at is not None
     assert created.created_at == created.updated_at
     with pytest.raises(dynamoxy.UniqueConstraintError):
-        await users.update(User.key("u4"), User.email.set("u3@example.com"), User.name.set("Bo"), upsert=True)
-    loaded = await users.get_or_raise("u3")
+        await users.update(
+            User.key(User.user_id.eq("u4")), User.email.set("u3@example.com"), User.name.set("Bo"), upsert=True
+        )
+    loaded = await users.get_or_raise(User.user_id.eq("u3"))
     await users.update(loaded, User.visits.add(1), upsert=True)  # loaded: its guard exists already
     assert loaded.visits == 3
     orders = client.model(Order)
     placed = datetime(2026, 1, 1, tzinfo=UTC)
     with pytest.raises(ValueError, match="pass the key as field values"):
-        await orders.update(Order.key(customer_id="c1", order_id="o1"), Order.total.set(10), upsert=True)
+        await orders.update(
+            Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o1")), Order.total.set(10), upsert=True
+        )
     upserted = await orders.update(
         {"customer_id": "c1", "order_id": "o1"}, Order.placed_at.set(placed), Order.total.set(10), upsert=True
     )
     assert (upserted.pk, upserted.sk, upserted.status) == ("CUSTOMER#c1", "ORDER#o1", OrderStatus.NEW)
-    found = await orders.query(customer_id="c1").all()
+    found = await orders.query(Order.customer_id.eq("c1")).all()
     assert [order.order_id for order in found] == ["o1"], "the entity type is written"
     assert (found[0].gsi1pk, found[0].gsi1sk) == ("STATUS#new", placed.isoformat(timespec="microseconds"))
-    by_status = await orders.query(index=Order.by_status, status=OrderStatus.NEW).all()
+    by_status = await orders.query(Order.status.eq(OrderStatus.NEW), index=Order.by_status).all()
     assert [order.order_id for order in by_status] == ["o1"], "derived index keys are written"
     await orders.update(
         {"customer_id": "c1", "order_id": "o1"},
@@ -311,7 +325,7 @@ async def test_upserts_create_complete_items(client: dynamoxy.Client) -> None:
         Order.total.set_if_not_exists(0),
         upsert=True,
     )
-    paid = await orders.get_or_raise(customer_id="c1", order_id="o1")
+    paid = await orders.get_or_raise(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))
     assert (paid.status, paid.gsi1pk, paid.total) == (OrderStatus.PAID, "STATUS#paid", 10)
 
 
@@ -322,15 +336,17 @@ async def test_derived_attributes_follow_arithmetic_updates(client: dynamoxy.Cli
     await players.create(Player(player_id="p2", name="Bo", score=5))
     await players.update(ada, Player.score.add(10))  # a loaded instance: computed from the stored item
     assert ada.rank == "SCORE#00000010"
-    await players.update(Player.key("p2"), Player.score.set(Player.score + 20))  # by key: read first
+    await players.update(
+        Player.key(Player.player_id.eq("p2")), Player.score.set(Player.score + 20)
+    )  # by key: read first
     async with client.transaction() as tx:
         tx.update(ada, Player.score.increment(3))
     assert ada.rank == "SCORE#00000013"
     created = await players.update(
-        Player.key("p3"), Player.name.set_if_not_exists("Cy"), Player.score.add(7), upsert=True
+        Player.key(Player.player_id.eq("p3")), Player.name.set_if_not_exists("Cy"), Player.score.add(7), upsert=True
     )
     assert created.rank == "SCORE#00000007"
-    ranked = await players.query(index=Player.by_rank, board="global").descending().all()
+    ranked = await players.query(Player.board.eq("global"), index=Player.by_rank).descending().all()
     assert [(player.player_id, player.rank) for player in ranked] == [
         ("p2", "SCORE#00000025"),
         ("p1", "SCORE#00000013"),
@@ -343,7 +359,7 @@ async def test_update_conditions_and_version_conflicts(users: dynamoxy.Repositor
     with pytest.raises(dynamoxy.ConditionalCheckFailedError) as caught:
         await users.update(user, User.visits.add(1), condition=User.status == Status.SUSPENDED)
     assert not isinstance(caught.value, dynamoxy.VersionConflictError)
-    stale = await users.get_or_raise("u1")
+    stale = await users.get_or_raise(User.user_id.eq("u1"))
     await users.update(user, User.visits.add(1))
     with pytest.raises(dynamoxy.VersionConflictError):
         await users.update(stale, User.visits.add(1))
@@ -360,7 +376,7 @@ async def test_update_rejects_keys_and_derived_attributes(users: dynamoxy.Reposi
 
 async def test_delete_returns_the_item_and_checks_versions(users: dynamoxy.Repository[User]) -> None:
     user = await users.create(make_user())
-    stale = await users.get_or_raise("u1")
+    stale = await users.get_or_raise(User.user_id.eq("u1"))
     await users.update(user, User.visits.add(1))
     with pytest.raises(dynamoxy.VersionConflictError):
         await users.delete(stale)
@@ -369,7 +385,7 @@ async def test_delete_returns_the_item_and_checks_versions(users: dynamoxy.Repos
     assert deleted.visits == 1
     assert not user.is_loaded
     assert await users.delete("u1") is None
-    assert await users.get("u1") is None
+    assert await users.get(User.user_id.eq("u1")) is None
 
 
 async def test_delete_with_conditions(events: dynamoxy.Repository[Event]) -> None:
@@ -384,12 +400,14 @@ async def test_delete_with_conditions(events: dynamoxy.Repository[Event]) -> Non
 async def test_batches(events: dynamoxy.Repository[Event]) -> None:
     items = [Event(stream="s", seq=index, kind="even" if index % 2 == 0 else "odd") for index in range(130)]
     await events.batch_put(items)
-    keys = [Event.key("s", index) for index in range(0, 130, 3)] + [Event.key("s", 999)]
+    keys = [Event.key(Event.stream.eq("s"), Event.seq.eq(index)) for index in range(0, 130, 3)] + [
+        Event.key(Event.stream.eq("s"), Event.seq.eq(999))
+    ]
     found = await events.batch_get(keys)
     assert [event.seq for event in found] == list(range(0, 130, 3)), "order follows the keys; missing are skipped"
-    assert await events.count(stream="s") == 130
+    assert await events.count(Event.stream.eq("s")) == 130
     await events.batch_delete([("s", index) for index in range(100)])
-    assert await events.count(stream="s") == 30
+    assert await events.count(Event.stream.eq("s")) == 30
 
 
 async def test_batch_writer_deduplicates_and_flushes(
@@ -398,9 +416,9 @@ async def test_batch_writer_deduplicates_and_flushes(
     async with client.batch_writer(flush_size=10) as batch:
         for index in range(25):
             await batch.put(Event(stream="w", seq=index % 20, kind=f"v{index}"))
-        await batch.delete(Event.key("w", 0), model=Event)
-    assert await events.count(stream="w") == 19
-    latest = await events.get("w", 1)
+        await batch.delete(Event.key(Event.stream.eq("w"), Event.seq.eq(0)), model=Event)
+    assert await events.count(Event.stream.eq("w")) == 19
+    latest = await events.get(Event.stream.eq("w"), Event.seq.eq(1))
     assert latest is not None
     assert latest.kind in ("v1", "v21")
 
@@ -409,7 +427,7 @@ async def test_query_order_paging_and_cursors(events: dynamoxy.Repository[Event]
     await events.batch_put(
         [Event(stream="q", seq=index, kind="even" if index % 2 == 0 else "odd") for index in range(20)]
     )
-    query = events.query(stream="q")
+    query = events.query(Event.stream.eq("q"))
     assert [event.seq async for event in query] == list(range(20))
     assert [event.seq for event in await query.descending().limit(3).all()] == [19, 18, 17]
     first_page = await query.page_size(7).page()
@@ -440,11 +458,11 @@ async def test_cursors_of_another_partition_are_refused_before_any_request(
     events: dynamoxy.Repository[Event],
 ) -> None:
     await events.batch_put([Event(stream=stream, seq=seq, kind="k") for stream in ("a", "b") for seq in range(3)])
-    page = await events.query(stream="a").page_size(1).page()
+    page = await events.query(Event.stream.eq("a")).page_size(1).page()
     assert page.cursor is not None
     with dynamoxy.collect() as collected:
         with pytest.raises(dynamoxy.ValidationError, match="invalid cursor: it continues a query of another partition"):
-            events.query(stream="b").after(page.cursor)
+            events.query(Event.stream.eq("b")).after(page.cursor)
         raw = events.table.query(dynamoxy.F("stream") == "b")
         with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
             raw.after(page.cursor)
@@ -455,12 +473,12 @@ async def test_cursors_of_another_partition_are_refused_before_any_request(
         with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
             same_seq.after(page.cursor)
         with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
-            events.query(stream="b").after({"seq": 0})
+            events.query(Event.stream.eq("b")).after({"seq": 0})
     assert collected.calls == 0
-    following = await events.query(stream="a").page_size(1).after(page.cursor).page()
+    following = await events.query(Event.stream.eq("a")).page_size(1).after(page.cursor).page()
     assert [event.seq for event in following] == [1]
     with pytest.raises(dynamoxy.ValidationError) as caught:
-        events.query(stream="b").after(page.cursor)
+        events.query(Event.stream.eq("b")).after(page.cursor)
     assert [error.path for error in caught.value.errors] == ["cursor"]
     assert all(error.value is None for error in caught.value.errors), "a cursor holds key values"
 
@@ -484,24 +502,24 @@ async def test_cursors_are_checked_on_index_collection_and_float_partitions(clie
     await readings.batch_put(
         [Reading(sensor=sensor, seq=seq, site=site) for sensor, site in ((0.1, "x"), (0.2, "y")) for seq in range(3)]
     )
-    page = await readings.query(sensor=0.1).page_size(1).page()
-    following = await readings.query(sensor=0.1).page_size(1).after(page.cursor).page()
+    page = await readings.query(Reading.sensor.eq(0.1)).page_size(1).page()
+    following = await readings.query(Reading.sensor.eq(0.1)).page_size(1).after(page.cursor).page()
     assert [reading.seq for reading in following] == [1], "a float partition continues with its own cursor"
     raw = await readings.table.query(F("sensor") == 0.1).page_size(1).page()
     assert len(await readings.table.query(F("sensor") == 0.1).after(raw.cursor).all()) == 2
     collection = client.collection(Reading, Calibration)
-    mixed = await collection.query(sensor=0.1).page_size(1).page()
-    assert len(await collection.query(sensor=0.1).after(mixed.cursor).all()) == 2
-    by_site = await readings.query(index=Reading.by_site, site="x").page_size(1).page()
-    assert len(await readings.query(index=Reading.by_site, site="x").after(by_site.cursor).all()) == 2
+    mixed = await collection.query(Reading.sensor.eq(0.1)).page_size(1).page()
+    assert len(await collection.query(Reading.sensor.eq(0.1)).after(mixed.cursor).all()) == 2
+    by_site = await readings.query(Reading.site.eq("x"), index=Reading.by_site).page_size(1).page()
+    assert len(await readings.query(Reading.site.eq("x"), index=Reading.by_site).after(by_site.cursor).all()) == 2
     with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
-        readings.query(sensor=0.2).after(page.cursor)
+        readings.query(Reading.sensor.eq(0.2)).after(page.cursor)
     with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
-        collection.query(sensor=0.2).after(mixed.cursor)
+        collection.query(Reading.sensor.eq(0.2)).after(mixed.cursor)
     with pytest.raises(dynamoxy.InvalidCursorError, match="another partition"):
-        readings.query(index=Reading.by_site, site="y").after(by_site.cursor)
+        readings.query(Reading.site.eq("y"), index=Reading.by_site).after(by_site.cursor)
     with pytest.raises(dynamoxy.InvalidCursorError, match="another table or index"):
-        readings.query(index=Reading.by_site, site="x").after(page.cursor)
+        readings.query(Reading.site.eq("x"), index=Reading.by_site).after(page.cursor)
 
 
 async def test_limits_bound_requests_and_cursors_continue_after_the_last_item(
@@ -510,7 +528,7 @@ async def test_limits_bound_requests_and_cursors_continue_after_the_last_item(
     await events.batch_put(
         [Event(stream="c", seq=index, kind="even" if index % 2 == 0 else "odd") for index in range(40)]
     )
-    even = events.query(stream="c").filter(Event.kind == "even")
+    even = events.query(Event.stream.eq("c")).filter(Event.kind == "even")
     page = await even.limit(5).page()
     assert page.scanned_count == 5, "page() evaluates at most `limit` items, like page_size"
     assert [event.seq for event in page] == [0, 2, 4]
@@ -557,7 +575,7 @@ async def test_filtered_limits_evaluate_and_decode_what_they_return(client: dyna
 
     client.use(record)
     Logged.decoded = 0
-    matching = logged.query(stream="s").filter(Logged.kind == "x")
+    matching = logged.query(Logged.stream.eq("s")).filter(Logged.kind == "x")
     rows = await matching.limit(10).all()
     assert [row.seq for row in rows] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 11]
     assert Logged.decoded == 10, "items past the limit are not decoded"
@@ -571,10 +589,10 @@ async def test_filtered_limits_evaluate_and_decode_what_they_return(client: dyna
     assert limits == [3, 3, 3, 3], "page_size() bounds what the limit asks for"
     limits.clear()
     Logged.decoded = 0
-    assert (await logged.query(stream="s").filter(Logged.kind == "skip").descending().first()).seq == 990  # type: ignore[union-attr]
+    assert (await logged.query(Logged.stream.eq("s")).filter(Logged.kind == "skip").descending().first()).seq == 990  # type: ignore[union-attr]
     assert (limits, Logged.decoded) == ([1, 4, 16], 1), "first() of a rare value: requests grow fourfold"
     limits.clear()
-    assert await logged.query(stream="s").filter(Logged.kind == "none").limit(5).all() == []
+    assert await logged.query(Logged.stream.eq("s")).filter(Logged.kind == "none").limit(5).all() == []
     assert limits[:3] == [5, 20, 80], "nothing matches: the requests grow until the partition is read"
     # The segments of a parallel scan share its limit: each request asks for what the scan still
     # needs, and the scan decodes only the items it returns.
@@ -606,13 +624,13 @@ async def test_parallel_scans_of_tables_by_name_need_no_key_names(client: dynamo
 
 
 async def test_queries_take_one_sort_key_condition(events: dynamoxy.Repository[Event]) -> None:
-    query = events.query(stream="q")
+    query = events.query(Event.stream.eq("q"))
     with pytest.raises(dynamoxy.ValidationError, match="one sort key condition"):
         query.where(Event.seq >= 1).where(Event.seq <= 5)
     with pytest.raises(dynamoxy.ValidationError, match="one sort key condition"):
         query.where(Event.seq >= 1, Event.seq <= 5)
     with pytest.raises(dynamoxy.ValidationError, match="one sort key condition"):
-        events.query(stream="q", seq=1).where(Event.seq >= 1)
+        events.query(Event.stream.eq("q"), Event.seq.eq(1)).where(Event.seq >= 1)
     assert await query.where(Event.seq.between(1, 5)).all() == []
 
 
@@ -640,7 +658,7 @@ async def test_parallel_scans_that_stop_early_finish(events: dynamoxy.Repository
 
 async def test_projection_returns_dicts(events: dynamoxy.Repository[Event]) -> None:
     await events.put(Event(stream="p", seq=1, kind="k", payload={"x": 1, "y": 2}))
-    rows = await events.query(stream="p").project(Event.kind, F("payload")["x"]).all()
+    rows = await events.query(Event.stream.eq("p")).project(Event.kind, F("payload")["x"]).all()
     assert rows == [{"kind": "k", "payload": {"x": 1}}]
 
 
@@ -671,8 +689,10 @@ async def test_projections_read_partial_instances(client: dynamoxy.Client) -> No
         await sales.create(
             Sale(store="s1", sale_id=f"{index}", amount=Decimal(index), vat=Decimal("0.1"), customer=f"c{index}")
         )
-    await sales.update(Sale.key("s1", "0"), Sale.receipt.set("r0"), Sale.lines.set(["a"]))
-    partial = await sales.query(store="s1").project(Sale.amount, Sale.vat, as_model=True).all()
+    await sales.update(
+        Sale.key(Sale.store.eq("s1"), Sale.sale_id.eq("0")), Sale.receipt.set("r0"), Sale.lines.set(["a"])
+    )
+    partial = await sales.query(Sale.store.eq("s1")).project(Sale.amount, Sale.vat, as_model=True).all()
     assert [sale.gross for sale in partial] == [Decimal(index) * Decimal("1.1") for index in range(6)]
     first = partial[0]
     assert (first.store, first.sale_id, first.region, first.receipt, first.lines) == ("s1", "0", "eu", None, [])
@@ -693,13 +713,13 @@ async def test_projections_read_partial_instances(client: dynamoxy.Client) -> No
     last = scanned[-1]
     await last.refresh()
     assert last.customer.startswith("c")
-    by_index = await sales.query(index=Sale.by_region, region="eu").project(Sale.amount, as_model=True).all()
+    by_index = await sales.query(Sale.region.eq("eu"), index=Sale.by_region).project(Sale.amount, as_model=True).all()
     assert sorted(sale.amount for sale in by_index) == [Decimal(index) for index in range(6)], "an INCLUDE index"
-    gone = (await sales.query(store="s1", sale_id="5").project(Sale.amount, as_model=True).all())[0]
+    gone = (await sales.query(Sale.store.eq("s1"), Sale.sale_id.eq("5")).project(Sale.amount, as_model=True).all())[0]
     await gone.delete()
-    assert await sales.get("s1", "5") is None
+    assert await sales.get(Sale.store.eq("s1"), Sale.sale_id.eq("5")) is None
     with pytest.raises(ValueError, match=r"reads whole attributes into fields, not paths into them"):
-        sales.query(store="s1").project(Sale.lines[0], as_model=True)
+        sales.query(Sale.store.eq("s1")).project(Sale.lines[0], as_model=True)
     with pytest.raises(TypeError, match=r"needs a model read"):
         client.table("sales").scan().project("amount", as_model=True)
 
@@ -709,10 +729,10 @@ async def test_partial_instances_write_only_what_they_know(client: dynamoxy.Clie
     sales = client.model(Sale)
     await sales.create(Sale(store="s1", sale_id="1", amount=Decimal(1), customer="ada", lines=["a"]))
     # A transaction's update refreshes the instance from the item as stored, not from made-up values.
-    [sale] = await sales.query(store="s1").project(Sale.amount, as_model=True).all()
+    [sale] = await sales.query(Sale.store.eq("s1")).project(Sale.amount, as_model=True).all()
     await client.transaction().update(sale, Sale.amount.set(Decimal(2))).commit()
     assert (sale.amount, sale.customer, sale.lines, sale.is_loaded) == (Decimal(2), "ada", ["a"], True)
-    [sale] = await sales.query(store="s1").project(Sale.amount, as_model=True).all()
+    [sale] = await sales.query(Sale.store.eq("s1")).project(Sale.amount, as_model=True).all()
     with pytest.raises(ValueError, match=r"copy\(\): this instance holds only the fields a projection read"):
         sale.copy(sale_id="2")
     with pytest.raises(ValueError, match=r"update\(upsert=True\): this instance holds only the fields"):
@@ -725,18 +745,18 @@ async def test_partial_instances_write_only_what_they_know(client: dynamoxy.Clie
     await orders.create(
         Order(customer_id="c1", order_id="o1", placed_at=datetime(2026, 1, 1, tzinfo=UTC), total=Decimal(5))
     )
-    [order] = await orders.query(customer_id="c1").project(Order.total, as_model=True).all()
+    [order] = await orders.query(Order.customer_id.eq("c1")).project(Order.total, as_model=True).all()
     with pytest.raises(AttributeError, match="was not read"):
         _ = order.customer_id  # a field the key template uses, not read
     assert order.primary_key() == {"pk": "CUSTOMER#c1", "sk": "ORDER#o1"}
     await order.update(Order.total.set(Decimal(6)))
     assert (order.customer_id, order.total) == ("c1", Decimal(6)), "refreshed whole"
-    [order] = await orders.query(customer_id="c1").project(Order.total, as_model=True).all()
+    [order] = await orders.query(Order.customer_id.eq("c1")).project(Order.total, as_model=True).all()
     await order.refresh()
     assert order.order_id == "o1"
-    [order] = await orders.query(customer_id="c1").project(Order.total, as_model=True).all()
+    [order] = await orders.query(Order.customer_id.eq("c1")).project(Order.total, as_model=True).all()
     await order.delete()
-    assert await orders.get(customer_id="c1", order_id="o1") is None
+    assert await orders.get(Order.customer_id.eq("c1"), Order.order_id.eq("o1")) is None
 
 
 class Hooked(Model, table="hooked"):
@@ -776,14 +796,14 @@ async def test_whole_item_writes_refuse_partial_instances_before_their_hooks(cli
 
 async def test_batch_writes_refuse_partial_instances(events: dynamoxy.Repository[Event]) -> None:
     await events.put(Event(stream="p", seq=1, kind="k", payload={"x": 1}))
-    [event] = await events.query(stream="p").project(Event.kind, as_model=True).all()
+    [event] = await events.query(Event.stream.eq("p")).project(Event.kind, as_model=True).all()
     assert (event.kind, event.payload) == ("k", {}), "payload was not read: its default"
     with pytest.raises(ValueError, match=r"holds only the fields a projection read"):
         await events.batch_put([event])
     async with events.client.batch_writer() as writer:
         with pytest.raises(ValueError, match=r"Event\.put\(\): this instance holds only the fields"):
             await writer.put(event)  # at once, before validation or hooks
-    assert (await events.get_or_raise("p", 1)).payload == {"x": 1}
+    assert (await events.get_or_raise(Event.stream.eq("p"), Event.seq.eq(1))).payload == {"x": 1}
     with pytest.raises(ValueError, match=r"copy\.replace\(\) of a Event: this instance holds only the fields"):
         event.__replace__(kind="other")
     assert copy.copy(event).__dict__["__dynamoxy_state__"].partial, "copy.copy() duplicates it, still partial"
@@ -840,12 +860,14 @@ async def test_items_over_the_size_limit_raise_item_too_large_error(client: dyna
                 puts=[{"blob_id": "b9", "part": "0"}, {"blob_id": "b10", "part": "0", "data": big}]
             )
     assert collected.by_operation().keys() <= {"BatchWriteItem"}, "nothing over the limit was sent"
-    assert await blobs.get("b4", "0") is None, "batch_put() refused before any request"
-    assert await blobs.get("b6", "0") is not None, "the batch writer kept the other writes"
+    assert await blobs.get(Blob.blob_id.eq("b4"), Blob.part.eq("0")) is None, "batch_put() refused before any request"
+    assert await blobs.get(Blob.blob_id.eq("b6"), Blob.part.eq("0")) is not None, (
+        "the batch writer kept the other writes"
+    )
     await blobs.put(Blob(blob_id="b2", data="small"))
     # The size of an updated item depends on the stored one: DynamoDB says.
     with pytest.raises(dynamoxy.ItemTooLargeError, match="Item size to update has exceeded"):
-        await blobs.update(Blob.key("b2", "0"), Blob.data.set(big))
+        await blobs.update(Blob.key(Blob.blob_id.eq("b2"), Blob.part.eq("0")), Blob.data.set(big))
     if backend == "emulator":
         return  # MiniStack does not count local index entries (docs/parity, "Size limits")
     # 210 KB, and as much in the local index: DynamoDB cancels the transaction for that operation.
@@ -860,7 +882,7 @@ async def test_items_over_the_size_limit_raise_item_too_large_error(client: dyna
     await client.create_tables(UniqueBlob)
     with pytest.raises(dynamoxy.ItemTooLargeError, match=r"^create UniqueBlob: Item size has exceeded"):
         await client.model(UniqueBlob).create(UniqueBlob(blob_id="u1", handle="h", data="y" * 210_000))
-    assert await client.model(UniqueBlob).get("u1", "0") is None
+    assert await client.model(UniqueBlob).get(UniqueBlob.blob_id.eq("u1"), UniqueBlob.part.eq("0")) is None
 
 
 class UniqueBlob(Model, table="unique-blobs"):
@@ -877,18 +899,18 @@ async def test_global_and_local_indexes(events: dynamoxy.Repository[Event]) -> N
     await events.batch_put(
         [Event(stream=f"s{index % 3}", seq=index, kind="a" if index < 5 else "b") for index in range(10)]
     )
-    kind_a = await events.query(index=Event.by_kind, kind="a").all()
+    kind_a = await events.query(Event.kind.eq("a"), index=Event.by_kind).all()
     assert sorted(event.seq for event in kind_a) == [0, 1, 2, 3, 4]
-    local = await events.query(index="by_kind_local", stream="s0").where(Event.kind == "b").all()
+    local = await events.query(Event.stream.eq("s0"), index="by_kind_local").where(Event.kind == "b").all()
     assert sorted(event.seq for event in local) == [6, 9]
     with pytest.raises(ValueError, match="has no index 'nope'"):
-        events.query(index="nope", kind="a")
+        events.query(Event.kind.eq("a"), index="nope")
 
 
 async def test_keys_only_index_and_hydration(users: dynamoxy.Repository[User]) -> None:
     for index in range(3):
         await users.create(make_user(f"u{index}"))
-    query = users.query(index=User.by_status, status=Status.ACTIVE)
+    query = users.query(User.status.eq(Status.ACTIVE), index=User.by_status)
     keys = await query.project(User.user_id).all()
     assert sorted(row["user_id"] for row in keys) == ["u0", "u1", "u2"]
     with pytest.raises(ValueError, match=r"add \.hydrate\(\)"):
@@ -966,7 +988,7 @@ async def test_literals_of_plain_enum_members_are_stored_as_their_values(client:
     [stored] = await client.table("prints").scan().all()
     assert (stored["finish"], stored["size"]) == ("gloss", "matte")
     assert (stored["layers"], stored["options"], stored["sides"]) == (["matte", "gloss"], {"matte"}, {"front": "gloss"})
-    loaded = await prints.get_or_raise(print_id="p1", finish=Finish.GLOSS)
+    loaded = await prints.get_or_raise(Print.print_id.eq("p1"), Print.finish.eq(Finish.GLOSS))
     assert (loaded.finish, loaded.size) == (Finish.GLOSS, Finish.MATTE)
     assert (loaded.layers, loaded.options, loaded.sides) == (
         [Finish.MATTE, Finish.GLOSS],
@@ -978,7 +1000,9 @@ async def test_literals_of_plain_enum_members_are_stored_as_their_values(client:
     assert (stored["layers"], stored["options"]) == (["matte", "gloss", "matte"], {"matte", "gloss"})
     await loaded.save()  # the key it renders is the stored key
     await prints.update(loaded, Print.size.set("large"))
-    assert [item.size for item in await prints.query(index=Print.by_finish, finish=Finish.GLOSS).all()] == ["large"]
+    assert [item.size for item in await prints.query(Print.finish.eq(Finish.GLOSS), index=Print.by_finish).all()] == [
+        "large"
+    ]
     assert await prints.scan().filter(Print.finish == Finish.GLOSS).count() == 1
 
 
@@ -993,10 +1017,16 @@ async def test_members_of_mixin_enums_are_stored_as_their_values(client: dynamox
     kinds = (type(product.kind), type(product.code), type(product.shelf), type(product.media), type(product.alias))
     assert kinds == (str, int, str, str, str)
     assert (product.pk, product.gsi1pk) == ("KIND#book#s1", "CODE#1#top#book#cd")
-    loaded = await products.get_or_raise(kind="book", sku="s1")
+    loaded = await products.get_or_raise(Product.kind.eq("book"), Product.sku.eq("s1"))
     assert (loaded.media, loaded.gsi1pk) == ("book", "CODE#1#top#book#cd")
     await loaded.save()  # the key it renders is the stored key
-    by_code = products.query(index=Product.by_code, code=1, shelf="top", media=Kind.BOOK, alias=Kind.CD)
+    by_code = products.query(
+        Product.code.eq(1),
+        Product.shelf.eq("top"),
+        Product.media.eq(Kind.BOOK),
+        Product.alias.eq(Kind.CD),
+        index=Product.by_code,
+    )
     assert [item.sku for item in await by_code.all()] == ["s1"]
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await products.create(Product(kind="book", sku="s2", label="book"))
@@ -1032,7 +1062,7 @@ async def test_fields_with_a_codec_of_their_own_may_be_optional(client: dynamoxy
         Preference.checked_at.set(moment),
         Preference.state.set("on"),
     )
-    loaded = await Preference.get(client, "p1", consistent=True)
+    loaded = await Preference.get(client, Preference.preference_id.eq("p1"), consistent=True)
     assert loaded is not None
     assert [getattr(loaded, name) for name in fields] == [{"a": [1]}, moment, moment, "on"]
     await loaded.update(Preference.data.remove(), Preference.changed_at.set(None))
@@ -1041,7 +1071,7 @@ async def test_fields_with_a_codec_of_their_own_may_be_optional(client: dynamoxy
     stored = await preferences.table.get({"preference_id": "p1"}, consistent=True)
     assert stored is not None
     assert not set(fields) & set(stored), "None is not stored"
-    assert await Preference.get(client, "p1", consistent=True) == loaded
+    assert await Preference.get(client, Preference.preference_id.eq("p1"), consistent=True) == loaded
 
 
 async def test_projections_read_what_checks_and_hydration_need(client: dynamoxy.Client) -> None:
@@ -1050,7 +1080,7 @@ async def test_projections_read_what_checks_and_hydration_need(client: dynamoxy.
     await players.batch_put([Player(player_id=f"p{index}", name=f"P{index}", score=index * 10) for index in range(5)])
     # where() replaces the "SCORE#" prefix of the templated sort key, which dynamoxy then checks
     # on each item: projected items need the sort key for it, also without a limit.
-    best = players.query(index=Player.by_rank, board="global").where(Player.rank >= "SCORE#00000020")
+    best = players.query(Player.board.eq("global"), index=Player.by_rank).where(Player.rank >= "SCORE#00000020")
     expected = [{"name": "P2"}, {"name": "P3"}, {"name": "P4"}]
     assert await best.project(Player.name).all() == expected
     assert (await best.project(Player.name).page()).items == expected
@@ -1059,7 +1089,7 @@ async def test_projections_read_what_checks_and_hydration_need(client: dynamoxy.
     users = client.model(User)
     for index in range(3):
         await users.create(make_user(f"u{index}"))
-    by_status = users.query(index=User.by_status, status=Status.ACTIVE)
+    by_status = users.query(User.status.eq(Status.ACTIVE), index=User.by_status)
     names = await by_status.project(User.name).hydrate().all()
     assert sorted(row["name"] for row in names) == ["U0", "U1", "U2"]
 
@@ -1069,7 +1099,7 @@ async def test_hydration_reads_as_consistently_as_the_query(
 ) -> None:
     await events.batch_put([Event(stream="h", seq=index, kind="k") for index in range(2)])
     sent = record_consistent_reads(client)
-    hydrated = events.query(index=Event.by_kind_local, stream="h").hydrate()
+    hydrated = events.query(Event.stream.eq("h"), index=Event.by_kind_local).hydrate()
     assert len(await hydrated.all()) == 2
     assert len(await hydrated.consistent().all()) == 2
     assert sent == [("Query", False), ("BatchGetItem", False), ("Query", True), ("BatchGetItem", True)]
@@ -1146,7 +1176,7 @@ async def test_contains_encodes_members_and_elements_as_stored(client: dynamoxy.
         found = await sightings.scan().filter(condition).all()
         assert [sighting.sighting_id for sighting in found] == ["s1"], condition
     assert await sightings.scan().filter(Sighting.seen.contains(at(4))).count() == 0
-    stored = await sightings.get_or_raise("s1")
+    stored = await sightings.get_or_raise(Sighting.sighting_id.eq("s1"))
     assert await sightings.update(stored, Sighting.note.set("seen"), condition=Sighting.seen.contains(at(1)))
     with pytest.raises(dynamoxy.ValidationError, match=r"^Sighting\.seen: expected datetime"):
         Sighting.seen.contains("yesterday")  # when the condition is built, before any request
@@ -1155,16 +1185,16 @@ async def test_contains_encodes_members_and_elements_as_stored(client: dynamoxy.
 async def test_consistent_queries_and_scans(client: dynamoxy.Client, events: dynamoxy.Repository[Event]) -> None:
     await events.batch_put([Event(stream="c", seq=index, kind="k") for index in range(3)])
     sent = record_consistent_reads(client)
-    eventual = await events.query(stream="c").page()
-    consistent = await events.query(stream="c", consistent=True).page()
+    eventual = await events.query(Event.stream.eq("c")).page()
+    consistent = await events.query(Event.stream.eq("c"), consistent=True).page()
     assert [event.seq for event in consistent] == [0, 1, 2]
     assert eventual.consumed_capacity is not None
     assert consistent.consumed_capacity is not None
     assert consistent.consumed_capacity.capacity_units == 2 * eventual.consumed_capacity.capacity_units
     assert len(await events.scan(consistent=True).all()) == 3
     assert await events.count(consistent=True) == 3
-    assert await events.count(stream="c", consistent=True) == 3
-    local = await events.query(index=Event.by_kind_local, stream="c", consistent=True).all()
+    assert await events.count(Event.stream.eq("c"), consistent=True) == 3
+    local = await events.query(Event.stream.eq("c"), index=Event.by_kind_local, consistent=True).all()
     assert sorted(event.seq for event in local) == [0, 1, 2]
     assert sent == [
         ("Query", False),
@@ -1181,21 +1211,21 @@ async def test_consistent_reads_of_global_indexes_fail_before_any_io(client: dyn
     refused = r"^Event index 'by_kind' is a global secondary index, which does not support consistent reads: remove"
     with dynamoxy.collect() as usage:
         with pytest.raises(dynamoxy.ValidationError, match=refused):
-            events.query(index=Event.by_kind, kind="k", consistent=True)
+            events.query(Event.kind.eq("k"), index=Event.by_kind, consistent=True)
         with pytest.raises(dynamoxy.ValidationError, match=refused):
-            events.query(index=Event.by_kind, kind="k").consistent()
+            events.query(Event.kind.eq("k"), index=Event.by_kind).consistent()
         with pytest.raises(dynamoxy.ValidationError, match=refused):
             events.scan(index="by_kind", consistent=True)
         with pytest.raises(dynamoxy.ValidationError, match=refused):
-            await events.count(index=Event.by_kind, kind="k", consistent=True)
-        events.query(index=Event.by_kind, kind="k").consistent(False)
+            await events.count(Event.kind.eq("k"), index=Event.by_kind, consistent=True)
+        events.query(Event.kind.eq("k"), index=Event.by_kind).consistent(False)
     assert usage.calls == 0
 
 
 async def test_ttl_attribute_is_epoch_seconds(client: dynamoxy.Client, events: dynamoxy.Repository[Event]) -> None:
     moment = datetime(2030, 1, 1, tzinfo=UTC)
     await events.put(Event(stream="t", seq=1, kind="k", expires_at=moment))
-    raw = await client.table("events").get(Event.key("t", 1))
+    raw = await client.table("events").get(Event.key(Event.stream.eq("t"), Event.seq.eq(1)))
     assert raw is not None
     assert raw["expires_at"] == int(moment.timestamp())
     ttl = await client.table("events").time_to_live()
@@ -1218,15 +1248,15 @@ async def test_timestamps_with_a_z_suffix(client: dynamoxy.Client) -> None:
     readings = client.model(Reading)
     for hour in range(4):
         await readings.create(Reading(sensor_id="s1", taken_at=at(1, hour), value=hour))
-    raw = await client.table("readings").get(Reading.key("s1", at(1, 2)))
+    raw = await client.table("readings").get(Reading.key(Reading.sensor_id.eq("s1"), Reading.taken_at.eq(at(1, 2))))
     assert raw is not None
     assert raw["taken_at"] == "2026-01-01T02:00:00.000000Z"
     assert raw["created_at"] == raw["updated_at"]
     assert raw["created_at"].endswith("Z")
-    window = await readings.query(sensor_id="s1").where(Reading.taken_at.between(at(1, 1), at(1, 2))).all()
+    window = await readings.query(Reading.sensor_id.eq("s1")).where(Reading.taken_at.between(at(1, 1), at(1, 2))).all()
     assert [reading.value for reading in window] == [1, 2]
     await readings.update(window[0], Reading.value.add(10))
-    raw = await client.table("readings").get(Reading.key("s1", at(1, 1)))
+    raw = await client.table("readings").get(Reading.key(Reading.sensor_id.eq("s1"), Reading.taken_at.eq(at(1, 1))))
     assert raw is not None
     assert raw["value"] == 11
     assert raw["updated_at"].endswith("Z")
@@ -1234,11 +1264,11 @@ async def test_timestamps_with_a_z_suffix(client: dynamoxy.Client) -> None:
     # Items written by other services or before a format change are read in either style...
     written_elsewhere = {"sensor_id": "s2", "taken_at": "2026-01-01T00:00:00+00:00", "value": 1}
     await client.table("readings").put({**written_elsewhere, "created_at": "2026-01-01T00:00:00.5Z"})
-    legacy = await readings.query(sensor_id="s2").one()
+    legacy = await readings.query(Reading.sensor_id.eq("s2")).one()
     assert legacy.taken_at == at(1)
     assert legacy.created_at == at(1) + timedelta(milliseconds=500)
     # ...but keys compare stored text: this key is "...00.000000Z", the stored one "...00+00:00".
-    assert await readings.get("s2", at(1)) is None
+    assert await readings.get(Reading.sensor_id.eq("s2"), Reading.taken_at.eq(at(1))) is None
 
 
 async def test_inherited_fields_use_the_datetime_format_of_the_subclass(client: dynamoxy.Client) -> None:
@@ -1246,20 +1276,26 @@ async def test_inherited_fields_use_the_datetime_format_of_the_subclass(client: 
     await client.create_tables(Article)
     articles = client.model(Article)
     await articles.create(Article(article_id="a1", published_at=at(1, 1), seen_at=at(1, 1)))
-    raw = await client.table("articles").get(Article.key("a1", at(1, 1)))
+    raw = await client.table("articles").get(
+        Article.key(Article.article_id.eq("a1"), Article.published_at.eq(at(1, 1)))
+    )
     assert raw is not None
     assert (raw["published_at"], raw["seen_at"]) == ("2026-01-01T01:00:00.000000Z", "2026-01-01T01:00:00.000000Z")
     # Key conditions, filters and write conditions on the inherited fields compare that text (an
     # upper bound in the base class's format, "...01:00:00.000000+00:00", sorts before the item)...
-    window = articles.query(article_id="a1").where(Article.published_at.between(at(1), at(1, 1)))
+    window = articles.query(Article.article_id.eq("a1")).where(Article.published_at.between(at(1), at(1, 1)))
     assert [article.published_at for article in await window.all()] == [at(1, 1)]
     assert await articles.scan().filter(Article.seen_at == at(1, 1)).count() == 1
     # ...and updates store it.
     updated = await articles.update(
-        Article.key("a1", at(1, 1)), Article.seen_at.set(at(1, 2)), condition=Article.seen_at == at(1, 1)
+        Article.key(Article.article_id.eq("a1"), Article.published_at.eq(at(1, 1))),
+        Article.seen_at.set(at(1, 2)),
+        condition=Article.seen_at == at(1, 1),
     )
     assert updated.seen_at == at(1, 2)
-    raw = await client.table("articles").get(Article.key("a1", at(1, 1)))
+    raw = await client.table("articles").get(
+        Article.key(Article.article_id.eq("a1"), Article.published_at.eq(at(1, 1)))
+    )
     assert raw is not None
     assert raw["seen_at"] == "2026-01-01T02:00:00.000000Z"
 
@@ -1302,7 +1338,7 @@ async def test_model_and_client_hooks(client: dynamoxy.Client) -> None:
     await client.create_tables(Hooked)
     repository = client.model(Hooked)
     await repository.create(Hooked(pk="h", email="ADA@EXAMPLE.COM"))
-    stored = await repository.get_or_raise("h")
+    stored = await repository.get_or_raise(Hooked.pk.eq("h"))
     assert stored.email == "ada@example.com"
     await repository.delete(stored)
     assert calls == [
@@ -1358,7 +1394,7 @@ async def test_hooks_can_abort_writes(client: dynamoxy.Client) -> None:
     repository = client.model(Guarded)
     with pytest.raises(PermissionError):
         await repository.put(Guarded(pk="x"))
-    assert await repository.get("x") is None
+    assert await repository.get(Guarded.pk.eq("x")) is None
 
 
 async def test_update_hooks_run_for_updates_of_instances(client: dynamoxy.Client) -> None:
@@ -1388,7 +1424,7 @@ async def test_update_hooks_run_for_updates_of_instances(client: dynamoxy.Client
     await counted.update(item, Counted.visits.add(1))
     async with client.transaction() as tx:
         tx.update(item, Counted.visits.add(2))
-    await counted.update(Counted.key("c"), Counted.visits.add(1))  # by key: no instance, so no hooks
+    await counted.update(Counted.key(Counted.pk.eq("c")), Counted.visits.add(1))  # by key: no instance, so no hooks
     assert calls == [
         "before_update 0",
         "after_update 1",
@@ -1401,13 +1437,13 @@ async def test_update_hooks_run_for_updates_of_instances(client: dynamoxy.Client
     with dynamoxy.collect() as usage, pytest.raises(PermissionError):
         await counted.update(frozen, Counted.visits.add(1))
     assert usage.calls == 0, "refused before any I/O"
-    assert (await counted.get_or_raise("frozen")).visits == 0
+    assert (await counted.get_or_raise(Counted.pk.eq("frozen"))).visits == 0
 
 
 async def test_repository_subclasses(client: dynamoxy.Client) -> None:
     class UserRepository(dynamoxy.Repository[User]):
         async def by_email(self, email: str) -> User | None:
-            return await self.query(index=User.by_email, email=email).first()
+            return await self.query(User.email.eq(email), index=User.by_email).first()
 
     await client.create_tables(User)
     repository = UserRepository(client)
@@ -1447,7 +1483,7 @@ async def test_set_none_removes_attributes(users: dynamoxy.Repository[User]) -> 
     assert [found.user_id for found in await users.scan().filter(User.age == None).all()] == ["u1"]  # noqa: E711
     # A NULL that another writer stored reads as None, and compares as None.
     await users.table.put({**stored, "user_id": "u2", "email": "u2@example.com", "age": None})
-    assert (await users.get_or_raise("u2")).age is None
+    assert (await users.get_or_raise(User.user_id.eq("u2"))).age is None
     missing = await users.scan(consistent=True).filter(User.age == None).all()  # noqa: E711
     assert sorted(found.user_id for found in missing) == ["u1", "u2"]
     assert await users.scan(consistent=True).filter(User.age != None).count() == 0  # noqa: E711
@@ -1480,24 +1516,24 @@ async def test_defaults_computed_from_other_fields(client: dynamoxy.Client) -> N
     # An item written before the field existed computes it from its stored values, also when an
     # update refreshes an instance from the item it returns.
     await passes.table.put({"pass_id": "p2", "starts_at": "2026-01-01T00:00:00.000000+00:00", "holder": "ada"})
-    old = await passes.get_or_raise("p2")
+    old = await passes.get_or_raise(Pass.pass_id.eq("p2"))
     assert (old.label, old.expires_at) == ("pass p2", None), "a missing TTL attribute is no expiry"
     renamed = await passes.update(old, Pass.holder.set("bob"))
     assert (renamed.holder, renamed.label) == ("bob", "pass p2")
     # An upsert that creates the item computes them from the key and the values it sets; it adds
     # no TTL, which would also give an existing item without one (no expiry) an expiry.
-    made = await passes.update(Pass.key("p3"), Pass.starts_at.set(start), upsert=True)
+    made = await passes.update(Pass.key(Pass.pass_id.eq("p3")), Pass.starts_at.set(start), upsert=True)
     assert (made.label, made.expires_at) == ("pass p3", None)
     # A factory that reads a value the upsert does not know leaves the attribute to the reads.
-    late = await passes.update(Pass.key("p4"), Pass.starts_at.set_if_not_exists(start), upsert=True)
+    late = await passes.update(Pass.key(Pass.pass_id.eq("p4")), Pass.starts_at.set_if_not_exists(start), upsert=True)
     assert (late.starts_at, late.year, late.label) == (start, "2026", "pass p4"), "read from the stored starts_at"
     late_item = await passes.table.get({"pass_id": "p4"})
     assert late_item is not None
     assert "year" not in late_item, "the upsert did not know starts_at"
     assert late_item["label"] == "pass p4", "label knew its values"
-    assert (await passes.get_or_raise("p4")).year == "2026"
+    assert (await passes.get_or_raise(Pass.pass_id.eq("p4"))).year == "2026"
     with pytest.raises(ValueError, match="nothing sets the required field"):
-        await passes.update(Pass.key("p5"), Pass.holder.set("cy"), upsert=True)
+        await passes.update(Pass.key(Pass.pass_id.eq("p5")), Pass.holder.set("cy"), upsert=True)
 
 
 class Stay(Model, table="stays"):
@@ -1527,7 +1563,7 @@ async def test_a_ttl_field_declared_without_none_keeps_items_expiring(client: dy
     # An item without the attribute (written by an older version, or by another writer) reads the
     # default from its stored values, and the next write stores it: the item expires.
     await stays.table.put({"stay_id": "s1", "starts_at": "2026-11-01T00:00:00.000000+00:00"})
-    old = await stays.get_or_raise("s1")
+    old = await stays.get_or_raise(Stay.stay_id.eq("s1"))
     assert old.expires_at == start + timedelta(days=60)
     await old.save()
     assert (await stays.table.get({"stay_id": "s1"}) or {}).get("expires_at") == expiry
@@ -1542,11 +1578,11 @@ async def test_a_ttl_field_declared_without_none_keeps_items_expiring(client: dy
     assert (await stays.table.get({"stay_id": "s1"}) or {}).get("expires_at") == expiry, "nothing was written"
     # An upsert by key computes it from the values it knows an item holds, as for other fields, and
     # one that cannot is refused before it creates an item that never expires.
-    made = await stays.update(Stay.key("s2"), Stay.starts_at.set(start), upsert=True)
+    made = await stays.update(Stay.key(Stay.stay_id.eq("s2")), Stay.starts_at.set(start), upsert=True)
     assert made.expires_at == start + timedelta(days=60)
     assert (await stays.table.get({"stay_id": "s2"}) or {}).get("expires_at") == expiry
     with pytest.raises(ValueError, match=r"nothing sets the required field\(s\) expires_at"):
-        await leases.update(Lease.key("l2"), Lease.holder.set("ada"), upsert=True)
+        await leases.update(Lease.key(Lease.lease_id.eq("l2")), Lease.holder.set("ada"), upsert=True)
 
 
 class Item(Model, table="items-defaults"):
@@ -1573,8 +1609,8 @@ async def test_upserts_compute_defaults_from_values_they_know(client: dynamoxy.C
     items = client.model(Item)
     # An item stored without label and tag: its reads compute them from what it stores.
     await items.table.put({"item_id": "a", "kind": "premium"})
-    assert (await items.get_or_raise("a")).label == "premium-a"
-    updated = await items.update(Item.key("a"), Item.count.add(1), upsert=True)
+    assert (await items.get_or_raise(Item.item_id.eq("a"))).label == "premium-a"
+    updated = await items.update(Item.key(Item.item_id.eq("a")), Item.count.add(1), upsert=True)
     assert updated.label == "premium-a", "not 'basic-a' from the default of kind, kept for good by if_not_exists"
     assert updated.shade == "premium shade", "a factory that reads with get() is left to the reads too"
     stored = await items.table.get({"item_id": "a"})
@@ -1583,20 +1619,26 @@ async def test_upserts_compute_defaults_from_values_they_know(client: dynamoxy.C
     assert "gsi1pk" not in stored, "no index key rendered from a made-up label"
     # A created item reads the factory's value; the derived attributes built from it wait for a
     # write that knows the values the factory reads.
-    created = await items.update(Item.key("c"), Item.count.add(1), upsert=True)
+    created = await items.update(Item.key(Item.item_id.eq("c")), Item.count.add(1), upsert=True)
     assert (created.label, created.gsi1pk) == ("basic-c", None)
     await created.save()
-    assert [item.item_id for item in await items.query(index=Item.by_label, gsi1pk="LABEL#basic-c").all()] == ["c"]
+    assert [item.item_id for item in await items.query(Item.gsi1pk.eq("LABEL#basic-c"), index=Item.by_label).all()] == [
+        "c"
+    ]
     # A factory that fails on made-up values (the default n=0) is not called with them.
     await client.create_tables(Fraction)
     await client.table("fractions").put({"fraction_id": "f", "n": 2})
-    bumped = await client.model(Fraction).update(Fraction.key("f"), Fraction.count.add(1), upsert=True)
+    bumped = await client.model(Fraction).update(
+        Fraction.key(Fraction.fraction_id.eq("f")), Fraction.count.add(1), upsert=True
+    )
     assert (bumped.inverse, bumped.count) == (0.5, 1)
 
-    made = await items.update(Item.key("b"), Item.kind.set("gold"), upsert=True)
+    made = await items.update(Item.key(Item.item_id.eq("b")), Item.kind.set("gold"), upsert=True)
     assert (made.label, made.tag) == ("gold-b", "tag b"), "from the values the upsert sets"
     with pytest.raises(dynamoxy.ValidationError, match=r"tag: must have at most 8"):
-        await items.update(Item.key("long-id"), Item.kind.set("gold"), upsert=True)  # validated like given values
+        await items.update(
+            Item.key(Item.item_id.eq("long-id")), Item.kind.set("gold"), upsert=True
+        )  # validated like given values
 
 
 class Inverse(Model, table="inverses"):
@@ -1609,7 +1651,7 @@ async def test_errors_of_default_factories_say_the_write_was_applied(client: dyn
     await client.create_tables(Inverse)
     inverses = client.model(Inverse)
     await inverses.table.put({"inverse_id": "i1", "n": 2})
-    loaded = await inverses.get_or_raise("i1")
+    loaded = await inverses.get_or_raise(Inverse.inverse_id.eq("i1"))
     assert loaded.inverse == 0.5
     with pytest.raises(dynamoxy.ItemDecodeError, match="the update was applied, but the item it returned does not"):
         await inverses.update(loaded, Inverse.n.set(0))
@@ -1674,10 +1716,10 @@ async def test_updates_remove_fields_that_have_a_default(client: dynamoxy.Client
     assert (await memos.verify_unique()).ok, "the guard of h1 went with the value"
     assert await memos.create(Memo(memo_id="m2", title="U", handle="h1")) is not None, "h1 is free again"
     # By key, and to a value that its codec stores as no attribute, also once a validator made it one.
-    await memos.update(Memo.key("m2"), Memo.owner.set("bob"), Memo.labels.set(["a"]))
-    cleared = await memos.update(Memo.key("m1"), Memo.owner.set(""))
+    await memos.update(Memo.key(Memo.memo_id.eq("m2")), Memo.owner.set("bob"), Memo.labels.set(["a"]))
+    cleared = await memos.update(Memo.key(Memo.memo_id.eq("m1")), Memo.owner.set(""))
     assert (cleared.owner, cleared.owner_text) == ("", None)
-    stripped = await memos.update(Memo.key("m2"), Memo.owner.set("   "), Memo.labels.remove())
+    stripped = await memos.update(Memo.key(Memo.memo_id.eq("m2")), Memo.owner.set("   "), Memo.labels.remove())
     assert (stripped.owner, stripped.owner_text, stripped.labels) == ("", None, [])
     stored = await memos.table.get({"memo_id": "m2"})
     assert stored is not None
@@ -1688,8 +1730,8 @@ async def test_updates_remove_fields_that_have_a_default(client: dynamoxy.Client
             await memos.update(cleared, path.remove())  # every read of the item could make up another value
     # In a transaction.
     async with client.transaction() as transaction:
-        transaction.update(Memo.key("m2"), Memo.text.remove())
-    assert (await memos.get_or_raise("m2")).text == ""
+        transaction.update(Memo.key(Memo.memo_id.eq("m2")), Memo.text.remove())
+    assert (await memos.get_or_raise(Memo.memo_id.eq("m2"))).text == ""
     with pytest.raises(dynamoxy.ValidationError, match=r"Memo\.title: is required and cannot be removed: give the"):
         await memos.update(cleared, Memo.title.remove())
 
@@ -1729,7 +1771,9 @@ async def test_templates_follow_automatic_fields(client: dynamoxy.Client) -> Non
     await check()
     await ticket.update(Ticket.state.set("closed"))
     await check()
-    await tickets.update(Ticket.key("t1"), Ticket.title.set("by key"))  # renders the new version token
+    await tickets.update(
+        Ticket.key(Ticket.ticket_id.eq("t1")), Ticket.title.set("by key")
+    )  # renders the new version token
     await check()
 
 
@@ -1742,7 +1786,7 @@ async def test_loaded_instances_keep_immutable_values(client: dynamoxy.Client) -
         await ticket.save()
     with pytest.raises(ValueError, match=r"Ticket\.country is immutable"):
         await tickets.put(ticket)
-    assert (await tickets.get_or_raise("t1")).country == "SE"
+    assert (await tickets.get_or_raise(Ticket.ticket_id.eq("t1"))).country == "SE"
     ticket.country = "SE"
     ticket.title = "fine"
     created_version = ticket.version
@@ -1750,7 +1794,7 @@ async def test_loaded_instances_keep_immutable_values(client: dynamoxy.Client) -
     assert ticket.version not in (None, created_version)
     # An instance that was not loaded replaces the item, as put() does.
     await tickets.put(Ticket(ticket_id="t1", country="DK"))
-    assert (await tickets.get_or_raise("t1")).country == "DK"
+    assert (await tickets.get_or_raise(Ticket.ticket_id.eq("t1"))).country == "DK"
 
 
 async def test_numbers_of_other_types(client: dynamoxy.Client) -> None:
@@ -1772,7 +1816,7 @@ async def test_keys_given_as_field_values(client: dynamoxy.Client) -> None:
     await devices.create(Device(device_id=device_id))
     updated = await devices.update({"device_id": device_id}, Device.label.set("x"))
     assert updated.label == "x"
-    assert (await devices.get_or_raise(device_id)).label == "x"
+    assert (await devices.get_or_raise(Device.device_id.eq(device_id))).label == "x"
     assert await devices.update({"device_id": str(device_id)}, Device.label.set("y")) is not None, "or stored"
     deleted = await devices.delete({"device_id": device_id})
     assert deleted is not None
@@ -1784,25 +1828,27 @@ async def test_reads_validate_key_values_like_writes(client: dynamoxy.Client) ->
     members, posts = client.model(Member), client.model(Post)
     ada = await members.create(Member(handle="Ada", email="Ada@Example.com", team=" Core "))
     assert (ada.handle, ada.email, ada.team) == ("ada", "ada@example.com", "core"), "the validators normalized"
-    assert await members.get("ADA") == ada
-    assert await Member.get(client, handle="Ada") == ada
-    assert await members.get_or_raise("aDa") == ada
-    assert await members.exists("Ada")
-    assert await members.batch_get(["Ada", Member.key("ADA")]) == [ada, ada]
-    assert await members.query(handle="Ada").all() == [ada]
-    assert await members.query(index=Member.by_email, email="ADA@example.COM").all() == [ada]
-    assert await members.query(index=Member.by_team, team="CORE ", handle="Ada").all() == [ada], "index sort key"
-    assert await client.transact_get(dynamoxy.Get(Member, "ADA")) == (ada,)
+    assert await members.get(Member.handle.eq("ADA")) == ada
+    assert await Member.get(client, Member.handle.eq("Ada")) == ada
+    assert await members.get_or_raise(Member.handle.eq("aDa")) == ada
+    assert await members.exists(Member.handle.eq("Ada"))
+    assert await members.batch_get([Member.handle.eq("Ada"), Member.key(Member.handle.eq("ADA"))]) == [ada, ada]
+    assert await members.query(Member.handle.eq("Ada")).all() == [ada]
+    assert await members.query(Member.email.eq("ADA@example.COM"), index=Member.by_email).all() == [ada]
+    assert await members.query(Member.team.eq("CORE "), Member.handle.eq("Ada"), index=Member.by_team).all() == [ada], (
+        "index sort key"
+    )
+    assert await client.transact_get(dynamoxy.Get(Member, Member.handle.eq("ADA"))) == (ada,)
     intro = await posts.create(Post(author="Ada", slug=" Intro "))
-    assert await posts.get("ADA", "INTRO") == intro
-    assert await posts.query(author="ada", slug="intro ").all() == [intro], "table sort key"
+    assert await posts.get(Post.author.eq("ADA"), Post.slug.eq("INTRO")) == intro
+    assert await posts.query(Post.author.eq("ada"), Post.slug.eq("intro ")).all() == [intro], "table sort key"
     with dynamoxy.collect() as collected:
         with pytest.raises(dynamoxy.ValidationError, match=r"Member\.handle: must have at least 2"):
-            await members.get("A")
+            await members.get(Member.handle.eq("A"))
         with pytest.raises(dynamoxy.ValidationError, match=r"Member\.team: must be one word"):
-            members.query(index=Member.by_team, team="two words")
+            members.query(Member.team.eq("two words"), index=Member.by_team)
         with pytest.raises(dynamoxy.ValidationError, match=r"Post\.slug: must be one word"):
-            await posts.get("ada", "two words")
+            await posts.get(Post.author.eq("ada"), Post.slug.eq("two words"))
     assert collected.calls == 0, "refused before any request"
 
 
@@ -1811,7 +1857,7 @@ async def test_stored_keys_reach_items_stored_before_a_validator(client: dynamox
     members = client.model(Member)
     legacy = {"handle": "Bob", "email": "bob@example.com", "team": "core"}  # before `handle` had validators
     await client.table("members").put(legacy)
-    assert await members.get("Bob") is None, "get() looks up 'bob'"
+    assert await members.get(Member.handle.eq("Bob")) is None, "get() looks up 'bob'"
     assert [member.handle for member in await members.batch_get([{"handle": "Bob"}])] == ["Bob"]
     assert await client.table("members").get({"handle": "Bob"}) == legacy
 
@@ -1822,7 +1868,7 @@ async def test_typed_reads_take_keys_as_stored(client: dynamoxy.Client) -> None:
     legacy = {"handle": "Bob", "email": "Bob@Example.com", "team": "core"}  # before the validators lower-cased
     await client.table("members").put(legacy)
     await members.create(Member(handle="ada", email="ada@example.com"))
-    assert await members.get("Bob") is None, "values are normalized: get() looks up 'bob'"
+    assert await members.get(Member.handle.eq("Bob")) is None, "values are normalized: get() looks up 'bob'"
     found = await members.get({"handle": "Bob"})
     assert found is not None
     assert (found.handle, found.email) == ("Bob", "Bob@Example.com"), "a stored key is used as it is"
@@ -1831,7 +1877,7 @@ async def test_typed_reads_take_keys_as_stored(client: dynamoxy.Client) -> None:
     assert await members.get({"handle": "ADA"}) is None, "a stored key, as update() and delete() take it: not 'ada'"
     by_email = await members.query(index=Member.by_email, key={"email": "Bob@Example.com"}).all()
     assert [member.handle for member in by_email] == ["Bob"]
-    assert await members.query(index=Member.by_email, email="Bob@Example.com").all() == [], "normalized"
+    assert await members.query(Member.email.eq("Bob@Example.com"), index=Member.by_email).all() == [], "normalized"
     assert [member.handle for member in await members.query(key={"handle": "Bob"}).all()] == ["Bob"]
     with_sort = await Member.query(client, index=Member.by_team, key={"team": "core", "handle": "Bob"}).all()
     assert [member.handle for member in with_sort] == ["Bob"]
@@ -1843,11 +1889,11 @@ async def test_typed_reads_take_keys_as_stored(client: dynamoxy.Client) -> None:
     with pytest.raises(ValueError, match=r"'email' must hold its stored value \(S\), not int"):
         members.query(index=Member.by_email, key={"email": 5})
     with pytest.raises(ValueError, match="as field values or as stored"):
-        members.query(index=Member.by_email, key={"email": "x"}, email="x")
+        members.query(Member.email.eq("x"), index=Member.by_email, key={"email": "x"})
 
 
 class Keyed(Model, table="keyed"):
-    """A key attribute stored as ``key``, which reads may name as a keyword."""
+    """A key attribute stored as ``key``, the name of a parameter of ``query()``."""
 
     keyed_id: Attr[str] = partition_key(attribute_name="key")
     note: Attr[str] = field(default="")
@@ -1857,9 +1903,9 @@ async def test_queries_take_a_key_attribute_stored_as_key(client: dynamoxy.Clien
     await client.create_tables(Keyed)
     keyed = client.model(Keyed)
     await keyed.create(Keyed(keyed_id="k1"))
-    assert [item.keyed_id for item in await keyed.query(key="k1").all()] == ["k1"], "the attribute name"
+    assert [item.keyed_id for item in await keyed.query(F("key").eq("k1")).all()] == ["k1"], "the attribute"
     assert [item.keyed_id for item in await keyed.query(key={"key": "k1"}).all()] == ["k1"], "a stored key"
-    assert [item.keyed_id for item in await keyed.query(keyed_id="k1").all()] == ["k1"]
+    assert [item.keyed_id for item in await keyed.query(Keyed.keyed_id.eq("k1")).all()] == ["k1"]
 
 
 async def test_writes_by_key_validate_key_values(client: dynamoxy.Client) -> None:
@@ -1867,11 +1913,11 @@ async def test_writes_by_key_validate_key_values(client: dynamoxy.Client) -> Non
     members = client.model(Member)
     await members.create(Member(handle="ada", email="ada@example.com"))
     await members.create(Member(handle="bob", email="bob@example.com"))
-    updated = await members.update(Member.key("Ada"), Member.team.set("Lab"))
+    updated = await members.update(Member.key(Member.handle.eq("Ada")), Member.team.set("Lab"))
     assert updated.team == "lab"
     async with client.transaction() as tx:
         tx.check(Member, "ADA", Member.team == "lab")
-        tx.update(Member.key("Bob"), Member.team.set("lab"))
+        tx.update(Member.key(Member.handle.eq("Bob")), Member.team.set("lab"))
     deleted = await members.delete("BOB")
     assert deleted is not None
     assert deleted.team == "lab"
@@ -1883,18 +1929,20 @@ async def test_float_keys_in_batch_reads(client: dynamoxy.Client) -> None:
     measurements = client.model(Measurement)
     values = [0.1, 0.3, 2.5, 1e16]
     await measurements.batch_put([Measurement(sensor="s", value=value) for value in values])
-    found = await measurements.batch_get([("s", value) for value in values])
+    found = await measurements.batch_get(
+        [(Measurement.sensor.eq("s"), Measurement.value.eq(value)) for value in values]
+    )
     assert [measurement.value for measurement in found] == values, "0.1 is read back as Decimal('0.1')"
 
 
 async def test_batches_write_repeated_keys_once(events: dynamoxy.Repository[Event]) -> None:
     first, last = Event(stream="d", seq=1, kind="first"), Event(stream="d", seq=1, kind="last")
     await events.batch_put([first, last])
-    assert [event.kind for event in await events.query(stream="d").all()] == ["last"], "the last one wins"
+    assert [event.kind for event in await events.query(Event.stream.eq("d")).all()] == ["last"], "the last one wins"
     assert last.is_loaded
     assert not first.is_loaded, "it was not written"
-    await events.batch_delete([("d", 1), Event.key("d", 1), last])
-    assert await events.query(stream="d").all() == []
+    await events.batch_delete([("d", 1), Event.key(Event.stream.eq("d"), Event.seq.eq(1)), last])
+    assert await events.query(Event.stream.eq("d")).all() == []
     assert not last.is_loaded
 
 
@@ -1902,7 +1950,7 @@ async def test_index_reads_never_make_up_values(client: dynamoxy.Client, backend
     await client.create_tables(Counter, Event)
     counters = client.model(Counter)
     await counters.create(Counter(counter_id="c1", count=42, note="important"))
-    by_group = counters.query(index=Counter.by_group, group="a")
+    by_group = counters.query(Counter.group.eq("a"), index=Counter.by_group)
     with pytest.raises(ValueError, match="does not hold every attribute of Counter"):
         await by_group.first()  # it would be Counter(count=0, note=None), and save() would store that
     assert await by_group.exists()
@@ -1911,14 +1959,14 @@ async def test_index_reads_never_make_up_values(client: dynamoxy.Client, backend
     events = client.model(Event)
     expires = datetime(2030, 1, 1, tzinfo=UTC)
     await events.put(Event(stream="x", seq=1, kind="k", payload={"a": 1}, expires_at=expires))
-    local = await events.query(index="by_kind_local", stream="x").all()
-    projected = await events.query(index="by_kind_local", stream="x").project("kind", "expires_at").all()
+    local = await events.query(Event.stream.eq("x"), index="by_kind_local").all()
+    projected = await events.query(Event.stream.eq("x"), index="by_kind_local").project("kind", "expires_at").all()
     if backend == "memory":  # MiniStack never reads the table for local indexes; DynamoDB does
         assert [event.expires_at for event in local] == [expires], "a local index reads the other attributes"
         assert projected == [{"kind": "k", "expires_at": expires}], "also for a projection"
     # DynamoDB refuses a query filter on what a local index does not hold too, although it reads
     # the items from the table; a filter on what it holds goes through.
-    by_kind = events.query(index="by_kind_local", stream="x")
+    by_kind = events.query(Event.stream.eq("x"), index="by_kind_local")
     with pytest.raises(dynamoxy.ValidationError, match="'by_kind_local' does not hold 'expires_at'"):
         by_kind.filter(Event.expires_at.exists())
     assert len(await by_kind.filter(Event.payload["a"] == 1).all()) == 1
@@ -1953,10 +2001,10 @@ async def test_upserts_render_derived_keys_from_an_item_created_meanwhile(client
     # The rank is rendered from the item as read: none, so a score of 1. The upsert requires
     # that the item is still missing, and is planned again from the item created meanwhile.
     updated = await players.update(
-        Player.key("p1"), Player.score.add(1), Player.name.set_if_not_exists("Bo"), upsert=True
+        Player.key(Player.player_id.eq("p1")), Player.score.add(1), Player.name.set_if_not_exists("Bo"), upsert=True
     )
     assert (updated.name, updated.score, updated.rank) == ("Ada", 6, "SCORE#00000006")
-    stored = await players.get_or_raise("p1")
+    stored = await players.get_or_raise(Player.player_id.eq("p1"))
     assert (stored.score, stored.rank) == (6, "SCORE#00000006")
 
 
@@ -1991,7 +2039,7 @@ async def test_upserts_render_derived_keys_again_when_the_item_is_deleted_meanwh
     # again, creating the item from nothing.
     await client.create_tables(model)
     repository: dynamoxy.Repository[Any] = client.model(model)
-    key = model.key("p1")
+    key = {next(iter(schema_of(model).fields)): "p1"}
     created = (
         Player(player_id="p1", name="Ada", score=5)
         if model is Player
@@ -2022,7 +2070,7 @@ async def test_updates_render_derived_keys_from_an_item_changed_meanwhile(
     # rank was rendered from the score as read (25 instead of 26), also for versioned models.
     await client.create_tables(model)
     repository: dynamoxy.Repository[Any] = client.model(model)
-    key = model.key("p1")
+    key = {next(iter(schema_of(model).fields)): "p1"}
     created = (
         Player(player_id="p1", name="Ada", score=5)
         if model is Player
@@ -2057,18 +2105,18 @@ async def test_updates_of_loaded_instances_render_derived_keys_from_an_item_chan
     await client.create_tables(Climber)
     climbers = client.model(Climber)
     climber = await climbers.create(Climber(climber_id="c1", score=5))
-    await climbers.update(Climber.key("c1"), Climber.score.increment(1))  # another writer
+    await climbers.update(Climber.key(Climber.climber_id.eq("c1")), Climber.score.increment(1))  # another writer
     updated = await climbers.update(climber, Climber.score.increment(10))
     assert (updated.score, updated.rank) == (16, "SCORE#00000016")
-    stale = await climbers.get_or_raise("c1")
-    await climbers.update(Climber.key("c1"), Climber.score.increment(1))
+    stale = await climbers.get_or_raise(Climber.climber_id.eq("c1"))
+    await climbers.update(Climber.key(Climber.climber_id.eq("c1")), Climber.score.increment(1))
     with pytest.raises(dynamoxy.TransactionCanceledError) as caught:
         async with client.transaction() as tx:  # transactions are not planned again
             tx.update(stale, Climber.score.increment(1))
     [error] = caught.value.errors
     assert isinstance(error, dynamoxy.ConditionalCheckFailedError)
     assert "another writer changed the fields derived attributes are rendered from" in str(error)
-    assert (await climbers.get_or_raise("c1")).score == 17
+    assert (await climbers.get_or_raise(Climber.climber_id.eq("c1"))).score == 17
 
 
 class Badge(Model, table="badges"):
@@ -2095,7 +2143,7 @@ async def test_derived_keys_read_a_null_and_a_missing_attribute_alike(client: dy
         return response
 
     client.use(remove_after_the_read)
-    updated = await badges.update(Badge.key("b"), Badge.count.increment(1))
+    updated = await badges.update(Badge.key(Badge.badge_id.eq("b")), Badge.count.increment(1))
     assert (updated.group, updated.count, updated.slot) == (None, 2, None)
     assert removed
 
@@ -2162,7 +2210,7 @@ async def test_the_batch_writer_checks_sizes_after_before_save_hooks(client: dyn
     await client.create_tables(OffloadedBlob)
     async with client.batch_writer() as batch:
         await batch.put(OffloadedBlob(blob_id="b1", data="x" * 500_000))
-    stored = await client.model(OffloadedBlob).get("b1")
+    stored = await client.model(OffloadedBlob).get(OffloadedBlob.blob_id.eq("b1"))
     assert stored is not None
     assert stored.data == "s3://blobs/b1"
 
@@ -2191,8 +2239,8 @@ async def test_the_batch_writer_refuses_a_hooked_item_over_the_limit_at_the_flus
     assert collected.calls == 0, "nothing was sent"
     assert len(batch) == 1, "the other write stays queued, the oversized one is dropped"
     await batch.flush()
-    assert await client.model(HookedBlob).get("small") is not None
-    assert await client.model(HookedBlob).get("large") is None
+    assert await client.model(HookedBlob).get(HookedBlob.blob_id.eq("small")) is not None
+    assert await client.model(HookedBlob).get(HookedBlob.blob_id.eq("large")) is None
 
 
 class Expiring(Model, table="expiring-357"):
@@ -2216,11 +2264,11 @@ async def test_epoch_datetimes_hold_what_a_read_returns(client: dynamoxy.Client)
     assert item.expires_at == when.replace(microsecond=0), "rounded down when validated"
     assert item.seen_ms == when.replace(microsecond=987000)
     await client.model(Expiring).create(item)
-    assert await client.model(Expiring).get("e1") == item
+    assert await client.model(Expiring).get(Expiring.item_id.eq("e1")) == item
     pydantic_item = PydanticExpiring(item_id="p1", expires_at=when)
     await client.model(PydanticExpiring).create(pydantic_item)
     assert pydantic_item.expires_at == when.replace(microsecond=0), "rounded down by the write"
-    assert await client.model(PydanticExpiring).get("p1") == pydantic_item
+    assert await client.model(PydanticExpiring).get(dynamoxy.attr(PydanticExpiring.item_id).eq("p1")) == pydantic_item
     assert pydantic_item.created is not None
     assert pydantic_item.created.microsecond == 0, "an epoch created_at() holds whole seconds too"
     # Every write path sets the stored value on the instance.
@@ -2240,4 +2288,4 @@ async def test_epoch_datetimes_hold_what_a_read_returns(client: dynamoxy.Client)
         tx.create(in_transaction)
     assert in_transaction.expires_at == when.replace(microsecond=0)
     for instance in (batched[0], written, in_transaction):
-        assert await repository.get(instance.item_id) == instance
+        assert await repository.get(dynamoxy.attr(PydanticExpiring.item_id).eq(instance.item_id)) == instance

@@ -42,7 +42,7 @@ async def main() -> None:
         except dynamoxy.UniqueConstraintError as error:
             print(f"{error.field} is taken")
 
-        found = await User.query(client, index=User.by_email, email="ada@example.com").first()
+        found = await User.query(client, User.email.eq("ada@example.com"), index=User.by_email).first()
         print(found)
 
 
@@ -76,7 +76,7 @@ asyncio.run(main())
   ```python
   dynamoxy.testing.inject_fault(client, operation="GetItem", error="throttling", times=2)
   with dynamoxy.collect() as usage:
-      user = await User.get(client, "u1")  # throttled twice, retried
+      user = await User.get(client, User.user_id.eq("u1"))  # throttled twice, retried
   assert usage.retries == 2
   ```
 
@@ -118,7 +118,7 @@ class Customer(dynamoxy.PydanticModel, table="customers"):  # instead of BaseMod
 await client.ensure_tables(Customer)
 customers = client.model(Customer)
 await customers.create(Customer(customer_id="c1", email="ada@example.com", name="Ada"))
-customer = await customers.get("c1")  # a validated Customer
+customer = await customers.get(dynamoxy.attr(Customer.customer_id).eq("c1"))  # a validated Customer
 ```
 
 A model you would rather not touch can stay as it is: subclass it together with

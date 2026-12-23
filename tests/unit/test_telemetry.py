@@ -61,7 +61,7 @@ async def otel() -> AsyncIterator[Telemetry]:
 async def test_spans_follow_the_semantic_conventions(otel: Telemetry) -> None:
     events = otel.client.model(Event)
     await events.put(Event(stream="s", seq=1, kind="k"))
-    await events.query(stream="s").consistent().limit(5).all()
+    await events.query(Event.stream.eq("s")).consistent().limit(5).all()
     put, query = otel.finished()
     assert put.name == "PutItem events"
     assert put.kind is SpanKind.CLIENT
@@ -99,7 +99,7 @@ async def test_failures_mark_spans_as_errors(otel: Telemetry) -> None:
 async def test_spans_nest_under_the_application_span(otel: Telemetry) -> None:
     tracer = otel.client._recorder._tracer  # the client's tracer, from the test's provider
     with tracer.start_as_current_span("handler") as parent:
-        await otel.client.model(Event).get("s", 1)
+        await otel.client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     get, handler = otel.finished()
     assert handler.name == "handler"
     assert get.parent is not None
@@ -109,9 +109,9 @@ async def test_spans_nest_under_the_application_span(otel: Telemetry) -> None:
 async def test_metrics(otel: Telemetry) -> None:
     events = otel.client.model(Event)
     await events.put(Event(stream="s", seq=1, kind="k"))
-    await events.get("s", 1)
+    await events.get(Event.stream.eq("s"), Event.seq.eq(1))
     testing.inject_fault(otel.client, operation="GetItem", error="throttling")
-    await events.get("s", 1)
+    await events.get(Event.stream.eq("s"), Event.seq.eq(1))
     durations = {point.attributes["db.operation.name"]: point for point in otel.points("db.client.operation.duration")}
     assert durations["GetItem"].count == 2
     assert durations["PutItem"].count == 1
@@ -152,7 +152,7 @@ async def test_metrics_without_traces_record_the_same_rows() -> None:
         await client.create_tables(Event)
         assert client._recorder.recording_tracer() is None, "the untraced path"
         await client.model(Event).put(Event(stream="s", seq=1, kind="k"))
-        await client.model(Event).get("s", 1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
         await client.execute("UPDATE events SET kind = 'x' WHERE stream = 's' AND seq = 1 RETURNING ALL NEW *")
         await client.execute("SELECT * FROM events WHERE stream = 's'")
     rows = Telemetry(client, InMemorySpanExporter(), reader).points("db.client.response.returned_rows")
@@ -166,7 +166,7 @@ async def test_metrics_without_traces_record_the_same_rows() -> None:
 async def test_failed_calls_record_their_throttles(otel: Telemetry) -> None:
     testing.inject_fault(otel.client, operation="GetItem", error="throttling", times=10)
     with pytest.raises(dynamoxy.ThrottlingError):
-        await otel.client.model(Event).get("s", 1)
+        await otel.client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     (span,) = otel.finished()
     attributes = dict(span.attributes or {})
     attempts = otel.client.retry.max_attempts
@@ -183,7 +183,7 @@ async def test_failed_calls_record_their_throttling_reasons(otel: Telemetry) -> 
         times=10,
     )
     with pytest.raises(dynamoxy.ThrottlingError):
-        await otel.client.model(Event).get("s", 1)
+        await otel.client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
     (span,) = otel.finished()
     assert dict(span.attributes or {})["dynamoxy.throttling_reasons"] == (
         "IndexReadKeyRangeThroughputExceeded",
@@ -213,7 +213,7 @@ async def test_expressions_are_recorded_without_values() -> None:
     settings = dynamoxy.Telemetry(tracer_provider=provider, metrics=False, record_expressions=True)
     async with testing.memory_client(telemetry=settings, endpoint_url=None) as client:
         await client.create_tables(Event)
-        await client.model(Event).query(stream="secret-stream").filter(Event.kind == "secret-kind").all()
+        await client.model(Event).query(Event.stream.eq("secret-stream")).filter(Event.kind == "secret-kind").all()
     (query,) = [span for span in exporter.get_finished_spans() if span.name.startswith("Query")]
     text = str(dict(query.attributes or {})["db.query.text"])
     assert "key_condition_expression: " in text

@@ -45,17 +45,17 @@ fields, defaults, automatic fields). On the class, attributes are typed expressi
 dynamoxy supports and is tested with four type checkers: pyright (and VS Code's Pylance, which is
 pyright), mypy, pyrefly and ty (from 1.4). Each of them infers the same types for the public API and
 refuses the same mistakes: wrong or missing constructor arguments, `User.visits > "3"`,
-`filter(User.visits == "3")`, `field(default="0")` for an `Attr[int]`, `increment(User.name)`, a
-`Wallet` given to a `Repository[User]`. The public API is type-complete (`pyright --verifytypes`
-scores 100%), so applications can check in strict mode (pyright's `strict`, `mypy --strict`)
-without an `Any` of dynamoxy's reaching their code. CI checks all of this on every change with a
-typing suite (`tests/typecheck` in the repository), the examples and these guides' examples, in
-strict mode. Compare enum fields with members (`Order.status == OrderStatus.PAID`): a plain string
-works at runtime, but checkers refuse it. One
-difference to know when you suppress an error: ty ignores
-`# type: ignore[code]` comments that carry other checkers' codes (such as mypy's `arg-type`), and
-only honours a bare `# type: ignore`, `# type: ignore[ty:<rule>]` or its own
-`# ty: ignore[<rule>]` ([ty's suppression comments](https://docs.astral.sh/ty/suppression/)).
+`filter(User.visits == "3")`, a key value of another type or field (`User.get(client,
+User.user_id.eq(3))`), `field(default="0")` for an `Attr[int]`, `increment(User.name)`, a `Wallet`
+given to a `Repository[User]`. The public API is type-complete (`pyright --verifytypes` scores
+100%), so applications can check in strict mode (pyright's `strict`, `mypy --strict`) without an
+`Any` of dynamoxy's reaching their code. CI checks all of this on every change with a typing suite
+(`tests/typecheck` in the repository), the examples and these guides' examples, in strict mode.
+Compare enum fields with members (`Order.status == OrderStatus.PAID`): a plain string works at
+runtime, but checkers refuse it. One difference to know when you suppress an error: ty ignores `#
+type: ignore[code]` comments that carry other checkers' codes (such as mypy's `arg-type`), and only
+honours a bare `# type: ignore`, `# type: ignore[ty:<rule>]` or its own `# ty: ignore[<rule>]`
+([ty's suppression comments](https://docs.astral.sh/ty/suppression/)).
 
 mypy with pydantic's plugin (`plugins = ["pydantic.mypy"]`) is checked too, with the plugin's
 `init_typed` and `init_forbid_extra` set: declare indexes of pydantic models `ClassVar` there
@@ -103,8 +103,8 @@ ada = await User.create(client, user_id="u1", email="ada@example.com", name="Ada
 await ada.increment(User.visits)                     # atomic, refreshes `ada` in place
 ada.name = "Ada Lovelace"
 await ada.save()                                     # writes the changed instance
-same = await User.get(client, "u1")
-by_email = await User.query(client, index=User.by_email, email="ada@example.com").first()
+same = await User.get(client, User.user_id.eq("u1"))
+by_email = await User.query(client, User.email.eq("ada@example.com"), index=User.by_email).first()
 await ada.delete()
 ```
 
@@ -117,7 +117,7 @@ They all go through `client.model(User)`, the typed operations of a model on thi
 `dynamoxy.Repository[User]`), which also has `count`, batch writes and more. An instance remembers the repository that
 read or wrote it, so with `users = client.model(User)`, `ada.save()` is `users.save(ada)` and
 `ada.increment(User.visits)` is `users.update(ada, User.visits.add(1))`. The repository does the
-same by key, without an instance: `await users.update(User.key("u1"), User.visits.add(1))`.
+same by key, without an instance: `await users.update(User.user_id.eq("u1"), User.visits.add(1))`.
 
 ## Without passing the client
 
@@ -128,8 +128,8 @@ process-wide default that `dynamoxy.set_default_client(client)` sets:
 ```python
 with dynamoxy.use(client):                           # this block, and the tasks created in it
     ada = await User.create(user_id="u1", email="ada@example.com", name="Ada")
-    same = await User.get("u1")
-    by_email = await User.query(index=User.by_email, email="ada@example.com").first()
+    same = await User.get(User.user_id.eq("u1"))
+    by_email = await User.query(User.email.eq("ada@example.com"), index=User.by_email).first()
     await User(user_id="u2", email="bo@example.com", name="Bo").create()
 
 dynamoxy.set_default_client(client)                  # everywhere else in the process

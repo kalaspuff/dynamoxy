@@ -43,16 +43,17 @@ Stored items are read like those of native models: a missing attribute reads as 
 `X | None` field and as an empty set in a set field, which is how dynamoxy stores them, and as
 the field's default in other fields (see [modeling](modeling.md#fields-and-codecs)).
 
-Key values you give to reads and to writes by key (`customers.get("c1")`,
-`query(index=Customer.by_email, email=...)`) and the values `update()` sets
-(`attr(Customer.name).set(...)`) are validated like the field of an instance, before any I/O:
-its type, `Field` constraints, `Annotated` validators (`AfterValidator(str.lower)` makes
-`get("Ada")` find `ada`) and `@field_validator`s, under the model's config. Validators that take
-a `ValidationInfo` do not run on such values, since they may read other fields, which a single
-value does not have; nor do model validators. A field whose `PlainValidator` takes a
-`ValidationInfo` (it replaces the field's whole validation, so it cannot be left out) has only
-its type checked. Pydantic has no public API that validates one
-field, so dynamoxy builds a validator from the field's part of the model's core schema.
+Key values you give to reads and to writes by key
+(`customers.get(attr(Customer.customer_id).eq("c1"))`, `query(attr(Customer.email).eq(...),
+index=Customer.by_email)`) and the values `update()` sets (`attr(Customer.name).set(...)`) are
+validated like the field of an instance, before any I/O: its type, `Field` constraints, `Annotated`
+validators (`AfterValidator(str.lower)` makes `attr(Customer.customer_id).eq("Ada")` find `ada`) and
+`@field_validator`s, under the model's config. Validators that take a `ValidationInfo` do not run on
+such values, since they may read other fields, which a single value does not have; nor do model
+validators. A field whose `PlainValidator` takes a `ValidationInfo` (it replaces the field's whole
+validation, so it cannot be left out) has only its type checked. Pydantic has no public API that
+validates one field, so dynamoxy builds a validator from the field's part of the model's core
+schema.
 
 ## Existing models
 
@@ -84,7 +85,7 @@ await client.ensure_tables(ContactRecord)
 contacts = client.model(ContactRecord)
 contact = Contact(contact_id="c1", email="ada@example.com", name="Ada")  # from an API, say
 await contacts.create(ContactRecord.model_validate(contact.model_dump()))  # from a Contact
-record = await contacts.get("c1")  # a ContactRecord, and therefore a Contact
+record = await contacts.get(dynamoxy.attr(ContactRecord.contact_id).eq("c1"))  # a ContactRecord, and therefore a Contact
 ```
 
 A re-declared field replaces the inherited one, so repeat its type and its default.
@@ -163,7 +164,7 @@ Instances have the same persistence methods as native models (`save()`, `delete(
 repository that read or wrote them:
 
 ```python
-customer = await customers.get_or_raise("c1")
+customer = await customers.get_or_raise(dynamoxy.attr(Customer.customer_id).eq("c1"))
 customer.name = "Ada"  # validated by pydantic
 await customer.save()
 await customer.increment(dynamoxy.attr(Customer.credit), Decimal(5))

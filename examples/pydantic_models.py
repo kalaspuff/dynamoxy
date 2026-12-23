@@ -48,7 +48,9 @@ async def main(client: dynamoxy.Client | None = None) -> Customer:
         rich = await Customer.scan(db).filter(dynamoxy.attr(Customer.credit) > 10).all()
         print("customers with credit:", [customer.name for customer in rich])
 
-        found = await Customer.query(db, index=Customer.by_email, email="ada@example.com").one()
+        found = await Customer.query(
+            db, dynamoxy.attr(Customer.email).eq("ada@example.com"), index=Customer.by_email
+        ).one()
         assert found.address is not None
         print(f"{found.name} lives in {found.address.city}; credit {found.credit}")
         return found

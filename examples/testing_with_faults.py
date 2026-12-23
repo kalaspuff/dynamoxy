@@ -37,7 +37,7 @@ async def main(client: dynamoxy.Client | None = None) -> list[str]:
         # When retries run out, the error says how often it tried.
         testing.inject_fault(db, operation="GetItem", error="throttling", times=10)
         try:
-            await tokens.get("t1")
+            await tokens.get(Token.token_id.eq("t1"))
         except dynamoxy.ThrottlingError as error:
             checks.append(f"gave up after {error.attempts} attempts (retryable={error.retryable})")
 

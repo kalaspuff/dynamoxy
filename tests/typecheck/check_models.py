@@ -53,7 +53,7 @@ class Order(Model, table="typing-shop", entity="order"):
 
 class UserRepository(Repository[User]):
     async def by_email(self, email: str) -> User | None:
-        return await self.query(index="by_email", email=email).first()
+        return await self.query(User.email.eq(email), index="by_email").first()
 
 
 def constructors() -> None:
@@ -82,7 +82,7 @@ def instances(user: User, wallet: Wallet) -> None:
 def conditions() -> None:
     assert_type(User.visits > 3, dynamoxy.Condition[User])
     _ = User.visits > "3"  # type: ignore[operator]
-    assert_type(dynamoxy.attr(Wallet.balance) >= 10, dynamoxy.Condition)
+    assert_type(dynamoxy.attr(Wallet.balance) >= 10, dynamoxy.Condition[object])
     _ = dynamoxy.attr(Wallet.balance) >= "10"  # type: ignore[operator]
     assert_type(User.visits.set(4), dynamoxy.UpdateAction[User])
     User.visits.set("4")  # type: ignore[arg-type]
@@ -102,24 +102,26 @@ async def model_methods(client: dynamoxy.Client) -> None:
     await Wallet.create(client, wallet_idd="w1", owner="ada")  # type: ignore[call-overload]
     assert_type(await Wallet(wallet_id="w2", owner="bo").create(client), Wallet)
 
-    assert_type(await User.get(client, "u1"), User | None)
-    assert_type(await Wallet.get(client, "w1"), Wallet | None)
-    assert_type(await User.query(client, user_id="u1").all(), list[User])
-    assert_type(await Wallet.query(client, wallet_id="w1").first(), Wallet | None)
+    assert_type(await User.get(client, User.user_id.eq("u1")), User | None)
+    assert_type(await Wallet.get(client, dynamoxy.attr(Wallet.wallet_id).eq("w1")), Wallet | None)
+    assert_type(await User.query(client, User.user_id.eq("u1")).all(), list[User])
+    assert_type(await Wallet.query(client, dynamoxy.attr(Wallet.wallet_id).eq("w1")).first(), Wallet | None)
     assert_type(User.scan(client), dynamoxy.Scan[User])
     assert_type(await User.scan(client, index="by_email").filter(User.visits > 3).all(), list[User])
     assert_type(await Wallet.scan(client).first(), Wallet | None)
     User.scan(client, "by_email")  # type: ignore[call-overload]
 
-    assert_type(await User.get_or_raise(client, "u1"), User)
-    assert_type(await Wallet.get_or_raise(client, "w1", consistent=True), Wallet)
-    assert_type(await User.exists(client, "u1"), bool)
-    assert_type(await Wallet.exists(client, wallet_id="w1"), bool)
-    assert_type(await User.batch_get(client, ["u1", "u2"]), list[User])
-    assert_type(await Wallet.batch_get(client, ["w1"], consistent=True), list[Wallet])
+    assert_type(await User.get_or_raise(client, User.user_id.eq("u1")), User)
+    assert_type(await Wallet.get_or_raise(client, dynamoxy.attr(Wallet.wallet_id).eq("w1"), consistent=True), Wallet)
+    assert_type(await User.exists(client, User.user_id.eq("u1")), bool)
+    assert_type(await Wallet.exists(client, dynamoxy.attr(Wallet.wallet_id).eq("w1")), bool)
+    assert_type(await User.batch_get(client, [User.user_id.eq("u1"), User.user_id.eq("u2")]), list[User])
+    assert_type(
+        await Wallet.batch_get(client, [dynamoxy.attr(Wallet.wallet_id).eq("w1")], consistent=True), list[Wallet]
+    )
     await User.batch_get(client)  # type: ignore[call-overload]
-    await User.batch_get(client, ["u1"], True)  # type: ignore[call-overload]
-    await User.get_or_raise(client, "u1", consistent="yes")  # type: ignore[call-overload]
+    await User.batch_get(client, [User.user_id.eq("u1")], True)  # type: ignore[call-overload]
+    await User.get_or_raise(client, User.user_id.eq("u1"), consistent="yes")  # type: ignore[call-overload]
 
     assert_type(await ada.increment(User.visits), User)
     await ada.increment(User.name)  # type: ignore[arg-type]
@@ -146,26 +148,28 @@ async def model_methods_without_client(client: dynamoxy.Client) -> None:
     await Wallet.create(wallet_idd="w1", owner="ada")  # type: ignore[call-overload]
     assert_type(await Wallet(wallet_id="w2", owner="bo").create(), Wallet)
 
-    assert_type(await User.get("u1"), User | None)
-    assert_type(await Wallet.get("w1", consistent=True), Wallet | None)
-    await User.get("u1", consistent="yes")  # type: ignore[call-overload]
-    assert_type(User.query(user_id="u1"), dynamoxy.Query[User])
-    assert_type(User.query(client, user_id="u1"), dynamoxy.Query[User])
-    assert_type(await Wallet.query(wallet_id="w1").first(), Wallet | None)
+    assert_type(await User.get(User.user_id.eq("u1")), User | None)
+    assert_type(await Wallet.get(dynamoxy.attr(Wallet.wallet_id).eq("w1"), consistent=True), Wallet | None)
+    await User.get(User.user_id.eq("u1"), consistent="yes")  # type: ignore[call-overload]
+    assert_type(User.query(User.user_id.eq("u1")), dynamoxy.Query[User])
+    assert_type(User.query(client, User.user_id.eq("u1")), dynamoxy.Query[User])
+    assert_type(await Wallet.query(dynamoxy.attr(Wallet.wallet_id).eq("w1")).first(), Wallet | None)
     User.query("u1")  # type: ignore[call-overload]
-    User.query(client, client, user_id="u1")  # type: ignore[call-overload]
+    User.query(client, client, User.user_id.eq("u1"))  # type: ignore[call-overload]
     assert_type(User.scan(), dynamoxy.Scan[User])
     assert_type(await User.scan(index="by_email").filter(User.visits > 3).all(), list[User])
     User.scan("by_email")  # type: ignore[call-overload]
-    assert_type(await User.get_or_raise("u1"), User)
-    assert_type(await Wallet.get_or_raise(wallet_id="w1"), Wallet)
-    assert_type(await User.exists("u1", consistent=True), bool)
-    assert_type(await Wallet.exists("w1"), bool)
-    assert_type(await User.batch_get(["u1", "u2"]), list[User])
-    assert_type(await Wallet.batch_get([Wallet.key("w1")], consistent=True), list[Wallet])
+    assert_type(await User.get_or_raise(User.user_id.eq("u1")), User)
+    assert_type(await Wallet.get_or_raise(dynamoxy.attr(Wallet.wallet_id).eq("w1")), Wallet)
+    assert_type(await User.exists(User.user_id.eq("u1"), consistent=True), bool)
+    assert_type(await Wallet.exists(dynamoxy.attr(Wallet.wallet_id).eq("w1")), bool)
+    assert_type(await User.batch_get([User.user_id.eq("u1"), User.user_id.eq("u2")]), list[User])
+    assert_type(
+        await Wallet.batch_get([Wallet.key(dynamoxy.attr(Wallet.wallet_id).eq("w1"))], consistent=True), list[Wallet]
+    )
     await User.batch_get()  # type: ignore[call-overload]
     await User.batch_get(3)  # type: ignore[call-overload]
-    await User.exists("u1", consistent="yes")  # type: ignore[call-overload]
+    await User.exists(User.user_id.eq("u1"), consistent="yes")  # type: ignore[call-overload]
 
     with dynamoxy.use(client) as scoped:
         assert_type(scoped, dynamoxy.Client)
@@ -179,19 +183,19 @@ async def model_methods_without_client(client: dynamoxy.Client) -> None:
 async def repositories(client: dynamoxy.Client, ada: User) -> None:
     users = client.model(User)
     assert_type(users, Repository[User])
-    assert_type(await users.get("u1"), User | None)
-    assert_type(await users.get_or_raise("u1"), User)
+    assert_type(await users.get(User.user_id.eq("u1")), User | None)
+    assert_type(await users.get_or_raise(User.user_id.eq("u1")), User)
     assert_type(await users.create(ada), User)
     await users.create(Wallet(wallet_id="w1", owner="ada"))  # type: ignore[arg-type]
     assert_type(await users.scan().filter(User.visits > 3).all(), list[User])
-    assert_type(await users.batch_get(["u1", "u2"]), list[User])
+    assert_type(await users.batch_get([User.user_id.eq("u1"), User.user_id.eq("u2")]), list[User])
     assert_type(await users.scan().project(User.visits).all(), list[dict[str, Any]])
     assert_type(await users.scan().project(User.visits, as_model=True).all(), list[User])
-    assert_type(await users.query(user_id="u1").project(User.visits, as_model=True).first(), User | None)
+    assert_type(await users.query(User.user_id.eq("u1")).project(User.visits, as_model=True).first(), User | None)
 
     by_email = UserRepository(client)
     assert_type(await by_email.by_email("ada@example.com"), User | None)
-    assert_type(await by_email.get("u1"), User | None)
+    assert_type(await by_email.get(User.user_id.eq("u1")), User | None)
 
 
 async def transactions(client: dynamoxy.Client, ada: User, wallet: Wallet) -> None:
@@ -205,7 +209,7 @@ async def transactions(client: dynamoxy.Client, ada: User, wallet: Wallet) -> No
         await batch.put(ada)
         await batch.delete(wallet)
         await batch.delete("u1", model=User)
-        await batch.delete(User.key("u1"), model=User)
+        await batch.delete(User.key(User.user_id.eq("u1")), model=User)
         await batch.put(42)  # type: ignore[arg-type]
         await batch.put({"user_id": "u1"})  # type: ignore[arg-type]
         await batch.delete("u1")  # type: ignore[call-overload]
@@ -223,17 +227,19 @@ async def transactions(client: dynamoxy.Client, ada: User, wallet: Wallet) -> No
             assert_type(kind, Literal["put", "delete", "get"])
             assert_type(item, dict[str, Any])
 
-    user, other = await client.transact_get(Get(User, "u1"), Get(Wallet, "w1"))
+    user, other = await client.transact_get(
+        Get(User, User.user_id.eq("u1")), Get(Wallet, dynamoxy.attr(Wallet.wallet_id).eq("w1"))
+    )
     assert_type(user, User | None)
     assert_type(other, Wallet | None)
 
 
 async def collections(client: dynamoxy.Client) -> None:
-    items = await client.collection(Customer, Order).query(customer_id="c1").all()
+    items = await client.collection(Customer, Order).query(Order.customer_id.eq("c1")).all()
     assert_type(items, list[Customer | Order])
     # A collection reads several models: its filters take conditions of any, and of several combined.
     shop = client.collection(Customer, Order)
-    query = shop.query(customer_id="c1").where(Order.sk.begins_with("order#")).filter(Order.order_id == "o1")
+    query = shop.query(Order.customer_id.eq("c1")).where(Order.sk.begins_with("order#")).filter(Order.order_id == "o1")
     assert_type(query, dynamoxy.query.CollectionQuery[Customer | Order])
     assert_type(await shop.scan().filter((Order.order_id == "o1") | Customer.sk.exists()).all(), list[Customer | Order])
     shop.scan().filter(dynamoxy.or_(Order.order_id == "o1", Customer.customer_id == "c1"))
@@ -323,11 +329,11 @@ async def documents_and_instances(client: dynamoxy.Client, account: Account) -> 
     assert_type(await account.delete(), Account | None)
     assert_type(await account.update(Account.balance.set(3)), Account)
     assert_type(await account.increment(Account.balance, 2), Account)
-    assert_type(Account.key("a1", datetime.now()), dict[str, Any])
+    assert_type(Account.key(Account.account_id.eq("a1"), Account.opened.eq(datetime.now())), dict[str, Any])
 
 
 async def query_builders(client: dynamoxy.Client) -> None:
-    query = Account.query(client, account_id="a1").where(Account.opened > datetime.now()).limit(3).reverse()
+    query = Account.query(client, Account.account_id.eq("a1")).where(Account.opened > datetime.now()).limit(3).reverse()
     assert_type(query, dynamoxy.Query[Account])
     assert_type(await query.page(), dynamoxy.Page[Account])
     assert_type(await query.count(), int)
@@ -339,9 +345,9 @@ async def query_builders(client: dynamoxy.Client) -> None:
     assert_type(Account.labels.append(["x"]), dynamoxy.UpdateAction[Account])
     assert_type(Account.opened.between(datetime.now(), datetime.now()), dynamoxy.Condition[Account])
     assert_type((Account.balance > 3) & Account.account_id.begins_with("a"), dynamoxy.Condition[Account])
-    assert_type(dynamoxy.attr(Wallet.balance).is_in([1, 2]), dynamoxy.Condition)
+    assert_type(dynamoxy.attr(Wallet.balance).is_in([1, 2]), dynamoxy.Condition[object])
     _ = Account.opened > "yesterday"  # type: ignore[operator]
-    Account.query(client, account_id="a1").where(Account.opened > datetime.now()).limit("3")  # type: ignore[arg-type]
+    Account.query(client, Account.account_id.eq("a1")).where(Account.opened > datetime.now()).limit("3")  # type: ignore[arg-type]
 
 
 class Status(StrEnum):
@@ -427,7 +433,7 @@ async def decorators(client: dynamoxy.Client, user: User, event: dynamoxy.Event)
 
 async def error_models(client: dynamoxy.Client) -> None:
     try:
-        await User.get_or_raise(client, "u1")
+        await User.get_or_raise(client, User.user_id.eq("u1"))
     except dynamoxy.ItemNotFoundError as error:
         assert_type(error.model, type[Any] | None)
         if error.model is not None:
@@ -475,18 +481,18 @@ async def model_owners(client: dynamoxy.Client, ada: User, admin: Admin, order: 
 
     users = client.model(User)
     await users.update(ada, User.visits.increment(), condition=User.visits < 10)
-    await users.update(User.key("u1"), Order.order_id.set("o1"))  # type: ignore[arg-type]
+    await users.update(User.key(User.user_id.eq("u1")), Order.order_id.set("o1"))  # type: ignore[arg-type]
     await users.create(ada, condition=Order.order_id.not_exists())  # type: ignore[arg-type]
     await users.delete("u1", condition=Order.order_id.exists())  # type: ignore[arg-type]
     await users.scan().filter(User.visits > 1).all()
     users.scan().filter(Order.order_id == "o1")  # type: ignore[arg-type]
-    User.query(client, user_id="u1").filter(Order.order_id == "o1")  # type: ignore[arg-type]
-    Order.query(client, customer_id="c1").where(Customer.sk == "profile")  # type: ignore[arg-type]
-    Order.query(client, customer_id="c1").where(Order.sk.begins_with("order#"))
+    User.query(client, User.user_id.eq("u1")).filter(Order.order_id == "o1")  # type: ignore[arg-type]
+    Order.query(client, Order.customer_id.eq("c1")).where(Customer.sk == "profile")  # type: ignore[arg-type]
+    Order.query(client, Order.customer_id.eq("c1")).where(Order.sk.begins_with("order#"))
 
     async with client.transaction() as tx:
         tx.update(ada, User.visits.increment(), condition=User.visits < 10)
-        tx.update(User.key("u1"), User.visits.increment())
+        tx.update(User.key(User.user_id.eq("u1")), User.visits.increment())
         tx.update("u1", User.visits.increment(), model=User)
         tx.update(ada, Order.order_id.set("o1"))  # type: ignore[misc]
         tx.update("u1", Order.order_id.set("o1"), model=User)  # type: ignore[misc]
@@ -496,3 +502,109 @@ async def model_owners(client: dynamoxy.Client, ada: User, admin: Admin, order: 
         tx.check(User, "u1", Order.order_id == "o1")  # type: ignore[misc]
         # pydantic models' paths (dynamoxy.attr()) have no owner: any model's writes take them.
         tx.update(wallet, dynamoxy.attr(Wallet.balance).add(5))
+
+
+class Reading(Model, table="typing-readings"):
+    device: Attr[str] = partition_key()
+    seq: Attr[int] = sort_key()
+    taken_at: Attr[datetime]
+    amount: Attr[Decimal] = field(default=Decimal(0))
+    status: Attr[Status] = field(default=Status.OPEN)
+    site: Attr[str | None] = field(default=None)
+
+    by_site = dynamoxy.GlobalIndex(partition_key="site", sort_key=seq)
+
+
+async def key_values(client: dynamoxy.Client, ada: User) -> None:
+    # Reads by key take values of fields (ADR 0047): each checker checks the field and its value.
+    device, seq = Reading.device.eq("d1"), Reading.seq.eq(1)
+    assert_type(device, dynamoxy.KeyValue[Reading])
+    assert_type(await Reading.get(client, device, seq, consistent=True), Reading | None)
+    assert_type(await Reading.get_or_raise(seq, device), Reading)  # in any order
+    assert_type(await Reading.exists(client, {"device": "d1", "seq": 1}), bool)  # a stored key
+    assert_type(await Reading.batch_get(client, [(device, seq), Reading.key(device, seq)]), list[Reading])
+    assert_type(Reading.query(client, Reading.site.eq("s1"), index=Reading.by_site), dynamoxy.Query[Reading])
+    assert_type(Reading.query(client, key={"site": "S1"}, index="by_site"), dynamoxy.Query[Reading])
+    assert_type(Reading.amount.eq(3), dynamoxy.KeyValue[Reading])  # an int is a Decimal field's value too
+    assert_type(await Admin.get(client, User.user_id.eq("u1")), Admin | None)  # the base class's field
+    assert_type(dynamoxy.F("device").eq("d1"), dynamoxy.KeyValue[Any])
+
+    # A misspelled field.
+    await Reading.get(client, Reading.devise.eq("d1"), seq)  # type: ignore[attr-defined]
+    # A value of another type than the field's.
+    await Reading.get(client, device, Reading.seq.eq("1"))  # type: ignore[arg-type]
+    Reading.taken_at.eq("2026-01-01")  # type: ignore[arg-type]
+    Reading.amount.eq("3")  # type: ignore[call-overload]
+    Reading.status.eq("open")  # type: ignore[arg-type]
+    Reading.device.eq(None)  # type: ignore[arg-type]
+    # Another model's field.
+    await Reading.get(client, User.user_id.eq("d1"), seq)  # type: ignore[arg-type]
+    await Reading.get_or_raise(client, User.user_id.eq("d1"))  # type: ignore[arg-type]
+    await Reading.exists(User.user_id.eq("d1"))  # type: ignore[arg-type]
+    await Reading.batch_get(client, [User.user_id.eq("d1")])  # type: ignore[list-item]
+    Reading.query(client, User.user_id.eq("d1"))  # type: ignore[arg-type]
+    Reading.key(User.user_id.eq("d1"), seq)  # type: ignore[arg-type]
+    Get(Reading, User.user_id.eq("d1"))  # type: ignore[misc]
+    # A condition is no key value.
+    await Reading.get(client, Reading.device == "d1", seq)  # type: ignore[call-overload]
+    # The deprecated forms, which cannot be checked: plain values and keyword arguments.
+    await Reading.get(client, "d1", 1)  # type: ignore[call-overload]
+    await Reading.get(client, device, bogus=True)  # type: ignore[call-overload]
+    await Reading.get_or_raise(device="d1", seq=1)  # type: ignore[call-overload]
+    await Reading.exists(client, "d1", seq=1)  # type: ignore[call-overload]
+    await Reading.batch_get(client, [("d1", 1)])  # type: ignore[list-item]
+    Reading.query(client, device="d1")  # type: ignore[call-overload]
+    Reading.key("d1", 1)  # type: ignore[arg-type]
+    Reading.key(device="d1", seq=1)  # type: ignore[arg-type]
+    Get(Reading, "d1", 1)  # type: ignore[arg-type]
+    Get(Reading, device="d1")  # type: ignore[arg-type]
+
+    readings = client.model(Reading)
+    assert_type(await readings.get(device, seq), Reading | None)
+    assert_type(await readings.count(Reading.site.eq("s1"), index=Reading.by_site), int)
+    assert_type(await readings.count(key={"device": "d1"}), int)  # a stored key
+    await readings.count(key=None)  # type: ignore[arg-type]
+    # One stored key, or key values: not both, nor two stored keys.
+    stored = {"device": "d1", "seq": 1}
+    assert_type(await readings.get(stored), Reading | None)
+    assert_type(await Reading.get_or_raise(stored), Reading)
+    await Reading.get(client, device, stored)  # type: ignore[call-overload]
+    await Reading.get(stored, device)  # type: ignore[call-overload]
+    await Reading.get_or_raise(client, stored, stored)  # type: ignore[call-overload]
+    await Reading.exists(device, stored)  # type: ignore[call-overload]
+    await readings.get(device, stored)  # type: ignore[call-overload]
+    await readings.get_or_raise(stored, stored)  # type: ignore[call-overload]
+    await readings.exists(stored, device)  # type: ignore[call-overload]
+    await readings.get("d1", 1)  # type: ignore[call-overload]
+    await readings.get_or_raise(device, bogus=True)  # type: ignore[call-overload]
+    await readings.exists(User.user_id.eq("d1"))  # type: ignore[arg-type]
+    await readings.batch_get(["d1"])  # type: ignore[list-item]
+    readings.query(User.user_id.eq("d1"))  # type: ignore[arg-type]
+    readings.query(device="d1")  # type: ignore[arg-type]
+    readings.key("d1", 1)  # type: ignore[arg-type]
+    await readings.count(device="d1")  # type: ignore[arg-type]
+
+    shop = client.collection(Customer, Order)
+    assert_type(shop.query(Customer.customer_id.eq("c1")), dynamoxy.query.CollectionQuery[Customer | Order])
+    shop.query(customer_id="c1")  # type: ignore[arg-type]
+
+    # Writes by key take key values too (their targets are not checked as strictly).
+    await client.model(User).update(User.user_id.eq("u1"), User.visits.increment())
+    async with client.transaction() as tx:
+        tx.update(User.user_id.eq("u1"), User.visits.increment())
+        tx.check(User, User.user_id.eq("u1"), User.visits > 1)
+        # Key values name the model of a delete, without model=.
+        tx.delete(User.user_id.eq("u1"), condition=User.visits > 1).delete((device, seq))
+        tx.delete({"user_id": "u1"})  # type: ignore[call-overload]
+        # Only pyright refuses another model's action or condition here: mypy, pyrefly and ty solve the
+        # two contravariant owners to Never, also with a bound or overloads (an action raises ValueError).
+        tx.update(User.user_id.eq("u1"), Order.order_id.set("o1"))  # pyright: ignore[reportCallIssue, reportArgumentType]
+        tx.delete(User.user_id.eq("u1"), condition=Order.order_id.exists())  # pyright: ignore[reportCallIssue, reportArgumentType]
+    async with client.batch_writer() as batch:
+        await batch.delete((device, seq))
+
+    # Not refused, in any checker: a field that is no key, a missing sort key, and an index read
+    # with the table's key. They raise ValueError before any request (ADR 0047).
+    await Reading.get(client, device, Reading.amount.eq(1))
+    await Reading.get(client, device)
+    Reading.query(client, device, index=Reading.by_site)

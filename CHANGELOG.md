@@ -81,6 +81,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   fit the field's type, and a factory of the other fields' values gets them as `object`: narrow
   them with `cast()`; a model's writes and filters refuse conditions and update actions of
   another model ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
+- **Reads by key take values of fields**: write `User.get(client, User.user_id.eq("u1"))` for
+  `User.get(client, "u1")`, `Order.query(client, Order.customer_id.eq("c1"))` for
+  `Order.query(client, customer_id="c1")`, and `[User.user_id.eq(i) for i in ids]` for the keys of
+  `batch_get()` (pydantic models: `dynamoxy.attr(Account.account_id).eq("a1")`). The old forms work
+  until 0.10 with a `DeprecationWarning`; type checkers refuse them now
+  ([ADR 0047](docs/adr/0047-typed-key-values.md)).
 
 ### Added
 
@@ -230,6 +236,26 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   and `dir(dynamoxy)` lists the public API only, without the imports of the package itself (`Any`,
   `TYPE_CHECKING`, `importlib`). Nothing changes at runtime ([ADR
   0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
+- [**breaking**] **typing:** reads by key (`get()`, `get_or_raise()`, `exists()`, `key()`,
+  `query()`, `count()`, `batch_get()`, `dynamoxy.Get` and a collection's `query()`) take their key
+  as values of the model's fields, `Order.get(client, Order.customer_id.eq("c1"),
+  Order.order_id.eq("o1"))`, so that pyright, mypy, pyrefly and ty refuse a misspelled field, a value
+  of another type and another model's field; all of them type-checked before. `eq()` returns a
+  `dynamoxy.KeyValue`, which writes by key take too. Plain values and keyword arguments are deprecated
+  (see [Upgrading](#upgrading-to-090)). Error messages about keys name the new form, values are
+  validated as before, and an override of `Repository.update()` that types its target must accept
+  `KeyValue` ([ADR 0047](docs/adr/0047-typed-key-values.md), #335).
+- Key values name the model of a transaction's `update()` and `delete()` and of the batch writer's
+  `delete()`: `tx.delete(Cart.cart_id.eq("c1"))` needs no `model=`. Key values of two models, and an
+  update action of another model than the key's, raise `ValueError`.
+- A stored key may be any `Mapping` wherever it is typed as one: `batch_get()` and writes by key
+  took a `dict` only.
+
+### Deprecated
+
+- Reads by key with plain values or keyword arguments (`User.get(client, "u1")`,
+  `query(customer_id="c1")`) warn with a `DeprecationWarning` and will be removed in 0.10: give
+  values of fields (`User.user_id.eq("u1")`) ([ADR 0047](docs/adr/0047-typed-key-values.md)).
 
 ### Security
 

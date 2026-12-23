@@ -54,7 +54,7 @@ async def test_values_are_unique_across_items(users: dynamoxy.Repository[User]) 
     error = caught.value
     assert (error.model, error.field, error.value) == (User, "email", "ada@example.com")
     assert isinstance(error, dynamoxy.ConditionalCheckFailedError)
-    assert await users.get("u2") is None, "nothing of the failed write is stored"
+    assert await users.get(User.user_id.eq("u2")) is None, "nothing of the failed write is stored"
 
 
 async def test_changing_a_value_frees_the_old_one(users: dynamoxy.Repository[User]) -> None:
@@ -66,7 +66,7 @@ async def test_changing_a_value_frees_the_old_one(users: dynamoxy.Repository[Use
     await users.create(make_user("u2", "ada@example.com"))
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await users.update(ada, User.email.set("ada@example.com"))
-    stored = await users.get_or_raise("u1")
+    stored = await users.get_or_raise(User.user_id.eq("u1"))
     assert stored.email == "ada@new.example.com"
 
 
@@ -121,7 +121,7 @@ async def test_pydantic_unique_and_versions(client: dynamoxy.Client, users: dyna
     assert account.is_loaded
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await accounts.create(Account(account_id="a2", owner="Bob", handle="ada"))
-    stale = await accounts.get_or_raise("a1")
+    stale = await accounts.get_or_raise(dynamoxy.attr(Account.account_id).eq("a1"))
     await accounts.update(account, Account.balance.add(10))  # type: ignore[arg-type]
     assert account.balance == 10
     assert account.version not in (None, created_version)
@@ -135,15 +135,20 @@ async def test_partitions_of_unique_models_can_be_queried(client: dynamoxy.Clien
     for user_id in ("u1", "u2", "u3"):
         await memberships.create(Membership(org_id="o1", user_id=user_id, email=f"{user_id}@example.com"))
     # DynamoDB refuses filters on the key attributes a query reads: guard items need none here.
-    assert [member.user_id for member in await memberships.query(org_id="o1").all()] == ["u1", "u2", "u3"]
-    assert await memberships.count(org_id="o1") == 3
+    assert [member.user_id for member in await memberships.query(Membership.org_id.eq("o1")).all()] == [
+        "u1",
+        "u2",
+        "u3",
+    ]
+    assert await memberships.count(Membership.org_id.eq("o1")) == 3
     assert [
-        member.user_id for member in await memberships.query(org_id="o1").where(Membership.user_id > "u1").all()
+        member.user_id
+        for member in await memberships.query(Membership.org_id.eq("o1")).where(Membership.user_id > "u1").all()
     ] == [
         "u2",
         "u3",
     ]
-    assert (await memberships.query(org_id="o1").descending().first()).user_id == "u3"  # type: ignore[union-attr]
+    assert (await memberships.query(Membership.org_id.eq("o1")).descending().first()).user_id == "u3"  # type: ignore[union-attr]
     assert await memberships.count() == 3, "scans still leave guard items out"
     assert sorted(member.user_id for member in await memberships.scan().all()) == ["u1", "u2", "u3"]
 
@@ -167,29 +172,29 @@ async def test_reads_never_return_guard_items(client: dynamoxy.Client, users: dy
     await accounts.create(Account(account_id="a1", owner="Ada", handle="ada"))
     [taken] = await guards(users)
     for key in (taken, "_unique#User#email#bob@example.com"):
-        assert await users.get(key) is None
-        assert not await users.exists(key)
+        assert await users.get(User.user_id.eq(key)) is None
+        assert not await users.exists(User.user_id.eq(key))
         with pytest.raises(dynamoxy.ItemNotFoundError, match=r"^User does not exist \(see \.key\)$"):
-            await users.get_or_raise(key)
-        assert [user.user_id for user in await users.batch_get([key, "u1"])] == ["u1"]
-        assert await client.transact_get(dynamoxy.Get(User, key)) == (None,)
-        assert await users.query(user_id=key).all() == []
-        assert not await users.query(user_id=key).exists()
-        assert await users.count(user_id=key) == 0
+            await users.get_or_raise(User.user_id.eq(key))
+        assert [user.user_id for user in await users.batch_get([User.user_id.eq(key), User.user_id.eq("u1")])] == ["u1"]
+        assert await client.transact_get(dynamoxy.Get(User, User.user_id.eq(key))) == (None,)
+        assert await users.query(User.user_id.eq(key)).all() == []
+        assert not await users.query(User.user_id.eq(key)).exists()
+        assert await users.count(User.user_id.eq(key)) == 0
     [membership_guard] = await guards(memberships)
-    assert await memberships.get(membership_guard, "_unique") is None
+    assert await memberships.get(Membership.org_id.eq(membership_guard), Membership.user_id.eq("_unique")) is None
     with dynamoxy.collect() as collected:
-        assert await memberships.query(org_id=membership_guard).all() == []
-        assert await memberships.count(org_id=membership_guard) == 0
+        assert await memberships.query(Membership.org_id.eq(membership_guard)).all() == []
+        assert await memberships.count(Membership.org_id.eq(membership_guard)) == 0
     assert collected.calls == 0, "a guard item's partition holds nothing to read"
     [badge_guard] = await guards(badges)
-    assert await badges.get(badge_guard) is None
-    assert not await badges.exists(badge_guard)
-    assert await badges.query(badge_id=badge_guard).count() == 0
+    assert await badges.get(Badge.badge_id.eq(badge_guard)) is None
+    assert not await badges.exists(Badge.badge_id.eq(badge_guard))
+    assert await badges.query(Badge.badge_id.eq(badge_guard)).count() == 0
     [account_guard] = await guards(accounts)
-    assert await accounts.get(account_guard) is None
-    assert not await accounts.exists(account_guard)
-    assert await accounts.query(account_id=account_guard).count() == 0
+    assert await accounts.get(dynamoxy.attr(Account.account_id).eq(account_guard)) is None
+    assert not await accounts.exists(dynamoxy.attr(Account.account_id).eq(account_guard))
+    assert await accounts.query(dynamoxy.attr(Account.account_id).eq(account_guard)).count() == 0
 
 
 async def test_writes_refuse_keys_of_guard_items(client: dynamoxy.Client, users: dynamoxy.Repository[User]) -> None:
@@ -275,8 +280,8 @@ async def test_optional_unique_values_can_be_removed_and_set_again(client: dynam
     assert profile.handle is None
     await profiles.create(Profile(profile_id="p2", handle="ada"))  # the old value is free
     await profiles.update(profile, Profile.handle.set("lovelace"))
-    await profiles.update(Profile.key("p1"), Profile.handle.set("countess"))
-    assert (await profiles.get_or_raise("p1")).handle == "countess"
+    await profiles.update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("countess"))
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"))).handle == "countess"
     assert await guards(profiles) == ["_unique#Profile#handle#ada", "_unique#Profile#handle#countess"]
 
 
@@ -285,15 +290,15 @@ async def test_unique_values_stored_as_null_can_be_set(client: dynamoxy.Client) 
     profiles = client.model(Profile)
     # A NULL stored by another writer (or by set(None) of older versions) reads as None.
     await profiles.table.put({"profile_id": "p1", "handle": None, "seat": None})
-    profile = await profiles.get_or_raise("p1")
+    profile = await profiles.get_or_raise(Profile.profile_id.eq("p1"))
     assert (profile.handle, profile.seat) == (None, None)
     await profiles.update(profile, Profile.handle.set("ada"))
     await profiles.table.put({"profile_id": "p2", "seat": None})
-    other = await profiles.get_or_raise("p2")
+    other = await profiles.get_or_raise(Profile.profile_id.eq("p2"))
     other.seat = Decimal(7)
     await other.save()
     await profiles.table.put({"profile_id": "p3", "handle": None})
-    third = await profiles.get_or_raise("p3")
+    third = await profiles.get_or_raise(Profile.profile_id.eq("p3"))
     third.handle = "grace"
     await profiles.put(third)
     assert await guards(profiles) == [
@@ -309,7 +314,7 @@ async def test_unique_numbers_compare_as_numbers(client: dynamoxy.Client) -> Non
     await profiles.create(Profile(profile_id="p1", seat=Decimal("5.0")))
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await profiles.create(Profile(profile_id="p2", seat=Decimal(5)))
-    loaded = await profiles.get_or_raise("p1")
+    loaded = await profiles.get_or_raise(Profile.profile_id.eq("p1"))
     await profiles.update(loaded, Profile.seat.set(Decimal(6)))
     await profiles.create(Profile(profile_id="p3", seat=Decimal("5.00")))  # the guard of 5 went with the change
     assert await guards(profiles) == ["_unique#Profile#seat#5", "_unique#Profile#seat#6"]
@@ -319,11 +324,11 @@ async def test_put_of_an_instance_whose_unique_values_changed_meanwhile(client: 
     await client.create_tables(Profile)
     profiles = client.model(Profile)
     stale = await profiles.create(Profile(profile_id="p1", handle="one"))
-    other = await profiles.get_or_raise("p1")
+    other = await profiles.get_or_raise(Profile.profile_id.eq("p1"))
     await profiles.update(other, Profile.handle.set("two"))
     stale.seat = Decimal(1)
     await profiles.put(stale)  # put() replaces what is stored: the guards follow the stored item
-    stored = await profiles.get_or_raise("p1")
+    stored = await profiles.get_or_raise(Profile.profile_id.eq("p1"))
     assert (stored.handle, stored.seat) == ("one", Decimal(1))
     await profiles.create(Profile(profile_id="p2", handle="two")), "the value of the other write is free again"
     assert await guards(profiles) == [
@@ -351,9 +356,9 @@ async def test_conditional_deletes_of_missing_items_check_the_condition(client: 
     with pytest.raises(dynamoxy.ConditionalCheckFailedError) as caught:
         await profiles.delete("p1", condition=Profile.handle == "ada")
     assert type(caught.value) is dynamoxy.ConditionalCheckFailedError
-    assert (caught.value.key, caught.value.item) == (Profile.key("p1"), None)
+    assert (caught.value.key, caught.value.item) == (Profile.key(Profile.profile_id.eq("p1")), None)
     with pytest.raises(dynamoxy.ConditionalCheckFailedError) as caught:
-        await client.model(User).delete(User.key("u1"), condition=User.name == "Ada")
+        await client.model(User).delete(User.key(User.user_id.eq("u1")), condition=User.name == "Ada")
     assert type(caught.value) is dynamoxy.ConditionalCheckFailedError, "not a version conflict"
     assert await profiles.delete("p1", condition=Profile.handle.not_exists()) is None
     assert await profiles.table.scan(consistent=True).all() == []
@@ -364,7 +369,7 @@ async def test_conditional_deletes_of_missing_items_guard_transactions(client: d
     profiles = client.model(Profile)
     with pytest.raises(dynamoxy.TransactionCanceledError) as caught:  # noqa: PT012 - the block commits
         async with client.transaction() as tx:
-            tx.delete(Profile.key("p1"), model=Profile, condition=Profile.handle == "ada")
+            tx.delete(Profile.key(Profile.profile_id.eq("p1")), model=Profile, condition=Profile.handle == "ada")
             tx.create(Profile(profile_id="p2", handle="bo"))
     reasons = dynamoxy.cancellation_reasons(caught.value)
     assert [(reason.operation, reason.code) for reason in reasons] == [
@@ -373,13 +378,13 @@ async def test_conditional_deletes_of_missing_items_guard_transactions(client: d
         ("create Profile", "None"),
     ]
     assert type(reasons[0].error) is dynamoxy.ConditionalCheckFailedError
-    assert await profiles.get("p2") is None, "the rest of the transaction was not applied"
+    assert await profiles.get(Profile.profile_id.eq("p2")) is None, "the rest of the transaction was not applied"
     async with client.transaction() as tx:
-        tx.delete(Profile.key("p1"), model=Profile, condition=Profile.handle.not_exists())
+        tx.delete(Profile.key(Profile.profile_id.eq("p1")), model=Profile, condition=Profile.handle.not_exists())
         tx.create(Profile(profile_id="p2", handle="bo"))
-    assert await profiles.get("p2") is not None
+    assert await profiles.get(Profile.profile_id.eq("p2")) is not None
     with dynamoxy.collect() as collected:
-        await client.transaction().delete(Profile.key("p1"), model=Profile).commit()
+        await client.transaction().delete(Profile.key(Profile.profile_id.eq("p1")), model=Profile).commit()
     # Nothing to delete: the transaction still requires that nothing is stored when it commits.
     assert collected.by_operation() == {"GetItem": 1, "TransactWriteItems": 1}
 
@@ -405,7 +410,11 @@ async def test_conditional_deletes_read_again_when_the_item_is_stored_meanwhile(
     # A transaction cannot plan again: it is canceled, and the item keeps its guard.
     remove = client.use(store_after_the_read)
     with pytest.raises(dynamoxy.TransactionCanceledError) as caught:
-        await client.transaction().delete(Profile.key("p1"), model=Profile, condition=Profile.handle == "ada").commit()
+        await (
+            client.transaction()
+            .delete(Profile.key(Profile.profile_id.eq("p1")), model=Profile, condition=Profile.handle == "ada")
+            .commit()
+        )
     (error,) = caught.value.errors
     assert type(error) is dynamoxy.ConditionalCheckFailedError
     assert "another writer stored the item after it was read: retry" in str(error)
@@ -434,8 +443,10 @@ async def test_deletes_of_instances_whose_unique_values_changed_meanwhile(client
     profiles = client.model(Profile)
     stale = await profiles.create(Profile(profile_id="p1", handle="one"))
     unset = await profiles.create(Profile(profile_id="p2"))
-    await profiles.update(Profile.key("p1"), Profile.handle.set("two"), Profile.seat.set(Decimal(1)))
-    await profiles.update(Profile.key("p2"), Profile.handle.set("three"))
+    await profiles.update(
+        Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("two"), Profile.seat.set(Decimal(1))
+    )
+    await profiles.update(Profile.key(Profile.profile_id.eq("p2")), Profile.handle.set("three"))
     calls = record_write_hooks(client)
     with dynamoxy.collect() as collected:
         deleted = await profiles.delete(stale)  # reads the stored item, and deletes it with its guards
@@ -454,14 +465,14 @@ async def test_updates_of_instances_whose_unique_values_changed_meanwhile(client
     await client.create_tables(Profile)
     profiles = client.model(Profile)
     stale = await profiles.create(Profile(profile_id="p1", handle="one"))
-    await profiles.update(Profile.key("p1"), Profile.handle.set("two"))
+    await profiles.update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("two"))
     calls = record_write_hooks(client)
     await profiles.update(stale, Profile.handle.set("three"))  # reads the stored item, and moves its guard
     assert stale.handle == "three"
     assert calls == ["before_update", "after_update"]
-    assert (await profiles.get_or_raise("p1")).handle == "three"
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"))).handle == "three"
     assert await guards(profiles) == ["_unique#Profile#handle#three"]
-    await profiles.update(Profile.key("p1"), Profile.handle.remove())
+    await profiles.update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.remove())
     await stale.update(Profile.seat.set(Decimal(2)), Profile.handle.set("four"))
     assert await guards(profiles) == ["_unique#Profile#handle#four", "_unique#Profile#seat#2"]
     await profiles.delete("p1")
@@ -474,13 +485,13 @@ async def test_upserts_of_instances_whose_unique_values_changed_meanwhile_say_so
     await client.create_tables(Profile)
     profiles = client.model(Profile)
     stale = await profiles.create(Profile(profile_id="p1", handle="one", seat=Decimal(1)))
-    await profiles.update(Profile.key("p1"), Profile.handle.set("two"))
+    await profiles.update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("two"))
     # Not written again: had another writer deleted the item, the upsert would create it without
     # the seat, which its actions do not set.
     with pytest.raises(dynamoxy.ConditionalCheckFailedError, match=r"loaded: refresh\(\) it and retry") as caught:
         await profiles.update(stale, Profile.handle.set("three"), upsert=True)
     assert type(caught.value) is dynamoxy.ConditionalCheckFailedError
-    assert (await profiles.get_or_raise("p1")).handle == "two"
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"))).handle == "two"
     await stale.refresh()
     await profiles.update(stale, Profile.handle.set("three"), upsert=True)
     assert await guards(profiles) == ["_unique#Profile#handle#three", "_unique#Profile#seat#1"]
@@ -490,7 +501,7 @@ async def test_transactions_explain_stale_unique_values(client: dynamoxy.Client)
     await client.create_tables(Profile)
     profiles = client.model(Profile)
     stale = await profiles.create(Profile(profile_id="p1", handle="one"))
-    await profiles.update(Profile.key("p1"), Profile.handle.set("two"))
+    await profiles.update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("two"))
     # A transaction cannot read the item again: it is canceled, and says why.
     for transaction in (
         client.transaction().delete(stale),
@@ -521,9 +532,9 @@ async def test_upserts_read_again_when_the_item_is_created_meanwhile(client: dyn
     remove = client.use(create_after_the_read)
     # The read finds no item, and the upsert requires that there still is none: it fails, and is
     # planned again from the item created meanwhile, whose guard it then frees.
-    updated = await profiles.update(Profile.key("p1"), Profile.handle.set("bob"), upsert=True)
+    updated = await profiles.update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("bob"), upsert=True)
     assert updated is not None
-    assert (await profiles.get_or_raise("p1")).handle == "bob"
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"))).handle == "bob"
     assert await guards(profiles) == ["_unique#Profile#handle#bob"]
     await profiles.create(Profile(profile_id="p2", handle="ada"))  # free again
     # A transaction cannot plan again: it is canceled, and the other writer's item stays.
@@ -531,11 +542,15 @@ async def test_upserts_read_again_when_the_item_is_created_meanwhile(client: dyn
     await profiles.delete("p2")
     remove = client.use(create_after_the_read)
     with pytest.raises(dynamoxy.TransactionCanceledError) as caught:
-        await client.transaction().update(Profile.key("p1"), Profile.handle.set("cy"), upsert=True).commit()
+        await (
+            client.transaction()
+            .update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("cy"), upsert=True)
+            .commit()
+        )
     (error,) = caught.value.errors
     assert type(error) is dynamoxy.ConditionalCheckFailedError
     assert "another writer stored the item after it was read: retry" in str(error)
-    assert (await profiles.get_or_raise("p1")).handle == "ada"
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"))).handle == "ada"
     assert await guards(profiles) == ["_unique#Profile#handle#ada"]
 
 
@@ -551,7 +566,7 @@ async def test_unique_floats_can_be_written_back(client: dynamoxy.Client) -> Non
     await client.create_tables(Place)
     places = client.model(Place)
     await places.create(Place(place_id="p1", latitude=0.1))
-    loaded = await places.get_or_raise("p1")
+    loaded = await places.get_or_raise(Place.place_id.eq("p1"))
     loaded.name = "Null Island"
     await places.save(loaded)
     await places.put(loaded)
@@ -619,12 +634,12 @@ async def test_writes_keep_the_guards_of_other_items(client: dynamoxy.Client) ->
     await client.model(Legacy).create(Legacy(user_id="u1", email="ada@example.com"))  # stored without a guard
     users = client.model(Current)
     await users.create(Current(user_id="u2", email="ada@example.com"))  # u2 owns the guard
-    u1 = await users.get_or_raise("u1")
+    u1 = await users.get_or_raise(Current.user_id.eq("u1"))
     attempts = [
         lambda: users.delete(u1),
         lambda: users.delete("u1"),
         lambda: users.update(u1, Current.email.set("ada@new.example.com")),
-        lambda: users.update(Current.key("u1"), Current.email.set("ada@new.example.com")),
+        lambda: users.update(Current.key(Current.user_id.eq("u1")), Current.email.set("ada@new.example.com")),
         lambda: users.put(Current(user_id="u1", email="ada@new.example.com")),
     ]
     for attempt in attempts:
@@ -640,18 +655,18 @@ async def test_writes_keep_the_guards_of_other_items(client: dynamoxy.Client) ->
     with pytest.raises(dynamoxy.UniqueConstraintError, match="belongs to another item"):
         await users.save(u1)
     with pytest.raises(dynamoxy.TransactionCanceledError) as canceled:
-        await client.transaction().delete(await users.get_or_raise("u1")).commit()
+        await client.transaction().delete(await users.get_or_raise(Current.user_id.eq("u1"))).commit()
     (error,) = canceled.value.errors
     assert isinstance(error, dynamoxy.UniqueConstraintError)
     assert "belongs to another item" in str(error)
     # Nothing changed: both items and u2's guard are stored.
-    assert (await users.get_or_raise("u1")).email == "ada@example.com"
+    assert (await users.get_or_raise(Current.user_id.eq("u1"))).email == "ada@example.com"
     assert await guards(users) == ["_unique#Current#email#ada@example.com"]
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await users.create(Current(user_id="u3", email="ada@example.com"))
     # The owner frees its guard, and then u1's writes need none.
     await users.delete("u2")
-    await users.update(Current.key("u1"), Current.email.set("ada@new.example.com"))
+    await users.update(Current.key(Current.user_id.eq("u1")), Current.email.set("ada@new.example.com"))
     assert await guards(users) == ["_unique#Current#email#ada@new.example.com"]
     await users.delete("u1")
     assert await users.table.scan(consistent=True).all() == []
@@ -707,12 +722,14 @@ async def test_puts_plan_again_when_the_item_is_written_after_the_read(client: d
     # required that the item was still missing, is planned again: it frees the other value.
     write_after_the_first_read(client, lambda: profiles.create(Profile(profile_id="p1", handle="one")))
     await profiles.put(Profile(profile_id="p1", handle="two"))
-    assert (await profiles.get_or_raise("p1")).handle == "two"
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"))).handle == "two"
     assert await guards(profiles) == ["_unique#Profile#handle#two"]
     # The read finds the item, another writer changes its unique value: the guards follow.
-    write_after_the_first_read(client, lambda: profiles.update(Profile.key("p1"), Profile.handle.set("three")))
+    write_after_the_first_read(
+        client, lambda: profiles.update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("three"))
+    )
     await profiles.put(Profile(profile_id="p1", handle="four"))
-    assert (await profiles.get_or_raise("p1")).handle == "four"
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"))).handle == "four"
     assert await guards(profiles) == ["_unique#Profile#handle#four"]
 
 
@@ -720,11 +737,15 @@ async def test_writes_by_key_plan_again_when_unique_values_change_after_the_read
     await client.create_tables(Profile)
     profiles = client.model(Profile)
     await profiles.create(Profile(profile_id="p1", handle="one"))
-    write_after_the_first_read(client, lambda: profiles.update(Profile.key("p1"), Profile.handle.set("two")))
-    await profiles.update(Profile.key("p1"), Profile.handle.set("three"))
-    assert (await profiles.get_or_raise("p1")).handle == "three"
+    write_after_the_first_read(
+        client, lambda: profiles.update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("two"))
+    )
+    await profiles.update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("three"))
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"))).handle == "three"
     assert await guards(profiles) == ["_unique#Profile#handle#three"]
-    write_after_the_first_read(client, lambda: profiles.update(Profile.key("p1"), Profile.seat.set(Decimal(1))))
+    write_after_the_first_read(
+        client, lambda: profiles.update(Profile.key(Profile.profile_id.eq("p1")), Profile.seat.set(Decimal(1)))
+    )
     deleted = await profiles.delete("p1")
     assert deleted is not None
     assert (deleted.handle, deleted.seat) == ("three", Decimal(1))
@@ -747,15 +768,15 @@ async def test_transactions_refuse_two_operations_on_one_item(client: dynamoxy.C
         with pytest.raises(dynamoxy.ValidationError, match=r"one Profile item twice"):
             await (
                 client.transaction()
-                .update(Profile.key("p1"), Profile.seat.set(Decimal(1)))
-                .delete(Profile.key("p1"), model=Profile)
+                .update(Profile.key(Profile.profile_id.eq("p1")), Profile.seat.set(Decimal(1)))
+                .delete(Profile.key(Profile.profile_id.eq("p1")), model=Profile)
                 .commit()
             )
         # Freeing a value and taking it in the same transaction writes its guard item twice too.
         with pytest.raises(dynamoxy.ValidationError, match=r"guard item of a value of Profile\.handle twice"):
             await (
                 client.transaction()
-                .update(Profile.key("p1"), Profile.handle.set("three"))
+                .update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("three"))
                 .create(Profile(profile_id="p2", handle="one"))
                 .commit()
             )
@@ -773,10 +794,10 @@ async def test_transaction_deletes_of_missing_items_fail_when_the_item_is_create
     write_after_the_first_read(client, lambda: profiles.create(Profile(profile_id="p1", handle="one")))
     with pytest.raises(dynamoxy.TransactionCanceledError):  # noqa: PT012 - the block commits
         async with client.transaction() as tx:
-            tx.delete(Profile.key("p1"), model=Profile)
+            tx.delete(Profile.key(Profile.profile_id.eq("p1")), model=Profile)
             tx.create(Profile(profile_id="p2", handle="two"))
-    assert (await profiles.get_or_raise("p1")).handle == "one"
-    assert await profiles.get("p2") is None, "the rest of the transaction was not applied"
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"))).handle == "one"
+    assert await profiles.get(Profile.profile_id.eq("p2")) is None, "the rest of the transaction was not applied"
     assert await guards(profiles) == ["_unique#Profile#handle#one"]
 
 
@@ -785,16 +806,16 @@ async def test_transactions_delete_missing_items_and_create_them(client: dynamox
     profiles = client.model(Profile)
     # The delete finds no item: the create, which requires that none is stored, checks it alone.
     async with client.transaction() as tx:
-        tx.delete(Profile.key("p1"), model=Profile)
+        tx.delete(Profile.key(Profile.profile_id.eq("p1")), model=Profile)
         tx.create(Profile(profile_id="p1", handle="one"))
-    assert (await profiles.get_or_raise("p1")).handle == "one"
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"))).handle == "one"
     assert await guards(profiles) == ["_unique#Profile#handle#one"]
     # Two deletes of a missing key: one check that it is still missing.
     with dynamoxy.collect() as collected:
         await (
             client.transaction()
-            .delete(Profile.key("p2"), model=Profile)
-            .delete(Profile.key("p2"), model=Profile)
+            .delete(Profile.key(Profile.profile_id.eq("p2")), model=Profile)
+            .delete(Profile.key(Profile.profile_id.eq("p2")), model=Profile)
             .commit()
         )
     assert collected.by_operation()["TransactWriteItems"] == 1
@@ -804,13 +825,17 @@ async def test_transactions_explain_unique_values_changed_after_the_read(client:
     await client.create_tables(Profile)
     profiles = client.model(Profile)
     await profiles.create(Profile(profile_id="p1", handle="one"))
-    write_after_the_first_read(client, lambda: profiles.update(Profile.key("p1"), Profile.handle.set("two")))
+    write_after_the_first_read(
+        client, lambda: profiles.update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("two"))
+    )
     with pytest.raises(dynamoxy.TransactionCanceledError) as caught:
-        await client.transaction().update(Profile.key("p1"), Profile.handle.set("three")).commit()
+        await (
+            client.transaction().update(Profile.key(Profile.profile_id.eq("p1")), Profile.handle.set("three")).commit()
+        )
     error = next(error for error in caught.value.errors if error is not None)
     assert type(error) is dynamoxy.ConditionalCheckFailedError
     assert "another writer changed the item's unique values after it was read: retry" in str(error)
-    assert (await profiles.get_or_raise("p1")).handle == "two"
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"))).handle == "two"
 
 
 class TenantUser(Model, table="tenant_users"):
@@ -834,15 +859,25 @@ async def test_updates_of_fields_a_unique_template_reads_move_its_guard(client: 
     await users.create(TenantUser(tenant_id="t1", user_id="u2", email="ada@example.com"))
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await users.create(TenantUser(tenant_id="t1", user_id="u3", email="ada@lovelace.org"))
-    await users.update(TenantUser.key("t1", "u1"), TenantUser.email.set("countess@example.com"))
+    await users.update(
+        TenantUser.key(TenantUser.tenant_id.eq("t1"), TenantUser.user_id.eq("u1")),
+        TenantUser.email.set("countess@example.com"),
+    )
     assert (await users.verify_unique()).ok
     with pytest.raises(dynamoxy.UniqueConstraintError):
-        await users.update(TenantUser.key("t1", "u2"), TenantUser.email.set("countess@example.com"))
+        await users.update(
+            TenantUser.key(TenantUser.tenant_id.eq("t1"), TenantUser.user_id.eq("u2")),
+            TenantUser.email.set("countess@example.com"),
+        )
     async with client.transaction() as tx:
-        tx.update(TenantUser.key("t1", "u1"), TenantUser.email.set("ada@lovelace.org"), model=TenantUser)
+        tx.update(
+            TenantUser.key(TenantUser.tenant_id.eq("t1"), TenantUser.user_id.eq("u1")),
+            TenantUser.email.set("ada@lovelace.org"),
+            model=TenantUser,
+        )
     assert (await users.verify_unique()).ok
     await users.create(TenantUser(tenant_id="t1", user_id="u4", email="countess@example.com"))
-    await users.delete(TenantUser.key("t1", "u1"))
+    await users.delete(TenantUser.key(TenantUser.tenant_id.eq("t1"), TenantUser.user_id.eq("u1")))
     assert (await users.verify_unique()).ok
     await users.create(TenantUser(tenant_id="t1", user_id="u5", email="ada@lovelace.org"))
     assert (await users.verify_unique()).ok

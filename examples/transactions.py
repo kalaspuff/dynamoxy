@@ -46,8 +46,8 @@ async def transfer(db: dynamoxy.Client, transfer_id: str, source: str, target: s
     """
     async with db.transaction(token=transfer_id) as tx:
         tx.create(Transfer(transfer_id=transfer_id, source=source, target=target, amount=amount))
-        tx.update(Account.key(source), Account.balance.add(-amount), condition=Account.balance >= amount)
-        tx.update(Account.key(target), Account.balance.add(amount))
+        tx.update(Account.account_id.eq(source), Account.balance.add(-amount), condition=Account.balance >= amount)
+        tx.update(Account.account_id.eq(target), Account.balance.add(amount))
         tx.create(LedgerEntry(account_id=source, transfer_id=transfer_id, amount=-amount))
         tx.create(LedgerEntry(account_id=target, transfer_id=transfer_id, amount=amount))
 
@@ -76,7 +76,9 @@ async def main(client: dynamoxy.Client | None = None) -> tuple[Decimal, Decimal]
         except dynamoxy.IdempotentParameterMismatchError:
             print("that transfer id is taken by a different transfer")
 
-        alice, bob = await db.transact_get(dynamoxy.Get(Account, "alice"), dynamoxy.Get(Account, "bob"))
+        alice, bob = await db.transact_get(
+            dynamoxy.Get(Account, Account.account_id.eq("alice")), dynamoxy.Get(Account, Account.account_id.eq("bob"))
+        )
         assert alice is not None and bob is not None
         print(f"alice={alice.balance} bob={bob.balance}")
         return alice.balance, bob.balance

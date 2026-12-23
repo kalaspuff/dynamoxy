@@ -37,7 +37,7 @@ async def clients(client: dynamoxy.Client, client_factory: ClientFactory) -> tup
 
 
 async def name_of_p1() -> str:
-    player = await Player.get("p1")
+    player = await Player.get(Player.player_id.eq("p1"))
     assert player is not None
     return player.name
 
@@ -52,12 +52,12 @@ async def test_explicit_wins_over_a_scope_and_a_scope_over_the_default(
         assert scoped is a
         assert dynamoxy.current_client() is a
         assert await name_of_p1() == "A"
-        found = await Player.get(b, "p1")
+        found = await Player.get(b, Player.player_id.eq("p1"))
         assert found is not None
         assert found.name == "B", "a client passed explicitly wins over the scope"
-        assert [p.name for p in await Player.query(b, player_id="p1").all()] == ["B"]
+        assert [p.name for p in await Player.query(b, Player.player_id.eq("p1")).all()] == ["B"]
         assert [p.name for p in await Player.scan(b).all()] == ["B"]
-        assert [p.name for p in await Player.query(player_id="p1").all()] == ["A"]
+        assert [p.name for p in await Player.query(Player.player_id.eq("p1")).all()] == ["A"]
         assert [p.name for p in await Player.scan().all()] == ["A"]
     assert dynamoxy.current_client() is b
     assert await name_of_p1() == "B"
@@ -77,8 +77,8 @@ async def test_create_without_a_client(clients: tuple[dynamoxy.Client, dynamoxy.
     assert {p.player_id for p in await a.model(Player).scan().all()} == {"p1", "p2", "p3"}
     assert {p.player_id for p in await b.model(Player).scan().all()} == {"p1", "p4"}
     assert explicit.is_loaded
-    assert await a.model(Account).get("a1") == account
-    assert await b.model(Account).get("a2") is not None
+    assert await a.model(Account).get(dynamoxy.attr(Account.account_id).eq("a1")) == account
+    assert await b.model(Account).get(dynamoxy.attr(Account.account_id).eq("a2")) is not None
 
 
 async def test_scopes_nest_and_reset(clients: tuple[dynamoxy.Client, dynamoxy.Client]) -> None:
@@ -199,9 +199,9 @@ async def test_calls_without_a_client_fail_before_any_io(client: dynamoxy.Client
         with pytest.raises(
             RuntimeError, match=r"^Player\.get\(\) needs a client: pass one \(`await Player\.get\(client"
         ):
-            await Player.get("p1")
+            await Player.get(Player.player_id.eq("p1"))
         with pytest.raises(RuntimeError, match=r"Player\.query\(\) needs a client: .*" + hint):
-            Player.query(player_id="p1")
+            Player.query(Player.player_id.eq("p1"))
         with pytest.raises(RuntimeError, match=r"Player\.scan\(\) needs a client: .*" + hint):
             Player.scan()
         with pytest.raises(RuntimeError, match=r"Player\.create\(\) needs a client: .*" + hint):
@@ -209,19 +209,19 @@ async def test_calls_without_a_client_fail_before_any_io(client: dynamoxy.Client
         with pytest.raises(RuntimeError, match=r"Player\.create\(\) needs a client: .*" + hint):
             await Player(player_id="p1", name="Ada").create()
         with pytest.raises(RuntimeError, match=r"Account\.get\(\) needs a client"):
-            await Account.get("a1")
+            await Account.get(dynamoxy.attr(Account.account_id).eq("a1"))
         with pytest.raises(RuntimeError, match=r"^Player\.get_or_raise\(\) needs a client: .*" + hint):
-            await Player.get_or_raise("p1")
+            await Player.get_or_raise(Player.player_id.eq("p1"))
         with pytest.raises(RuntimeError, match=r"^Player\.exists\(\) needs a client: .*" + hint):
-            await Player.exists("p1")
+            await Player.exists(Player.player_id.eq("p1"))
         with pytest.raises(
             RuntimeError, match=r"^Account\.batch_get\(\) needs a client: \(?.*`await Account\.batch_get\(client, \["
         ):
-            await Account.batch_get(["a1"])
+            await Account.batch_get([dynamoxy.attr(Account.account_id).eq("a1")])
         with pytest.raises(TypeError, match=r"Player\.create\(\) takes a dynamoxy\.Client first, got str"):
             await Player.create("p1", name="Ada")  # type: ignore[call-overload]
         with pytest.raises(TypeError, match=r"Player\.query\(\) takes a dynamoxy\.Client first, got NoneType"):
-            Player.query(None, player_id="p1")  # type: ignore[call-overload]
+            Player.query(None, Player.player_id.eq("p1"))  # type: ignore[call-overload]
         for method in ("save", "delete", "refresh"):
             with pytest.raises(RuntimeError, match=rf"Player\.{method}\(\): .*no client is set.*" + hint):
                 await getattr(Player(player_id="p1", name="Ada"), method)()
@@ -235,7 +235,7 @@ async def test_instances_stay_bound_to_the_client_that_read_them(
 ) -> None:
     a, b = clients
     with dynamoxy.use(a):
-        player = await Player.get("p1")
+        player = await Player.get(Player.player_id.eq("p1"))
         created = await Player.create(player_id="p2", name="Cy")
     assert player is not None
     dynamoxy.set_default_client(b)
@@ -243,10 +243,10 @@ async def test_instances_stay_bound_to_the_client_that_read_them(
         player.name = "A2"
         await player.save()  # through a, which read it
         await created.increment(Player.score)
-    assert (await a.model(Player).get_or_raise("p1")).name == "A2"
-    assert (await a.model(Player).get_or_raise("p2")).score == 1
-    assert (await b.model(Player).get_or_raise("p1")).name == "B"
-    assert await b.model(Player).get("p2") is None
+    assert (await a.model(Player).get_or_raise(Player.player_id.eq("p1"))).name == "A2"
+    assert (await a.model(Player).get_or_raise(Player.player_id.eq("p2"))).score == 1
+    assert (await b.model(Player).get_or_raise(Player.player_id.eq("p1"))).name == "B"
+    assert await b.model(Player).get(Player.player_id.eq("p2")) is None
 
 
 async def test_unbound_instances_use_the_current_client(clients: tuple[dynamoxy.Client, dynamoxy.Client]) -> None:
@@ -256,7 +256,7 @@ async def test_unbound_instances_use_the_current_client(clients: tuple[dynamoxy.
         assert await new.save() is new  # as a.model(Player).save(new): creates it, and binds it
         assert new.is_loaded
     await new.increment(Player.score)  # bound to a now, outside the scope too
-    assert (await a.model(Player).get_or_raise("p2")).score == 1
+    assert (await a.model(Player).get_or_raise(Player.player_id.eq("p2"))).score == 1
 
     dynamoxy.set_default_client(b)
     stale = Player(player_id="p1", name="ignored")
@@ -264,12 +264,12 @@ async def test_unbound_instances_use_the_current_client(clients: tuple[dynamoxy.
     assert stale.name == "B"
     unbound = Player(player_id="p1", name="B")
     assert await unbound.delete() is not None
-    assert await b.model(Player).get("p1") is None
-    assert await a.model(Player).get("p1") is not None
+    assert await b.model(Player).get(Player.player_id.eq("p1")) is None
+    assert await a.model(Player).get(Player.player_id.eq("p1")) is not None
 
     account = Account(account_id="a1", owner="Ada", handle="ada")
     await account.save()
-    assert await b.model(Account).get("a1") == account
+    assert await b.model(Account).get(dynamoxy.attr(Account.account_id).eq("a1")) == account
 
 
 async def test_clearing_the_default(client: dynamoxy.Client) -> None:
@@ -279,7 +279,7 @@ async def test_clearing_the_default(client: dynamoxy.Client) -> None:
     with pytest.raises(RuntimeError, match=r"dynamoxy\.current_client\(\): no client is set"):
         dynamoxy.current_client()
     with pytest.raises(RuntimeError, match="needs a client"):
-        await Player.get("p1")
+        await Player.get(Player.player_id.eq("p1"))
 
 
 def test_use_and_set_default_client_take_only_clients() -> None:
@@ -297,4 +297,4 @@ async def test_a_closed_default_client_raises_shutdown_error(client_factory: Cli
     closed = client_factory()
     await closed.close()
     with dynamoxy.use(closed), pytest.raises(dynamoxy.ShutdownError):
-        await Player.get("p1")
+        await Player.get(Player.player_id.eq("p1"))

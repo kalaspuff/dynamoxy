@@ -49,7 +49,7 @@ def make_user(user_id: str = PERSON, email: str = EMAIL) -> User:
 
 async def test_missing_items(users: dynamoxy.Repository[User]) -> None:
     with pytest.raises(dynamoxy.ItemNotFoundError) as caught:
-        await users.get_or_raise(PERSON)
+        await users.get_or_raise(User.user_id.eq(PERSON))
     assert_private(caught.value, PERSON)
     assert caught.value.key == {"user_id": PERSON}
     assert "(see .key)" in str(caught.value)
@@ -75,7 +75,7 @@ async def test_conflicts(users: dynamoxy.Repository[User]) -> None:
     assert caught.value.item is not None
     assert caught.value.item["email"] == EMAIL
 
-    stale = await users.get_or_raise(PERSON)
+    stale = await users.get_or_raise(User.user_id.eq(PERSON))
     await users.save(user)
     stale.name = "Augusta"
     with pytest.raises(dynamoxy.VersionConflictError) as conflict:
@@ -112,7 +112,7 @@ async def test_stored_items_that_do_not_decode(client: dynamoxy.Client, users: d
     wallets = client.model(Wallet)
     await wallets.table.put({"owner": PERSON, "balance": "secret-balance"})  # another writer
     with pytest.raises(dynamoxy.ItemDecodeError) as caught:
-        await wallets.get(PERSON)
+        await wallets.get(Wallet.owner.eq(PERSON))
     assert_private(caught.value, PERSON, "secret-balance")
     assert caught.value.key == {"owner": PERSON}
     assert [(problem.path, problem.value) for problem in caught.value.errors] == [("balance", "secret-balance")]
@@ -125,7 +125,7 @@ async def test_refused_ranges_leave_out_their_bounds(client: dynamoxy.Client) ->
     await client.create_tables(Event)
     events = client.model(Event)
     await events.create(Event(stream="s", seq=1, kind="k"))
-    query = events.query(stream="s")
+    query = events.query(Event.stream.eq("s"))
     for build in (
         lambda: query.where(Event.seq.between(99_999_001, 99_999_000)),
         lambda: query.filter(Event.kind.between(EMAIL, PERSON)),
@@ -244,7 +244,7 @@ async def test_pydantic_messages_leave_map_keys_out(client: dynamoxy.Client) -> 
     assert_private(caught.value, PERSON)
     await scores.table.put({"board": "c", "nested": [{PERSON: -1}]})
     with pytest.raises(dynamoxy.ItemDecodeError, match=r"nested\[0\]\.<key>: Input should be greater") as caught:
-        await scores.get("c")
+        await scores.get(dynamoxy.attr(PydanticScores.board).eq("c"))
     assert_private(caught.value, PERSON)
     # A RootModel document locates its problems in the root value.
     codec = dynamoxy.codecs.resolve_codec(PointsRoot)
@@ -267,7 +267,7 @@ async def test_pydantic_messages_name_fields_read_under_a_validation_alias(clien
     labelled = client.model(Labelled)
     await labelled.table.put({"labelled_id": "l1", "name": {PERSON: -1}})
     with pytest.raises(dynamoxy.ItemDecodeError, match=r"label\.<key>: Input should be greater") as caught:
-        await labelled.get("l1")
+        await labelled.get(dynamoxy.attr(Labelled.labelled_id).eq("l1"))
     assert_private(caught.value, PERSON)
 
 

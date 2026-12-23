@@ -128,7 +128,7 @@ from dynamoxy.errors import (
     cancellation_reasons,
 )
 from dynamoxy.events import Event, EventHook, EventKind, LoggingConfig
-from dynamoxy.expressions import Condition, F, Path, UpdateAction, and_, attr, condition, not_, or_
+from dynamoxy.expressions import Condition, F, KeyValue, Path, UpdateAction, and_, attr, condition, not_, or_
 from dynamoxy.middleware import CallNext, HookContext, Middleware, Request, Response
 from dynamoxy.models import (
     Document,
@@ -226,6 +226,7 @@ __all__ = [
     "ItemTooLargeError",
     "JsonValue",
     "KeyTemplate",
+    "KeyValue",
     "LimitExceededError",
     "LocalIndex",
     "LoggingConfig",

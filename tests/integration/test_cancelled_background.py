@@ -53,7 +53,7 @@ async def test_a_close_cancelled_while_it_waits_for_hooks_closes_the_client() ->
         assert client.closed, "a cancelled close() must not leave the client open (and its event pump running)"
         release.set()
     with pytest.raises(dynamoxy.ShutdownError):
-        await client.model(Event).get(stream="s", seq=1)
+        await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1))
 
 
 @pytest.mark.parametrize(
@@ -61,7 +61,9 @@ async def test_a_close_cancelled_while_it_waits_for_hooks_closes_the_client() ->
     [
         pytest.param(lambda events: events.scan().segments(4).page_size(2).all(), id="parallel-scan"),
         pytest.param(lambda events: events.scan().page_size(2).prefetch(2).all(), id="prefetch"),
-        pytest.param(lambda events: events.query(stream="s").page_size(2).prefetch(2).all(), id="prefetch-query"),
+        pytest.param(
+            lambda events: events.query(Event.stream.eq("s")).page_size(2).prefetch(2).all(), id="prefetch-query"
+        ),
     ],
 )
 async def test_a_request_that_raises_cancelled_error_ends_a_background_read(
@@ -125,7 +127,7 @@ async def test_a_cancelled_flush_does_not_put_back_a_write_that_a_newer_one_repl
     remove()
     assert len(writer) == 0, "the cancelled write was replaced by the one written since"
     await writer.flush()
-    stored = await events.get(stream="s", seq=1, consistent=True)
+    stored = await events.get(Event.stream.eq("s"), Event.seq.eq(1), consistent=True)
     assert stored is not None
     assert stored.kind == "new"
 
@@ -154,7 +156,7 @@ async def test_a_cancelled_flush_puts_back_the_writes_nothing_replaced(
     remove()
     assert len(writer) == 2
     await writer.flush()
-    assert [(event.seq, event.kind) for event in await events.query(stream="s").all()] == [(1, "a"), (2, "c")]
+    assert [(event.seq, event.kind) for event in await events.query(Event.stream.eq("s")).all()] == [(1, "a"), (2, "c")]
 
 
 async def test_calls_made_before_close_finish(client_factory: ClientFactory) -> None:
@@ -169,9 +171,9 @@ async def test_calls_made_before_close_finish(client_factory: ClientFactory) -> 
     results = await asyncio.gather(*calls, return_exceptions=True)
     assert [result for result in results if isinstance(result, BaseException)] == []
     with pytest.raises(dynamoxy.ShutdownError):
-        await events.get(stream="s", seq=1)
+        await events.get(Event.stream.eq("s"), Event.seq.eq(1))
     reader = client_factory(store=client.store) if client.store is not None else client_factory()
-    assert len(await reader.model(Event).query(stream="s").all()) == 300
+    assert len(await reader.model(Event).query(Event.stream.eq("s")).all()) == 300
 
 
 async def test_a_flush_leaves_out_writes_that_a_newer_one_replaced(
@@ -204,7 +206,7 @@ async def test_a_flush_leaves_out_writes_that_a_newer_one_replaced(
     remove()
     assert requests[0] == [1]
     assert sorted(requests[1:]) == [[1], [2]], "the second flush left out seq 1, which the third replaced"
-    assert [(event.seq, event.kind) for event in await events.query(stream="s").all()] == [(1, "c"), (2, "b")]
+    assert [(event.seq, event.kind) for event in await events.query(Event.stream.eq("s")).all()] == [(1, "c"), (2, "b")]
 
 
 async def test_a_block_that_raised_flushes_no_more_writes(
@@ -223,9 +225,9 @@ async def test_a_block_that_raised_flushes_no_more_writes(
     for seq in range(2, 6):
         await writer.put(Event(stream="s", seq=seq, kind="a"))
     assert len(writer) == 5
-    assert await events.query(stream="s").all() == []
+    assert await events.query(Event.stream.eq("s")).all() == []
     await writer.flush()
-    assert len(await events.query(stream="s").all()) == 5
+    assert len(await events.query(Event.stream.eq("s")).all()) == 5
     await writer.put(Event(stream="u", seq=1, kind="a"))  # flush() turned automatic flushing on again
     await writer.put(Event(stream="u", seq=2, kind="a"))
     assert len(writer) == 0
@@ -241,7 +243,7 @@ def test_a_client_entered_in_an_earlier_event_loop_closes_in_another() -> None:
     asyncio.run(client.close())
     assert client.closed
     with pytest.raises(dynamoxy.ShutdownError):
-        asyncio.run(client.model(Event).get(stream="s", seq=1))
+        asyncio.run(client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(1)))
 
 
 async def test_an_entered_client_dropped_without_close_is_collected_with_a_warning() -> None:

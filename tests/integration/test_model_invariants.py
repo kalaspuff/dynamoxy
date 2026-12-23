@@ -375,7 +375,7 @@ class Step:
         instance = self.instance
         actions_built = [action.build(model) for action in self.chosen]
         condition = model.name == self.condition if self.condition is not None else None
-        target = instance if instance is not None else model.key(self.member_id)
+        target = instance if instance is not None else model.key(model.member_id.eq(self.member_id))
         if self.style == "instance":
             scoped = machine.scoped
             match self.kind:
@@ -403,7 +403,7 @@ class Step:
     def add_to(self, transaction: dynamoxy.Transaction, machine: MemberMachine) -> None:
         model = machine.model
         instance = self.instance
-        target = instance if instance is not None else model.key(self.member_id)
+        target = instance if instance is not None else model.key(model.member_id.eq(self.member_id))
         match self.kind:
             case "create":
                 transaction.create(instance)
@@ -466,7 +466,7 @@ class MemberMachine(InvariantMachine):
             assert item.get("version"), "every item has a version"
 
     async def read_back(self, step: Any) -> Any:
-        return await self.repository.get(step.key, consistent=True)
+        return await self.repository.get(self.model.member_id.eq(step.key), consistent=True)
 
     # ---- rules: instances ---------------------------------------------------------------------
 
@@ -496,9 +496,9 @@ class MemberMachine(InvariantMachine):
     def load(self, member_id: str, scoped: bool) -> Held:
         """A read by key (``None`` when nothing is stored: then a fresh instance)."""
         read = (
-            self.scoped(self.model.get(member_id, consistent=True))
+            self.scoped(self.model.get(self.model.member_id.eq(member_id), consistent=True))
             if scoped
-            else self.repository.get(member_id, consistent=True)
+            else self.repository.get(self.model.member_id.eq(member_id), consistent=True)
         )
         member = self.run(read)
         if member is None:
@@ -515,7 +515,7 @@ class MemberMachine(InvariantMachine):
     )
     def project(self, member_id: str, fields: set[str]) -> Held:
         """A partial instance: ``project(..., as_model=True)`` of some fields."""
-        query = self.repository.query(member_id=member_id).project(
+        query = self.repository.query(self.model.member_id.eq(member_id)).project(
             *(getattr(self.model, name) for name in sorted(fields)), as_model=True
         )
         member = self.run(query.first())
@@ -540,7 +540,7 @@ class MemberMachine(InvariantMachine):
         self.run(self.repository.refresh(member))
         held.pending = []  # it holds the item as stored: nothing of its own is pending (ADR 0046)
         assert values_of(member) == self.reference[member.member_id]
-        stored = self.run(self.repository.get(member.member_id, consistent=True))
+        stored = self.run(self.repository.get(self.model.member_id.eq(member.member_id), consistent=True))
         assert as_dict(stored) == as_dict(member)
 
     @rule(held=held, email=st.sampled_from(EMAILS), handle=st.sampled_from(HANDLES), name=st.sampled_from(NAMES))

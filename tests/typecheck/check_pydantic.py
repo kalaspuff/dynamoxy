@@ -56,12 +56,18 @@ async def reads(client: dynamoxy.Client) -> None:
     record = await ArticleRecord.create(client, article_id="a1", slug="hello", title="Hello", author="ada")
     assert_type(record, ArticleRecord)
     await ArticleRecord.create(client, article_id="a1", slug="hello", author="ada")  # type: ignore[call-overload]
-    assert_type(await ArticleRecord.get(client, "a1"), ArticleRecord | None)
-    assert_type(await ArticleRecord.get_or_raise(client, "a1"), ArticleRecord)
-    assert_type(await ArticleRecord.exists(client, "a1"), bool)
-    assert_type(await ArticleRecord.batch_get(client, ["a1"]), list[ArticleRecord])
-    by_author = ArticleRecord.query(client, index=ArticleRecord.by_author, author="ada")
+    assert_type(await ArticleRecord.get(client, dynamoxy.attr(ArticleRecord.article_id).eq("a1")), ArticleRecord | None)
+    assert_type(
+        await ArticleRecord.get_or_raise(client, dynamoxy.attr(ArticleRecord.article_id).eq("a1")), ArticleRecord
+    )
+    assert_type(await ArticleRecord.exists(client, dynamoxy.attr(ArticleRecord.article_id).eq("a1")), bool)
+    assert_type(
+        await ArticleRecord.batch_get(client, [dynamoxy.attr(ArticleRecord.article_id).eq("a1")]), list[ArticleRecord]
+    )
+    by_author = ArticleRecord.query(
+        client, dynamoxy.attr(ArticleRecord.author).eq("ada"), index=ArticleRecord.by_author
+    )
     assert_type(by_author, dynamoxy.Query[ArticleRecord])
     with dynamoxy.use(client):
-        assert_type(await Draft.get_or_raise("a2"), Draft)
-        assert_type(await Draft.batch_get(["a2"]), list[Draft])
+        assert_type(await Draft.get_or_raise(dynamoxy.attr(Draft.article_id).eq("a2")), Draft)
+        assert_type(await Draft.batch_get([dynamoxy.attr(Draft.article_id).eq("a2")]), list[Draft])

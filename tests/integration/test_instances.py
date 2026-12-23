@@ -70,14 +70,14 @@ async def players(client: dynamoxy.Client) -> dynamoxy.Repository[Player]:
 
 async def test_save_writes_the_changes_of_a_loaded_instance(players: dynamoxy.Repository[Player]) -> None:
     await players.create(Player(player_id="p1", name="Ada"))
-    player = await players.get_or_raise("p1")
+    player = await players.get_or_raise(Player.player_id.eq("p1"))
     loaded_version = player.version
     player.name = "Ada Lovelace"
     player.score = 7
     assert await player.save() is player
     assert player.rank == "SCORE#00000007", "derived fields are maintained"
     assert player.version not in (None, loaded_version), "a new version token"
-    assert await players.get_or_raise("p1") == player
+    assert await players.get_or_raise(Player.player_id.eq("p1")) == player
 
 
 async def test_instances_are_bound_once_a_repository_wrote_them(players: dynamoxy.Repository[Player]) -> None:
@@ -88,7 +88,7 @@ async def test_instances_are_bound_once_a_repository_wrote_them(players: dynamox
     await players.save(player)  # creates it (saving a new instance of a versioned model requires absence)
     player.name = "Bo"
     await player.save()
-    assert (await players.get_or_raise("p1")).name == "Bo"
+    assert (await players.get_or_raise(Player.player_id.eq("p1"))).name == "Bo"
 
 
 async def test_models_create_items_from_field_values(client: dynamoxy.Client) -> None:
@@ -101,7 +101,7 @@ async def test_models_create_items_from_field_values(client: dynamoxy.Client) ->
     assert user.visits == 0
     assert re.fullmatch(r"[0-9a-f]{16}", user.version or ""), "a random version token"
     assert user.created_at is not None
-    assert await client.model(User).get_or_raise("u1") == user
+    assert await client.model(User).get_or_raise(User.user_id.eq("u1")) == user
     created_version = user.version
     await user.increment(User.visits)  # bound to client.model(User)
     assert user.visits == 1
@@ -152,9 +152,9 @@ async def test_instances_create_themselves(client: dynamoxy.Client) -> None:
     assert ada.is_loaded
     assert re.fullmatch(r"[0-9a-f]{16}", ada.version or "")
     assert ada.created_at is not None
-    assert await client.model(User).get_or_raise("u1") == ada
+    assert await client.model(User).get_or_raise(User.user_id.eq("u1")) == ada
     await ada.increment(User.visits)  # bound to client.model(User)
-    assert (await client.model(User).get_or_raise("u1")).visits == 1
+    assert (await client.model(User).get_or_raise(User.user_id.eq("u1"))).visits == 1
     with pytest.raises(dynamoxy.ItemAlreadyExistsError):
         await User(user_id="u1", email="bo@example.com", name="Bo").create(client)
     with pytest.raises(dynamoxy.UniqueConstraintError):
@@ -192,7 +192,7 @@ async def test_pydantic_instances_create_themselves(client: dynamoxy.Client) -> 
     assert account.version is not None
     assert account.is_loaded
     await account.increment(dynamoxy.attr(Account.balance), 5)
-    assert (await Account.get(client, "a1")) == account
+    assert (await Account.get(client, dynamoxy.attr(Account.account_id).eq("a1"))) == account
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await Account(account_id="a2", owner="Bo", handle="ada").create(client)
 
@@ -220,7 +220,7 @@ async def test_create_runs_save_hooks(client: dynamoxy.Client) -> None:
     await client.create_tables(Note)
     note = await Note.create(client, note_id="n1", text=" hi ")
     assert note.text == "hi"
-    assert (await client.model(Note).get_or_raise("n1")).text == "hi"
+    assert (await client.model(Note).get_or_raise(Note.note_id.eq("n1"))).text == "hi"
     assert calls == ["before_save ' hi '", "client before_save (create)", "after_save"]
 
 
@@ -231,7 +231,7 @@ async def test_create_takes_the_client_first_so_a_field_may_be_named_client(clie
 
     await client.create_tables(Invoice)
     invoice = await Invoice.create(client, invoice_id="i1", client="ACME")
-    assert (await client.model(Invoice).get_or_raise("i1")).client == invoice.client == "ACME"
+    assert (await client.model(Invoice).get_or_raise(Invoice.invoice_id.eq("i1"))).client == invoice.client == "ACME"
 
 
 async def test_pydantic_models_create_items(client: dynamoxy.Client) -> None:
@@ -241,7 +241,7 @@ async def test_pydantic_models_create_items(client: dynamoxy.Client) -> None:
     assert account.version is not None
     assert account.is_loaded
     await account.increment(dynamoxy.attr(Account.balance), 5)
-    assert (await client.model(Account).get_or_raise("a1")).balance == 5
+    assert (await client.model(Account).get_or_raise(dynamoxy.attr(Account.account_id).eq("a1"))).balance == 5
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await Account.create(client, account_id="a2", owner="Bo", handle="ada")
     contact = await ContactRecord.create(client, contact_id="c1", email="ada@example.com", name=" Ada ")
@@ -258,29 +258,29 @@ async def test_models_read_items_by_key_and_by_partition(client: dynamoxy.Client
         await Order.create(client, customer_id="c1", order_id=f"o{n}", placed_at=placed_at, total=Decimal(n))
         for n in range(3)
     ]
-    found = await Order.get(client, customer_id="c1", order_id="o1")
+    found = await Order.get(client, Order.customer_id.eq("c1"), Order.order_id.eq("o1"))
     assert_type(found, Order | None)
     assert found is not None
     assert found == orders[1]
     assert found.is_loaded
-    assert await Order.get(client, customer_id="c1", order_id="o9") is None
-    assert await Order.get(client, customer_id="c1", order_id="o2", consistent=True) == orders[2]
-    query = Order.query(client, customer_id="c1")
+    assert await Order.get(client, Order.customer_id.eq("c1"), Order.order_id.eq("o9")) is None
+    assert await Order.get(client, Order.customer_id.eq("c1"), Order.order_id.eq("o2"), consistent=True) == orders[2]
+    query = Order.query(client, Order.customer_id.eq("c1"))
     assert_type(query, dynamoxy.Query[Order])
     assert [order.order_id for order in await query.descending().all()] == ["o2", "o1", "o0"]
-    assert await Order.query(client, customer_id="c1", consistent=True).count() == 3
+    assert await Order.query(client, Order.customer_id.eq("c1"), consistent=True).count() == 3
     await found.update(Order.status.set(OrderStatus.PAID))  # bound to client.model(Order)
-    paid = await Order.query(client, index=Order.by_status, status=OrderStatus.PAID).all()
+    paid = await Order.query(client, Order.status.eq(OrderStatus.PAID), index=Order.by_status).all()
     assert [order.order_id for order in paid] == ["o1"]
 
     ada = await User.create(client, user_id="u1", email="ada@example.com", name="Ada")
-    assert await User.get(client, "u1") == ada
-    by_email = await User.query(client, index=User.by_email, email="ada@example.com").first()
+    assert await User.get(client, User.user_id.eq("u1")) == ada
+    by_email = await User.query(client, User.email.eq("ada@example.com"), index=User.by_email).first()
     assert by_email is not None
     assert by_email.user_id == "u1"
     by_email.name = "Ada Lovelace"
     await by_email.save()  # the version check of a loaded instance
-    assert (await User.get(client, "u1", consistent=True)).name == "Ada Lovelace"  # type: ignore[union-attr]
+    assert (await User.get(client, User.user_id.eq("u1"), consistent=True)).name == "Ada Lovelace"  # type: ignore[union-attr]
     assert client.model(User) is client.model(User), "one repository per model and client"
 
 
@@ -291,20 +291,20 @@ async def test_models_read_by_key_with_get_or_raise_exists_and_batch_get(client:
         await Order.create(client, customer_id="c1", order_id=f"o{n}", placed_at=placed_at, total=Decimal(n))
         for n in range(3)
     ]
-    found = await Order.get_or_raise(client, customer_id="c1", order_id="o1", consistent=True)
+    found = await Order.get_or_raise(client, Order.customer_id.eq("c1"), Order.order_id.eq("o1"), consistent=True)
     assert_type(found, Order)
     assert found == orders[1]
     assert found.is_loaded
     with pytest.raises(dynamoxy.ItemNotFoundError):
-        await Order.get_or_raise(client, customer_id="c1", order_id="o9")
-    assert await Order.exists(client, customer_id="c1", order_id="o2") is True
-    assert await Order.exists(client, customer_id="c1", order_id="o9", consistent=True) is False
+        await Order.get_or_raise(client, Order.customer_id.eq("c1"), Order.order_id.eq("o9"))
+    assert await Order.exists(client, Order.customer_id.eq("c1"), Order.order_id.eq("o2")) is True
+    assert await Order.exists(client, Order.customer_id.eq("c1"), Order.order_id.eq("o9"), consistent=True) is False
     batch = await Order.batch_get(
         client,
         [
-            ("CUSTOMER#c1", "ORDER#o2"),
-            Order.key(customer_id="c1", order_id="o9"),
-            Order.key(customer_id="c1", order_id="o0"),
+            (Order.pk.eq("CUSTOMER#c1"), Order.sk.eq("ORDER#o2")),
+            Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o9")),
+            Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o0")),
         ],
     )
     assert_type(batch, list[Order])
@@ -313,19 +313,25 @@ async def test_models_read_by_key_with_get_or_raise_exists_and_batch_get(client:
     assert await Order.batch_get(client, [], consistent=True) == []
 
     await User.create(client, user_id="u1", email="ada@example.com", name="Ada")
-    assert not await User.exists(client, "_unique#email#ada@example.com"), "a guard item is no user"
+    assert not await User.exists(client, User.user_id.eq("_unique#email#ada@example.com")), "a guard item is no user"
 
     account = await Account.create(client, account_id="a1", owner="Ada", handle="ada")
-    assert await Account.get_or_raise(client, "a1") == account
-    assert await Account.exists(client, "a1")
-    assert await Account.batch_get(client, ["a1", "a2"], consistent=True) == [account]
+    assert await Account.get_or_raise(client, dynamoxy.attr(Account.account_id).eq("a1")) == account
+    assert await Account.exists(client, dynamoxy.attr(Account.account_id).eq("a1"))
+    assert await Account.batch_get(
+        client,
+        [dynamoxy.attr(Account.account_id).eq("a1"), dynamoxy.attr(Account.account_id).eq("a2")],
+        consistent=True,
+    ) == [account]
     with dynamoxy.use(client):
-        assert await Account.get_or_raise("a1") == account
-        assert await Account.exists("a1", consistent=True)
-        assert not await Order.exists(customer_id="c1", order_id="o9")
-        assert await Account.batch_get(["a2", "a1"]) == [account]
+        assert await Account.get_or_raise(dynamoxy.attr(Account.account_id).eq("a1")) == account
+        assert await Account.exists(dynamoxy.attr(Account.account_id).eq("a1"), consistent=True)
+        assert not await Order.exists(Order.customer_id.eq("c1"), Order.order_id.eq("o9"))
+        assert await Account.batch_get(
+            [dynamoxy.attr(Account.account_id).eq("a2"), dynamoxy.attr(Account.account_id).eq("a1")]
+        ) == [account]
         with pytest.raises(dynamoxy.ItemNotFoundError):
-            await Account.get_or_raise("a2", consistent=True)
+            await Account.get_or_raise(dynamoxy.attr(Account.account_id).eq("a2"), consistent=True)
 
 
 async def test_reads_from_the_model_refuse_bad_arguments_before_any_io(client: dynamoxy.Client) -> None:
@@ -335,31 +341,31 @@ async def test_reads_from_the_model_refuse_bad_arguments_before_any_io(client: d
     await client.create_tables(User)
     with dynamoxy.collect() as usage:
         with pytest.raises(RuntimeError, match=r"User\.get\(\) needs a client: pass one \(`await User\.get\(client"):
-            await User.get("u1")  # a key value, never a client: no client is set
+            await User.get(User.user_id.eq("u1"))  # a key value, never a client: no client is set
         with pytest.raises(TypeError, match=r"User\.query\(\) takes a dynamoxy\.Client first, got str"):
             User.query("u1")  # type: ignore[call-overload]
-        with pytest.raises(ValueError, match=r"User: the key needs user_id=\.\.\."):
+        with pytest.raises(ValueError, match=r"User: the key needs User\.user_id\.eq\(\.\.\.\)"):
             await User.get(client)
-        with pytest.raises(ValueError, match=r"User: the key needs user_id=\.\.\."):
+        with pytest.raises(ValueError, match=r"User: the key needs User\.user_id\.eq\(\.\.\.\)"):
             User.query(client)
         with pytest.raises(ValueError, match="User has no index 'by_nothing'"):
-            User.query(client, index="by_nothing", email="ada@example.com")
+            User.query(client, User.email.eq("ada@example.com"), index="by_nothing")
         with pytest.raises(TypeError, match="Base is not stored in a table"):
-            await Base.get(client, "b1")
+            await Base.get(client, Base.pk.eq("b1"))
         with pytest.raises(TypeError, match="Base is not stored in a table"):
-            Base.query(client, pk="b1")
-        with pytest.raises(ValueError, match=r"User: the key needs user_id=\.\.\."):
+            Base.query(client, Base.pk.eq("b1"))
+        with pytest.raises(ValueError, match=r"User: the key needs User\.user_id\.eq\(\.\.\.\)"):
             await User.get_or_raise(client)
-        with pytest.raises(ValueError, match=r"User: the key needs user_id=\.\.\."):
+        with pytest.raises(ValueError, match=r"User: the key needs User\.user_id\.eq\(\.\.\.\)"):
             await User.exists(client)
         with pytest.raises(
             TypeError, match=r"User\.batch_get\(\) takes the keys after the client: `await User\.batch_get"
         ):
             await User.batch_get(client)  # type: ignore[call-overload]
         with pytest.raises(TypeError, match=r"User\.batch_get\(\) takes a dynamoxy\.Client first, got str"):
-            await User.batch_get("u1", ["u1"])  # type: ignore[call-overload]
+            await User.batch_get("u1", [User.user_id.eq("u1")])  # type: ignore[call-overload]
         with pytest.raises(TypeError, match="Base is not stored in a table"):
-            await Base.batch_get(client, ["b1"])
+            await Base.batch_get(client, [Base.pk.eq("b1")])
     assert usage.calls == 0
 
 
@@ -407,13 +413,13 @@ async def test_scans_from_the_model_refuse_bad_arguments_before_any_io(client: d
 async def test_pydantic_models_read_items(client: dynamoxy.Client) -> None:
     await client.create_tables(Account)
     account = await Account.create(client, account_id="a1", owner="Ada", handle="ada")
-    found = await Account.get(client, "a1")
+    found = await Account.get(client, dynamoxy.attr(Account.account_id).eq("a1"))
     assert_type(found, Account | None)
     assert found == account
-    accounts = await Account.query(client, account_id="a1").all()
+    accounts = await Account.query(client, dynamoxy.attr(Account.account_id).eq("a1")).all()
     assert_type(accounts, list[Account])
     assert accounts == [account]
-    assert await Account.get(client, "a2") is None
+    assert await Account.get(client, dynamoxy.attr(Account.account_id).eq("a2")) is None
 
 
 async def test_model_api_names_can_still_be_stored_attributes(client: dynamoxy.Client) -> None:
@@ -439,21 +445,23 @@ async def test_model_api_names_can_still_be_stored_attributes(client: dynamoxy.C
         "query": "dynamodb",
         "get": 1,
     }
-    found = await Search.query(client, index=Search.by_query, search_query="dynamodb").first()
+    found = await Search.query(client, Search.search_query.eq("dynamodb"), index=Search.by_query).first()
     assert found is not None
     assert (found.search_id, found.fetched) == ("s1", 1)
-    filtered = await Search.query(client, search_id="s1").filter(Search.search_query.begins_with("dyn")).all()
+    filtered = (
+        await Search.query(client, Search.search_id.eq("s1")).filter(Search.search_query.begins_with("dyn")).all()
+    )
     assert filtered == [found]
     await found.update(Search.search_query.set("rust"))
-    assert (await Search.get(client, "s1")).search_query == "rust"  # type: ignore[union-attr]
+    assert (await Search.get(client, Search.search_id.eq("s1"))).search_query == "rust"  # type: ignore[union-attr]
     await SearchRecord.create(client, record_id="r1", search_query="dynamodb")
     assert (await client.table("search_records").get({"record_id": "r1"}) or {}).get("query") == "dynamodb"
-    assert (await SearchRecord.get(client, "r1")).search_query == "dynamodb"  # type: ignore[union-attr]
+    assert (await SearchRecord.get(client, dynamoxy.attr(SearchRecord.record_id).eq("r1"))).search_query == "dynamodb"  # type: ignore[union-attr]
 
 
 async def test_save_checks_versions_and_conditions(players: dynamoxy.Repository[Player]) -> None:
     player = await players.create(Player(player_id="p1", name="Ada"))
-    stale = await players.get_or_raise("p1")
+    stale = await players.get_or_raise(Player.player_id.eq("p1"))
     player.name = "Bo"
     await player.save()
     stale.name = "Stale"
@@ -466,7 +474,7 @@ async def test_save_checks_versions_and_conditions(players: dynamoxy.Repository[
     with pytest.raises(dynamoxy.ConditionalCheckFailedError) as caught:
         await stale.save(condition=Player.score > 0)
     assert not isinstance(caught.value, dynamoxy.VersionConflictError)
-    assert (await players.get_or_raise("p1")).name == "Cy"
+    assert (await players.get_or_raise(Player.player_id.eq("p1"))).name == "Cy"
 
 
 async def test_items_stored_before_the_model_had_a_version_can_be_saved(
@@ -475,28 +483,28 @@ async def test_items_stored_before_the_model_had_a_version_can_be_saved(
     # As stored by the application before it added `version: Attr[str] = dynamoxy.version()`.
     legacy = {"player_id": "p1", "name": "Ada", "board": "global", "score": 0, "rank": "SCORE#00000000"}
     await client.table("players").put(legacy)
-    player = await players.get_or_raise("p1")
-    stale = await players.get_or_raise("p1")
+    player = await players.get_or_raise(Player.player_id.eq("p1"))
+    stale = await players.get_or_raise(Player.player_id.eq("p1"))
     assert (player.version, player.is_loaded) == (None, True)
     player.name = "Ada L."
     await player.save()  # the stored item must still have no version: it gets its first one
     assert player.version is not None
-    assert (await players.get_or_raise("p1")).version == player.version
+    assert (await players.get_or_raise(Player.player_id.eq("p1"))).version == player.version
     stale.name = "Stale"
     with pytest.raises(dynamoxy.VersionConflictError, match=f"stored version {player.version}, expected no version"):
         await stale.save()
     await client.table("players").put({**legacy, "player_id": "p2"})
-    gone = await players.get_or_raise("p2")
+    gone = await players.get_or_raise(Player.player_id.eq("p2"))
     await client.table("players").delete({"player_id": "p2"})
     with pytest.raises(dynamoxy.VersionConflictError, match="was deleted after it was loaded"):
         await gone.save()
-    assert await players.get("p2") is None, "not created again"
+    assert await players.get(Player.player_id.eq("p2")) is None, "not created again"
     await client.table("players").put({**legacy, "player_id": "p3"})
-    in_transaction = await players.get_or_raise("p3")
+    in_transaction = await players.get_or_raise(Player.player_id.eq("p3"))
     async with client.transaction() as tx:
         tx.save(in_transaction)
     assert in_transaction.version is not None
-    assert (await players.get_or_raise("p3")).version == in_transaction.version
+    assert (await players.get_or_raise(Player.player_id.eq("p3"))).version == in_transaction.version
 
 
 async def test_delete_through_the_instance(client: dynamoxy.Client, players: dynamoxy.Repository[Player]) -> None:
@@ -506,7 +514,7 @@ async def test_delete_through_the_instance(client: dynamoxy.Client, players: dyn
     assert deleted is not player, "the item as it was stored"
     assert deleted.name == "Ada"
     assert not player.is_loaded
-    assert await players.get("p1") is None
+    assert await players.get(Player.player_id.eq("p1")) is None
     await client.create_tables(Event)
     events = client.model(Event)
     event = await events.create(Event(stream="s", seq=1, kind="k"))
@@ -515,7 +523,7 @@ async def test_delete_through_the_instance(client: dynamoxy.Client, players: dyn
     assert await event.delete(condition=Event.kind == "k") is not None
     assert await event.delete() is None, "nothing is stored any more"
     await event.save()  # still bound: writes it again
-    assert await events.get("s", 1) == event
+    assert await events.get(Event.stream.eq("s"), Event.seq.eq(1)) == event
 
 
 async def test_atomic_changes_through_the_instance(players: dynamoxy.Repository[Player]) -> None:
@@ -550,7 +558,7 @@ async def test_atomic_changes_through_the_instance(players: dynamoxy.Repository[
     versions.add(player.version)
     assert len(versions) == 15, "every change was one versioned write, with a new version token"
     assert player.rank == "SCORE#00000013", "derived attributes follow the new value"
-    assert await players.get_or_raise("p1") == player, "the instance holds what DynamoDB stored"
+    assert await players.get_or_raise(Player.player_id.eq("p1")) == player, "the instance holds what DynamoDB stored"
 
 
 async def test_lists_are_created_and_derived_index_keys_follow(
@@ -559,13 +567,13 @@ async def test_lists_are_created_and_derived_index_keys_follow(
     await client.table("players").put(
         {"player_id": "p1", "name": "Ada", "board": "global", "score": 0, "version": "v1"}
     )
-    legacy = await players.get_or_raise("p1")  # stored without history (an older item)
+    legacy = await players.get_or_raise(Player.player_id.eq("p1"))  # stored without history (an older item)
     await legacy.add(Player.history, "joined")
     assert legacy.history == ["joined"]
     bo = await players.create(Player(player_id="p2", name="Bo", score=5))
     await legacy.increment(Player.score, 10)
     await bo.increment(Player.score, 7)
-    leaders = await players.query(index=Player.by_rank, board="global").descending().all()
+    leaders = await players.query(Player.board.eq("global"), index=Player.by_rank).descending().all()
     assert [(player.player_id, player.rank) for player in leaders] == [
         ("p2", "SCORE#00000012"),
         ("p1", "SCORE#00000010"),
@@ -576,7 +584,7 @@ async def test_atomic_changes_check_versions_and_fail_before_io(client: dynamoxy
     await client.create_tables(Player, Event)
     players = client.model(Player)
     player = await players.create(Player(player_id="p1", name="Ada"))
-    stale = await players.get_or_raise("p1")
+    stale = await players.get_or_raise(Player.player_id.eq("p1"))
     await player.increment(Player.score)
     with pytest.raises(dynamoxy.VersionConflictError):
         await stale.increment(Player.score)
@@ -658,17 +666,17 @@ async def test_reads_and_writes_bind_instances(client: dynamoxy.Client) -> None:
     players = client.model(Player)
     await players.batch_put([Player(player_id=f"p{index}", name=f"P{index}") for index in range(3)])
     found: list[Any] = [
-        await players.get_or_raise("p0"),
-        await players.get("p1"),
-        await players.query(player_id="p2").one(),
+        await players.get_or_raise(Player.player_id.eq("p0")),
+        await players.get(Player.player_id.eq("p1")),
+        await players.query(Player.player_id.eq("p2")).one(),
         *(await players.scan().all()),
-        *(await players.batch_get(["p0", "p1"])),
-        *(await client.transact_get(dynamoxy.Get(Player, "p2"))),
-        await players.update(Player.key("p0"), Player.score.add(1)),
+        *(await players.batch_get([Player.player_id.eq("p0"), Player.player_id.eq("p1")])),
+        *(await client.transact_get(dynamoxy.Get(Player, Player.player_id.eq("p2")))),
+        await players.update(Player.key(Player.player_id.eq("p0")), Player.score.add(1)),
         await players.refresh(Player(player_id="p1", name="P1")),
     ]
     await client.model(Customer).create(Customer(customer_id="c1", name="Ada"))
-    found += await client.collection(Customer, Order).query(customer_id="c1").all()
+    found += await client.collection(Customer, Order).query(Customer.customer_id.eq("c1")).all()
     for instance in found:
         await instance.refresh()  # needs the repository that read it
     created = Customer(customer_id="c2", name="New")
@@ -680,8 +688,8 @@ async def test_reads_and_writes_bind_instances(client: dynamoxy.Client) -> None:
     async with client.batch_writer() as batch:
         await batch.put(event)
     await event.increment(Event.payload["n"])
-    assert (await client.model(Event).get_or_raise("s", 1)).payload == {"n": 1}
-    assert (await client.model(Customer).get_or_raise(customer_id="c2")).name == "Renamed"
+    assert (await client.model(Event).get_or_raise(Event.stream.eq("s"), Event.seq.eq(1))).payload == {"n": 1}
+    assert (await client.model(Customer).get_or_raise(Customer.customer_id.eq("c2"))).name == "Renamed"
 
 
 class AuditedPlayers(dynamoxy.Repository[Player]):
@@ -699,7 +707,7 @@ class AuditedPlayers(dynamoxy.Repository[Player]):
     @override
     async def update(
         self,
-        target: Player | Mapping[str, Any],
+        target: Player | dynamoxy.KeyValue[Player] | tuple[dynamoxy.KeyValue[Player], ...] | Mapping[str, Any],
         /,
         *actions: dynamoxy.UpdateAction,
         condition: dynamoxy.Condition | None = None,
@@ -726,7 +734,7 @@ async def test_instance_methods_use_the_repository_that_read_the_instance(client
     await client.create_tables(Player)
     audited = AuditedPlayers(client)
     await client.model(Player).create(Player(player_id="p1", name="Ada"))
-    player = await audited.get_or_raise("p1")
+    player = await audited.get_or_raise(Player.player_id.eq("p1"))
     player.name = "Bo"
     await player.save()
     await player.increment(Player.score)
@@ -745,15 +753,15 @@ async def test_instances_stay_with_the_client_that_last_wrote_them() -> None:
         player = await primary.model(Player).create(Player(player_id="p1", name="Ada"))
         await replica.model(Player).put(player)  # copied to the other store: bound there now
         await player.increment(Player.score)
-        assert (await replica.model(Player).get_or_raise("p1")).score == 1
-        assert (await primary.model(Player).get_or_raise("p1")).score == 0
+        assert (await replica.model(Player).get_or_raise(Player.player_id.eq("p1"))).score == 1
+        assert (await primary.model(Player).get_or_raise(Player.player_id.eq("p1"))).score == 0
 
 
 async def test_pydantic_instances(client: dynamoxy.Client) -> None:
     await client.create_tables(Account)
     accounts = client.model(Account)
     await accounts.create(Account(account_id="a1", owner="Ada", handle="ada"))
-    account = await accounts.get_or_raise("a1")
+    account = await accounts.get_or_raise(dynamoxy.attr(Account.account_id).eq("a1"))
     account.owner = "Ada L."
     await account.save()
     balance = dynamoxy.attr(Account.balance)
@@ -765,7 +773,7 @@ async def test_pydantic_instances(client: dynamoxy.Client) -> None:
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await accounts.create(Account(account_id="a3", owner="Cy", handle="ada2"))
     assert await account.delete() is not None
-    assert await accounts.get("a1") is None
+    assert await accounts.get(dynamoxy.attr(Account.account_id).eq("a1")) is None
     with pytest.raises(RuntimeError, match=r"Account\.save\(\)"):
         await Account(account_id="a4", owner="Di", handle="di").save()
 
@@ -793,7 +801,7 @@ async def test_replaced_instances_save_the_item_they_mirror(players: dynamoxy.Re
     player = await players.create(Player(player_id="p1", name="Ada"))
     renamed = player.__replace__(name="Ada L.", score=3)
     await renamed.save()
-    stored = await players.get_or_raise("p1")
+    stored = await players.get_or_raise(Player.player_id.eq("p1"))
     assert (stored.name, stored.score, stored.rank) == ("Ada L.", 3, "SCORE#00000003")
     assert stored.version == renamed.version != player.version
     with pytest.raises(dynamoxy.VersionConflictError):
@@ -848,7 +856,7 @@ async def test_lifecycle_hooks_run_around_instance_methods(client: dynamoxy.Clie
     await item.save()
     async with client.transaction() as tx:
         tx.update(item, Tracked.visits.add(2))
-    await tracked.update(Tracked.key("t"), Tracked.visits.add(1))  # by key: no instance, so no hooks
+    await tracked.update(Tracked.key(Tracked.pk.eq("t")), Tracked.visits.add(1))  # by key: no instance, so no hooks
     await item.delete()
     assert calls == [
         "before_save ' x '",
@@ -883,7 +891,7 @@ async def test_before_update_hooks_can_abort_updates(client: dynamoxy.Client) ->
     assert usage.calls == 0
     with pytest.raises(PermissionError):
         await frozen.update(item, Frozen.visits.add(1))
-    assert (await frozen.get_or_raise("f")).visits == 0
+    assert (await frozen.get_or_raise(Frozen.pk.eq("f"))).visits == 0
 
 
 async def test_atomic_changes_send_documented_update_actions() -> None:
@@ -923,14 +931,14 @@ async def test_writes_of_loaded_instances_keep_attributes_their_model_does_not_d
     await newer.create_tables(ProfileV2)
     older = client_factory(store=newer.store) if newer.store is not None else client_factory()  # the same tables
     await newer.model(ProfileV2).create(ProfileV2(profile_id="p1", name="Ada", nickname="ada"))
-    loaded = await older.model(ProfileV1).get_or_raise("p1")
+    loaded = await older.model(ProfileV1).get_or_raise(ProfileV1.profile_id.eq("p1"))
     loaded.name = "Ada L."
     await loaded.save()
     await older.model(ProfileV1).put(loaded)
-    stored = await newer.model(ProfileV2).get_or_raise("p1")
+    stored = await newer.model(ProfileV2).get_or_raise(ProfileV2.profile_id.eq("p1"))
     assert (stored.name, stored.nickname, stored.version) == ("Ada L.", "ada", loaded.version)
     await older.model(ProfileV1).update(loaded, F("nickname").remove())  # how to remove one
-    assert (await newer.model(ProfileV2).get_or_raise("p1")).nickname is None
+    assert (await newer.model(ProfileV2).get_or_raise(ProfileV2.profile_id.eq("p1"))).nickname is None
     await older.model(ProfileV1).put(ProfileV1(profile_id="p1", name="New"))  # not loaded: replaced
     replaced = await newer.table("profiles_v").get({"profile_id": "p1"})
     assert replaced is not None
@@ -946,7 +954,7 @@ async def test_documents_keep_the_keys_their_class_does_not_declare(client: dyna
     mailboxes, records = client.model(Mailbox), client.model(MailboxRecord)
     newer = {"city": "Lund", "zip": "22100", "street": {"name": "Main", "number": 5}}
     await mailboxes.table.put({"mailbox_id": "m", "postal": newer, "history": [{"city": "Ystad", "zip": "27100"}]})
-    mailbox = await mailboxes.get_or_raise("m")
+    mailbox = await mailboxes.get_or_raise(Mailbox.mailbox_id.eq("m"))
     assert mailbox.postal == Postal(city="Lund", street=Street(name="Main"))
     assert mailbox.postal is not None
     mailbox.postal.city = "Malmö"
@@ -958,7 +966,7 @@ async def test_documents_keep_the_keys_their_class_does_not_declare(client: dyna
     assert stored["history"] == [{"city": "Ystad", "zip": "27100"}, {"city": "Lund"}]
     # Copies keep the keys of their documents, not the item's undeclared attributes.
     await mailboxes.table.put({"mailbox_id": "m", "postal": newer, "legacy": True})
-    moved = (await mailboxes.get_or_raise("m")).copy(mailbox_id="n")
+    moved = (await mailboxes.get_or_raise(Mailbox.mailbox_id.eq("m"))).copy(mailbox_id="n")
     await mailboxes.create(moved)
     copied = await mailboxes.table.get({"mailbox_id": "n"})
     assert copied is not None
@@ -970,7 +978,7 @@ async def test_documents_keep_the_keys_their_class_does_not_declare(client: dyna
     assert (await mailboxes.table.get({"mailbox_id": "m"}) or {})["postal"] == {"city": "Lund"}
 
     await records.table.put({"mailbox_id": "m", "postal": {"city": "Lund", "zip": "22100"}})
-    record = await records.get_or_raise("m")
+    record = await records.get_or_raise(dynamoxy.attr(MailboxRecord.mailbox_id).eq("m"))
     assert record.postal == PostalModel(city="Lund")
     await records.save(record)
     assert (await records.table.get({"mailbox_id": "m"}) or {})["postal"] == {"city": "Lund", "zip": "22100"}

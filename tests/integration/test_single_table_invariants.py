@@ -270,12 +270,15 @@ class Step:
         names = {"Shopper": ("shopper_id",), "Basket": ("shopper_id", "basket_id"), "Memo": ("pk", "sk")}[self.model]
         return dict(zip(names, self.ids, strict=True))
 
+    def key_values(self) -> list[dynamoxy.KeyValue]:
+        return [getattr(MODELS[self.model], name).eq(value) for name, value in self.field_values().items()]
+
     def target(self) -> Any:
         if self.instance is not None:
             return self.instance
         if self.upsert:
             return self.field_values()
-        return MODELS[self.model].key(**self.field_values())
+        return MODELS[self.model].key(*self.key_values())
 
     def run(self, machine: SingleTableMachine) -> Awaitable[Any]:
         model = MODELS[self.model]
@@ -399,7 +402,7 @@ class SingleTableMachine(InvariantMachine):
                     raise AssertionError(f"unexpected entity {other}")
 
     async def read_back(self, step: Any) -> Any:
-        return await self.client.model(MODELS[step.model]).get(consistent=True, **step.field_values())
+        return await self.client.model(MODELS[step.model]).get(*step.key_values(), consistent=True)
 
     # ---- rules: instances ---------------------------------------------------------------------
 
@@ -449,7 +452,7 @@ class SingleTableMachine(InvariantMachine):
         ids = data.draw(ids_strategy(model))
         key = key_of(model, ids)
         target = Step("update", model, ids)
-        found = self.run(self.client.model(MODELS[model]).get(consistent=True, **target.field_values()))
+        found = self.run(self.client.model(MODELS[model]).get(*target.key_values(), consistent=True))
         current = self.reference.get(key)
         if current is None or current.kind != model:
             assert found is None, f"{model}.get{key} found {found!r}: another model's item, or none"
@@ -462,7 +465,7 @@ class SingleTableMachine(InvariantMachine):
     def project(self, data: st.DataObject, with_total: bool) -> Held:
         """A partial basket (``project(..., as_model=True)``)."""
         ids = data.draw(ids_strategy("Basket"))
-        query = self.client.model(Basket).query(shopper_id=ids[0])
+        query = self.client.model(Basket).query(Basket.shopper_id.eq(ids[0]))
         fields = [Basket.status, *([Basket.total] if with_total else [])]
         found = [
             basket
@@ -532,7 +535,9 @@ class SingleTableMachine(InvariantMachine):
             assert instance.is_loaded
         if deletes:
             self.run(
-                baskets_repository.batch_delete([Basket.key(shopper_id=ids[0], basket_id=ids[1]) for ids in deletes])
+                baskets_repository.batch_delete(
+                    [Basket.key(Basket.shopper_id.eq(ids[0]), Basket.basket_id.eq(ids[1])) for ids in deletes]
+                )
             )
             for ids in deletes:
                 after = dict(after)
@@ -569,25 +574,27 @@ class SingleTableMachine(InvariantMachine):
         for shopper_id in SHOPPERS:
             partition = f"SHOPPER#{shopper_id}"
             expected = {key: value for key, value in reference.items() if key[0] == partition}
-            found = await baskets.query(shopper_id=shopper_id).all()
+            found = await baskets.query(Basket.shopper_id.eq(shopper_id)).all()
             assert {(basket.pk, basket.sk) for basket in found} == {
                 key for key, value in expected.items() if value.kind == "Basket"
             }
-            notes = await memos.query(pk=partition, consistent=True).all()
+            notes = await memos.query(Memo.pk.eq(partition), consistent=True).all()
             assert {(memo.pk, memo.sk) for memo in notes} == {
                 key for key, value in expected.items() if value.kind == "Memo"
             }
-            assert await memos.count(pk=partition) == len(notes)
-            shopper = await self.client.model(Shopper).get(shopper_id=shopper_id, consistent=True)
+            assert await memos.count(Memo.pk.eq(partition)) == len(notes)
+            shopper = await self.client.model(Shopper).get(Shopper.shopper_id.eq(shopper_id), consistent=True)
             profile = reference.get((partition, "PROFILE"))
             assert (shopper is not None) == (profile is not None and profile.kind == "Shopper")
-            assert await memos.get(partition, "PROFILE", consistent=True) is None, "a shopper's item is not a memo"
+            assert await memos.get(Memo.pk.eq(partition), Memo.sk.eq("PROFILE"), consistent=True) is None, (
+                "a shopper's item is not a memo"
+            )
         everything = await memos.scan(consistent=True).all()
         assert {(memo.pk, memo.sk) for memo in everything} == {
             key for key, value in reference.items() if value.kind == "Memo"
         }
         for status in STATUSES:
-            indexed = await baskets.query(index=Basket.by_status, status=status).all()
+            indexed = await baskets.query(Basket.status.eq(status), index=Basket.by_status).all()
             expected_ranks = sorted(
                 value.get("total")
                 for value in reference.values()

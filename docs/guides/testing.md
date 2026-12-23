@@ -84,7 +84,7 @@ for example between an application under test and the test's assertions. Configu
 
 ### A default client per test
 
-Code that calls models without a client (`await User.get("u1")`) gets one from
+Code that calls models without a client (`await User.get(User.user_id.eq("u1"))`) gets one from
 `dynamoxy.use(client)`. A fixture that wraps every test in a block keeps the tests apart, also
 when they run concurrently in one event loop, since each test's task sees only its own block:
 
@@ -127,7 +127,7 @@ async def client() -> AsyncIterator[dynamoxy.Client]:
 
 async def test_signup(client: dynamoxy.Client) -> None:
     await sign_up("u1", "ada@example.com", "Ada")  # calls User.create(...) without a client
-    assert await User.get("u1") is not None
+    assert await User.get(User.user_id.eq("u1")) is not None
 ```
 
 <!-- example: setup
@@ -296,7 +296,7 @@ user = await users.create(User(user_id="u9", email="u9@example.com", name="Una")
 
 <!-- example: setup
 assert user.is_loaded
-assert await users.get("u9", consistent=True) is not None
+assert await users.get(User.user_id.eq("u9"), consistent=True) is not None
 -->
 
 Concurrent calls (`asyncio.gather(...)`) interleave on the memory backend as they do on
@@ -390,7 +390,7 @@ class DashboardService:
         self.users = client.model(User)
 
     async def dashboard(self, user_id: str) -> User | None:
-        return await self.users.get(user_id)
+        return await self.users.get(User.user_id.eq(user_id))
 
 
 service = DashboardService(client)

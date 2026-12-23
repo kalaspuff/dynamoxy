@@ -60,7 +60,7 @@ async def test_missing_guards_of_items_stored_before_the_field_became_unique(
     assert (again.created, again.deleted, again.reassigned, again.skipped) == ((), (), (), ()), "idempotent"
     with pytest.raises(dynamoxy.UniqueConstraintError):
         await users.create(Current(user_id="u4", email="ada@example.com"))
-    await users.update(Current.key("u1"), Current.email.set("ada@new.example.com"))
+    await users.update(Current.key(Current.user_id.eq("u1")), Current.email.set("ada@new.example.com"))
     await users.create(Current(user_id="u4", email="ada@example.com"))
     assert (await users.verify_unique()).ok
 

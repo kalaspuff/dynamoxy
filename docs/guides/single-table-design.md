@@ -111,7 +111,7 @@ run_id = "settings"
 -->
 
 ```python
-await client.model(Run).get(run_id)  # None where run_id is "settings", the Settings row's id
+await client.model(Run).get(Run.run_id.eq(run_id))  # None where run_id is "settings", the Settings row's id
 ```
 
 Writes by key are not checked against the entity before they are made: an update of another
@@ -159,8 +159,8 @@ class Reply(dynamoxy.Model, table="threads"):  # no entity: the table's other ro
     body: Attr[str]
 
 
-await client.model(Reply).get("t", "header")  # None: that item is a Header
-replies = await client.model(Reply).query(thread="t").all()  # the replies, not the header or tags
+await client.model(Reply).get(Reply.thread.eq("t"), Reply.sk.eq("header"))  # None: that item is a Header
+replies = await client.model(Reply).query(Reply.thread.eq("t")).all()  # the replies, not the header or tags
 ```
 
 <!-- example: setup
@@ -205,17 +205,19 @@ formatted in UTC, so an item read back renders the same key. Templated fields:
   its version check does, and a stale one raises `VersionConflictError`). When another writer
   changed them since, `update()` reads the item again and renders the attribute from it; in a
   transaction the operation fails (`ConditionalCheckFailedError` among the cancellation reasons);
-- accept the fields they use in reads: `orders.get(customer_id="c1", order_id="o1")`,
-  `orders.query(customer_id="c1")`, `Order.key(customer_id=..., order_id=...)`. A sort key may
-  repeat fields of the partition key (`"ORG#{org_id}"` and `"MEMBER#{org_id}#{user_id}"`):
-  `memberships.query(org_id="o1", user_id="u1")` selects the sort key too.
+- accept the fields they use in reads: `orders.get(Order.customer_id.eq("c1"),
+  Order.order_id.eq("o1"))`, `orders.query(Order.customer_id.eq("c1"))`,
+  `Order.key(Order.customer_id.eq(...), Order.order_id.eq(...))`. A sort key may repeat fields of
+  the partition key (`"ORG#{org_id}"` and `"MEMBER#{org_id}#{user_id}"`):
+  `memberships.query(Membership.org_id.eq("o1"), Membership.user_id.eq("u1"))` selects the sort key
+  too.
 
 When a model's sort key template starts with a constant (`"ORDER#"`) and a query gives only the
-partition key, dynamoxy adds `begins_with(sk, "ORDER#")`, so `orders.query(customer_id="c1")`
-does not return the customer profile. A `where()` condition replaces it, since DynamoDB takes one
-sort key condition per query:
-`orders.query(customer_id="c1").where(Order.sk.begins_with("ORDER#2026-05"))`. The entity type
-still keeps other models out (`Order.sk >= "ORDER#2026"` would reach the profile otherwise).
+partition key, dynamoxy adds `begins_with(sk, "ORDER#")`, so
+`orders.query(Order.customer_id.eq("c1"))` does not return the customer profile. A `where()`
+condition replaces it, since DynamoDB takes one sort key condition per query:
+`orders.query(Order.customer_id.eq("c1")).where(Order.sk.begins_with("ORDER#2026-05"))`. The entity
+type still keeps other models out (`Order.sk >= "ORDER#2026"` would reach the profile otherwise).
 
 ### Separators in values
 
@@ -246,12 +248,12 @@ and reads by their stored key find them. Writing the value again is refused, as 
 
 ### Stored keys
 
-A key value given positionally, or by the key field's name, is the key as stored:
-`orders.get("CUSTOMER#c1", "ORDER#o1")`. It must have the template's form, its text in order
-with anything in place of each field, and a constant template must be given as itself: a field
-value where the stored key belongs, as in `orders.get("c1", "o1")`, raises `ValidationError`
-before any request, naming the fields to pass instead (`customer_id=...`). It would address an
-item that no write of the model stores.
+A value of the key field itself is the key as stored: `orders.get(Order.pk.eq("CUSTOMER#c1"),
+Order.sk.eq("ORDER#o1"))`. It must have the template's form, its text in order with anything in
+place of each field, and a constant template must be given as itself: a field value where the stored
+key belongs, as in `orders.get(Order.pk.eq("c1"), Order.sk.eq("o1"))`, raises `ValidationError`
+before any request, naming the fields to pass instead (`Order.customer_id.eq(...)`). It would
+address an item that no write of the model stores.
 
 ## Generic indexes
 
@@ -265,7 +267,7 @@ await Order.create(client, customer_id="c1", order_id="o1", status=OrderStatus.P
 -->
 
 ```python
-paid = await orders.query(index=Order.by_status, status=OrderStatus.PAID).all()
+paid = await orders.query(Order.status.eq(OrderStatus.PAID), index=Order.by_status).all()
 ```
 
 Models that should not appear in an index simply have no such fields (sparse index). An item
@@ -283,7 +285,7 @@ with `.hydrate()`, or dicts with `.project(...)` (see
 ## Collections
 
 ```python
-items = await client.collection(Customer, Order).query(customer_id="c1").all()
+items = await client.collection(Customer, Order).query(Customer.customer_id.eq("c1")).all()
 for item in items:
     match item:
         case Customer():

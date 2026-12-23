@@ -86,7 +86,7 @@ async def test_writes_that_set_or_change_unique_values_settle(client: dynamoxy.C
         lose_then_throttle(client)
         await users.save(user)
     assert [entry.kind for entry in outcomes] == OUTCOMES
-    stored = await users.get_or_raise("u1", consistent=True)
+    stored = await users.get_or_raise(User.user_id.eq("u1"), consistent=True)
     assert (stored.email, stored.version) == ("ada@new.example.com", user.version)
     assert await guard_owners(client, "users") == {"_unique#User#email#ada@new.example.com": {"user_id": "u1"}}
 
@@ -96,7 +96,7 @@ async def test_writes_that_set_or_change_unique_values_settle(client: dynamoxy.C
         updated = await users.update(user, User.email.set("ada@third.example.com"), User.visits.add(1))
     assert [entry.kind for entry in outcomes] == OUTCOMES
     assert (updated.email, updated.visits) == ("ada@third.example.com", 1)
-    assert (await users.get_or_raise("u1", consistent=True)).visits == 1, "applied once"
+    assert (await users.get_or_raise(User.user_id.eq("u1"), consistent=True)).visits == 1, "applied once"
     assert await guard_owners(client, "users") == {"_unique#User#email#ada@third.example.com": {"user_id": "u1"}}
 
     # put() of a new instance, and update() by key.
@@ -104,7 +104,7 @@ async def test_writes_that_set_or_change_unique_values_settle(client: dynamoxy.C
         lose_then_throttle(client)
         await users.put(User(user_id="u2", email="bob@example.com", name="Bob"))
         lose_then_throttle(client)
-        by_key = await users.update(User.key("u2"), User.email.set("bob@new.example.com"))
+        by_key = await users.update(User.key(User.user_id.eq("u2")), User.email.set("bob@new.example.com"))
     assert [entry.kind for entry in outcomes] == OUTCOMES * 2
     assert by_key.email == "bob@new.example.com"
     assert len(await guard_owners(client, "users")) == 2
@@ -137,8 +137,8 @@ async def test_deletes_settle_when_the_item_is_gone(client: dynamoxy.Client) -> 
     # By key: the delete reads the item first.
     await handles.create(Handle(handle_id="h2", handle="bob"))
     lose_then_throttle(client)
-    assert await handles.delete(Handle.key("h2")) is not None
-    assert await handles.get("h2", consistent=True) is None
+    assert await handles.delete(Handle.key(Handle.handle_id.eq("h2"))) is not None
+    assert await handles.get(Handle.handle_id.eq("h2"), consistent=True) is None
 
 
 async def test_conditional_deletes_stay_unknown(client: dynamoxy.Client) -> None:
@@ -149,12 +149,12 @@ async def test_conditional_deletes_stay_unknown(client: dynamoxy.Client) -> None
     with pytest.raises(dynamoxy.WriteOutcomeUnknownError) as caught:
         await users.delete(user)
     assert caught.value.item is None, "the item is gone"
-    assert await users.get("u1", consistent=True) is None
+    assert await users.get(User.user_id.eq("u1"), consistent=True) is None
 
     await handles.create(Handle(handle_id="h1", handle="ada"))
     lose_then_throttle(client)
     with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
-        await handles.delete(Handle.key("h1"), condition=Handle.bio == "")
+        await handles.delete(Handle.key(Handle.handle_id.eq("h1")), condition=Handle.bio == "")
 
 
 async def test_writes_that_were_not_applied_stay_unknown(client: dynamoxy.Client) -> None:
@@ -170,11 +170,11 @@ async def test_writes_that_were_not_applied_stay_unknown(client: dynamoxy.Client
         await users.create(User(user_id="u2", email="ada@example.com", name="Ada"))
     assert [entry.kind for entry in outcomes] == UNKNOWN
     assert caught.value.item is None
-    assert await users.get("u2", consistent=True) is None
+    assert await users.get(User.user_id.eq("u2"), consistent=True) is None
 
     # A save() whose version check fails: the stored item holds another write's id.
-    user = await users.get_or_raise("u1", consistent=True)
-    stale = await users.get_or_raise("u1", consistent=True)
+    user = await users.get_or_raise(User.user_id.eq("u1"), consistent=True)
+    stale = await users.get_or_raise(User.user_id.eq("u1"), consistent=True)
     user.name = "Ada L."
     await users.save(user)
     stale.email = "ada@new.example.com"
@@ -190,7 +190,7 @@ async def test_models_without_write_ids_stay_unknown(client: dynamoxy.Client) ->
     lose_then_throttle(client)
     with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
         await unmarked.create(Unmarked(unmarked_id="m1", handle="ada"))
-    assert await unmarked.get("m1", consistent=True) is not None, "applied"
+    assert await unmarked.get(Unmarked.unmarked_id.eq("m1"), consistent=True) is not None, "applied"
 
 
 async def test_transactions_of_model_writes_settle(client: dynamoxy.Client) -> None:
@@ -200,21 +200,21 @@ async def test_transactions_of_model_writes_settle(client: dynamoxy.Client) -> N
         lose_then_throttle(client)
         async with client.transaction() as tx:
             tx.create(User(user_id="u1", email="ada@example.com", name="Ada"))
-            tx.update(Handle.key("h0"), Handle.handle.set("new"))
-            tx.delete(Handle.key("missing"), model=Handle)
+            tx.update(Handle.key(Handle.handle_id.eq("h0")), Handle.handle.set("new"))
+            tx.delete(Handle.key(Handle.handle_id.eq("missing")), model=Handle)
     assert [entry.kind for entry in outcomes] == OUTCOMES
-    assert (await users.get_or_raise("u1", consistent=True)).email == "ada@example.com"
-    assert (await handles.get_or_raise("h0", consistent=True)).handle == "new"
+    assert (await users.get_or_raise(User.user_id.eq("u1"), consistent=True)).email == "ada@example.com"
+    assert (await handles.get_or_raise(Handle.handle_id.eq("h0"), consistent=True)).handle == "new"
     assert len(await guard_owners(client, "users")) == 1
 
     # With an idempotency token: the transaction planned again stores the same ids, and sends the
     # same request (DynamoDB refuses another one with the token).
-    user = await users.get_or_raise("u1", consistent=True)
+    user = await users.get_or_raise(User.user_id.eq("u1"), consistent=True)
     user.email = "ada@new.example.com"
     lose_then_throttle(client)
     async with client.transaction(token="order-1") as tx:
         tx.save(user)
-    assert (await users.get_or_raise("u1", consistent=True)).email == "ada@new.example.com"
+    assert (await users.get_or_raise(User.user_id.eq("u1"), consistent=True)).email == "ada@new.example.com"
 
 
 async def test_transactions_store_ids_derived_from_their_token() -> None:
@@ -242,8 +242,8 @@ async def test_transactions_of_deletes_stay_unknown(client: dynamoxy.Client) -> 
     lose_then_throttle(client)
     with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
         async with client.transaction() as tx:
-            tx.delete(Handle.key("h1"), model=Handle)
-    assert await handles.get("h1", consistent=True) is None
+            tx.delete(Handle.key(Handle.handle_id.eq("h1")), model=Handle)
+    assert await handles.get(Handle.handle_id.eq("h1"), consistent=True) is None
 
 
 async def test_unique_repairs_settle_by_the_guard_item(client: dynamoxy.Client) -> None:

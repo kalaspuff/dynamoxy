@@ -24,7 +24,7 @@ async def test_concurrent_increments_of_a_field_a_template_reads_all_apply(
     # The rank is rendered from the score the update read: an update whose read another one
     # outdated is planned again, where the second such plan raised ConditionalCheckFailedError.
     await asyncio.gather(*(players.update({"player_id": "p1"}, Player.score.add(1)) for _ in range(12)))
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert (stored.score, stored.rank) == (12, "SCORE#00000012")
 
 
@@ -33,8 +33,8 @@ async def test_concurrent_changes_of_a_unique_value_all_apply(client: dynamoxy.C
     users = client.model(User)
     await users.create(User(user_id="u1", email="u1@example.com", name="Ada"))
     emails = [f"new{index}@example.com" for index in range(8)]
-    await asyncio.gather(*(users.update(User.key("u1"), User.email.set(email)) for email in emails))
-    stored = await users.get_or_raise("u1", consistent=True)
+    await asyncio.gather(*(users.update(User.key(User.user_id.eq("u1")), User.email.set(email)) for email in emails))
+    stored = await users.get_or_raise(User.user_id.eq("u1"), consistent=True)
     assert stored.email in emails
     assert (await users.verify_unique()).ok
 
@@ -51,7 +51,7 @@ async def test_writers_that_keep_changing_the_item_are_explained(
     for failure in failures:
         assert isinstance(failure, dynamoxy.ConditionalCheckFailedError)
         assert "another writer changed the fields derived attributes are rendered from: retry" in str(failure)
-    stored = await players.get_or_raise("p1", consistent=True)
+    stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert stored.score == len(results) - len(failures)
 
 
@@ -59,10 +59,10 @@ async def test_concurrent_puts_that_change_a_unique_value_all_apply(client: dyna
     await client.create_tables(User)
     users = client.model(User)
     await users.create(User(user_id="u1", email="u1@example.com", name="Ada"))
-    loaded = [await users.get_or_raise("u1", consistent=True) for _ in range(8)]
+    loaded = [await users.get_or_raise(User.user_id.eq("u1"), consistent=True) for _ in range(8)]
     for index, user in enumerate(loaded):
         user.email = f"new{index}@example.com"
     await asyncio.gather(*(users.put(user) for user in loaded))
-    stored = await users.get_or_raise("u1", consistent=True)
+    stored = await users.get_or_raise(User.user_id.eq("u1"), consistent=True)
     assert stored.email in {user.email for user in loaded}
     assert (await users.verify_unique()).ok

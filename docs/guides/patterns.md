@@ -53,7 +53,7 @@ class Stock(dynamoxy.Model, table="stock"):
 ```python
 class OrderRepository(dynamoxy.Repository[Order]):
     async def recent_for(self, customer_id: str, limit: int = 20) -> list[Order]:
-        return await self.query(customer_id=customer_id).descending().limit(limit).all()
+        return await self.query(Order.customer_id.eq(customer_id)).descending().limit(limit).all()
 
     async def mark_paid(self, order: Order) -> Order:
         return await self.update(order, Order.status.set(OrderStatus.PAID), condition=Order.status == OrderStatus.NEW)
@@ -95,8 +95,8 @@ class CheckoutService:
             tx.create(order)
             tx.delete(cart)
             for line in order.lines:
-                tx.update(Stock.key(line.sku), Stock.available.add(-line.quantity),
-                          condition=Stock.available >= line.quantity, model=Stock)
+                tx.update(Stock.sku.eq(line.sku), Stock.available.add(-line.quantity),
+                          condition=Stock.available >= line.quantity)
         return order
 ```
 
@@ -106,7 +106,7 @@ await Stock.create(client, sku="sku-1", available=5)
 cart = await Cart.create(client, cart_id="cart-1", customer_id="c1", lines=[Line(sku="sku-1", quantity=2)])
 order = await CheckoutService(client).checkout(cart, "3f1c2b9e-5a7d-4e8f-9b0a-1c2d3e4f5a6b")
 assert (await OrderRepository(client).mark_paid(order)).status == OrderStatus.PAID
-assert (await Stock.get(client, "sku-1")) == Stock(sku="sku-1", available=3)
+assert (await Stock.get(client, Stock.sku.eq("sku-1"))) == Stock(sku="sku-1", available=3)
 -->
 
 Keep transactions small (they are limited to 100 operations and conflict with concurrent writers)
@@ -146,15 +146,15 @@ def orders(request: Request) -> OrderRepository:
 
 @app.get("/customers/{customer_id}/orders")
 async def list_orders(customer_id: str, cursor: str | None = None, repo: OrderRepository = Depends(orders)) -> dict[str, object]:
-    page = await repo.query(customer_id=customer_id).descending().page_size(20).after(cursor).page()
+    page = await repo.query(Order.customer_id.eq(customer_id)).descending().page_size(20).after(cursor).page()
     return {"items": [order.to_dict() for order in page.items], "cursor": page.cursor}
 ```
 
-Code that calls models without a client (`await Order.get(customer_id=..., order_id=...)`)
-needs a default client in request handlers. A `dynamoxy.use(client)` block in the lifespan does
-not reach them: ASGI servers such as Uvicorn run the lifespan in a task of its own, and requests
-in other tasks, which never see the lifespan's context. Set the process-wide default there
-instead, and clear it before the client closes:
+Code that calls models without a client (`await Order.get(Order.customer_id.eq(...),
+Order.order_id.eq(...))`) needs a default client in request handlers. A `dynamoxy.use(client)` block
+in the lifespan does not reach them: ASGI servers such as Uvicorn run the lifespan in a task of its
+own, and requests in other tasks, which never see the lifespan's context. Set the process-wide
+default there instead, and clear it before the client closes:
 
 <!-- example: new-namespace: another version of the lifespan above -->
 
@@ -240,7 +240,7 @@ await Balance.create(client, account="a1", amount=Decimal(0))
 async def handle(message: Message) -> None:
     async with client.transaction() as tx:
         tx.create(Processed(message_id=message.id))   # a second delivery cancels the transaction
-        tx.update(Balance.key(message.account), Balance.amount.add(message.amount), model=Balance)
+        tx.update(Balance.account.eq(message.account), Balance.amount.add(message.amount))
 ```
 
 <!-- example: setup
@@ -250,7 +250,7 @@ try:
     await handle(message)  # delivered again
 except dynamoxy.TransactionCanceledError as error:
     assert isinstance(error.errors[0], dynamoxy.ItemAlreadyExistsError)
-assert (await Balance.get(client, "a1")) == Balance(account="a1", amount=Decimal(5))
+assert (await Balance.get(client, Balance.account.eq("a1"))) == Balance(account="a1", amount=Decimal(5))
 -->
 
 Catch `TransactionCanceledError` and check whether the `Processed` create failed with

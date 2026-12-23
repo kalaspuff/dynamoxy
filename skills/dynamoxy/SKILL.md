@@ -30,10 +30,12 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    per test.
 4. **The write that states the intent** (5): `create` (new only), `save` (version-checked),
    `update` with atomic actions (`User.visits.add(1)`), `put` (overwrite), `delete`.
-5. **Keys** (3, 4): every query needs a partition key value; add a `GlobalIndex` per access
-   pattern, never `scan()` on request paths. Pass the fields of key templates
-   (`orders.get(customer_id="c1", order_id="o1")`); their text values must not contain the
-   template's separators (`#`). Refused key values raise `ValidationError` before any request.
+5. **Keys** (3, 4): every query needs a partition key value; add a `GlobalIndex` per access pattern,
+   never `scan()` on request paths. Give keys as values of fields
+   (`users.get(User.user_id.eq("u1"))`, which type checkers check), or of the fields key templates
+   use (`orders.get(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`); their text values must
+   not contain the template's separators (`#`). Refused key values raise `ValidationError` before
+   any request.
 6. **Queries** (4): `where()` takes one sort key condition, other attributes go in `filter()`;
    mistakes DynamoDB would refuse raise `ValidationError` before the request. `KEYS_ONLY`/`INCLUDE`
    global indexes need `.hydrate()` or `.project(...)`. `consistent=True` to read your own
@@ -83,7 +85,7 @@ class User(dynamoxy.Model, table="users"):
 
 class UserRepository(dynamoxy.Repository[User]):
     async def by_email(self, email: str) -> User | None:
-        return await self.query(index=User.by_email, email=email).first()
+        return await self.query(User.email.eq(email), index=User.by_email).first()
 
 
 async def main() -> None:
