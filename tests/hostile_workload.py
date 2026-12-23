@@ -875,6 +875,7 @@ class SheetActor(Actor):
         kinds = ["save()", "save()", "put()", "update()", "transaction().save()"]
         kinds += ["save(condition=)", "patch()"] if model is not Unmarked else []  # settled by a write id
         kind = self.random.choice(kinds)
+        cut = overtaken = False
         for attempt in range(1, 4):
             if attempt > 1 and kind not in ("save(condition=)", "patch()") and self.random.random() < 0.3:
                 kind = self.random.choice(["save()", "put()", "update()"])  # one kind settles another
@@ -895,15 +896,19 @@ class SheetActor(Actor):
             state = self.repository.schema.state(item)
             # An instance known to be behind its item must be read again first.
             behind = state is not None and state.behind
-            expected = (dynamoxy.TransactionCanceledError, *[dynamoxy.ConditionalCheckFailedError] * behind)
+            # One read again does not know a write that was cut before, and may only arrive now.
+            conflicts = [dynamoxy.ConditionalCheckFailedError] * (behind or overtaken)
+            expected = (dynamoxy.TransactionCanceledError, *conflicts)
             outcome = await self.call(f"{kind} of a note", write, *expected, write=True)
             if not self.failed(outcome):
                 if item.note != self.note:
                     self.problem(f"{kind} left the instance with {item.note!r}, not {self.note!r}")
                 return True
             await self.settle()
+            cut |= isinstance(outcome, Unknown)
             if isinstance(outcome.error, dynamoxy.ConditionalCheckFailedError):
-                item = self.item = await self.read()
+                item, overtaken = await self.read(), cut
+                self.item = item
                 if item is None:
                     return False
             if isinstance(outcome.error, dynamoxy.TransactionCanceledError):
@@ -1067,9 +1072,12 @@ class JournalActor(Actor):
             expected += [dynamoxy.TransactionCanceledError] * cut
             expected += [dynamoxy.ConditionalCheckFailedError] * (cut and entry.token is not None)
         before = [self.stored[number] for number in entry.items]
+        self.cuts.requests = 0
         outcome = await self.call(
             f"{entry.kind} {entry.name} of {entry.items}", lambda: self.make(entry, notes), *expected, write=True
         )
+        if self.cuts.requests > 20:
+            self.problem(f"{entry.kind} {entry.name} took {self.cuts.requests} requests")
         failed = outcome.error if isinstance(outcome, Refused | Unknown) else None
         if failed is not None and not isinstance(failed, HookError):
             if isinstance(failed, LoadError):
@@ -1210,6 +1218,7 @@ class Cuts:
         #: The call that requests are for, and what is told of it after each write that was applied.
         self.call: Any = None
         self.wrote = wrote
+        self.requests = 0
         self.hook_errors = 0.0  # the share of after_* hooks that fail by themselves
         self.load_errors = 0.0  # and of after_load hooks
         self.late: list[Callable[[], Awaitable[Any]]] = []
@@ -1242,6 +1251,7 @@ class Cuts:
 
     async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         writes = request.operation in self.WRITES
+        self.requests += 1
         fates = ["refused", "not sent", "applied", "late", "lost", "lost, applied"]
         fate = self.random.choice(fates) if self.random.random() < self.rate else ""
         if fate == "refused":
