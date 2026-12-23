@@ -309,8 +309,9 @@ A model with rules of the whole item, or with `before_save` hooks (its own or th
 normalize what is stored), cannot be patched without its item. `patch()` then does what you would write by hand, without the race: it reads the item, assigns the values, and calls `save()`, which here writes only the attributes that changed.
 
 - **Hooks and overrides** are `save()`'s: `before_save` and `after_save` run, `before_update` and `after_update` do not. A
-  repository that overrides `save()` sees these patches, one that overrides `update()` sees those of other models. Audit in both, or in
-  a client-level hook for each.
+  repository that overrides `save()` sees these patches, one that overrides `update()` sees those of other models. An audit is
+  best kept in client-level `after_save` and `after_update` hooks: they also run when the same patch is made again after a cancellation
+  and finds that it was applied, which writes nothing and calls no `save()`.
 - **Other writers** keep their changes. The write is made on condition that the item is the one that was read. When it is
   not, the patch starts again from the item as stored then, up to 8 times, and hooks and validators run again. An attribute
   that no field declares stays, also when it was added in between.

@@ -78,5 +78,8 @@ whose function assigns the values.
   Only the put of more than 4 KB of changes can still lose an attribute that the condition does not see.
 * A guarded write (unique fields) is a transaction, which returns no item: the instance after a `patch()` does not hold what
   others added since the read, as after an `update()`.
+* The same patch made again after a cut one that was applied writes nothing, so an overridden `save()` is not called for it, but
+  `after_save` hooks run: what must see every patch (an audit) belongs in a hook. Without write ids nothing tells that the earlier
+  one was applied, and a hook that counts runs again.
 * A patch by key with a lost outcome has no instance that remembers it. Sent again it sets the same values, and a hook
   that counts runs again.
