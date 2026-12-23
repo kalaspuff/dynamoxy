@@ -26,6 +26,7 @@ from dynamoxy._core import from_wire, to_wire
 from dynamoxy._utils import MISSING, stored_identity
 from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, validation_error
 from dynamoxy.expressions import Path, UpdateAction, Value
+from dynamoxy.models import _current_client
 from dynamoxy.schema import schema_of
 
 if TYPE_CHECKING:
@@ -324,18 +325,14 @@ def whole_rules(repository: Repository[Any]) -> str | None:
     return None
 
 
-def _read(schema: ModelSchema, item: dict[str, Any], repository: Repository[Any] | None) -> Any:
+def _read(schema: ModelSchema, item: dict[str, Any], repository: Repository[Any]) -> Any:
     """What a read of ``item`` gives, ``after_load`` hooks included.
 
     Raises:
         ItemDecodeError: The model cannot read it.
     """
     instance = schema._decode(item, item, repository)
-    if repository is not None:
-        repository._run_after_load(instance)
-    else:
-        for hook in schema.hooks.get("after_load", ()):
-            hook(instance)
+    repository._run_after_load(instance)
     return instance
 
 
@@ -395,7 +392,7 @@ def _as_saved(
     held: Mapping[str, _Held],
     candidate: Any,
     named: Mapping[str, str],
-    repository: Repository[Any] | None,
+    repository: Repository[Any],
 ) -> list[UpdateAction]:
     """The actions that store ``candidate`` over the item ``base``, once its ``before_save`` hooks ran.
 
@@ -564,6 +561,8 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
     included.
 
     Raises:
+        RuntimeError: The instance is not bound to a repository (it was unpickled), and no client is set
+            (``dynamoxy.use()``): the client's hooks are unknown.
         ValueError: The instance was not loaded (it has no stored item to compare with, or holds
             only the fields a projection read), or its key or the stored value of an immutable field changed.
         ValidationError: A changed value is invalid (``.errors`` lists every problem), or the model
@@ -582,6 +581,16 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             else f"dynamoxy.changes() of a {name} that was not loaded: there is no stored item to compare it with; "
             "create() or save() it"
         )
+    repository = state.repository
+    if repository is None:
+        client = _current_client()
+        if client is None:
+            raise RuntimeError(
+                f"dynamoxy.changes() of a {name}: this instance is not bound to a repository (unpickled, or made by "
+                "from_item()), so the hooks of its client are unknown, and one may encrypt or decrypt a field: call it "
+                "inside `with dynamoxy.use(client):`, or set the client once with dynamoxy.set_default_client(client)"
+            )
+        repository = client.model(type(instance))
     stored = state.stored
     if schema.addresses(stored, schema.key_of(instance)) is None:
         raise ValueError(
@@ -617,7 +626,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             continue
         if as_read is None:
             try:
-                as_read = _held(schema, _read(schema, stored, state.repository), stored)
+                as_read = _held(schema, _read(schema, stored, repository), stored)
             except ItemDecodeError:
                 as_read = {}  # converted by the application: everything it holds is a change
         # (An attribute that as_read lacks could not be read: the instance's value is a change, None too.)
@@ -637,12 +646,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
         actions.append(_set_or_remove(schema, spec, value, first=first))
     if errors:
         raise _refused(schema, errors)
-    repository = state.repository
-    hooked = (
-        repository.client.hooks.has("before_save", type(instance))
-        if repository is not None
-        else bool(schema.hooks.get("before_save"))
-    )
+    hooked = repository.client.hooks.has("before_save", type(instance))
     if not actions or not (hooked or schema.validates_whole):
         return actions
     candidate = copy.deepcopy(instance)
@@ -651,19 +655,18 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
     return _as_saved(schema, stored, held_values, candidate, named, repository)
 
 
-def _run_before_save(schema: ModelSchema, instance: Any, repository: Repository[Any] | None) -> None:
+def _run_before_save(schema: ModelSchema, instance: Any, repository: Repository[Any]) -> None:
     """Runs the ``before_save`` hooks as ``save()`` does.
 
     Raises:
         TypeError: One of them is asynchronous.
     """
     calls: list[Any] = [lambda hook=hook: hook(instance) for hook in schema.hooks.get("before_save", ())]
-    if repository is not None:
-        context = repository._context("update")
-        calls += [
-            lambda hook=hook: hook(instance, context)
-            for hook in repository.client.hooks.matching("before_save", type(instance))
-        ]
+    context = repository._context("update")
+    calls += [
+        lambda hook=hook: hook(instance, context)
+        for hook in repository.client.hooks.matching("before_save", type(instance))
+    ]
     for call in calls:
         result = call()
         if isinstance(result, Awaitable):

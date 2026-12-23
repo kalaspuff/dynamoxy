@@ -579,9 +579,10 @@ async def test_what_reads_as_the_instance_holds_it_is_no_change(docs: dynamoxy.R
     doc = await docs.get_or_raise(Doc.id.eq("d2"))
     # Each read makes another token: the one this read made is no change, in copies of the instance too.
     for copied in (doc, copy.copy(doc), copy.deepcopy(doc), pickle.loads(pickle.dumps(doc))):
-        assert dynamoxy.changes(copied) == []
-        copied.token = "mine"
-        assert names(dynamoxy.changes(copied)) == [("SET", "token")]
+        with dynamoxy.use(docs.client):  # the unpickled one is bound to no repository
+            assert dynamoxy.changes(copied) == []
+            copied.token = "mine"
+            assert names(dynamoxy.changes(copied)) == [("SET", "token")]
     doc = await docs.get_or_raise(Doc.id.eq("d2"))
     await docs.table.update({"id": "d2"}, dynamoxy.F("token").set("theirs"))
     doc.title = "u"
@@ -620,7 +621,8 @@ async def test_what_an_after_load_hook_changes_is_no_change(client: dynamoxy.Cli
     assert secret.text == "plain"
     secret.other = 1
     for instance in (secret, pickle.loads(pickle.dumps(secret))):
-        assert names(dynamoxy.changes(instance)) == [("SET", "other")]
+        with dynamoxy.use(client):
+            assert names(dynamoxy.changes(instance)) == [("SET", "other")]
 
 
 async def test_changes_are_refused_without_a_stored_item(docs: dynamoxy.Repository[Doc]) -> None:
@@ -1644,11 +1646,82 @@ async def test_a_creating_patch_that_was_cut_can_be_retried(
     key = {"email": "1@x"} if model is UniqueSlot else {}
     slot = model(**{"id": "1", "from": 1, "end": 2, **key})
     body = {"end": 5, **key}
-    for _ in range(2):  # cut twice in a row, too
+    for end in (4, 5):  # cut twice in a row, too
         cuts = 1
         with pytest.raises(asyncio.CancelledError):
-            await slots.patch(slot, body, fields=ALL_FIELDS, upsert=True)
+            await slots.patch(slot, {**body, "end": end}, fields=ALL_FIELDS, upsert=True)
     patched = await slots.patch(slot, body, fields=ALL_FIELDS, upsert=True)
     assert patched is slot
     assert (patched.start, patched.end) == (1, 5)
     assert await slots.get(dynamoxy.attr(model.id).eq("1"), consistent=True) == patched
+
+
+async def test_the_same_conditional_patch_after_a_cut_is_done(client: dynamoxy.Client) -> None:
+    await client.create_tables(Slot)
+    slots = client.model(Slot)
+    ran: list[int] = []
+    cut = False
+
+    @client.hook("after_update", Slot)
+    def after(slot: Slot, context: dynamoxy.HookContext) -> None:
+        ran.append(slot.end)
+
+    async def lose(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal cut
+        response = await call_next(request)
+        if cut and request.operation == "UpdateItem":
+            cut = False
+            raise asyncio.CancelledError
+        return response
+
+    client.use(lose)
+    slot = await slots.create(Slot(**{"id": "1", "from": 1, "end": 2}))  # type: ignore[arg-type]
+    was: Any = dynamoxy.attr(Slot.end) == 2
+    cut = True
+    with pytest.raises(asyncio.CancelledError):
+        await slots.patch(slot, {"end": 5}, fields=ALL_FIELDS, condition=was)
+    assert ran == []
+    sent = requests(client)
+    assert await slots.patch(slot, {"end": 5}, fields=ALL_FIELDS, condition=was) is slot
+    assert (slot.end, ran, sent) == (5, [5], ["GetItem"]), "it was applied, and is not applied again"
+    # Another patch is a write of its own.
+    cut = True
+    with pytest.raises(asyncio.CancelledError):
+        await slots.patch(slot, {"end": 6}, fields=ALL_FIELDS)
+    assert (await slots.patch(slot, {"end": 7}, fields=ALL_FIELDS)).end == 7
+    cut = True
+    with pytest.raises(asyncio.CancelledError):
+        await slots.patch(slot, {"end": 8}, fields=ALL_FIELDS)
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await slots.patch(slot, {"end": 8}, fields=ALL_FIELDS, condition=was)
+
+
+class Secretive(Model, table="patch-client-hooks"):
+    id: Attr[str] = partition_key()
+    name: Attr[str] = field(default="")
+    secret: Attr[str] = field(default="")
+
+
+async def test_changes_of_an_unpickled_instance_needs_a_client(client: dynamoxy.Client) -> None:
+    await client.create_tables(Secretive)
+    items = client.model(Secretive)
+
+    @client.hook("before_save", Secretive)
+    def seal(item: Secretive, context: dynamoxy.HookContext) -> None:
+        item.secret = f"sealed:{item.secret[::-1]}"
+
+    @client.hook("after_load", Secretive)
+    def unseal(item: Secretive, context: dynamoxy.HookContext) -> None:
+        item.secret = item.secret.removeprefix("sealed:")[::-1]
+
+    await items.create(Secretive(id="1", secret="plain"))
+    loaded = await items.get_or_raise(Secretive.id.eq("1"), consistent=True)
+    unpickled = pickle.loads(pickle.dumps(loaded))
+    unpickled.name = "x"
+    with pytest.raises(RuntimeError, match=r"not bound to a repository .* dynamoxy\.use\(client\)"):
+        dynamoxy.changes(unpickled)
+    with dynamoxy.use(client):
+        assert [action.path.elements[0] for action in dynamoxy.changes(unpickled)] == ["name"]
+        unpickled.secret = "new"
+        await items.update(Secretive.id.eq("1"), *dynamoxy.changes(unpickled))
+    assert (await raw(items, {"id": "1"}))["secret"] == "sealed:wen"

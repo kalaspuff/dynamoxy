@@ -755,7 +755,8 @@ it (`TypeError`): load, assign, `tx.save()`.
 `dynamoxy.changes(instance)` compares a loaded instance with its item as read: fields that others
 changed and the instance did not are not written. It sets whole fields (use `increment()` for counters),
 stores what `save()` would (validators and `before_save` hooks run, on a copy; asynchronous ones raise
-`TypeError`), and refuses instances that were not loaded and changed keys (`ValueError`).
+`TypeError`), and refuses instances that were not loaded and changed keys (`ValueError`). An unpickled instance
+is bound to no repository: call it inside `with dynamoxy.use(client):`, or it raises `RuntimeError`.
 
 ### Writing through an instance
 

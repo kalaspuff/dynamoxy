@@ -101,6 +101,8 @@ time, and any field of the model open to the client. After changing a loaded ins
 * **It stores what `save()` would store** in the fields that changed: they are validated, since a changed list was
   never assigned, and `before_save` hooks and model validators run as above, on a copy of the instance. An
   asynchronous hook cannot run in a function, and leaving it out would store what it guards: `TypeError`.
+* **It needs the client**, whose hooks may encrypt a field: an unpickled instance, which has none, is refused
+  unless a client is set, rather than compared without them.
 * **It does not guard the item**: an update by key of a model without a version writes the changes over what other
   writers stored since, and rules of several fields were checked with the values as loaded. An instance of a
   versioned model is checked by its version.

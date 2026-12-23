@@ -377,6 +377,8 @@ class _WritePlan:
         # kept pending (keep_snapshot), or at once for a write of a transaction, whose instance
         # the application may change before the commit.
         self.snapshot: dict[str, Any] | None = None
+        # The call of the patch() that made this update from the whole item: its actions, condition and upsert.
+        self.patch: tuple[tuple[UpdateAction, ...], Condition | None, bool] | None = None
         # A write alone: the owner's field values when it was called (references, not copies).
         self.called: dict[str, Any] | None = None
 
@@ -2736,7 +2738,7 @@ class Repository[M]:
             if missing is not None:
                 raise missing
         if given and whole_rules(self) is not None:
-            return await self._patch_whole(target, given, condition, upsert, token)
+            return await self._patch_whole(target, actions, given, condition, upsert, token)
         # Through update(), whose overrides (auditing, tenant checks) see every patch, empty ones too.
         reset = EMPTY_PATCH.set(not actions)
         try:
@@ -2747,6 +2749,7 @@ class Repository[M]:
     async def _patch_whole(
         self,
         target: M | KeyValue[M] | tuple[KeyValue[M], ...] | Mapping[str, Any],
+        asked: Sequence[UpdateAction],
         given: Mapping[str, Given],
         condition: Condition[M] | None,
         upsert: bool,
@@ -2762,9 +2765,21 @@ class Repository[M]:
         own = self._own(target)
         state = schema.state(own) if own is not None else None
         key = self._write_key(target)
+        call = (tuple(asked), condition, upsert)
         if own is not None and state is not None and state.pending:
-            # An earlier write, cut after it was sent, may have been applied (ADR 0046): settled
-            # first, since the item it left is what the patch must be made for.
+            # An earlier write, cut after it was sent, may have been applied (ADR 0046). The same patch
+            # is then done, as update() recognises the same update. Another write is settled first, since
+            # the item it left is what the patch must be made for.
+            stored = await self._get_raw(key)
+            earlier = self._own_pending(state.pending, stored)
+            if earlier is not None and earlier.patch is not None and self._same_update(earlier.patch, call):
+                assert stored is not None
+                self._emit_settled("update")
+                state.pending = None
+                self._assign_written(own, stored, "update")
+                if earlier.after is not None:
+                    await earlier.after()
+                return own
             try:
                 await self._update(own, (), None, False)
             except ItemNotFoundError:
@@ -2803,6 +2818,7 @@ class Repository[M]:
             )
             applied: list[Any] = []
             reset = APPLIED_UPDATES.set(applied)
+            before = list(state.pending or ()) if state is not None else []
             created = CREATED.set((actions[0], made) if base is None and actions else None)
             try:
                 return await self.update(
@@ -2829,6 +2845,9 @@ class Repository[M]:
             finally:
                 APPLIED_UPDATES.reset(reset)
                 CREATED.reset(created)
+                for write in (state.pending or ()) if state is not None else ():
+                    if not any(write is one for one in before):
+                        write.patch = call  # cut: the same patch sent again recognises it
 
     def patch_actions(
         self,

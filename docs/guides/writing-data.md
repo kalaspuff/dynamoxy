@@ -343,6 +343,9 @@ if changed := dynamoxy.changes(user):                 # [] when nothing changed,
   that a hook encrypts is written encrypted, and what a validator derives from a changed field (a slug)
   is written with it. A field encrypted by code outside such hooks is your code's to encrypt here too.
   Asynchronous `before_save` hooks cannot run in a function: it raises `TypeError` (`save()`, or `patch()`).
+- An unpickled instance is bound to no repository, so the hooks of its client (one may encrypt a field) are not
+  known: call `changes()` inside `with dynamoxy.use(client):`, or with a default client. It raises `RuntimeError`
+  otherwise.
 - It raises `ValueError` for an instance that was not loaded, or holds only the fields a projection read,
   and when the key or the stored value of an immutable field changed. An immutable field that had no value can
   get its first one, on condition that the item still has none.
