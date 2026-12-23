@@ -468,7 +468,7 @@ impl PyMemoryStore {
         throttling_reasons: Option<Vec<String>>,
     ) -> PyResult<PyFault> {
         if throttling_reasons.is_some() && error_code.is_none() {
-            return Err(PyValueError::new_err("inject_fault takes throttling_reasons only with error_code=..."));
+            return Err(PyValueError::new_err("inject_fault takes throttling_reasons only with error=..."));
         }
         let times = match times {
             None => None,
@@ -503,7 +503,7 @@ impl PyMemoryStore {
             (None, false, None, false, true) => FaultKind::RefuseConnection,
             _ => {
                 return Err(PyValueError::new_err(
-                    "inject_fault needs exactly one of error_code=..., unprocessed=True, latency=..., lose_response=True \
+                    "inject_fault needs exactly one of error=..., unprocessed=True, latency=..., lose_response=True \
                      or refuse_connection=True",
                 ));
             }

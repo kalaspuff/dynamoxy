@@ -195,6 +195,54 @@ def test_calls_without_an_answer_end_by_their_timeout_or_deadline(new_loop: Loop
     run(new_loop, main)
 
 
+@pytest.fixture
+def never_accepting() -> Iterator[str]:
+    """The URL of an address where a connection is never made: its queue of connections is full."""
+    if sys.platform != "linux":
+        pytest.skip("only Linux leaves a connection waiting when the queue is full")
+    with contextlib.ExitStack() as held:
+        listener = held.enter_context(socket.create_server(("127.0.0.1", 0), backlog=0))
+        address = listener.getsockname()
+        for _ in range(4):
+            waiting = held.enter_context(socket.socket())
+            waiting.setblocking(False)
+            waiting.connect_ex(address)
+        yield f"http://127.0.0.1:{address[1]}"
+
+
+def test_a_write_that_never_connected_is_retried_and_leaves_no_unknown_outcome(
+    new_loop: LoopFactory, never_accepting: str, silent: SilentServer
+) -> None:
+    # Connecting counts within an attempt's timeout, which is shorter than connect_timeout here.
+    def client(url: str) -> dynamoxy.Client:
+        return dynamoxy.Client(
+            endpoint_url=url,
+            region="us-east-1",
+            credentials=dynamoxy.Credentials("test", "test"),
+            timeout=0.3,
+            retry=dynamoxy.RetryPolicy(max_attempts=2, base_delay=0, max_delay=0),
+        )
+
+    async def main() -> None:
+        async with client(never_accepting) as unreachable:
+            table = unreachable.table("items")
+            for write in (table.put({"pk": "a"}), table.update({"pk": "a"}, F("n").add(1)), table.delete({"pk": "a"})):
+                with pytest.raises(dynamoxy.TransportError, match="not sent: no connection within") as caught:
+                    await write
+                assert caught.value.retryable
+                assert caught.value.attempts == 2, "nothing was sent, so nothing can be applied twice"
+        async with client(silent.url) as unanswered:
+            table = unanswered.table("items")
+            with pytest.raises(dynamoxy.WriteOutcomeUnknownError) as unknown:
+                await table.put({"pk": "a"})
+            assert unknown.value.attempts == 2
+            with pytest.raises(dynamoxy.WriteOutcomeUnknownError) as unknown:
+                await table.update({"pk": "a"}, F("n").add(1))
+            assert unknown.value.attempts == 1, "an ADD is not sent twice"
+
+    run(new_loop, main)
+
+
 def test_a_response_that_stalls_in_its_body_ends_by_the_timeout_or_deadline(new_loop: LoopFactory) -> None:
     server = AnsweringServer(pause=None)
 
