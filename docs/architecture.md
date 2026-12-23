@@ -116,7 +116,8 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
 
 ### Bound instances
 
-Every instance a repository decodes or writes keeps a `ModelState` in its `__dict__`: `stored`,
+Every instance a repository decodes or writes keeps a `ModelState` (in its `__dict__`; a pydantic model in a slot, since pydantic validates
+the `__dict__` of an instance as input): `stored`,
 the item as last read or written (used for optimistic locking, unique guard transitions and
 derived attributes), and `repository`, the repository that did it. Both are set together, by
 `_decode` for reads and by `_apply`/`_assign_written` for writes ([ADR 0011](adr/0011-instances-remember-their-repository.md)).

@@ -343,6 +343,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   included dynamoxy's internal state with the stored item.
   In a nested pydantic model with `extra="allow"` and `validate_assignment=True`, an assignment made the next
   `save()` drop the map members that no field declares.
+- A loaded pydantic model with `revalidate_instances="always"`, validated again (`Model.model_validate(loaded)`,
+  or as a field of another model), put the stored item in `model_dump()` with `extra="allow"`, and in the text of a
+  `ValidationError` with `extra="forbid"`. What dynamoxy knows about a pydantic instance is no longer in its
+  `__dict__`; copies and pickles keep it, and pickles of earlier versions are read (#415).
 - A parallel scan with a limit (`.segments(n).limit(k)`, and `.segments(n).first()`) dropped the
   cancellation or error a segment met (middleware that cancels its task or raises) when the other
   segments filled the limit before it reached the reader, and returned the items as if nothing
