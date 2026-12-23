@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from dynamoxy.repository import Repository
     from dynamoxy.schema import ModelSchema, ModelState
 
-__all__ = ["ATTEMPTS", "Edit", "Unchanged", "conflicts", "differences", "encoded", "render", "unchanged"]
+__all__ = ["ATTEMPTS", "Edit", "Unchanged", "conflicts", "differences", "encoded", "render", "unchanged", "written_as"]
 
 #: The most attributes compared to tell that an item is unchanged. DynamoDB takes 300 operators in an
 #: expression: two for each attribute, and those of the caller's condition.
@@ -60,14 +60,16 @@ class Unchanged(Condition):
     For any other write, of a copy or in another table, it is a condition like others.
     """
 
-    __slots__ = ("edit", "item", "loaded", "planned", "state", "updated_at", "written")
+    __slots__ = ("edit", "item", "loaded", "planned", "state", "unread", "updated_at", "written")
 
-    def __init__(self, edit: Edit[Any], loaded: Mapping[str, Any], updated_at: Any) -> None:
+    def __init__(self, edit: Edit[Any], loaded: Mapping[str, Any], updated_at: Any, *, unread: bool = False) -> None:
         self.edit: Edit[Any] = edit
         self.item: dict[str, Any] = edit.item
         self.state: ModelState | None = edit.state
         #: Attributes that are left as ``item`` has them while they would be stored so (see :meth:`Edit.run`).
         self.loaded: Mapping[str, Any] = loaded
+        #: Whether ``item`` is not the one that was read, but what an instance says is stored: a request checks it.
+        self.unread: bool = unread
         #: The value that ``updated_at`` keeps, if any.
         self.updated_at: Any = updated_at
         #: Whether the repository planned the save, and whether that was applied.
@@ -154,7 +156,8 @@ class Edit[M]:
                     kept = schema.decode_values({updated_at.attribute: self.item[updated_at.attribute]})[
                         updated_at.name
                     ]
-            same = Unchanged(self, loaded, kept)
+            unread = written_as(schema, self.item) != written_as(schema, item)
+            same = Unchanged(self, loaded, kept, unread=unread)
             try:
                 await repository.save(instance, condition=same)
             except BaseException as error:
@@ -229,6 +232,12 @@ def _codes(error: DynamoxyError) -> set[str]:
     if not isinstance(error, TransactionCanceledError):
         return set()
     return {reason.code for reason in cancellation_reasons(error)}
+
+
+def written_as(schema: ModelSchema, item: Mapping[str, Any]) -> tuple[Any, ...]:
+    """What tells the writes of an item apart: its write id, and its version."""
+    version = schema.version_field
+    return item.get(WRITE_ID_ATTRIBUTE), None if version is None else item.get(version.attribute)
 
 
 def _same(one: Any, other: Any) -> bool:

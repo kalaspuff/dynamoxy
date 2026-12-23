@@ -19,7 +19,7 @@ import math
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
-from dynamoxy._editing import Edit, conflicts
+from dynamoxy._editing import Edit, conflicts, written_as
 from dynamoxy._utils import maybe_await, stored_identity
 from dynamoxy.errors import (
     AfterHookError,
@@ -33,7 +33,6 @@ from dynamoxy.errors import (
 from dynamoxy.events import EventKind
 from dynamoxy.query import cursor_bytes, cursor_error, cursor_json, cursor_text, emit_decode_error
 from dynamoxy.results import RewriteResult
-from dynamoxy.schema import WRITE_ID_ATTRIBUTE
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -386,15 +385,9 @@ class Rewrite[M]:
         self._check_returned(changed, key, "the transform")
         # Another table's item is not the one that this one holds.
         current = None if repository._elsewhere(schema.state(changed)) else repository._stored(changed)
-        version = schema.version_field
-        tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
-        if (
-            current
-            and any(current.get(name) not in (None, before.get(name)) for name in tells)
-            # Written or refreshed by the transform, or converted from another copy of the item: the table tells.
-            and stored_identity(await repository._get_raw(key)) == stored_identity(current)
-        ):
-            return changed, copy.deepcopy(current)
+        ids = zip(written_as(schema, current or {}), written_as(schema, before), strict=True)
+        if current and any(now not in (None, then) for now, then in ids):
+            return changed, copy.deepcopy(current)  # the transform wrote or refreshed the instance itself
         return changed, before
 
     async def _converted(

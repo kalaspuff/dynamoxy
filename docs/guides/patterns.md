@@ -406,7 +406,8 @@ returns it, and does not write that same item in another way: not with `save()`,
 transaction or a batch. Such a write can look like another writer's; the function is then given the item
 again, up to 8 times, and the rewrite of the item fails with a `ConditionalCheckFailedError` or a
 `VersionConflictError`. A function that has to write the item itself returns `None`. One that returns `repository.from_item(converted)`
-replaces the item: an attribute that `converted` leaves out is removed, also one that no field declares (`to_item()` has none of those). What it does to
+replaces the item: an attribute that `converted` leaves out is removed, also one that no field declares (`to_item()` has none of those).
+To restore an older copy so, leave out its `_wid` and its version: they say that the item is still that one, and the rewrite of the item fails. What it does to
 other items must bear being repeated: `put()` a copy, rather than add 1 to a total.
 
 **Other writers** keep their changes. An item is written only while it is the item that was read; one

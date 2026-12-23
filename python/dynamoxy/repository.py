@@ -1883,7 +1883,7 @@ class Repository[M]:
             changed = []
         key = schema.key_values(item)
         plan = _Plan()
-        if writes or conditions or not standalone:
+        if writes or conditions or edited.unread or not standalone:
             parts = [unchanged(schema, base, changed), *conditions]
             operation = render(self.table_name, key, item, changed, and_(*parts), standalone=standalone)
             plan.add(operation, ("item", mode))

@@ -1001,19 +1001,50 @@ async def test_an_item_that_the_function_converted_is_written(
 
 @pytest.mark.parametrize("bound", [True, False])
 @modelled
-async def test_an_item_that_the_function_restores_is_written(
-    client: dynamoxy.Client, model: type[Any], bound: bool
-) -> None:
-    """From a backup with the write id and version of then, which are no write of the function's."""
+async def test_an_older_copy_is_restored_or_refused(client: dynamoxy.Client, model: type[Any], bound: bool) -> None:
+    """With the write id or version of then it says that the item is still that one, which it is not."""
     tickets = await make(client, model, title="old")
     backup = await raw(tickets) or {}
     await tickets.update(Ticket.ticket_id.eq("1"), F("title").set("broken"))
+    named = model is not Unmarked
 
     def restore(ticket: Any) -> Any:
         return (tickets if bound else model).from_item(backup) if ticket.title == "broken" else None
 
+    if named:
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+            await tickets.rewrite(restore)
+        assert (await raw(tickets) or {})["title"] == "broken"
+        backup = {name: value for name, value in backup.items() if name not in ("_wid", "version")}
     assert (await tickets.rewrite(restore)).written == 1
     assert (await raw(tickets) or {})["title"] == "old"
+
+
+@pytest.mark.parametrize("changes", [True, False])
+@pytest.mark.parametrize("model", [Ticket, Versioned, Unique], ids=lambda model: model.__name__)
+async def test_an_instance_of_an_earlier_read_reverts_nothing(
+    client: dynamoxy.Client, model: type[Any], changes: bool
+) -> None:
+    """A result that the function keeps, and returns again when another writer changed the item."""
+    tickets = await make(client, model, title="a")
+    kept: list[Any] = []
+
+    async def cached(ticket: Any) -> Any:
+        if not kept:
+            kept.append(ticket)
+            ticket.title = "b" if changes else "a"
+            await tickets.update(Ticket.ticket_id.eq("1"), F("note").set("theirs"))
+        return kept[0]
+
+    if changes:
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+            await tickets.rewrite(cached)
+    else:  # it changes nothing of what it read, the first time: there is nothing to write
+        assert (await tickets.rewrite(cached)).written == 0
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await tickets.rewrite(cached)
+    stored = await raw(tickets) or {}
+    assert (stored["title"], stored["note"]) == ("a", "theirs")
 
 
 async def test_a_function_that_converts_what_it_wrote_is_given_the_item_again(client: dynamoxy.Client) -> None:
