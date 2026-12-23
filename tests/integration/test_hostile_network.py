@@ -41,7 +41,18 @@ from dynamoxy import testing
 from dynamoxy.expressions import F
 from tests.conftest import emulator_client, unique_name
 from tests.hostile import FORWARDED, SLOW, Fault, HostileProxy, Outage, Script
-from tests.hostile_workload import SECRET, SHEETS, Violations, drop, prepare, run_histories, run_round, watch
+from tests.hostile_workload import (
+    SECRET,
+    SHEETS,
+    Round,
+    Violations,
+    drop,
+    prepare,
+    run_histories,
+    run_journals,
+    run_round,
+    watch,
+)
 
 pytestmark = pytest.mark.e2e
 
@@ -231,22 +242,33 @@ def test_callers_are_told_what_is_stored(emulator_endpoint: str, prefix: str, se
         assert sum(count for fault, count in proxy.met.items() if fault is not Fault.NONE) > 50
 
 
-def test_histories_of_instances_lose_and_repeat_nothing(capsys: pytest.CaptureFixture[str]) -> None:
-    """Instances written in every way, while another writer changes their items, on calls that are cut (#434)."""
+@pytest.mark.timeout(900 if LONG else 180)  # thousands of them take minutes on a busy runner
+@pytest.mark.parametrize("kind", [run_histories, run_journals])
+def test_histories_of_instances_lose_and_repeat_nothing(
+    kind: Callable[..., Awaitable[Round]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Instances written in every way, on calls that are cut (#434).
+
+    ``run_histories``: made again until they are answered, while another writer changes the items.
+    ``run_journals``: given up for other calls, by the items' only writer.
+    """
 
     ended: collections.Counter[str] = collections.Counter()
 
     async def run(seed: str, rate: float) -> list[str]:
-        async with testing.memory_client(tables=SHEETS, retry=dynamoxy.RetryPolicy.none()) as client:
-            result = await run_histories(client, seed=seed, steps=40, rate=rate)
+        async with (
+            testing.memory_client(tables=SHEETS, retry=dynamoxy.RetryPolicy.none()) as client,
+            testing.memory_client(store=client.store) as direct,
+        ):
+            result = await kind(client, direct, seed=seed, steps=40, rate=rate)
             tally = result.tally
             ended.update(done=tally.done, refused=tally.refused, unknown=tally.unknown, cancelled=tally.cancelled)
             return result.violations
 
     for number in range(5000 if LONG else 60):
-        seed = str(random.randrange(10**9) if LONG else number)
-        violations = asyncio.run(run(seed, (0.1, 0.25, 0.45)[number % 3]))
-        assert not violations, f"run_histories(seed={seed!r}): {violations[:3]}"
+        seed, rate = str(random.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
+        violations = asyncio.run(run(seed, rate))
+        assert not violations, f"{kind.__name__}(seed={seed!r}, steps=40, rate={rate}): {violations[:3]}"
         capsys.readouterr()  # what dynamoxy logged
     assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100
 

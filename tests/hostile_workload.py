@@ -88,6 +88,7 @@ class Sheet(Model, abstract=True):
     hits: Attr[int] = field(default=0)  # counted by updates of an instance
     note: Attr[str] = field(default="")  # saved by the instance
     other: Attr[int] = field(default=0)  # the other writer's, by key
+    log: Attr[list[str]] = field(default_factory=list)  # what updates of an instance appended (JournalActor)
 
 
 class Loose(Sheet, table="loose"):
@@ -124,6 +125,7 @@ class Hooked(Sheet, table="hooked"):
 
 
 SHEETS: tuple[type[Sheet], ...] = (Loose, LooseNamed, Unmarked, Strict, StrictNamed, Hooked)
+VERSIONED = (Strict, StrictNamed, Hooked)
 MODELS = (Doc, Member, Counter, Transfer, Note, Stone, *SHEETS)
 STONES = [(f"{SECRET}-stone-{part}", number) for part in range(6) for number in range(40)]
 
@@ -838,7 +840,7 @@ class SheetActor(Actor):
                         return False
                 break
             if isinstance(error, dynamoxy.VersionConflictError | dynamoxy.TransactionCanceledError):
-                if model.version is None:
+                if model not in VERSIONED:
                     self.problem(f"{what} raised {error!r} for a model without a version")
                 if unknown and token is None:
                     return False  # what the cut one did is not known any more
@@ -877,7 +879,7 @@ class SheetActor(Actor):
             if attempt > 1 and kind not in ("save(condition=)", "patch()") and self.random.random() < 0.3:
                 kind = self.random.choice(["save()", "put()", "update()"])  # one kind settles another
 
-            async def write(kind: str = kind) -> Any:
+            async def write(kind: str = kind, item: Any = item) -> Any:
                 if kind == "update()":
                     return await self.repository.update(item, model.note.set(self.note))
                 if kind == "patch()":
@@ -890,13 +892,23 @@ class SheetActor(Actor):
                 condition = model.note == before if kind == "save(condition=)" else None
                 return await self.repository.save(item, condition=condition)
 
-            outcome = await self.call(f"{kind} of a note", write, dynamoxy.TransactionCanceledError, write=True)
+            state = self.repository.schema.state(item)
+            behind = state.behind if state is not None else None
+            # An instance known to be behind its item: a transaction does not read it first, and
+            # without write ids nothing may tell any more what the instance was loaded with.
+            refused = behind is not None and (kind == "transaction().save()" or (self.model is Unmarked and not behind))
+            expected = (dynamoxy.TransactionCanceledError, *[ValueError] * refused)
+            outcome = await self.call(f"{kind} of a note", write, *expected, write=True)
             if not self.failed(outcome):
                 if item.note != self.note:
                     self.problem(f"{kind} left the instance with {item.note!r}, not {self.note!r}")
                 return True
             await self.settle()
-            if isinstance(outcome.error, dynamoxy.TransactionCanceledError):
+            if isinstance(outcome.error, ValueError) and kind != "transaction().save()":
+                item = self.item = await self.read()
+                if item is None:
+                    return False
+            if isinstance(outcome.error, dynamoxy.TransactionCanceledError | ValueError):
                 kind = "save()"  # alone, it settles what the canceled one found
         return False
 
@@ -909,6 +921,180 @@ class SheetActor(Actor):
         if held != wanted:
             self.problem(f"the item holds (hits, other, note) {held}, not {wanted}")
             self.item = None
+
+
+class HookError(Exception):
+    """An ``after_*`` hook failed: the write it follows was made, and its caller knows."""
+
+
+@dataclasses.dataclass(eq=False)
+class Entry:
+    """A call of a :class:`JournalActor`: ``name`` is what its updates append to the log of each item."""
+
+    name: str
+    kind: str
+    items: list[int]
+    token: str | None = None
+    #: The items in which it was seen stored.
+    stored: set[int] = dataclasses.field(default_factory=set)
+
+
+class JournalActor(Actor):
+    """Writes two items through one instance each, and goes on with other calls after one that was cut.
+
+    Nobody else writes the items, so whatever was cut in between: what was ever stored by an update
+    stays stored, once, an answered call did what it says, and no call meets a conflict but those
+    that settle nothing (transactions). An application that gives up on a call is held to less than
+    one that repeats it (:class:`SheetActor`), but an instance may not lose what it did.
+    """
+
+    direct: dynamoxy.Client
+    cuts: Cuts
+
+    async def start(self) -> None:
+        self.model: Any = self.random.choice([model for model in SHEETS if model is not Unmarked])
+        self.repository = self.client.model(self.model)
+        self.items: list[Any] = []
+        for number in range(2):
+            values: dict[str, Any] = (
+                {"name": f"{SECRET} name {number}"} if self.model in (LooseNamed, StrictNamed) else {}
+            )
+            item = self.model(pk=self.key(number), **values)
+            await self.direct.model(self.model).create(item)
+            self.items.append(await self.direct.model(self.model).get_or_raise(self.model.pk.eq(item.pk)))
+        self.stored = [await self.raw(number) for number in range(2)]
+        self.logs: list[set[str]] = [set(), set()]  # every entry that was ever stored
+        self.last: list[Entry | None] = [None, None]  # the call that wrote each item as it is now
+        self.pending = [0, 0]  # calls of each instance cut since one was answered
+        self.unread = [False, False]  # its last update was applied, and its item not read
+        self.repeat: Entry | None = None
+        self.serial = 0
+
+    async def raw(self, number: int) -> dict[str, Any]:
+        item = await self.direct.model(self.model).table.get({"pk": self.key(number)}, consistent=True)
+        assert item is not None
+        return item
+
+    async def wrote(self, entry: Entry) -> None:
+        for number in entry.items:
+            before, now = self.stored[number], await self.raw(number)
+            if now == before:
+                continue
+            self.stored[number], self.last[number] = now, entry
+            entry.stored.add(number)
+            log = now["log"]
+            if len(set(log)) != len(log):
+                self.problem(f"{entry.kind} {entry.name} was applied twice: item {number} holds {log}")
+                self.stored[number] = {**now, "log": list(dict.fromkeys(log))}
+            if gone := self.logs[number] - set(log):
+                self.problem(f"{entry.kind} {entry.name} took {sorted(gone)} back from item {number}")
+            self.logs[number] = set(log)
+
+    def repeatable(self, entry: Entry) -> bool:
+        """Whether an instance can tell that ``entry`` was applied: no other write came after it."""
+        if any(late for late in self.cuts.late):
+            return False
+        return all(number not in entry.stored or self.last[number] is entry for number in entry.items)
+
+    def next(self) -> Entry:
+        self.serial += 1
+        kinds = ["update()"] * 4 + ["update(token=)"] * 3 + ["save()"] * 4 + ["put()", "patch()", "refused save()"]
+        kinds += ["transaction of updates"] * 2 + ["transaction of an update and a save", "transaction(token=)"]
+        kind = self.random.choice(kinds)
+        number = self.random.randrange(2)
+        both = kind.startswith("transaction") and self.random.random() < 0.7
+        items = [number, 1 - number] if both else [number]
+        token = str(uuid.UUID(int=self.random.getrandbits(128))) if "token" in kind else None
+        return Entry(f"e{self.serial}", kind, items, token)
+
+    async def make(self, entry: Entry, notes: list[str]) -> Any:
+        model, repository, items = self.model, self.repository, [self.items[number] for number in entry.items]
+        item, append = items[0], model.log.append([entry.name])
+        if entry.kind.startswith("update"):
+            return await repository.update(item, append, token=entry.token)
+        if entry.kind == "patch()":
+            return await repository.patch(item, {"note": notes[0]}, fields={"note"})
+        if entry.kind == "refused save()":
+            return await repository.save(item, condition=model.hits == -1)
+        if entry.kind in ("save()", "put()"):
+            return await (repository.save(item) if entry.kind == "save()" else repository.put(item))
+        transaction = self.client.transaction(token=entry.token)
+        for position, each in enumerate(items):
+            if position == 0 and "a save" in entry.kind:
+                transaction.save(each)
+            else:
+                transaction.update(each, append)
+        return await transaction.commit()
+
+    async def step(self) -> None:
+        for number in range(2):
+            if self.pending[number] >= SheetActor.ATTEMPTS or (self.unread[number] and self.model in VERSIONED):
+                await self.refresh(number)
+        entry = self.repeat
+        if entry is None or not self.repeatable(entry) or self.random.random() < 0.4:
+            entry = self.next()
+        self.repeat = None
+        saves = "save()" in entry.kind or "a save" in entry.kind or entry.kind == "put()"
+        if saves or self.random.random() < 0.2:  # an update may find a change that was not saved
+            self.items[entry.items[0]].note = f"{SECRET} note {entry.name}"
+        notes = [self.items[number].note for number in entry.items]
+        if entry.kind == "patch()":
+            notes[0] = f"{SECRET} patched {entry.name}"
+        self.cuts.call = entry
+        cut = any(self.pending[number] for number in entry.items)
+        states = [self.repository.schema.state(self.items[number]) for number in entry.items]
+        behind = any(state is not None and state.behind is not None for state in states)
+        expected: list[type[Exception]] = [HookError]
+        if entry.kind == "refused save()":
+            expected.append(dynamoxy.ConditionalCheckFailedError)
+        if entry.kind.startswith("transaction"):  # which settle nothing
+            expected += [dynamoxy.TransactionCanceledError] * cut + [ValueError] * behind
+            expected += [dynamoxy.ConditionalCheckFailedError] * (cut and entry.token is not None)
+        outcome = await self.call(
+            f"{entry.kind} {entry.name} of {entry.items}", lambda: self.make(entry, notes), *expected, write=True
+        )
+        failed = outcome.error if isinstance(outcome, Refused | Unknown) else None
+        if failed is not None and not isinstance(failed, HookError):
+            if isinstance(outcome, Unknown):
+                self.repeat = entry
+                for number in entry.items:
+                    self.pending[number] += 1
+                    self.unread[number] |= "was applied" in str(failed)
+            elif isinstance(failed, ValueError) and "refresh()" in str(failed):
+                for number in entry.items:
+                    await self.refresh(number)
+            elif isinstance(failed, dynamoxy.ThrottlingError) and self.random.random() < 0.5:
+                self.repeat = entry
+            return
+        if entry.kind == "refused save()":
+            self.problem("a save() whose condition is false was answered")
+        for position, number in enumerate(entry.items):
+            self.answered(entry, position, number, notes[position])
+
+    def answered(self, entry: Entry, position: int, number: int, note: str) -> None:
+        """An answered ``entry`` did what it says, and left the instance as its item, unless that was not read."""
+        item, stored = self.items[number], self.stored[number]
+        writes_note = entry.kind in ("save()", "put()", "patch()") or ("a save" in entry.kind and position == 0)
+        if writes_note:
+            if stored["note"] != note:
+                self.problem(f"{entry.kind} {entry.name} left the note {stored['note']!r}, not {note!r}")
+        elif entry.name not in self.logs[number]:
+            self.problem(f"{entry.kind} {entry.name} did not reach item {number}: {stored['log']}")
+        # A note set since the first attempt of a call that was cut is a change on top of what it left.
+        same = list(item.log) == stored["log"] and item.note in (stored["note"], note)
+        if not same and not entry.kind.startswith("transaction"):  # which tells nobody that a read back failed
+            self.problem(f"{entry.kind} {entry.name} left the instance with {item.log}, {item.note!r}, not {stored}")
+        self.unread[number] = not same
+        self.pending[number] = 0
+
+    async def refresh(self, number: int) -> None:
+        await self.cuts.land()
+        item, failed = self.items[number], True
+        while failed:
+            outcome = await self.call("refresh()", lambda: self.repository.refresh(item), write=False)
+            failed = isinstance(outcome, Refused | Unknown)
+        self.pending[number], self.unread[number] = 0, False
+        self.repeat = None
 
 
 class NoteActor(Actor):
@@ -973,9 +1159,20 @@ class Cuts:
 
     WRITES = frozenset({"PutItem", "UpdateItem", "DeleteItem", "TransactWriteItems"})
 
-    def __init__(self, client: dynamoxy.Client, seed: str, rate: float) -> None:
+    def __init__(
+        self,
+        client: dynamoxy.Client,
+        seed: str,
+        rate: float,
+        *,
+        wrote: Callable[[Any], Awaitable[None]] | None = None,
+    ) -> None:
         self.random = random.Random(f"{seed}/cuts")
         self.rate = rate
+        #: The call that requests are for, and what is told of it after each write that was applied.
+        self.call: Any = None
+        self.wrote = wrote
+        self.hook_errors = 0.0  # the share of hooks that fail by themselves
         self.late: list[Callable[[], Awaitable[Any]]] = []
         client.use(self)
         for model in SHEETS:
@@ -985,37 +1182,69 @@ class Cuts:
     def hook(self, _instance: Any, _context: Any) -> None:
         if self.random.random() < self.rate / 4:
             raise asyncio.CancelledError
+        if self.hook_errors and self.random.random() < self.hook_errors:
+            raise HookError
+
+    async def land(self) -> None:
+        """The requests that are on their way arrive."""
+        while self.late:
+            with contextlib.suppress(dynamoxy.DynamoxyError):
+                await self.late.pop(0)()
+
+    async def send(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if self.wrote is not None and request.operation in self.WRITES:
+            await self.wrote(call)
+        return response
 
     async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         writes = request.operation in self.WRITES
-        if writes:
-            while self.late:
-                with contextlib.suppress(dynamoxy.DynamoxyError):
-                    await self.late.pop(0)()
-        if self.random.random() >= self.rate:
-            return await call_next(request)
-        fate = self.random.choice(["refused", "not sent", "applied", "late", "lost", "lost, applied"])
+        fates = ["refused", "not sent", "applied", "late", "lost", "lost, applied"]
+        fate = self.random.choice(fates) if self.random.random() < self.rate else ""
         if fate == "refused":
             error = dynamoxy.ThrottlingError("slow down")
             error.message = "slow down"
             raise error
+        call = self.call
         if fate == "late" and writes:
-            self.late.append(lambda: call_next(request))
+            self.late.append(lambda: self.send(call, request, call_next))
             if self.random.random() < 0.5:
                 raise dynamoxy.WriteOutcomeUnknownError("no answer")
-        if "applied" in fate:
-            await call_next(request)
+            raise asyncio.CancelledError
+        if not fate or "applied" in fate:
+            if writes:
+                await self.land()
+            response = await self.send(call, request, call_next)
+            if not fate:
+                return response
         if "lost" in fate and writes:
             raise dynamoxy.WriteOutcomeUnknownError("no answer")
         raise asyncio.CancelledError
 
 
-async def run_histories(client: dynamoxy.Client, *, seed: str, steps: int, rate: float = 0.25) -> Round:
+async def run_histories(
+    client: dynamoxy.Client, _direct: dynamoxy.Client, *, seed: str, steps: int, rate: float = 0.25
+) -> Round:
     """``steps`` steps of a :class:`SheetActor` on ``client``, in memory, whose calls :class:`Cuts` cuts."""
     result = Round(Violations(), Tally())
     Cuts(client, seed, rate)
     actor = SheetActor("sheet", seed, client, result.violations, result.tally)
     actor.cut = 0.0
+    await actor.run(steps, None)
+    return result
+
+
+async def run_journals(
+    client: dynamoxy.Client, direct: dynamoxy.Client, *, seed: str, steps: int, rate: float = 0.25
+) -> Round:
+    """``steps`` steps of a :class:`JournalActor`, as :func:`run_histories`; ``direct`` reads the same store."""
+    result = Round(Violations(), Tally())
+    actor = JournalActor("journal", seed, client, result.violations, result.tally)
+    actor.cut = 0.0
+    actor.direct = direct
+    actor.cuts = Cuts(client, seed, rate, wrote=actor.wrote)
+    actor.cuts.hook_errors = 0.05
+    await actor.start()
     await actor.run(steps, None)
     return result
 
