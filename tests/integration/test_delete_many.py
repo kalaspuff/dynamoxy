@@ -181,6 +181,19 @@ async def test_items_that_share_a_value(people: dynamoxy.Repository[Person]) -> 
     assert len(made) == 3
 
 
+@pytest.mark.parametrize("concurrency", [1, 4])
+async def test_the_item_without_the_guard_waits_for_its_owner(
+    people: dynamoxy.Repository[Person], concurrency: int
+) -> None:
+    """Two items, each a request of its own: the one that does not own the shared guard item comes first."""
+    owner, other = await fill(people, 2)
+    await people.table.update({"tenant": "t1", "person": other.person}, dynamoxy.F("email").set(owner.email))
+    await people.table.delete(guard_key(people.schema, people.schema.fields["email"], other.email))
+    stored = await people.query(Person.tenant.eq("t1"), consistent=True).all()
+    assert await people.delete_many(reversed(stored), concurrency=concurrency) == 2
+    assert await left(people) == []
+
+
 async def test_hooks_run_as_for_delete(memory: dynamoxy.Client) -> None:
     people = memory.model(Person)
     made = await fill(people, 5)

@@ -120,7 +120,7 @@ class DeleteMany:
                 await asyncio.gather(*workers, return_exceptions=True)
             # The one that owns a shared guard item was deleted by now, or is before the one that does not.
             for job in sorted(self._last, key=lambda job: job.error is not None):
-                await self._alone(job)
+                await self._alone(job, last=True)
             self._report()
         except BaseException:
             self._keep_deleted()
@@ -351,8 +351,11 @@ class DeleteMany:
             repository._emit_settled("delete")
             await self._written(gone)
 
-    async def _alone(self, job: _Job) -> None:
-        """Deletes one item as ``delete()`` does: planned again when it changed, settling an earlier write."""
+    async def _alone(self, job: _Job, *, last: bool = False) -> None:
+        """Deletes one item as ``delete()`` does: planned again when it changed, settling an earlier write.
+
+        One whose guard item another item owns is tried once more, ``last``: the owner may be deleted by then.
+        """
         if self._stopped is not None:
             return
         repository = self._repository
@@ -365,6 +368,8 @@ class DeleteMany:
                 await self._settled(job, job.earlier)
             else:
                 job.error = error
+                if isinstance(error, UniqueConstraintError) and not last:
+                    self._last.append(job)
         except Exception as error:  # noqa: BLE001 - reported
             job.error = error
             if not _of_the_item(error):
