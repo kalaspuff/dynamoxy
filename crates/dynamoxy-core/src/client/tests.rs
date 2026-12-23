@@ -2084,7 +2084,101 @@ async fn replicated_write_conflicts_are_retried_and_applied_nothing() {
     assert_eq!(error.kind(), Some(ErrorKind::ReplicatedWriteConflict));
     assert!(error.is_retryable() && !error.may_have_been_applied());
     assert_eq!(call.stats.attempts, 3);
-    assert_eq!(client.retry_budget().unwrap().available(), 100 - 2 * RETRY_COST);
+    assert_eq!(client.retry_budget().unwrap().available(), 100, "a conflict takes nothing from the budget");
+}
+
+fn transact_put(key: &str) -> TransactWriteItemsInput {
+    let target = TransactTarget { table_name: "items".into(), ..Default::default() };
+    TransactWriteItemsInput {
+        transact_items: vec![TransactWriteItem::Put { target, item: item([("pk", AttributeValue::s(key))]) }],
+        ..Default::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn conflicts_on_one_item_leave_the_retry_budget_to_the_other_calls() {
+    // A budget of one retry: conflicts, of transactions and single writes, need none of it.
+    let client = client_with_table(retry(RetryConfig { budget: Some(RETRY_COST), ..config().retry })).await;
+    let backend = client.memory_backend().unwrap();
+    let conflict = "TransactionConflictException";
+    backend
+        .inject_fault(fail_with("TransactWriteItems", conflict, "Transaction is ongoing for the item", 300))
+        .unwrap();
+    backend.inject_fault(fail_with("UpdateItem", conflict, "Transaction is ongoing for the item", 300)).unwrap();
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        let (transactions, updates) = (client.clone(), client.clone());
+        calls.spawn(async move {
+            let call = transactions.transact_write_items(transact_put("hot")).await;
+            (call.result.map(|_| ()), call.stats.attempts)
+        });
+        calls.spawn(async move {
+            let call = updates.update_item(update("hot", "SET n = :v", AttributeValue::n(1))).await;
+            (call.result.map(|_| ()), call.stats.attempts)
+        });
+    }
+    while let Some(call) = calls.join_next().await {
+        let (result, attempts) = call.unwrap();
+        assert!(result.unwrap_err().is_conflict());
+        assert_eq!(attempts, 3, "max_attempts bounds the retries, not the budget");
+    }
+    assert_eq!(client.retry_budget().unwrap().available(), RETRY_COST);
+    assert!(gave_up_reasons(&client).iter().all(|reason| reason == "max_attempts"));
+
+    // A call on another item still retries.
+    backend.inject_fault(fail_with("PutItem", "InternalServerError", "internal", 1)).unwrap();
+    let call = client.put_item(put("cold")).await;
+    assert!(call.result.is_ok(), "{:?}", call.result);
+    assert_eq!(call.stats.attempts, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn conflicts_are_retried_with_a_spent_budget_and_an_outage_is_not() {
+    let client = client_with_table(retry(RetryConfig { budget: Some(RETRY_COST), ..config().retry })).await;
+    let budget = client.retry_budget().unwrap();
+    assert!(budget.take(RETRY_COST));
+    let backend = client.memory_backend().unwrap();
+    // The budget bounds the server errors a transaction meets among its conflicts.
+    backend.inject_fault(fail_with("TransactWriteItems", "TransactionConflictException", "conflict", 1)).unwrap();
+    backend.inject_fault(fail_with("TransactWriteItems", "InternalServerError", "internal", 1)).unwrap();
+    kinds(&client);
+    let call = client.transact_write_items(transact_put("a")).await;
+    assert_eq!(call.stats.attempts, 2, "the conflict was retried, the 500 was not");
+    assert!(call.result.is_err());
+    assert_eq!(gave_up_reasons(&client), ["retry_budget"]);
+
+    // A success gives back the tokens of the last retry that took some, also when a conflict
+    // came after it.
+    budget.refill(RETRY_COST);
+    backend.inject_fault(fail_with("TransactWriteItems", "InternalServerError", "internal", 1)).unwrap();
+    backend.inject_fault(fail_with("TransactWriteItems", "TransactionConflictException", "conflict", 1)).unwrap();
+    let call = client.transact_write_items(transact_put("a")).await;
+    assert!(call.result.is_ok(), "{:?}", call.result);
+    assert_eq!(call.stats.attempts, 3);
+    assert_eq!(budget.available(), RETRY_COST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_resend_after_a_conflict_keeps_the_tokens_of_the_one_before_it() {
+    let client = client_with_table(ClientConfig {
+        batch_max_rounds: 5,
+        ..retry(RetryConfig { max_attempts: 1, budget: Some(100), ..config().retry })
+    })
+    .await;
+    let backend = client.memory_backend().unwrap();
+    // Round 1 is throttled (its resend takes 5 tokens), round 2 meets a conflict (none), round 3
+    // succeeds and gives the 5 back.
+    for operation in ["BatchWriteItem", "BatchGetItem"] {
+        backend.inject_fault(fail_with(operation, "ThrottlingException", "slow down", 1)).unwrap();
+        backend.inject_fault(fail_with(operation, "ReplicatedWriteConflictException", "conflict", 1)).unwrap();
+    }
+    let call = client.batch_write(puts("items", "k", 3), ReturnConsumedCapacity::None).await;
+    assert!(call.result.unwrap().unprocessed.is_empty());
+    assert_eq!(call.stats.requests, 3);
+    assert_eq!(client.retry_budget().unwrap().available(), 100);
+    let call = client.batch_get(keys("items", "k", 3), ReturnConsumedCapacity::None).await;
+    assert_eq!(call.stats.requests, 3);
+    assert_eq!(client.retry_budget().unwrap().available(), 100);
 }
 
 #[tokio::test(start_paused = true)]

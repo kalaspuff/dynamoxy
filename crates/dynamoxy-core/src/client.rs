@@ -134,9 +134,17 @@ fn ends_batch(error: &Error) -> bool {
     !error.is_retryable() || error.kind() == Some(ErrorKind::ClockSkew)
 }
 
-/// The tokens a retry after `error` takes from the retry budget.
+/// The tokens a retry after `error` takes from the retry budget. A conflict costs none: DynamoDB
+/// answered, about items that others write too, which says nothing about the calls the budget is
+/// shared with ([`crate::ServiceError::is_conflict`]).
 fn retry_cost_of(error: &Error) -> u32 {
-    if error.backs_off_as_throttling() { THROTTLING_RETRY_COST } else { RETRY_COST }
+    if error.is_conflict() {
+        0
+    } else if error.backs_off_as_throttling() {
+        THROTTLING_RETRY_COST
+    } else {
+        RETRY_COST
+    }
 }
 
 /// The `reasons` field of a `request.throttled` event: DynamoDB's throttling reasons, with the
@@ -966,7 +974,7 @@ impl Client {
             Some((deadline, limit)) => (Some(deadline), limit),
             None => (None, Limit::TotalTimeout),
         };
-        // Tokens the last retry took from the budget (0: no retry).
+        // Tokens the last retry that took any took from the budget (0: none did).
         let mut retry_cost = 0;
         // The tokens of a retry not sent yet, given back if the call ends (or is dropped) first.
         let mut unsent: Option<crate::retry::Refund<'_>> = None;
@@ -1152,7 +1160,7 @@ impl Client {
                 break Err(error);
             }
             // Nor one the retry budget has no tokens left for: the dependency is failing for
-            // other calls too.
+            // other calls too (a retry after a conflict needs none).
             let cost = retry_cost_of(&error);
             if let Some(budget) = &self.inner.budget
                 && !budget.take(cost)
@@ -1172,7 +1180,9 @@ impl Client {
                 });
                 break Err(error);
             }
-            retry_cost = cost;
+            if cost > 0 {
+                retry_cost = cost;
+            }
             self.emit(EventKind::RequestRetry, || {
                 Event::new(EventKind::RequestRetry, format!("retrying {} after: {error}", operation.as_str()))
                     .field("operation", operation.as_str())
@@ -1186,7 +1196,7 @@ impl Client {
             tokio::time::sleep(delay).await;
             previous = Some(error);
         };
-        // A success gives the budget one token, or the last retry's tokens back.
+        // A success gives the budget one token, or the tokens of its last retry that took any.
         if let (Some(budget), Ok(_)) = (&self.inner.budget, &result) {
             budget.refill(retry_cost.max(1));
         }
@@ -2191,7 +2201,7 @@ impl Client {
         let mut error = None;
         let rounds = self.inner.config.batch_max_rounds;
         let mut reason = "batch_max_rounds";
-        // Tokens the resend of a failed request in this round took from the budget.
+        // Tokens the last resend of a failed request that took any took from the budget.
         let mut resent = 0;
         // The tokens of a resend not sent yet, given back if the batch ends (or is dropped) first.
         let mut unsent: Option<crate::retry::Refund<'_>> = None;
@@ -2242,7 +2252,9 @@ impl Client {
             if let Some(failed) = &error {
                 match self.take_retry_tokens(failed) {
                     Some(taken) => {
-                        resent = taken;
+                        if taken > 0 {
+                            resent = taken;
+                        }
                         taken_now = taken;
                     }
                     None => {
@@ -2351,7 +2363,7 @@ impl Client {
         let rounds = self.inner.config.batch_max_rounds;
         let mut round = 1;
         let mut reason = "batch_max_rounds";
-        // Tokens the resend of a failed request in this round took from the budget.
+        // Tokens the last resend of a failed request that took any took from the budget.
         let mut resent = 0;
         // The tokens of a resend not sent yet, given back if the batch ends (or is dropped) first.
         let mut unsent: Option<crate::retry::Refund<'_>> = None;
@@ -2406,7 +2418,9 @@ impl Client {
             if let Some(failed) = &error {
                 match self.take_retry_tokens(failed) {
                     Some(taken) => {
-                        resent = taken;
+                        if taken > 0 {
+                            resent = taken;
+                        }
                         taken_now = taken;
                     }
                     None => {

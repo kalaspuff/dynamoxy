@@ -98,8 +98,8 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
    `max_connections` slot; retry retryable errors (throttling, 5xx, transaction and replicated
    write conflicts, concurrent-operation limits, timeouts, answers that cannot be read; a clock skew
    error once, at once) with exponential backoff and full jitter (longer after throttling), while
-   the client's retry budget and `total_timeout` allow; emit events; record metrics; return the
-   output with `OperationStats`. After an attempt that may have been applied (a timeout, a lost
+   `total_timeout` and, except after a conflict, the client's retry budget allow; emit events; record
+   metrics; return the output with `OperationStats`. After an attempt that may have been applied (a timeout, a lost
    connection, a 5xx, an answer that cannot be read; not a failure to connect, which sent nothing:
    `Error::Transport { sent: false }`), only writes that apply once even when sent twice are sent
    again, and an answer that attempt may have caused (a failed condition, old values), or no answer
