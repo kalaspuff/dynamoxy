@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import copy
 import enum
+import pickle
 from datetime import UTC, datetime
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal, cast
 
 import pydantic
 import pytest
 
 import dynamoxy
 from dynamoxy.codecs import DateTimeCodec, JsonCodec
+from dynamoxy.schema import schema_of
 from tests.models import Account, Contact, ContactRecord
 
 
@@ -380,7 +382,7 @@ async def test_assignments_keep_a_loaded_model_with_extra_values_loaded(client: 
     await item.save()  # checks the version it was loaded with, and writes to its repository
     assert (await opened.get_or_raise(dynamoxy.attr(Open.id).eq("1"), consistent=True)).count == 1
     with pytest.raises(AttributeError):
-        _ = item.__dynamoxy_assigning__
+        _ = cast("Any", Open(id="3")).__dynamoxy_state__
     new: Any = Open(id="2")
     new.color = "red"
     assert not new.is_loaded
@@ -422,10 +424,98 @@ async def test_input_is_not_taken_for_what_dynamoxy_keeps(client: dynamoxy.Clien
     item = await client.model(Whole).table.get({"id": "2"}, consistent=True)
     assert item is not None
     assert item["part"] == {"size": 2}
-    opened = Open.model_validate({"id": "2", "__dynamoxy_assigning__": value, "__dynamoxy_state__": value})
+    opened = Open.model_validate({"id": "2", "__dynamoxy_state__": value})
     assert not opened.is_loaded
     assert opened.primary_key() == {"id": "2"}
     await client.model(Open).create(opened)
     opened.count = 1
     assert opened.is_loaded
     await opened.save()
+
+
+class Forbidding(dynamoxy.PydanticModel, table="pydantic-always-forbid"):
+    model_config = pydantic.ConfigDict(extra="forbid", revalidate_instances="always")
+
+    id: Annotated[str, dynamoxy.PartitionKey()]
+    secret: str = ""
+    tags: list[str] = pydantic.Field(default_factory=list)
+    version: Annotated[str | None, dynamoxy.Version()] = None
+    _seen: int = pydantic.PrivateAttr(default=0)
+
+
+class Allowing(Forbidding, table="pydantic-always-allow"):
+    model_config = pydantic.ConfigDict(extra="allow", revalidate_instances="always")
+
+
+@pytest.mark.parametrize("model", [Forbidding, Allowing])
+async def test_instances_validated_again_show_nothing_of_the_stored_item(
+    client: dynamoxy.Client, model: type[Forbidding]
+) -> None:
+    await client.create_tables(model)
+    items = client.model(model)
+    loaded = await items.create(model(id="1", secret="stored"))
+    loaded.secret = "changed"
+    plain = loaded.model_dump()
+    assert set(plain) == {"id", "secret", "tags", "version"}
+    holder: Any = pydantic.create_model("Holder", item=(model, ...))
+    for again in (model.model_validate(loaded), holder(item=loaded).item):
+        assert again.model_dump() == plain
+        assert not again.is_loaded, "validated as input: a new instance"
+    assert "stored" not in repr(vars(loaded)) + repr(loaded) + loaded.model_dump_json()
+    loaded.__dict__["id"] = 5
+    with pytest.raises(pydantic.ValidationError) as caught:
+        model.model_validate(loaded)
+    assert "stored" not in str(caught.value)
+
+
+@pytest.mark.parametrize("model", [Forbidding, Allowing])
+async def test_every_kind_of_copy_keeps_a_state_of_its_own(client: dynamoxy.Client, model: type[Forbidding]) -> None:
+    await client.create_tables(model)
+    items = client.model(model)
+    state: Any = schema_of(model).state
+    loaded = await items.create(model(id="1", secret="a", tags=["x"]))
+    loaded._seen = 3
+    bound: list[Any] = [
+        copy.copy(loaded),
+        copy.deepcopy(loaded),
+        copy.deepcopy([loaded, loaded])[1],
+        loaded.__deepcopy__(),
+        loaded.model_copy(),
+        loaded.model_copy(deep=True),
+        loaded.model_copy(update={"secret": "a"}),
+        loaded.__replace__(secret="a"),
+    ]
+    pickled = [pickle.loads(pickle.dumps(loaded, protocol)) for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1)]
+    for one in bound + pickled:
+        assert one == loaded
+        assert one._seen == 3
+        assert one.is_loaded
+        assert state(one) is not state(loaded)
+        assert state(one).stored == state(loaded).stored
+        assert "__dynamoxy_state__" not in vars(one)
+    deep = state(bound[1])
+    assert deep.stored is not state(loaded).stored
+    assert deep.repository is state(loaded).repository
+    assert state(pickled[0]).repository is None
+    for one in bound:
+        await one.refresh()
+        one.secret += "b"
+        await one.save()  # checks the version it holds
+    assert (await items.get_or_raise(dynamoxy.attr(model.id).eq("1"), consistent=True)).secret == "a" + "b" * 8
+    new = model(id="2")
+    for one in (copy.copy(new), copy.deepcopy(new), pickle.loads(pickle.dumps(new))):
+        assert one == new
+        assert not one.is_loaded
+
+
+async def test_pickles_of_earlier_versions_are_read(client: dynamoxy.Client) -> None:
+    await client.create_tables(Forbidding)
+    loaded = await client.model(Forbidding).create(Forbidding(id="1"))
+    parts = loaded.__getstate__()
+    state = parts.pop("__dynamoxy_state__")
+    parts["__dict__"] = {**parts["__dict__"], "__dynamoxy_state__": state}  # where 0.8 kept it
+    old = Forbidding.__new__(Forbidding)
+    old.__setstate__(parts)
+    assert old == loaded
+    assert old.is_loaded
+    assert "__dynamoxy_state__" not in vars(old)
