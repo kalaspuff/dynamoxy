@@ -627,6 +627,7 @@ class Client:
             # metrics() keeps answering with the counters as they were.
             self._closed_metrics = MetricsSnapshot.from_core(core.metrics())
             self._core_client = None
+        del core  # as in _perform(): the traceback of a cancelled close() keeps this frame
         self._models.clear()
         self.events.emit(EventKind.CLIENT_CLOSED, "client closed")
         if cancelled is not None:
@@ -644,6 +645,7 @@ class Client:
         core = self._core_client  # read once: close() of another thread may clear it
         if core is not None:
             self._dispatch_buffered(core)
+        del core  # as in _perform(): the traceback of a cancelled wait keeps this frame
         await self.events.drain()
 
     @property
@@ -796,9 +798,9 @@ class Client:
         self, method: str, operation: str, table: str | None, model: type[Any] | None, params: dict[str, Any]
     ) -> tuple[Any, tuple[int, int, int, float]]:
         core = self._core_client
-        if core is None or self._closed:
-            core = await self._core()
         try:
+            if core is None or self._closed:
+                core = await self._core()
             limit = _DEADLINE.get()
             if limit is not None:  # in a dynamoxy.deadline() block: the call ends by it
                 core = core.with_deadline(max(0.0, limit[0] - time.monotonic()))
