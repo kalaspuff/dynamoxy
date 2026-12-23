@@ -29,6 +29,10 @@
   it returns when the client has async event hooks: the end of `asyncio.run()` cancels hooks
   still running (an `operation.failed` hook that writes an audit item), and dynamoxy logs a
   warning for each.
+- A network path that dies without a word (a NAT gateway or firewall that forgot the connections, a
+  failover) shows only by timeouts: each attempt that times out drops the connection it used, and
+  the rest of the pool is closed once idle for `connection_idle_timeout`. A shorter one, and a
+  shorter attempt `timeout`, recover sooner.
 - Bound a Lambda invocation (or any request with a deadline) by the time it has: an attempt
   `timeout` of a second or two, `RetryPolicy(total_timeout=...)` below the time the caller waits
   (API Gateway gives up after 29 s; the function's own timeout), and a `dynamoxy.deadline()` of

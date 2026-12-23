@@ -545,6 +545,10 @@ may have caused itself, and never applies a write twice:
   `ThrottlingError` or `InternalServerError`: those say that nothing was applied, and invite a retry
   that could apply the write twice. This holds for one attempt as well (`RetryPolicy.none()`), and
   for transactions, whose later attempts would only return the earlier one's result.
+- An unknown outcome may still change: a request that was cut can be on its way, and reach DynamoDB
+  after later calls. A version check or a condition refuses it then where the item changed, but an
+  unconditional `put()` replaces what was written since, and a `create()` stores its item once a
+  `delete()` removed the one a second `create()` stored.
 
 Table operations follow the same rule, settled by looking at the table:
 

@@ -1,0 +1,1452 @@
+"""A model workload that knows what the table should hold, for tests on a hostile network.
+
+:func:`run_round` runs many concurrent actors, on several clients and on event loops of several
+threads, through a :class:`tests.hostile.HostileProxy`. Each actor writes items of its own (or
+counts its share of shared ones) and remembers, after each call, every value the item may hold now:
+
+* the call succeeded: the new value only;
+* it raised an error that says nothing was applied: the values from before;
+* its outcome is unknown (``WriteOutcomeUnknownError``, or the call was cancelled): both.
+
+Reads through the hostile network must fit what the actor remembers, and at the end the table, read
+from the emulator without the proxy, must too. What does not fit is a violation
+(:class:`Violations`): a write reported as done that is not stored, one reported as refused that is,
+a page returned short, an item twice, an error of the wrong class, an error that quotes an item.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import dataclasses
+import random
+import threading
+import time
+import traceback
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import dynamoxy
+from dynamoxy import Attr, Model, field, partition_key, sort_key, version
+from tests.hostile import HostileProxy
+
+#: Part of every key and text the workload stores: no error or event may quote it.
+SECRET = "s3cr3t"
+
+
+class Doc(Model, table="docs"):
+    """Unversioned: puts, batches, queries and cursors."""
+
+    pk: Attr[str] = partition_key()
+    sk: Attr[int] = sort_key()
+    value: Attr[int]
+    text: Attr[str]
+
+
+class Member(Model, table="members"):
+    """Versioned, with a unique email."""
+
+    pk: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+    visits: Attr[int] = field(default=0)
+    version: Attr[str] = version()
+
+
+class Counter(Model, table="counters"):
+    pk: Attr[str] = partition_key()
+    count: Attr[int] = field(default=0)
+
+
+class Transfer(Model, table="transfers"):
+    pk: Attr[str] = partition_key()
+    amount: Attr[int]
+
+
+class Note(Model, table="notes"):
+    """Rewritten by ``rewrite()`` while others count on it."""
+
+    pk: Attr[str] = partition_key()
+    revision: Attr[int] = field(default=0)
+    hits: Attr[int] = field(default=0)
+
+
+class Stone(Model, table="stones"):
+    """Never written during a round: what reads must return whole."""
+
+    pk: Attr[str] = partition_key()
+    sk: Attr[int] = sort_key()
+    text: Attr[str]
+
+
+class Sheet(Model, abstract=True):
+    """What instances write while another writer writes the same items (:class:`SheetActor`)."""
+
+    pk: Attr[str] = partition_key()
+    hits: Attr[int] = field(default=0)  # counted by updates of an instance
+    note: Attr[str] = field(default="")  # saved by the instance
+    other: Attr[int] = field(default=0)  # the other writer's, by key
+    log: Attr[list[str]] = field(default_factory=list)  # what updates of an instance appended (JournalActor)
+
+
+class Loose(Sheet, table="loose"):
+    """No version."""
+
+
+class LooseNamed(Sheet, table="loose-named"):
+    """No version and a unique name: updates of the name are transactions with a read back."""
+
+    name: Attr[str] = field(unique=True)
+
+
+class Unmarked(Sheet, table="unmarked", write_ids=False):
+    """No version and no write ids: only a token tells an update from its retry."""
+
+
+class Strict(Sheet, table="strict"):
+    version: Attr[str] = version()
+
+
+class StrictNamed(Sheet, table="strict-named"):
+    name: Attr[str] = field(unique=True)
+    version: Attr[str] = version()
+
+
+class Hooked(Sheet, table="hooked"):
+    """Its patches read the whole item."""
+
+    version: Attr[str] = version()
+
+    @dynamoxy.before_save
+    def strip(self) -> None:
+        self.note = self.note.strip()
+
+
+SHEETS: tuple[type[Sheet], ...] = (Loose, LooseNamed, Unmarked, Strict, StrictNamed, Hooked)
+VERSIONED = (Strict, StrictNamed, Hooked)
+MODELS = (Doc, Member, Counter, Transfer, Note, Stone, *SHEETS)
+STONES = [(f"{SECRET}-stone-{part}", number) for part in range(6) for number in range(40)]
+
+#: Errors that say a call may work later and that nothing was applied.
+TRANSIENT = (dynamoxy.TransportError, dynamoxy.ThrottlingError, dynamoxy.InternalServerError)
+
+
+def text_of(value: int) -> str:
+    return f"{SECRET} text {value}"
+
+
+class Violations(list[str]):
+    """What did not hold, from any thread."""
+
+    def add(self, problem: str) -> None:
+        self.append(problem)
+
+
+@dataclasses.dataclass
+class Tally:
+    """How the calls of a round ended."""
+
+    done: int = 0
+    refused: int = 0
+    unknown: int = 0
+    cancelled: int = 0
+    longest: float = 0.0
+    #: The longest time a call took past the limit it was given (a deadline or a cancellation).
+    overrun: float = 0.0
+
+
+@dataclasses.dataclass
+class Unknown:
+    """The outcome of a write that may or may not have been applied."""
+
+    error: BaseException
+
+
+@dataclasses.dataclass
+class Refused:
+    """The outcome of a call that applied nothing."""
+
+    error: Exception
+
+
+class Actor:
+    """One task: calls made one after the other, and what it knows of its items."""
+
+    def __init__(self, name: str, seed: str, client: dynamoxy.Client, violations: Violations, tally: Tally) -> None:
+        self.name = name
+        self.random = random.Random(f"{seed}/{name}")
+        self.client = client
+        self.violations = violations
+        self.tally = tally
+        self.cut = 0.15  # the share of calls given a deadline or cancelled
+        self.calls: collections.deque[str] = collections.deque(maxlen=16)
+
+    def key(self, suffix: object = "") -> str:
+        return f"{SECRET}-{self.name}-{suffix}"
+
+    def problem(self, text: str) -> None:
+        self.violations.add(f"{self.name}: {text}\n    its last calls: {'; '.join(self.calls)}")
+
+    async def call[T](
+        self,
+        what: str,
+        make: Callable[[], Awaitable[T]],
+        *expected: type[Exception],
+        write: bool,
+        cut: bool = True,
+    ) -> T | Unknown | Refused:
+        """Awaits ``make()``, sometimes with a deadline or cancelled, and checks how it ended."""
+        chance = self.random.random() if cut else 1.0
+        limit = self.random.choice([0.0, 0.002, 0.01, 0.05, 0.2])
+        started = time.monotonic()
+        try:
+            if chance < self.cut / 2:
+                async with asyncio.timeout(limit):
+                    result = await make()
+            elif chance < self.cut:
+                with dynamoxy.deadline(limit):
+                    result = await make()
+            else:
+                limit = -1.0
+                result = await make()
+        except TimeoutError as error:
+            if chance >= self.cut / 2:
+                self.problem(f"{what} raised {error!r}")
+            self.calls.append(f"{what} cancelled after {limit} s")
+            self.tally.cancelled += 1
+            return Unknown(error) if write else Refused(error)
+        except asyncio.CancelledError as error:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            self.calls.append(f"{what} cut")  # by a middleware or a hook, for the caller to see
+            self.tally.cancelled += 1
+            return Unknown(error)
+        except dynamoxy.WriteOutcomeUnknownError as error:
+            self.calls.append(f"{what} unknown ({error})")
+            self.check_error(what, error)
+            if not write:
+                self.problem(f"{what}, a read, raised {error!r}")
+            if error.retryable:
+                self.problem(f"{what}: an unknown outcome is not retryable")
+            self.tally.unknown += 1
+            return Unknown(error)
+        except Exception as error:
+            self.calls.append(f"{what} {type(error).__name__} ({error})")
+            self.check_error(what, error)
+            self.tally.refused += 1
+            if isinstance(error, expected):
+                return Refused(error)
+            if isinstance(error, dynamoxy.UnprocessedItemsError):
+                cause = error.error
+                if cause is not None and not isinstance(cause, TRANSIENT):
+                    self.problem(f"{what} left items unprocessed for {type(cause).__name__}: {cause}")
+            elif not isinstance(error, TRANSIENT) or not error.retryable:
+                trace = "".join(traceback.format_exception(error)[-4:])
+                self.problem(f"{what} raised {type(error).__name__}: {error}\n{trace}")
+            return Refused(error)
+        else:
+            self.calls.append(f"{what} done")
+            self.tally.done += 1
+            return result
+        finally:
+            took = time.monotonic() - started
+            self.tally.longest = max(self.tally.longest, took)
+            if limit >= 0:
+                self.tally.overrun = max(self.tally.overrun, took - limit)
+
+    def check_error(self, what: str, error: BaseException) -> None:
+        if SECRET in str(error) or SECRET in repr(error):
+            self.problem(f"{what}: the error quotes an item: {error!r}")
+        if isinstance(error, dynamoxy.ServiceError) and not error.message:
+            self.problem(f"{what}: an error without a cause: {type(error).__name__}: {error}")
+
+    async def run(self, operations: int, until: float | None) -> None:
+        """``operations`` steps, or steps until ``until`` (``time.monotonic()``)."""
+        done = 0
+        while done < operations if until is None else time.monotonic() < until:
+            await self.step()
+            done += 1
+
+    async def step(self) -> None:
+        raise NotImplementedError
+
+    async def check(self, direct: dynamoxy.Client) -> None:
+        """Compares the table, read without the proxy, with what this actor was told."""
+
+
+class DocActor(Actor):
+    """Puts, deletes, batches, queries and cursors on a partition of its own."""
+
+    SIZE = 40
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.docs = self.client.model(Doc)
+        self.pk = self.key("docs")
+        self.may: dict[int, set[int | None]] = {number: {None} for number in range(self.SIZE)}
+        # Unconditional writes that were cut may still be on their way, and land after a later one.
+        self.ghosts: dict[int, set[int | None]] = {number: set() for number in range(self.SIZE)}
+        self.value = 0
+
+    def doc(self, number: int) -> Doc:
+        self.value += 1
+        return Doc(pk=self.pk, sk=number, value=self.value, text=text_of(self.value))
+
+    def told(self, number: int, value: int | None, outcome: Any) -> None:
+        if isinstance(outcome, Refused):
+            return
+        if isinstance(outcome, Unknown):
+            self.may[number].add(value)
+            self.ghosts[number].add(value)
+        else:
+            self.may[number] = {value, *self.ghosts[number]}
+
+    def saw(self, what: str, found: list[Doc], numbers: range) -> None:
+        got = [doc.sk for doc in found]
+        if len(set(got)) != len(got):
+            self.problem(f"{what} returned an item twice: {got}")
+        if got != sorted(got):
+            self.problem(f"{what} returned items out of order: {got}")
+        values: dict[int, int | None] = {doc.sk: doc.value for doc in found}
+        for doc in found:
+            if doc.text != text_of(doc.value) or doc.sk not in self.may:
+                self.problem(f"{what} returned a damaged item: {doc.sk}, {doc.value}, {doc.text!r}")
+                return
+        for number in numbers:
+            if values.get(number) not in self.may[number]:
+                self.problem(f"{what}: item {number} is {values.get(number)}, not one of {self.may[number]}")
+
+    async def step(self) -> None:
+        kinds = [self.put, self.delete, self.batch_put, self.batch_delete, self.batch_writer]
+        kinds += [self.get, self.query, self.cursors, self.batch_get]
+        await self.random.choice(kinds)()
+
+    async def put(self) -> None:
+        number = self.random.randrange(self.SIZE)
+        doc = self.doc(number)
+        self.told(number, doc.value, await self.call("put()", lambda: self.docs.put(doc), write=True))
+
+    async def delete(self) -> None:
+        number = self.random.randrange(self.SIZE)
+        key = self.docs.key(Doc.pk.eq(self.pk), Doc.sk.eq(number))
+        self.told(number, None, await self.call("delete()", lambda: self.docs.delete(key), write=True))
+
+    def told_batch(self, what: str, values: dict[int, int | None], outcome: Any) -> None:
+        left: set[int] = set()
+        if isinstance(outcome, Refused):
+            error = outcome.error
+            if not isinstance(error, dynamoxy.UnprocessedItemsError):
+                self.problem(f"{what} raised {error!r}")
+                left = set(values)
+            else:
+                left = {int(item["sk"]) for _, item in error.unprocessed}
+                if not left or not left <= set(values):
+                    self.problem(f"{what} left {left} of {set(values)}")
+        for number, value in values.items():
+            # An item left may have been written: its request got no answer.
+            if number in left:
+                self.told(number, value, Unknown(TimeoutError()))
+            else:
+                self.told(number, value, outcome if isinstance(outcome, Unknown) else None)
+
+    async def batch_put(self) -> None:
+        docs = [self.doc(number) for number in self.random.sample(range(self.SIZE), 30)]
+        outcome = await self.call("batch_put()", lambda: self.docs.batch_put(docs), write=True)
+        self.told_batch("batch_put()", {doc.sk: doc.value for doc in docs}, outcome)
+
+    async def batch_delete(self) -> None:
+        numbers = self.random.sample(range(self.SIZE), 5)
+        keys = [self.docs.key(Doc.pk.eq(self.pk), Doc.sk.eq(number)) for number in numbers]
+        outcome = await self.call("batch_delete()", lambda: self.docs.batch_delete(keys), write=True)
+        self.told_batch("batch_delete()", dict.fromkeys(numbers), outcome)
+
+    async def batch_writer(self) -> None:
+        docs = [self.doc(number) for number in self.random.sample(range(self.SIZE), 28)]
+
+        async def write() -> None:
+            async with self.client.batch_writer() as writer:
+                for doc in docs:
+                    await writer.put(doc)
+
+        outcome = await self.call("batch_writer()", write, write=True)
+        self.told_batch("batch_writer()", {doc.sk: doc.value for doc in docs}, outcome)
+
+    async def get(self) -> None:
+        number = self.random.randrange(self.SIZE)
+        found = await self.call(
+            "get()", lambda: self.docs.get(Doc.pk.eq(self.pk), Doc.sk.eq(number), consistent=True), write=False
+        )
+        if not isinstance(found, Refused | Unknown):
+            self.saw("get()", [found] if found else [], range(number, number + 1))
+
+    async def query(self) -> None:
+        query = self.docs.query(Doc.pk.eq(self.pk)).consistent().page_size(self.random.choice([7, 25, 100]))
+        if self.random.random() < 0.3:
+            query = query.prefetch()
+        found = await self.call("query()", query.all, write=False)
+        if not isinstance(found, Refused | Unknown):
+            self.saw("query()", found, range(self.SIZE))
+
+    async def cursors(self) -> None:
+        """Pages by cursor, each one asked for again until it is answered."""
+        found: list[Doc] = []
+        cursor: str | None = None
+        for _ in range(200):
+            query = self.docs.query(Doc.pk.eq(self.pk)).consistent().page_size(9).after(cursor)
+            page = await self.call("page()", query.page, write=False)
+            if isinstance(page, Refused | Unknown):
+                continue
+            found += page.items
+            cursor = page.cursor
+            if cursor is None:
+                self.saw("after()", found, range(self.SIZE))
+                return
+
+    async def batch_get(self) -> None:
+        numbers = sorted(self.random.sample(range(self.SIZE), 12))
+        keys = [self.docs.key(Doc.pk.eq(self.pk), Doc.sk.eq(number)) for number in numbers]
+        found = await self.call("batch_get()", lambda: self.docs.batch_get(keys, consistent=True), write=False)
+        if not isinstance(found, Refused | Unknown):
+            self.saw("batch_get()", found, range(0))
+            values = {doc.sk: doc.value for doc in found}
+            for number in numbers:
+                if values.get(number) not in self.may[number]:
+                    self.problem(f"batch_get(): item {number} is {values.get(number)}, not in {self.may[number]}")
+
+    async def check(self, direct: dynamoxy.Client) -> None:
+        self.saw("the table", await direct.model(Doc).query(Doc.pk.eq(self.pk)).consistent().all(), range(self.SIZE))
+
+
+type Stored = tuple[str, str] | None  # a member's email and name, or no item
+
+
+@dataclasses.dataclass
+class Life:
+    """One member from its ``create()`` on: what may be stored, and the writes that nothing settled yet."""
+
+    pk: str
+    may: set[Stored]
+    unsettled: int = 0
+    #: What create()s with an unknown outcome wrote: such a request may still be on its way, and be
+    #: applied once a delete() has made its condition, that there is no such item, true again.
+    late: set[Stored] = dataclasses.field(default_factory=set)
+    calls: list[str] = dataclasses.field(default_factory=list)
+
+
+class MemberActor(Actor):
+    """Creates, saves, updates and deletes versioned members with unique emails, by instance.
+
+    Nobody else writes them, so a conflict is wrong: it would be with the actor's own write, which
+    the instance settles (ADR 0044, 0046) unless more than its last four are pending.
+    """
+
+    PENDING = 4
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.members = self.client.model(Member)
+        self.lives: list[Life] = []
+        self.start()
+
+    def start(self) -> None:
+        """A new member: the earlier one stays as it is, and is checked at the end."""
+        self.instance: Member | None = None
+        self.life = Life(self.key(f"m{len(self.lives)}"), {None})
+        self.lives.append(self.life)
+
+    def email(self) -> str:
+        return f"{SECRET}.{self.name}.{self.random.randrange(10**9)}@example.com"
+
+    async def step(self) -> None:
+        if self.instance is None:
+            await self.create()
+            return
+        await self.random.choice([self.save, self.save, self.update, self.change_email, self.get, self.delete])()
+
+    async def write(
+        self, what: str, member: Member, make: Callable[[], Awaitable[Any]], wanted: Callable[[Stored], Stored]
+    ) -> Any:
+        """A write that turns each value the item may hold (and the instance's) into ``wanted(value)``."""
+        life = self.life
+        before = {*life.may, (member.email, member.name)}
+        conflicts = (dynamoxy.VersionConflictError,) if life.unsettled > self.PENDING else ()
+        outcome = await self.call(what, make, *conflicts, write=True)
+        life.calls.append(f"{self.calls[-1]} -> {(member.email, member.name)}")
+        if isinstance(outcome, Refused):
+            if isinstance(outcome.error, dynamoxy.VersionConflictError):
+                self.start()  # as an application does: it reads the item again
+            return outcome
+        after = {wanted(value) for value in before}
+        if isinstance(outcome, Unknown):
+            life.unsettled += 1
+            life.may |= after
+            if what == "create()":
+                life.late |= after
+            return outcome
+        life.unsettled = 0
+        stored = wanted((member.email, member.name))
+        if stored not in after:
+            self.problem(f"{what} left the instance as {stored}, not one of {after}: {life.calls}")
+        life.may = {stored}
+        return outcome
+
+    async def create(self) -> None:
+        member = Member(pk=self.life.pk, email=self.email(), name=f"{SECRET} 0")
+        for _ in range(3):  # the same instance again, as an application does: it settles the earlier one
+            outcome = await self.write("create()", member, lambda: self.members.create(member), lambda value: value)
+            if not isinstance(outcome, Refused | Unknown):
+                self.instance = member
+                return
+        self.start()
+
+    async def save(self) -> None:
+        member = self.instance
+        assert member is not None
+        name = member.name = f"{SECRET} {self.random.randrange(10**6)}"
+        await self.write("save()", member, member.save, lambda value: value and (value[0], name))
+
+    async def change_email(self) -> None:
+        member = self.instance
+        assert member is not None
+        email = member.email = self.email()
+        await self.write("save() of an email", member, member.save, lambda value: value and (email, value[1]))
+
+    async def update(self) -> None:
+        member = self.instance
+        assert member is not None
+        name = f"{SECRET} {self.random.randrange(10**6)}"
+        await self.write(
+            "update()", member, lambda: member.update(Member.name.set(name)), lambda value: value and (value[0], name)
+        )
+
+    async def delete(self) -> None:
+        member = self.instance
+        assert member is not None
+        life = self.life
+        outcome = await self.write("delete()", member, member.delete, lambda _: None)
+        if not isinstance(outcome, Refused) and self.life is life:
+            self.start()
+
+    async def get(self) -> None:
+        life = self.life
+        found = await self.call("get()", lambda: self.members.get(Member.pk.eq(life.pk), consistent=True), write=False)
+        if not isinstance(found, Refused | Unknown):
+            self.saw("get()", found, life)
+
+    def saw(self, what: str, found: Member | None, life: Life) -> None:
+        value = (found.email, found.name) if found is not None else None
+        if value not in life.may and not (None in life.may and value in life.late):
+            self.problem(f"{what}: the member is {value}, not one of {life.may}: {life.calls}")
+
+    async def check(self, direct: dynamoxy.Client) -> None:
+        for life in self.lives:
+            self.saw("the table", await direct.model(Member).get(Member.pk.eq(life.pk), consistent=True), life)
+
+
+@dataclasses.dataclass
+class Shared:
+    """What the actors of every thread were told about the counters and notes they share."""
+
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    low: dict[str, int] = dataclasses.field(default_factory=dict)
+    high: dict[str, int] = dataclasses.field(default_factory=dict)
+
+    def told(self, key: str, amount: int, outcome: Any) -> None:
+        with self.lock:
+            if not isinstance(outcome, Refused | Unknown):
+                self.low[key] = self.low.get(key, 0) + amount
+            if not isinstance(outcome, Refused):
+                self.high[key] = self.high.get(key, 0) + amount
+
+
+class CounterActor(Actor):
+    """Counts on shared items, with and without a token; moves amounts in transactions with one."""
+
+    COUNTERS = 3
+
+    def __init__(self, *args: Any, shared: Shared) -> None:
+        super().__init__(*args)
+        self.counters = self.client.model(Counter)
+        self.shared = shared
+        self.transfers: list[str] = []
+        self.serial = 0
+
+    def token(self) -> str:
+        return uuid.uuid4().hex  # not from the seed: MiniStack keeps the tokens of an earlier run of it
+
+    async def step(self) -> None:
+        await self.random.choice([self.count, self.count_once, self.count_in_transaction])()
+
+    async def count(self) -> None:
+        key = f"{SECRET}-plain-{self.random.randrange(self.COUNTERS)}"
+        outcome = await self.call(
+            "update(add)",
+            lambda: self.counters.update(Counter.pk.eq(key), Counter.count.add(1), upsert=True),
+            write=True,
+        )
+        self.shared.told(key, 1, outcome)
+
+    async def _until_done(self, what: str, make: Callable[[], Awaitable[Any]], *expected: type[Exception]) -> Any:
+        """Calls again until it succeeds, as a web request retried with its idempotency key."""
+        worst: Any = None
+        for _ in range(12):
+            outcome = await self.call(what, make, *expected, write=True)
+            if not isinstance(outcome, Refused | Unknown):
+                return outcome
+            if worst is None or isinstance(outcome, Unknown):
+                worst = outcome
+        return worst
+
+    async def count_once(self) -> None:
+        key, token = f"{SECRET}-token-{self.random.randrange(self.COUNTERS)}", self.token()
+        outcome = await self._until_done(
+            "update(add, token=)",
+            lambda: self.counters.update(Counter.pk.eq(key), Counter.count.add(1), token=token),
+            # Actors count on the same items at once: DynamoDB refuses one of two transactions.
+            dynamoxy.TransactionCanceledError,
+            dynamoxy.TransactionConflictError,
+        )
+        self.shared.told(key, 1, outcome)
+
+    async def count_in_transaction(self) -> None:
+        key, token = f"{SECRET}-moved-{self.random.randrange(self.COUNTERS)}", self.token()
+        self.serial += 1
+        record = self.key(self.serial)
+
+        async def move() -> None:
+            async with self.client.transaction(token=token) as tx:
+                tx.create(Transfer(pk=record, amount=1))
+                tx.update(Counter.pk.eq(key), Counter.count.add(1))
+
+        outcome = await self._until_done(
+            "transaction(token=)", move, dynamoxy.TransactionCanceledError, dynamoxy.TransactionConflictError
+        )
+        self.shared.told(key, 1, outcome)
+        if not isinstance(outcome, Refused | Unknown):
+            self.transfers.append(record)
+
+    async def check(self, direct: dynamoxy.Client) -> None:
+        records = {record.pk async for record in direct.model(Transfer).scan().consistent()}
+        for record in self.transfers:
+            if record not in records:
+                self.problem("a transaction reported as committed left no record")
+
+
+class ReaderActor(Actor):
+    """Reads what nobody writes: whole, or an error."""
+
+    async def step(self) -> None:
+        await self.random.choice([self.scan, self.segments, self.scan_cursors, self.partition])()
+
+    def saw(self, what: str, found: list[Stone]) -> None:
+        got = sorted((stone.pk, stone.sk) for stone in found)
+        if got != STONES:
+            twice, missing = len(got) - len(set(got)), len(set(STONES) - set(got))
+            self.problem(f"{what} returned {len(got)} of {len(STONES)} items: {missing} missing, {twice} twice")
+        if any(stone.text != text_of(stone.sk) for stone in found):
+            self.problem(f"{what} returned a damaged item")
+
+    async def scan(self) -> None:
+        found = await self.call("scan()", self.client.model(Stone).scan().page_size(50).all, write=False)
+        if not isinstance(found, Refused | Unknown):
+            self.saw("scan()", found)
+
+    async def segments(self) -> None:
+        scan = self.client.model(Stone).scan().segments(4).page_size(30)
+        found = await self.call("scan().segments()", scan.all, write=False)
+        if not isinstance(found, Refused | Unknown):
+            self.saw("scan().segments()", found)
+
+    async def scan_cursors(self) -> None:
+        found: list[Stone] = []
+        cursor: str | None = None
+        for _ in range(200):
+            scan = self.client.model(Stone).scan().page_size(60).after(cursor)
+            page = await self.call("scan().page()", scan.page, write=False)
+            if isinstance(page, Refused | Unknown):
+                continue
+            found += page.items
+            cursor = page.cursor
+            if cursor is None:
+                self.saw("scan().after()", found)
+                return
+
+    async def partition(self) -> None:
+        part = self.random.choice(STONES)[0]
+        query = self.client.model(Stone).query(Stone.pk.eq(part))
+        count = await self.call("query().count()", query.count, write=False)
+        if not isinstance(count, Refused | Unknown) and count != 40:
+            self.problem(f"query().count() returned {count} of 40")
+
+
+class SheetActor(Actor):
+    """Writes one item after another through instances, while another writer changes them by key.
+
+    Each round of an item (:meth:`step`) counts one hit by an ``update()`` of the instance, in one of
+    many forms, then saves a note through the instance. A call that fails is made again until it is
+    answered, as an application does, so that the item must then hold one more hit, the note, and
+    what the other writer wrote before the update: an instance never takes back what it did not
+    read. An item whose calls fail too often is read again, and may hold what the last call wrote.
+    """
+
+    ATTEMPTS = 4  # an instance settles its last four writes
+
+    def __init__(self, *args: Any, wait: Callable[[], Awaitable[None]] | None = None) -> None:
+        super().__init__(*args)
+        self.cut = 0.3
+        self.number = 0
+        self.serial = 0
+        #: Awaited after a write whose outcome is unknown: until its request is no longer on its way.
+        self.wait = wait
+        self.item: Any = None
+        self.cuts: Cuts | None = None  # in memory
+
+    def problem(self, text: str) -> None:
+        super().problem(f"{type(self.item).__name__}: {text}")
+
+    async def start(self) -> None:
+        self.number += 1
+        self.model: Any = self.random.choice(SHEETS)
+        self.repository = self.client.model(self.model)
+        values: dict[str, Any] = {"name": self.next("name")} if self.model in (LooseNamed, StrictNamed) else {}
+        self.item = self.model(pk=self.key(f"s{self.number}"), **values)
+        self.hits, self.other, self.note = 0, 0, ""
+        self.calls.clear()
+        for _ in range(self.ATTEMPTS):
+            # Without a write id, nothing tells that the item is the one an earlier attempt created.
+            exists = (dynamoxy.ItemAlreadyExistsError,) if self.model is Unmarked else ()
+            outcome = await self.call("create()", lambda: self.repository.create(self.item), *exists, write=True)
+            if not self.failed(outcome):
+                return
+            await self.settle()
+        self.item = None
+
+    def next(self, what: str) -> str:
+        self.serial += 1
+        return f"{SECRET} {what} {self.name} {self.serial}"
+
+    async def settle(self) -> None:
+        if self.wait is not None:
+            await self.wait()
+
+    @staticmethod
+    def failed(outcome: Any) -> bool:
+        return isinstance(outcome, Refused | Unknown)
+
+    async def step(self) -> None:
+        if self.item is None or self.random.random() < 0.1:
+            await self.start()
+            if self.item is None:
+                return
+        stale = None
+        if self.random.random() < 0.5:
+            stale = await self.read() if self.random.random() < 0.5 else None
+            if not await self.others():
+                self.item = None
+                return
+        # A versioned update() of an instance the other writer overtook is refused: it is read again.
+        if not await self.count(stale) or not await self.write_note():
+            self.item = None
+            return
+        await self.compare()
+
+    async def read(self, project: bool = False) -> Any:
+        """The item as stored now, as another instance (a partial one: ``project``)."""
+
+        async def read() -> Any:
+            if not project:
+                return await self.repository.get(self.model.pk.eq(self.item.pk), consistent=True)
+            query = self.repository.query(self.model.pk.eq(self.item.pk)).consistent()
+            return (await query.project(self.model.note, as_model=True).all())[0]
+
+        for _ in range(8):
+            found = await self.call("get()", read, write=False)
+            if not self.failed(found):
+                if found is None:
+                    self.problem("the item is gone")
+                return found
+        return None
+
+    async def others(self) -> bool:
+        """The other writer: sets its number by key until that is answered."""
+        self.other += 1
+        for _ in range(8):
+            outcome = await self.call(
+                "another writer's update()",
+                lambda: self.repository.update(self.model.pk.eq(self.item.pk), self.model.other.set(self.other)),
+                write=True,
+            )
+            if not self.failed(outcome):
+                return True
+            await self.settle()
+        return False
+
+    async def count(self, stale: Any) -> bool:
+        """One more hit, through the instance: the same update again until it is answered."""
+        model, item = self.model, self.item
+        actions = [model.hits.add(1)]
+        if self.random.random() < 0.5 and model in (LooseNamed, StrictNamed):
+            actions.append(model.name.set(self.next("name")))
+        token = str(uuid.UUID(int=self.random.getrandbits(128))) if self.random.random() < 0.5 else None
+        condition = model.hits < 10**6 if self.random.random() < 0.3 else None
+        if model is Unmarked and token is None:
+            token = str(uuid.UUID(int=self.random.getrandbits(128)))
+        if self.random.random() < 0.2:
+            partial = await self.read(project=True)
+            if partial is None:
+                return False
+            item = partial
+        in_transaction = token is None and self.random.random() < 0.3
+        unknown = 0
+        for attempt in range(1, 9):
+            what = f"update({'token=' if token else ''}{', condition=' if condition is not None else ''})"
+            if attempt == 2 and token is not None and stale is not None:
+                item, what = stale, f"{what} of an instance read before"  # the retry of a request, on an old read
+            held = item
+
+            async def update(held: Any = held) -> Any:
+                if in_transaction:
+                    return await self.client.transaction().update(held, *actions, condition=condition).commit()
+                return await self.repository.update(held, *actions, condition=condition, token=token)
+
+            partial_before = self.partial(item)
+            outcome = await self.call(
+                f"transaction().{what}" if in_transaction else what,
+                update,
+                dynamoxy.VersionConflictError,
+                dynamoxy.TransactionCanceledError,
+                *[dynamoxy.IdempotentParameterMismatchError] * (token is not None and self.cuts is not None),
+                write=True,
+            )
+            if not self.failed(outcome):
+                break
+            error = outcome.error
+            if isinstance(error, dynamoxy.IdempotentParameterMismatchError):
+                if self.cuts is not None and token not in self.cuts.used_up:
+                    self.problem(f"{what} raised {error!r} for a token that no cancelled transaction used up")
+                return False
+            if isinstance(outcome, Unknown):
+                unknown += 1
+                if "was applied" in str(error) and self.random.random() < 0.5:
+                    break  # applied: the instance reads its item before it is saved
+            if partial_before and not self.partial(item) and not item.is_loaded:
+                self.problem(f"a partial instance is whole after its update() failed with {error!r}")
+            if isinstance(error, dynamoxy.TransactionCanceledError) and not isinstance(
+                error.errors[0] if error.errors else None, dynamoxy.VersionConflictError
+            ):
+                # Refused since the item holds this instance's cut update: a transaction settles nothing.
+                if not unknown:
+                    self.problem(f"{what} was canceled without a cut one before it")
+                if unknown > 1:  # the note's writes may be cut too: more than its last four pending
+                    item = await self.read()
+                    if item is None:
+                        return False
+                break
+            if isinstance(error, dynamoxy.VersionConflictError | dynamoxy.TransactionCanceledError):
+                if model not in VERSIONED:
+                    self.problem(f"{what} raised {error!r} for a model without a version")
+                if unknown and token is None:
+                    return False  # what the cut one did is not known any more
+            await self.settle()
+            conflict = isinstance(error, dynamoxy.VersionConflictError | dynamoxy.TransactionCanceledError)
+            if conflict or unknown >= self.ATTEMPTS:
+                if token is None and unknown:
+                    return False
+                item = await self.read()
+                unknown = 0
+                if item is None:
+                    return False
+        else:
+            return False
+        self.item = item
+        self.hits += 1
+        return True
+
+    def partial(self, item: Any) -> bool:
+        state = self.repository.schema.state(item)
+        return state is not None and bool(state.partial)
+
+    async def write_note(self) -> bool:
+        """Another note, saved by the instance: until that is answered."""
+        model, before = self.model, self.note
+        item = self.item
+        if self.partial(item) or self.random.random() < 0.05:
+            item = self.item = await self.read()
+            if item is None:
+                return False
+        self.note = self.next("note")
+        kinds = ["save()", "save()", "put()", "update()", "transaction().save()"]
+        kinds += ["save(condition=)", "patch()"] if model is not Unmarked else []  # settled by a write id
+        kind = self.random.choice(kinds)
+        cut = overtaken = False
+        for attempt in range(1, 4):
+            if attempt > 1 and kind not in ("save(condition=)", "patch()") and self.random.random() < 0.3:
+                kind = self.random.choice(["save()", "put()", "update()"])  # one kind settles another
+
+            async def write(kind: str = kind, item: Any = item) -> Any:
+                if kind == "update()":
+                    return await self.repository.update(item, model.note.set(self.note))
+                if kind == "patch()":
+                    return await self.repository.patch(item, {"note": self.note}, fields={"note"})
+                item.note = self.note
+                if kind == "put()":
+                    return await self.repository.put(item)
+                if kind == "transaction().save()":
+                    return await self.client.transaction().save(item).commit()
+                condition = model.note == before if kind == "save(condition=)" else None
+                return await self.repository.save(item, condition=condition)
+
+            state = self.repository.schema.state(item)
+            # An instance known to be behind its item must be read again first.
+            behind = state is not None and state.behind
+            # One read again does not know a write that was cut before, and may only arrive now.
+            conflicts = [dynamoxy.ConditionalCheckFailedError] * (behind or overtaken)
+            expected = (dynamoxy.TransactionCanceledError, *conflicts)
+            outcome = await self.call(f"{kind} of a note", write, *expected, write=True)
+            if not self.failed(outcome):
+                if item.note != self.note:
+                    self.problem(f"{kind} left the instance with {item.note!r}, not {self.note!r}")
+                return True
+            await self.settle()
+            cut |= isinstance(outcome, Unknown)
+            if isinstance(outcome.error, dynamoxy.ConditionalCheckFailedError):
+                item, overtaken = await self.read(), cut
+                self.item = item
+                if item is None:
+                    return False
+            if isinstance(outcome.error, dynamoxy.TransactionCanceledError):
+                kind = "save()"  # alone, it settles what the canceled one found
+        return False
+
+    async def compare(self) -> None:
+        """The item holds what the answered calls wrote."""
+        found = await self.read()
+        if found is None:
+            return
+        held, wanted = (found.hits, found.other, found.note), (self.hits, self.other, self.note)
+        if held != wanted:
+            self.problem(f"the item holds (hits, other, note) {held}, not {wanted}")
+            self.item = None
+
+
+class HookError(Exception):
+    """An ``after_*`` hook failed: the write it follows was made, and its caller knows."""
+
+
+class LoadError(Exception):
+    """An ``after_load`` hook failed: the write that returned the item was made, if the call sent one."""
+
+
+@dataclasses.dataclass(eq=False)
+class Entry:
+    """A call of a :class:`JournalActor`: ``name`` is what its updates append to the log of each item."""
+
+    name: str
+    kind: str
+    items: list[int]
+    token: str | None = None
+    #: The items in which it was seen stored.
+    stored: set[int] = dataclasses.field(default_factory=set)
+
+
+class JournalActor(Actor):
+    """Writes two items through one instance each, and goes on with other calls after one that was cut.
+
+    Nobody else writes the items, so whatever was cut in between: what was ever stored by an update
+    stays stored, once, an answered call did what it says, and no call meets a conflict but those
+    that settle nothing (transactions). An application that gives up on a call is held to less than
+    one that repeats it (:class:`SheetActor`), but an instance may not lose what it did.
+    """
+
+    direct: dynamoxy.Client
+    cuts: Cuts
+
+    async def start(self) -> None:
+        self.model: Any = self.random.choice([model for model in SHEETS if model is not Unmarked])
+        self.repository = self.client.model(self.model)
+        self.items: list[Any] = []
+        for number in range(2):
+            values: dict[str, Any] = (
+                {"name": f"{SECRET} name {number}"} if self.model in (LooseNamed, StrictNamed) else {}
+            )
+            item = self.model(pk=self.key(number), **values)
+            await self.direct.model(self.model).create(item)
+            self.items.append(await self.direct.model(self.model).get_or_raise(self.model.pk.eq(item.pk)))
+        self.stored = [await self.raw(number) for number in range(2)]
+        self.logs: list[set[str]] = [set(), set()]  # every entry that was ever stored
+        self.last: list[Entry | None] = [None, None]  # the call that wrote each item as it is now
+        self.pending = [0, 0]  # calls of each instance cut since one was answered
+        self.unread = [False, False]  # its last update was applied, and its item not read
+        self.repeat: Entry | None = None
+        self.tokens: list[Entry] = []  # calls with a token that were cut: made again after others, too
+        self.serial = 0
+
+    async def raw(self, number: int) -> dict[str, Any]:
+        item = await self.direct.model(self.model).table.get({"pk": self.key(number)}, consistent=True)
+        assert item is not None
+        return item
+
+    async def wrote(self, entry: Entry) -> None:
+        for number in entry.items:
+            before, now = self.stored[number], await self.raw(number)
+            if now == before:
+                continue
+            self.stored[number], self.last[number] = now, entry
+            entry.stored.add(number)
+            log = now["log"]
+            if len(set(log)) != len(log):
+                self.problem(f"{entry.kind} {entry.name} was applied twice: item {number} holds {log}")
+                self.stored[number] = {**now, "log": list(dict.fromkeys(log))}
+            if gone := self.logs[number] - set(log):
+                self.problem(f"{entry.kind} {entry.name} took {sorted(gone)} back from item {number}")
+            self.logs[number] = set(log)
+
+    def repeatable(self, entry: Entry) -> bool:
+        """Whether an instance can tell that ``entry`` was applied: no other write came after it."""
+        if any(late for late in self.cuts.late):
+            return False
+        return all(number not in entry.stored or self.last[number] is entry for number in entry.items)
+
+    def next(self) -> Entry:
+        self.serial += 1
+        kinds = ["update()"] * 4 + ["update(token=)"] * 3 + ["save()"] * 4 + ["put()", "patch()", "refused save()"]
+        kinds += ["transaction of updates"] * 2 + ["transaction of an update and a save", "transaction(token=)"]
+        kind = self.random.choice(kinds)
+        number = self.random.randrange(2)
+        both = kind.startswith("transaction") and self.random.random() < 0.7
+        items = [number, 1 - number] if both else [number]
+        token = str(uuid.UUID(int=self.random.getrandbits(128))) if "token" in kind else None
+        return Entry(f"e{self.serial}", kind, items, token)
+
+    async def make(self, entry: Entry, notes: list[str]) -> Any:
+        model, repository, items = self.model, self.repository, [self.items[number] for number in entry.items]
+        item, append = items[0], model.log.append([entry.name])
+        if entry.kind.startswith("update"):
+            return await repository.update(item, append, token=entry.token)
+        if entry.kind == "patch()":
+            return await repository.patch(item, {"note": notes[0]}, fields={"note"})
+        if entry.kind == "refused save()":
+            return await repository.save(item, condition=model.hits == -1)
+        if entry.kind in ("save()", "put()"):
+            return await (repository.save(item) if entry.kind == "save()" else repository.put(item))
+        transaction = self.client.transaction(token=entry.token)
+        for position, each in enumerate(items):
+            if position == 0 and "a save" in entry.kind:
+                transaction.save(each)
+            else:
+                transaction.update(each, append)
+        return await transaction.commit()
+
+    async def step(self) -> None:
+        for number in range(2):
+            if self.pending[number] >= SheetActor.ATTEMPTS or (self.unread[number] and self.model in VERSIONED):
+                await self.refresh(number)
+        entry, later = self.repeat, self.repeat
+        if entry is None or not self.repeatable(entry) or self.random.random() < 0.4:
+            entry = self.next()
+        # The first of two cut calls again, by its token: the later one stays pending.
+        earlier = [one for one in self.tokens if one is not self.repeat]
+        again = bool(earlier) and not self.cuts.late and self.random.random() < 0.3
+        if again:
+            entry = self.random.choice(earlier)
+        self.repeat = None
+        saves = "save()" in entry.kind or "a save" in entry.kind or entry.kind == "put()"
+        if saves or (not again and self.random.random() < 0.2):  # an update may find a change that was not saved
+            self.items[entry.items[0]].note = f"{SECRET} note {entry.name}"
+        notes = [self.items[number].note for number in entry.items]
+        if entry.kind == "patch()":
+            notes[0] = f"{SECRET} patched {entry.name}"
+        self.cuts.call = entry
+        cut = any(self.pending[number] for number in entry.items)
+        states = [self.repository.schema.state(self.items[number]) for number in entry.items]
+        behind = [state is not None and state.behind for state in states]
+        # Refused before it is sent: a write of the whole of an item whose instance is behind it.
+        whole = [saves] + ["a save" not in entry.kind and saves] * (len(behind) - 1)
+        refused = any(one and all_of_it for one, all_of_it in zip(behind, whole, strict=True))
+        expected: list[type[Exception]] = [HookError, LoadError]
+        if again:  # others wrote since, and the token may not tell any more
+            expected += [dynamoxy.IdempotentParameterMismatchError, dynamoxy.ConditionalCheckFailedError]
+            expected += [dynamoxy.TransactionCanceledError]
+        if refused:
+            expected.append(dynamoxy.ConditionalCheckFailedError)
+        if entry.kind == "refused save()":
+            expected.append(dynamoxy.ConditionalCheckFailedError)
+        if entry.kind.startswith("transaction"):  # which settle nothing
+            expected += [dynamoxy.TransactionCanceledError] * cut
+            expected += [dynamoxy.ConditionalCheckFailedError] * (cut and entry.token is not None)
+        expected += [dynamoxy.IdempotentParameterMismatchError] * (entry.token is not None)
+        before = [self.stored[number] for number in entry.items]
+        self.cuts.requests = 0
+        outcome = await self.call(
+            f"{entry.kind} {entry.name} of {entry.items}", lambda: self.make(entry, notes), *expected, write=True
+        )
+        if self.cuts.requests > 20:
+            self.problem(f"{entry.kind} {entry.name} took {self.cuts.requests} requests")
+        failed = outcome.error if isinstance(outcome, Refused | Unknown) else None
+        mismatch = isinstance(failed, dynamoxy.IdempotentParameterMismatchError)
+        if mismatch and not again and entry.token not in self.cuts.used_up:
+            self.problem(f"{entry.kind} {entry.name} raised {failed!r} for a token that nothing used up")
+        if failed is not None and not isinstance(failed, HookError):
+            if isinstance(failed, LoadError):
+                # Told that the write was made; or an earlier one was found, and nothing was sent.
+                made = any(one is not self.stored[number] for one, number in zip(before, entry.items, strict=True))
+                self.repeat = None if made else entry
+                for number in entry.items:
+                    self.pending[number] += 1
+                    state = self.repository.schema.state(self.items[number])
+                    self.unread[number] |= made or (state is not None and state.behind)
+            elif isinstance(outcome, Unknown):
+                self.repeat = entry
+                if entry.token is not None and entry not in self.tokens:
+                    self.tokens = [*self.tokens[-2:], entry]
+                for number in entry.items:
+                    self.pending[number] += 1
+                    self.unread[number] |= "was applied" in str(failed)
+            elif refused and isinstance(failed, dynamoxy.ConditionalCheckFailedError):
+                for number in entry.items:
+                    await self.refresh(number)
+            elif isinstance(failed, dynamoxy.ThrottlingError) and self.random.random() < 0.5:
+                self.repeat = entry
+            return
+        if refused:
+            self.problem(f"{entry.kind} {entry.name} of an instance behind its item was answered")
+        if entry.kind == "refused save()":
+            self.problem("a save() whose condition is false was answered")
+        self.tokens = [one for one in self.tokens if one is not entry]
+        if again:
+            for number in entry.items:
+                if entry.name not in self.logs[number]:
+                    self.problem(f"{entry.kind} {entry.name} did not reach item {number} when it was made again")
+                state = self.repository.schema.state(self.items[number])
+                self.unread[number] |= state is not None and state.behind
+            self.repeat = later
+            return
+        for position, number in enumerate(entry.items):
+            self.answered(entry, position, number, notes[position])
+
+    def answered(self, entry: Entry, position: int, number: int, note: str) -> None:
+        """An answered ``entry`` did what it says, and left the instance as its item, unless that was not read."""
+        item, stored = self.items[number], self.stored[number]
+        writes_note = entry.kind in ("save()", "put()", "patch()") or ("a save" in entry.kind and position == 0)
+        if writes_note:
+            if stored["note"] != note:
+                self.problem(f"{entry.kind} {entry.name} left the note {stored['note']!r}, not {note!r}")
+        elif entry.name not in self.logs[number]:
+            self.problem(f"{entry.kind} {entry.name} did not reach item {number}: {stored['log']}")
+        # A note set since the first attempt of a call that was cut is a change on top of what it left.
+        same = list(item.log) == stored["log"] and item.note in (stored["note"], note)
+        if not same and not entry.kind.startswith("transaction"):  # which tells nobody that a read back failed
+            self.problem(f"{entry.kind} {entry.name} left the instance with {item.log}, {item.note!r}, not {stored}")
+        self.unread[number] = not same
+        self.pending[number] = 0
+
+    async def refresh(self, number: int) -> None:
+        await self.cuts.land()
+        item, failed = self.items[number], True
+        while failed:
+            outcome = await self.call("refresh()", lambda: self.repository.refresh(item), LoadError, write=False)
+            failed = isinstance(outcome, Refused | Unknown)
+        self.pending[number], self.unread[number] = 0, False
+        self.repeat = None
+
+
+class NoteActor(Actor):
+    """Rewrites every note while it and others count on them."""
+
+    NOTES = 25
+
+    def __init__(self, *args: Any, shared: Shared, rewrites: bool) -> None:
+        super().__init__(*args)
+        self.notes = self.client.model(Note)
+        self.shared = shared
+        self.rewrites = rewrites
+        self.revision = 0
+
+    async def step(self) -> None:
+        if self.rewrites and self.random.random() < 0.2:
+            await self.rewrite()
+        else:
+            await self.hit()
+
+    async def hit(self) -> None:
+        key = f"{SECRET}-note-{self.random.randrange(self.NOTES)}"
+        outcome = await self.call(
+            "update(hits)", lambda: self.notes.update(Note.pk.eq(key), Note.hits.add(1)), write=True
+        )
+        self.shared.told(key, 1, outcome)
+
+    async def rewrite(self) -> None:
+        self.revision += 1
+        revision = self.revision
+
+        def transform(note: Note) -> Note | None:
+            if note.revision >= revision:
+                return None
+            note.revision = revision
+            return note
+
+        result = await self.call(
+            "rewrite()", lambda: self.notes.rewrite(transform, segments=2, page_size=10, consistent=True), write=True
+        )
+        if isinstance(result, Refused | Unknown):
+            return
+        if result.read != self.NOTES or result.cursor is not None or result.written + result.skipped != result.read:
+            self.problem(f"rewrite() of {self.NOTES} notes returned {result}")
+        self.finished = revision
+
+    finished = 0
+
+    async def check(self, direct: dynamoxy.Client) -> None:
+        for note in await direct.model(Note).scan().consistent().all():
+            if self.rewrites and note.revision < self.finished:
+                self.problem(f"rewrite() reported revision {self.finished}, and a note holds {note.revision}")
+
+
+class Cuts:
+    """A middleware that makes calls fail as a network does, for a client without one (in memory).
+
+    A request that is cut may be applied, or not, or be on its way: it is then applied right before
+    the next write, which is what an instance can settle (one that comes later still is a write of
+    its own to a model without a version). Hooks are cut too, once the write they follow was made.
+    """
+
+    WRITES = frozenset({"PutItem", "UpdateItem", "DeleteItem", "TransactWriteItems"})
+
+    def __init__(
+        self,
+        client: dynamoxy.Client,
+        seed: str,
+        rate: float,
+        *,
+        wrote: Callable[[Any], Awaitable[None]] | None = None,
+    ) -> None:
+        self.random = random.Random(f"{seed}/cuts")
+        self.rate = rate
+        #: The call that requests are for, and what is told of it after each write that was applied.
+        self.call: Any = None
+        self.wrote = wrote
+        self.requests = 0
+        self.hook_errors = 0.0  # the share of after_* hooks that fail by themselves
+        self.load_errors = 0.0  # and of after_load hooks
+        self.late: list[Callable[[], Awaitable[Any]]] = []
+        #: Tokens of transactions that were cancelled, and not applied since. DynamoDB keeps such a
+        #: token (docs/parity, round 7), and dynamoxy sends another request with it when it plans a
+        #: write again, or its caller repeats it: refused, though it was not applied (a known defect).
+        self.used_up: set[str] = set()
+        client.use(self)
+        for model in SHEETS:
+            for hook in ("after_update", "after_save"):
+                client.hook(hook, model)(self.hook)
+
+    def hook(self, _instance: Any, _context: Any) -> None:
+        if self.random.random() < self.rate / 4:
+            raise asyncio.CancelledError
+        if self.hook_errors and self.random.random() < self.hook_errors:
+            raise HookError
+
+    def load(self, _instance: Any, _context: Any) -> None:
+        if self.random.random() < self.load_errors:
+            raise LoadError
+
+    async def land(self) -> None:
+        """The requests that are on their way arrive."""
+        while self.late:
+            with contextlib.suppress(dynamoxy.DynamoxyError):
+                await self.late.pop(0)()
+
+    async def send(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        token = request.params.get("client_request_token")
+        try:
+            response = await call_next(request)
+        except dynamoxy.TransactionCanceledError:
+            if token is not None:
+                self.used_up.add(token)
+            raise
+        self.used_up.discard(token)
+        if self.wrote is not None and request.operation in self.WRITES:
+            await self.wrote(call)
+        return response
+
+    async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        writes = request.operation in self.WRITES
+        self.requests += 1
+        fates = ["refused", "not sent", "applied", "late", "lost", "lost, applied"]
+        fate = self.random.choice(fates) if self.random.random() < self.rate else ""
+        if fate == "refused":
+            error = dynamoxy.ThrottlingError("slow down")
+            error.message = "slow down"
+            raise error
+        call = self.call
+        if fate == "late" and writes:
+            self.late.append(lambda: self.send(call, request, call_next))
+            if self.random.random() < 0.5:
+                raise dynamoxy.WriteOutcomeUnknownError("no answer")
+            raise asyncio.CancelledError
+        if not fate or "applied" in fate:
+            if writes:
+                await self.land()
+            response = await self.send(call, request, call_next)
+            if not fate:
+                return response
+        if "lost" in fate and writes:
+            raise dynamoxy.WriteOutcomeUnknownError("no answer")
+        raise asyncio.CancelledError
+
+
+async def run_histories(
+    client: dynamoxy.Client, _direct: dynamoxy.Client, *, seed: str, steps: int, rate: float = 0.25
+) -> Round:
+    """``steps`` steps of a :class:`SheetActor` on ``client``, in memory, whose calls :class:`Cuts` cuts."""
+    result = Round(Violations(), Tally())
+    actor = SheetActor("sheet", seed, client, result.violations, result.tally)
+    actor.cuts = Cuts(client, seed, rate)
+    actor.cut = 0.0
+    await actor.run(steps, None)
+    return result
+
+
+async def run_journals(
+    client: dynamoxy.Client, direct: dynamoxy.Client, *, seed: str, steps: int, rate: float = 0.25
+) -> Round:
+    """``steps`` steps of a :class:`JournalActor`, as :func:`run_histories`; ``direct`` reads the same store."""
+    result = Round(Violations(), Tally())
+    actor = JournalActor("journal", seed, client, result.violations, result.tally)
+    actor.cut = 0.0
+    actor.direct = direct
+    actor.cuts = Cuts(client, seed, rate, wrote=actor.wrote)
+    actor.cuts.hook_errors = 0.05
+    if actor.random.random() < 0.5:  # without such hooks, items are decoded into the instance itself
+        actor.cuts.load_errors = 0.05
+        for model in SHEETS:
+            client.hook("after_load", model)(actor.cuts.load)
+    await actor.start()
+    await actor.run(steps, None)
+    return result
+
+
+# ---- a round --------------------------------------------------------------------------------
+
+
+type ClientFactory = Callable[[], dynamoxy.Client]
+
+
+async def prepare(direct: dynamoxy.Client) -> None:
+    """Creates the tables and the items every round starts with."""
+    await direct.create_tables(*MODELS)
+    await direct.model(Stone).batch_put([Stone(pk=pk, sk=sk, text=text_of(sk)) for pk, sk in STONES])
+    names = [f"{SECRET}-{kind}-{number}" for kind in ("token", "moved") for number in range(CounterActor.COUNTERS)]
+    await direct.model(Counter).batch_put([Counter(pk=name) for name in names])
+    await direct.model(Note).batch_put([Note(pk=f"{SECRET}-note-{number}") for number in range(NoteActor.NOTES)])
+
+
+@dataclasses.dataclass
+class Round:
+    """What a round did."""
+
+    violations: Violations
+    tally: Tally
+
+
+def watch(client: dynamoxy.Client, violations: Violations) -> None:
+    """Every event of ``client`` must leave items out."""
+
+    def check(event: dynamoxy.Event) -> None:
+        if SECRET in event.message or SECRET in str(event.fields):
+            violations.add(f"the event {event.kind} quotes an item: {event.message} {event.fields}")
+
+    client.on("*", check)
+
+
+def _actors(
+    clients: list[dynamoxy.Client], thread: int, groups: int, seed: str, shared: Shared, result: Round
+) -> list[Actor]:
+    actors: list[Actor] = []
+    for number in range(groups):
+        client = clients[number % len(clients)]
+        rest = (seed, client, result.violations, result.tally)
+        name = f"t{thread}-{number}"
+        actors += [DocActor(f"doc-{name}", *rest), MemberActor(f"member-{name}", *rest)]
+        actors += [CounterActor(f"counter-{name}", *rest, shared=shared), ReaderActor(f"reader-{name}", *rest)]
+        actors += [SheetActor(f"sheet-{name}", *rest, wait=lambda: asyncio.sleep(0.05))]
+        actors += [NoteActor(f"note-{name}", *rest, shared=shared, rewrites=thread == number == 0)]
+    return actors
+
+
+def run_round(
+    proxy: HostileProxy,
+    direct: ClientFactory,
+    clients: list[dynamoxy.Client],
+    *,
+    seed: str,
+    threads: int = 2,
+    groups: int = 2,
+    operations: int = 12,
+    seconds: float | None = None,
+    during: Callable[[], None] | None = None,
+) -> Round:
+    """Runs the workload through ``proxy`` and checks the tables, read with ``direct()``.
+
+    Every thread runs an event loop with ``groups`` actors of each kind on the shared ``clients``,
+    for ``operations`` steps each, or for ``seconds``. ``during`` runs in the calling thread
+    meanwhile (outages). The tables must be new ones (:func:`prepare`).
+    """
+    result = Round(Violations(), Tally())
+    shared = Shared()
+    everyone: list[Actor] = []
+
+    def thread(index: int) -> None:
+        async def main() -> None:
+            actors = _actors(clients, index, groups, seed, shared, result)
+            everyone.extend(actors)
+            until = None if seconds is None else time.monotonic() + seconds
+            async with asyncio.TaskGroup() as group:
+                for actor in actors:
+                    group.create_task(actor.run(operations, until))
+            await asyncio.sleep(0.05)
+            for task in asyncio.all_tasks() - {asyncio.current_task()}:
+                result.violations.add(f"thread {index} left the task {task!r}")
+
+        try:
+            asyncio.run(main(), loop_factory=loops[index % len(loops)])
+        except BaseException as error:  # reported with the round's violations
+            result.violations.add(f"thread {index}: {''.join(traceback.format_exception(error))}")
+
+    loops: list[Callable[[], asyncio.AbstractEventLoop]] = [asyncio.new_event_loop]
+    with contextlib.suppress(ImportError):  # not on Windows
+        import uvloop
+
+        loops.append(uvloop.new_event_loop)
+    started = [threading.Thread(target=thread, args=(index,)) for index in range(threads)]
+    for worker in started:
+        worker.start()
+    if during is not None:
+        during()
+    for worker in started:
+        worker.join()
+    proxy.settle()
+
+    async def check() -> None:
+        async with direct() as client:
+            for actor in everyone:
+                await actor.check(client)
+            counts = {counter.pk: counter.count for counter in await client.model(Counter).scan().consistent().all()}
+            counts |= {note.pk: note.hits for note in await client.model(Note).scan().consistent().all()}
+            for key, high in shared.high.items():
+                low = shared.low.get(key, 0)
+                if not low <= counts.get(key, 0) <= high:
+                    result.violations.add(f"{key} counts {counts.get(key, 0)}, not {low} to {high}")
+            for model in (Member, LooseNamed, StrictNamed):
+                report = await client.model(model).verify_unique()
+                if not report.ok:
+                    result.violations.add(f"guards of {model.__name__} do not match their items: {report}")
+
+    asyncio.run(check())
+    return result
+
+
+async def drop(direct: dynamoxy.Client) -> None:
+    for model in MODELS:
+        await direct.model(model).table.delete_table(missing_ok=True)
