@@ -4870,3 +4870,220 @@ async fn an_update_of_one_on_demand_limit_keeps_the_other() {
         assert_eq!(described.global_secondary_indexes[0].on_demand_throughput, shown);
     }
 }
+
+/// What a client can see of every table and backup, to compare two states.
+async fn everything(backend: &MemoryBackend) -> Vec<String> {
+    let mut seen = Vec::new();
+    for name in backend.list_tables(ListTablesInput::default()).await.unwrap().table_names {
+        let description = backend.describe_table(&name).await.unwrap();
+        let arn = description.table_arn.clone().unwrap();
+        seen.push(format!("{description:?}"));
+        seen.push(format!("{:?}", backend.describe_time_to_live(&name).await.unwrap()));
+        seen.push(format!("{:?}", backend.describe_continuous_backups(&name).await.unwrap()));
+        seen.push(format!("{:?}", backend.list_tags_of_resource(&arn, None).await.unwrap()));
+        let items = backend.scan(ScanInput { table_name: name.clone(), ..Default::default() }).await.unwrap().items;
+        seen.push(format!("{items:?}"));
+        for index in &description.global_secondary_indexes {
+            let index_name = Some(index.index_name.clone());
+            let scan = ScanInput { table_name: name.clone(), index_name, ..Default::default() };
+            seen.push(format!("{:?}", backend.scan(scan).await.unwrap().items));
+        }
+    }
+    seen.push(format!("{:?}", backend.list_backups(ListBackupsInput::default()).await.unwrap().backups));
+    seen.push(format!("{:?}", (backend.time_controlled(), backend.time_controlled().then(|| backend.time()))));
+    seen
+}
+
+/// A table with items and one of each setting, a backup and a set clock.
+async fn backend_with_everything() -> MemoryBackend {
+    let backend = MemoryBackend::new("eu-north-1", "123456789012");
+    backend.set_time(Some(1_900_000_000.0));
+    let input = CreateTableInput {
+        stream_specification: Some(StreamSpecification { enabled: true, view_type: Some(StreamViewType::NewImage) }),
+        tags: BTreeMap::from([("team".into(), "a".into())]),
+        ..table_input("items")
+    };
+    backend.create_table_active(input, Some("expires".into())).unwrap();
+    backend.update_continuous_backups("items", true, None).await.unwrap();
+    seed_query_data(&backend).await;
+    backend.create_backup("items", "before").await.unwrap();
+    backend
+}
+
+#[tokio::test]
+async fn a_snapshot_holds_everything_and_is_independent_in_both_directions() {
+    let backend = backend_with_everything().await;
+    let seeded = everything(&backend).await;
+    let snapshot = backend.snapshot();
+    assert_eq!(everything(&snapshot).await, seeded);
+
+    // The source changes: the snapshot does not.
+    put(&backend, item([("pk", s("new")), ("sk", n(1)), ("status", s("even"))])).await;
+    let arn = backend.describe_table("items").await.unwrap().table_arn.unwrap();
+    backend.tag_resource(&arn, BTreeMap::from([("team".into(), "b".into())])).await.unwrap();
+    backend.create_table_active(table_input("other"), None).unwrap();
+    backend.advance_time(5.0);
+    let changed = everything(&backend).await;
+    assert_ne!(changed, seeded);
+    assert_eq!(everything(&snapshot).await, seeded);
+
+    // The snapshot changes: the source does not.
+    snapshot.reset();
+    assert_eq!(everything(&backend).await, changed);
+}
+
+#[tokio::test]
+async fn restoring_replaces_everything_any_number_of_times() {
+    let backend = backend_with_everything().await;
+    let seeded = everything(&backend).await;
+    let snapshot = backend.snapshot();
+    let client = backend.clone(); // shares the state, as a client of the store does
+    for _ in 0..2 {
+        backend.delete_table("items").await.unwrap();
+        backend.create_table_active(table_input("other"), None).unwrap();
+        for backup in backend.list_backups(ListBackupsInput::default()).await.unwrap().backups {
+            backend.delete_backup(&backup.details.backup_arn).await.unwrap();
+        }
+        backend.set_time(None);
+        backend.restore(&snapshot);
+        assert_eq!(everything(&client).await, seeded);
+        // The restored indexes and history are live: later writes reach them, not the snapshot's.
+        put(&client, item([("pk", s("new")), ("sk", n(1)), ("status", s("even"))])).await;
+        assert_ne!(everything(&client).await, seeded);
+        assert_eq!(everything(&snapshot).await, seeded);
+    }
+    // Into a backend of another region: it becomes the snapshot's, new ARNs too.
+    let other = MemoryBackend::default();
+    other.restore(&snapshot);
+    assert_eq!(everything(&other).await, seeded);
+    let created = other.create_table_active(table_input("later"), None).unwrap();
+    assert_eq!(created.table_arn.as_deref(), Some("arn:aws:dynamodb:eu-north-1:123456789012:table/later"));
+}
+
+#[tokio::test]
+async fn snapshots_keep_the_states_of_tables_and_the_history_of_recovery() {
+    let backend = MemoryBackend::default();
+    backend.create_table(table_input("items")).await.unwrap();
+    let creating = backend.snapshot();
+    wait_until_active(&backend, "items").await;
+    assert_eq!(backend.describe_table("items").await.unwrap().table_status, TableStatus::Active);
+    let described = creating.describe_table("items").await.unwrap();
+    assert_eq!(described.table_status, TableStatus::Creating, "polling the source does not activate the copy's");
+
+    backend.set_time(Some(1_900_000_000.0));
+    backend.update_continuous_backups("items", true, None).await.unwrap();
+    seed_query_data(&backend).await;
+    backend.advance_time(3600.0);
+    backend.restore(&backend.snapshot());
+    let input = RestoreTableToPointInTimeInput {
+        source_table_name: "items".into(),
+        target_table_name: "earlier".into(),
+        restore_date_time: Some(1_900_000_001.0),
+        use_latest_restorable_time: false,
+        overrides: RestoreOverrides::default(),
+    };
+    assert!(backend.restore_table_to_point_in_time(input).await.unwrap().item_count > 0);
+}
+
+#[tokio::test]
+async fn restoring_drops_faults_and_tokens_of_both_stores() {
+    let backend = backend_with_table().await;
+    let transaction = |marker: i64| TransactWriteItemsInput {
+        transact_items: vec![put_marker("items", marker)],
+        client_request_token: Some("token".into()),
+        ..Default::default()
+    };
+    backend.transact_write_items(transaction(1)).await.unwrap();
+    assert!(backend.transact_write_items(transaction(2)).await.is_err(), "the token was used");
+    let pending = backend.inject_fault(Fault { times: None, ..Fault::new(FaultKind::Unprocessed) }).unwrap();
+
+    let snapshot = backend.snapshot();
+    assert!(pending.pending(), "taking a snapshot leaves the source's faults");
+    assert!(snapshot.pending_faults().is_empty());
+    snapshot.transact_write_items(transaction(2)).await.unwrap();
+    let of_the_snapshot = snapshot.inject_fault(Fault::new(FaultKind::RefuseConnection)).unwrap();
+
+    backend.restore(&snapshot);
+    assert!(!pending.pending());
+    assert!(backend.pending_faults().is_empty());
+    assert!(of_the_snapshot.pending(), "the snapshot is as it was");
+    backend.transact_write_items(transaction(3)).await.unwrap();
+}
+
+/// Threads restore two states into backends while others write and read both tables in
+/// transactions: a read never sees one table of each state, and nobody waits for ever, also when
+/// backends are restored from themselves and from each other.
+#[test]
+fn restoring_while_calls_run_shows_one_state_or_the_other() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let state = |marker: i64| {
+        let backend = MemoryBackend::default();
+        for table in ["left", "right"] {
+            backend.create_table_active(table_input(table), None).unwrap();
+        }
+        let write = TransactWriteItemsInput {
+            transact_items: ["left", "right"].map(|table| put_marker(table, marker)).into(),
+            ..Default::default()
+        };
+        block_on(backend.transact_write_items(write)).unwrap();
+        backend
+    };
+    let states = [state(1), state(2)];
+    let shared = [states[0].snapshot(), states[1].snapshot()];
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for backend in &shared {
+            scope.spawn(|| {
+                let mut writes = 10;
+                while !done.load(Ordering::Relaxed) {
+                    let get = |table: &str| TransactGet {
+                        table_name: table.into(),
+                        key: item([("pk", s("p")), ("sk", n(1))]),
+                        ..Default::default()
+                    };
+                    let read =
+                        TransactGetItemsInput { transact_items: vec![get("left"), get("right")], ..Default::default() };
+                    let found = block_on(backend.transact_get_items(read)).unwrap().responses;
+                    assert_eq!(found[0].as_ref().unwrap()["rank"], found[1].as_ref().unwrap()["rank"]);
+                    writes += 1;
+                    let write = TransactWriteItemsInput {
+                        transact_items: ["left", "right"].map(|table| put_marker(table, writes)).into(),
+                        ..Default::default()
+                    };
+                    block_on(backend.transact_write_items(write)).unwrap();
+                }
+            });
+        }
+        let restorers: Vec<_> = [(0, 1), (1, 0)]
+            .into_iter()
+            .map(|(own, other)| {
+                let (states, shared) = (&states, &shared);
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        shared[own].restore(&states[own]);
+                        shared[own].restore(&shared[other]);
+                        shared[own].restore(&shared[own]);
+                    }
+                })
+            })
+            .collect();
+        for restorer in restorers {
+            restorer.join().unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+}
+
+/// A put, in a transaction, of one item with another `rank` for each marker.
+fn put_marker(table: &str, marker: i64) -> TransactWriteItem {
+    TransactWriteItem::Put {
+        target: TransactTarget { table_name: table.into(), ..Default::default() },
+        item: item([("pk", s("p")), ("sk", n(1)), ("rank", n(marker))]),
+    }
+}
+
+/// Runs a call without faults, which never waits, on a thread without a runtime.
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(future)
+}

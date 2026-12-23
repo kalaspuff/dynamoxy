@@ -165,7 +165,7 @@ def stub_matches_native_module() -> Iterator[str]:
         runtime_members = {member for member in vars(runtime_object) if not member.startswith("_")}
         for member in sorted(runtime_members - stub_members):
             yield f"python/dynamoxy/_core.pyi: `{class_name}.{member}` is missing"
-        for member in sorted(stub_members - runtime_members - {"__init__", "__eq__", "__hash__"}):
+        for member in sorted(stub_members - set(vars(runtime_object)) - {"__init__"}):
             yield f"python/dynamoxy/_core.pyi: `{class_name}.{member}` does not exist at runtime"
 
 

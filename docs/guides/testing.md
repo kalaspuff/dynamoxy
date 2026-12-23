@@ -1,21 +1,13 @@
 # Testing
 
-## The in-memory DynamoDB
+Tests run against an in-memory DynamoDB inside the process: no network, credentials, Docker or
+emulator, and DynamoDB's own semantics, limits and errors ([below](#the-in-memory-dynamodb)).
 
-`dynamoxy.testing.memory_client()` returns a `Client` backed by an in-memory DynamoDB written in
-Rust. It implements the DynamoDB API with its semantics: key and item validation, the full
-expression language, conditional writes and `ReturnValues`, global and local indexes with
-projections, 1 MB pages and `Limit`, batches (a read that asks for more than 1 MB of a partition
-leaves some keys unprocessed, as DynamoDB does), transactions with cancellation reasons and
-idempotency tokens, TTL, PartiQL (a subset, with `ORDER BY`), streams settings, backups,
-consumed capacity and DynamoDB's error codes and messages. Tests need no network, credentials,
-Docker or emulator. A table it creates reads `CREATING` in the first `DescribeTable` after it and
-`ACTIVE` from the next on, and a global index added to a table is `ACTIVE` from the third, as when
-polling DynamoDB until they are active (`wait_until_active()`, the default `wait=True`; on the
-in-memory backend without sleeping). Before that, changes DynamoDB refuses meanwhile fail as they
-do there, and so do reads and writes of a table being created (`ResourceNotFoundError`). The
-tables of `memory_client(tables=...)` are active at once. Like DynamoDB, it allows one change of a
-table's Time to Live an hour, and a point-in-time restore without a time reads the table as it was five minutes ago (see [Tables](tables.md)).
+## The recommended fixture
+
+Write the data that every test starts from once per session, take a snapshot of it, and give each
+test a client of its own copy. Tests cannot see each other's writes, faults or clock, in any order
+and also when they run in parallel (pytest-xdist seeds each of its processes once):
 
 <!-- example: setup
 import dynamoxy
@@ -33,27 +25,13 @@ class Order(dynamoxy.Model, table="orders"):
     order_id: Attr[str] = sort_key()
 
 
-class EmailTakenError(Exception):
-    pass
-
-
 class UserRepository(dynamoxy.Repository[User]):
-    pass
-
-
-class SignupService:
-    def __init__(self, users: UserRepository) -> None:
-        self.users = users
-
-    async def sign_up(self, user_id: str, email: str, name: str) -> User:
-        try:
-            return await self.users.create(User(user_id=user_id, email=email, name=name))
-        except dynamoxy.UniqueConstraintError:
-            raise EmailTakenError(email) from None
+    async def rename(self, user_id: str, name: str) -> User:
+        return await self.update(User.user_id.eq(user_id), User.name.set(name))
 -->
 
 ```python
-from collections.abc import AsyncIterator
+import asyncio
 
 import pytest
 
@@ -61,28 +39,150 @@ import dynamoxy
 from dynamoxy import testing
 
 
+async def seed(client: dynamoxy.Client) -> None:
+    await client.model(User).create(User(user_id="u1", email="ada@example.com", name="Ada"))
+    await client.model(Order).create(Order(customer_id="u1", order_id="o1"))
+
+
+@pytest.fixture(scope="session")
+def seeded() -> dynamoxy.MemoryStore:
+    client = testing.memory_client(tables=(User, Order))
+    asyncio.run(seed(client))
+    return testing.snapshot(client)
+
+
 @pytest.fixture
-async def client() -> AsyncIterator[dynamoxy.Client]:
-    async with testing.memory_client() as client:
-        await client.create_tables(User, Order)
-        yield client
+def client(seeded: dynamoxy.MemoryStore) -> dynamoxy.Client:
+    return testing.memory_client(store=testing.snapshot(seeded))
 
 
-async def test_signup_rejects_duplicate_emails(client: dynamoxy.Client) -> None:
-    service = SignupService(UserRepository(client))
-    await service.sign_up("u1", "ada@example.com", "Ada")
-    with pytest.raises(EmailTakenError):
-        await service.sign_up("u2", "ada@example.com", "Bob")
+@pytest.fixture
+def users(client: dynamoxy.Client) -> UserRepository:
+    return UserRepository(client)
+
+
+async def test_rename(users: UserRepository) -> None:
+    user = await users.rename("u1", "Ada Lovelace")
+    assert user.email == "ada@example.com"
+
+
+async def test_email_is_taken(users: UserRepository) -> None:
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await users.create(User(user_id="u2", email="ada@example.com", name="Bob"))
 ```
 
 <!-- example: setup
-async with testing.memory_client(tables=(User, Order)) as memory:  # what pytest does with the fixture
-    await test_signup_rejects_duplicate_emails(memory)
+memory = testing.memory_client(tables=(User, Order))  # what pytest does with the fixtures
+await seed(memory)
+seeded_store = testing.snapshot(memory)
+for test in (test_rename, test_email_is_taken):
+    await test(UserRepository(testing.memory_client(store=testing.snapshot(seeded_store))))
 -->
 
-Every memory client has its own store unless you share one (`store=dynamoxy.MemoryStore()`),
-for example between an application under test and the test's assertions. Configure pytest with
-`asyncio_mode = "auto"` (pytest-asyncio) for async tests.
+The fixtures are plain functions, so they serve async tests of pytest-asyncio (set
+`asyncio_mode = "auto"`) and of anyio, and synchronous tests too: a client works in any event
+loop. An in-memory client has no connections to close; where hooks or events matter, let the
+fixture `yield` the client inside `async with`, which waits for them.
+
+A copy is cheap: about 0.03 ms with its client for 20 users, and 12 ms for 10,000 users with an
+index and a `unique` field (20,000 stored items), which take 370 ms to `create()` again.
+
+### FastAPI
+
+Give the application's dependency the fixture's client. This application takes its repository from
+`get_users` (see [Web applications](patterns.md)):
+
+<!-- example: setup
+from collections.abc import Iterator
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+
+app = FastAPI()
+
+
+def get_users(request: Request) -> UserRepository:
+    repository: UserRepository = request.app.state.users  # set by the lifespan
+    return repository
+
+
+@app.get("/users/{user_id}")
+async def get_user(user_id: str, users: UserRepository = Depends(get_users)) -> dict[str, object]:
+    user = await users.get(User.user_id.eq(user_id))
+    if user is None:
+        raise HTTPException(404)
+    return user.to_dict()
+-->
+
+```python
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture
+def api(users: UserRepository) -> Iterator[TestClient]:
+    app.dependency_overrides[get_users] = lambda: users
+    yield TestClient(app)
+    app.dependency_overrides.clear()
+
+
+def test_get_user(api: TestClient) -> None:
+    assert api.get("/users/u1").json()["name"] == "Ada"
+    assert api.get("/users/u2").status_code == 404
+```
+
+<!-- example: setup
+app.dependency_overrides[get_users] = lambda: UserRepository(testing.memory_client(store=seeded_store))
+test_get_user(TestClient(app))
+app.dependency_overrides.clear()
+-->
+
+`TestClient(app)` outside a `with` block does not run the lifespan, so the application opens no
+client of its own. A test can take `users` or `client` next to `api`, to look at what a request
+stored: both use one store.
+
+### A client that outlives the test
+
+Where the application keeps its client (one made at import, a server started once for the whole
+session), put its store back before each test instead of replacing the client:
+
+<!-- example: setup
+app_client = testing.memory_client(tables=(User, Order))
+await seed(app_client)
+-->
+
+```python
+@pytest.fixture(scope="session")
+def initial() -> dynamoxy.MemoryStore:
+    return testing.snapshot(app_client)
+
+
+@pytest.fixture(autouse=True)
+def restored(initial: dynamoxy.MemoryStore) -> None:
+    testing.restore(app_client, initial)
+```
+
+### What a snapshot holds
+
+`testing.snapshot(client_or_store)` (or `store.snapshot()`) returns a `MemoryStore` that is
+independent of its source in both directions. `testing.restore(client_or_store, snapshot)` (or
+`store.restore(snapshot)`) makes a store hold what the snapshot holds, for every client that uses
+it, and leaves the snapshot as it is.
+
+| Of the store | In a snapshot | After `restore()` |
+| --- | --- | --- |
+| Tables: items, index entries, guard items | copied | the snapshot's; tables created since are gone |
+| Time to Live, stream settings, tags, capacity, protection, point-in-time recovery and its history | copied | the snapshot's |
+| Table status (`CREATING` until it was polled) | copied | the snapshot's |
+| Backups | copied | the snapshot's |
+| The clock ([`set_time()`](#controlling-time)) | copied: a stopped clock stays stopped at its time | the snapshot's |
+| Region and account in ARNs | copied | the snapshot's |
+| Pending faults | not copied | dropped, as by `clear_faults()` |
+| Idempotency tokens of transactions | not copied | dropped: a token used before is new |
+
+A restore happens at once: a request in flight is applied to the state before or to the restored
+one, never to some of each. A call that makes several requests (pages, large batches, retries) can
+meet both, so let a test's calls and background tasks end before the next restore, or give each
+test a store of its own, as the recommended fixture does. Instances read before a restore keep the
+version they read, so saving one can raise `VersionConflictError`: read it again.
 
 ### A default client per test
 
@@ -194,7 +294,28 @@ def client(store: dynamoxy.MemoryStore) -> dynamoxy.Client:
 ```
 
 A new store with its tables for each test costs about 2 ms for 16 tables, so clearing one is
-about convenience, not speed.
+about convenience, not speed. When tests need data to start from, take a
+[snapshot](#the-recommended-fixture).
+
+## The in-memory DynamoDB
+
+`dynamoxy.testing.memory_client()` returns a `Client` backed by an in-memory DynamoDB written in
+Rust. It implements the DynamoDB API with its semantics: key and item validation, the full
+expression language, conditional writes and `ReturnValues`, global and local indexes with
+projections, 1 MB pages and `Limit`, batches (a read that asks for more than 1 MB of a partition
+leaves some keys unprocessed, as DynamoDB does), transactions with cancellation reasons and
+idempotency tokens, TTL, PartiQL (a subset, with `ORDER BY`), streams settings, backups,
+consumed capacity and DynamoDB's error codes and messages. Tests need no network, credentials,
+Docker or emulator. A table it creates reads `CREATING` in the first `DescribeTable` after it and
+`ACTIVE` from the next on, and a global index added to a table is `ACTIVE` from the third, as when
+polling DynamoDB until they are active (`wait_until_active()`, the default `wait=True`; on the
+in-memory backend without sleeping). Before that, changes DynamoDB refuses meanwhile fail as they
+do there, and so do reads and writes of a table being created (`ResourceNotFoundError`). The
+tables of `memory_client(tables=...)` are active at once. Like DynamoDB, it allows one change of a
+table's Time to Live an hour, and a point-in-time restore without a time reads the table as it was five minutes ago (see [Tables](tables.md)).
+
+Every memory client has its own store unless you share one (`store=dynamoxy.MemoryStore()`),
+for example between an application under test and the test's assertions.
 
 ## Simulating failures
 

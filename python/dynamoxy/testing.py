@@ -19,7 +19,8 @@ which returns a :class:`Fault` that counts the calls it affected, and Time to Li
 :func:`purge_expired`. Several clients can share one :class:`MemoryStore`; :func:`create_tables`
 (or ``memory_client(tables=...)``) creates tables without awaiting, and :func:`clear` empties
 every table while keeping its definition, so tests can share the tables and start empty
-(:func:`reset` deletes the tables too).
+(:func:`reset` deletes the tables too). :func:`snapshot` copies a store that was seeded once, for
+each test to start from the same data, and :func:`restore` puts a store back to a snapshot.
 """
 
 from __future__ import annotations
@@ -60,7 +61,9 @@ __all__ = [
     "pending_faults",
     "purge_expired",
     "reset",
+    "restore",
     "set_time",
+    "snapshot",
     "store_time",
 ]
 
@@ -420,6 +423,50 @@ def reset(target: Client | MemoryStore) -> None:
     Its clock returns to the system clock (:func:`set_time`).
     """
     _store(target).reset()
+
+
+def snapshot(target: Client | MemoryStore) -> MemoryStore:
+    """A copy of the store as it is now, independent of it in both directions.
+
+    Seed a store once, and give each test a copy: a copy in the Rust core takes a fraction of the
+    time that writing the items again does::
+
+        @pytest.fixture(scope="session")
+        def seeded() -> dynamoxy.MemoryStore:
+            client = testing.memory_client(tables=(User, Order))
+            asyncio.run(seed(client))
+            return testing.snapshot(client)
+
+
+        @pytest.fixture
+        def client(seeded: dynamoxy.MemoryStore) -> dynamoxy.Client:
+            return testing.memory_client(store=testing.snapshot(seeded))
+
+    The copy holds the tables with their items, indexes, status and settings (Time to Live,
+    streams, tags, point-in-time recovery and its history), the backups and the clock
+    (:func:`set_time`), under the same names, region and account. Pending faults and the
+    idempotency tokens of transactions stay behind. It is a :class:`MemoryStore` like any other:
+    ``memory_client(store=...)`` opens a client of it, and :func:`restore` puts another store back
+    to it.
+    """
+    return _store(target).snapshot()
+
+
+def restore(target: Client | MemoryStore, snapshot: MemoryStore) -> None:
+    """Puts the store back to a :func:`snapshot`, for the clients that already use it.
+
+    For a client that outlives a test, such as the one an application makes as it is imported; a
+    test that opens its own client can take a copy of the snapshot instead. The store then holds
+    what the snapshot holds, and nothing else: tables created since are gone, its clock is the
+    snapshot's, and its pending faults and idempotency tokens are dropped. The snapshot does not
+    change, so it can be restored any number of times.
+
+    The state changes at once: a request in flight is applied to the state before or to the
+    restored one, never to some of each. A call of several requests (pages, large batches,
+    retries) can meet both. Instances read before keep the version they read, so saving one that
+    the restored store holds otherwise is refused, as after another writer's change.
+    """
+    _store(target).restore(snapshot)
 
 
 def purge_expired(target: Client | MemoryStore, at: datetime | float | None = None) -> int:

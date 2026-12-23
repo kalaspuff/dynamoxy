@@ -67,6 +67,7 @@ test = [
     "uvloop>=0.21; sys_platform != 'win32'",
     # The documentation's web application examples (scripts/doc_examples.py runs and type-checks them).
     "fastapi>=0.115",
+    "httpx2>=2",
 ]
 lint = [
     "ruff>=0.17",
