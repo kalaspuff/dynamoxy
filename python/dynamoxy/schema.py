@@ -19,6 +19,7 @@ import operator
 import os
 import re
 import string
+import sys
 import threading
 import typing
 import warnings
@@ -1232,9 +1233,15 @@ class ModelSchema:
             operator.itemgetter(*attributes) if attributes else lambda _: ()
         )
         # Number keys may hold floats where stored keys hold Decimals: a raw key a caller gives
-        # ({"n": 0.1}) is the item DynamoDB returns as Decimal("0.1").
-        if any(spec.codec.key_type() == "N" for spec in self._key_specs):
-            self._key_identity = lambda key: tuple(_float_key(key[attribute]) for attribute in attributes)
+        # ({"n": 0.1}) is the item DynamoDB returns as Decimal("0.1"). See _number_key also for
+        # numbers chosen to collide.
+        if len(attributes) == 2 and all(spec.codec.key_type() == "N" for spec in self._key_specs):
+            # The hash of a tuple has no random key either: pairs of plain ints can be chosen to
+            # collide, unless something in front of the second one is unknown to who chooses them.
+            partition, sort = attributes
+            self._key_identity = lambda key: (_number_key(key[partition], plain=False), _number_key(key[sort]))
+        elif any(spec.codec.key_type() == "N" for spec in self._key_specs):
+            self._key_identity = lambda key: tuple(_number_key(key[attribute]) for attribute in attributes)
         self._immutable: tuple[FieldSpec, ...] = tuple(
             spec for spec in fields if spec.immutable and spec.role is None and spec.template is None
         )
@@ -2422,9 +2429,32 @@ def _inner_codec(codec: Codec[Any]) -> Codec[Any]:
     return codec.inner if isinstance(codec, OptionalCodec) else codec
 
 
-def _float_key(value: Any) -> Any:
-    """A float key value as the number DynamoDB stores (equal and hashed like ``Decimal`` and ``int``)."""
-    return Decimal(number_text(value)) if type(value) is float else value
+#: Integers below it hash to themselves; larger ones, and fractions, hash modulo it (``hash()`` of numbers).
+_HASH_MODULUS = sys.hash_info.modulus
+
+
+def _number_key(value: Any, *, plain: bool = True) -> Any:
+    """A number key value in a form that is equal, and hashed, as the number DynamoDB stores is.
+
+    Python's hash of numbers has no random key: every multiple of ``2**61 - 1`` hashes to 0, so
+    key values chosen by a client could make a dict of them quadratic. Numbers that can collide
+    are therefore their text, whose hash is keyed for each process; the others are plain ints
+    unless ``plain`` is off.
+    """
+    kind = type(value)
+    if plain and kind is int and -_HASH_MODULUS < value < _HASH_MODULUS:
+        return value  # the common case
+    if kind is bool or not isinstance(value, (int, float, Decimal)):
+        return value  # refused by the request
+    try:
+        text = number_text(value)
+    except ValueError:
+        # Likewise, but a dict holds it until then: multiples of the modulus collide out of range too.
+        # hex() has no limit of digits, as the text of an int has.
+        return ("N", hex(value) if isinstance(value, int) else str(value))
+    if plain and "." not in text and -_HASH_MODULUS < (number := int(text)) < _HASH_MODULUS:
+        return number  # equal to the plain int (Decimal("5.0"), 5.0)
+    return ("N", text)
 
 
 def _with_separators(fields: list[FieldSpec]) -> list[FieldSpec]:
