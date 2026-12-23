@@ -1862,8 +1862,9 @@ class Repository[M]:
             landed = self._unsettled(instance, state, pending, earlier, before, settled, error)
             if landed is None:
                 raise
-        others = [write for write in state.pending or () if write is not earlier]
-        return await self._settle_by_put(instance, mode, condition, state, others, *landed, written)
+        # `earlier` stays with them: should that one fail as well, the instance is put back as it was.
+        pending = list(state.pending or ())
+        return await self._settle_by_put(instance, mode, condition, state, pending, *landed, written)
 
     async def _end_settled(self, instance: M, state: ModelState, others: list[_WritePlan], earlier: _WritePlan) -> None:
         """Ends a call that asks for what ``earlier`` did: ``instance`` holds what it left, and its hooks run.
@@ -2046,6 +2047,17 @@ class Repository[M]:
                 return write
         return None
 
+    def _keep_if_stored(self, instance: M, state: ModelState, earlier: _WritePlan) -> None:
+        """Keeps ``earlier`` pending when the write with a token that settled it wrote nothing.
+
+        DynamoDB then answered a repeat of a request older than ``earlier``, whose item is still
+        stored: the same call as ``earlier`` made again is that write, not another.
+        """
+        pending = state.pending or []
+        if not any(write is earlier for write in pending) and self._own_pending([earlier], state.stored) is not None:
+            state.pending = [*pending, earlier][-_PENDING_WRITES:]
+            self._stand_on(instance, state.pending)
+
     async def _settle_update(
         self,
         instance: M,
@@ -2078,14 +2090,19 @@ class Repository[M]:
         try:
             # Its before_update hooks ran for the update that found the earlier one: one call, one run.
             if token is not None:
-                return await self._update_with_token(instance, actions, condition, upsert, token, hooked=True)
+                await self._update_with_token(instance, actions, condition, upsert, token, hooked=True)
+                self._keep_if_stored(instance, state, earlier)
+                return instance
             return await self._update(instance, actions, condition, upsert, settling=True)
         except BaseException as error:
             landed = self._unsettled(instance, state, pending, earlier, before, settled, error)
             if landed is None:
+                if token is not None:
+                    self._keep_if_stored(instance, state, earlier)
                 raise
-        others = [write for write in state.pending or () if write is not earlier]
-        return await self._settle_update(instance, actions, condition, upsert, state, others, *landed, token=token)
+        # `earlier` stays with them: should that one fail as well, the instance is put back as it was.
+        pending = list(state.pending or ())
+        return await self._settle_update(instance, actions, condition, upsert, state, pending, *landed, token=token)
 
     @staticmethod
     def _same_update(
@@ -3518,8 +3535,9 @@ class Repository[M]:
             self._emit_settled("delete")
             await deleted.finalize(None)
             return None
-        others = [write for write in state.pending or () if write is not earlier]
-        return await self._settle_by_delete(target, condition, state, others, *landed, token=token)
+        # `earlier` stays with them: should that one fail as well, the instance is put back as it was.
+        pending = list(state.pending or ())
+        return await self._settle_by_delete(target, condition, state, pending, *landed, token=token)
 
     async def _execute_replanning(
         self,
