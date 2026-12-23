@@ -73,8 +73,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   of `None`: a misspelt operation or error, `times` below 1 or a table name without the client's
   `table_prefix` raise `ValueError` (#190).
 - **The in-memory backend follows DynamoDB's table rules** (one TTL change an hour, no
-  `DeleteTable` while an index is being created, point-in-time restores within the window):
-  tests that toggle TTL twice or restore to "now" need to change.
+  `DeleteTable` while an index is being created, point-in-time restores within the window, no
+  reads or writes of a table being created): tests that toggle TTL twice, restore to a time
+  after the latest restorable one, or use a table created with `wait=False` before
+  `wait_until_active()` (`ResourceNotFoundError`) need to change.
 - **Stricter annotations** (nothing changes at runtime): conditions are typed `Condition`, not
   `Condition | bool`, so a comparison with a value of another type than the field's
   (`User.visits == "3"`, an enum field compared with a plain string) and a `bool` passed as a
@@ -584,14 +586,14 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   production fails with a `ValidationError`: a condition or filter whose first operand is named
   again by its others (`a = a`, `a IN (b, a)`, `begins_with(a, a)`; `contains` was refused
   already), a path into a key attribute of the table (`pk.x`) anywhere, or of an index (`gk.x`)
-  in a condition, filter or update, and `REMOVE` or `DELETE` of a path whose parent does not
+  in a condition or update, or in a read of that index, and `REMOVE` or `DELETE` of a path whose parent does not
   exist in an item that does (`REMOVE a.b` without `a`). Found by differential fuzzing against
   MiniStack, and measured against DynamoDB (docs/parity, round 6).
 - The in-memory backend answers as DynamoDB did in round 6 of the probes (eu-north-1,
   2026-12-22), where it had followed DynamoDB Local: an update of an item that does not exist
   that only removes attributes (`REMOVE`, `DELETE`) adds no item and returns no `ALL_NEW`
-  attributes, also for `REMOVE a.b`; a projection may name a path into an index key
-  (`gk[0]`); `TransactGetItems` returns no item where its projection matches nothing of one;
+  attributes, also for `REMOVE a.b`; a read of the table may name a path into an index key
+  (`gk[0]`), which matches nothing; `TransactGetItems` returns no item where its projection matches nothing of one;
   two identical paths of a projection or an update "overlap"; a path into an index key in a
   transaction's condition cancels it with a `ValidationError` reason (`IndexKey: gk`); a
   transaction's put or update of an index key of the wrong type cancels it with a reason,
@@ -645,6 +647,19 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - Answers are checked against DynamoDB's checksum of them (`x-amz-crc32`), as the AWS SDKs for Java
   and Go do and the one for Rust does not: a body damaged on the way that was still valid JSON was
   returned as read, with another value than the stored one. It is a lost answer now, retried as one.
+- The in-memory backend answers as DynamoDB did in rounds 4, 5 and 7 of the probes (eu-north-1,
+  2026-12-23, docs/parity). The idempotency token of a cancelled transaction stays used: the
+  identical request is evaluated again, and another request with the token gets
+  `IdempotentParameterMismatchError`, though nothing was written (#381). A table being created
+  takes no reads or writes. A `Scan` refuses the start key of another segment. An index key over
+  its size limit is refused with a message that names the index, and in a transaction cancels it
+  with a reason. `UpdateItem` checks the index keys it sets before its condition. In a
+  transaction, a table key that is missing or of the wrong type, an update of a key attribute and a path
+  into the table's key cancel it with a `ValidationError` reason instead of refusing the request.
+  `REMOVE a.b` beside a `SET` is refused for an item that does not exist, too.
+  `TransactGetItems` refuses items of 4 MiB in all. A restore in the first five minutes of point-in-time
+  recovery takes a time up to the current one, and the index being created can be deleted while
+  it backfills. Several messages are DynamoDB's own.
 - An error that an application kept (a logger, `sys.last_exc`) kept the client that raised it alive
   in its traceback, and with it the pooled HTTP connections after `client.close()`, until their
   idle timeout.

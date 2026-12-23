@@ -32,7 +32,8 @@ the logs here. The emulator logs were taken with AWS CLI 1.46.2 (rounds 1 to 3) 
 | [ministack-1.5.33-round1.log](ministack-1.5.33-round1.log), [round 2](ministack-1.5.33-round2.log), [round 3](ministack-1.5.33-round3.log) | MiniStack 1.5.33 (the emulator of dynamoxy's e2e tests and CI) |
 | [localstack-2026.3.0-round1.log](localstack-2026.3.0-round1.log), [round 2](localstack-2026.3.0-round2.log), [round 3](localstack-2026.3.0-round3.log) | LocalStack 2026.3.0, whose DynamoDB is DynamoDB Local 3.3.2 |
 | [aws-eu-north-1-2026-12-22-round6.log](aws-eu-north-1-2026-12-22-round6.log) | Round 6 on DynamoDB, eu-north-1, 2026-12-22 (AWS CLI 2.37.6) |
-| [ministack-1.6.4-round4.log](ministack-1.6.4-round4.log), [round 5](ministack-1.6.4-round5.log), [round 6](ministack-1.6.4-round6.log), [round 7](ministack-1.6.4-round7.log) | Rounds 4 to 7 on MiniStack 1.6.4, the emulator of dynamoxy's tests and CI since 2026-12-22 (AWS CLI 1.46.3); DynamoDB's answers to rounds 4, 5 and 7 are not in yet |
+| [aws-eu-north-1-2026-12-23-round4.log](aws-eu-north-1-2026-12-23-round4.log), [round 5](aws-eu-north-1-2026-12-23-round5.log), [round 7](aws-eu-north-1-2026-12-23-round7.log) | Rounds 4, 5 and 7 on DynamoDB, eu-north-1, 2026-12-23 (AWS CLI 2.37.6) |
+| [ministack-1.6.4-round4.log](ministack-1.6.4-round4.log), [round 5](ministack-1.6.4-round5.log), [round 6](ministack-1.6.4-round6.log), [round 7](ministack-1.6.4-round7.log) | Rounds 4 to 7 on MiniStack 1.6.4, the emulator of dynamoxy's tests and CI since 2026-12-22 (AWS CLI 1.46.3) |
 | [ministack-1.6.2-round5.log](ministack-1.6.2-round5.log), [round 6](ministack-1.6.2-round6.log), [localstack-2026.3.0-round6.log](localstack-2026.3.0-round6.log) | Rounds 5 and 6 on MiniStack 1.6.2, which answers every probe of rounds 4 to 7 as 1.6.4 does, and round 6 on LocalStack 2026.3.0 |
 
 ## Probing dynamoxy itself
@@ -136,12 +137,14 @@ measured in rounds 1 and 2; an update of a key attribute stays bare), and refuse
 | the same for a `KEYS_ONLY` local index (18 bytes of keys) | 409,580 bytes taken, 409,588 refused: the entry counts as the keys it holds | accepted | 409,589 taken, 409,600 refused |
 | `TransactGetItems` of ten 390 KB items (3.9 MB) | accepted | accepted | accepted |
 | `TransactGetItems` of eleven (4.3 MB) | `Payload in response is too large.` | accepted | the same message with the size appended (`too large.4393159`) |
-| `TransactGetItems` of eleven 300 KB binary items (4.4 MB as base64), or of 4,000,900 bytes of items | accepted: the limit counts the items, and lies above 4,000,900 bytes and at most at the 4,393,159 refused in round 1 (presumably 4 MiB, 4,194,304; round 7 asks at the byte) | accepted | accepted |
+| `TransactGetItems` of eleven 300 KB binary items (4.4 MB as base64), or of 4,000,900 bytes of items | accepted: the limit counts the items | accepted | accepted |
+| `TransactGetItems` of eleven items of 4,194,304 bytes (4 MiB) in all, or one byte more (round 7) | `Payload in response is too large.` for both: the limit lies above 4,000,900 bytes and below 4 MiB | accepted | not asked |
+| `TransactWriteItems` of eleven `Put`s whose items come to 4,194,304 bytes (round 7) | accepted; one byte more: `Transaction payload size cannot exceed 4MB. Payload Size: 4194305` | both refused: `Transaction request exceeds the 4MB transaction size limit` | not asked |
 | `TransactWriteItems` of ten `Update`s writing 390 KB each | accepted | accepted | accepted |
 | the same with eleven | `Transaction payload size cannot exceed 4MB. Payload Size: 4393445` | `Transaction request exceeds the 4MB transaction size limit` | `... Payload Size: 4393214` |
 
 The in-memory backend refuses these with DynamoDB's messages and kinds, counts a local index entry
-as the attributes it holds, the 4 MB of a read as the items returned (4 MiB), and the payload
+as the attributes it holds, the 4 MB of a read as the items returned (refused from 4 MiB on), and the payload
 size of a write transaction as DynamoDB does, from the request: a put's item, an update's key,
 request charge and 8 bytes, a delete's and a check's key, and each one's condition, by the rule
 below (measured for every condition form by dynamoxy's probe on AWS). It holds a standalone
@@ -155,7 +158,7 @@ that read 4,393,455): a `Put` counts its item's size (eleven puts of the same it
 removes), and 8 bytes more: a second `SET note = :w` of `"x"` added 24 bytes per update, three more
 bytes of key 3. The table's name and placeholder names count nothing, and an
 `attribute_not_exists(absent)` condition added 73 bytes per update. Eleven updates of 363,700
-bytes were taken, so the limit lies above about 4,001,200 bytes (presumably 4 MiB; round 7 asks at the byte).
+bytes were taken, and the limit is 4 MiB (4,194,304 bytes are taken, one more is not: round 7).
 
 | Eleven 390 KB updates (`SET filler = :v`, keys `upd`/`00`..`10`), changed in one way | Payload Size | Source |
 | --- | --- | --- |
@@ -207,8 +210,42 @@ value its size, `size(p)` 22 more than its path, and on top of its operands `att
 
 The in-memory backend answers like DynamoDB. It creates tables and indexes at once, but they read
 `CREATING` in the first `DescribeTable` after them and `ACTIVE` from the next on, as a caller that
-polls until they are active sees them; reads and writes of the items of a table being created are
-not refused (DynamoDB's answer to them was not measured; round 4 asks).
+polls until they are active sees them.
+
+### Tables, indexes and restores in progress (round 4)
+
+| Request | DynamoDB | MiniStack 1.6.4 |
+| --- | --- | --- |
+| `PutItem`, `GetItem`, `Query` and `Scan` of a table still `CREATING` | `ResourceNotFoundException: Requested resource not found` | taken (tables are active at once) |
+| `DeleteTable` of a table still `CREATING` | `ResourceInUseException: Attempt to change a resource which is still in use: Table is being created: <name>` | deleted |
+| `DescribeTable` after `UpdateTable` added a global index | the table `UPDATING` and the index `CREATING` while DynamoDB allocates it, then the table `ACTIVE` and the index `CREATING` while it backfills | the index `CREATING` |
+| `UpdateTable` deleting that index while the table is `UPDATING` | `ResourceInUseException: Attempt to change a resource which is still in use: Index creation is in resource allocation phase. Retry deletion during backfilling phase or when the index is active. Table: <name> Index: gsi` | deleted |
+| the same while it backfills | taken: the index is `DELETING` | not asked: it does not backfill |
+| `UpdateTable` deleting another, active index meanwhile | `LimitExceededException: Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table` | deleted |
+| `DeleteTable` while the index is `CREATING`, also once the table is `ACTIVE` again | `ResourceInUseException: Attempt to change a resource which is still in use: Cannot delete table while indexes are being created, updated, or deleted.` | the same, then deleted |
+| `UpdateTimeToLive`: enable, disable at once, enable again | taken (`DescribeTimeToLive` says `ENABLED` at once); `Time to live has been modified multiple times within a fixed interval`; `TimeToLive is already enabled` | the same |
+| `DescribeContinuousBackups` 20 s after enabling point-in-time recovery | the earliest and the latest restorable time are both when it was enabled, in whole seconds | same |
+| `RestoreTableToPointInTime` at the current time then | taken, though it is after the latest restorable time | taken |
+
+The in-memory backend answers like DynamoDB. A table or index is described as being created once
+(an added index twice: allocated, then backfilling), and a read or write refused because its table
+is being created counts like a `DescribeTable`, so that code that tries again gets there. In the
+first five minutes of point-in-time recovery it takes restore times up to the current one; later it
+refuses a time after the latest restorable one, as the API reference says, with MiniStack's
+message (not measured). The table DynamoDB restored to the latest time lacked the item put just
+before recovery was enabled, within the same second or so; the in-memory backend has it.
+
+### Parallel scans' start keys (round 5, #328)
+
+| `Scan` with the `LastEvaluatedKey` of segment 0 of 2 as `ExclusiveStartKey` | DynamoDB | MiniStack 1.6.4 |
+| --- | --- | --- |
+| segment 0 of 2, or the whole table | continues after the key | the same |
+| segment 0 of 4 (whose items include the key's) | continues after the key | the same |
+| segment 1 of 2, segment 3 of 4 | `The provided starting key is invalid: Invalid ExclusiveStartKey. Please use ExclusiveStartKey with correct Segment. TotalSegments: 2 Segment: 1` | returns items after the key |
+
+The in-memory backend answers like DynamoDB (its segments hold other items than DynamoDB's).
+dynamoxy refuses such cursors before the request where it can tell
+([ADR 0043](../adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
 
 ### Round 3: PartiQL, Time to Live, item collection metrics
 
@@ -260,12 +297,39 @@ wrong in several, so the in-memory backend followed it there until round 6 (#377
 | a `Put` of `gk` as a number, then a `Put` over 400 KB | refused as a whole: `Item size has exceeded the maximum allowed size` | same | same |
 
 The in-memory backend answers each as DynamoDB does (`backend/memory/tests.rs` names the probes).
-Where round 6 did not ask, it reads paths into index keys in filters and updates like conditions
-(refused, `Key: gk`), refuses a transaction's path into the table's key as a whole, checks a single
-`UpdateItem`'s condition before its index key values, and takes `DELETE` alone like `REMOVE`
-alone; round 7 asks each of these. A transaction's index key over the key size limits cancels it
-with a `ValidationError` reason, as before round 6, which measured only the empty value; round 7
-asks that too.
+
+### What DynamoDB answered (round 7)
+
+| Request (table `pk`, global index on `gk`, local index on `lk`) | DynamoDB | MiniStack 1.6.4 |
+| --- | --- | --- |
+| a `TransactWriteItems` cancelled for its condition, then the identical request with its `ClientRequestToken` | evaluated anew: cancelled again, or applied once the condition holds | same |
+| the same, then another request with that token | `IdempotentParameterMismatchException: Specified idempotent token was used with different request parameters within the idempotency window`, though nothing was written (the same as after a transaction that was applied) | evaluated, and cancelled for its condition |
+| `DELETE s :s`, `REMOVE a DELETE s :s`, `REMOVE q.x` of an item that does not exist, alone and in a transaction | taken, nothing stored; 1 write unit, 2 in a transaction | taken; no units in a transaction |
+| `REMOVE a SET c = :one`, `REMOVE a ADD c :one`, no expression | the item is created | same |
+| `REMOVE q.x SET c = :one` of an item that does not exist | `The document path provided in the update expression is invalid for update`; in a transaction a `ValidationError` reason | the item is created |
+| `Query` or `Scan` of the table with `gk.x` or `gk[0]` in its projection or filter; `GetItem`, `BatchGetItem` and `TransactGetItems` projecting it | taken, matches nothing | same |
+| `Query` or `Scan` of the index with `gk.x` in its projection or filter | `Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key: gk` | taken |
+| `UpdateItem` `SET c = gk.x`, `SET gk.x = :one`, `REMOVE gk.x`; `gk.x` in the condition of any single write | refused, `Key: gk` | read as missing (`SET gk.x` and `REMOVE gk.x` refused for the document path) |
+| `UpdateItem` `SET c = if_not_exists(gk.x, :one)` | refused, `IndexKey: gk` | taken |
+| the same paths in a `TransactWriteItems` action, and `pk.x` | cancelled, reason `ValidationError`: `IndexKey: gk`, or `Key: pk` | cancelled as for a missing attribute |
+| a transaction's `Put` with `pk` missing or a number, `Update` with a key that is a number, `Update` `SET pk = :v` | cancelled, reason `ValidationError`: `One or more parameter values were invalid: Missing the key pk in the item`, `... Type mismatch for key pk expected: S actual: N`, `The provided key element does not match the schema`, `... Cannot update attribute pk. This attribute is part of the key` | same for a number; the missing key and `SET pk` taken |
+| a transaction's `Put` with `gk` `''`, or over 400 KB (also after an action whose condition fails), a condition `a = a`, `SET a = :v, a = :v` | refused as a whole | same, but takes `a = a` and cancels for the paths |
+| a transaction's `Update` growing an item over 400 KB, `ADD` to a string, `SET c = a + :one` and `list_append(a, :l)` of a string `a` | cancelled, reason `ValidationError`: `Item size to update has exceeded the maximum allowed size`, `An operand in the update expression has an incorrect data type` | same, but takes `+` and `list_append` |
+| `gk` of 2,049 bytes, or `lk` of 1,025, in a `PutItem` or `UpdateItem`, whether the condition holds or not | `One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi` | accepted when the condition holds |
+| the same in a transaction | cancelled with that message as the `ValidationError` reason | accepted when the condition holds |
+| `UpdateItem` `SET gk = ''` or a number with a failing condition | refused for the index key | `ConditionalCheckFailedException` |
+| arithmetic past 38 digits or a missing parent with a failing condition | the condition fails first | same |
+| `1 + 1E+50`, `1 + 1E-100`, `ADD n :b` alike | `Number overflow. Attempting to store a number with magnitude larger than supported range` | stored |
+| an invalid action beside a `Put` whose condition fails | `[ValidationError, None]` with both on one table, `[ValidationError, ConditionalCheckFailed]` on two (round 6: also on one) | `[ValidationError, None]` (round 6; it takes the index key over the limit) |
+| `ADD c :s` with a string; `list_append(:s, :s)` | `1 validation error detected: Invalid UpdateExpression: Incorrect operand type for operator or function; operator: ADD, operand type: STRING, typeSet: ALLOWED_FOR_ADD_OPERAND`; `... operator or function: list_append, operand type: S` | the first without the envelope; the second taken |
+| `pk = :x AND sk <> :a` as a key condition | `Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression` | accepted |
+
+The in-memory backend answers each as DynamoDB does, with two exceptions. It gives every
+action of a cancelled transaction its own reason, where DynamoDB sometimes leaves the others at
+`None` once one is invalid (the same kind of request got both answers, so tests should not rely
+on the reasons beside a `ValidationError`). And its message for `BETWEEN` bounds in the wrong
+order leaves out the two values DynamoDB prints, which may be personal data. It takes a transaction
+cancelled for another reason than a condition, and an `ExecuteTransaction`, to keep its token alike.
 
 The differential test also found that the in-memory backend undercounted numbers in item sizes.
 It now counts them as dynoxide-rs measured against DynamoDB (byte-exact, at the 400 KB limit):
@@ -278,51 +342,41 @@ MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out 
 
 | Request | DynamoDB (source) | MiniStack 1.6.4 |
 | --- | --- | --- |
-| an empty string or binary as a key value (`GetItem`, `TransactGetItems`, `BatchWriteItem`) | refused (Developer Guide, Supported data types; round 7 asks) | accepted |
-| a value of the wrong type for an operator or function (`ADD` of a string, `list_append` of strings, `:v < :list`) | refused in the request (API reference; DynamoDB Local; round 7 asks) | taken, or refused only as it is applied |
-| a function of an item's attribute of another type (`begins_with(n, :s)` where `n` is a number) | false (Developer Guide, Comparison operator and function reference) | `Incorrect operand type` |
+| an empty string or binary as a key value (`GetItem`, `TransactGetItems`, `BatchWriteItem`) | refused (round 7) | accepted |
+| a value of the wrong type for an operator or function (`ADD` of a string, `list_append` of strings, `:v < :list`) | refused in the request (round 7) | taken, or refused only as it is applied |
+| `+` or `list_append` of an attribute of the wrong type (`SET a = list_append(a, :l)` where `a` is a string) | `An operand in the update expression has an incorrect data type` (round 7) | taken |
+| a function of an item's attribute of another type (`begins_with(n, :s)` where `n` is a number) | false (round 7) | `Incorrect operand type` |
 | two missing attributes compared (`q = r`, `q <> r`) | `=` false, `<>` true (round 6) | `=` true, `<>` false |
 | `a = a`, `a IN (b, a)`, `begins_with(a, a)`, `attribute_type(a, a)` | `The first operand must be distinct from the remaining operands ...` (round 6) | evaluated (refuses `contains` only) |
-| a path into a table key (`pk.x`) anywhere, or into an index key (`gk.x`) in a condition, filter or update | `Key attributes must be scalars; ...: Key: pk` (round 6; a transaction's condition cancels with `IndexKey: gk`) | read as missing |
-| a projection naming a path twice, or a path and a path inside it, in `TransactGetItems` | refused (Developer Guide; round 6 for `GetItem`) | `InternalError` |
-| a clause twice in an update expression (`SET a = :v SET b = :v`) | refused (Developer Guide; DynamoDB Local; round 7 asks) | accepted |
+| a path into a table key (`pk.x`) anywhere, or into an index key (`gk.x`) in a condition or update, or in a read of the index | `Key attributes must be scalars; ...: Key: pk` (rounds 6 and 7; a transaction cancels with it as a reason, `IndexKey: gk` for an index key) | read as missing |
+| a projection naming a path twice, or a path and a path inside it, in `TransactGetItems` | refused (round 7; round 6 for `GetItem`) | `InternalError` |
+| a clause twice in an update expression (`SET a = :v SET b = :v`) | refused (round 7) | accepted |
+| an `UpdateItem` that sets an index key to `''` or a number, with a failing condition | refused for the index key (round 7) | the condition fails first |
+| `REMOVE q.x SET c = :one` of an item that does not exist | refused for the document path (round 7) | creates the item |
 | `SET pk = :v` with a failing condition | refused for the key (round 6) | the condition fails first |
-| a transaction with an action that fails validation and another whose condition fails | reasons `[ValidationError, ConditionalCheckFailed]` (round 6) | `[ValidationError, None]` |
+| a transaction with an action that fails validation and another whose condition fails | reasons `[ValidationError, ConditionalCheckFailed]` or `[ValidationError, None]` (rounds 6 and 7, below) | `[ValidationError, None]` |
 | `size(n)` of a number in a condition or filter (`size(n) >= :zero`) | no value: the comparison is false (round 6) | a size: true |
-| arithmetic beyond 38 significant digits (also with a key attribute of an item the update creates: `1E+125 + sk`) | refused (Developer Guide, Number; round 6) | stored |
-| `contains(b, :v)` of a binary value in a binary attribute that holds it (`b'\x01'` in `b'\x01\x02'`, or `b''`) | true (API reference, Condition expressions; DynamoDB Local; round 7 asks) | false |
-| a query filter on a key attribute, `<>` in a key condition, a key condition value of another type, an unknown `attribute_type` name, `BETWEEN` bounds in the wrong order | refused (API reference, Query; Developer Guide; round 7 asks) | accepted |
+| arithmetic beyond 38 significant digits (also with a key attribute of an item the update creates: `1E+125 + sk`) | refused (rounds 6 and 7) | stored |
+| `contains(b, :v)` of a binary value in a binary attribute that holds it (`b'\x01'` in `b'\x01\x02'`, or `b''`) | true (round 7) | false |
+| a query filter on a key attribute, `<>` in a key condition, a key condition value of another type, an unknown `attribute_type` name, `BETWEEN` bounds in the wrong order | refused (round 7) | accepted |
 | items over 400 KB with their local index entries (each entry the attributes it holds, so 409,552 bytes with a 50-byte `INCLUDE` entry are too many) | refused (round 1) | accepted |
 | `ConsumedCapacity` of `TransactWriteItems` and others | returned (API reference) | left out |
-| the capacity of a transaction's update of a missing item that only removes (nothing stored by either) | two write units, as for every item a transaction writes (Developer Guide; round 7 asks) | none |
+| the capacity of a transaction's update of a missing item that only removes (nothing stored by either) | two write units (round 7) | none |
 
-### Open questions (rounds 4 and 7)
+### Open questions
 
-[Round 7](../../scripts/probe_dynamodb.sh) asks what is still open: whether DynamoDB keeps the
-`ClientRequestToken` of a transaction it cancelled ([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)
-assumes it does not), updates of missing items beyond `REMOVE` alone (`DELETE`, `REMOVE` with
-`SET` or `ADD`, no expression, in transactions, and their capacity), paths into index keys in
-every read and write, which other transaction problems refuse the request as a whole, whether a
-single write checks an index key's value before its condition, index keys over the key size
-limits (a global index's partition key of 2,049 bytes, a local index's sort key of 1,025) in
-single writes and transactions whose conditions hold or fail, arithmetic that loses precision
-inside the range (`1 + 1E+50`), and the emulator disagreements still resting on DynamoDB Local or
-the documentation alone (empty key values, operands of the wrong type, overlapping update paths,
-query mistakes), and the 4 MB limits of `TransactGetItems` and `TransactWriteItems` at the byte
-(items of 4,194,304 bytes in all, and one byte more).
-[MiniStack 1.6.4's answers](ministack-1.6.4-round7.log) are in.
+For the next round of `scripts/probe_dynamodb.sh`:
 
-A question for the round after 7: whether a nested map may hold a member with an empty name
-(`{"data": {"M": {"": {"N": "1"}}}}`) in an item, in `ExpressionAttributeValues` and in a transaction. The
-in-memory backend refuses it (`Empty attribute name for key :v0`), and MiniStack 1.6.4 accepts it in a
-transaction.
-
-[Round 4](../../scripts/probe_dynamodb.sh) also asks what the in-memory backend took from
-MiniStack or from DynamoDB's messages without a measurement: `DeleteTable` while a global index is
-being created (MiniStack's message), `GetItem`, `PutItem`, `Query` and `Scan` of a table still
-`CREATING` and what `DescribeTable` says then, `UpdateTable` deleting an index while another is
-being created and deleting the index being created itself, and the message of a restore outside
-the point-in-time window. [MiniStack 1.6.4's answers](ministack-1.6.4-round4.log) are in.
+- whether a nested map may hold a member with an empty name (`{"data": {"M": {"": {"N": "1"}}}}`) in
+  an item, in `ExpressionAttributeValues` and in a transaction. The in-memory backend refuses it
+  (`Empty attribute name for key :v0`), and MiniStack 1.6.4 accepts it in a transaction;
+- whether a transaction cancelled with a `ValidationError` reason, or a request refused as a
+  whole, keeps its `ClientRequestToken`, whether `ExecuteTransaction` does, and whether the ten
+  minutes start anew when the identical request is evaluated again;
+- whether a table key that is empty or over its size limit refuses a `TransactWriteItems` as a whole
+  (as the in-memory backend does) or cancels it with a reason;
+- the answer to a restore after the latest restorable time once recovery has been enabled for more
+  than five minutes.
 
 ### What no probe settles
 
@@ -368,12 +422,5 @@ documentation:
   deleted between pages make it skip as many), and refuses some of what DynamoDB refuses and 1.5
   accepted: `DeleteTable` while a global index is being created, a second `UpdateTimeToLive`
   within an hour, and point-in-time restores to the latest restorable time, five minutes behind.
-  The in-memory backend models those three with MiniStack's messages; round 4 of
-  `scripts/probe_dynamodb.sh` asks DynamoDB for its own, and its answers are not in yet
-  ([MiniStack 1.6.4's](ministack-1.6.4-round4.log)).
-- Round 5 of `scripts/probe_dynamodb.sh` asks what a parallel scan does with an
-  `ExclusiveStartKey` another segment returned (issue #328), which DynamoDB's documentation only
-  says a caller must not send; dynamoxy refuses such cursors before the request
-  ([ADR 0043](../adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
-  MiniStack 1.6.2 and 1.6.4 take it and return items after the key of other segments
-  ([1.6.4's log](ministack-1.6.4-round5.log)); DynamoDB's answers are not in yet.
+  DynamoDB refuses the first two with the same messages (round 4, above; the first also during the
+  backfill, where MiniStack deletes the table).

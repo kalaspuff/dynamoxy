@@ -28,7 +28,7 @@ use std::ops::Bound;
 
 use super::items::{Failure, Prepared, apply, prepare_delete, prepare_put, prepare_update};
 use super::table::{CapacityMeter, Index, KeyInfo, PageRead, StoredKey, Table, read_units};
-use super::{State, TokenRecord};
+use super::{State, table_not_found};
 use crate::error::{CancellationReason, Error, Result, ServiceError};
 use crate::expr::{
     Comparator, Condition, Operand, Path, PathElement, SetValue, UpdateExpression, UpdateOperand, condition_paths,
@@ -1066,7 +1066,7 @@ fn prepare_write(
             if !table.items.contains_key(&stored) {
                 return Err(Failure::Condition(None));
             }
-            Ok((prepare_update(table, &key, Some(update), Some(condition), on_failure, false)?, *returning))
+            Ok((prepare_update(table, &key, Some(update), Some(condition), on_failure)?, *returning))
         }
         Statement::Delete { condition, returning, .. } => {
             let key = write_key(table, condition)?;
@@ -1462,6 +1462,14 @@ pub fn execute_statement(state: &mut State, input: &ExecuteStatementInput) -> Re
     })
 }
 
+/// The statements' tables that take no reads or writes: they do not exist or are still being
+/// created. Asked once per call, so that every statement of a call gets the same answer, and the
+/// call counts once towards the table's becoming active.
+fn refused_tables<'a>(state: &State, statements: impl Iterator<Item = &'a Statement>) -> BTreeSet<String> {
+    let names: BTreeSet<&str> = statements.map(Statement::table).collect();
+    names.into_iter().filter(|name| state.active_table(name).is_none()).map(str::to_owned).collect()
+}
+
 fn statement_error(error: &Error) -> BatchStatementError {
     let (code, message) = match error {
         Error::Service(service) => {
@@ -1517,23 +1525,20 @@ pub fn batch_execute_statement(
             return Err(invalid("Provided list of item keys contains duplicates"));
         }
     }
+    let refused = refused_tables(state, statements());
     let mut output = BatchExecuteStatementOutput::default();
     let mut meter = CapacityMeter::default();
     for (request, statement) in input.statements.iter().zip(parsed) {
         let response = match statement {
             Err(error) => BatchStatementResponse { error: Some(statement_error(&error)), table_name: None, item: None },
+            Ok(statement) if refused.contains(statement.table()) => BatchStatementResponse {
+                error: Some(statement_error(&table_not_found())),
+                table_name: Some(statement.table().to_owned()),
+                item: None,
+            },
             Ok(statement) if statement.is_read() => {
                 let table_name = statement.table().to_owned();
                 match state.tables.get(&table_name) {
-                    None => BatchStatementResponse {
-                        error: Some(BatchStatementError {
-                            code: "ResourceNotFound".into(),
-                            message: Some("Requested resource not found".into()),
-                            item: None,
-                        }),
-                        table_name: Some(table_name),
-                        item: None,
-                    },
                     Some(table)
                         if !matches!(
                             &statement,
@@ -1551,7 +1556,7 @@ pub fn batch_execute_statement(
                             item: None,
                         }
                     }
-                    Some(_) => {
+                    _ => {
                         let mode = crate::types::ReturnConsumedCapacity::Total;
                         match select(state, &statement, request.consistent_read, None, None, mode) {
                             Ok(result) => {
@@ -1653,28 +1658,19 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
             return Err(invalid("Transaction request cannot include multiple operations on one item"));
         }
     }
-    if let Some(token) = &input.client_request_token {
-        let fingerprint = {
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            format!("{:?}", input.transact_statements).hash(&mut hasher);
-            hasher.finish()
-        };
-        let current = state.clock.now();
-        if let Some(record) = state.tokens.get(token, current) {
-            if record.fingerprint != fingerprint {
-                return Err(ServiceError::new(
-                    "IdempotentParameterMismatchException",
-                    "Specified idempotency token has already been used for a different request",
-                )
-                .into());
-            }
-            return Ok(ExecuteTransactionOutput::default());
-        }
-        if reads == 0 {
-            state.tokens.insert(token.clone(), TokenRecord { fingerprint, at: current, sizes: Vec::new() });
-        }
+    let current = state.clock.now();
+    let token = input.client_request_token.as_ref().map(|token| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        format!("{:?}", input.transact_statements).hash(&mut hasher);
+        (token.clone(), hasher.finish())
+    });
+    if let Some((token, fingerprint)) = &token
+        && state.tokens.replayed(token, *fingerprint, current)?.is_some()
+    {
+        return Ok(ExecuteTransactionOutput::default());
     }
+    let refused = refused_tables(state, statements.iter());
     let mut output = ExecuteTransactionOutput::default();
     let mut meter = CapacityMeter::default();
     if reads > 0 {
@@ -1688,7 +1684,7 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
                     "Validation failed in TransactStatements[{index}]: Select statements within ExecuteTransaction must specify the primary key in the where clause."
                 )));
             };
-            match state.tables.get(table) {
+            match state.tables.get(table).filter(|_| !refused.contains(table)) {
                 Some(table) => {
                     full_key(table, condition)?;
                     reasons.push(CancellationReason::none());
@@ -1719,7 +1715,12 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
     let mut reasons = Vec::new();
     let mut canceled = false;
     for (statement, request) in statements.iter().zip(&input.transact_statements) {
-        match prepare_write(state, statement, request.return_values_on_condition_check_failure) {
+        let result = if refused.contains(statement.table()) {
+            Err(Failure::Invalid(table_not_found()))
+        } else {
+            prepare_write(state, statement, request.return_values_on_condition_check_failure)
+        };
+        match result {
             Ok((write, _)) => {
                 reasons.push(CancellationReason::none());
                 prepared.push(write);
@@ -1744,8 +1745,8 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
         }
     }
     if canceled {
-        if let Some(token) = &input.client_request_token {
-            state.tokens.remove(token);
+        if let Some((token, fingerprint)) = token {
+            state.tokens.record(token, fingerprint, current, None);
         }
         return Err(ServiceError::transaction_canceled(reasons).into());
     }
@@ -1753,6 +1754,9 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
         if write.writes {
             apply(state, write, &mut meter, 2.0);
         }
+    }
+    if let Some((token, fingerprint)) = token {
+        state.tokens.record(token, fingerprint, current, Some(Vec::new()));
     }
     output.consumed_capacity = meter.reports(input.return_consumed_capacity);
     Ok(output)

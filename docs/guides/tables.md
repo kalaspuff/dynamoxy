@@ -97,16 +97,17 @@ the table's only, and a switch back to on-demand drops the indexes' capacity. `a
 an index added to a provisioned table the table's capacity too, unless its definition or
 `billing=` gives another.
 
-DynamoDB changes a table one step at a time: it refuses to change a table it is still creating
+DynamoDB changes a table one step at a time: it refuses to read or write the items of a table it
+is still creating, as if the table did not exist (`ResourceNotFoundError`), to change it
 (`ResourceInUseError`; for Time to Live, `enable_time_to_live()` raises `ValidationError`, as it
 describes it first, and a native `UpdateTimeToLive` `ResourceNotFoundError`) and to add an index
 while another is being created (`LimitExceededError`, "Only 1 online index can be created or
 deleted simultaneously per table"), also during the minutes of its backfill when the table reads
-`ACTIVE` again. The in-memory backend refuses a deletion then too, as the message says (not
-measured). `create_tables()` and `ensure_tables()` wait for each step before the next; with
+`ACTIVE` again; so it does the deletion of another index. The index being created can be deleted
+while it backfills. `create_tables()` and `ensure_tables()` wait for each step before the next; with
 `wait=False` on your own calls, call `table.wait_until_active()` before the next change. On the
-in-memory backend a new table or index reads `CREATING` in the first `DescribeTable` and `ACTIVE`
-from the next on (as when polling until it is active), so tests catch a missing wait.
+in-memory backend a new table or index reads `CREATING` at first and `ACTIVE` after a
+`DescribeTable` or two (as when polling until it is active), so tests catch a missing wait.
 
 DynamoDB also refuses to delete a table it is still creating or updating, or one of whose indexes
 is being created or deleted ("Cannot delete table while indexes are being created, updated, or
@@ -154,7 +155,8 @@ and auto scaling must be configured again. A point-in-time restore reads the tab
 `at`, between the earliest restorable time (when recovery was enabled, or the start of the
 recovery period) and the latest, which is about five minutes behind the current time: without
 `at` it restores to the latest, so the writes of the last five minutes are not in the copy, and
-an `at` outside the window raises `BackupError` (`InvalidRestoreTimeException`). The in-memory
+an `at` outside the window raises `BackupError` (`InvalidRestoreTimeException`). In the first five
+minutes both are when recovery was enabled, and an `at` up to the current time is taken. The in-memory
 backend keeps the history of a table with point-in-time recovery enabled (every write of the
 recovery period, in memory) and restores the same way.
 

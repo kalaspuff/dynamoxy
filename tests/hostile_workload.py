@@ -702,6 +702,7 @@ class SheetActor(Actor):
         #: Awaited after a write whose outcome is unknown: until its request is no longer on its way.
         self.wait = wait
         self.item: Any = None
+        self.cuts: Cuts | None = None  # in memory
 
     def problem(self, text: str) -> None:
         super().problem(f"{type(self.item).__name__}: {text}")
@@ -817,11 +818,16 @@ class SheetActor(Actor):
                 update,
                 dynamoxy.VersionConflictError,
                 dynamoxy.TransactionCanceledError,
+                *[dynamoxy.IdempotentParameterMismatchError] * (token is not None and self.cuts is not None),
                 write=True,
             )
             if not self.failed(outcome):
                 break
             error = outcome.error
+            if isinstance(error, dynamoxy.IdempotentParameterMismatchError):
+                if self.cuts is not None and token not in self.cuts.used_up:
+                    self.problem(f"{what} raised {error!r} for a token that no cancelled transaction used up")
+                return False
             if isinstance(outcome, Unknown):
                 unknown += 1
                 if "was applied" in str(error) and self.random.random() < 0.5:
@@ -1071,6 +1077,7 @@ class JournalActor(Actor):
         if entry.kind.startswith("transaction"):  # which settle nothing
             expected += [dynamoxy.TransactionCanceledError] * cut
             expected += [dynamoxy.ConditionalCheckFailedError] * (cut and entry.token is not None)
+        expected += [dynamoxy.IdempotentParameterMismatchError] * (entry.token is not None)
         before = [self.stored[number] for number in entry.items]
         self.cuts.requests = 0
         outcome = await self.call(
@@ -1079,6 +1086,9 @@ class JournalActor(Actor):
         if self.cuts.requests > 20:
             self.problem(f"{entry.kind} {entry.name} took {self.cuts.requests} requests")
         failed = outcome.error if isinstance(outcome, Refused | Unknown) else None
+        mismatch = isinstance(failed, dynamoxy.IdempotentParameterMismatchError)
+        if mismatch and not again and entry.token not in self.cuts.used_up:
+            self.problem(f"{entry.kind} {entry.name} raised {failed!r} for a token that nothing used up")
         if failed is not None and not isinstance(failed, HookError):
             if isinstance(failed, LoadError):
                 # Told that the write was made; or an earlier one was found, and nothing was sent.
@@ -1222,6 +1232,10 @@ class Cuts:
         self.hook_errors = 0.0  # the share of after_* hooks that fail by themselves
         self.load_errors = 0.0  # and of after_load hooks
         self.late: list[Callable[[], Awaitable[Any]]] = []
+        #: Tokens of transactions that were cancelled, and not applied since. DynamoDB keeps such a
+        #: token (docs/parity, round 7), and dynamoxy sends another request with it when it plans a
+        #: write again, or its caller repeats it: refused, though it was not applied (a known defect).
+        self.used_up: set[str] = set()
         client.use(self)
         for model in SHEETS:
             for hook in ("after_update", "after_save"):
@@ -1244,7 +1258,14 @@ class Cuts:
                 await self.late.pop(0)()
 
     async def send(self, call: Any, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        response = await call_next(request)
+        token = request.params.get("client_request_token")
+        try:
+            response = await call_next(request)
+        except dynamoxy.TransactionCanceledError:
+            if token is not None:
+                self.used_up.add(token)
+            raise
+        self.used_up.discard(token)
         if self.wrote is not None and request.operation in self.WRITES:
             await self.wrote(call)
         return response
@@ -1280,8 +1301,8 @@ async def run_histories(
 ) -> Round:
     """``steps`` steps of a :class:`SheetActor` on ``client``, in memory, whose calls :class:`Cuts` cuts."""
     result = Round(Violations(), Tally())
-    Cuts(client, seed, rate)
     actor = SheetActor("sheet", seed, client, result.violations, result.tally)
+    actor.cuts = Cuts(client, seed, rate)
     actor.cut = 0.0
     await actor.run(steps, None)
     return result

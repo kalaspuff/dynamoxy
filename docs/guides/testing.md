@@ -8,11 +8,13 @@ expression language, conditional writes and `ReturnValues`, global and local ind
 projections, 1 MB pages and `Limit`, batches, transactions with cancellation reasons and
 idempotency tokens, TTL, PartiQL (a subset, with `ORDER BY`), streams settings, backups,
 consumed capacity and DynamoDB's error codes and messages. Tests need no network, credentials,
-Docker or emulator. A table or global index it creates reads `CREATING` in the first
-`DescribeTable` after it and `ACTIVE` from the next on, as when polling DynamoDB until it is
-active (`wait_until_active()`, the default `wait=True`; on the in-memory backend without
-sleeping): changes before that fail as they do while DynamoDB is still creating it. Like
-DynamoDB, it allows one change of a table's Time to Live an hour, and point-in-time restores
+Docker or emulator. A table it creates reads `CREATING` in the first `DescribeTable` after it and
+`ACTIVE` from the next on, and a global index added to a table is `ACTIVE` from the third, as when
+polling DynamoDB until they are active (`wait_until_active()`, the default `wait=True`; on the
+in-memory backend without sleeping). Before that, changes DynamoDB refuses meanwhile fail as they
+do there, and so do reads and writes of a table being created (`ResourceNotFoundError`). The
+tables of `memory_client(tables=...)` are active at once. Like DynamoDB, it allows one change of a
+table's Time to Live an hour, and point-in-time restores
 read the table as it was at least five minutes ago (see [Tables](tables.md)).
 
 <!-- example: setup
