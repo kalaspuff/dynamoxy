@@ -39,14 +39,18 @@ impl Intercept for CheckAnswer {
         if checksum.is_some_and(|checksum| checksum != crc32fast::hash(body)) {
             return Err("it does not match its CRC32 checksum".into());
         }
-        if body.is_empty() && response.status().is_success() {
-            // DynamoDB answers these two without a body, and everything else with a JSON object.
+        if response.status().is_success() {
+            // DynamoDB answers these two without a body (emulators with `{}`), and the SDK does not
+            // read what they are answered with. Everything else gets a JSON object.
             let bodiless = context.output_or_error().is_ok_and(|output| {
                 output.downcast_ref::<TagResourceOutput>().is_some()
                     || output.downcast_ref::<UntagResourceOutput>().is_some()
             });
-            if !bodiless {
-                return Err("it is empty".into());
+            match body.trim_ascii() {
+                b"" if !bodiless => return Err("it is empty".into()),
+                b"" | b"{}" => {}
+                _ if bodiless => return Err("it is not DynamoDB's".into()),
+                _ => {}
             }
         }
         Ok(())
