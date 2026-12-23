@@ -135,7 +135,7 @@ UNIQUE = {"owned": "handle", "named": "handle", "slow": "handle"}
 #: The size in KB that no item of a table reaches, for what a write can cost.
 LARGEST = {"large": 400, "versioned": 12, "unversioned": 12, "owned": 6, "named": 3, "slow": 4, "shop": 2, "steady": 1}
 #: The size in KB that no page of a table reaches, where that is less than 1 MB.
-PAGES = {"shop": 512, "steady": 64}
+PAGES = {"shop": 200, "steady": 64}
 INDEXED = frozenset({"shop"})
 EPOCH = 15.0  # seconds that the items everybody writes are used, so that they stay small
 
