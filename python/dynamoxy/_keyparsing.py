@@ -135,6 +135,9 @@ class KeyParser:
             name for name in dict.fromkeys(template.fields) if fields[name].from_key is not False
         )
         self._shown = ", ".join(self.names)
+        #: Whether a field is read from this key only; otherwise, the attributes that spare parsing it.
+        self._always = any(not fields[name].stored for name in self.names)
+        self._instead: tuple[str, ...] = tuple(fields[name].attribute for name in self.names if fields[name].stored)
         codec = key.codec.inner if isinstance(key.codec, OptionalCodec) else key.codec
         if type(codec) is not StrCodec:
             raise TypeError(f"{where}: from_key fields ({self._shown}) need a key declared as str without a codec=")
@@ -199,6 +202,17 @@ class KeyParser:
             return "" if codec.key_type() in ("S", "N") else f"a {codec.describe()}"
         found = [char for char in template.separators if char in punctuation]
         return f"the text of a {codec.describe()} may hold {', '.join(map(repr, found))}" if found else ""
+
+    def needed(self, item: Mapping[str, Any]) -> bool:
+        """Whether a field of ``item`` can only be read from this key."""
+        return self._always or not all(attribute in item for attribute in self._instead)
+
+    def required(self, item: Mapping[str, Any], read: frozenset[str]) -> bool:
+        """Whether a projection that read the attributes ``read`` found that the item lacks one of the fields.
+
+        An ``"if_missing"`` field that it did not read may be an attribute of the item.
+        """
+        return self._always or any(attribute in read and attribute not in item for attribute in self._instead)
 
     def values(self, key: Any) -> dict[str, Any]:
         """The values of :attr:`names` in the stored ``key``.
@@ -289,7 +303,9 @@ type Reader = Callable[[Mapping[str, Any]], dict[str, Any]]
 
 
 def reader(parsers: tuple[KeyParser, ...]) -> Reader:
-    """A function that reads every ``from_key`` field from the key attributes of an item.
+    """A function that reads the ``from_key`` fields from the key attributes of an item.
+
+    A key is left alone when the item has every one of its fields as an attribute.
 
     It raises :class:`KeyFormError` for a key that is missing, does not parse, or holds two values of a field.
     """
@@ -297,6 +313,8 @@ def reader(parsers: tuple[KeyParser, ...]) -> Reader:
     def read(item: Mapping[str, Any]) -> dict[str, Any]:
         values: dict[str, Any] = {}
         for parser in parsers:
+            if not parser.needed(item):
+                continue
             found = parser.values(item.get(parser.attribute))
             if values:
                 for name in values.keys() & found.keys():

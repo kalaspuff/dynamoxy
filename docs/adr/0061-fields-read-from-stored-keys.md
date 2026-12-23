@@ -47,7 +47,9 @@ nothing with `get(at)`, and store a second item with `put()`.
 ## Consequences
 
 * Reads by key and queries take the fields as they take any field of a template; every index holds the table's key, so partial instances and entries of a
-  `KEYS_ONLY` index have them too.
+  `KEYS_ONLY` index have them too. An index that leaves out an `"if_missing"` attribute does not hold the whole item (it cannot say whether
+  the item lacks it), and needs `hydrate()` as any other.
+* A key is parsed only for the fields that an item lacks: items that have every `"if_missing"` attribute load whatever the form of their key.
 * Byte for byte the old layout also needs `write_ids=False` (otherwise writes add `_wid`), and `SortKeyPrefix` or `FieldValue` rather than an entity name, which adds `_type`.
 * A model without the option runs the code it ran before: the parser is part of the generated decoder of the models that use it only. Reading three values from the
   keys costs about 2 µs per item.

@@ -2562,10 +2562,11 @@ class Repository[M]:
         completion: dict[str, Any] = {}  # what an upsert writes when it creates the item
         rendered_from: dict[str, Any] | None = None
         if upsert:
-            provided = {**self._values_in_key(key), **self._field_values_of(target)} if instance is None else {}
+            provided = self._field_values_of(target) if instance is None else {}
+            in_key = self._values_in_key(key) if instance is None else {}
             # What default factories that take data (pydantic) get: the key and the set values.
             known = {**self._key_field_values(target), **literals} if instance is None else {}
-            completion_actions, completion = self._upsert_completion(instance, touched, provided, known)
+            completion_actions, completion = self._upsert_completion(instance, touched, provided, known, in_key)
             actions_list.extend(completion_actions)
         # Not the stored copy of an instance behind its item: it may miss another writer's change.
         loaded = state.stored if state is not None and state.loaded and not (fresh or state.behind) else None
@@ -2683,7 +2684,7 @@ class Repository[M]:
                 rendered_from = {}
                 for spec in derived_specs:
                     for name in spec.template.fields:  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
-                        if name not in assigned and schema.fields[name].stored:  # (its key cannot change)
+                        if name not in assigned and not schema.fields[name].from_key:  # (its key cannot change)
                             attribute = schema.fields[name].attribute
                             rendered_from[attribute] = stored_old.get(attribute, MISSING)
                 parts.extend(_unchanged_conditions(rendered_from))
@@ -2898,6 +2899,7 @@ class Repository[M]:
         touched: Mapping[str, FieldSpec],
         provided: Mapping[str, Any],
         known: Mapping[str, Any] | None = None,
+        in_key: Mapping[str, Any] | None = None,
     ) -> tuple[list[UpdateAction], dict[str, Any]]:
         """Actions that make an item created by ``update(..., upsert=True)`` a complete model item.
 
@@ -2933,6 +2935,8 @@ class Repository[M]:
                 value = schema.adapter.get(instance, spec.name)
             elif spec.name in provided:
                 value = spec.validate(provided[spec.name])
+            elif in_key and spec.name in in_key:
+                value = in_key[spec.name]  # a stored key is used as it is, and a read gives this value
             elif spec.has_default and spec.empty() is not MISSING:
                 continue  # an existing item's None or empty set is no attribute either
             elif spec.default_factory_takes_data:
@@ -2942,7 +2946,9 @@ class Repository[M]:
                 # the factory reads them with get() or tests them with `in`.
                 assert spec.default_factory is not None
                 try:
-                    value = spec.default_factory(_KnownValues({**(known or {}), **provided}, schema.fields))
+                    value = spec.default_factory(
+                        _KnownValues({**(known or {}), **(in_key or {}), **provided}, schema.fields)
+                    )
                 except KeyError:
                     # It reads a value the upsert does not know (a default, a value set by another
                     # action, or by nothing): the item reads it from its stored values instead.
@@ -4532,7 +4538,7 @@ def projects_every_field(schema: ModelSchema, spec: IndexSpec) -> bool:
     return all(
         projects_attribute(schema, spec, field.attribute)
         for field in schema.fields.values()
-        if not field.from_key  # every entry holds the table's key, which they are read from
+        if field.stored  # every entry holds the table's key, which the others are read from
     )
 
 

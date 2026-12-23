@@ -391,6 +391,74 @@ async def test_an_item_moves_to_stored_fields(client: dynamoxy.Client) -> None:
     assert (await raw_item(moving, created.primary_key()))["device_id"] == "d2"
 
 
+class Ledger(Model, table="ledger-281", write_ids=False):
+    pk: Attr[str] = partition_key(template="BOOK#{book}")
+    sk: Attr[str] = sort_key(template="EVT#{seq:06d}")
+    book: Attr[str] = field(from_key="if_missing", max_length=3)
+    seq: Attr[int] = field(from_key="if_missing")
+    kind: Attr[str] = field(default="a")
+    label: Attr[str] = field(template="{kind}#{seq}")
+
+    by_kind = dynamoxy.GlobalIndex(partition_key="kind", sort_key="sk", projection=dynamoxy.Projection.include("label"))
+
+
+async def test_an_index_without_the_attribute_does_not_hold_the_item(client: dynamoxy.Client) -> None:
+    await client.ensure_tables(Ledger)
+    ledger = client.model(Ledger)
+    await ledger.create(Ledger(book="b", seq=7))
+    query = ledger.query(Ledger.kind.eq("a"), index=Ledger.by_kind)
+    with pytest.raises(ValueError, match="hydrate"):
+        await query.all()
+    (entry,) = await query.hydrate().all()
+    async with client.transaction() as tx:
+        tx.update(entry, Ledger.kind.set("b"))
+    assert (await stored(ledger))[0]["label"] == "b#7"
+
+
+async def test_a_transaction_goes_on_when_another_writer_stored_the_fields(client: dynamoxy.Client) -> None:
+    await client.ensure_tables(Ledger)
+    ledger = client.model(Ledger)
+    await ledger.table.put({"pk": "BOOK#b", "sk": "EVT#000007", "kind": "a", "label": "a#7"})
+    (entry,) = await ledger.scan().all()
+    await ledger.rewrite(lambda item: item)
+    async with client.transaction() as tx:
+        tx.update(entry, Ledger.kind.set("b"))
+    (item,) = await stored(ledger)
+    assert (item["label"], item["seq"]) == ("b#7", 7)
+
+
+async def test_a_key_is_not_parsed_for_an_item_that_has_the_attributes(client: dynamoxy.Client) -> None:
+    await client.ensure_tables(Ledger)
+    ledger = client.model(Ledger)
+    key = {"pk": "BOOK#b", "sk": "EVT#7"}  # the field writes 000007
+    await ledger.table.put({**key, "seq": 7, "kind": "a", "label": "a#7"})  # and book is in its key only
+    item = await ledger.get_or_raise(key)
+    assert (item.book, item.seq) == ("b", 7)
+    assert (await ledger.update(key, Ledger.kind.set("b"))).label == "b#7"
+    assert (await item.update(Ledger.kind.set("c"))).label == "c#7"
+    (part,) = await ledger.scan().project(Ledger.kind, as_model=True).all()
+    assert (part.book, part.kind) == ("b", "c")
+    with pytest.raises(AttributeError):
+        _ = part.seq  # not read, and not known
+    await ledger.table.put({**key, "kind": "a"})
+    with pytest.raises(dynamoxy.ItemDecodeError, match="sk: the stored key"):
+        await ledger.get(key)
+
+
+async def test_an_upsert_uses_a_stored_key_as_it_is(client: dynamoxy.Client) -> None:
+    await client.ensure_tables(Ledger)
+    ledger = client.model(Ledger)
+    # As reads do: a constraint of the field is for the values an application gives.
+    made = await ledger.update({"pk": "BOOK#abcdef", "sk": "EVT#000001"}, Ledger.kind.set("b"), upsert=True)
+    assert (made.book, made.label) == ("abcdef", "b#1")
+    patched = await ledger.patch(
+        {"pk": "BOOK#ghijkl", "sk": "EVT#000001"}, {"kind": "c"}, fields=[Ledger.kind], upsert=True
+    )
+    assert patched.book == "ghijkl"
+    with pytest.raises(dynamoxy.ValidationError, match="at most 3"):
+        await ledger.update({"book": "abcdef", "seq": 1}, Ledger.kind.set("b"), upsert=True)
+
+
 async def raw_item(repository: dynamoxy.Repository[Any], key: dict[str, Any]) -> dict[str, Any]:
     item = await repository.table.get(key, consistent=True)
     assert item is not None

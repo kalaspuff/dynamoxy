@@ -1803,7 +1803,7 @@ class ModelSchema:
                 name, decode, unchanged = entry
                 values[name] = raw if decode is None or raw.__class__ is unchanged else decode(raw)
         for parser in self.key_parsers:
-            if parser.attribute in item:
+            if parser.attribute in item and parser.needed(item):
                 for name, value in parser.values(item[parser.attribute]).items():
                     if name not in values:
                         values[name] = value
@@ -2050,7 +2050,7 @@ class ModelSchema:
         """
         values: dict[str, Any] = {}
         errors: list[FieldError] = []
-        from_key = self._key_part(item, errors)
+        from_key = self._key_part(item, errors, read)
         for spec in self.fields.values():
             attribute = spec.attribute
             if spec.from_key and (attribute not in item or not spec.stored):
@@ -2093,15 +2093,29 @@ class ModelSchema:
             problem += " (if the item's key alone holds it, declare the field with from_key=True)"
         return FieldError(spec.name, problem)
 
-    def _key_part(self, item: Mapping[str, Any], errors: list[FieldError]) -> dict[str, Any]:
-        """The values of the ``from_key`` fields in the key of ``item``; what is wrong with it goes to ``errors``."""
-        if self._parse_key is None:
-            return {}
-        try:
-            return self._parse_key(item)
-        except KeyFormError as error:
-            errors.append(FieldError(error.name, str(error), item.get(self.fields[error.name].attribute)))
-            return {}
+    def _key_part(
+        self, item: Mapping[str, Any], errors: list[FieldError], read: frozenset[str] | None = None
+    ) -> dict[str, Any]:
+        """The values of the ``from_key`` fields in the key of ``item``; what is wrong with it goes to ``errors``.
+
+        With ``read``, the attributes a projection read, a key that does not parse is wrong only for the fields
+        that the item is known to lack.
+        """
+        values: dict[str, Any] = {}
+        for parser in self.key_parsers:
+            if not parser.needed(item):
+                continue
+            try:
+                found = parser.values(item.get(parser.attribute))
+                for name in values.keys() & found.keys():
+                    if values[name] != found[name]:
+                        raise parser.disagrees(name)
+            except KeyFormError as error:
+                if read is None or parser.required(item, read):
+                    errors.append(FieldError(error.name, str(error), item.get(parser.attribute)))
+                continue
+            values.update(found)
+        return values
 
     def check_expression(self, condition: Condition | None) -> Condition | None:
         """:func:`checked_condition` for this model."""

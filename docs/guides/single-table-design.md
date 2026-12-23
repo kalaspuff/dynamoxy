@@ -347,7 +347,7 @@ assert alarm.at == datetime(2026, 5, 1, 12, tzinfo=UTC)
 To move such a table to stored fields, declare them `field(from_key="if_missing")`. Items that have the
 attribute read it, and others read the key. Every write of a whole item stores the fields (an `update()` writes
 only what it is given), and `await readings.rewrite(lambda item: item)` adds them to the items that lack them. While
-some do, conditions on the fields stay refused; remove `from_key` when the rewrite is done.
+some do, conditions on the fields stay refused, and an index that leaves the attributes out needs `hydrate()`; remove `from_key` when the rewrite is done.
 
 ## Generic indexes
 
