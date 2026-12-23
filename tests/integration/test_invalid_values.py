@@ -195,6 +195,36 @@ class PydanticReading(dynamoxy.PydanticModel, table="readings-overflow"):
     taken_at: Annotated[datetime, dynamoxy.SortKey()]
 
 
+class PydanticVisit(dynamoxy.PydanticModel, table="readings-overflow"):
+    sensor_id: Annotated[str, dynamoxy.PartitionKey()]
+    taken_at: Annotated[str, dynamoxy.SortKey(template="VISIT#{at}")] = ""
+    at: datetime
+
+
+@pytest.mark.parametrize("with_template", [False, True], ids=["key", "template"])
+async def test_a_naive_datetime_in_an_instances_key_names_its_field(
+    client: dynamoxy.Client, with_template: bool
+) -> None:
+    # pydantic models are not validated by dynamoxy when they are built, nor before these calls.
+    await client.create_tables(PydanticReading)
+    naive = datetime(2026, 1, 1)
+    model, name, instance = (
+        (PydanticVisit, "at", PydanticVisit(sensor_id="s1", at=naive))
+        if with_template
+        else (PydanticReading, "taken_at", PydanticReading(sensor_id="s1", taken_at=naive))
+    )
+    repository: dynamoxy.Repository[Any] = client.model(model)
+    for call in (
+        lambda: repository.delete(instance),
+        lambda: repository.update(instance, dynamoxy.F("note").set("x")),
+        lambda: repository.refresh(instance),
+        lambda: repository.batch_delete([instance]),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=rf"^{model.__name__}\.{name}: naive datetimes") as caught:
+            await call()
+        assert [error.path for error in caught.value.errors] == [name]
+
+
 async def test_values_that_overflow_their_type_raise_validation_error(client: dynamoxy.Client) -> None:
     # A JSON body may hold a 400-digit integer for a float field, or 0001-01-01T00:00:00+02:00 for a
     # datetime (the year 0 in UTC): invalid input as any other, not an OverflowError.

@@ -212,6 +212,10 @@ class KeyTemplate:
         The text is the same for a new instance and for the item read back: ``Decimal`` values
         are rendered as DynamoDB stores them (``1.5`` for ``Decimal("1.50")``), and datetimes
         formatted with a spec are formatted in UTC, as they are stored.
+
+        Raises:
+            ValidationError: A codec refuses its value; ``.errors`` names the field (see
+                :meth:`ModelSchema.render_template`).
         """
         text = ""
         for literal, name, spec in self._parts:
@@ -222,7 +226,10 @@ class KeyTemplate:
             if value is None:
                 return None
             codec = codecs.get(name)
-            stored = codec.encode(value) if codec is not None else value
+            try:
+                stored = codec.encode(value) if codec is not None else value
+            except ValidationError as error:
+                raise validation_error(f"{name}: {error}", [FieldError(name, str(error), value)]) from None
             if stored is None:  # stored as no attribute
                 return None
             if spec:
@@ -1493,8 +1500,20 @@ class ModelSchema:
 
     def render_derived(self, values: Mapping[str, Any]) -> dict[str, Any]:
         """Values of derived (templated) fields for ``values``."""
-        codecs = self.codecs
-        return {spec.name: spec.template.render(values, codecs) for spec in self._derived}  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        return {spec.name: self.render_template(spec, values) for spec in self._derived}
+
+    def render_template(self, spec: FieldSpec, values: Mapping[str, Any]) -> str | None:
+        """The value of the templated field ``spec`` for ``values`` (see :meth:`KeyTemplate.render`).
+
+        Raises:
+            ValidationError: The codec of a field in the template refuses its value; the message
+                and ``.errors`` name that field.
+        """
+        assert spec.template is not None
+        try:
+            return spec.template.render(values, self.codecs)
+        except ValidationError as error:
+            raise validation_error(f"{self.model.__name__}.{error}", error.errors) from None
 
     def encode(self, instance: Any, *, include_type: bool = True) -> dict[str, Any]:
         """The stored form of an instance (``None`` values and empty sets are left out).
@@ -1955,11 +1974,10 @@ class ModelSchema:
     def _key_from_values(self, values: Mapping[str, Any]) -> dict[str, Any]:
         key: dict[str, Any] = {}
         for spec in self._key_specs:
-            template = spec.template
-            value = template.render(values, self.codecs) if template is not None else values.get(spec.name)
+            value = self.render_template(spec, values) if spec.template is not None else values.get(spec.name)
             if value is None:
                 self._missing_key(spec, values)
-            encoded = spec.codec.encode(value)
+            encoded = self.encode_field(spec, value)
             if encoded is not None:
                 key[spec.attribute] = encoded
         self.check_prefix(key)
@@ -2031,7 +2049,7 @@ class ModelSchema:
         elif spec.template is not None and all(name in kwargs for name in spec.template.fields):
             components = {name: self._checked_key(self.fields[name], kwargs[name]) for name in spec.template.fields}
             used.update(spec.template.fields)
-            value = spec.template.render(components, self.codecs)
+            value = self.render_template(spec, components)
             if value is None:
                 missing = ", ".join(spec.template.missing(components, self.codecs))
                 why = (
