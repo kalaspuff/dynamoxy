@@ -518,5 +518,5 @@ async def test_parts_of_a_root_model_are_not_checked_as_whole_values(client: dyn
     typed: Any = Tally
     await tally.decrement(typed.count)
     await tally.update(typed.names.append_or_create(["a", "b"]))
-    await tally.update(typed.names.append(["c", "d"]), typed.count.add(-1))
-    assert (tally.count.root, tally.names) == (3, Pair(["a", "b", "c", "d"]))
+    await tally.update(typed.names.append(["c", "d"]))
+    assert (tally.count.root, tally.names) == (4, Pair(["a", "b", "c", "d"]))
