@@ -26,6 +26,7 @@ import ctypes
 import gc
 import os
 import random
+import socket
 import statistics
 import sys
 import threading
@@ -240,6 +241,25 @@ def test_callers_are_told_what_is_stored(emulator_endpoint: str, prefix: str, se
         # The round met what it is for.
         assert min(result.tally.done, result.tally.refused, result.tally.unknown) > 0
         assert sum(count for fault, count in proxy.met.items() if fault is not Fault.NONE) > 50
+
+
+def test_the_proxy_leaves_no_connection_open_that_it_accepted_as_an_outage_began() -> None:
+    """The proxy's own fault: asyncio leaves open what it accepted in the turn before its server closes."""
+    with HostileProxy("http://127.0.0.1:1") as proxy, contextlib.ExitStack() as clients:
+
+        async def accept_and_cut() -> None:
+            for _ in range(3):  # they wait in the backlog: this holds the proxy's loop
+                clients.enter_context(socket.create_connection(("127.0.0.1", proxy.port), timeout=5))
+            for _ in range(2):  # the second turn begins right after they are accepted
+                await asyncio.sleep(0)
+            await proxy._cut(Outage.REFUSED)
+
+        for _ in range(5):
+            proxy._call(accept_and_cut())
+            proxy.restore()
+        accepted = proxy.accepted
+    gc.collect()  # an open socket warns as it is collected, which fails the test
+    assert accepted == 15
 
 
 @pytest.mark.timeout(900 if LONG else 180)  # thousands of them take minutes on a busy runner

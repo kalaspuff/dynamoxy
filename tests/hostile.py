@@ -322,13 +322,28 @@ class HostileProxy:
     async def _cut(self, kind: Outage) -> None:
         self._outage = kind
         if kind is Outage.REFUSED and self._server is not None:
-            self._server.close()
-            self._server = None
+            await self._close_server()
         if kind is Outage.SILENT:
             self._silent |= self._writers
             return
         for writer in list(self._writers):
             self._reset(writer)
+
+    async def _close_server(self) -> None:
+        """Stops listening, once the connections accepted already are among ``_writers``.
+
+        asyncio builds a connection's transport a turn after it accepted it, and leaves the socket
+        open, without an error, when the server was closed in between.
+        """
+        if self._server is None:
+            return
+        server, self._server = self._server, None
+        for listening in server.sockets:
+            with contextlib.suppress(NotImplementedError):  # Windows' loop builds them as it accepts
+                self._loop.remove_reader(listening.fileno())
+        for _ in range(4):  # the transport, _accept(), and the first step of _serve()
+            await asyncio.sleep(0)
+        server.close()
 
     async def _restore(self, dead: bool) -> None:
         if not dead:
@@ -344,8 +359,7 @@ class HostileProxy:
             assert not waiting, f"the emulator did not answer {len(waiting)} requests within {timeout} seconds"
 
     async def _shutdown(self) -> None:
-        if self._server is not None:
-            self._server.close()
+        await self._close_server()
         for writer in list(self._writers):
             self._reset(writer)
         for task in list(self._handlers):
