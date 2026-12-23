@@ -538,7 +538,7 @@ class Table:
             return
         try:
             repeated = await self.client._repeated_key(requests)
-        except ShutdownError:
+        except (ShutdownError, ValidationError):  # the latter: a key DynamoDB refuses, whenever it is sent
             raise
         except DynamoxyError as error:  # looking up the key failed, as the writes would have: none was sent
             left: list[tuple[Any, dict[str, Any]]] = [(kind, item) for _, kind, item in requests]

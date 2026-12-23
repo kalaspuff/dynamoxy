@@ -1076,7 +1076,11 @@ class Client:
                 cached.add(table)
             try:
                 keys[table] = await self._key_attributes(table, None)
-            except AccessDeniedError:
+            except ResourceNotFoundError:
+                continue  # its writes say so, and the other tables' are made or reported as ever
+            except AccessDeniedError as error:
+                if error.code != "AccessDeniedException":  # an expired or invalid token: renewed credentials may ask
+                    raise
                 self._undescribed.add(table)
         seen: dict[tuple[str, Any], int] = {}
         for position, (table, _, item) in enumerate(requests):
