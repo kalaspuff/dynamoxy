@@ -2931,6 +2931,19 @@ async fn old_values_of_updates_and_statements_after_a_lost_answer_are_unknown() 
     assert_eq!(call.stats.attempts, 2);
     assert_eq!(stored(&client, "a").await, Some(row(4)));
 
+    // New values are the same however often the update was applied.
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
+    let call = client.execute_statement(statement("UPDATE items SET n = 5 WHERE pk = 'a' RETURNING ALL NEW *")).await;
+    assert_eq!(call.result.unwrap().items, [row(5)]);
+    assert_eq!(call.stats.attempts, 2);
+
+    // A refusal may be about the item as it is by now, so it says nothing of the first attempt.
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
+    backend.inject_fault(fail("ExecuteStatement", "ValidationException", 1)).unwrap();
+    let call = client.execute_statement(statement("UPDATE items SET n = 6 WHERE pk = 'a'")).await;
+    assert_eq!((unknown_item(&call), call.stats.attempts), (None, 2));
+    assert_eq!(stored(&client, "a").await, Some(row(6)));
+
     // The first attempt deleted the item: the second one finds nothing to return.
     backend.inject_fault(lose("ExecuteStatement")).unwrap();
     let call = client.execute_statement(statement("DELETE FROM items WHERE pk = 'a' RETURNING ALL OLD *")).await;
@@ -3138,6 +3151,11 @@ async fn deletes_that_no_attempt_answered_are_settled_by_what_is_left() {
         let call = client.delete_backup("arn:b").await;
         assert!(unknown_message(&call).contains("no longer exists"), "{:?}", call.result);
     }
+    // Refused for another reason than a backup that is gone.
+    let answers = vec![refused(500, "InternalServerError"), refused(400, "BackupInUseException"), backup("AVAILABLE")];
+    let (client, _) = canned_client(answers).await;
+    let error = client.delete_backup("arn:b").await.result.unwrap_err();
+    assert_eq!(error.as_service().unwrap().code, "BackupInUseException");
     let (client, _) = canned_client(after(refused(400, "AccessDeniedException"))).await;
     let call = client.delete_backup("arn:b").await;
     assert!(unknown_message(&call).contains("describing the backup to find out failed"), "{:?}", call.result);
