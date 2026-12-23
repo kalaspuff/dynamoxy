@@ -575,9 +575,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `refresh()` addressed the item of that time. It raises `ValidationError`, as naive datetimes of fields
   do. The error of a value refused as it is encoded names its field, also in a key, a key template or a
   path into the field.
-- An error that an application kept (a logger, `sys.last_exc`) kept the client that raised it alive
-  in its traceback, and with it the pooled HTTP connections after `client.close()`, until their
-  idle timeout.
 
 ### Performance
 
