@@ -88,8 +88,9 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   caller that the write was made, so nothing stays pending, and the same call again is another
   write (alone and in a transaction, with a version or without). The instance's next write settles it by the
   rules of ADR 0044. A commit that succeeds clears its instances' pending writes,
-  but for a repeat with a token of a write that was pending itself: those cut after its first attempt
-  may be stored on top of it, and stay pending.
+  but for one with a token: it may be a repeat, which writes nothing, and writes cut after its first
+  attempt may be stored on top of it. The others stay pending then, and so does one that the call
+  settled and whose item is still stored.
 * Writes of an instance settle each other's, whatever their kind (the latest pending write that
   left the item as it is now):
   * a `create()`, `put()` or `save()` that finds a pending `update()` applied makes the instance

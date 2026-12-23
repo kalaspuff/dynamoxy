@@ -7,6 +7,7 @@ their instances' next writes, and writes of one kind settled by a write of anoth
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import hashlib
 import itertools
@@ -2070,3 +2071,73 @@ async def test_a_patch_without_values_that_does_not_load_keeps_what_is_pending(c
     await late.land()
     await counters.update(counter, Counter.hits.add(1))
     assert (counter.hits, await _hits(client)) == (1, 1)
+
+
+@pytest.mark.parametrize("hook", [False, True])
+@pytest.mark.parametrize("by", ["token", "transaction"])
+@pytest.mark.parametrize("model", [Counter, Named])
+async def test_a_token_repeated_after_a_refresh_keeps_a_later_cut_update_pending(
+    client: dynamoxy.Client, model: Any, by: str, hook: bool
+) -> None:
+    """The first call is not pending any more; its repeat writes nothing on top of the later one."""
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(model(counter_id="c1", **({"name": "a"} if model is Named else {})))
+    token = t("first")
+
+    async def first() -> None:
+        if by == "token":
+            await repository.update(item, model.hits.add(1), token=token)
+        else:
+            await client.transaction(token=token).update(item, model.hits.add(1)).commit()
+
+    await first()
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, model.hits.add(10))
+    if by == "transaction":  # which does not settle the later one, but finds it by a read
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="earlier update"):
+            await first()
+    else:
+        fails = [hook]
+
+        @client.hook("after_update", model)
+        def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+            if fails.pop() if fails else False:
+                raise RuntimeError("the hook's")
+
+        with pytest.raises(RuntimeError) if hook else contextlib.nullcontext():
+            await first()
+    await repository.update(item, model.hits.add(10))
+    assert (item.hits, await _hits(client, model)) == (11, 11)
+
+
+@pytest.mark.parametrize("write", ["save", "update", "token", "delete"])
+async def test_a_write_that_fails_after_a_late_one_landed_keeps_every_cut_write_pending(
+    client: dynamoxy.Client, write: str
+) -> None:
+    """It settles the first one, then the one that landed meanwhile, and is refused: a put() takes back neither."""
+    late, memos = await _late(client, Memo), client.model(Memo)
+    memo = await memos.create(Memo(memo_id="m1", note="0"))
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await memos.update(memo, Memo.seen.add(1))
+    late.script = ["", "cut on its way"]
+    memo.note = "1"
+    with pytest.raises(asyncio.CancelledError):
+        await memos.save(memo)  # settles the update, and its own put is on its way
+    calls: dict[str, Callable[[], Awaitable[Any]]] = {
+        "save": lambda: memos.save(memo),
+        "update": lambda: memos.update(memo, Memo.seen.add(10)),
+        "token": lambda: memos.update(memo, Memo.seen.add(10), token=t("update")),
+        "delete": lambda: memos.delete(memo),
+    }
+    memo.note = "2"
+    # A write with a token finds the first one by a read, and sends nothing before it settled that.
+    late.script = [*([] if write == "token" else [""]), "after the late one", "refused"]
+    with pytest.raises(dynamoxy.ThrottlingError):
+        await calls[write]()
+    late.script = []
+    await memos.put(memo)
+    stored = await memos.get_or_raise(Memo.memo_id.eq("m1"), consistent=True)
+    assert (stored.seen, stored.note) == (1, "2")
+    assert memo.seen == 1

@@ -444,10 +444,10 @@ class Transaction:
             owner_state = plan.repository.schema.state(plan.owner) if plan.owner is not None else None
             kept: list[_WritePlan] = []
             if owner_state is not None:
-                pending = owner_state.pending or ()
-                if plan.write_id is not None and any(write.write_id == plan.write_id for write in pending):
-                    # A repeat with a token: a write cut after its first attempt may be stored on top of it.
-                    kept = [write for write in pending if write.write_id != plan.write_id]
+                if self.token is not None and plan.write_id is not None:
+                    # Perhaps a repeat, which DynamoDB answers as the first attempt: a write that was cut
+                    # after that one may be stored on top of it.
+                    kept = [write for write in owner_state.pending or () if write.write_id != plan.write_id]
                 owner_state.pending = None  # its write is applied: what else was pending is settled or not stored
             try:
                 if settled is not None and position in settled:
