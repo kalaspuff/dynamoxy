@@ -2852,3 +2852,264 @@ async fn chunks_kept_back_by_the_deadline_say_so_without_retry_timeouts_too() {
     let events: Vec<_> = client.events().drain(1000);
     assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), expected);
 }
+
+#[tokio::test(start_paused = true)]
+async fn partiql_transactions_are_sent_again_with_a_token_made_for_them() {
+    let client = client_with_table(config()).await;
+    client
+        .put_item(PutItemInput {
+            item: item([("pk", AttributeValue::s("a")), ("n", AttributeValue::n(0))]),
+            ..put("a")
+        })
+        .await
+        .result
+        .unwrap();
+    client.memory_backend().unwrap().inject_fault(lose("ExecuteTransaction")).unwrap();
+    let statement = "UPDATE items SET n = n + 1 WHERE pk = 'a'";
+    let input = ExecuteTransactionInput {
+        transact_statements: vec![ParameterizedStatement { statement: statement.into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let call = client.execute_transaction(input).await;
+    assert!(call.result.is_ok(), "{:?}", call.result);
+    assert_eq!(call.stats.attempts, 2);
+    assert_eq!(stored(&client, "a").await.unwrap()["n"], AttributeValue::n(1), "applied once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_values_of_updates_and_statements_after_a_lost_answer_are_unknown() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let row = |n: i64| item([("pk", AttributeValue::s("a")), ("n", AttributeValue::n(n))]);
+    let statement = |text: &str| ExecuteStatementInput { statement: text.into(), ..Default::default() };
+    client.put_item(PutItemInput { item: row(1), ..put("a") }).await.result.unwrap();
+
+    // The second attempt returns, as the old item, what the first one wrote.
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    let input =
+        UpdateItemInput { return_values: ReturnValues::AllOld, ..update("a", "SET n = :v", AttributeValue::n(2)) };
+    let call = client.update_item(input).await;
+    assert_eq!((unknown_item(&call), call.stats.attempts), (Some(row(2)), 2));
+
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
+    let call = client.execute_statement(statement("UPDATE items SET n = 3 WHERE pk = 'a' RETURNING ALL OLD *")).await;
+    assert_eq!((unknown_item(&call), call.stats.attempts), (Some(row(3)), 2));
+
+    // One that returns nothing of the item is sent again, and answered.
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
+    let call = client.execute_statement(statement("UPDATE items SET n = 4 WHERE pk = 'a'")).await;
+    assert!(call.result.is_ok(), "{:?}", call.result);
+    assert_eq!(call.stats.attempts, 2);
+    assert_eq!(stored(&client, "a").await, Some(row(4)));
+
+    // The first attempt deleted the item: the second one finds nothing to return.
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
+    let call = client.execute_statement(statement("DELETE FROM items WHERE pk = 'a' RETURNING ALL OLD *")).await;
+    assert_eq!((unknown_item(&call), call.stats.attempts), (None, 2));
+}
+
+/// The description of [`table_input`]'s table, with `fields` changed.
+fn described_with(indexed: bool, fields: Value) -> (u16, Value) {
+    let (status, mut description) = described("things", "ACTIVE");
+    let table = description["Table"].as_object_mut().unwrap();
+    if indexed {
+        table["AttributeDefinitions"].as_array_mut().unwrap().push(json!({"AttributeName": "g", "AttributeType": "S"}));
+        table.insert("GlobalSecondaryIndexes".into(), json!([described_index("g", "INCLUDE", &["count", "label"])]));
+    }
+    table.extend(fields.as_object().unwrap().clone());
+    (status, description)
+}
+
+fn described_index(key: &str, projection: &str, attributes: &[&str]) -> Value {
+    json!({
+        "IndexName": "by_g", "KeySchema": [{"AttributeName": key, "KeyType": "HASH"}], "IndexStatus": "ACTIVE",
+        "Projection": {"ProjectionType": projection, "NonKeyAttributes": attributes},
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_table_that_differs_from_the_request_was_not_made_by_a_lost_create_table() {
+    let definitions = |kind: &str| json!([{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "g", "AttributeType": kind}]);
+    let local = json!([described_index("pk", "ALL", &[])]);
+    let cases = [
+        (true, json!({}), true),
+        (false, json!({}), false),
+        (true, json!({"KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}]}), false),
+        (true, json!({"AttributeDefinitions": definitions("S")}), true),
+        (true, json!({"AttributeDefinitions": definitions("N")}), false),
+        (true, json!({"GlobalSecondaryIndexes": [described_index("h", "INCLUDE", &["label", "count"])]}), false),
+        (true, json!({"GlobalSecondaryIndexes": [described_index("g", "INCLUDE", &["label"])]}), false),
+        (true, json!({"GlobalSecondaryIndexes": [described_index("g", "ALL", &[])]}), false),
+        (true, json!({"GlobalSecondaryIndexes": [described_index("g", "ALL", &["label", "count"])]}), false),
+        (true, json!({"LocalSecondaryIndexes": local}), false),
+    ];
+    for (indexed, fields, ours) in cases {
+        let answers = vec![
+            refused(500, "InternalServerError"),
+            refused(400, "ResourceInUseException"),
+            described_with(indexed, fields.clone()),
+        ];
+        let (client, _) = canned_client(answers).await;
+        let result = client.create_table(table_input("things", true)).await.result;
+        if ours {
+            assert!(result.is_ok(), "{fields} {result:?}");
+        } else {
+            assert_eq!(result.unwrap_err().kind(), Some(ErrorKind::ResourceInUse), "{indexed} {fields}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_the_description_does_not_show_was_not_made_by_a_lost_update_table() {
+    use crate::types::{ProvisionedThroughput, SseSpecification, StreamSpecification, StreamViewType, TableClass};
+    let request = || UpdateTableInput { table_name: "things".into(), ..Default::default() };
+    let index_update = |update| UpdateTableInput { global_secondary_index_updates: vec![update], ..request() };
+    let units = ProvisionedThroughput { read_capacity_units: 5, write_capacity_units: 6 };
+    let units_json = |read: i64| json!({"ReadCapacityUnits": read, "WriteCapacityUnits": 6});
+    let of_index = |fields: Value| {
+        let mut index = described_index("g", "INCLUDE", &["label", "count"]);
+        index.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        json!({"GlobalSecondaryIndexes": [index]})
+    };
+    let stream = |enabled: bool, view_type: Option<StreamViewType>| UpdateTableInput {
+        stream_specification: Some(StreamSpecification { enabled, view_type }),
+        ..request()
+    };
+    let streaming = |view: &str| json!({"StreamSpecification": {"StreamEnabled": true, "StreamViewType": view}});
+    let capacity = GlobalSecondaryIndexUpdate::Update {
+        index_name: "by_g".into(),
+        provisioned_throughput: Some(units),
+        on_demand_throughput: None,
+    };
+    let create = |key: &str| index_update(GlobalSecondaryIndexUpdate::Create(index("by_g", key)));
+    let delete = || index_update(GlobalSecondaryIndexUpdate::Delete { index_name: "by_g".into() });
+    let sse = SseSpecification { enabled: true, sse_type: None, kms_master_key_id: None };
+    // (the request, what the description shows, whether that is what was requested)
+    let cases = [
+        (
+            UpdateTableInput { billing_mode: Some(BillingMode::Provisioned), ..request() },
+            [
+                (json!({"BillingModeSummary": {"BillingMode": "PROVISIONED"}}), true),
+                (json!({"BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}}), false),
+            ],
+        ),
+        (
+            UpdateTableInput { provisioned_throughput: Some(units), ..request() },
+            [
+                (json!({"ProvisionedThroughput": units_json(5)}), true),
+                (json!({"ProvisionedThroughput": units_json(4)}), false),
+            ],
+        ),
+        (
+            index_update(capacity),
+            [
+                (of_index(json!({"ProvisionedThroughput": units_json(5)})), true),
+                (of_index(json!({"ProvisionedThroughput": units_json(4)})), false),
+            ],
+        ),
+        (create("g"), [(of_index(json!({})), true), (json!({}), false)]),
+        (
+            create("h"),
+            [
+                (json!({"GlobalSecondaryIndexes": [described_index("h", "INCLUDE", &["count", "label"])]}), true),
+                (of_index(json!({})), false),
+            ],
+        ),
+        (
+            create("g"),
+            [
+                (of_index(json!({"Projection": {"ProjectionType": "ALL"}})), false),
+                (of_index(json!({"Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["count"]}})), false),
+            ],
+        ),
+        (delete(), [(json!({}), true), (of_index(json!({})), false)]),
+        (
+            stream(true, Some(StreamViewType::NewImage)),
+            [(streaming("NEW_IMAGE"), true), (streaming("OLD_IMAGE"), false)],
+        ),
+        (stream(true, None), [(streaming("OLD_IMAGE"), true), (json!({}), false)]),
+        (stream(false, None), [(json!({}), true), (streaming("OLD_IMAGE"), false)]),
+        (
+            stream(false, None),
+            [(json!({"StreamSpecification": {"StreamEnabled": false}}), true), (streaming("NEW_IMAGE"), false)],
+        ),
+        (
+            UpdateTableInput { table_class: Some(TableClass::StandardInfrequentAccess), ..request() },
+            [
+                (json!({"TableClassSummary": {"TableClass": "STANDARD_INFREQUENT_ACCESS"}}), true),
+                (json!({"TableClassSummary": {"TableClass": "STANDARD"}}), false),
+            ],
+        ),
+        (
+            UpdateTableInput { deletion_protection_enabled: Some(true), ..request() },
+            [(json!({"DeletionProtectionEnabled": true}), true), (json!({}), false)],
+        ),
+        // Descriptions do not show encryption as it was requested.
+        (
+            UpdateTableInput { sse_specification: Some(sse), ..request() },
+            [(json!({"SSEDescription": {"Status": "ENABLED"}}), false), (json!({}), false)],
+        ),
+    ];
+    for (request, shown) in cases {
+        for (fields, applied) in shown {
+            // Refused after a 500, and no answer at all.
+            let refusals = [refused(400, "ValidationException"), refused(500, "InternalServerError")];
+            for (refusal, kind) in refusals.into_iter().zip([ErrorKind::Validation, ErrorKind::Internal]) {
+                let mut answers = vec![refused(500, "InternalServerError"), refusal.clone()];
+                if kind == ErrorKind::Internal {
+                    answers.push(refusal);
+                }
+                answers.push(described_with(false, fields.clone()));
+                let (client, _) = canned_client(answers).await;
+                let result = client.update_table(request.clone()).await.result;
+                if applied {
+                    assert!(result.is_ok(), "{request:?} {fields} {result:?}");
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), Some(kind), "{request:?} {fields}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deletes_that_no_attempt_answered_are_settled_by_what_is_left() {
+    let lost = || vec![refused(500, "InternalServerError"); 3];
+    let after = |answer: (u16, Value)| [lost(), vec![answer]].concat();
+
+    // The table is still there: nothing was deleted, and the error can be retried.
+    let (client, canned) = canned_client(after(described("things", "ACTIVE"))).await;
+    let error = client.delete_table("things").await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::Internal));
+    assert!(error.is_retryable());
+    assert_eq!(canned.requests().last().unwrap().0, "DescribeTable");
+    // It goes, or is gone.
+    let (client, _) = canned_client(after(described("things", "DELETING"))).await;
+    assert_eq!(client.delete_table("things").await.result.unwrap().table_status, TableStatus::Deleting);
+    let (client, _) = canned_client(after(refused(400, "ResourceNotFoundException"))).await;
+    assert_eq!(client.delete_table("things").await.result.unwrap().table_status, TableStatus::Deleting);
+    // Nobody can tell.
+    let (client, _) = canned_client(after(refused(400, "AccessDeniedException"))).await;
+    let call = client.delete_table("things").await;
+    assert!(unknown_message(&call).contains("describing the table to find out failed"), "{:?}", call.result);
+
+    let backup = |status: &str| {
+        let details = json!({
+            "BackupArn": "arn:b", "BackupName": "b", "BackupStatus": status, "BackupType": "USER",
+            "BackupCreationDateTime": 1.5,
+        });
+        (200, json!({"BackupDescription": {"BackupDetails": details}}))
+    };
+    let (client, canned) = canned_client(after(backup("AVAILABLE"))).await;
+    let error = client.delete_backup("arn:b").await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::Internal));
+    assert_eq!(canned.requests().last().unwrap().0, "DescribeBackup");
+    for answer in [backup("DELETED"), refused(400, "BackupNotFoundException")] {
+        let (client, _) = canned_client(after(answer)).await;
+        let call = client.delete_backup("arn:b").await;
+        assert!(unknown_message(&call).contains("no longer exists"), "{:?}", call.result);
+    }
+    let (client, _) = canned_client(after(refused(400, "AccessDeniedException"))).await;
+    let call = client.delete_backup("arn:b").await;
+    assert!(unknown_message(&call).contains("describing the backup to find out failed"), "{:?}", call.result);
+}
