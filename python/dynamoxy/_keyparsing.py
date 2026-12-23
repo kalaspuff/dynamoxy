@@ -8,6 +8,7 @@ found gives again, character by character: whatever a model reads, it finds agai
 
 from __future__ import annotations
 
+import contextlib
 import re
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -129,7 +130,6 @@ class KeyParser:
         self.attribute: str = key.attribute
         self._name = key.name
         self._template: KeyTemplate = template
-        self._codecs = {name: spec.codec for name, spec in fields.items()}
         #: The fields read from this key.
         self.names: tuple[str, ...] = tuple(
             name for name in dict.fromkeys(template.fields) if fields[name].from_key is not False
@@ -144,6 +144,8 @@ class KeyParser:
         self._pattern = self._compile(where, fields)
         #: (group, field, format spec, codec; ``None``: the text is the value) of each value read.
         self._values: list[tuple[int, str, str, Codec[Any] | None]] = []
+        #: What a value given to a read by key goes through, for the fields with validators: they may change it.
+        self._normalizers: dict[str, Callable[[Any], Any]] = {}
         for group, (name, spec) in enumerate(template.placeholders, start=1):
             if name not in self.names:
                 continue
@@ -151,7 +153,11 @@ class KeyParser:
             problem = _readable(codec, spec)
             if problem is not None:
                 raise TypeError(f"{where}: {name} cannot be read from a key of {template.template!r}: {problem}")
-            self._values.append((group, name, spec, None if type(codec) is StrCodec and not spec else codec))
+            normalizes = bool(fields[name].validators) or fields[name].outside_validator is not None
+            if normalizes:
+                self._normalizers[name] = fields[name].validate
+            as_is = type(codec) is StrCodec and not spec and not normalizes
+            self._values.append((group, name, spec, None if as_is else codec))
 
     def _compile(self, where: str, fields: Mapping[str, FieldSpec]) -> re.Pattern[str]:
         """The expression that takes a key apart, a group for each placeholder.
@@ -244,15 +250,21 @@ class KeyParser:
             value = None
         if value is None:
             raise KeyFormError(self._name, f"{where} text that is no {_described(codec)}")
+        given = value
+        if name in self._normalizers:
+            # What a validator refuses is no other form: reads of native models do not check it, and pydantic reports it.
+            with contextlib.suppress(Exception):
+                given = self._normalizers[name](value)
         try:
-            written = self._template.text(name, value, codec, spec)
+            written = self._template.text(name, given, codec, spec)
         except Exception:  # noqa: BLE001 - likewise
             written = None
         if written != text:
             raise KeyFormError(
                 self._name,
                 f"{where} a {_described(codec)} in another form than the field writes, so that no read by {name} would "
-                f"find the item: give {name} a codec= that writes the form stored, or declare it str",
+                f"find the item: give {name} a codec= that writes the form stored, declare it str, or remove a "
+                "validator that changes it",
             )
         return value
 

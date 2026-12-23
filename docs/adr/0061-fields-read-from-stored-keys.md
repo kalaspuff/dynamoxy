@@ -36,7 +36,8 @@ nothing with `get(at)`, and store a second item with `put()`.
   What a codec of the application's writes cannot be known from the declaration. Its keys are parsed again as they are rendered, and one that does not give
   the values back is a `ValidationError`.
 * **A stored key is accepted only if rendering the values found gives the same text.** Everything else (another number of values, text
-  that a codec does not read, another form of the same value: `Z` for `+00:00`, an upper-case UUID, `7` for `007`) is an `ItemDecodeError` whose `.errors`
+  that a codec does not read, another form of the same value: `Z` for `+00:00`, an upper-case UUID, `7` for `007`, a
+  text that the field's validators change) is an `ItemDecodeError` whose `.errors`
   name the key field. The message says that the form differs and that a `codec=` can write it. It never holds the key or a part of it.
 * **Templates that start alike** (`ORDER#{id}`, `ORDER#{id}#LINE#{n}`) are no doubt for the parser: no value of the first holds a `#`, so it refuses the lines.
   Which model an item belongs to is still said by the entity (ADR 0028).

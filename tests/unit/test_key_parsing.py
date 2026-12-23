@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
+import pydantic
 import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
@@ -192,6 +193,25 @@ def test_an_applications_codec_is_checked_as_the_key_is_written() -> None:
     with pytest.raises(dynamoxy.ValidationError, match=r"Row\.sk: .*could not be read back") as failure:
         schema.encode(row(pk="p", a=b"se#cret", b="x"))
     assert "cret" not in str(failure.value)
+
+
+class Lowered(PydanticModel, table="key-parsing"):
+    pk: Annotated[str | None, dynamoxy.PartitionKey(template="U#{email}")] = None
+    email: Annotated[str, dynamoxy.FromKey(), pydantic.AfterValidator(str.lower), pydantic.Field(max_length=20)]
+
+
+def test_a_text_that_the_validators_change_is_another_form() -> None:
+    lowered = define("U#{email}", {"email": str}, email=field(from_key=True, validators=(str.lower,), max_length=20))
+    for model, key in ((lowered, "sk"), (Lowered, "pk")):
+        rest = {"pk": "p"} if key == "sk" else {}
+        assert model.from_item({**rest, key: "U#ada@x.com"}).email == "ada@x.com"
+        with pytest.raises(dynamoxy.ItemDecodeError, match=f"{key}: .*another form than the field writes") as failure:
+            model.from_item({**rest, key: "U#Ada@x.com"})
+        assert "Ada" not in str(failure.value)
+    # A constraint is not a form: native models read such values, and pydantic says what is wrong.
+    assert lowered.from_item({"pk": "p", "sk": "U#" + "a" * 21}).email == "a" * 21
+    with pytest.raises(dynamoxy.ItemDecodeError, match=r"email: .*at most 20"):
+        Lowered.from_item({"pk": "U#" + "a" * 21})
 
 
 # ---- rendering and parsing agree --------------------------------------------------------------
