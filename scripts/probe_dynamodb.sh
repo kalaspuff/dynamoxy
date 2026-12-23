@@ -160,7 +160,7 @@ cleanup() {
         # Deleted by the round itself, or never created (only when DynamoDB says so, not on another error).
         if grep -q ResourceNotFound <<<"$(ddb describe-table --table-name "$t" 2>&1 >/dev/null)"; then continue; fi
         case "$(status "$t")" in DELETING*) continue ;; esac
-        wait_active "$t" 900 >/dev/null 2>&1
+        wait_active "$t" 1800 >/dev/null 2>&1 # a restored table takes a while
         if ddb delete-table --table-name "$t" >/dev/null 2>"$TMP/err"; then
             log "deleted $t"
         elif ! grep -q ResourceNotFound "$TMP/err"; then
@@ -1550,32 +1550,12 @@ else
     log "(tok8-throttled-other not asked: nothing was throttled)"
 fi
 
-log "## On-demand limits as DescribeTable shows them, set, set again, one of two changed, and removed with -1"
-r8_limits() {
-    wait_active "$O"
-    BODY='' probe "$1" "DescribeTable: $2" describe-table --table-name "$O" \
-        --query "Table.{status: TableStatus, table: OnDemandThroughput, index: GlobalSecondaryIndexes[0].OnDemandThroughput, keys: keys(GlobalSecondaryIndexes[0])}"
-}
-r8_limits limits-created "limits 100/50 of the table and 80/40 of its index, from CreateTable"
-probe limits-same "UpdateTable with the limits the table has" update-table --table-name "$O" --on-demand-throughput MaxReadRequestUnits=100,MaxWriteRequestUnits=50
-wait_active "$O"
-probe limits-one "UpdateTable with MaxWriteRequestUnits=60 alone" update-table --table-name "$O" --on-demand-throughput MaxWriteRequestUnits=60
-r8_limits limits-one-described "after it"
-probe limits-index-one "UpdateTable with MaxReadRequestUnits=90 alone for the index" update-table --table-name "$O" \
-    --global-secondary-index-updates '[{"Update": {"IndexName": "gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 90}}}]'
-r8_limits limits-index-one-described "after it"
-probe limits-removed "UpdateTable with MaxReadRequestUnits=-1 for the table" update-table --table-name "$O" --on-demand-throughput MaxReadRequestUnits=-1
-r8_limits limits-removed-described "after it"
-probe limits-all-removed "UpdateTable with -1 for both limits of both" update-table --table-name "$O" --on-demand-throughput MaxReadRequestUnits=-1,MaxWriteRequestUnits=-1 \
-    --global-secondary-index-updates '[{"Update": {"IndexName": "gsi", "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}}}]'
-r8_limits limits-all-removed-described "after it"
-
 r8_after 300 "the tokens' second request"
 probe setup "item window-late, a = 2" update-item --table-name "$B" --key '{"pk": {"S": "window-late"}, "sk": {"S": "1"}}' \
     --update-expression "SET a = :two" --expression-attribute-values '{":two": {"N": "2"}}' >/dev/null
-r7_tx window-again-300 "at 300 s: the identical request, cancelled again" window-again --client-request-token "${tokens[again]}"
-r7_tx window-late-300 "at 300 s: the identical request, its condition now holding" window-late --client-request-token "${tokens[late]}"
-r7_tx window-plain-300 "at 300 s: the identical request of the transaction that was applied" window-plain --client-request-token "${tokens[plain]}"
+r7_tx window-again-300 "at $((SECONDS - r8_start)) s: the identical request, cancelled again" window-again --client-request-token "${tokens[again]}"
+r7_tx window-late-300 "at $((SECONDS - r8_start)) s: the identical request, its condition now holding" window-late --client-request-token "${tokens[late]}"
+r7_tx window-plain-300 "at $((SECONDS - r8_start)) s: the identical request of the transaction that was applied" window-plain --client-request-token "${tokens[plain]}"
 for name in late plain; do
     probe "window-$name-300-get" "GetItem: n" get-item --table-name "$B" --key "{\"pk\": {\"S\": \"window-$name\"}, \"sk\": {\"S\": \"1\"}}" --consistent-read
 done
@@ -1611,13 +1591,34 @@ probe pitr8-before "the same a day ago, before the earliest restorable time" res
     --source-table-name "$C" --target-table-name "$P-pitr8-before" --restore-date-time "$(($(date -u +%s) - 86400))"
 
 r8_after 690 "the end of ten minutes from the tokens' first requests, not from their second"
-r7_tx window-again-690 "at 690 s: another request with the token cancelled at 0 and 300 s" window-again-other --client-request-token "${tokens[again]}"
-r7_tx window-once-690 "at 690 s: another request with the token cancelled at 0 s alone" window-again-other --client-request-token "${tokens[once]}"
-r7_tx window-late-690 "at 690 s: the identical request, cancelled at 0 s and applied at 300 s" window-late --client-request-token "${tokens[late]}"
-r7_tx window-plain-690 "at 690 s: the identical request, applied at 0 s and repeated at 300 s" window-plain --client-request-token "${tokens[plain]}"
+r7_tx window-again-690 "at $((SECONDS - r8_start)) s: another request with the token cancelled at 0 and 300 s" window-again-other --client-request-token "${tokens[again]}"
+r7_tx window-once-690 "at $((SECONDS - r8_start)) s: another request with the token cancelled at 0 s alone" window-again-other --client-request-token "${tokens[once]}"
+r7_tx window-late-690 "at $((SECONDS - r8_start)) s: the identical request, cancelled at 0 s and applied at 300 s" window-late --client-request-token "${tokens[late]}"
+r7_tx window-plain-690 "at $((SECONDS - r8_start)) s: the identical request, applied at 0 s and repeated at 300 s" window-plain --client-request-token "${tokens[plain]}"
 for name in late plain; do
     probe "window-$name-690-get" "GetItem: n (2 when it was applied anew)" get-item --table-name "$B" --key "{\"pk\": {\"S\": \"window-$name\"}, \"sk\": {\"S\": \"1\"}}" --consistent-read
 done
+
+# Last: how long UpdateTable takes is not known, and the tokens above are asked by the clock.
+log "## On-demand limits as DescribeTable shows them, set, set again, one of two changed, and removed with -1"
+r8_limits() {
+    wait_active "$O"
+    BODY='' probe "$1" "DescribeTable: $2" describe-table --table-name "$O" \
+        --query "Table.{status: TableStatus, table: OnDemandThroughput, index: GlobalSecondaryIndexes[0].OnDemandThroughput, keys: keys(GlobalSecondaryIndexes[0])}"
+}
+r8_limits limits-created "limits 100/50 of the table and 80/40 of its index, from CreateTable"
+probe limits-same "UpdateTable with the limits the table has" update-table --table-name "$O" --on-demand-throughput MaxReadRequestUnits=100,MaxWriteRequestUnits=50
+wait_active "$O"
+probe limits-one "UpdateTable with MaxWriteRequestUnits=60 alone" update-table --table-name "$O" --on-demand-throughput MaxWriteRequestUnits=60
+r8_limits limits-one-described "after it"
+probe limits-index-one "UpdateTable with MaxReadRequestUnits=90 alone for the index" update-table --table-name "$O" \
+    --global-secondary-index-updates '[{"Update": {"IndexName": "gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 90}}}]'
+r8_limits limits-index-one-described "after it"
+probe limits-removed "UpdateTable with MaxReadRequestUnits=-1 for the table" update-table --table-name "$O" --on-demand-throughput MaxReadRequestUnits=-1
+r8_limits limits-removed-described "after it"
+probe limits-all-removed "UpdateTable with -1 for both limits of both" update-table --table-name "$O" --on-demand-throughput MaxReadRequestUnits=-1,MaxWriteRequestUnits=-1 \
+    --global-secondary-index-updates '[{"Update": {"IndexName": "gsi", "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}}}]'
+r8_limits limits-all-removed-described "after it"
 }
 
 "round$ROUND"
