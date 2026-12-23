@@ -2141,3 +2141,62 @@ async def test_a_write_that_fails_after_a_late_one_landed_keeps_every_cut_write_
     stored = await memos.get_or_raise(Memo.memo_id.eq("m1"), consistent=True)
     assert (stored.seen, stored.note) == (1, "2")
     assert memo.seen == 1
+
+
+class Paired(Model, table="retried-paired"):
+    """Two unique fields: an update of one says nothing of the other."""
+
+    pair_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    handle: Attr[str] = field(unique=True)
+
+
+@pytest.mark.parametrize("by", ["update", "token", "transaction"])
+@pytest.mark.parametrize("behind", [False, True])
+@pytest.mark.parametrize("when", ["before the read", "before the write"])
+async def test_an_upsert_does_not_create_a_deleted_item_without_its_other_unique_values(
+    client: dynamoxy.Client, when: str, behind: bool, by: str
+) -> None:
+    late, pairs, key = await _late(client, Paired), client.model(Paired), Paired.pair_id.eq("p1")
+    pair = await pairs.create(Paired(pair_id="p1", email="a", handle="h"))
+    if behind:
+        late.script = ["applied, read refused"]
+        pair = await pairs.update(key, Paired.email.set("b"))
+    deletes = [True]
+
+    async def between(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "TransactWriteItems" and deletes:
+            deletes.pop()
+            await pairs.delete(key)
+        return await call_next(request)
+
+    if when == "before the read":
+        await pairs.delete(key)
+    else:
+        client.use(between)
+    action = Paired.email.set("c")
+    upserts: dict[str, Callable[[], Awaitable[Any]]] = {
+        "update": lambda: pairs.update(pair, action, upsert=True),
+        "token": lambda: pairs.update(pair, action, upsert=True, token=t("upsert")),
+        "transaction": lambda: client.transaction().update(pair, action, upsert=True).commit(),
+    }
+    with pytest.raises((dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError)):
+        await upserts[by]()
+    assert await pairs.table.scan(consistent=True).all() == []  # nor a guard
+    await pairs.create(pair)
+
+
+async def test_a_cut_delete_that_was_not_applied_does_not_claim_another_writers(client: dynamoxy.Client) -> None:
+    """An update with a token in between keeps cut updates and puts pending, not deletes."""
+    late, memos = await _late(client, Memo), client.model(Memo)
+    memo = await memos.create(Memo(memo_id="m1", note="0"))
+    late.script = ["lost"]
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await memos.delete(memo)
+    await memos.update(memo, Memo.seen.add(1), token=t("update"))
+    await memos.delete(Memo.memo_id.eq("m1"))
+    deleted: list[Any] = []
+    client.hook("after_delete", Memo)(lambda one, _context: deleted.append(one))
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await memos.delete(memo)
+    assert not deleted
