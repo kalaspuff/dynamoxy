@@ -1454,7 +1454,7 @@ impl Client {
     }
 
     /// `UpdateItem` that stores a `version`: a random token in hex digits. Each attempt stores
-    /// another one ([`renewed_version`]), in every string value that holds it.
+    /// another one, in every string value that holds it.
     ///
     /// An attempt that was applied may be followed by other writers' before the next one is, which
     /// would put its version back on an item that holds more by now: whoever read the item in
