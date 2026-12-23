@@ -1,6 +1,7 @@
 # 0056: A used idempotency token says neither "applied" nor "canceled"
 
-Status: Accepted (amends [0046](0046-retried-writes-by-key-transactions-and-other-kinds.md))
+Status: Accepted (amends [0046](0046-retried-writes-by-key-transactions-and-other-kinds.md); what it says of a
+`patch()` that read its item is gone with [0057](0057-edits-write-what-changed.md), which refuses `token=` there)
 
 ## Context
 
@@ -44,7 +45,7 @@ Option 4, and the guides lead with the record of option 3.
   the application's token, so that a repeat anywhere finds an applied write by its id.
 - The client remembers used-up tokens, not the instance, so that a loop that loads the item again after a
   `VersionConflictError` can use its token again. It goes on with the derived token for a minute: other processes
-  send the application's token, whose ten minutes run since its first request, so that a write applied
+  send the application's token, whose ten minutes run since its first request at the earliest, so that a write applied
   with a derived one is protected against their repeats for nine minutes at least. It remembers the last
   10,000 such tokens; one it forgot is refused, never applied twice.
 - Any other failed condition (`balance >= amount`, an item that has to exist or not) may hold later. Its
@@ -77,6 +78,9 @@ Option 4, and the guides lead with the record of option 3.
   another one gets the mismatch. Neither applies the write twice.
 - A canceled transaction whose answer was lost leaves a used token that nobody was told of: the mismatch
   is the true answer then.
-- Whether DynamoDB keeps the token after a cancellation for a conflict or throttling was not measured
-  (round 8 of `scripts/probe_dynamodb.sh` asks).
-  dynamoxy moves on only after a failed condition.
+- Round 8 (eu-north-1, 2026-12-23) measured the rest. DynamoDB keeps the token after a cancellation for a
+  `TransactionConflict` too, and `ExecuteTransaction` keeps it as `TransactWriteItems` does. The ten minutes start
+  anew when the identical request is evaluated again, so a repeated refused request holds its token for longer,
+  but a repeat of an applied one does not. A request refused for a table key, or as a whole, uses no token.
+  Throttling was not measured. None of it changes the decision: dynamoxy moves on only after a failed condition,
+  and a token that lasts longer protects for longer.

@@ -8,7 +8,7 @@
 | `put(item)` | replaces whatever is stored | only on `condition=` | idempotent upserts of whole items |
 | `save(item)` | replaces | the stored version differs (`VersionConflictError`) | read-modify-write of versioned models |
 | `update(item_or_key, *actions)` | changes attributes in place | item missing (`ItemNotFoundError`, unless `upsert=True`) | counters, partial changes |
-| `patch(item_or_key, values, fields=...)` | an update from a dict of field values | as `update()`; names or values that a request may not write (`ValidationError`) | PATCH endpoints, admin forms |
+| `patch(item_or_key, values, fields=...)` | changes the fields that a dict names | as `update()`; names or values that a request may not write (`ValidationError`) | PATCH endpoints, admin forms |
 | `delete(item_or_key)` | removes it | version (instances) or `condition=` | deletes |
 
 All writes validate first, run hooks, maintain automatic and derived fields and unique guards,
@@ -241,9 +241,9 @@ user = await users.patch(
 )
 ```
 
-It writes through `update()`, so unique guards, versions, `updated_at`, derived attributes and write ids
-follow as there, and `condition=`, `upsert=` and `token=` are the same. What it adds is what it refuses,
-all at once, in one `ValidationError` before any request (`.errors` lists each by the name in the dict):
+It writes through `update()` (or, for a model with rules of the whole item, [through `save()`](#patches-of-models-with-rules-or-hooks)),
+so unique guards, versions, `updated_at`, derived attributes and write ids follow as there, and `condition=`, `upsert=`
+and `token=` are `update()`'s. What it adds is what it refuses, all at once, in one `ValidationError` before any request (`.errors` lists each by the name in the dict):
 
 - **`fields=`** is what this call may change, and has no default: a model also has fields that a client must
   not set, such as a role, a balance or an expiry time, and dynamoxy cannot know them. Where the data may
@@ -261,24 +261,7 @@ all at once, in one `ValidationError` before any request (`.errors` lists each b
 - **Rules of the whole item**: `@dynamoxy.validator` methods, pydantic's model validators and its field
   validators that take a `ValidationInfo` run on the changed item. `{"end": 0}` is refused when the stored
   `start` is 1 and the model wants them in order, so a patch never stores an item that its model refuses.
-  An `after_load` hook is no such rule: one that raises on a value stops the patch only of a model whose patches
-  read the item (below), and raises its own error; other patches store the value. Put the rule in a validator.
-
-For a model with such rules, or with `before_save` hooks (which may encrypt or normalize what is stored),
-`patch()` needs the item: it reads it, unless the target is a loaded instance, applies the values, runs
-the validators and the hooks, and writes the fields that changed (also the ones a validator or a hook
-derived from them, or an `immutable` field without a value that a hook fills) on condition that the item is
-still the one it validated. When another writer changed
-the item in between, it starts again from the item as stored then, a few times; validators and hooks run each
-time. (It compares the write id and up to 100 attributes, fields first: with `write_ids=False` a change
-of any attribute past those is not seen.) Sent again with the same `token=`, such a patch is made for the item as
-the first attempt left it: with `write_ids=False` it raises `IdempotentParameterMismatchError` also when it was
-applied. Other models take one write and no read. If the stored item does not decode before the patch,
-that is an `ItemDecodeError`: your data's problem, not the client's. A loaded instance may be stale: before
-its values refuse the patch, the item is read, and a change of a versioned item is a `VersionConflictError`.
-Validators and hooks run on a deep copy of the instance, which shares only its client and a lock kept in an attribute of its own.
-An instance that holds anything else that cannot be copied (an open file, an index with a lock inside) raises `TypeError`.
-A dynamoxy error of an `after_update` hook is an `AfterHookError`: the patch is stored ([hooks](modeling.md#lifecycle-hooks)).
+  An `after_load` hook is no such rule: put the rule in a validator.
 
 A name left out and an explicit `None` (JSON's `null`) are different things:
 
@@ -300,7 +283,8 @@ what another request stored. To change one member, update its path
 **A patch without values** (`{}`) writes nothing: `updated_at`, the version and the write id stay as they
 are, and no hooks run. It checks what an update would, that the item exists (also with `upsert=True`, since
 it creates nothing), the version of an instance and `condition=`, and returns the item as stored. A patch
-that names a field is a write, also when the value is the stored one.
+that names a field is a write, also when the value is the stored one, except for
+[models with rules or hooks](#patches-of-models-with-rules-or-hooks).
 
 `users.patch_actions(values, fields=...)` gives the update actions alone, for a transaction or together
 with actions of your own. Leave the fields that your own actions change out of `fields=`, as `visits` here:
@@ -318,6 +302,37 @@ async with client.transaction() as tx:
 Actions made without the item cannot check rules of the whole item or run `before_save` hooks:
 `patch_actions()` raises `TypeError` for a model that has any. Load the item, assign the fields that the
 request may change, and `tx.save()` it.
+
+### Patches of models with rules or hooks
+
+A model with rules of the whole item, or with `before_save` hooks (its own or the client's, which may encrypt or
+normalize what is stored), cannot be patched without its item. `patch()` then does what you would write by hand, without the race: it reads the item, assigns the values, and calls `save()`, which here writes only the attributes that changed. What a
+read only shows in another form (a field that an `after_load` hook masks, a default that the item lacks) is not stored, unless the patch names it.
+
+- **Hooks and overrides** are `save()`'s: `before_save` and `after_save` run, `before_update` and `after_update` do not. A
+  repository that overrides `save()` sees these patches, one that overrides `update()` sees those of other models.
+  The `condition=` that the override is given says that the item is still the one that was read: pass it on to
+  whatever writes the item, or another writer's change can be lost. An `update()` of the item before `super().save()` makes that
+  condition fail, so update after it. An audit is
+  best kept in client-level `after_save` and `after_update` hooks: they also run when the same patch is made again after a cancellation
+  and finds that it was applied, which writes nothing and calls no `save()`.
+- **Other writers** keep their changes. The write is made on condition that the item is the one that was read. When it is
+  not, the patch starts again from the item as stored then, up to 8 times, and hooks and validators run again. An attribute
+  that no field declares stays, also when it was added in between.
+- **Nothing to change, nothing written**: when the item has the values already, there is no write and no `after_save` hook, and
+  the version and `updated_at` stay. `condition=` is still checked.
+- **The whole item has to be valid**, as for every `save()`. A stored value that breaks a rule you added since
+  (`max_length=` made shorter) refuses each patch that does not repair it, with a `ValidationError` that names that field:
+  [rewrite the stored items](patterns.md#rewriting-stored-items) when you tighten a rule. An item that does not decode is an
+  `ItemDecodeError`: your data's problem, not the client's.
+- **`upsert=True` and `token=` raise `TypeError`.** To create an item from a request, `create()` it. For a retry that is applied
+  once, load the item, assign the fields that the request may change, and `tx.save()` it in `client.transaction(token=...)`.
+- **An instance** given as the target is not changed until the patch is stored, and becomes the item as stored then; what you
+  changed on it and did not save is not written. If another writer changed the item since it was loaded, a model with a version
+  raises `VersionConflictError`; when the item is gone, every model raises `ItemNotFoundError`.
+
+It costs one consistent read more than other patches, and needs the permission `dynamodb:GetItem`. A dynamoxy error of an `after_save` hook is an
+`AfterHookError`: the patch is stored ([hooks](modeling.md#lifecycle-hooks)).
 
 ## Updating what changed on an instance
 

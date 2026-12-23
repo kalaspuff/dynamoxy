@@ -1016,12 +1016,11 @@ async def test_conditions_and_missing_items_of_a_patch_with_rules(client: dynamo
     end = dynamoxy.attr(VersionedSlot.end)
     with pytest.raises(dynamoxy.ItemNotFoundError):
         await slots.patch(key, {"end": 3}, fields=ALL_FIELDS)
+    await slots.create(VersionedSlot(**{"id": "1", "from": 1, "end": 3}))  # type: ignore[arg-type]
     with pytest.raises(dynamoxy.ValidationError, match="ends before it starts"):
-        await slots.patch(key, {"from": 5, "end": 3}, fields=ALL_FIELDS, upsert=True)
-    created = await slots.patch(key, {"from": 1, "end": 3, "password": "x"}, fields=ALL_FIELDS, upsert=True)
-    assert (created.start, created.end, created.password, created.note) == (1, 3, "hash:x", "")
+        await slots.patch(key, {"from": 5, "end": 3}, fields=ALL_FIELDS)
     stale = await slots.get_or_raise(key)
-    assert (await slots.patch(key, {"from": 1, "end": 4}, fields=ALL_FIELDS, upsert=True, condition=end == 3)).end == 4
+    assert (await slots.patch(key, {"from": 1, "end": 4}, fields=ALL_FIELDS, condition=end == 3)).end == 4
     with pytest.raises(dynamoxy.ConditionalCheckFailedError) as caught:
         await slots.patch(key, {"end": 5}, fields=ALL_FIELDS, condition=end == 3)
     assert not isinstance(caught.value, dynamoxy.VersionConflictError)
@@ -1032,11 +1031,9 @@ async def test_conditions_and_missing_items_of_a_patch_with_rules(client: dynamo
         await slots.delete(key)
 
     meanwhile(client, delete)
-    recreated = await slots.patch(key, {"from": 2, "end": 7}, fields=ALL_FIELDS, upsert=True)
-    assert (recreated.start, recreated.end, recreated.password) == (2, 7, "")
-    meanwhile(client, delete)
     with pytest.raises(dynamoxy.ItemNotFoundError):
         await slots.patch(key, {"end": 8}, fields=ALL_FIELDS)
+    assert await slots.get(key, consistent=True) is None, "it stays deleted"
 
 
 async def test_writers_that_never_stop_end_a_patch(client: dynamoxy.Client) -> None:
@@ -1066,20 +1063,24 @@ async def test_an_item_that_does_not_read_is_no_error_of_the_body(client: dynamo
     assert "note" not in await raw(slots, {"id": "1"})
 
 
-async def test_a_patch_with_a_token_and_rules_applies_once(client: dynamoxy.Client) -> None:
-    await client.create_tables(VersionedSlot)
-    slots = client.model(VersionedSlot)
-    key = dynamoxy.attr(VersionedSlot.id).eq("1")
-    await slots.create(VersionedSlot(**{"id": "1", "from": 1, "end": 9}))  # type: ignore[arg-type]
-    token = uuid.uuid4().hex  # DynamoDB's tokens are the account's, not the table's
-    first = await slots.patch(key, {"end": 5}, fields=ALL_FIELDS, token=token)
-    again = await slots.patch(key, {"end": 5}, fields=ALL_FIELDS, token=token)
-    assert (first.end, first.version) == (5, again.version)
+@pytest.mark.parametrize("body", [{"end": 5}, {}])
+@pytest.mark.parametrize("option", [{"upsert": True}, {"token": "t1"}])
+async def test_a_patch_with_rules_refuses_an_upsert_and_a_token(
+    client: dynamoxy.Client, option: dict[str, Any], body: dict[str, Any]
+) -> None:
+    """Before any request, and for a patch without values too: what is refused does not depend on the data."""
+    await client.create_tables(VersionedSlot, HookedSealed)
+    sent = requests(client)
+    for model, why in ((VersionedSlot, "validators"), (HookedSealed, "before_save hooks")):
+        items: Any = client.model(model)
+        with pytest.raises(TypeError, match=f"{next(iter(option))}=.* has {why}"):
+            await items.patch(dynamoxy.attr(model.id).eq("1"), body, fields=ALL_FIELDS, **option)
+    assert sent == []
 
 
 @pytest.mark.parametrize("how", ["patch by key", "patch", "changes", "save"])
 async def test_what_validators_and_hooks_store(client: dynamoxy.Client, how: str) -> None:
-    """``patch()`` and ``changes()`` store what ``save()`` does, and only the fields that changed."""
+    """``patch()`` and ``changes()`` store what ``save()`` does; ``changes()`` only the fields whose values changed."""
     await client.create_tables(Page)
     pages = client.model(Page)
     key = Page.id.eq("1")
@@ -1108,15 +1109,16 @@ async def test_what_validators_and_hooks_store(client: dynamoxy.Client, how: str
     item = await raw(pages, {"id": "1"})
     assert item["secret"].startswith("enc:")
     assert item["secret"].endswith(":s3cret")
-    if how != "save":
+    if how == "changes":
         assert item["sealed"] == before["sealed"], "encrypted anew, but the same text: left alone"
     written = await change(name="Second Page")
     assert written in ([], [("SET", "name"), ("SET", "slug"), ("SET", "sealed")])
     after = await raw(pages, {"id": "1"})
     assert (after["name"], after["slug"]) == ("Second Page", "second-page")
     assert after["sealed"].endswith(":Second Page/0")
-    if how != "save":
+    if how == "changes":
         assert after["secret"] == item["secret"]
+    if how != "save":
         assert page.secret == "s3cret" or how == "patch by key"
     with pytest.raises(dynamoxy.ValidationError, match="ends before it starts"):
         await change(end=-1)
@@ -1145,16 +1147,15 @@ async def test_an_error_after_the_write_does_not_write_again(client: dynamoxy.Cl
                 calls.append(instance.end)
                 await slots.table.update({"id": "1"}, dynamoxy.F("note").set("x"), condition=dynamoxy.F("no").exists())
 
-        client.hook("after_update", model)(fail)
+        client.hook("after_save", model)(fail)
         bodies: list[dict[str, Any]] = [{"end": 8}, {"end": 7, "email": "2@x"}][: 1 + len(values)]
         for body in bodies:
-            for token in (None, uuid.uuid4().hex):
-                calls.clear()
-                with pytest.raises(dynamoxy.AfterHookError) as caught:
-                    await slots.patch(slot, body, fields=ALL_FIELDS, token=token)
-                assert isinstance(caught.value.error, dynamoxy.ConditionalCheckFailedError)
-                assert calls == [body["end"]]
-                assert (await raw(slots, {"id": "1"}))["end"] == body["end"]
+            calls.clear()
+            with pytest.raises(dynamoxy.AfterHookError) as caught:
+                await slots.patch(slot, body, fields=ALL_FIELDS)
+            assert isinstance(caught.value.error, dynamoxy.ConditionalCheckFailedError)
+            assert calls == [body["end"]]
+            assert (await raw(slots, {"id": "1"}))["end"] == slot.end == body["end"]
 
 
 class Coded(Model, table="patch-coded"):
@@ -1191,9 +1192,6 @@ async def test_a_hook_may_fill_an_immutable_field_once(client: dynamoxy.Client, 
     second = await change("b")
     assert (second.title, second.code, second.handle) == ("b", first.code, "@1")
     stale = await coded.get_or_raise(key, consistent=True)
-    created = await coded.patch(Coded.id.eq("2"), {"title": "c"}, fields=ALL_FIELDS, upsert=True)
-    assert created.code
-    assert (await coded.patch(Coded.id.eq("2"), {"title": "d"}, fields=ALL_FIELDS)).code == created.code
     assert (await coded.verify_unique()).ok
     with pytest.raises(dynamoxy.ValidationError, match="code: is immutable"):
         await coded.patch(stale, {"code": "mine"}, fields=ALL_FIELDS)
@@ -1242,18 +1240,8 @@ async def test_a_stale_instance_does_not_refuse_what_the_item_accepts(client: dy
     with pytest.raises(dynamoxy.VersionConflictError, match="expected version"):
         await versioned.patch(held, {"end": 3}, fields=ALL_FIELDS)
     await versioned.delete(dynamoxy.attr(VersionedSlot.id).eq("1"))
-    with pytest.raises(dynamoxy.VersionConflictError, match="was deleted"):
+    with pytest.raises(dynamoxy.ItemNotFoundError):
         await versioned.patch(held, {"end": 3}, fields=ALL_FIELDS)
-
-
-async def test_an_upsert_by_key_stores_what_validators_and_hooks_make(client: dynamoxy.Client) -> None:
-    await client.create_tables(Page)
-    pages = client.model(Page)
-    created = await pages.patch(Page.id.eq("2"), {"name": "New One"}, fields=ALL_FIELDS, upsert=True)
-    assert (created.slug, created.sealed, created.end) == ("new-one", "New One/0", 9)
-    item = await raw(pages, {"id": "2"})
-    assert (item["slug"], item["end"]) == ("new-one", 9)
-    assert item["sealed"].startswith("enc:")
 
 
 async def test_client_hooks_of_a_save_run_for_patches_and_changes(
@@ -1270,7 +1258,7 @@ async def test_client_hooks_of_a_save_run_for_patches_and_changes(
     doc = await docs.get_or_raise(Doc.id.eq("d1"), consistent=True)
     doc.title = "b"
     await doc.update(*dynamoxy.changes(doc))
-    assert (doc.title, contexts) == ("B", ["update", "update"])
+    assert (doc.title, contexts) == ("B", ["save", "update"])
 
     @client.hook("before_save", Doc)
     async def later(doc: Doc, context: dynamoxy.HookContext) -> None:
@@ -1545,7 +1533,10 @@ async def test_a_codec_with_a_nonce_makes_no_changes(client: dynamoxy.Client, mo
     before = await raw(items, {"id": "1"})
     await items.patch(key, {"name": "c"}, fields=ALL_FIELDS)
     after = await raw(items, {"id": "1"})
-    assert (after["name"], after["ssn"], after["first"]) == ("c", before["ssn"], before["first"])
+    assert (after["name"], after["first"]) == ("c", before["first"])
+    if model is Sealed:  # (with a hook, a patch saves the item, which encrypts anew)
+        assert after["ssn"] == before["ssn"]
+    assert (await items.get_or_raise(key, consistent=True)).ssn == "2"
     now.ssn = "3"
     await items.update(key, *dynamoxy.changes(now))
     assert (await items.get_or_raise(key, consistent=True)).ssn == "3"
@@ -1569,7 +1560,7 @@ async def test_an_untouched_default_with_a_nonce_is_no_change(client: dynamoxy.C
     assert "tokens" not in stored
 
 
-async def test_an_upsert_leaves_an_empty_immutable_set_out(client: dynamoxy.Client) -> None:
+async def test_a_patch_leaves_an_empty_immutable_set_out(client: dynamoxy.Client) -> None:
     class Labeled(Model, table="patch-immutable-set"):
         id: Attr[str] = partition_key()
         name: Attr[str] = field(default="")
@@ -1583,11 +1574,12 @@ async def test_an_upsert_leaves_an_empty_immutable_set_out(client: dynamoxy.Clie
     await client.create_tables(Labeled)
     items = client.model(Labeled)
     key = Labeled.id.eq("1")
-    created = await items.patch(key, {"name": "x"}, fields=ALL_FIELDS, upsert=True)
+    await items.create(Labeled(id="1"))
+    created = await items.patch(key, {"name": "x"}, fields=ALL_FIELDS)
     assert (created.name, created.labels) == ("x", set())
     assert "labels" not in await raw(items, {"id": "1"})
     assert (await items.patch(key, {"name": "labeled"}, fields=ALL_FIELDS)).labels == {"a"}
-    assert (await items.patch(key, {"name": "y"}, fields=ALL_FIELDS, upsert=True)).labels == {"a"}
+    assert (await items.patch(key, {"name": "y"}, fields=ALL_FIELDS)).labels == {"a"}
 
 
 async def test_what_a_hook_changes_is_checked_as_save_checks_it(client: dynamoxy.Client) -> None:
@@ -1611,8 +1603,12 @@ async def test_what_a_hook_changes_is_checked_as_save_checks_it(client: dynamoxy
     held.name = "A 1"
     with pytest.raises(dynamoxy.ValidationError, match="slug: must match the pattern"):
         dynamoxy.changes(held)
-    patched = await items.patch(key, {"name": "b"}, fields=ALL_FIELDS)
-    assert (patched.name, patched.slug) == ("b", "b"), "a field that nobody changed may break a newer rule"
+    held.name = "b"
+    assert len(dynamoxy.changes(held)) == 2, "a field that nobody changed may break a newer rule"
+    with pytest.raises(dynamoxy.ValidationError, match="note: must have at most 3"):
+        await items.patch(key, {"name": "b"}, fields=ALL_FIELDS)  # it saves the item, which has to be valid
+    patched = await items.patch(key, {"name": "b", "note": "new"}, fields=ALL_FIELDS)
+    assert (patched.name, patched.slug, patched.note) == ("b", "b", "new")
 
 
 async def test_changes_of_an_instance_that_holds_a_lock(client: dynamoxy.Client) -> None:
@@ -1743,23 +1739,6 @@ async def test_hooks_of_changes_leave_everything_the_instance_holds_alone(
     assert (await items.get_or_raise(key, consistent=True)).history == ["changed", "saved"]
 
 
-@pytest.mark.parametrize("locked", [False, True])
-@pytest.mark.parametrize("model", [Basket, PydanticBasket])
-async def test_an_upserting_patch_that_starts_again_keeps_what_its_hooks_consume(
-    model: type[Any], locked: bool
-) -> None:
-    async with dynamoxy.testing.memory_client(tables=(model,)) as memory:
-        items: Any = memory.model(model)
-        new = model(id="1")
-        new.notes.append("made")
-        if locked:
-            give_lock(new)
-        dynamoxy.testing.inject_fault(memory, operation="UpdateItem", error="conflict", times=4)
-        await items.patch(new, {"title": "t"}, fields=ALL_FIELDS, upsert=True)
-        now = await items.get_or_raise(dynamoxy.attr(model.id).eq("1"), consistent=True)
-        assert (now.title, now.history) == ("t", ["made"])
-
-
 async def test_changes_refuses_to_share_a_container_that_cannot_be_copied(client: dynamoxy.Client) -> None:
     await client.create_tables(Basket)
     items = client.model(Basket)
@@ -1868,13 +1847,10 @@ async def test_what_cannot_be_copied_and_holds_something_is_not_shared_with_hook
     assert held.rows == [{"price": 5, "quantity": 3, "total": 5}]
     await held.save()  # the way that the error names: the hook has the instance itself
     assert (await items.get_or_raise(key, consistent=True)).rows[0]["total"] == 15
-
-    new = model(id="2", rows=[{"price": 5, "quantity": 3, "total": 5}])
-    new._index = make(new.rows)
-    with pytest.raises(TypeError, match="_index cannot be copied"):
-        await items.patch(new, {"title": "t"}, fields=ALL_FIELDS, upsert=True)
-    assert new.rows[0]["total"] == 5
-    assert await items.get(dynamoxy.attr(model.id).eq("2"), consistent=True) is None
+    # A patch changes an instance of its own, which has nothing of the caller's.
+    held._index = make(held.rows)
+    assert await items.patch(held, {"title": "t"}, fields=ALL_FIELDS) is held
+    assert (held.title, held.rows[0]["total"]) == ("t", 15)
 
 
 @pytest.mark.parametrize("make", [threading.Lock, threading.RLock])
@@ -1923,7 +1899,7 @@ async def test_a_model_whose_copy_is_itself_is_refused(client: dynamoxy.Client) 
     assert held.name == "a"
 
 
-async def test_a_rule_of_a_field_that_is_only_stored_anew_does_not_refuse_a_patch(client: dynamoxy.Client) -> None:
+async def test_a_rule_of_a_field_that_is_only_stored_anew_does_not_refuse_changes(client: dynamoxy.Client) -> None:
     """A list encrypted in place with a new nonce, and stored before ``max_length`` was made shorter."""
 
     class Sealed(Model, table="patch-sealed"):
@@ -1943,7 +1919,8 @@ async def test_a_rule_of_a_field_that_is_only_stored_anew_does_not_refuse_a_patc
     items = client.model(Sealed)
     key = Sealed.id.eq("1")
     await items.table.put({"id": "1", "name": "a", "tags": ["n:x", "n:y"]})
-    assert (await items.patch(key, {"name": "b"}, fields=ALL_FIELDS)).name == "b"
+    with pytest.raises(dynamoxy.ValidationError, match="tags: must have at most 1"):
+        await items.patch(key, {"name": "b"}, fields=ALL_FIELDS)  # as save()
     held = await items.get_or_raise(key, consistent=True)
     held.name = "c"
     assert len(dynamoxy.changes(held)) == 1
@@ -1988,69 +1965,13 @@ class Login(Model, table="patch-login"):
             self.hashed, self.password, self.hint = f"hash:{self.password}", None, None
 
 
-@pytest.mark.parametrize("by", ["instance", "key"])
-@pytest.mark.parametrize("there", [False, True])
-async def test_an_upsert_stores_nothing_that_a_hook_removed(client: dynamoxy.Client, by: str, *, there: bool) -> None:
-    await client.create_tables(Login)
-    logins = client.model(Login)
-    if there:
-        await logins.table.put({"id": "LOGIN#t", "tenant": "t", "note": "theirs"})
-    instance = Login(tenant="t", password="pw" if by == "instance" else None)
-    body = {"name": "Ada"} if by == "instance" else {"name": "Ada", "password": "pw"}
-    target: Any = instance if by == "instance" else Login.tenant.eq("t")
-    patched = await logins.patch(target, body, fields=ALL_FIELDS, upsert=True)
-    item = await raw(logins, {"id": "LOGIN#t"})
-    assert "password" not in item
-    assert "pw" not in {value for name, value in item.items() if name != "hashed"}
-    assert (patched.name, patched.password) == ("Ada", None)
-    if not there:
-        assert (item["hashed"], patched.hint) == ("hash:pw", None)
-        assert "by_hint" not in item
-    else:
-        assert item["note"] == "theirs"
-    assert patched == await logins.get(Login.tenant.eq("t"), consistent=True)
-
-
-@pytest.mark.parametrize("model", [Slot, UniqueSlot, VersionedSlot])
-@pytest.mark.parametrize("applied", [False, True])
-async def test_a_creating_patch_that_was_cut_can_be_retried(
-    client: dynamoxy.Client, model: type[Any], *, applied: bool
-) -> None:
-    await client.create_tables(model)
-    slots = client.model(model)
-    cuts = 0
-
-    async def cut(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        nonlocal cuts
-        # (An update without an expression only settles the earlier write.)
-        if cuts and (request.operation == "TransactWriteItems" or request.params.get("update_expression")):
-            cuts -= 1
-            if applied:
-                await call_next(request)
-            raise asyncio.CancelledError
-        return await call_next(request)
-
-    client.use(cut)
-    key = {"email": "1@x"} if model is UniqueSlot else {}
-    slot = model(**{"id": "1", "from": 1, "end": 2, **key})
-    body = {"end": 5, **key}
-    for end in (4, 5):  # cut twice in a row, too
-        cuts = 1
-        with pytest.raises(asyncio.CancelledError):
-            await slots.patch(slot, {**body, "end": end}, fields=ALL_FIELDS, upsert=True)
-    patched = await slots.patch(slot, body, fields=ALL_FIELDS, upsert=True)
-    assert patched is slot
-    assert (patched.start, patched.end) == (1, 5)
-    assert await slots.get(dynamoxy.attr(model.id).eq("1"), consistent=True) == patched
-
-
 async def test_the_same_conditional_patch_after_a_cut_is_done(client: dynamoxy.Client) -> None:
     await client.create_tables(Slot)
     slots = client.model(Slot)
     ran: list[int] = []
     cut = False
 
-    @client.hook("after_update", Slot)
+    @client.hook("after_save", Slot)
     def after(slot: Slot, context: dynamoxy.HookContext) -> None:
         ran.append(slot.end)
 
@@ -2064,6 +1985,7 @@ async def test_the_same_conditional_patch_after_a_cut_is_done(client: dynamoxy.C
 
     client.use(lose)
     slot = await slots.create(Slot(**{"id": "1", "from": 1, "end": 2}))  # type: ignore[arg-type]
+    ran.clear()
     was: Any = dynamoxy.attr(Slot.end) == 2
     cut = True
     with pytest.raises(asyncio.CancelledError):

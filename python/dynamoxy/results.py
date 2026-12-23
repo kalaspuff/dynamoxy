@@ -374,8 +374,8 @@ class RewriteResult:
         read: Items read, each counted once however often it was read again after a conflict. At
             the end, the sum of the other three.
         written: Items written.
-        skipped: Items left as they are: the transform returned ``None``, or another writer
-            deleted the item meanwhile.
+        skipped: Items left as they are: the transform returned ``None``, or an instance that differs
+            in nothing from the stored item, or another writer deleted the item meanwhile.
         failed: Items that ``on_decode_error`` returned ``None`` for, or given to ``on_error`` unwritten.
         cursor: Where to continue (``rewrite(..., after=cursor)``): every item before it was
             handled. ``None`` when the whole table was. It holds key values, which are sealed when

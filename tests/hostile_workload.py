@@ -115,7 +115,7 @@ class StrictNamed(Sheet, table="strict-named"):
 
 
 class Hooked(Sheet, table="hooked"):
-    """Its patches read the whole item."""
+    """Its patches read the item, change it and save it (ADR 0057)."""
 
     version: Attr[str] = version()
 
@@ -124,8 +124,19 @@ class Hooked(Sheet, table="hooked"):
         self.note = self.note.strip()
 
 
-SHEETS: tuple[type[Sheet], ...] = (Loose, LooseNamed, Unmarked, Strict, StrictNamed, Hooked)
+class HookedNamed(Sheet, table="hooked-named"):
+    """The same without a version, and with a unique name."""
+
+    name: Attr[str] = field(unique=True)
+
+    @dynamoxy.before_save
+    def strip(self) -> None:
+        self.note = self.note.strip()
+
+
+SHEETS: tuple[type[Sheet], ...] = (Loose, LooseNamed, Unmarked, Strict, StrictNamed, Hooked, HookedNamed)
 VERSIONED = (Strict, StrictNamed, Hooked)
+NAMED = (LooseNamed, StrictNamed, HookedNamed)
 MODELS = (Doc, Member, Counter, Transfer, Note, Stone, *SHEETS)
 STONES = [(f"{SECRET}-stone-{part}", number) for part in range(6) for number in range(40)]
 
@@ -711,7 +722,7 @@ class SheetActor(Actor):
         self.number += 1
         self.model: Any = self.random.choice(SHEETS)
         self.repository = self.client.model(self.model)
-        values: dict[str, Any] = {"name": self.next("name")} if self.model in (LooseNamed, StrictNamed) else {}
+        values: dict[str, Any] = {"name": self.next("name")} if self.model in NAMED else {}
         self.item = self.model(pk=self.key(f"s{self.number}"), **values)
         self.hits, self.other, self.note = 0, 0, ""
         self.calls.clear()
@@ -751,6 +762,9 @@ class SheetActor(Actor):
         if not await self.count(stale) or not await self.write_note():
             self.item = None
             return
+        if self.random.random() < 0.2 and not await self.rewrite():
+            self.item = None
+            return
         await self.compare()
 
     async def read(self, project: bool = False) -> Any:
@@ -788,7 +802,7 @@ class SheetActor(Actor):
         """One more hit, through the instance: the same update again until it is answered."""
         model, item = self.model, self.item
         actions = [model.hits.add(1)]
-        if self.random.random() < 0.5 and model in (LooseNamed, StrictNamed):
+        if self.random.random() < 0.5 and model in NAMED:
             actions.append(model.name.set(self.next("name")))
         token = str(uuid.UUID(int=self.random.getrandbits(128))) if self.random.random() < 0.5 else None
         condition = model.hits < 10**6 if self.random.random() < 0.3 else None
@@ -921,6 +935,50 @@ class SheetActor(Actor):
                 kind = "save()"  # alone, it settles what the canceled one found
         return False
 
+    async def rewrite(self) -> bool:
+        """One more hit and another note by a ``rewrite()`` of the table, until that is answered.
+
+        The other writer changes the item after it was read, in an attribute that the model has and in one that
+        it does not declare: neither may be lost, and the hit is counted once.
+        """
+        model, item, note = self.model, self.item, self.next("note")
+        interrupted = overtaken = self.random.random() < 0.5
+        self.other += interrupted
+        unique = self.next("name") if model in NAMED and self.random.random() < 0.5 else None
+
+        async def transform(sheet: Any) -> Any:
+            nonlocal interrupted
+            if sheet.pk != item.pk or sheet.note == note:
+                return None
+            if interrupted:
+                await self.repository.update(model.pk.eq(item.pk), model.other.set(self.other))
+                await self.repository.table.update({"pk": item.pk}, dynamoxy.F("theirs").set(self.other))
+                interrupted = False
+            sheet.hits += 1
+            sheet.note = note
+            if unique is not None:
+                sheet.name = unique
+            return sheet
+
+        for _ in range(8):
+            outcome = await self.call(
+                "rewrite()", lambda: self.repository.rewrite(transform, consistent=True), write=True
+            )
+            if not self.failed(outcome):
+                break
+            await self.settle()
+        else:
+            return False
+        self.hits += 1
+        self.note = note
+        self.item = await self.read()
+        if self.item is None:
+            return False
+        stored = self.repository.schema.state(self.item).stored or {}  # type: ignore[union-attr]
+        if overtaken and stored.get("theirs") != self.other:
+            self.problem(f"rewrite() took back an attribute of the other writer's: {stored.get('theirs')}")
+        return True
+
     async def compare(self) -> None:
         """The item holds what the answered calls wrote."""
         found = await self.read()
@@ -977,9 +1035,7 @@ class JournalActor(Actor):
         self.repository = self.client.model(self.model)
         self.items: list[Any] = []
         for number in range(2):
-            values: dict[str, Any] = (
-                {"name": f"{SECRET} name {number}"} if self.model in (LooseNamed, StrictNamed) else {}
-            )
+            values: dict[str, Any] = {"name": f"{SECRET} name {number}"} if self.model in NAMED else {}
             item = self.model(pk=self.key(number), **values)
             await self.direct.model(self.model).create(item)
             self.items.append(await self.direct.model(self.model).get_or_raise(self.model.pk.eq(item.pk)))
@@ -1050,6 +1106,15 @@ class JournalActor(Actor):
             return await repository.save(item, condition=model.hits == -1)
         if entry.kind in ("save()", "put()"):
             return await (repository.save(item) if entry.kind == "save()" else repository.put(item))
+        if entry.kind == "rewrite()":
+
+            def transform(sheet: Any) -> Any:
+                if entry.name in sheet.log:
+                    return None
+                sheet.log.append(entry.name)
+                return sheet
+
+            return await repository.rewrite(transform, segments=2, consistent=True)
         transaction = self.client.transaction(token=entry.token)
         for position, each in enumerate(items):
             if position == 0 and "a save" in entry.kind:
@@ -1062,6 +1127,9 @@ class JournalActor(Actor):
         for number in range(2):
             if self.pending[number] >= SheetActor.ATTEMPTS or (self.unread[number] and self.model in VERSIONED):
                 await self.refresh(number)
+        if self.random.random() < 0.06:
+            await self.rewrite()
+            return
         entry, later, serial = self.repeat, self.repeat, self.serial
         if entry is None or not self.repeatable(entry) or self.random.random() < 0.4:
             entry = self.next()
@@ -1152,6 +1220,22 @@ class JournalActor(Actor):
         for position, number in enumerate(entry.items):
             self.answered(entry, position, number, notes[position])
 
+    async def rewrite(self) -> None:
+        """A ``rewrite()`` of the table, whose instances are others than the ones held: those are read again."""
+        self.serial += 1
+        entry = Entry(f"e{self.serial}", "rewrite()", [0, 1])
+        self.cuts.call = entry
+        for _ in range(self.random.randrange(1, 4)):
+            outcome = await self.call(
+                f"rewrite() {entry.name}", lambda: self.make(entry, []), HookError, LoadError, write=True
+            )
+            if not isinstance(outcome, Refused | Unknown):
+                if missed := [number for number in (0, 1) if entry.name not in self.logs[number]]:
+                    self.problem(f"rewrite() {entry.name} was answered, and did not reach {missed}")
+                break
+        for number in (0, 1):
+            await self.refresh(number)
+
     def answered(self, entry: Entry, position: int, number: int, note: str) -> None:
         """An answered ``entry`` did what it says, and left the instance as its item, unless that was not read."""
         item, stored = self.items[number], self.stored[number]
@@ -1163,7 +1247,11 @@ class JournalActor(Actor):
             self.problem(f"{entry.kind} {entry.name} did not reach item {number}: {stored['log']}")
         # A note set since the first attempt of a call that was cut is a change on top of what it left.
         same = list(item.log) == stored["log"] and item.note in (stored["note"], note)
-        if not same and not entry.kind.startswith("transaction"):  # which tells nobody that a read back failed
+        # A patch of a model with hooks was told of its after_save hook's error; an after_load hook that failed
+        # after it left the instance behind its item, which its next save() refuses.
+        state = self.repository.schema.state(item)
+        behind = entry.kind == "patch()" and state is not None and state.behind
+        if not same and not behind and not entry.kind.startswith("transaction"):  # which tells nobody of a failed read
             self.problem(f"{entry.kind} {entry.name} left the instance with {item.log}, {item.note!r}, not {stored}")
         self.unread[number] = not same
         self.pending[number] = 0
@@ -1472,7 +1560,7 @@ def run_round(
                 low = shared.low.get(key, 0)
                 if not low <= counts.get(key, 0) <= high:
                     result.violations.add(f"{key} counts {counts.get(key, 0)}, not {low} to {high}")
-            for model in (Member, LooseNamed, StrictNamed):
+            for model in (Member, *NAMED):
                 report = await client.model(model).verify_unique()
                 if not report.ok:
                     result.violations.add(f"guards of {model.__name__} do not match their items: {report}")

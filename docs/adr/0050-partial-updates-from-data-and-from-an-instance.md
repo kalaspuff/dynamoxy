@@ -1,6 +1,8 @@
 # 0050: Partial updates from data, and of an instance's changes
 
-Status: Accepted
+Status: Accepted. Amended by [ADR 0057](0057-edits-write-what-changed.md): a patch of a model with rules of the whole
+item or `before_save` hooks is a `save()` of the item as read, without `upsert=` and `token=`. What is said below of
+hooked copies, upserts and tokens of such patches is history; it still holds for `changes()`.
 
 ## Context
 
