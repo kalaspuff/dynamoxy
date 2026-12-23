@@ -1148,8 +1148,9 @@ def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[
   records without images (`KEYS_ONLY`) by key templates. `change.new`/`change.old` follow the
   stream's view type (`None` when it leaves the image out); `change.key` is the stored key.
 - `client=` binds instances to the client's repositories (`save()` works, `after_load` hooks
-  run, versions are checked) and reads only the records of the models' tables. Without it,
-  instances are unbound and no client is needed.
+  run, versions are checked) and reads only the records of the models' tables (a
+  `stream.table_skipped` warning names each other table: often a wrong `table_prefix`). Without
+  it, instances are unbound and no client is needed.
 - One image: `client.model(User).from_item(dynamoxy.from_wire(image))` (bound) or
   `User.from_item(...)` (unbound); both refuse guard items and other models' items
   (`ItemDecodeError`).
