@@ -1690,7 +1690,7 @@ class Repository[M]:
             return instance
         adapter = self.schema.adapter
         kept = {name: adapter.get(instance, name) for name in self.schema.fields}
-        stored, repository = state.stored, state.repository
+        before = copy.copy(state)
         # Its item (version and timestamps, which the rewrite plans on), and the fields changed since.
         self._become_settled(instance, earlier, stored_item, kept, mode)
         try:
@@ -1703,7 +1703,7 @@ class Repository[M]:
                 return await self._write(instance, "save", guarded, hooked=True)
             return await self._write(instance, mode, condition, hooked=True)
         except BaseException:
-            self._restore_unsettled(instance, state, pending, kept, stored, repository)
+            self._restore_unsettled(instance, state, pending, kept, before)
             raise
 
     def _become_settled(
@@ -1729,8 +1729,7 @@ class Repository[M]:
         state: ModelState,
         pending: list[_WritePlan],
         kept: dict[str, Any],
-        stored: dict[str, Any] | None,
-        repository: Any,
+        before: ModelState,
     ) -> None:
         """Puts ``instance`` back as it was before a call whose settling write failed or was cut (ADR 0046).
 
@@ -1740,7 +1739,7 @@ class Repository[M]:
         adapter = self.schema.adapter
         for name, value in kept.items():
             adapter.set(instance, name, value)
-        state.stored, state.repository = stored, repository
+        state.stored, state.made, state.repository = before.stored, before.made, before.repository
         rewrites = state.pending or []
         for rewrite in rewrites:
             rewrite.snapshot = {name: _copied(value) for name, value in kept.items()}
@@ -1767,7 +1766,7 @@ class Repository[M]:
         state.pending = None
         adapter = self.schema.adapter
         kept = {name: adapter.get(instance, name) for name in self.schema.fields}
-        stored, repository = state.stored, state.repository
+        before = copy.copy(state)
         self._become_settled(instance, earlier, item, kept, "update")
         try:
             if mode == "create":
@@ -1777,7 +1776,7 @@ class Repository[M]:
                 return await self._write(instance, "save", guarded, hooked=True)
             return await self._write(instance, mode, condition, hooked=True)
         except BaseException:
-            self._restore_unsettled(instance, state, pending, kept, stored, repository)
+            self._restore_unsettled(instance, state, pending, kept, before)
             raise
 
     def _own_pending(self, pending: list[_WritePlan], item: Any) -> _WritePlan | None:
@@ -1876,7 +1875,7 @@ class Repository[M]:
         state.pending = None
         adapter = self.schema.adapter
         kept = {name: adapter.get(instance, name) for name in self.schema.fields}
-        stored, repository = state.stored, state.repository
+        before = copy.copy(state)
         self._assign_written(instance, item, "update")
         if earlier.call is not None and self._same_update(earlier.call, (tuple(actions), condition, upsert)):
             if earlier.after is not None:
@@ -1888,7 +1887,7 @@ class Repository[M]:
                 return await self._update_with_token(instance, actions, condition, upsert, token, hooked=True)
             return await self._update(instance, actions, condition, upsert, hooked=True)
         except BaseException:
-            self._restore_unsettled(instance, state, pending, kept, stored, repository)
+            self._restore_unsettled(instance, state, pending, kept, before)
             raise
 
     @staticmethod
@@ -3028,7 +3027,7 @@ class Repository[M]:
         state.pending = None
         adapter = self.schema.adapter
         kept = {name: adapter.get(target, name) for name in self.schema.fields}
-        stored, repository = state.stored, state.repository
+        before = copy.copy(state)
         self._assign_written(target, item, "delete")
         try:
             if token is not None:
@@ -3036,7 +3035,7 @@ class Repository[M]:
                 return None
             return await self._delete(target, condition, hooked=True)
         except BaseException:
-            self._restore_unsettled(target, state, pending, kept, stored, repository)
+            self._restore_unsettled(target, state, pending, kept, before)
             raise
 
     async def _execute_replanning(

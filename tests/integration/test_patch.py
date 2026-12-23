@@ -6,6 +6,7 @@ import collections
 import copy
 import pickle
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Any, cast, override
@@ -761,3 +762,43 @@ async def test_an_empty_patch_settles_an_update_whose_answer_was_lost() -> None:
     with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
         await users.update(user, User.name.set("Bo"))
     assert (await users.patch(user, {})).name == "Bo"
+
+
+@pytest.mark.parametrize("call", ["update", "save", "create", "delete"])
+async def test_a_settling_write_that_fails_leaves_no_changes(call: str) -> None:
+    # The write finds the lost update applied and fails after it: the instance is as it was, and so is
+    # what its read made (a default the stored item lacks is not a change of the instance).
+    client = dynamoxy.testing.memory_client(
+        tables=(Kit,), retry=dynamoxy.RetryPolicy(max_attempts=1, base_delay=0, max_delay=0)
+    )
+    kits = client.model(Kit)
+    await kits.table.put({"id": "1", "labels": {"a"}, "parts": [{"name": "Bolt"}]})
+    kit = await kits.get_or_raise(Kit.id.eq("1"))
+    dynamoxy.testing.inject_fault(client, operation="UpdateItem", lose_response=True)
+    dynamoxy.testing.inject_fault(client, operation="GetItem", error="throttling")
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await kits.update(kit, Kit.title.set("x"))
+    part_id = kit.parts[0].part_id
+    assert dynamoxy.changes(kit) == []
+
+    operation = {"update": "UpdateItem", "delete": "DeleteItem"}.get(call, "PutItem")
+    settled: list[dynamoxy.Event] = []
+    client.on("request.outcome_settled", settled.append)
+
+    async def fail_once_settled(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if settled and request.operation == operation:
+            raise RuntimeError("cut")
+        return await call_next(request)
+
+    client.use(fail_once_settled)
+    calls: dict[str, Callable[[], Awaitable[Any]]] = {
+        "update": lambda: kits.update(kit, Kit.title.set("y")),
+        "save": lambda: kits.save(kit),
+        "create": lambda: kits.create(kit),
+        "delete": lambda: kits.delete(kit, condition=Kit.title != "x"),  # fails on what the lost update wrote
+    }
+    with pytest.raises(RuntimeError, match="cut"):
+        await calls[call]()
+    assert len(settled) == 1
+    assert kit.parts[0].part_id == part_id
+    assert dynamoxy.changes(kit) == []
