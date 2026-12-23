@@ -65,8 +65,8 @@ with no `WriteOutcomeUnknownError`, no settlement by write id ([ADR
   alike) returns then, with the earlier update's `after_update` hooks, and is not applied twice:
   an update's actions may be relative (`ADD`, appends), so sending them again would. Another
   update is applied on that item, as a new one; until it answers, the instance stays as it was.
-  On a model without a version, an update of an instance with pending updates requires that the
-  item holds none of their write ids, so that the condition fails when one was applied and
+  Without a version to check (the model has none, or the instance was never loaded), an update of an
+  instance with pending updates requires that the item holds none of their write ids, so that the condition fails when one was applied and
   nothing wrote the item since. A `delete()` whose condition fails because the item is gone,
   with a delete of the instance pending, returns as deleted (the item it deleted, its
   `after_delete` hooks): the item is gone, which is what it is for, whether that delete or

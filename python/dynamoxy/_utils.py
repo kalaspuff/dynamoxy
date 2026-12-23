@@ -218,7 +218,8 @@ def stored_identity(value: Any) -> Any:
     if isinstance(value, (set, frozenset)):
         return frozenset(stored_identity(element) for element in value)
     if isinstance(value, (list, tuple)):
-        return tuple(stored_identity(element) for element in value)
+        # Marked, as numbers and maps are: the list ["N", "5"] is not the number 5.
+        return ("L", tuple(stored_identity(element) for element in value))
     if isinstance(value, dict):
         return ("M", frozenset((name, stored_identity(element)) for name, element in value.items()))
     if isinstance(value, (bytearray, memoryview)):
