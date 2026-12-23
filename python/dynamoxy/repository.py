@@ -263,9 +263,10 @@ def _copied(value: Any) -> Any:
 def _first_snapshot(
     state: ModelState | None, write_id: str | None, snapshot: dict[str, Any] | None
 ) -> dict[str, Any] | None:
-    """The values that a write with a token was first called with, when an attempt of it is pending: else ``snapshot``.
+    """The values an update with a token was first called with, when an attempt of it is pending: else ``snapshot``.
 
     The first attempt may be the one that was applied: what changed between the two is a change since.
+    A put needs none of this: it stores what the instance holds, so its attempts tell themselves apart.
     """
     pending = state.pending if state is not None and write_id is not None else None
     return next((write.snapshot for write in pending or () if write.write_id == write_id), snapshot)
@@ -1735,7 +1736,7 @@ class Repository[M]:
         )
         write.owner = instance
         write.call = ((), condition, False)
-        write.snapshot = _first_snapshot(state, write_id, snapshot)
+        write.snapshot = snapshot
         write.called = called
         return write
 
@@ -1949,7 +1950,8 @@ class Repository[M]:
         before.restore(instance, state)
         rewrites = [write for write in state.pending or () if write not in pending]
         for rewrite in rewrites:
-            rewrite.snapshot = {name: _copied(value) for name, value in before.values.items()}
+            values = {name: _copied(value) for name, value in before.values.items()}
+            rewrite.snapshot = next((write.snapshot for write in pending if write.is_same(rewrite)), values)
         state.pending = [*pending, *rewrites][-_PENDING_WRITES:]
         if behind:
             self._fall_behind(instance)
