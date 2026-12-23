@@ -107,12 +107,12 @@ async def test_a_hook_that_raises_a_conflict_does_not_write_a_unique_model_again
 
     client.hook("after_update", Handle)(audit)
     client.hook("after_save", Handle)(audit)
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="audit record"):
+    with pytest.raises(dynamoxy.AfterHookError, match="audit record"):
         await handles.update(handle, Handle.name.set("bo"), Handle.uses.increment(1))
     stored = await handles.get_or_raise(Handle.handle_id.eq("h1"), consistent=True)
     assert (stored.name, stored.uses, calls) == ("bo", 1, ["bo"])
     stored.name = "cy"
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="audit record"):
+    with pytest.raises(dynamoxy.AfterHookError, match="audit record"):
         await handles.save(stored)
     assert calls == ["bo", "cy"]
     assert (await handles.verify_unique()).ok

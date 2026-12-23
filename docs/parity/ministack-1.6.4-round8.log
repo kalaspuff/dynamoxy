@@ -1,0 +1,953 @@
+# dynamoxy DynamoDB probes, round 8, 2026-12-23T14:48:16Z, region eu-north-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
+tables: dynamoxy-probe-5ac911-*
+### setup: create dynamoxy-probe-5ac911-r8b
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8b", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037297, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8b", "TableId": "9389dcce-0493-48cd-8eff-9ca558d6a8c9", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+### setup: create dynamoxy-probe-5ac911-r8c
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8c", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037297, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8c", "TableId": "7c422093-8786-4aeb-b864-b64a4ff10262", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+### setup: create dynamoxy-probe-5ac911-r8o
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+### setup: create dynamoxy-probe-5ac911-r8w
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8w", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8w", "TableId": "2fa7afae-82cc-40d3-9df7-72da5e018401", "BillingModeSummary": {"BillingMode": "PROVISIONED"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+
+## How long a token lasts (asked again after 5 and 11.5 minutes)
+### setup: item window-again, a = 1
+exit: 0
+body: b'{}'
+
+### window-again-0: at 0 s: ADD n 1 with the condition a = 2, which fails
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
+
+### setup: item window-late, a = 1
+exit: 0
+body: b'{}'
+
+### window-late-0: at 0 s: ADD n 1 with the condition a = 2, which fails
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
+
+### setup: item window-plain, a = 1
+exit: 0
+body: b'{}'
+
+### window-plain-0: at 0 s: ADD n 1
+exit: 0
+body: b'{}'
+
+### window-once-0: at 0 s: the first request of another token (a = 2 fails), which is not asked again before the end
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
+
+## Point-in-time recovery, enabled now and asked for a restore once five minutes are over
+### pitr8-enable: UpdateContinuousBackups: enable
+exit: 0
+out: {"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798037305.0, "LatestRestorableDateTime": 1798037305.0}}}
+body: b'{"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798037305.0, "LatestRestorableDateTime": 1798037305.0}}}'
+
+## BatchGetItem of more than 1 MB of a partition (ADR 0058)
+loaded load00 in 1 requests
+loaded load01 in 1 requests
+loaded load02 in 1 requests
+loaded load03 in 1 requests
+loaded load04 in 1 requests
+loaded load05 in 1 requests
+loaded load06 in 1 requests
+loaded load07 in 1 requests
+### load-whole: Query counting the items of partition whole
+exit: 0
+out: 30
+
+### load-large: Query counting the items of partition large
+exit: 0
+out: 6
+
+### load-exact: Query counting the items of partition exact
+exit: 0
+out: 5
+
+### load-under: Query counting the items of partition under
+exit: 0
+out: 5
+
+### load-small: Query counting the items of partition small
+exit: 0
+out: 100
+
+### bg-whole: BatchGetItem of 30 items of 100 KB in one partition
+exit: 0
+out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
+
+### bg-whole-again: BatchGetItem of the same 30, again
+exit: 0
+out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
+
+### bg-whole-reversed: BatchGetItem of the same 30, the keys in the other order
+exit: 0
+out: {"count": 30, "returned": ["whole/29", "whole/28", "whole/27", "whole/26", "whole/25", "whole/24", "whole/23", "whole/22", "whole/21", "whole/20", "whole/19", "whole/18", "whole/17", "whole/16", "whole/15", "whole/14", "whole/13", "whole/12", "whole/11", "whole/10", "whole/09", "whole/08", "whole/07", "whole/06", "whole/05", "whole/04", "whole/03", "whole/02", "whole/01", "whole/00"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
+
+### bg-whole-consistent: BatchGetItem of the same 30, with ConsistentRead
+exit: 0
+out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 750.0}]}
+
+### bg-whole-projection: BatchGetItem of the same 30, projecting only their keys
+exit: 0
+out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
+
+### bg-whole-missing: BatchGetItem of 15 of them, then 5 keys without an item in that partition
+exit: 0
+out: {"count": 15, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 190.0}]}
+
+### bg-spread: BatchGetItem of 30 items of 100 KB in 30 partitions
+exit: 0
+out: {"count": 30, "returned": ["spread00/1", "spread01/1", "spread02/1", "spread03/1", "spread04/1", "spread05/1", "spread06/1", "spread07/1", "spread08/1", "spread09/1", "spread10/1", "spread11/1", "spread12/1", "spread13/1", "spread14/1", "spread15/1", "spread16/1", "spread17/1", "spread18/1", "spread19/1", "spread20/1", "spread21/1", "spread22/1", "spread23/1", "spread24/1", "spread25/1", "spread26/1", "spread27/1", "spread28/1", "spread29/1"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
+
+### bg-spread-projection: BatchGetItem of the same, projecting only their keys
+exit: 0
+out: {"count": 30, "returned": ["spread00/1", "spread01/1", "spread02/1", "spread03/1", "spread04/1", "spread05/1", "spread06/1", "spread07/1", "spread08/1", "spread09/1", "spread10/1", "spread11/1", "spread12/1", "spread13/1", "spread14/1", "spread15/1", "spread16/1", "spread17/1", "spread18/1", "spread19/1", "spread20/1", "spread21/1", "spread22/1", "spread23/1", "spread24/1", "spread25/1", "spread26/1", "spread27/1", "spread28/1", "spread29/1"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
+
+### bg-mixed: BatchGetItem of 14 items of 100 KB in one partition, 14 in 14 partitions, and 6 of 300 KB in another one
+exit: 0
+out: {"count": 34, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "spread00/1", "spread01/1", "spread02/1", "spread03/1", "spread04/1", "spread05/1", "spread06/1", "spread07/1", "spread08/1", "spread09/1", "spread10/1", "spread11/1", "spread12/1", "spread13/1", "large/00", "large/01", "large/02", "large/03", "large/04", "large/05"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 575.0}]}
+
+### bg-large: BatchGetItem of 6 items of 300 KB in one partition (does the item that crosses 1 MB come back?)
+exit: 0
+out: {"count": 6, "returned": ["large/00", "large/01", "large/02", "large/03", "large/04", "large/05"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 225.0}]}
+
+### bg-exact: BatchGetItem of 4 items of exactly 1 MiB together, then a small one, in one partition
+exit: 0
+out: {"count": 5, "returned": ["exact/00", "exact/01", "exact/02", "exact/03", "exact/04"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 128.5}]}
+
+### bg-under: BatchGetItem of 4 items of 1 MiB less one byte together, then a small one
+exit: 0
+out: {"count": 5, "returned": ["under/00", "under/01", "under/02", "under/03", "under/04"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 128.5}]}
+
+### bg-small: BatchGetItem of control: 100 items of 4 KB in one partition
+exit: 0
+out: {"count": 100, "returned": ["small/00", "small/01", "small/02", "small/03", "small/04", "small/05", "small/06", "small/07", "small/08", "small/09", "small/10", "small/11", "small/12", "small/13", "small/14", "small/15", "small/16", "small/17", "small/18", "small/19", "small/20", "small/21", "small/22", "small/23", "small/24", "small/25", "small/26", "small/27", "small/28", "small/29", "small/30", "small/31", "small/32", "small/33", "small/34", "small/35", "small/36", "small/37", "small/38", "small/39", "small/40", "small/41", "small/42", "small/43", "small/44", "small/45", "small/46", "small/47", "small/48", "small/49", "small/50", "small/51", "small/52", "small/53", "small/54", "small/55", "small/56", "small/57", "small/58", "small/59", "small/60", "small/61", "small/62", "small/63", "small/64", "small/65", "small/66", "small/67", "small/68", "small/69", "small/70", "small/71", "small/72", "small/73", "small/74", "small/75", "small/76", "small/77", "small/78", "small/79", "small/80", "small/81", "small/82", "small/83", "small/84", "small/85", "small/86", "small/87", "small/88", "small/89", "small/90", "small/91", "small/92", "small/93", "small/94", "small/95", "small/96", "small/97", "small/98", "small/99"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 50.0}]}
+
+### bg-two-tables: BatchGetItem of 8 items of 100 KB of a partition key value in each of two tables
+exit: 0
+out: {"count": 16, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 100.0}, {"TableName": "dynamoxy-probe-5ac911-r8c", "CapacityUnits": 100.0}]}
+
+## ADD and DELETE of a set that is a list's element, sent twice
+### setup: item set-delete-empties
+exit: 0
+body: b'{}'
+
+### setup: item set-delete-empties-tx
+exit: 0
+body: b'{}'
+
+### set-delete-empties-1: UpdateItem DELETE l[0] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-empties"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x"]}, {"SS": ["x", "y"]}]}}, time 1, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-empties"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-empties"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}]}}}'
+
+### set-delete-empties-2: UpdateItem DELETE l[0] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-empties"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x"]}, {"SS": ["x", "y"]}]}}, time 2, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-empties"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-empties"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}'
+
+### set-delete-empties-tx-1: the same in TransactWriteItems, time 1
+exit: 0
+body: b'{}'
+
+### set-delete-empties-tx-1-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-empties-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-empties-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}]}}}'
+
+### set-delete-empties-tx-2: the same in TransactWriteItems, time 2
+exit: 0
+body: b'{}'
+
+### set-delete-empties-tx-2-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-empties-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-empties-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}'
+
+### setup: item set-delete-keeps
+exit: 0
+body: b'{}'
+
+### setup: item set-delete-keeps-tx
+exit: 0
+body: b'{}'
+
+### set-delete-keeps-1: UpdateItem DELETE l[0] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-keeps"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}, {"SS": ["x"]}]}}, time 1, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-keeps"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-keeps"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}'
+
+### set-delete-keeps-2: UpdateItem DELETE l[0] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-keeps"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}, {"SS": ["x"]}]}}, time 2, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-keeps"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-keeps"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}'
+
+### set-delete-keeps-tx-1: the same in TransactWriteItems, time 1
+exit: 0
+body: b'{}'
+
+### set-delete-keeps-tx-1-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-keeps-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-keeps-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}'
+
+### set-delete-keeps-tx-2: the same in TransactWriteItems, time 2
+exit: 0
+body: b'{}'
+
+### set-delete-keeps-tx-2-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-keeps-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-keeps-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}'
+
+### setup: item set-delete-absent
+exit: 0
+body: b'{}'
+
+### setup: item set-delete-absent-tx
+exit: 0
+body: b'{}'
+
+### set-delete-absent-1: UpdateItem DELETE l[0] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-absent"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}, time 1, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-absent"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-absent"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}'
+
+### set-delete-absent-2: UpdateItem DELETE l[0] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-absent"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}, time 2, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-absent"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-absent"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}'
+
+### set-delete-absent-tx-1: the same in TransactWriteItems, time 1
+exit: 0
+body: b'{}'
+
+### set-delete-absent-tx-1-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-absent-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-absent-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}'
+
+### set-delete-absent-tx-2: the same in TransactWriteItems, time 2
+exit: 0
+body: b'{}'
+
+### set-delete-absent-tx-2-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-absent-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-absent-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}'
+
+### setup: item set-delete-past-end
+exit: 0
+body: b'{}'
+
+### setup: item set-delete-past-end-tx
+exit: 0
+body: b'{}'
+
+### set-delete-past-end-1: UpdateItem DELETE l[5] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}, time 1, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}'
+
+### set-delete-past-end-2: UpdateItem DELETE l[5] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}, time 2, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}'
+
+### set-delete-past-end-tx-1: the same in TransactWriteItems, time 1
+exit: 0
+body: b'{}'
+
+### set-delete-past-end-tx-1-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-past-end-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-past-end-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}'
+
+### set-delete-past-end-tx-2: the same in TransactWriteItems, time 2
+exit: 0
+body: b'{}'
+
+### set-delete-past-end-tx-2-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-past-end-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-past-end-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}}'
+
+### setup: item set-add
+exit: 0
+body: b'{}'
+
+### setup: item set-add-tx
+exit: 0
+body: b'{}'
+
+### set-add-1: UpdateItem ADD l[0] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-add"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}, time 1, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-add"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}, {"SS": ["x"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-add"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}, {"SS": ["x"]}]}}}'
+
+### set-add-2: UpdateItem ADD l[0] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-add"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}, time 2, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-add"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}, {"SS": ["x"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-add"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}, {"SS": ["x"]}]}}}'
+
+### set-add-tx-1: the same in TransactWriteItems, time 1
+exit: 0
+body: b'{}'
+
+### set-add-tx-1-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-add-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}, {"SS": ["x"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-add-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}, {"SS": ["x"]}]}}}'
+
+### set-add-tx-2: the same in TransactWriteItems, time 2
+exit: 0
+body: b'{}'
+
+### set-add-tx-2-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-add-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}, {"SS": ["x"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-add-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}, {"SS": ["x"]}]}}}'
+
+### setup: item set-add-past-end
+exit: 0
+body: b'{}'
+
+### setup: item set-add-past-end-tx
+exit: 0
+body: b'{}'
+
+### set-add-past-end-1: UpdateItem ADD l[5] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-add-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}, time 1, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-add-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-add-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}'
+
+### set-add-past-end-2: UpdateItem ADD l[5] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-add-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}, time 2, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-add-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}, {"SS": ["x"]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-add-past-end"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}, {"SS": ["x"]}]}}}'
+
+### set-add-past-end-tx-1: the same in TransactWriteItems, time 1
+exit: 0
+body: b'{}'
+
+### set-add-past-end-tx-1-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-add-past-end-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-add-past-end-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}]}}}'
+
+### set-add-past-end-tx-2: the same in TransactWriteItems, time 2
+exit: 0
+body: b'{}'
+
+### set-add-past-end-tx-2-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-add-past-end-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}, {"SS": ["x"]}]}}}
+body: b'{"Item": {"pk": {"S": "set-add-past-end-tx"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}, {"SS": ["x"]}, {"SS": ["x"]}]}}}'
+
+### setup: item set-delete-in-map
+exit: 0
+body: b'{}'
+
+### setup: item set-delete-in-map-tx
+exit: 0
+body: b'{}'
+
+### set-delete-in-map-1: UpdateItem DELETE l[0].tags :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {"tags": {"SS": ["x"]}}}, {"M": {"tags": {"SS": ["x", "y"]}}}]}}, time 1, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {}}, {"M": {"tags": {"SS": ["x", "y"]}}}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {}}, {"M": {"tags": {"SS": ["x", "y"]}}}]}}}'
+
+### set-delete-in-map-2: UpdateItem DELETE l[0].tags :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {"tags": {"SS": ["x"]}}}, {"M": {"tags": {"SS": ["x", "y"]}}}]}}, time 2, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {}}, {"M": {"tags": {"SS": ["x", "y"]}}}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {}}, {"M": {"tags": {"SS": ["x", "y"]}}}]}}}'
+
+### set-delete-in-map-tx-1: the same in TransactWriteItems, time 1
+exit: 0
+body: b'{}'
+
+### set-delete-in-map-tx-1-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-in-map-tx"}, "sk": {"S": "1"}, "l": {"L": [{"M": {}}, {"M": {"tags": {"SS": ["x", "y"]}}}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-in-map-tx"}, "sk": {"S": "1"}, "l": {"L": [{"M": {}}, {"M": {"tags": {"SS": ["x", "y"]}}}]}}}'
+
+### set-delete-in-map-tx-2: the same in TransactWriteItems, time 2
+exit: 0
+body: b'{}'
+
+### set-delete-in-map-tx-2-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-in-map-tx"}, "sk": {"S": "1"}, "l": {"L": [{"M": {}}, {"M": {"tags": {"SS": ["x", "y"]}}}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-in-map-tx"}, "sk": {"S": "1"}, "l": {"L": [{"M": {}}, {"M": {"tags": {"SS": ["x", "y"]}}}]}}}'
+
+### setup: item set-add-in-map
+exit: 0
+body: b'{}'
+
+### setup: item set-add-in-map-tx
+exit: 0
+body: b'{}'
+
+### set-add-in-map-1: UpdateItem ADD l[0].tags :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-add-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {}}, {"M": {}}]}}, time 1, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-add-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {"tags": {"SS": ["x"]}}}, {"M": {}}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-add-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {"tags": {"SS": ["x"]}}}, {"M": {}}]}}}'
+
+### set-add-in-map-2: UpdateItem ADD l[0].tags :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-add-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {}}, {"M": {}}]}}, time 2, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-add-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {"tags": {"SS": ["x"]}}}, {"M": {}}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-add-in-map"}, "sk": {"S": "1"}, "l": {"L": [{"M": {"tags": {"SS": ["x"]}}}, {"M": {}}]}}}'
+
+### set-add-in-map-tx-1: the same in TransactWriteItems, time 1
+exit: 0
+body: b'{}'
+
+### set-add-in-map-tx-1-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-add-in-map-tx"}, "sk": {"S": "1"}, "l": {"L": [{"M": {"tags": {"SS": ["x"]}}}, {"M": {}}]}}}
+body: b'{"Item": {"pk": {"S": "set-add-in-map-tx"}, "sk": {"S": "1"}, "l": {"L": [{"M": {"tags": {"SS": ["x"]}}}, {"M": {}}]}}}'
+
+### set-add-in-map-tx-2: the same in TransactWriteItems, time 2
+exit: 0
+body: b'{}'
+
+### set-add-in-map-tx-2-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-add-in-map-tx"}, "sk": {"S": "1"}, "l": {"L": [{"M": {"tags": {"SS": ["x"]}}}, {"M": {}}]}}}
+body: b'{"Item": {"pk": {"S": "set-add-in-map-tx"}, "sk": {"S": "1"}, "l": {"L": [{"M": {"tags": {"SS": ["x"]}}}, {"M": {}}]}}}'
+
+### setup: item set-delete-nested-list
+exit: 0
+body: b'{}'
+
+### setup: item set-delete-nested-list-tx
+exit: 0
+body: b'{}'
+
+### set-delete-nested-list-1: UpdateItem DELETE l[0][0] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-nested-list"}, "sk": {"S": "1"}, "l": {"L": [{"L": [{"SS": ["x"]}, {"SS": ["x", "y"]}]}]}}, time 1, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-nested-list"}, "sk": {"S": "1"}, "l": {"L": [{"L": [{"SS": ["x", "y"]}]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-nested-list"}, "sk": {"S": "1"}, "l": {"L": [{"L": [{"SS": ["x", "y"]}]}]}}}'
+
+### set-delete-nested-list-2: UpdateItem DELETE l[0][0] :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-nested-list"}, "sk": {"S": "1"}, "l": {"L": [{"L": [{"SS": ["x"]}, {"SS": ["x", "y"]}]}]}}, time 2, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-nested-list"}, "sk": {"S": "1"}, "l": {"L": [{"L": [{"SS": ["y"]}]}]}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-nested-list"}, "sk": {"S": "1"}, "l": {"L": [{"L": [{"SS": ["y"]}]}]}}}'
+
+### set-delete-nested-list-tx-1: the same in TransactWriteItems, time 1
+exit: 0
+body: b'{}'
+
+### set-delete-nested-list-tx-1-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-nested-list-tx"}, "sk": {"S": "1"}, "l": {"L": [{"L": [{"SS": ["x", "y"]}]}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-nested-list-tx"}, "sk": {"S": "1"}, "l": {"L": [{"L": [{"SS": ["x", "y"]}]}]}}}'
+
+### set-delete-nested-list-tx-2: the same in TransactWriteItems, time 2
+exit: 0
+body: b'{}'
+
+### set-delete-nested-list-tx-2-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-nested-list-tx"}, "sk": {"S": "1"}, "l": {"L": [{"L": [{"SS": ["y"]}]}]}}}
+body: b'{"Item": {"pk": {"S": "set-delete-nested-list-tx"}, "sk": {"S": "1"}, "l": {"L": [{"L": [{"SS": ["y"]}]}]}}}'
+
+### setup: item set-delete-top
+exit: 0
+body: b'{}'
+
+### setup: item set-delete-top-tx
+exit: 0
+body: b'{}'
+
+### set-delete-top-1: UpdateItem DELETE tags :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-top"}, "sk": {"S": "1"}, "tags": {"SS": ["x"]}}, time 1, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-top"}, "sk": {"S": "1"}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-top"}, "sk": {"S": "1"}}}'
+
+### set-delete-top-2: UpdateItem DELETE tags :s ({":s": {"SS": ["x"]}}) of {"pk": {"S": "set-delete-top"}, "sk": {"S": "1"}, "tags": {"SS": ["x"]}}, time 2, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "set-delete-top"}, "sk": {"S": "1"}}}
+body: b'{"Attributes": {"pk": {"S": "set-delete-top"}, "sk": {"S": "1"}}}'
+
+### set-delete-top-tx-1: the same in TransactWriteItems, time 1
+exit: 0
+body: b'{}'
+
+### set-delete-top-tx-1-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-top-tx"}, "sk": {"S": "1"}}}
+body: b'{"Item": {"pk": {"S": "set-delete-top-tx"}, "sk": {"S": "1"}}}'
+
+### set-delete-top-tx-2: the same in TransactWriteItems, time 2
+exit: 0
+body: b'{}'
+
+### set-delete-top-tx-2-get: GetItem after it
+exit: 0
+out: {"Item": {"pk": {"S": "set-delete-top-tx"}, "sk": {"S": "1"}}}
+body: b'{"Item": {"pk": {"S": "set-delete-top-tx"}, "sk": {"S": "1"}}}'
+
+### setup: item set-partiql
+exit: 0
+body: b'{}'
+
+### set-partiql-delete-1: PartiQL SET l[0] = set_delete(l[0], <<'x'>>) of l = [{x}, {x, y}], time 1
+exit: 0
+out: {"Items": [{"pk": {"S": "set-partiql"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}]}}]}
+body: b'{"Items": [{"pk": {"S": "set-partiql"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x", "y"]}]}}]}'
+
+### set-partiql-delete-2: PartiQL SET l[0] = set_delete(l[0], <<'x'>>) of l = [{x}, {x, y}], time 2
+exit: 0
+out: {"Items": [{"pk": {"S": "set-partiql"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}]}
+body: b'{"Items": [{"pk": {"S": "set-partiql"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["y"]}]}}]}'
+
+### setup: item set-partiql
+exit: 0
+body: b'{}'
+
+### set-partiql-add-1: PartiQL SET l[5] = set_add(l[5], <<'x'>>) of l = [{x}, {x, y}], time 1
+exit: 0
+out: {"Items": [{"pk": {"S": "set-partiql"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x"]}, {"SS": ["x", "y"]}, {"SS": ["x"]}]}}]}
+body: b'{"Items": [{"pk": {"S": "set-partiql"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x"]}, {"SS": ["x", "y"]}, {"SS": ["x"]}]}}]}'
+
+### set-partiql-add-2: PartiQL SET l[5] = set_add(l[5], <<'x'>>) of l = [{x}, {x, y}], time 2
+exit: 0
+out: {"Items": [{"pk": {"S": "set-partiql"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x"]}, {"SS": ["x", "y"]}, {"SS": ["x"]}, {"SS": ["x"]}]}}]}
+body: b'{"Items": [{"pk": {"S": "set-partiql"}, "sk": {"S": "1"}, "l": {"L": [{"SS": ["x"]}, {"SS": ["x", "y"]}, {"SS": ["x"]}, {"SS": ["x"]}]}}]}'
+
+## UPDATED_OLD of what an update removes, sent twice
+### setup: item old
+exit: 0
+body: b'{}'
+
+### old-remove-1: UpdateItem REMOVE code, UPDATED_OLD, time 1
+exit: 0
+out: {"Attributes": {"code": {"S": "c"}}}
+body: b'{"Attributes": {"code": {"S": "c"}}}'
+
+### old-delete-1: UpdateItem DELETE tags {x}, UPDATED_OLD, time 1
+exit: 0
+out: {"Attributes": {"tags": {"SS": ["x"]}}}
+body: b'{"Attributes": {"tags": {"SS": ["x"]}}}'
+
+### old-set-remove-1: UpdateItem SET fresh = :f REMOVE note, UPDATED_OLD, time 1
+exit: 0
+out: {"Attributes": {"note": {"S": "n"}}}
+body: b'{"Attributes": {"note": {"S": "n"}}}'
+
+### old-remove-2: UpdateItem REMOVE code, UPDATED_OLD, time 2
+exit: 0
+body: b'{}'
+
+### old-delete-2: UpdateItem DELETE tags {x}, UPDATED_OLD, time 2
+exit: 0
+body: b'{}'
+
+### old-set-remove-2: UpdateItem SET fresh = :f REMOVE note, UPDATED_OLD, time 2
+exit: 0
+out: {"Attributes": {"fresh": {"S": "f"}}}
+body: b'{"Attributes": {"fresh": {"S": "f"}}}'
+
+## A nested map with an empty member name
+### member-put: PutItem {"data": {"M": {"": 1}}}
+exit: 0
+body: b'{}'
+
+### member-put-list: PutItem with that map in a list
+exit: 0
+body: b'{}'
+
+### member-update: UpdateItem SET d = :v, :v that map
+exit: 0
+body: b'{}'
+
+### member-filter: Query with the filter d = :v, :v that map
+exit: 0
+out: {"Items": [{"pk": {"S": "member"}, "sk": {"S": "1"}, "data": {"L": [{"M": {"": {"N": "1"}}}]}, "d": {"M": {"": {"N": "1"}}}}], "Count": 1, "ScannedCount": 1, "ConsumedCapacity": null}
+body: b'{"Items": [{"pk": {"S": "member"}, "sk": {"S": "1"}, "data": {"L": [{"M": {"": {"N": "1"}}}]}, "d": {"M": {"": {"N": "1"}}}}], "Count": 1, "ScannedCount": 1}'
+
+### member-batch: BatchWriteItem of that item
+exit: 0
+out: {"UnprocessedItems": {}}
+body: b'{"UnprocessedItems": {}}'
+
+### member-tx-put: TransactWriteItems Put of that item
+exit: 0
+body: b'{}'
+
+### member-tx-update: TransactWriteItems Update SET d = :v, :v that map
+exit: 0
+body: b'{}'
+
+### member-tx-condition: TransactWriteItems Update with that map in its condition
+exit: 0
+body: b'{}'
+
+## Table keys that are empty or too large, in transactions
+### key-pk-big-single: control: PutItem of a key with pk-big
+exit: 255
+err: An error occurred (ValidationException) when calling the PutItem operation: One or more parameter values were invalid: Aggregated size of all hash keys has exceeded the size limit of 2048 bytes
+body: b'{"__type": "ValidationException", "message": "One or more parameter values were invalid: Aggregated size of all hash keys has exceeded the size limit of 2048 bytes"}'
+
+### key-pk-big-put: TransactWriteItems with a key with pk-big: put
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values were invalid: Aggregated size of all hash keys has exceeded the size limit of 2048 bytes
+body: b'{"__type": "ValidationException", "message": "One or more parameter values were invalid: Aggregated size of all hash keys has exceeded the size limit of 2048 bytes"}'
+
+### key-pk-big-update: TransactWriteItems with a key with pk-big: update
+exit: 0
+body: b'{}'
+
+### key-pk-big-delete: TransactWriteItems with a key with pk-big: delete
+exit: 0
+body: b'{}'
+
+### key-pk-big-check: TransactWriteItems with a key with pk-big: check
+exit: 0
+body: b'{}'
+
+### key-pk-big-after-failing: TransactWriteItems with a key with pk-big: after-failing
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values were invalid: Aggregated size of all hash keys has exceeded the size limit of 2048 bytes
+body: b'{"__type": "ValidationException", "message": "One or more parameter values were invalid: Aggregated size of all hash keys has exceeded the size limit of 2048 bytes"}'
+
+### key-pk-big-get: TransactGetItems of that key
+exit: 0
+out: {"Responses": [{}]}
+body: b'{"Responses": [{}]}'
+
+### key-pk-empty-single: control: PutItem of a key with pk-empty
+exit: 255
+err: An error occurred (ValidationException) when calling the PutItem operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk"}'
+
+### key-pk-empty-put: TransactWriteItems with a key with pk-empty: put
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk"}'
+
+### key-pk-empty-update: TransactWriteItems with a key with pk-empty: update
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk"}'
+
+### key-pk-empty-delete: TransactWriteItems with a key with pk-empty: delete
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk"}'
+
+### key-pk-empty-check: TransactWriteItems with a key with pk-empty: check
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk"}'
+
+### key-pk-empty-after-failing: TransactWriteItems with a key with pk-empty: after-failing
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk"}'
+
+### key-pk-empty-get: TransactGetItems of that key
+exit: 0
+out: {"Responses": [{}]}
+body: b'{"Responses": [{}]}'
+
+### key-sk-big-single: control: PutItem of a key with sk-big
+exit: 255
+err: An error occurred (ValidationException) when calling the PutItem operation: One or more parameter values were invalid: Aggregated size of all range keys has exceeded the size limit of 1024 bytes
+body: b'{"__type": "ValidationException", "message": "One or more parameter values were invalid: Aggregated size of all range keys has exceeded the size limit of 1024 bytes"}'
+
+### key-sk-big-put: TransactWriteItems with a key with sk-big: put
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values were invalid: Aggregated size of all range keys has exceeded the size limit of 1024 bytes
+body: b'{"__type": "ValidationException", "message": "One or more parameter values were invalid: Aggregated size of all range keys has exceeded the size limit of 1024 bytes"}'
+
+### key-sk-big-update: TransactWriteItems with a key with sk-big: update
+exit: 0
+body: b'{}'
+
+### key-sk-big-delete: TransactWriteItems with a key with sk-big: delete
+exit: 0
+body: b'{}'
+
+### key-sk-big-check: TransactWriteItems with a key with sk-big: check
+exit: 0
+body: b'{}'
+
+### key-sk-big-after-failing: TransactWriteItems with a key with sk-big: after-failing
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values were invalid: Aggregated size of all range keys has exceeded the size limit of 1024 bytes
+body: b'{"__type": "ValidationException", "message": "One or more parameter values were invalid: Aggregated size of all range keys has exceeded the size limit of 1024 bytes"}'
+
+### key-sk-big-get: TransactGetItems of that key
+exit: 0
+out: {"Responses": [{}]}
+body: b'{"Responses": [{}]}'
+
+### key-sk-empty-single: control: PutItem of a key with sk-empty
+exit: 255
+err: An error occurred (ValidationException) when calling the PutItem operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk"}'
+
+### key-sk-empty-put: TransactWriteItems with a key with sk-empty: put
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk"}'
+
+### key-sk-empty-update: TransactWriteItems with a key with sk-empty: update
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk"}'
+
+### key-sk-empty-delete: TransactWriteItems with a key with sk-empty: delete
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk"}'
+
+### key-sk-empty-check: TransactWriteItems with a key with sk-empty: check
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk"}'
+
+### key-sk-empty-after-failing: TransactWriteItems with a key with sk-empty: after-failing
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk
+body: b'{"__type": "ValidationException", "message": "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: sk"}'
+
+### key-sk-empty-get: TransactGetItems of that key
+exit: 0
+out: {"Responses": [{}]}
+body: b'{"Responses": [{}]}'
+
+## ClientRequestToken of requests refused otherwise than for a condition, and of ExecuteTransaction
+### tok8-reason-first: a transaction cancelled with a ValidationError reason (pk a number), with a new token
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]", "CancellationReasons": [{"Code": "ValidationError", "Message": "One or more parameter values were invalid: Type mismatch for key pk expected: S actual: N"}]}'
+
+### tok8-reason-other: another request, which would be taken, with that token
+exit: 0
+body: b'{}'
+
+### tok8-reason-same: the first request again
+exit: 255
+err: An error occurred (IdempotentParameterMismatchException) when calling the TransactWriteItems operation: Specified idempotent token was used with different request parameters within the idempotency window
+body: b'{"__type": "IdempotentParameterMismatchException", "message": "Specified idempotent token was used with different request parameters within the idempotency window"}'
+
+### tok8-whole-first: a transaction refused as a whole (an item over 400 KB), with a new token
+exit: 255
+err: An error occurred (ValidationException) when calling the TransactWriteItems operation: Item size has exceeded the maximum allowed size
+body: b'{"__type": "ValidationException", "message": "Item size has exceeded the maximum allowed size"}'
+
+### tok8-whole-other: another request, which would be taken, with that token
+exit: 0
+body: b'{}'
+
+### setup: item tok8-partiql, a = 1
+exit: 0
+body: b'{}'
+
+### tok8-partiql-first: ExecuteTransaction UPDATE ... SET c = 1 whose condition (a = 2) fails, with a new token
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the ExecuteTransaction operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailedException]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailedException]", "CancellationReasons": [{"Code": "ConditionalCheckFailedException", "Message": "The conditional request failed"}]}'
+
+### tok8-partiql-other: another one (SET c = 9) with that token
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the ExecuteTransaction operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailedException]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailedException]", "CancellationReasons": [{"Code": "ConditionalCheckFailedException", "Message": "The conditional request failed"}]}'
+
+### tok8-partiql-write: a TransactWriteItems with that token
+exit: 0
+body: b'{}'
+
+### setup: item tok8-partiql, a = 2
+exit: 0
+body: b'{}'
+
+### tok8-partiql-same: the first one again, its condition now holding
+exit: 255
+err: An error occurred (IdempotentParameterMismatchException) when calling the ExecuteTransaction operation: Specified idempotent token was used with different request parameters within the idempotency window
+body: b'{"__type": "IdempotentParameterMismatchException", "message": "Specified idempotent token was used with different request parameters within the idempotency window"}'
+
+### tok8-partiql-get: GetItem of that item
+exit: 0
+out: {"Item": {"pk": {"S": "tok8-partiql"}, "sk": {"S": "1"}, "a": {"N": "2"}}}
+body: b'{"Item": {"pk": {"S": "tok8-partiql"}, "sk": {"S": "1"}, "a": {"N": "2"}}}'
+
+## ClientRequestToken of transactions cancelled for a TransactionConflict: ten at once on the same 100 items
+try 1: 0 cancelled for a conflict so far
+try 2: 0 cancelled for a conflict so far
+try 3: 0 cancelled for a conflict so far
+try 4: 0 cancelled for a conflict so far
+try 5: 0 cancelled for a conflict so far
+try 6: 0 cancelled for a conflict so far
+try 7: 0 cancelled for a conflict so far
+try 8: 0 cancelled for a conflict so far
+(tok8-conflict-* not asked: too few conflicts)
+## ClientRequestToken of a transaction throttled on a table with 1 write unit
+(tok8-throttled-other not asked: nothing was throttled)
+(waiting 186 s: the tokens' second request)
+### setup: item window-late, a = 2
+exit: 0
+body: b'{}'
+
+### window-again-300: at 301 s: the identical request, cancelled again
+exit: 255
+err: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]
+body: b'{"__type": "TransactionCanceledException", "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]", "CancellationReasons": [{"Code": "ConditionalCheckFailed", "Message": "The conditional request failed"}]}'
+
+### window-late-300: at 302 s: the identical request, its condition now holding
+exit: 0
+body: b'{}'
+
+### window-plain-300: at 302 s: the identical request of the transaction that was applied
+exit: 0
+body: b'{}'
+
+### window-late-300-get: GetItem: n
+exit: 0
+out: {"Item": {"pk": {"S": "window-late"}, "sk": {"S": "1"}, "a": {"N": "2"}, "n": {"N": "1"}}}
+body: b'{"Item": {"pk": {"S": "window-late"}, "sk": {"S": "1"}, "a": {"N": "2"}, "n": {"N": "1"}}}'
+
+### window-plain-300-get: GetItem: n
+exit: 0
+out: {"Item": {"pk": {"S": "window-plain"}, "sk": {"S": "1"}, "a": {"N": "1"}, "n": {"N": "1"}}}
+body: b'{"Item": {"pk": {"S": "window-plain"}, "sk": {"S": "1"}, "a": {"N": "1"}, "n": {"N": "1"}}}'
+
+## The largest TransactGetItems (taken at 4,000,900 bytes, refused at 4,194,304)
+loaded tg00 in 1 requests
+loaded tg01 in 1 requests
+loaded tg02 in 1 requests
+loaded tg03 in 1 requests
+loaded tg04 in 1 requests
+loaded tg05 in 1 requests
+loaded tg06 in 1 requests
+loaded tg07 in 1 requests
+loaded tg08 in 1 requests
+loaded tg09 in 1 requests
+TransactGetItems of eleven items of 4097602 bytes: taken
+TransactGetItems of eleven items of 4145953 bytes: taken
+TransactGetItems of eleven items of 4170128 bytes: taken
+TransactGetItems of eleven items of 4182216 bytes: taken
+TransactGetItems of eleven items of 4188260 bytes: taken
+TransactGetItems of eleven items of 4191282 bytes: taken
+TransactGetItems of eleven items of 4192793 bytes: taken
+TransactGetItems of eleven items of 4193548 bytes: taken
+TransactGetItems of eleven items of 4193926 bytes: taken
+TransactGetItems of eleven items of 4194115 bytes: taken
+TransactGetItems of eleven items of 4194209 bytes: taken
+TransactGetItems of eleven items of 4194256 bytes: taken
+tget-limit: the largest taken 4194256, the smallest refused 4194304
+(waiting 96 s: more than five minutes of point-in-time recovery)
+### pitr8-window: DescribeContinuousBackups 7 minutes after enabling it
+exit: 0
+out: {"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798037305.0, "LatestRestorableDateTime": 1798037421.2572727}}}
+body: b'{"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798037305.0, "LatestRestorableDateTime": 1798037421.2572727}}}'
+
+### pitr8-now: RestoreTableToPointInTime at the current time, after the latest restorable time
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-pitr8-now", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "CREATING", "CreationDateTime": 1798037721, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 1600, "ItemCount": 8, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-pitr8-now", "TableId": "4fa3f6fd-d0ce-4692-a2eb-cd2db1359200", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "RestoreSummary": {"SourceTableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8c", "RestoreDateTime": 1798037721.0, "RestoreInProgress": true}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-pitr8-now", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableStatus": "CREATING", "CreationDateTime": 1798037721, "ItemCount": 8, "TableSizeBytes": 1600, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-pitr8-now", "TableId": "4fa3f6fd-d0ce-4692-a2eb-cd2db1359200", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "RestoreSummary": {"SourceTableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8c", "RestoreDateTime": 1798037721.0, "RestoreInProgress": true}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+
+### pitr8-future: the same an hour from now
+exit: 255
+err: An error occurred (InvalidRestoreTimeException) when calling the RestoreTableToPointInTime operation: RestoreDateTime '2026-12-23T15:55:22Z' must be within EarliestRestorableDateTime '2026-12-23T14:48:25Z' and LatestRestorableDateTime '2026-12-23T14:50:22.531Z' for table 'dynamoxy-probe-5ac911-r8c'
+body: b'{"__type": "InvalidRestoreTimeException", "message": "RestoreDateTime \'2026-12-23T15:55:22Z\' must be within EarliestRestorableDateTime \'2026-12-23T14:48:25Z\' and LatestRestorableDateTime \'2026-12-23T14:50:22.531Z\' for table \'dynamoxy-probe-5ac911-r8c\'"}'
+
+### pitr8-before: the same a day ago, before the earliest restorable time
+exit: 255
+err: An error occurred (InvalidRestoreTimeException) when calling the RestoreTableToPointInTime operation: RestoreDateTime '2026-12-22T14:55:22Z' must be within EarliestRestorableDateTime '2026-12-23T14:48:25Z' and LatestRestorableDateTime '2026-12-23T14:50:23.131Z' for table 'dynamoxy-probe-5ac911-r8c'
+body: b'{"__type": "InvalidRestoreTimeException", "message": "RestoreDateTime \'2026-12-22T14:55:22Z\' must be within EarliestRestorableDateTime \'2026-12-23T14:48:25Z\' and LatestRestorableDateTime \'2026-12-23T14:50:23.131Z\' for table \'dynamoxy-probe-5ac911-r8c\'"}'
+
+(waiting 267 s: the end of ten minutes from the tokens' first requests, not from their second)
+### window-again-690: at 690 s: another request with the token cancelled at 0 and 300 s
+exit: 0
+body: b'{}'
+
+### window-once-690: at 690 s: another request with the token cancelled at 0 s alone
+exit: 0
+body: b'{}'
+
+### window-late-690: at 691 s: the identical request, cancelled at 0 s and applied at 300 s
+exit: 0
+body: b'{}'
+
+### window-plain-690: at 691 s: the identical request, applied at 0 s and repeated at 300 s
+exit: 0
+body: b'{}'
+
+### window-late-690-get: GetItem: n (2 when it was applied anew)
+exit: 0
+out: {"Item": {"pk": {"S": "window-late"}, "sk": {"S": "1"}, "a": {"N": "2"}, "n": {"N": "1"}}}
+body: b'{"Item": {"pk": {"S": "window-late"}, "sk": {"S": "1"}, "a": {"N": "2"}, "n": {"N": "1"}}}'
+
+### window-plain-690-get: GetItem: n (2 when it was applied anew)
+exit: 0
+out: {"Item": {"pk": {"S": "window-plain"}, "sk": {"S": "1"}, "a": {"N": "1"}, "n": {"N": "2"}}}
+body: b'{"Item": {"pk": {"S": "window-plain"}, "sk": {"S": "1"}, "a": {"N": "1"}, "n": {"N": "2"}}}'
+
+## On-demand limits as DescribeTable shows them, set, set again, one of two changed, and removed with -1
+### limits-created: DescribeTable: limits 100/50 of the table and 80/40 of its index, from CreateTable
+exit: 0
+out: {"status": "ACTIVE", "table": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}, "index": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "keys": ["IndexName", "KeySchema", "Projection", "IndexStatus", "ProvisionedThroughput", "IndexSizeBytes", "ItemCount", "IndexArn", "OnDemandThroughput"]}
+
+### limits-same: UpdateTable with the limits the table has
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+
+### limits-one: UpdateTable with MaxWriteRequestUnits=60 alone
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+
+### limits-one-described: DescribeTable: after it
+exit: 0
+out: {"status": "ACTIVE", "table": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "index": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "keys": ["IndexName", "KeySchema", "Projection", "IndexStatus", "ProvisionedThroughput", "IndexSizeBytes", "ItemCount", "IndexArn", "OnDemandThroughput"]}
+
+### limits-index-one: UpdateTable with MaxReadRequestUnits=90 alone for the index
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+
+### limits-index-one-described: DescribeTable: after it
+exit: 0
+out: {"status": "ACTIVE", "table": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "index": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "keys": ["IndexName", "KeySchema", "Projection", "IndexStatus", "ProvisionedThroughput", "IndexSizeBytes", "ItemCount", "IndexArn", "OnDemandThroughput"]}
+
+### limits-removed: UpdateTable with MaxReadRequestUnits=-1 for the table
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+
+### limits-removed-described: DescribeTable: after it
+exit: 0
+out: {"status": "ACTIVE", "table": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "index": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "keys": ["IndexName", "KeySchema", "Projection", "IndexStatus", "ProvisionedThroughput", "IndexSizeBytes", "ItemCount", "IndexArn", "OnDemandThroughput"]}
+
+### limits-all-removed: UpdateTable with -1 for both limits of both
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+
+### limits-all-removed-described: DescribeTable: after it
+exit: 0
+out: {"status": "ACTIVE", "table": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "index": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "keys": ["IndexName", "KeySchema", "Projection", "IndexStatus", "ProvisionedThroughput", "IndexSizeBytes", "ItemCount", "IndexArn", "OnDemandThroughput"]}
+
+## cleanup
+deleted dynamoxy-probe-5ac911-r8b
+deleted dynamoxy-probe-5ac911-r8c
+deleted dynamoxy-probe-5ac911-r8o
+deleted dynamoxy-probe-5ac911-r8w
+deleted dynamoxy-probe-5ac911-pitr8-now

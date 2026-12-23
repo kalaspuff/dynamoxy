@@ -37,10 +37,13 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import os
+import time
 from collections.abc import Awaitable, Callable, Hashable, Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, Protocol
 
-from hypothesis import HealthCheck, event, settings
+import hypothesis
+from hypothesis import HealthCheck, settings
 from hypothesis.stateful import RuleBasedStateMachine
 
 import dynamoxy
@@ -57,6 +60,12 @@ WRITES = frozenset({"PutItem", "UpdateItem", "DeleteItem", "TransactWriteItems",
 PENDING_WRITES = 4
 CANCELS = tuple(f"cancel_{when}_call_{nth}" for when in ("before", "after") for nth in (1, 2, 3))
 FAULTS = ("lose_response", "lose_then_throttle", "throttling", "refuse_connection", "timeout", "conflict", *CANCELS)
+
+
+def event(value: str) -> None:
+    """``hypothesis.event()``, also for a regression test that runs a machine's steps by itself."""
+    if hypothesis.currently_in_test_context():
+        hypothesis.event(value)
 
 
 def machine_settings(examples: int) -> settings:
@@ -136,6 +145,9 @@ class Pending:
     item: dict[str, Any] | None  # the item it left stored, if it was applied (not a delete)
     call: Any = None  # an update's actions and upsert, which tell the same update again
     snapshot: Any = None  # the instance's values when the write was called (ADR 0046)
+    # What a create() wrote to settle an earlier write: on condition of that write's item, which a
+    # put() or save() does not have. It is another write than theirs, and they write again.
+    guarded: bool = False
 
 
 def family(kind: str) -> str:
@@ -302,15 +314,20 @@ class InvariantMachine(RuleBasedStateMachine):
             ),
             logging=dynamoxy.LoggingConfig(enabled=False),
         )
+        # Timestamps from a clock that never goes back, as check_written() expects: the system's may,
+        # when it is set right in between two writes.
+        started, ticks = datetime.now(UTC), time.monotonic()
+        self.client._utcnow = lambda: started + timedelta(seconds=time.monotonic() - ticks)
         self.reference: dict[Any, Any] = {}
         self.race: Any = None
         self.race_items: dict[Any, dict[str, Any]] = {}  # the items after the race
         self.fault: str | None = None
         self.counter = 0
         self.cancel_planned = False  # whether the last cancellation came once the write was planned
-        self.cancel_at_write = False  # whether it cut a write request (not a read after it)
+        self.cancel_answered = False  # whether it came after the write was answered, as its item was read back
         # The values a create/put/save that settles an earlier update writes, by operation (id).
         self.merged: dict[int, Any] = {}
+        self.found: dict[int, Pending] = {}  # the pending write that an operation settles, by operation (id)
 
     def teardown(self) -> None:
         try:
@@ -375,7 +392,7 @@ class InvariantMachine(RuleBasedStateMachine):
         if settling == "canceled":
             predicted = operation.predict(reference, versions, self.valid)
             errors = predicted.errors if isinstance(predicted, Fails) else ()
-            return Fails((dynamoxy.TransactionCanceledError, *errors), "a put replaces a pending update")
+            return Fails((dynamoxy.TransactionCanceledError, *errors), "a pending update of the instance was applied")
         if settling == "write":
             # The instance's own earlier write is stored (ADR 0044): a put()/save(), or a create()
             # of values changed since, writes the instance's values again on the stored version;
@@ -414,25 +431,36 @@ class InvariantMachine(RuleBasedStateMachine):
     def call_of(step: Any) -> Any:
         return (step.chosen, step.upsert) if step.kind == "update" else None
 
+    @staticmethod
+    def refuses_landed(step: Any, held: Held, current: dict[str, Any] | None) -> bool:
+        """Whether the condition of a write fails since ``current`` is what a pending write of its instance left.
+
+        An update requires that no pending update did, and so does a put() or save(), which also
+        requires that no pending put did once an update is pending (it may have settled the update).
+        """
+        landed = {p.kind for p in held.pending if p.item is not None and p.item == current}
+        if step.kind == "update":
+            return "update" in landed
+        return step.kind in ("put", "save") and bool(landed) and any(p.kind == "update" for p in held.pending)
+
     def settling(self, operation: Operation, items: Mapping[Any, dict[str, Any]]) -> str | None:
         """Whether the operation settles one of its instance's pending writes (ADR 0044, ADR 0046).
 
-        ``"nothing"``: it returns as the earlier write left the item (a create of the values it
-        stored, the same update again, a delete of an item that is gone, a repeat of a write by
+        ``"nothing"``: it returns as the earlier write left the item (a create or save of the
+        values it stored, the same update again, a delete of an item that is gone, a repeat of a write by
         key with a token that was applied); ``"write"``: it writes on the item the earlier write
         left (a create/put/save that settles an update writes that item with the fields changed
         since the update was called, :attr:`merged`); ``None``: it finds no pending write of its own.
         """
         self.merged.pop(id(operation), None)
+        self.found.pop(id(operation), None)
         if operation.transaction:
-            # A put or save of an instance whose pending update was applied (its item holds the
-            # update's write id) requires that it does not: the transaction is canceled.
-            for step, held in self.pending_holders(operation):
-                current = items.get(step.key)
-                if step.kind in ("put", "save") and any(
-                    p.kind == "update" and p.item is not None and p.item == current for p in held.pending
-                ):
-                    return "canceled"
+            # A transaction settles nothing: one that finds an earlier update of its instance
+            # stored is canceled.
+            if any(
+                self.refuses_landed(step, held, items.get(step.key)) for step, held in self.pending_holders(operation)
+            ):
+                return "canceled"
             return None
         if getattr(operation.steps[0], "replayed", False):
             return "nothing"
@@ -448,9 +476,25 @@ class InvariantMachine(RuleBasedStateMachine):
         if not matches or current is None:
             return None
         match = matches[-1]
+        if (
+            step.kind in ("put", "save")
+            and not self.refuses_landed(step, held, current)
+            and not step.stale_guards(self.reference)
+            and (step.kind == "put" or step.version == current.get("version"))
+        ):
+            # Nothing tells it of the earlier write (as the guards of unique values that it changed
+            # would): a put() checks no version, and an instance that
+            # took what that write left (cut in what came after it) holds its version. Another write.
+            return None
+        self.found[id(operation)] = match
         if kind == "delete":
             return "write"
-        if step.kind == "create" and match.kind == "put" and step.values == self.value_of(current):
+        if (
+            kind == "put"
+            and match.kind == "put"
+            and (step.kind == "create" or not match.guarded)
+            and step.values in (self.value_of(current), match.snapshot)
+        ):
             return "nothing"
         if step.kind == "update" and match.kind == "update" and match.call == self.call_of(step):
             return "nothing"
@@ -459,6 +503,10 @@ class InvariantMachine(RuleBasedStateMachine):
             # it was called (for an earlier put of the same values, the instance's values).
             self.merged[id(operation)] = self.merge_values(self.value_of(current), step.values, match.snapshot)
         return "write"
+
+    def instance_step(self, kind: str, held: Held) -> Any:
+        """The step that writes a held instance as it is now."""
+        raise NotImplementedError
 
     def merge_values(self, stored: Any, now: Any, then: Any) -> Any:
         """``stored`` with the fields whose value ``now`` differs from ``then`` set to ``now``'s."""
@@ -476,7 +524,7 @@ class InvariantMachine(RuleBasedStateMachine):
         race, fault = self.race, self.fault
         self.race = self.fault = None
         initial = self.reference
-        self.cancel_planned = self.cancel_at_write = False
+        self.cancel_planned = self.cancel_answered = False
         settling = self.settling(operation, before_items)
         planned = self.predict(operation, initial, self.versions_of(before_items), settling=settling)
         raced = written = False
@@ -519,7 +567,7 @@ class InvariantMachine(RuleBasedStateMachine):
 
             remove = self.client.use(race_after_read)
         if fault is not None and fault in CANCELS:
-            remove = self.client.use(self.cancelling(fault))
+            remove = self.client.use(self.cancelling(fault, settling))
         elif fault is not None:
             self.inject(fault)
         snapshots = [self.snapshot(instance) for instance in operation.instances]
@@ -578,26 +626,28 @@ class InvariantMachine(RuleBasedStateMachine):
                 settled=settling,
             )
 
-    def cancelling(self, fault: str) -> dynamoxy.Middleware:
+    def cancelling(self, fault: str, settling: str | None) -> dynamoxy.Middleware:
         """Middleware that cancels the operation's task before its n-th call is sent, or after it answered.
 
         It notes in ``cancel_planned`` whether the write was planned when it cancelled it: its
-        request (or an earlier one) was a write, not a read the planning made first.
+        request (or an earlier one) was a write, not a read the planning made first. The first write
+        of an operation that settles an earlier one is refused, which is how it finds that one: only
+        the next is its own. ``cancel_answered``: whether a write was applied and answered before.
         """
         _, when, _, nth = fault.split("_")
         target = int(nth)
-        calls = 0
+        calls = sent = 0
+        found = 1 if settling in ("nothing", "write") else 0
         wrote = False
 
         async def cancel(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-            nonlocal calls, wrote
+            nonlocal calls, sent, wrote
             calls += 1
             hit = calls == target
             if hit:
-                self.cancel_planned = wrote or request.operation in WRITES
-                # A cut of a later read (an update read back) comes once the write answered: its
-                # outcome is known, and nothing is kept pending.
-                self.cancel_at_write = request.operation in WRITES
+                self.cancel_planned = wrote or sent > found or request.operation in WRITES
+                self.cancel_answered = wrote
+            sent += request.operation in WRITES
             if hit and when == "before":
                 current = asyncio.current_task()
                 assert current is not None
@@ -645,8 +695,8 @@ class InvariantMachine(RuleBasedStateMachine):
             await self.check_store(expected.after)
             self.reference = dict(expected.after)
             await self.check_written(operation, before_items, snapshots, raced=raced, settled=settled)
-            for _, held in holders:
-                held.pending = []
+            for step, held in holders:
+                self.end_pending(step, held, self.found.get(id(operation)), settled)
             return
         if isinstance(error, asyncio.CancelledError):
             assert fault in CANCELS, f"{what} was cancelled without a cancellation: {error!r}"
@@ -658,8 +708,8 @@ class InvariantMachine(RuleBasedStateMachine):
                 assert actual == before, f"{what}: neither applied nor unchanged after a cancellation: {actual}"
             await self.check_store(self.reference)
             await self.check_cancelled(operation, snapshots)
-            if self.cancel_planned and self.cancel_at_write:
-                await self.keep_pending(holders, operation, before_items, snapshots)
+            if self.cancel_planned:
+                await self.keep_pending(holders, operation, before_items, settled)
             return
         if isinstance(error, dynamoxy.WriteOutcomeUnknownError):
             assert fault is not None, f"{what}: an unknown outcome without a fault: {error!r}"
@@ -672,7 +722,7 @@ class InvariantMachine(RuleBasedStateMachine):
                 assert actual == before, f"{what}: neither applied nor unchanged after {error!r}: {actual}"
             await self.check_store(self.reference)
             self.check_unchanged(operation, snapshots, error)
-            await self.keep_pending(holders, operation, before_items, snapshots)
+            await self.keep_pending(holders, operation, before_items, settled)
             return
         allowed: tuple[type[BaseException], ...] = (expected.errors if isinstance(expected, Fails) else ()) + also
         for step in operation.steps:
@@ -698,38 +748,63 @@ class InvariantMachine(RuleBasedStateMachine):
         await self.check_store(before)
         self.check_unchanged(operation, snapshots, error)
 
+    def end_pending(self, step: Any, held: Held, found: Pending | None, settled: str | None) -> None:
+        """What stays pending once a write of a held instance answered: nothing, but for two cases.
+
+        One that found its call applied already wrote nothing, and the other writes may still be on
+        their way. So may they after an update with a token, which may be a repeat of an
+        earlier request; not a delete, since only an item that is gone tells of it.
+        """
+        pending = [entry for entry in held.pending if entry is not found]
+        if step.kind == "delete":
+            pending = []  # the item is gone
+        elif getattr(step, "token", None) is not None:
+            pending = [entry for entry in pending if entry.kind != "delete"]
+        elif settled != "nothing":
+            pending = []
+        held.pending = self.standing_on(step, held, pending)
+
+    def standing_on(self, step: Any, held: Held, pending: list[Pending]) -> list[Pending]:
+        """``pending``, now that the instance holds its item: only what changes from now on is a change since."""
+        if step.kind == "delete" or not held.instance.is_loaded:
+            return pending
+        values = self.instance_step(step.kind, held).values
+        return [dataclasses.replace(entry, snapshot=values) for entry in pending]
+
     async def keep_pending(
         self,
         holders: list[tuple[Any, Held]],
         operation: Operation,
         before_items: Mapping[Any, dict[str, Any]],
-        snapshots: list[Any] | None,
+        settled: str | None,
     ) -> None:
         """Writes of held instances whose outcome is unknown: their next writes may settle them.
 
-        Not when an instance took what the write left (a transaction applied, whose read of the
-        item was cut): it knows the outcome.
+        Also one that was applied and cut in what came after it, whose caller was not told
+        (``cancel_answered``, #449). Its instance may hold what it left: what changes from then on is a
+        change since the pending writes. In a transaction, an instance whose item was not read back
+        does not hold it. Of the writes that were pending before, a transaction that was applied
+        ends all, as does a delete with a token; an update with one, which may be a repeat of an
+        earlier one, ends the deletes.
         """
         if not holders:
             return
         items, _ = await self.items()
-        with_instances = [step for step in operation.steps if step.instance is not None]
         for step, held in holders:
             if writes_nothing(step):
                 continue  # there is nothing to settle
-            if snapshots is not None:
-                snapshot = snapshots[next(i for i, other in enumerate(with_instances) if other is step)]
-                if self.snapshot(held.instance) != snapshot:
-                    continue
             after = items.get(step.key)
             applied = after if after != before_items.get(step.key) else None
-            entry = Pending(
-                family(step.kind),
-                applied,
-                self.call_of(step),
-                step.values,
-            )
+            token = getattr(step, "token", None)
+            if self.cancel_answered and (operation.transaction or (token is not None and step.kind == "delete")):
+                held.pending = []
+            elif self.cancel_answered and token is not None:
+                held.pending = [entry for entry in held.pending if entry.kind != "delete"]
+            guarded = step.kind == "create" and settled == "write"
+            entry = Pending(family(step.kind), applied, self.call_of(step), step.values, guarded)
             held.pending = [*held.pending, entry][-PENDING_WRITES:]
+            if self.cancel_answered:
+                held.pending = self.standing_on(step, held, held.pending)
 
     def snapshot(self, instance: Any) -> Any:
         return (as_dict(instance), instance.is_loaded)

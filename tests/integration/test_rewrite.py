@@ -420,8 +420,9 @@ async def test_an_item_that_keeps_changing_fails_after_some_attempts(
             await theirs.update(Note.note_id.eq(hot), Note.extra.set({"now": time.time_ns()}))
 
     before_each_write(notes.client, update, times=1000)
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError) as caught:
         await notes.rewrite(raise_level)
+    assert "the function writes it itself" in caught.value.__notes__[0]
     failures: list[tuple[type, str]] = []
     result = await notes.rewrite(raise_level, on_error=lambda error, note: failures.append((type(error), note.note_id)))
     assert (result.failed, result.read) == (1, 2)
@@ -443,6 +444,26 @@ async def test_a_transform_that_writes_the_instance_itself_is_no_conflict(notes:
     assert counts(await notes.rewrite(transform)) == (1, 1, 0, 0)
     assert calls == 1
     assert (await stored(notes))["n0"] == {"note_id": "n0", "level": 1, "text": "after", "labels": [], "extra": {}}
+
+
+async def test_a_transform_may_copy_the_item_elsewhere_or_write_nothing() -> None:
+    class Bare(Model, table="rewrite-bare", write_ids=False):
+        note_id: Attr[str] = partition_key()
+        level: Attr[int] = field(default=0)
+
+    async with testing.memory_client(tables=(Bare,)) as here, testing.memory_client(tables=(Bare,)) as there:
+        items = here.model(Bare)
+        await items.create(Bare(note_id="1"))
+
+        async def transform(item: Bare) -> Bare:
+            await there.model(Bare).put(item.copy())  # the table of the same name in another region
+            await items.patch(Bare.note_id.eq("1"), {}, fields=[Bare.level])
+            item.level += 1
+            return item
+
+        assert counts(await items.rewrite(transform)) == (1, 1, 0, 0)
+        assert (await stored(items))["1"]["level"] == 1
+        assert (await stored(there.model(Bare)))["1"]["level"] == 0
 
 
 class Tally(Model, table="rewrite-notes", write_ids=False):
@@ -713,11 +734,13 @@ async def test_an_item_whose_after_save_hook_raises_was_written(
     with testing.capture_events(repository.client, "item.rewrite_failed") as events:
         result = await repository.rewrite(add_one, on_error=lambda error, item: failures.append(error))
     assert counts(result) == (1, 1, 0, 0)
-    assert failures == [error]
+    assert [failure.error if isinstance(failure, dynamoxy.AfterHookError) else failure for failure in failures] == [
+        error
+    ]
     assert [event.fields["written"] for event in events] == [True]
     (item,) = (await stored(repository)).values() if not unique else [(await stored(docs))["d0"]]
     assert item["level"] == 1, "saved once"
-    with pytest.raises(type(error)):
+    with pytest.raises(LookupError if isinstance(error, LookupError) else dynamoxy.AfterHookError):
         await repository.rewrite(add_one)
 
 
@@ -879,9 +902,12 @@ async def test_failures_of_the_service_always_end_the_rewrite() -> None:
             ({"error": "throttling"}, dynamoxy.ThrottlingError),
             ({"error": "AccessDeniedException"}, dynamoxy.AccessDeniedError),
             ({"refuse_connection": True}, dynamoxy.TransportError),
+            ({"lose_response": True}, dynamoxy.WriteOutcomeUnknownError),
         ):
             reports: list[Any] = []
             testing.inject_fault(client, operation="PutItem", **fault)  # type: ignore[arg-type]
+            if error is dynamoxy.WriteOutcomeUnknownError:  # and the read that would settle it fails
+                testing.inject_fault(client, operation="GetItem", error="throttling")
             with pytest.raises(error):
                 await notes.rewrite(raise_level, on_error=lambda error, note: reports.append(error))  # noqa: B023
             assert reports == []

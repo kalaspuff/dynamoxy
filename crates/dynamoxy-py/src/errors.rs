@@ -23,6 +23,7 @@
 //! │   ├── ClockSkewError
 //! │   └── InternalServerError
 //! ├── TransportError                   network failures and timeouts
+//! ├── WriteOutcomeUnknownError         a write that may have been applied (.item)
 //! ├── CredentialsError                 AWS credentials missing or invalid
 //! └── ShutdownError                    the client or the interpreter is shutting down
 //! ```
@@ -133,7 +134,7 @@ create_exception!(dynamoxy.errors, TransportError, DynamoxyError, "A network fai
 create_exception!(
     dynamoxy.errors,
     WriteOutcomeUnknownError,
-    TransportError,
+    DynamoxyError,
     "A write that may have been applied, without an answer that says whether it was."
 );
 create_exception!(
@@ -299,9 +300,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     py.get_type::<ClockSkewError>().setattr("retryable", true)?;
     py.get_type::<InternalServerError>().setattr("retryable", true)?;
     py.get_type::<TransactionConflictError>().setattr("retryable", true)?;
+    py.get_type::<TransactionInProgressError>().setattr("retryable", true)?;
     py.get_type::<TransportError>().setattr("retryable", true)?;
-    // Sending a write again after an unknown outcome may apply it twice.
-    py.get_type::<WriteOutcomeUnknownError>().setattr("retryable", false)?;
+    // Not `.retryable`, as its base says: sending a write again after an unknown outcome may apply it twice.
     py.get_type::<WriteOutcomeUnknownError>().setattr("item", py.None())?;
     Ok(())
 }

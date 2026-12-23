@@ -103,7 +103,8 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
    connection, a 5xx, an answer that cannot be read; not a failure to connect, which sent nothing:
    `Error::Transport { sent: false }`), only writes that apply once even when sent twice are sent
    again, and an answer that attempt may have caused (a failed condition, old values), or no answer
-   when the attempts run out, is `OutcomeUnknown` (`WriteOutcomeUnknownError`). Table operations
+   when the attempts run out, or a refusal that says nothing about that attempt (credentials, a missing
+   table, a limit: `answers_nothing`, [ADR 0055](adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)), is `OutcomeUnknown` (`WriteOutcomeUnknownError`). Table operations
    settle a refusal of the next attempt, or no answer, by describing the table (`run_settled`: their
    own table exists, is gone, shows the change), and `CreateBackup` and restores are never sent
    again. `close()` refuses new calls; calls in progress finish their retries, and their lookups.
@@ -111,7 +112,8 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
 8. **Python**: map failures to specific errors (`explain_failure`: `ItemAlreadyExistsError`,
    `VersionConflictError`, `UniqueConstraintError`, `ItemNotFoundError`), finalize the
    instance (assign the returned item, record it and the repository in its `ModelState`), run
-   `after_*` hooks, deliver buffered events, record the `OperationRecord` (collectors,
+   `after_*` hooks (a dynamoxy error of one is an `AfterHookError`: the write was applied,
+   [ADR 0054](adr/0054-an-after-hooks-error-is-not-the-writes.md)), deliver buffered events, record the `OperationRecord` (collectors,
    OpenTelemetry metrics).
 
 ### Bound instances
@@ -141,7 +143,8 @@ Operations are registered without I/O. `commit()` plans each one with the same `
 functions as the repository (so hooks, validation, guards and versions behave identically),
 refuses two operations on one item (a guard item included) before any request, checks the
 100-operation limit, and sends one `TransactWriteItems` with an idempotency token (reused by the
-core's retries). On cancellation, each reason is mapped back to the operation that produced it and
+core's retries). An application's token that a canceled transaction used up is sent as one derived from it
+(`_tokens.py`, [ADR 0056](adr/0056-what-a-used-token-says.md)). On cancellation, each reason is mapped back to the operation that produced it and
 explained (`cancellation_reasons`, `errors`). On success, an updated instance whose version the
 commit checked is refreshed by evaluating the update on the item as loaded with the core's
 evaluator (`_core._apply_update`), without an extra read: the item was the one loaded. Any other
@@ -289,8 +292,9 @@ These are relied upon across layers; tests cover each of them.
   the event buffer is a `parking_lot::Mutex<VecDeque>` held only for push/drain (never across
   `.await`), with a `tokio::sync::Notify` for waiters.
 - **Managed batches** run up to `batch_concurrency` requests at once (`JoinSet`), and send
-  unprocessed items again for up to `batch_max_rounds` rounds with backoff (keys `BatchGetItem`
-  left for its 16 MB response limit at once). A request that fails with a retryable error after
+  unprocessed items again for up to `batch_max_rounds` rounds with backoff. A read that read some of
+  its keys and left others counts as no round: DynamoDB leaves keys for its size limits too
+  ([ADR 0058](adr/0058-a-batch-read-that-read-something-was-not-throttled.md)). A request that fails with a retryable error after
   its attempts leaves its chunk unprocessed for the next round; one that fails with an error that
   is not retried, or with a clock skew error its own retry did not fix, stops the batch: no other chunk is sent, the chunks in flight are awaited (never
   aborted, so their outcome is known), and the result reports what is left with the error

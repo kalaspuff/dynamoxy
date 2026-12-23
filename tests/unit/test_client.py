@@ -27,6 +27,10 @@ from tests.models import Customer, Event, LineItem, Order, User
     ("options", "message"),
     [
         ({"endpoint_url": "localhost:8000"}, "must start with http"),
+        ({"endpoint_url": "http://"}, "'http://' cannot be used: "),
+        ({"endpoint_url": "http://exa mple:80"}, "cannot be used: invalid uri character"),
+        ({"endpoint_url": "http://é.invalid"}, "xn-- form"),
+        ({"endpoint_url": "http://localhost:99999"}, "is no port"),
         ({"endpoint_url": "https://user:secret@dynamodb.example.com"}, "must not hold credentials"),
         ({"endpoint_url": "user:secret@localhost:8000"}, "must not hold credentials"),
         ({"consumed_capacity": "ALL"}, "consumed_capacity"),
@@ -41,6 +45,17 @@ from tests.models import Customer, Event, LineItem, Order, User
 def test_invalid_options_fail_early(options: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         dynamoxy.Client(**options)
+
+
+async def test_a_configured_endpoint_that_no_request_can_reach_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://exa mple:80")
+    client = dynamoxy.Client(region="us-east-1", credentials=dynamoxy.Credentials("key", "secret"))
+    with pytest.raises(dynamoxy.ConfigurationError, match=r"AWS_ENDPOINT_URL.* cannot be used: invalid uri character"):
+        await client.table("users").put({"pk": "a"})
+    await client.close()
+    monkeypatch.setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true")
+    async with dynamoxy.Client(region="us-east-1", credentials=dynamoxy.Credentials("key", "secret")):
+        pass  # the variable is not used
 
 
 def test_memory_client_options_are_the_clients() -> None:
@@ -68,7 +83,7 @@ def test_memory_client_options_are_the_clients() -> None:
         ({"base_delay": 2, "max_delay": 1}, "max_delay"),
         ({"total_timeout": 0}, "total_timeout must be a positive number of seconds"),
         ({"total_timeout": -1}, "total_timeout must be a positive number of seconds"),
-        ({"total_timeout": float("inf")}, "total_timeout must be a finite number of seconds"),
+        ({"total_timeout": float("nan")}, "total_timeout must be a number of seconds"),
     ],
 )
 def test_invalid_retry_policies(options: dict[str, Any], message: str) -> None:
@@ -780,3 +795,50 @@ async def test_a_call_refused_while_the_client_closes_keeps_no_core_client() -> 
         await client.table("items").get({"pk": "a"})
     frames = [frame for frame, _ in traceback.walk_tb(caught.value.__traceback__)]
     assert not [frame for frame in frames for value in frame.f_locals.values() if isinstance(value, _core.CoreClient)]
+
+
+def test_long_durations_mean_no_limit_and_none_only_where_it_is_a_choice() -> None:
+    forever = float("inf")
+    policy = dynamoxy.RetryPolicy(total_timeout=forever, throttle_max_delay=forever)
+    assert policy.total_timeout == policy.throttle_max_delay == 1e9
+    for name in ("timeout", "connect_timeout"):
+        options: dict[str, Any] = {name: forever}
+        testing.memory_client(**options)
+        options = {name: None}
+        with pytest.raises(TypeError, match=f"{name} must be a number of seconds or a timedelta, got None"):
+            testing.memory_client(**options)
+    with pytest.raises(TypeError, match="base_delay must be a number of seconds or a timedelta, got None"):
+        dynamoxy.RetryPolicy(base_delay=None)  # type: ignore[arg-type]
+    for wrong in (True, "5"):
+        with pytest.raises(TypeError, match="total_timeout must be a number of seconds"):
+            dynamoxy.RetryPolicy(total_timeout=wrong)  # type: ignore[arg-type]
+
+
+async def test_a_client_with_endless_timeouts_works() -> None:
+    forever = float("inf")
+    async with testing.memory_client(timeout=forever, connect_timeout=forever) as client:
+        assert await client.list_tables() == []
+
+
+@pytest.mark.parametrize("units", [1.5, True, "1", None])
+def test_throughput_takes_whole_numbers(units: Any) -> None:
+    with pytest.raises(TypeError, match=r"Throughput\.read must be an int"):
+        dynamoxy.Throughput(units, 1)
+    with pytest.raises(TypeError, match=r"Throughput\.write must be an int"):
+        dynamoxy.Throughput(1, units)
+
+
+def test_lists_of_names_refuse_one_string() -> None:
+    # A str is a sequence of str: "batch.*" was seven patterns, "*" among them.
+    with pytest.raises(TypeError, match=r"disabled takes a list of names, not one str: write \['batch\.\*'\]"):
+        dynamoxy.LoggingConfig(disabled="batch.*")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="takes a list of names, not one str"):
+        dynamoxy.Projection(attributes="name")  # type: ignore[arg-type]
+
+
+def test_inject_fault_names_its_own_parameter() -> None:
+    client = testing.memory_client()
+    with pytest.raises((TypeError, ValueError)) as caught:
+        testing.inject_fault(client)
+    assert "error=" in str(caught.value)
+    assert "error_code" not in str(caught.value)

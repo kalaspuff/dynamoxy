@@ -34,11 +34,15 @@ fn incorrect_type() -> Error {
 ///
 /// Not idempotent: `ADD` of a number, an action whose value reads a path the update writes
 /// (`SET n = n + :one`, `SET l = list_append(l, :v)`, `SET a = b, b = a`), and actions on a list
-/// element (`REMOVE l[0]` removes the next element too; `SET l[5]` past the end appends). `SET a =
-/// if_not_exists(a, :v)` is idempotent: once `a` exists, it stays.
+/// element: `REMOVE l[0]` removes the next element too, `SET l[5]` and `ADD l[5]` past the end
+/// append, and `DELETE l[0]` of every element of the set there removes the list's element, so
+/// that the next one takes its place. Idempotent are `SET a = if_not_exists(a, :v)` (once `a`
+/// exists, it stays) and actions on an attribute of a map in a list (`ADD l[0].tags :v`), which
+/// leave the list's elements where they are.
 pub fn is_idempotent(update: &UpdateExpression) -> bool {
     let on_element = |path: &Path| matches!(path.0.last(), Some(PathElement::Index(_)));
-    if update.add.iter().any(|(_, value)| matches!(value, AttributeValue::N(_)))
+    if update.add.iter().any(|(path, value)| matches!(value, AttributeValue::N(_)) || on_element(path))
+        || update.delete.iter().any(|(path, _)| on_element(path))
         || update.remove.iter().any(on_element)
         || update.set.iter().any(|(path, _)| on_element(path))
     {
@@ -84,7 +88,8 @@ fn overlap(left: &Path, right: &Path) -> bool {
 }
 
 /// Checks an update before applying it: key attributes are not touched, no two actions write
-/// overlapping paths, `ADD` takes numbers or sets and `DELETE` takes sets.
+/// overlapping paths, `ADD` takes numbers or sets, `DELETE` takes sets, and arithmetic and
+/// `list_append` take no value of another type.
 pub fn validate_update(update: &UpdateExpression, key_names: &[&str]) -> Result<()> {
     let paths: Vec<&Path> = update.paths().collect();
     for path in &paths {
@@ -111,7 +116,7 @@ pub fn validate_update(update: &UpdateExpression, key_names: &[&str]) -> Result<
     for (_, value) in &update.add {
         if !matches!(value, AttributeValue::N(_)) && !value.is_set() {
             return Err(invalid(format!(
-                "Incorrect operand type for operator or function; operator: ADD, operand type: {}",
+                "Incorrect operand type for operator or function; operator: ADD, operand type: {}, typeSet: ALLOWED_FOR_ADD_OPERAND",
                 value.value_type().error_name()
             )));
         }
@@ -124,7 +129,54 @@ pub fn validate_update(update: &UpdateExpression, key_names: &[&str]) -> Result<
             )));
         }
     }
+    for (_, value) in &update.set {
+        match value {
+            SetValue::Operand(operand) => check_operand_types(operand)?,
+            SetValue::Plus(left, right) => check_arithmetic_types("+", left, right)?,
+            SetValue::Minus(left, right) => check_arithmetic_types("-", left, right)?,
+        }
+    }
     Ok(())
+}
+
+/// Refuses a value of the request that arithmetic cannot take, before any item is read. An
+/// attribute of the wrong type fails once the item is known ([`incorrect_type`]).
+fn check_arithmetic_types(operator: &str, left: &UpdateOperand, right: &UpdateOperand) -> Result<()> {
+    for operand in [left, right] {
+        check_operand_types(operand)?;
+        if let UpdateOperand::Value(value) = operand
+            && !matches!(value, AttributeValue::N(_))
+        {
+            return Err(invalid(format!(
+                "Incorrect operand type for operator or function; operator: {operator}, operand type: {}",
+                value.value_type().error_name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a value of the request that is not a list as an operand of `list_append`
+/// (`list_append(:s, :s)`: measured in eu-north-1 on 2026-12-23, round 7, append-strings).
+fn check_operand_types(operand: &UpdateOperand) -> Result<()> {
+    match operand {
+        UpdateOperand::Path(_) | UpdateOperand::Value(_) => Ok(()),
+        UpdateOperand::IfNotExists(_, fallback) => check_operand_types(fallback),
+        UpdateOperand::ListAppend(first, second) => {
+            for operand in [first, second] {
+                check_operand_types(operand)?;
+                if let UpdateOperand::Value(value) = &**operand
+                    && !matches!(value, AttributeValue::L(_))
+                {
+                    return Err(invalid(format!(
+                        "Incorrect operand type for operator or function; operator or function: list_append, operand type: {}",
+                        value.value_type().as_str()
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn evaluate_operand(operand: &UpdateOperand, item: &Item) -> Result<AttributeValue> {
@@ -143,35 +195,27 @@ fn evaluate_operand(operand: &UpdateOperand, item: &Item) -> Result<AttributeVal
                     first.extend(second);
                     Ok(AttributeValue::L(first))
                 }
-                (AttributeValue::L(_), other) | (other, _) => Err(invalid(format!(
-                    "Incorrect operand type for operator or function; operator or function: list_append, operand type: {}",
-                    other.value_type().as_str()
-                ))),
+                _ => Err(incorrect_type()),
             }
         }
     }
 }
 
 fn evaluate_set_value(value: &SetValue, item: &Item) -> Result<AttributeValue> {
-    let arithmetic = |left: &UpdateOperand, right: &UpdateOperand, operator: &str| -> Result<(Number, Number)> {
-        let left = evaluate_operand(left, item)?;
-        let right = evaluate_operand(right, item)?;
-        match (left, right) {
+    let arithmetic = |left: &UpdateOperand, right: &UpdateOperand| -> Result<(Number, Number)> {
+        match (evaluate_operand(left, item)?, evaluate_operand(right, item)?) {
             (AttributeValue::N(left), AttributeValue::N(right)) => Ok((left, right)),
-            (AttributeValue::N(_), other) | (other, _) => Err(invalid(format!(
-                "Incorrect operand type for operator or function; operator: {operator}, operand type: {}",
-                other.value_type().error_name()
-            ))),
+            _ => Err(incorrect_type()),
         }
     };
     match value {
         SetValue::Operand(operand) => evaluate_operand(operand, item),
         SetValue::Plus(left, right) => {
-            let (left, right) = arithmetic(left, right, "+")?;
+            let (left, right) = arithmetic(left, right)?;
             Ok(AttributeValue::N(left.checked_add(&right).map_err(arithmetic_error)?))
         }
         SetValue::Minus(left, right) => {
-            let (left, right) = arithmetic(left, right, "-")?;
+            let (left, right) = arithmetic(left, right)?;
             Ok(AttributeValue::N(left.checked_sub(&right).map_err(arithmetic_error)?))
         }
     }
@@ -233,7 +277,7 @@ fn has_parent(item: &mut Item, path: &Path) -> bool {
 /// store. DynamoDB calls a result past 38 significant digits an overflow too: `1 + 1E+125` answers
 /// "Number overflow. ..." (measured in eu-north-1 on 2026-12-22, round 6, tx-precision), where a
 /// written number of 39 digits answers "Attempting to store more than 38 significant digits".
-/// Round 7 asks the same of results inside the range (`1 + 1E+50`, `1 + 1E-100`).
+/// So do results inside the range: `1 + 1E+50`, `1 + 1E-100` (round 7, precision-*).
 fn arithmetic_error(error: crate::value::NumberError) -> Error {
     let error = match error {
         crate::value::NumberError::TooPrecise => crate::value::NumberError::Overflow,
@@ -244,8 +288,8 @@ fn arithmetic_error(error: crate::value::NumberError) -> Error {
 
 /// Removes the value at `path`; a missing value is ignored, but not a missing parent: DynamoDB
 /// refuses `REMOVE a.b` where `a` does not exist (measured in eu-north-1 on 2026-12-22, round 6,
-/// remove-missing-parent). Of an item that does not exist, the in-memory backend applies no
-/// `REMOVE` at all (`backend/memory/items.rs`), as DynamoDB takes `REMOVE a.b` there.
+/// remove-missing-parent). An update that only removes, of an item that does not exist, is taken
+/// without looking at its paths (`backend/memory/items.rs`).
 fn remove(item: &mut Item, path: &Path) -> Result<()> {
     if path.is_top_level() {
         item.remove(path.root());
@@ -473,6 +517,7 @@ mod tests {
             "SET a = b + :one",
             "SET m.x[0].y = :one",
             "ADD tags :tags DELETE z3 :tags",
+            "ADD l[0].tags :tags DELETE m.x[0].tags :tags",
         ] {
             assert!(idempotent(expression), "{expression}");
         }
@@ -487,9 +532,86 @@ mod tests {
             "SET a = m.x REMOVE m",
             "REMOVE l[0]",
             "SET l[5] = :one",
+            "ADD l[0] :tags",
+            "DELETE l[0] :tags",
+            "ADD m.x[0][1] :tags",
+            "DELETE m.x[0][1] :tags",
+            "SET a = if_not_exists(b, :one), b = :one",
         ] {
             assert!(!idempotent(expression), "{expression}");
         }
+    }
+
+    /// Every update of one or two of these actions that `is_idempotent` lets a client send again
+    /// changes nothing the second time, on items whose lists it could shift or append to.
+    #[test]
+    fn updates_sent_twice_change_nothing_the_second_time() {
+        let tags = |tags: &[&str]| AttributeValue::Ss(tags.iter().map(|&tag| tag.to_owned()).collect());
+        let list = |elements: &[AttributeValue]| AttributeValue::L(elements.to_vec());
+        let inner = |set: AttributeValue| AttributeValue::M(item([("s", set)]));
+        let values = BTreeMap::from([
+            (":n".to_owned(), AttributeValue::n(1)),
+            (":s".to_owned(), tags(&["x"])),
+            (":l".to_owned(), list(&[AttributeValue::n(1)])),
+        ]);
+        let items = [
+            Item::new(),
+            item([("a", AttributeValue::n(1)), ("b", AttributeValue::n(2)), ("l", list(&[]))]),
+            item([
+                ("a", tags(&["x"])),
+                ("b", tags(&["x", "y"])),
+                ("l", list(&[tags(&["x"]), tags(&["x", "y"]), tags(&["x"])])),
+                ("m", inner(tags(&["x"]))),
+            ]),
+            item([
+                ("l", list(&[list(&[tags(&["x"]), tags(&["x"])]), list(&[tags(&["x", "y"])])])),
+                ("m", inner(list(&[tags(&["x"]), tags(&["x"])]))),
+            ]),
+            item([("l", list(&[inner(tags(&["x"])), inner(tags(&["x", "y"]))])), ("m", inner(AttributeValue::n(1)))]),
+            item([("l", list(&[AttributeValue::n(1), AttributeValue::n(2), AttributeValue::n(3)]))]),
+        ];
+        let paths = ["a", "b", "l", "l[0]", "l[1]", "l[9]", "l[0][0]", "l[0].s", "m.s", "m.s[0]"];
+        let mut actions = Vec::new();
+        for path in paths {
+            actions.push(("REMOVE", path.to_owned()));
+            for value in [":n", ":s"] {
+                actions.push(("ADD", format!("{path} {value}")));
+                actions.push(("SET", format!("{path} = {value}")));
+            }
+            actions.push(("DELETE", format!("{path} :s")));
+            for read in paths {
+                actions.push(("SET", format!("{path} = {read}")));
+                actions.push(("SET", format!("{path} = {read} + :n")));
+                actions.push(("SET", format!("{path} = if_not_exists({read}, :n)")));
+                actions.push(("SET", format!("{path} = list_append({read}, :l)")));
+            }
+        }
+        let mut updates: Vec<String> = actions.iter().map(|(clause, action)| format!("{clause} {action}")).collect();
+        for (index, (first, left)) in actions.iter().enumerate() {
+            for (second, right) in &actions[index + 1..] {
+                updates.push(if first == second {
+                    format!("{first} {left}, {right}")
+                } else {
+                    format!("{first} {left} {second} {right}")
+                });
+            }
+        }
+        let names = BTreeMap::new();
+        let mut applied = 0;
+        for expression in updates {
+            let mut placeholders = Placeholders::new(&names, &values);
+            let update = parse_update(&expression, &mut placeholders).unwrap();
+            if !is_idempotent(&update) || validate_update(&update, &[]).is_err() {
+                continue;
+            }
+            for before in &items {
+                if let Ok(after) = apply_update(&update, before) {
+                    assert_eq!(apply_update(&update, &after).as_ref().ok(), Some(&after), "{expression} on {before:?}");
+                    applied += 1;
+                }
+            }
+        }
+        assert!(applied > 1000, "{applied}");
     }
 
     fn run(expression: &str, values: &[(&str, AttributeValue)], before: Item) -> Result<Item> {

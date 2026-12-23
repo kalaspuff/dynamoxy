@@ -335,6 +335,8 @@ pub struct IndexDescription {
     pub index_arn: Option<String>,
     /// Capacity (provisioned tables).
     pub provisioned_throughput: Option<ProvisionedThroughput>,
+    /// Limits (on-demand tables).
+    pub on_demand_throughput: Option<OnDemandThroughput>,
     /// Whether DynamoDB is still backfilling the index.
     pub backfilling: bool,
 }

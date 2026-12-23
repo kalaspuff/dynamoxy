@@ -47,6 +47,18 @@ only remove attributes or set elements: then DynamoDB stores nothing and returns
 which of its indexes are global, so DynamoDB itself refuses a consistent read of a global secondary
 index (`ValidationError`).
 
+### Batches of raw items
+
+`batch_write()` takes any number of writes, each key once: DynamoDB refuses a request (25 writes) that
+names a key twice, and dynamoxy sends the requests of a larger batch in parallel, so that of two writes of
+one key either could be the one stored. A batch of more than 25 writes that has one raises
+`ValidationError` before anything is sent, with their positions (`puts[31] has the same key as puts[4]`).
+Remove one, or use `client.batch_writer()` and give `put_item()` the item's `key=`: the last write wins.
+
+dynamoxy looks up the table's key attributes for that check, once per client and table, with
+`DescribeTable`. A role without `dynamodb:DescribeTable` can still write: the check is left out, and you
+have to keep the keys apart yourself.
+
 ## PartiQL
 
 <!-- example: setup

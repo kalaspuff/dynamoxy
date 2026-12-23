@@ -262,6 +262,11 @@ impl CancellationReason {
     pub fn failed(&self) -> bool {
         self.code != "None"
     }
+
+    /// Whether DynamoDB throttled this operation.
+    pub fn throttled(&self) -> bool {
+        matches!(self.code.as_str(), "ThrottlingError" | "ProvisionedThroughputExceeded")
+    }
 }
 
 /// Why DynamoDB throttled a request (`ThrottlingReasons` of its throttling errors): which limit
@@ -417,13 +422,15 @@ impl ServiceError {
             ErrorKind::Throttling => true,
             ErrorKind::LimitExceeded => self.is_retryable(),
             ErrorKind::TransactionCanceled => {
-                self.is_retryable()
-                    && self.cancellation_reasons.iter().any(|reason| {
-                        matches!(reason.code.as_str(), "ThrottlingError" | "ProvisionedThroughputExceeded")
-                    })
+                self.is_retryable() && self.cancellation_reasons.iter().any(CancellationReason::throttled)
             }
             _ => false,
         }
+    }
+
+    /// Whether DynamoDB throttled the request, or an operation of the transaction it canceled.
+    pub fn throttled(&self) -> bool {
+        self.kind == ErrorKind::Throttling || self.cancellation_reasons.iter().any(CancellationReason::throttled)
     }
 
     /// Whether DynamoDB refused the request only because of other writes of the same items:
@@ -526,15 +533,26 @@ impl Error {
         self.as_service().is_some_and(ServiceError::backs_off_as_throttling)
     }
 
+    /// Whether DynamoDB throttled the attempt ([`ServiceError::throttled`]).
+    pub fn throttled(&self) -> bool {
+        self.as_service().is_some_and(ServiceError::throttled)
+    }
+
     /// Whether DynamoDB refused the request only because of other writes of the same items
     /// ([`ServiceError::is_conflict`]).
     pub fn is_conflict(&self) -> bool {
         self.as_service().is_some_and(ServiceError::is_conflict)
     }
 
-    /// Sets the operation of a service error (other errors are returned unchanged).
+    /// Sets the operation of a service error or a failed answer that names none yet (other errors
+    /// are returned unchanged).
     #[must_use]
-    pub fn with_operation(self, operation: &'static str) -> Self {
+    pub fn with_operation(mut self, operation: &'static str) -> Self {
+        if let Self::Transport { operation: named, .. } = &mut self
+            && named.is_empty()
+        {
+            *named = operation;
+        }
         match self {
             Self::Service(mut error) => {
                 if error.operation.is_empty() {
@@ -599,6 +617,11 @@ mod tests {
         assert_eq!(ErrorKind::from_code("ConditionalCheckFailedException"), ErrorKind::ConditionalCheckFailed);
         assert_eq!(ErrorKind::from_code("MissingAuthenticationTokenException"), ErrorKind::AccessDenied);
         assert_eq!(ErrorKind::from_code("DuplicateItem"), ErrorKind::DuplicateItem, "DynamoDB Local's code");
+        let limit = ErrorKind::from_code("ItemCollectionSizeLimitExceededException");
+        assert_eq!(limit, ErrorKind::ItemCollectionSizeLimitExceeded);
+        for code in ["PointInTimeRecoveryUnavailableException", "ContinuousBackupsUnavailableException"] {
+            assert_eq!(ErrorKind::from_code(code), ErrorKind::ContinuousBackups);
+        }
         assert_eq!(ErrorKind::from_code("SomethingNew"), ErrorKind::Other);
         assert!(ErrorKind::Throttling.is_retryable());
         assert!(!ErrorKind::Validation.is_retryable());

@@ -5,8 +5,13 @@
 //! disabled: [`crate::Client`] retries with its policy and reports every attempt.
 
 mod answer;
+#[cfg(test)]
+pub(crate) mod canned;
 mod convert;
 mod errors;
+mod sending;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 
@@ -25,11 +30,12 @@ use aws_sdk_dynamodb::types as sdk;
 use aws_smithy_http_client::ConnectorBuilder;
 use aws_smithy_http_client::proxy::ProxyConfig;
 use aws_smithy_http_client::tls::{self, rustls_provider::CryptoMode};
+use aws_types::service_config::ServiceConfigKey;
 
 use self::convert::{build_error, protocol_error};
 use self::errors::{Extra, cancellation_reasons, condition_item, map_error};
 use super::Backend;
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, endpoint_problem};
 use crate::error::{Error, Result};
 use crate::types::{
     BackupDescription, BackupDetails, BatchExecuteStatementInput, BatchExecuteStatementOutput, BatchGetItemInput,
@@ -78,7 +84,16 @@ impl AwsBackend {
     /// Credentials are resolved lazily, on the first request. With an `endpoint_url` and no
     /// region anywhere, `us-east-1` is used (local emulators ignore it).
     pub async fn connect(config: &ClientConfig) -> Result<Self> {
-        let mut loader = aws_config::defaults(behavior_version());
+        Self::connect_through(config, http_client(config)).await
+    }
+
+    /// [`Self::connect`] with the HTTP client that sends the requests.
+    async fn connect_through(config: &ClientConfig, http_client: SharedHttpClient) -> Result<Self> {
+        // Given here too, so that the loader does not read `AWS_RETRY_MODE` and `AWS_MAX_ATTEMPTS`
+        // (or a profile's settings): it panics on values it does not know, such as `legacy`. The SDK's
+        // default, since the credential chain's calls to STS and SSO follow it: `Client` retries none
+        // of them, and the DynamoDB client gets its own below.
+        let mut loader = aws_config::defaults(behavior_version()).retry_config(RetryConfig::standard());
         if let Some(region) = &config.region {
             loader = loader.region(aws_config::Region::new(region.clone()));
         }
@@ -99,8 +114,9 @@ impl AwsBackend {
         }
         let shared = loader.load().await;
         let mut builder = aws_sdk_dynamodb::config::Builder::from(&shared)
-            .http_client(http_client(config))
+            .http_client(http_client)
             .interceptor(answer::CheckAnswer)
+            .interceptor(sending::TrackSending)
             .retry_config(RetryConfig::disabled())
             // `timeout` bounds the whole attempt, in `Client`: the SDK adds no limit of its own to
             // it (a read timeout, or stalled-stream protection, which would also cost CPU in every
@@ -121,12 +137,44 @@ impl AwsBackend {
             }
         }
         let sdk_config = builder.build();
-        let endpoint = match (&config.endpoint_url, sdk_config.region()) {
-            (Some(endpoint), _) => endpoint.clone(),
+        let configured = configured_endpoint(config, &shared);
+        if let Some(endpoint) = &configured
+            && let Some(problem) = endpoint_problem(endpoint)
+        {
+            return Err(Error::Config(format!(
+                "the endpoint URL {endpoint:?} (of AWS_ENDPOINT_URL_DYNAMODB, AWS_ENDPOINT_URL or the AWS profile) \
+                 cannot be used: {problem}"
+            )));
+        }
+        let endpoint = match (configured, sdk_config.region()) {
+            (Some(endpoint), _) => endpoint,
             (None, Some(region)) => format!("DynamoDB's endpoint in {region}"),
             (None, None) => "DynamoDB".to_owned(),
         };
         Ok(Self { client: aws_sdk_dynamodb::Client::from_conf(sdk_config), endpoint: endpoint.into() })
+    }
+}
+
+/// The endpoint URL the SDK sends requests to, when one is configured: `endpoint_url`, else
+/// `AWS_ENDPOINT_URL_DYNAMODB`, `AWS_ENDPOINT_URL` or a profile's, as the SDK's own client looks
+/// them up (its configuration does not tell). For messages; without its credentials, if it has any.
+fn configured_endpoint(config: &ClientConfig, shared: &aws_config::SdkConfig) -> Option<String> {
+    let of_service = || {
+        let key = ServiceConfigKey::builder()
+            .service_id("DynamoDB")
+            .env("AWS_ENDPOINT_URL")
+            .profile("endpoint_url")
+            .build()
+            .ok()?;
+        shared.service_config()?.load_config(key)
+    };
+    let endpoint =
+        config.endpoint_url.clone().or_else(of_service).or_else(|| shared.endpoint_url().map(str::to_owned))?;
+    let (scheme, rest) = endpoint.split_once("://").unwrap_or(("", &endpoint));
+    let (authority, path) = rest.split_once('/').map_or((rest, ""), |(authority, path)| (authority, path));
+    match authority.rsplit_once('@') {
+        Some((_, host)) => Some(format!("{scheme}://{host}/{path}")),
+        None => Some(endpoint),
     }
 }
 

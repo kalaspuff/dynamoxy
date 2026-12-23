@@ -401,7 +401,7 @@ async def test_timeouts_of_writes_can_be_left_to_the_caller() -> None:
         testing.inject_fault(client, operation="PutItem", latency=0.5)
         with pytest.raises(dynamoxy.WriteOutcomeUnknownError) as caught:
             await client.table("events").put(event(1).to_item())
-        assert isinstance(caught.value, dynamoxy.TransportError)
+        assert not isinstance(caught.value, dynamoxy.TransportError)
         assert not caught.value.retryable
         assert client.metrics().operations["PutItem"].attempts == 1
 
@@ -423,7 +423,7 @@ async def test_without_retries_of_timeouts_lost_writes_are_not_retryable() -> No
             testing.inject_fault(client, lose_response=True)
             with pytest.raises(dynamoxy.WriteOutcomeUnknownError) as caught:
                 await write()
-            assert isinstance(caught.value, dynamoxy.TransportError), name
+            assert not isinstance(caught.value, dynamoxy.TransportError), name
             assert not caught.value.retryable, name
             assert caught.value.attempts == 1, name
         # Each lost write was applied once.
@@ -466,7 +466,7 @@ async def test_conditions_that_fail_after_a_lost_response_have_an_unknown_outcom
         await table.put(item, condition=F("stream").not_exists())
     # The first attempt wrote the item; the second one failed its condition because of it.
     error = caught.value
-    assert isinstance(error, dynamoxy.TransportError)
+    assert not isinstance(error, dynamoxy.TransportError)
     assert not isinstance(error, dynamoxy.ConditionalCheckFailedError)
     assert not error.retryable
     assert error.item == item
@@ -653,6 +653,17 @@ async def test_unprocessed_batch_items_are_sent_again(client: dynamoxy.Client) -
     testing.inject_fault(client, operation="BatchGetItem", unprocessed=True, times=1)
     found = await events.batch_get([Event.key(Event.stream.eq("s"), Event.seq.eq(seq)) for seq in range(40)])
     assert len(found) == 40
+
+
+async def test_a_batch_read_of_a_large_partition_is_no_throttling() -> None:
+    """DynamoDB returns at most 1 MB of a partition, and the rest of the keys unprocessed."""
+    async with testing.memory_client(batch_max_rounds=1) as client:
+        table = client.table("documents")
+        await table.create(partition_key=("pk", "S"), sort_key=("sk", "N"))
+        keys = [{"pk": "p", "sk": number} for number in range(20)]
+        await table.batch_write(puts=[{**key, "data": "x" * 300_000} for key in keys])
+        assert len(await table.batch_get(keys)) == 20
+        assert len(await table.batch_get(keys, projection=["sk"])) == 20
 
 
 async def test_batches_report_what_stays_unprocessed() -> None:

@@ -270,10 +270,15 @@ the validators and the hooks, and writes the fields that changed (also the ones 
 derived from them, or an `immutable` field without a value that a hook fills) on condition that the item is
 still the one it validated. When another writer changed
 the item in between, it starts again from the item as stored then, a few times; validators and hooks run each
-time. Other models take one write and no read. If the stored item does not decode before the patch,
+time. (It compares the write id and up to 100 attributes, fields first: with `write_ids=False` a change
+of any attribute past those is not seen.) Sent again with the same `token=`, such a patch is made for the item as
+the first attempt left it: with `write_ids=False` it raises `IdempotentParameterMismatchError` also when it was
+applied. Other models take one write and no read. If the stored item does not decode before the patch,
 that is an `ItemDecodeError`: your data's problem, not the client's. A loaded instance may be stale: before
 its values refuse the patch, the item is read, and a change of a versioned item is a `VersionConflictError`.
-An error raised after the write, such as an `after_update` hook's, is raised as it is: the patch is stored.
+Validators and hooks run on a deep copy of the instance, which shares only its client and a lock kept in an attribute of its own.
+An instance that holds anything else that cannot be copied (an open file, an index with a lock inside) raises `TypeError`.
+A dynamoxy error of an `after_update` hook is an `AfterHookError`: the patch is stored ([hooks](modeling.md#lifecycle-hooks)).
 
 A name left out and an explicit `None` (JSON's `null`) are different things:
 
@@ -436,6 +441,12 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
   tasks queue afterwards (it no longer flushes at `flush_size`), and `await batch.flush()`
   writes it. After that `flush()`, or entering the writer again with `async with`, it flushes
   at `flush_size` again.
+  An `after_*` hook that fails stops the block too: its `AfterHookError` says that the item of `.key` was
+  written, and so were the others of its flush, but not what came after them. Batch writes are unconditional,
+  so writing the whole block again is safe while nobody else changed the items.
+- Raw items name no key: `Table.batch_write()` refuses two writes of one key with a `ValidationError` that
+  gives their positions, and so does the flush of a batch writer that was given a `put_item()` without `key=`
+  ([low-level access](low-level-access.md#batches-of-raw-items)).
 - Refused for models with unique attributes (use transactions or single writes).
 - `before_save` hooks run for batch puts; conditions and versions do not apply.
 

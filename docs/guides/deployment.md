@@ -29,6 +29,10 @@
   it returns when the client has async event hooks: the end of `asyncio.run()` cancels hooks
   still running (an `operation.failed` hook that writes an audit item), and dynamoxy logs a
   warning for each.
+- A network path that dies without a word (a NAT gateway or firewall that forgot the connections, a
+  failover) shows only by timeouts: each attempt that times out drops the connection it used, and
+  the rest of the pool is closed once idle for `connection_idle_timeout`. A shorter one, and a
+  shorter attempt `timeout`, recover sooner.
 - Bound a Lambda invocation (or any request with a deadline) by the time it has: an attempt
   `timeout` of a second or two, `RetryPolicy(total_timeout=...)` below the time the caller waits
   (API Gateway gives up after 29 s; the function's own timeout), and a `dynamoxy.deadline()` of
@@ -65,7 +69,7 @@ many HTTP connections: hyper opens a connection only when no idle one is free, a
 one request at a time. More calls at once wait for a slot, in the order they came, for at most
 the attempt's `timeout` (then a retryable `TransportError` that sent nothing, or the error a
 retry was for) and never past `RetryPolicy(total_timeout=...)`; the wait counts in the call's
-duration, and a wait of 100 ms or longer emits `request.queued` (`wait_ms`). Measured against an emulator, 500 concurrent calls
+duration, and a wait of 100 ms or longer, or one that gets no slot, emits `request.queued` (`wait_ms`). Measured against an emulator, 500 concurrent calls
 opened 500 sockets without a limit, and 128 with the default.
 
 - Frequent `request.queued` events mean the process sends more at once than its limit: raise
@@ -127,10 +131,11 @@ dynamoxy.Client(credentials=dynamoxy.Credentials(access_key_id, secret_access_ke
 - `credentials=` replaces the chain: no other source is consulted.
 - `profile=` only selects the profile of step 2. Environment variables still come first: with
   `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` set, `profile="dev"` does not change the
-  credentials.
+  credentials, and its calls go to the account of those keys.
 - Credentials are resolved on the first request, not when the client is created or connects, and
-  the SDK refreshes temporary credentials before they expire. When no source provides any, the
-  first request raises `CredentialsError` (never retried).
+  the SDK refreshes temporary credentials before they expire. A `profile=` that does not exist
+  provides none, and the chain goes on: on a host with a role, calls use the role's credentials. When no
+  source provides any, the first request raises `CredentialsError` (never retried).
 
 Use roles (instance profiles, ECS task roles, IRSA, Lambda roles) rather than static keys.
 
@@ -178,7 +183,7 @@ Grant the actions you use on the table ARNs and `arn:...:table/<name>/index/*`:
 | Feature | Actions |
 | --- | --- |
 | Reads | `dynamodb:GetItem`, `Query`, `Scan`, `BatchGetItem`, `ConditionCheckItem` |
-| Writes | `dynamodb:PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`, and `GetItem`: model writes and `client.transaction()` commits read the item to settle an unknown outcome |
+| Writes | `dynamodb:PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`, and `GetItem`: model writes and `client.transaction()` commits read the item to settle an unknown outcome, and updates with a token or of a unique field to return it. `DescribeTable` lets `Table.batch_write()` refuse two writes of one key in different requests |
 | Transactions and unique attributes | `dynamodb:TransactWriteItems` is not a separate IAM action: grant the item actions above (and `ConditionCheckItem`) |
 | PartiQL | `dynamodb:PartiQLSelect`, `PartiQLInsert`, `PartiQLUpdate`, `PartiQLDelete` |
 | `ensure_tables()` and admin | `dynamodb:DescribeTable`, `CreateTable`, `UpdateTable`, `UpdateTimeToLive`, `DescribeTimeToLive`, `ListTables`, `TagResource` |

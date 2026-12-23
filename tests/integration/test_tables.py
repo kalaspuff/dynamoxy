@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import logging
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -450,9 +451,12 @@ async def test_point_in_time_recovery(client: dynamoxy.Client, backend: str, tar
     await table.restore_to("events-copy")
     restored = await client.table("events-copy").scan().all()
     assert [item["kind"] for item in restored] == ["before"], "not the writes of the last five minutes"
-    if backend == "memory":  # MiniStack restores to any time up to now
+    # In the first minutes both times are when it was enabled, and DynamoDB restores to any time up
+    # to now (measured in eu-north-1 on 2026-12-23, round 4, pitr-now).
+    await table.restore_to("events-now", at=datetime.now(UTC))
+    if backend == "memory":  # MiniStack restores to later times too
         with pytest.raises(dynamoxy.BackupError, match="must be within EarliestRestorableDateTime"):
-            await table.restore_to("events-later", at=datetime.now(UTC))
+            await table.restore_to("events-later", at=datetime.now(UTC) + timedelta(hours=1))
     assert not (await table.disable_point_in_time_recovery()).point_in_time_recovery
 
 
@@ -479,6 +483,105 @@ async def test_dict_level_items(client: dynamoxy.Client) -> None:
     assert await table.query(F("pk") == "b").count() == 29
     with pytest.raises(ValueError, match="needs a key condition"):
         table.query()
+
+
+async def test_a_batch_write_refuses_two_writes_of_one_key(client: dynamoxy.Client) -> None:
+    """Also when they are in different requests, which DynamoDB would make in no set order."""
+    table = client.table("plain")
+    await table.create(partition_key=("pk", "S"), sort_key=("sk", "N"))
+    rows = [{"pk": "secret", "sk": number, "n": 1} for number in range(30)]
+    with dynamoxy.collect() as calls, pytest.raises(dynamoxy.ValidationError) as caught:
+        await table.batch_write(puts=[*rows, {"pk": "secret", "sk": Decimal("2.0"), "n": 2}])
+    assert "puts[30] has the same key as puts[2]" in str(caught.value)
+    assert "secret" not in str(caught.value)
+    assert [record.operation for record in calls.records] == ["DescribeTable"], "no write was sent"
+    with dynamoxy.collect() as calls, pytest.raises(dynamoxy.ValidationError, match=r"deletes\[1\] .* as puts\[4\]"):
+        await table.batch_write(puts=rows, deletes=[{"pk": "other", "sk": 4}, {"pk": "secret", "sk": 4}])
+    assert [record.operation for record in calls.records if record.operation != "DescribeTable"] == []
+    with pytest.raises(dynamoxy.UnprocessedItemsError) as refused:  # one request: DynamoDB refuses it
+        await table.batch_write(puts=[rows[0], rows[0]])
+    assert isinstance(refused.value.error, dynamoxy.ValidationError)
+    assert await table.scan(consistent=True).all() == []
+    await table.batch_write(puts=rows)
+    assert len(await table.scan(consistent=True).all()) == 30
+
+
+async def test_a_batch_write_asks_again_for_the_key_of_a_table_that_was_made_again(client: dynamoxy.Client) -> None:
+    table = client.table("plain")
+    await table.create(partition_key=("pk", "S"))
+    await table.batch_write(puts=[{"pk": str(number)} for number in range(26)])
+    await table.delete_table()
+    await table.create(partition_key=("pk", "S"), sort_key=("sk", "N"))
+    await table.batch_write(puts=[{"pk": "a", "sk": number} for number in range(26)])
+    assert len(await table.scan(consistent=True).all()) == 26
+
+
+async def test_a_batch_write_needs_no_permission_to_describe_the_table() -> None:
+    async with dynamoxy.testing.memory_client() as client:
+        table = client.table("plain")
+        await table.create(partition_key=("pk", "S"))
+        denied = dynamoxy.testing.inject_fault(client, operation="DescribeTable", error="access_denied", times=None)
+        for _ in range(2):
+            await table.batch_write(puts=[{"pk": str(number)} for number in range(26)])
+        assert denied.triggered == 1, "asked once"
+        assert len(await table.scan(consistent=True).all()) == 26
+
+
+async def test_an_expired_token_does_not_end_the_check_of_batch_writes() -> None:
+    async with testing.memory_client() as client:
+        table = client.table("plain")
+        await table.create(partition_key=("pk", "S"))
+        rows = [{"pk": str(number)} for number in range(30)]
+        testing.inject_fault(client, operation="DescribeTable", error="ExpiredTokenException")
+        with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
+            await table.batch_write(puts=rows)
+        assert isinstance(caught.value.error, dynamoxy.AccessDeniedError)
+        with pytest.raises(dynamoxy.ValidationError, match="has the same key as"):
+            await table.batch_write(puts=[*rows, rows[0]])
+
+
+async def test_a_large_batch_write_to_a_missing_table_or_with_an_invalid_key_fails_as_a_small_one(
+    client: dynamoxy.Client,
+) -> None:
+    missing = client.table("missing")
+    for count in (1, 30):
+        with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
+            await missing.batch_write(puts=[{"pk": str(number)} for number in range(count)])
+        assert isinstance(caught.value.error, dynamoxy.ResourceNotFoundError)
+        assert len(caught.value.unprocessed) == count
+    table = client.table("plain")
+    await table.create(partition_key=("pk", "S"), sort_key=("sk", "N"))
+    for count in (1, 30):
+        with pytest.raises(dynamoxy.ValidationError, match="NaN"):
+            await table.batch_write(
+                puts=[{"pk": "a", "sk": number} for number in range(count)], deletes=[{"pk": "a", "sk": float("nan")}]
+            )
+
+
+async def test_a_batch_write_whose_key_lookup_fails_reports_every_write_as_unprocessed() -> None:
+    async with dynamoxy.testing.memory_client(retry=dynamoxy.RetryPolicy.none()) as client:
+        table = client.table("plain")
+        await table.create(partition_key=("pk", "S"))
+        rows = [{"pk": str(number)} for number in range(30)]
+        dynamoxy.testing.inject_fault(client, operation="DescribeTable", error="throttling")
+        with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
+            await table.batch_write(puts=rows, deletes=[{"pk": "old"}])
+        assert caught.value.unprocessed == [*(("put", row) for row in rows), ("delete", {"pk": "old"})]
+        assert isinstance(caught.value.error, dynamoxy.ThrottlingError)
+        assert (caught.value.retryable, caught.value.requests) == (True, 1)
+        assert await table.scan(consistent=True).all() == []
+        await table.batch_write(puts=rows)
+
+        batch = client.batch_writer()
+        await client.table("other").create(partition_key=("pk", "S"))
+        for row in rows:
+            await batch.put_item("other", row)
+        dynamoxy.testing.inject_fault(client, operation="DescribeTable", error="throttling")
+        with pytest.raises(dynamoxy.ThrottlingError):
+            await batch.flush()
+        assert len(batch) == 30, "nothing was sent, and every write is still queued"
+        await batch.flush()
+        assert len(await client.table("other").scan(consistent=True).all()) == 30
 
 
 async def test_dict_level_consistent_reads(client: dynamoxy.Client) -> None:

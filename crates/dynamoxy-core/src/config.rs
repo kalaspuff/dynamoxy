@@ -259,6 +259,11 @@ impl ClientConfig {
         {
             return Err(Error::Config(format!("endpoint_url must start with http:// or https://, got {endpoint:?}")));
         }
+        if let Some(endpoint) = &self.endpoint_url
+            && let Some(problem) = endpoint_problem(endpoint)
+        {
+            return Err(Error::Config(format!("endpoint_url {endpoint:?} cannot be used: {problem}")));
+        }
         Ok(())
     }
 
@@ -276,6 +281,27 @@ impl ClientConfig {
     pub fn connect_timeout(&self) -> Duration {
         duration(self.connect_timeout)
     }
+}
+
+/// Why requests cannot be sent to `endpoint`, if they cannot: the SDK takes such a URL and fails
+/// each request with it.
+pub fn endpoint_problem(endpoint: &str) -> Option<String> {
+    let uri: http::Uri = match endpoint.parse() {
+        Ok(uri) => uri,
+        Err(error) if endpoint.is_ascii() => return Some(error.to_string()),
+        Err(error) => return Some(format!("{error} (a host name with other letters than ASCII needs its xn-- form)")),
+    };
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Some("it must start with http:// or https://".into());
+    }
+    let Some(host) = uri.host().filter(|host| !host.is_empty()) else {
+        return Some("it names no host".into());
+    };
+    let port = uri.authority().and_then(|authority| authority.as_str().rsplit_once(host)).map_or("", |(_, port)| port);
+    if !port.is_empty() && uri.port_u16().is_none() {
+        return Some(format!("{port:?} is no port"));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -332,6 +358,29 @@ mod tests {
         }
         let config = ClientConfig { endpoint_url: Some("http://localhost:4566/a@b".into()), ..ClientConfig::default() };
         assert_eq!(config.validate(), Ok(()), "an @ in the path is not in the authority");
+    }
+
+    #[test]
+    fn endpoints_that_no_request_can_reach_are_refused() {
+        for (endpoint, problem) in [
+            ("http://", "invalid"),
+            ("http:///path", "invalid"),
+            ("http://:8000", "names no host"),
+            ("http://exa mple:80", "invalid uri character"),
+            ("http://é.invalid", "xn--"),
+            ("http://localhost:port", "is no port"),
+            ("http://localhost:99999", "is no port"),
+            ("https://localhost:", "is no port"),
+        ] {
+            let config = ClientConfig { endpoint_url: Some(endpoint.into()), ..ClientConfig::default() };
+            let message = config.validate().unwrap_err().to_string();
+            assert!(message.contains(problem), "{message}");
+        }
+        for endpoint in
+            ["http://localhost:8000", "https://[::1]:8000/", "http://127.0.0.1", "https://a-b_c.example/x?y"]
+        {
+            assert_eq!(endpoint_problem(endpoint), None, "{endpoint}");
+        }
     }
 
     #[test]

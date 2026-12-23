@@ -38,6 +38,7 @@ from dynamoxy.errors import (
     cancellation_reasons,
     condition_failed,
     item_too_large,
+    token_mismatch,
     validation_error,
 )
 from dynamoxy.events import EventKind
@@ -124,7 +125,8 @@ class Transaction:
     def __init__(self, client: Client, *, token: str | None = None) -> None:
         self.client = client
         self.token: str | None = check_token(token)
-        # The ClientRequestToken of the commit: write ids derive from it (ADR 0036).
+        # What write ids derive from (ADR 0036): the ClientRequestToken of the commit, unless an earlier
+        # transaction used the application's token up (ADR 0056).
         self._request_token = self.token or str(uuid.uuid4())
         self._steps: list[_Step] = []
         self._committed = False
@@ -132,6 +134,7 @@ class Transaction:
         # A write of one instance with a token that settles its earlier write: the call ran the
         # before_* hooks already (ADR 0046), so its updates and deletes do not run them again.
         self._hooked = False
+        self._alone = False  # the one write of update(token=) or delete(token=)
 
     def __len__(self) -> int:
         return len(self._steps)
@@ -387,16 +390,23 @@ class Transaction:
             raise
         settled: dict[int, dict[str, Any] | None] | None = None  # by plan: its item, when settled
         if operations:
+            sent = self._request_token if self.token is None else self.client._used_up.current(self.token)
+            for plan in plans:
+                plan.token = self.token
             try:
                 with sending():
                     await self.client.call(
                         "transact_write_items",
                         "TransactWriteItems",
                         transact_items=operations,
-                        client_request_token=self._request_token,
+                        client_request_token=sent,
                     )
             except TransactionCanceledError as error:
                 if self.token is None or not self._applied_before(error, owners):
+                    if self.token is not None:
+                        error._sent_token = sent  # pyrefly: ignore[missing-attribute]  # ty: ignore[missing-attribute]
+                        if self._outdated(error, owners):
+                            self.client._used_up.used_up(self.token, sent)
                     self._explain(error, owners)
                     raise
                 # A repeat of a transaction with this idempotency token that DynamoDB no longer
@@ -407,10 +417,19 @@ class Transaction:
                     raise
                 # A repeat with this token that is not the same request (timestamps, a version
                 # loaded since): the earlier one was applied when an item holds its id (ADR 0046).
-                settled = await self._settled_items(error, plans)
+                try:
+                    settled = await self._settled_items(error, plans, deletes=self._only_deletes(owners, plans))
+                except WriteOutcomeUnknownError:
+                    self._keep_pending(plans)
+                    raise
+                except IdempotentParameterMismatchError:
+                    raise token_mismatch(error) from error  # applied and written since, or canceled: nothing tells
             except WriteOutcomeUnknownError as error:
                 try:
-                    await self._settle(error, plans)
+                    if self.token is None:
+                        await self._settle(error, plans)
+                    else:  # an earlier commit with this token may have applied it, made on other items
+                        settled = await self._settled_items(error, plans, deletes=self._only_deletes(owners, plans))
                 except BaseException:
                     self._keep_pending(plans)
                     raise
@@ -434,10 +453,21 @@ class Transaction:
         applied: list[_WritePlan] = []
         for position, plan in enumerate(plans):
             owner_state = plan.repository.schema.state(plan.owner) if plan.owner is not None else None
+            kept: list[_WritePlan] = []
             if owner_state is not None:
-                owner_state.pending = None  # its write is applied: what was pending is settled or not stored
+                if self.token is not None and plan.write_id is not None:
+                    # Perhaps a repeat, which DynamoDB answers as the first attempt: a write that was cut
+                    # after that one may be stored on top of it. Not a delete: only an item that is gone tells
+                    # of it, which may be another writer's doing by now.
+                    kept = [
+                        write
+                        for write in owner_state.pending or ()
+                        if write.write_id != plan.write_id and write.mode != "delete"
+                    ]
+                owner_state.pending = None  # its write is applied: what else was pending is settled or not stored
             try:
                 if settled is not None and position in settled:
+                    plan.gone = plan.gone or (self._alone and settled[position] is None and plan.unread is None)
                     plan.repository._settled_instance(plan, settled[position])
                 else:
                     await plan.apply(None, read=cancelled is None)
@@ -445,10 +475,26 @@ class Transaction:
                 cancelled = error
             except Exception as error:  # noqa: BLE001 - raised once every instance is final
                 errors.append(error)
+                if plan.owner is not None and plan.mode == "update":
+                    plan.repository._fall_behind(plan.owner)  # the update was made, and it is not what it left
             else:
                 applied.append(plan)
+                if kept:
+                    plan.repository._stand_on(plan.owner, kept)
+            if kept and owner_state is not None:
+                owner_state.pending = kept
         if cancelled is not None:
-            raise cancelled  # the hooks do not run
+            # The hooks do not run, and the caller cannot tell that the transaction was applied: the
+            # next writes of its instances do (ADR 0046).
+            self._keep_pending(plans, applied)
+            raise cancelled
+        if self._alone and plans[0].unread is not None:
+            # An update(token=) answers with the item, which its instance does not hold.
+            failed = plans[0].unread
+            self._keep_pending(plans)
+            raise plans[0].repository._applied_unread(failed) from failed
+        if self._alone and plans[0].gone:
+            raise plans[0].repository._not_found(plans[0].key, None, "does not exist")
         for plan in applied:
             if plan.after is None:
                 continue
@@ -456,6 +502,9 @@ class Transaction:
                 await plan.after()
             except Exception as error:  # noqa: BLE001 - raised once every hook ran
                 errors.append(error)
+            except BaseException:
+                self._keep_pending(plans, applied)  # cancelled, as above
+                raise
         if errors:
             raise errors[0]
 
@@ -495,6 +544,9 @@ class Transaction:
         is raised: the transaction may not have been applied, may still be in flight, or another
         writer may have written its items since (a transaction of deletes and checks only, or of
         models with ``write_ids=False``, stores no id and stays unknown).
+
+        Raises:
+            WriteOutcomeUnknownError: The items could not be read: nothing tells.
         """
         for plan in plans:
             if plan.write_id is None or not plan.plan.operations:
@@ -503,8 +555,10 @@ class Transaction:
             try:
                 with renewed_deadline():  # the commit may have been cut at a dynamoxy.deadline()
                     item = await repository._get_raw(plan.key, consistent=True)
-            except DynamoxyError:
-                raise error from None  # the transaction's outcome is what matters; the read changes nothing
+            except DynamoxyError as failed:
+                if isinstance(error, WriteOutcomeUnknownError):
+                    raise error from None  # the transaction's outcome is what matters; the read changes nothing
+                raise self._used_token(failed, plan) from failed
             if item is not None and item.get(WRITE_ID_ATTRIBUTE) == plan.write_id:
                 self._emit_settled(plan)
                 return
@@ -526,22 +580,46 @@ class Transaction:
                 return True
         return False
 
+    @staticmethod
+    def _outdated(error: TransactionCanceledError, owners: list[tuple[int, _WritePlan | None, Any]]) -> bool:
+        """Whether the canceled request can never be applied: it requires a version its item no longer has.
+
+        A version is never stored again once another write replaced it, so sending the same request again,
+        by anyone, is canceled again (ADR 0056). Any other condition may hold later.
+        """
+        for reason in cancellation_reasons(error):
+            if reason.code != "ConditionalCheckFailed" or reason.index >= len(owners):
+                continue
+            _, plan, explain = owners[reason.index]
+            if plan is None or explain is None or explain[0] != "item" or plan.mode not in ("save", "update", "delete"):
+                continue
+            version = plan.repository.schema.version_field
+            if version is None or plan.expected is None:
+                continue
+            if (reason.item or {}).get(version.attribute) != version.codec.encode(plan.expected):
+                return True
+        return False
+
     async def _settled_items(
-        self, error: DynamoxyError, plans: list[_WritePlan], *, read: bool = True
+        self, error: DynamoxyError, plans: list[_WritePlan], *, read: bool = True, deletes: bool = False
     ) -> dict[int, dict[str, Any] | None]:
         """The items of an applied repeat of this transaction, by plan, for its instances (ADR 0046).
 
-        With ``read`` it must first find one item that holds its id (else ``error`` is raised).
+        With ``read`` it must first find one item that holds its id (else ``error`` is raised), or
+        with ``deletes`` (:meth:`_only_deletes`) that every item is gone.
         The instances then become their items as stored now; an instance whose item no longer
-        holds its id (another writer wrote it since, or deleted it) forgets its stored copy.
+        holds its id (another writer wrote it since, or deleted it) forgets its stored copy, but
+        for an ``update(token=)``, which answers with the item as stored now whoever wrote it.
         """
         if read:
             try:
                 await self._settle(error, plans)
+            except WriteOutcomeUnknownError:
+                raise
             except DynamoxyError:
                 # A transaction of deletes stores no write id: planned again once its items are
-                # gone (no guard items to delete), it is another request, applied when they are.
-                if not plans or any(plan.mode != "delete" for plan in plans) or not await self._all_gone(plans):
+                # gone (no guard items to delete), it is another request, done when they are.
+                if not deletes or not await self._all_gone(plans):
                     raise
                 self._emit_settled(plans[0])
         else:
@@ -553,22 +631,50 @@ class Transaction:
             try:
                 with renewed_deadline():
                     item = await plan.repository._get_raw(plan.key, consistent=True)
-            except DynamoxyError:
-                item = None
-            items[position] = item if item is not None and item.get(WRITE_ID_ATTRIBUTE) == plan.write_id else None
+            except DynamoxyError as failed:
+                item, plan.unread = None, failed
+            own = item is not None and item.get(WRITE_ID_ATTRIBUTE) == plan.write_id
+            answers = self._alone and plan.mode == "update" and not plan.repository._not_own(item or {})
+            items[position] = item if own or answers else None
         return items
 
     @staticmethod
-    async def _all_gone(plans: list[_WritePlan]) -> bool:
+    def _only_deletes(owners: list[tuple[int, _WritePlan | None, Any]], plans: list[_WritePlan]) -> bool:
+        """Whether items that are gone are all that this transaction asks for, whoever deleted them.
+
+        Not with another operation, a condition or a version: the earlier request with its token may have
+        been canceled, and another writer have deleted the items since (ADR 0056). An instance whose
+        earlier delete was cut is deleted once its item is gone, as without a token (ADR 0044).
+        """
+
+        def cut(plan: _WritePlan) -> bool:
+            state = plan.repository.schema.state(plan.owner) if plan.owner is not None else None
+            return state is not None and any(write.mode == "delete" for write in state.pending or ())
+
+        return (
+            bool(plans)
+            and all(plan is not None for _, plan, _ in owners)
+            and all(plan.mode == "delete" and (plan.unconditional or cut(plan)) for plan in plans)
+        )
+
+    async def _all_gone(self, plans: list[_WritePlan]) -> bool:
         """Whether a consistent read finds none of the items ``plans`` delete."""
         for plan in plans:
             try:
                 with renewed_deadline():
                     if await plan.repository._get_raw(plan.key, consistent=True) is not None:
                         return False
-            except DynamoxyError:
-                return False
+            except DynamoxyError as failed:
+                raise self._used_token(failed, plan) from failed
         return True
+
+    def _used_token(self, failed: DynamoxyError, plan: _WritePlan) -> Exception:
+        """The error of a ``token`` that DynamoDB knows from another request, when its items cannot be read."""
+        return self.client._outcome_unknown(
+            "a transaction with this token was made before, and reading its items to tell whether it was this one "
+            f"failed: {failed}; make the same call again, or read the items",
+            table=plan.repository.table_name,
+        )
 
     def _emit_settled(self, plan: _WritePlan | None) -> None:
         self.client.events.emit(
@@ -582,8 +688,11 @@ class Transaction:
         )
 
     @staticmethod
-    def _keep_pending(plans: list[_WritePlan]) -> None:
-        """Keeps each write of an instance pending on it: the commit's outcome is unknown (ADR 0046)."""
+    def _keep_pending(plans: list[_WritePlan], applied: Sequence[_WritePlan] = ()) -> None:
+        """Keeps each write of an instance pending on it: the commit's outcome is unknown (ADR 0046).
+
+        To its caller, at least: the instances of ``applied`` hold what their writes left.
+        """
         from dynamoxy.repository import _PENDING_WRITES
 
         for plan in plans:
@@ -594,6 +703,8 @@ class Transaction:
             if state is not None:
                 plan.keep_snapshot()
                 state.pending = [*(state.pending or ())[-(_PENDING_WRITES - 1) :], plan]
+                if any(plan is one for one in applied) and state.stored is not None:
+                    plan.repository._stand_on(owner, state.pending)
 
     def _check_items_once(
         self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]

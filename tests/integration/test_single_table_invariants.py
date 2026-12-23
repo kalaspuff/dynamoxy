@@ -657,3 +657,25 @@ class SingleTableMachine(InvariantMachine):
 
 TestSingleTable = SingleTableMachine.TestCase
 TestSingleTable.settings = machine_settings(25)
+
+
+def test_a_transactions_update_after_a_cut_one_that_was_applied_is_canceled() -> None:
+    """The steps of #445: the reference model expected the transaction to succeed (docs/guides/transactions.md)."""
+    machine = SingleTableMachine()
+    try:
+        held = Held("fresh basket", new_instance("Basket", ("s1", "b1"), stored("Basket", status="open", total=0)))
+        chosen = (Action("status", "open"),)
+        machine.fault = "cancel_after_call_1"
+        machine.attempt(Operation([machine.instance_step("update", held, chosen=chosen, upsert=True)]))
+        assert [pending.kind for pending in held.pending] == ["update"], "the cut update was applied"
+        shoppers = [
+            Step("create", "Shopper", (name,), held=Held(name, new_instance("Shopper", (name,), values)), values=values)
+            for name in ("s1", "s2")
+            for values in (stored("Shopper", name="", credit=0),)
+        ]
+        before = machine.reference
+        machine.attempt(Operation([*shoppers, machine.instance_step("update", held, chosen=chosen)], transaction=True))
+        assert machine.reference == before, "the transaction was canceled as a whole"
+        machine.consistent()
+    finally:
+        machine.teardown()

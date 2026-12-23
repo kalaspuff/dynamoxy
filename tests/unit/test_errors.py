@@ -89,6 +89,37 @@ def test_python_errors_keep_their_attributes() -> None:
         assert (type(copy), str(copy), vars(copy)) == (type(error), str(error), vars(error))
 
 
+def test_bad_stored_data_is_no_invalid_input() -> None:
+    # A handler that answers a ValidationError with a 400 must not hide an item that does not decode.
+    for error in (dynamoxy.ItemDecodeError("bad"), dynamoxy.StreamRecordError("bad")):
+        assert not isinstance(error, dynamoxy.ValidationError)
+        assert isinstance(error, dynamoxy.DynamoxyError)
+        assert (error.errors, error.key, error.message, error.retryable) == ((), None, "bad", False)
+
+
+def test_a_write_that_may_have_been_applied_is_no_connection_trouble() -> None:
+    # A handler that tries again after a TransportError must not apply such a write twice.
+    error = dynamoxy.WriteOutcomeUnknownError("lost")
+    assert type(error).__mro__[1] is dynamoxy.DynamoxyError
+    assert (error.retryable, error.item, error.code, str(error)) == (False, None, None, "lost")
+    assert dynamoxy.TransportError("refused").retryable
+    copy = round_trip(error)
+    assert (type(copy), str(copy), copy.retryable) == (type(error), "lost", False)
+
+
+def test_an_after_hooks_error_is_not_the_writes() -> None:
+    cause = dynamoxy.TransportError("unreachable")
+    error = dynamoxy.AfterHookError(
+        "applied", hook="after_save", function="User.audit", model=User, key={"user_id": "u1"}, error=cause
+    )
+    assert type(error).__mro__[1] is dynamoxy.DynamoxyError
+    assert (error.retryable, error.__cause__, str(error)) == (False, cause, "applied")
+    copy = round_trip(error)
+    assert (type(copy), str(copy), copy.retryable) == (dynamoxy.AfterHookError, "applied", False)
+    assert (copy.hook, copy.function, copy.model, copy.key) == ("after_save", "User.audit", User, {"user_id": "u1"})
+    assert (type(copy.error), str(copy.error)) == (dynamoxy.TransportError, "unreachable")
+
+
 def test_validation_errors_leave_out_values_that_do_not_pickle() -> None:
     with pytest.raises(dynamoxy.ValidationError) as caught:
         User(user_id="u1", email=lambda: 1, name="", age=-1)  # type: ignore[arg-type]
@@ -234,3 +265,22 @@ def test_errors_that_hold_themselves_pickle() -> None:
         copy = round_trip(error)
         assert type(copy) is dynamoxy.ItemNotFoundError
         assert len(vars(copy)["history"]) == 2
+
+
+async def test_error_classes_say_whether_they_are_retryable_as_the_errors_of_calls_do() -> None:
+    # An application's own fake raises dynamoxy's errors by hand.
+    retried = {
+        "ThrottlingException": dynamoxy.ThrottlingError,
+        "InternalServerError": dynamoxy.InternalServerError,
+        "TransactionConflictException": dynamoxy.TransactionConflictError,
+        "TransactionInProgressException": dynamoxy.TransactionInProgressError,
+        "ReplicatedWriteConflictException": dynamoxy.ReplicatedWriteConflictError,
+        "AccessDeniedException": dynamoxy.AccessDeniedError,
+        "ResourceInUseException": dynamoxy.ResourceInUseError,
+    }
+    async with testing.memory_client(retry=dynamoxy.RetryPolicy.none()) as client:
+        for code, kind in retried.items():
+            testing.inject_fault(client, operation="GetItem", error=code)
+            with pytest.raises(kind) as caught:
+                await client.table("items").get({"pk": "a"})
+            assert kind("by hand").retryable == caught.value.retryable, code

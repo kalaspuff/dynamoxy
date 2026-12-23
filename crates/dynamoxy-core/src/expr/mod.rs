@@ -216,7 +216,9 @@ fn key_part(condition: &Condition) -> Result<(String, SortKeyCondition)> {
     match condition {
         Condition::Compare(left, comparator, right) => {
             if *comparator == Comparator::Ne {
-                return Err(key_error("Unsupported operator on KeyConditionExpression: operator: <>"));
+                return Err(key_error(
+                    "Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression",
+                ));
             }
             let (name, value, comparator) = match (key_name(left), literal(right), key_name(right), literal(left)) {
                 (Some(name), Some(value), _, _) => (name, value, *comparator),

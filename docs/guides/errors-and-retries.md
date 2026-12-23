@@ -51,10 +51,14 @@ async def register(user_id: str, email: str, name: str) -> Response:
         return conflict("email already registered")
     except dynamoxy.ItemAlreadyExistsError:
         return conflict("user exists")
-    except dynamoxy.ItemDecodeError:
-        raise  # a ValidationError of what is stored, not of the request: a 500
     except dynamoxy.ValidationError as error:
         return bad_request({field_error.path: field_error.message for field_error in error.errors})
+    except dynamoxy.WriteOutcomeUnknownError:  # the user may exist now, or not
+        return Response(504, "unknown whether you are registered: look before you try again")
+    except dynamoxy.DynamoxyError as error:
+        if not error.retryable:
+            raise
+        return Response(503, "try again later")
     return created(user)
 ```
 
@@ -62,14 +66,16 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | --- | --- | --- |
 | `ValidationError` | invalid input (before I/O) or a request DynamoDB rejected | 400 |
 | `ItemTooLargeError` (a `ValidationError`) | an item over DynamoDB's 400 KB limit | 413, or store the value elsewhere |
-| `ItemDecodeError` (a `ValidationError`) | a stored item does not fit its model | 500: catch it before `ValidationError` |
+| `ItemDecodeError` | a stored item does not fit its model: the data in the table is wrong, not the request (no `ValidationError`) | 500, and an alert: let it reach your error monitoring |
 | `ItemNotFoundError` | `get_or_raise`/`one`/`update` found nothing | 404 |
 | `ItemAlreadyExistsError`, `UniqueConstraintError` | conflicts with stored data | 409 |
 | `VersionConflictError` | concurrent modification | reload and retry, or 409 |
 | `ConditionalCheckFailedError` | your business condition failed | depends |
 | `TransactionCanceledError` | see `.cancellation_reasons` / `.errors` | depends |
 | `ThrottlingError`, `TransportError`, `InternalServerError`, `ReplicatedWriteConflictError` | still failing after retries | 503, retry later |
-| `ClockSkewError` | the host's clock is more than 5 minutes off | 503; fix the clock (NTP) |
+| `WriteOutcomeUnknownError` | a write may have been applied, and nothing says whether (not `.retryable`, and no `TransportError`) | 504, saying so: [repeat it with the same token, or read](#writes-with-unknown-outcome) |
+| `AfterHookError` | the write was applied, and then an `after_*` hook of it failed with the dynamoxy error in `.error` (not `.retryable`) | 500, and an alert: the write is done, [the hook's work](modeling.md#lifecycle-hooks) is not |
+| `ClockSkewError` | the host's clock is more than 5 minutes off, still after a retry (not `.retryable`) | 500, and an alert: fix the clock (NTP) |
 
 All dynamoxy errors are classes of `dynamoxy.errors` (also exported by `dynamoxy`), the module
 tracebacks name, and derive from `DynamoxyError`. They say whether retrying may help
@@ -153,6 +159,11 @@ assert (await register("u3", "cy@example.com", "")).status == 400
 dynamoxy.Client(retry=dynamoxy.RetryPolicy(max_attempts=8, base_delay=0.1, max_delay=10, budget=None))  # batch jobs
 dynamoxy.Client(retry=dynamoxy.RetryPolicy.none(), timeout=0.5)                          # tight latency budgets
 ```
+
+`max_attempts` counts the attempts of a request. A managed batch sends what a request left, or what
+failed with a retryable error, again in up to `Client(batch_max_rounds=8)` rounds: a batch without any
+retry needs `batch_max_rounds=1` too. A read that got some of its keys and left others goes on without
+counting as a round ([Batches](#batches)).
 
 The delay before retry *r* (the first retry is 1) is random between 0 and
 `min(max_delay, base_delay * 2^(r-1))`. After throttling (a transaction canceled because one
@@ -268,10 +279,10 @@ assert hot_keys and hot_keys[0].reason == "TableReadKeyRangeThroughputExceeded"
 
 ## Timeouts
 
-`timeout` limits each attempt (default 10 s), `connect_timeout` the connection (default 3.1 s),
-and an attempt waits for one of the client's `max_connections` slots for at most `timeout` too
+`timeout` limits each attempt (default 10 s), `connect_timeout` the connection within it (default
+3.1 s; an attempt that times out before it has one sent nothing), and an attempt waits for one of the client's `max_connections` slots for at most `timeout` too
 (when none is free by then, a first attempt raises a retryable `TransportError` that sent
-nothing, and a retry ends the call with the error it retried, `request.gave_up` with
+nothing, and a retry ends the call with the error it retried; `request.gave_up` has
 `reason="max_connections"`). Without
 `total_timeout`, the defaults bound a call as follows ([ADR
 0040](../adr/0040-how-long-a-call-takes-with-the-defaults.md)):
@@ -284,6 +295,7 @@ nothing, and a retry ends the call with the error it retried, `request.gave_up` 
 | The same, and every slot is taken by other hanging calls | 4 × (10 s wait + 10 s attempt), about 80 s |
 | A model write whose outcome stays unknown | the write, then one consistent read to settle it (bounded the same way) |
 | A managed batch whose items stay unprocessed | 8 rounds, up to 71 s of delays between them, plus its requests |
+| A managed batch whose attempts all hang | 8 rounds of 4 × 10 s, about 320 s, plus the delays |
 
 That suits batch jobs and workers, not a web request. `RetryPolicy(total_timeout=...)` bounds a
 call: no retry starts when its delay would end past the limit, a wait for a slot ends at it, and
@@ -344,17 +356,23 @@ cancelled call leaves depends on when it was cut:
   when that write's condition fails on the item the pending write left (its write id included;
   another writer's write that kept the id is still a conflict), the pending write was applied,
   and the instance becomes what its answer would have made it (`request.outcome_settled`). Then
-  a `create()` of the same values returns as created, and the same `update()` (actions and
+  a `create()` of the same values returns as created, a `save()`/`put()` of the same values with
+  the same condition returns as saved, and the same `update()` (actions and
   condition) returns without applying its actions twice; any other write is made on that item:
   a `save()`/`put()` writes the item the earlier write left with the fields you changed since
   you called it on top, on the version it stored, another update
   applies on top, and a `delete()` deletes it. A `delete()` that finds the item gone after a cut
   delete returns as deleted. Until that write answers, the instance stays as it was before the
   call: if it is cut again, the instance keeps its old version, and its next write settles
-  again. This holds for an `update(token=...)` or `delete(token=...)` of the instance and for the
+  again. An instance keeps its last four pending writes, so `refresh()` it after more in a row were
+  cut: its next write no longer knows the ones before those. With a `version()` field it can raise
+  `VersionConflictError` for a write of its own; without one nothing notices, and an `update()` made
+  again can count twice, or a `save()` can take back what a cut `update()` did. All this holds for an
+  `update(token=...)` or `delete(token=...)` of the instance and for the
   writes of a `client.transaction()` too. A `client.transaction()` settles
-  nothing itself: a `tx.put()`/`tx.save()` of an instance whose cut `update()` was applied is
-  canceled (`TransactionCanceledError`) rather than replace what the update did; write the
+  nothing itself: a `tx.put()`/`tx.save()`/`tx.update()` of an instance whose cut `update()` was applied is
+  canceled (`TransactionCanceledError`; `ConditionalCheckFailedError` for an update in a transaction
+  with a `token=`) rather than replace what the update did, or apply it twice; write the
   instance alone first, or `refresh()` it, which ends its pending writes. A write after a cut
   `delete()` is not settled: it fails or succeeds as it would have had the delete answered. A
   write by key, or of an instance read again (the retry of a web request), has nothing pending:
@@ -363,7 +381,15 @@ cancelled call leaves depends on when it was cut:
 - **After a transaction was applied, in its `after_*` hooks or the read of an updated
   instance**: every instance written is final before the first hook runs; an instance whose
   read was cut forgets its stored copy (its next write reads the item first), and the hooks
-  that had not run yet do not run.
+  that had not run yet do not run. Its writes stay pending as well, since the call did not say
+  that they were applied: the same `update()` made again is not applied twice.
+
+Only a call that was cut leaves a write pending: cancelled, past its deadline, or ended with
+`WriteOutcomeUnknownError`. An error that an `after_*` hook raises says that the write was made:
+nothing is pending then, and the same `update()` made again is another update, in a transaction too.
+So does an update whose item does not load: an `after_load` hook that raises, or an
+`ItemDecodeError`. Its instance does not hold what the update left, and
+[has to be refreshed](#an-instance-behind-its-item) before it is saved.
 
 A batch writer keeps the writes of a flush that was cancelled queued, and the next flush sends
 them again (batch writes are unconditional, so that is safe). Batch writes settle nothing: a
@@ -380,9 +406,11 @@ being applied twice, both by the request's idempotency key (an `Idempotency-Key`
 
 - **A record of the request**, created in the transaction that does its work, as in the `transfer`
   below. It lasts, tells a repeat from another request with the same key, and is what a repeat is
-  answered from. Prefer it for money, orders and queues.
+  answered from. It is there exactly when the work was done: a request that was refused (too little money)
+  leaves none, and can be sent again with the same key once it can be done. Prefer it for money, orders and queues.
 - **A token**: `token=key` of `update()`, `delete()` and `client.transaction()` (1 to 36 characters;
-  hash a longer key). It needs no item, but holds for 10 minutes and cannot tell another payload. It
+  hash a longer key). It needs no item, but holds for 10 minutes, cannot tell another payload, and does not
+  always tell a write that was applied from one that was refused ([below](#a-used-token)). It
   is DynamoDB's `ClientRequestToken`, unique across the account, and names one write or one
   transaction: another write with it is refused with `IdempotentParameterMismatchError`, so give the
   writes of a request that are not in one transaction tokens of their own (`f"{key}:debit"`).
@@ -422,18 +450,53 @@ assert (await withdraw(request_id, "a1", amount)).balance == 90  # the retry
 ```
 
 A write with a token runs as a transaction of that one operation with the token as its
-`ClientRequestToken`: it costs twice the write units, an update by key reads the item back, and
-a delete returns `None` (a transaction returns no item). Within 10 minutes DynamoDB applies a
+`ClientRequestToken`: it costs twice the write units, an update by key, or of an instance of a
+model without a version, reads the item back, and
+a delete returns `None` (a transaction returns no item). When that read fails, the update raises
+`WriteOutcomeUnknownError`, whose message says that it was applied: the same call returns the item
+(not of a model with `write_ids=False` and a timestamp or version: read it). An instance then holds
+its old values, and [has to be refreshed](#an-instance-behind-its-item) before it is saved. When the
+item was deleted before it was read back, the update raises `ItemNotFoundError`. Within 10 minutes
+DynamoDB applies a
 token once, whatever other writers do meanwhile; a retry while the first attempt is still running
 waits for it. When the retry is not the same request (an `updated_at()` timestamp, a version
 loaded since), dynamoxy settles it by the write id the token derives
 ([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)): the item holding
 it shows the first attempt applied, and the call returns the item as stored. If another writer
 wrote the item in between, nothing can show it, and the retry raises
-`IdempotentParameterMismatchError`: since the token names this write only, it was made; read
-the item.
+`IdempotentParameterMismatchError` ([a used token](#a-used-token)). When the item cannot be read, the retry raises `WriteOutcomeUnknownError`: make it again.
 After 10 minutes DynamoDB forgets the token, and the write id settles the retry only while
 nothing else wrote the item: don't retry with a token that old.
+
+### A used token
+
+DynamoDB keeps the token of a transaction that it refused, too. So
+`IdempotentParameterMismatchError` says that the token was used by another request in the last 10
+minutes, and that no item shows what became of it. One of these is true, and nothing tells which:
+
+- the write was applied, and another writer wrote its item since;
+- it was refused (a condition that did not hold, a missing item), and nothing was written;
+- the token names another write.
+
+It is no proof that the write was made, and none that it was not: read the items and decide from what
+they hold, or ask the caller to. Don't send the write with a new token unread: that may apply it twice.
+What a repeat of a *refused* write gets depends on its request:
+
+- **The same request** (by key, of a model without `updated_at()`) is evaluated again: refused again, or
+  made once its condition holds.
+- **Another request** (a new timestamp) is refused until the 10 minutes are over, though nothing was
+  written: "not enough money" cannot be asked again with the same token once there is some.
+- **After a `VersionConflictError`** (also a `patch()` that met another writer, and a transaction canceled for
+  a version), the client that was told of it goes on with the same token for a minute: load the item again
+  and make the call again. The refused request cannot be applied any more, so this never applies it twice.
+
+A delete leaves no item to tell. An item that is gone answers the repeat of a delete, and of a transaction
+that only deletes, unless it has a condition or a version: the first request may have been refused,
+and another writer have deleted the item since.
+
+A write that may be refused and asked for again takes a record instead
+([ADR 0056](../adr/0056-what-a-used-token-says.md)): `transfer` below can be repeated with its key as
+soon as there is money.
 
 A token cannot tell a changed payload from a retry when the write id settles it: the same key sent
 with another amount to the same item returns the item the first request wrote, and applies nothing.
@@ -462,8 +525,42 @@ assert await transfer(request_id, "a1", amount) == first
 assert (await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True)).balance == 80
 ```
 
+<!-- example: setup
+await accounts.create(Account(account_id="a9", balance=Decimal(5)))
+try:
+    await transfer("later", "a9", Decimal(10))
+except dynamoxy.TransactionCanceledError:
+    pass
+else:
+    raise AssertionError
+await accounts.update(Account.account_id.eq("a9"), Account.balance.add(Decimal(20)))
+for _ in range(2):  # the refused one is made with its key now, once
+    await transfer("later", "a9", Decimal(10))
+assert (await accounts.get_or_raise(Account.account_id.eq("a9"), consistent=True)).balance == 15
+-->
+
 `create()` needs no token: its condition refuses a second item (`ItemAlreadyExistsError`), and
 a `save()` or `put()` writes the same values again.
+
+### An instance behind its item
+
+A transaction returns no item, so an update that runs as one reads the item back: an update with a
+token, one of a unique field, one in `client.transaction()` of a model without a version. When the
+update was applied and that read fails (throttled, no permission), or the item does not load, the
+instance does not hold what is stored, and saving it would take the update back, or another
+writer's change. Until it is read again, every write of the whole item (`save()`, `put()`, a batch
+put, a put or save in a transaction) raises `ConditionalCheckFailedError`, or `VersionConflictError`
+for a model with a `version()`, without sending anything. Handle it as any conflict: `refresh()`,
+make the change again and save.
+
+- The refusal can follow a call that returned normally: an update of a unique field, and a
+  transaction's commit, succeed when only their read back failed.
+- A consistent `refresh()` (the default) ends it, and so does an `update()` that answers with the
+  item, or a `delete()`. `refresh(consistent=False)` does not: such a read may predate the update.
+- `update()` and `delete()` are sent. With a `version()` they raise `VersionConflictError` when the
+  instance still holds the version from before the update that it is behind.
+- A role without `dynamodb:GetItem` can neither read back nor refresh: these updates leave each
+  instance so. Allow `GetItem`, or change the items with `update()` only.
 
 ## Writes with unknown outcome
 
@@ -472,10 +569,8 @@ have been applied (DynamoDB: "the operation may have succeeded or failed"). A th
 and neither does one that never left the process: a failure to connect (connection refused, DNS,
 TLS handshake, connect timeout, no file descriptors for the socket). Such attempts are sent
 again whatever the write, increments too, and never leave the outcome unknown; when all of them
-fail to connect, the call raises the last one's retryable `TransportError`. A connect timeout
-counts as sending nothing only when `connect_timeout` is shorter than `timeout`: otherwise the
-attempt's `timeout` ends a slow connect first, and an attempt that times out may have been
-applied.
+fail to connect, the call raises the last one's retryable `TransportError`. An attempt whose
+`timeout` ends while it is still connecting is one of them.
 After an attempt that may have been applied, dynamoxy never reports a conflict that the write
 may have caused itself, and never applies a write twice:
 
@@ -484,19 +579,31 @@ may have caused itself, and never applies a write twice:
 - Writes that apply once even when sent twice are sent again: `put()`, `delete()`, and updates
   that only `SET` values, `REMOVE` attributes or add to and remove from sets.
 - Updates that would apply twice are not sent again (`add()` and `increment()` of numbers,
-  `append()`, `SET n = n + 1` in PartiQL): the call raises `WriteOutcomeUnknownError`.
+  `append()`, `SET n = n + 1` in PartiQL): the call raises `WriteOutcomeUnknownError`. So does
+  every change of a list's element: `remove()` of one, and `delete()` of all that the set in it
+  holds, move the next element into its place, and `set()` and `add()` past the end append.
+  Changes inside a map in a list (`F("lines", 0, "tags").add({"new"})`) are sent again.
 - When the next attempt fails its condition (`create()`, version checks, `condition=`, a
   PartiQL `INSERT`), the earlier attempt may have caused it: the call raises
   `WriteOutcomeUnknownError`, whose `.item` is the item DynamoDB returned, instead of
   `ItemAlreadyExistsError` or `VersionConflictError`. Old values that the next attempt returns
-  (`return_old=True`) may be the earlier attempt's own write, or the absence of the item it
-  deleted, and raise it too.
+  (`return_old=True`, `return_values="ALL_OLD"` or `"UPDATED_OLD"`) may be the earlier attempt's
+  own write, or the absence of the item it deleted or of the values it removed, and raise it too.
 - When the attempts run out without an answer that says whether the write was applied (the
   later attempts were throttled, or the last attempt itself timed out, got a 5xx or an answer that
   cannot be read), the call raises `WriteOutcomeUnknownError` too, not the last attempt's
   `ThrottlingError` or `InternalServerError`: those say that nothing was applied, and invite a retry
   that could apply the write twice. This holds for one attempt as well (`RetryPolicy.none()`), and
   for transactions, whose later attempts would only return the earlier one's result.
+- When a later attempt is refused for a reason that says nothing about the earlier one (a token that
+  expired in between, permissions, a table that is gone, a limit), the call raises
+  `WriteOutcomeUnknownError` with the refusal in its message, not `AccessDeniedError` or
+  `ResourceNotFoundError` ([ADR 0055](../adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)).
+  An invalid request, a used token and a canceled transaction do tell, and raise their own errors.
+- An unknown outcome may still change: a request that was cut can be on its way, and reach DynamoDB
+  after later calls. A version check or a condition refuses it then where the item changed, but an
+  unconditional `put()` replaces what was written since, and a `create()` stores its item once a
+  `delete()` removed the one a second `create()` stored.
 
 Table operations follow the same rule, settled by looking at the table:
 
@@ -548,23 +655,93 @@ stores in each item it puts or updates an id derived from its client request tok
 whose guard item is as the fix leaves it.
 
 The outcome stays unknown when another writer wrote in between, for deletes of models without
-`unique` fields and deletes that check a version or a condition, for transactions that only
-delete and check, for the dict-level API, and for models declared with `write_ids=False`.
+`unique` fields and deletes that check a version or a condition, for transactions that
+delete and put or update nothing, for the dict-level API, and for models declared with
+`write_ids=False`. A transaction that only checks conditions writes nothing: its outcome is never
+unknown, and it raises the last attempt's error.
 
-`WriteOutcomeUnknownError` is a `TransportError` and never a `ConditionalCheckFailedError`, so
-code that handles lost races does not mistake a write that happened for one. It is not
-`.retryable`: read the item to find out what happened, and repeat only writes that apply once.
-Each one emits `request.outcome_unknown`. Reads have no outcome to lose: they raise the last
-attempt's error.
+`WriteOutcomeUnknownError` is an error of its own
+([ADR 0053](../adr/0053-an-unknown-outcome-is-no-transport-error.md)): no `ConditionalCheckFailedError`,
+so code that handles lost races does not mistake a write that happened for one, and no
+`TransportError`, so code that tries again after connection trouble does not apply a write twice. It
+is not `.retryable`. Each one emits `request.outcome_unknown`. Reads have no outcome to lose: they
+raise the last attempt's error.
 
-A write that must apply exactly once even when the application repeats it takes a token of
-your own: see [Retrying a request](#retrying-a-request).
+What to do with one depends on the write:
+
+- **It has a token** (`token=`, see [Retrying a request](#retrying-a-request)): make the same call
+  again with the same token, within 10 minutes. It returns what the first one wrote, or writes it now.
+  It may raise `IdempotentParameterMismatchError` instead: the first call was applied and another writer
+  changed the item since, or it was refused ([a used token](#a-used-token)). Read the item.
+- **It has none:** read the item (`consistent=True`) and decide from what it holds. Repeat it
+  unread only when applying it twice changes nothing that matters.
+
+Tell the caller of an API the same: a 504 says that the outcome is open, and its body how to find
+out. A `.retryable` error is a 503, which speaks of this request only: an earlier one with the same
+id may have been applied, so don't answer that nothing happened, and ask for the same id again.
+Derive the token from everything that tells one write from another, not from the caller's id alone, so
+that a mismatch does not mean that the id was used for another one. It still means only that nobody can
+tell, so don't answer that the write was made:
+
+```python
+async def withdrawal(request_id: str, account_id: str, amount: Decimal) -> Response:
+    # The token names this withdrawal: the same id for another account is another one.
+    token = str(uuid.uuid5(uuid.NAMESPACE_OID, repr(("withdraw", account_id, request_id))))
+    try:
+        account = await withdraw(token, account_id, amount)
+    except dynamoxy.WriteOutcomeUnknownError:
+        return Response(504, "it may have been withdrawn: send this request again with the same id")
+    except dynamoxy.IdempotentParameterMismatchError:
+        # An earlier request with this id was applied, and the account written since, or it was refused.
+        return Response(409, "this id was used, and may have been withdrawn: check the account before you use another id")
+    except dynamoxy.DynamoxyError as error:
+        if not error.retryable:
+            raise
+        return Response(503, "try again later with the same id")
+    return Response(200, account.to_dict())
+```
+
+<!-- example: setup
+async def unanswered(times: int) -> Response:
+    dynamoxy.testing.inject_fault(client, operation="TransactWriteItems", lose_response=True)
+    dynamoxy.testing.inject_fault(client, operation="TransactWriteItems", error="throttling", times=3)
+    dynamoxy.testing.inject_fault(client, operation="GetItem", error="throttling", times=times)
+    return await withdrawal("req-504", "a1", Decimal(10))
+
+
+async def balance() -> Decimal:
+    return (await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True)).balance
+
+
+assert (await unanswered(4)).status == 504
+dynamoxy.testing.clear_faults(client)
+assert await balance() == 70
+for fault in ("throttling", "TransactionInProgressException"):  # repeats that are not answered: withdrawn all the same
+    dynamoxy.testing.inject_fault(client, operation="TransactWriteItems", error=fault, times=4)
+    assert await withdrawal("req-504", "a1", Decimal(10)) == Response(503, "try again later with the same id")
+    dynamoxy.testing.clear_faults(client)
+assert (await withdrawal("req-504", "a1", Decimal(10))).status == 200
+assert await balance() == 70  # once
+assert (await withdrawal("req-505", "a1", Decimal(10))).status == 200  # another writer
+assert (await withdrawal("req-504", "a1", Decimal(10))).status == 409  # refused by its token: applied before
+assert await balance() == 60
+await accounts.create(Account(account_id="a2", balance=Decimal(100)))
+assert (await withdrawal("req-504", "a2", Decimal(10))).body["balance"] == 90  # another account's: made, not only answered
+try:
+    await withdrawal("req-506", "a3", Decimal(10))  # canceled: there is no such account
+except dynamoxy.ItemNotFoundError:
+    pass
+else:
+    raise AssertionError
+await accounts.create(Account(account_id="a3", balance=Decimal(100)))
+assert (await withdrawal("req-506", "a3", Decimal(10))).status == 409  # sent again: not made, and not said to be
+assert (await accounts.get_or_raise(Account.account_id.eq("a3"), consistent=True)).balance == 100
+-->
 
 `RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout, a lost connection or
 an answer that cannot be read.
-A write whose attempt may have been applied raises `WriteOutcomeUnknownError` (a
-`TransportError` that is not `.retryable`), which model writes settle by their write id as
-above; reads and batch writes raise the attempt's `TransportError`, which is `.retryable`
+A write whose attempt may have been applied raises `WriteOutcomeUnknownError`, which model writes
+settle by their write id as above; reads and batch writes raise the attempt's `TransportError`, which is `.retryable`
 because sending them again is safe. Table operations describe the table first, as above, and
 raise that `TransportError` only when the table shows that nothing was applied;
 `create_backup()` and the restores raise `WriteOutcomeUnknownError`. A managed batch does not send such a chunk again
@@ -573,7 +750,10 @@ items with that `TransportError` in `.error`.
 
 ## Batches
 
-Managed batches retry unprocessed items for `batch_max_rounds` rounds. A chunk whose request
+Managed batches retry unprocessed items for `batch_max_rounds` rounds. `BatchGetItem` also leaves keys
+unprocessed when a request asks for more than 1 MB of one partition, or 16 MB in all, and doesn't
+say why it left them. So only a round that read none of its keys counts, and waits as after throttling;
+after one that read some, `batch_get()` asks for the rest at once or after a short delay. A chunk whose request
 fails with a retryable error (throttling, 5xx, a lost connection) after its attempts is sent
 again in the next round, while the other chunks go on. A request that fails with an error that
 is not retried (validation, access denied, a missing table), or with a clock skew error its own

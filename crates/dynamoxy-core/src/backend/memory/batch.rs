@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::State;
-use super::items::check_key_paths;
+use super::items::check_read_paths;
 use super::items::{Failure, apply, prepare_delete, prepare_put};
 use super::table::{CapacityMeter, StoredKey, read_units};
 use crate::error::{Error, Result};
@@ -13,7 +13,7 @@ use crate::types::{
     BatchGetItemInput, BatchGetItemOutput, BatchWriteItemInput, BatchWriteItemOutput, KeysAndAttributes,
     ReturnValuesOnConditionCheckFailure, WriteRequest,
 };
-use crate::value::{BATCH_GET_RESPONSE_LIMIT, item_size};
+use crate::value::{BATCH_GET_PARTITION_LIMIT, BATCH_GET_RESPONSE_LIMIT, item_size};
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::validation_exception(message)
@@ -21,6 +21,11 @@ fn invalid(message: impl Into<String>) -> Error {
 
 /// `BatchGetItem`. With `unprocessed` (fault injection), the keys of that table
 /// (`Some(Some(table))`) or every key (`Some(None)`) are returned unprocessed.
+///
+/// So are the keys past 16 MB of returned items, and those of a partition key value past 1 MB of
+/// its items. The second limit is documented, not measured: that it counts whole items whatever
+/// the projection, and that the item which reaches it is still returned (as in a page of a query),
+/// are this backend's reading of it.
 pub fn batch_get_item(
     state: &State,
     input: &BatchGetItemInput,
@@ -58,7 +63,7 @@ pub fn batch_get_item(
             &request.expression_attribute_names,
             &Default::default(),
         )?;
-        check_key_paths(table, &expressions, true)?;
+        check_read_paths(table, None, &expressions)?;
         let projection = expressions.projection;
         parsed.push((stored, projection.as_deref().map(Projector::new)));
     }
@@ -71,8 +76,13 @@ pub fn batch_get_item(
             continue;
         }
         let table = state.table(table_name)?;
+        let mut read: BTreeMap<StoredKey, usize> = BTreeMap::new();
         for (key, stored) in request.keys.iter().zip(stored_keys) {
-            if returned >= BATCH_GET_RESPONSE_LIMIT {
+            let partition = stored.as_ref().map(|stored| StoredKey { sort: None, ..stored.clone() });
+            let of_partition = partition.map(|partition| read.entry(partition).or_default());
+            if returned >= BATCH_GET_RESPONSE_LIMIT
+                || of_partition.as_ref().is_some_and(|read| **read >= BATCH_GET_PARTITION_LIMIT)
+            {
                 output
                     .unprocessed_keys
                     .entry(table_name.clone())
@@ -89,6 +99,9 @@ pub fn batch_get_item(
             let found = stored.as_ref().and_then(|stored| table.items.get(stored));
             meter.read(table_name, None, read_units(found.map_or(0, item_size), request.consistent_read));
             if let Some(item) = found {
+                if let Some(read) = of_partition {
+                    *read += item_size(item);
+                }
                 let item = match projection {
                     Some(projector) => projector.apply(item),
                     None => item.clone(),

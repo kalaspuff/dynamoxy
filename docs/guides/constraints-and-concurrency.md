@@ -171,6 +171,11 @@ the write raises a `ConditionalCheckFailedError` that says so and to retry.
 - Batch writes are refused (they cannot be transactional).
 - `update()` must set unique fields with `set()` or `remove()`. A removed value has no guard,
   also when the field reads back its default.
+- An `update()` of a unique field reads the item back, unless the instance's version was checked. When
+  only that read fails, the update returns normally, and a later `save()` or `put()` of the instance
+  raises `ConditionalCheckFailedError` (`VersionConflictError` with a version) until you `refresh()` it;
+  without the `dynamodb:GetItem` permission you never can
+  ([an instance behind its item](errors-and-retries.md#an-instance-behind-its-item)).
 - Guards are skipped by repository reads; dict-level scans and exports see them (`pk` starts with
   `_unique#`).
 - Only writes made by dynamoxy maintain guards. If other services write the table, they must
@@ -310,6 +315,8 @@ another read.
 
 `field(immutable=True)` fields cannot change once stored: `update()` actions on them raise
 `ValueError`, and so do `put()`, `save()` and batch puts of a loaded instance whose value changed.
+A `put()` of a new instance replaces the stored item whole, its immutable values included: use
+`create()` for an item that must not exist yet.
 Keys are always immutable, and so are the fields a key template uses: `update()` actions on
 them raise `ValueError`, and so does every write through a loaded instance whose key changed.
 
@@ -317,7 +324,7 @@ them raise `ValueError`, and so does every write through a loaded instance whose
 
 - Conditional creates are naturally idempotent: create an item keyed by the request or message id
   (`ProcessedMessage(message_id=...)`) in the same transaction as the effect.
-- Transactions, `update()` and `delete()` take `token=`: a retry within 10 minutes succeeds
-  without being applied twice (see [transactions](transactions.md) and
+- Transactions, `update()` and `delete()` take `token=`: a retry within 10 minutes is not
+  applied twice, but cannot always tell a write that was applied from one that was refused (see [transactions](transactions.md) and
   [retrying a request](errors-and-retries.md#retrying-a-request)).
 - dynamoxy's own retries reuse the transaction token and never retry conditional failures.

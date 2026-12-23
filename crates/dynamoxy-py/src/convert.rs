@@ -16,7 +16,6 @@
 //! Anything else raises `ValidationError` naming the accepted types.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
 
 use dynamoxy_core::types::{
@@ -342,29 +341,6 @@ pub fn py_to_item(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Item> {
     }
 }
 
-/// FNV-1a: a fast hash for the short strings of [`ToPython`]'s caches.
-struct Fnv(u64);
-
-impl Default for Fnv {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Hasher for Fnv {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-}
-
-type FnvMap<K, V> = HashMap<K, V, BuildHasherDefault<Fnv>>;
-
 /// Converts attribute values to Python objects. Converting many items (a page of a query), it
 /// creates each attribute name string and each decimal once and shares them between the items
 /// (both are immutable in Python), which also saves Python from hashing every key again.
@@ -373,8 +349,10 @@ struct ToPython<'py, 'i> {
     shared: Option<Shared<'py, 'i>>,
 }
 
-/// Attribute name strings and decimals created so far, by their text.
-type Shared<'py, 'i> = (FnvMap<&'i str, Bound<'py, PyString>>, FnvMap<&'i str, Bound<'py, PyAny>>);
+/// Attribute name strings and decimals created so far, by their text. Map keys and numbers are
+/// often written by an application's users: the standard library's keyed hash keeps names chosen
+/// to collide from making the lookups quadratic, on the event loop's thread.
+type Shared<'py, 'i> = (HashMap<&'i str, Bound<'py, PyString>>, HashMap<&'i str, Bound<'py, PyAny>>);
 
 impl<'py, 'i> ToPython<'py, 'i> {
     fn new(py: Python<'py>, share: bool) -> Self {
@@ -747,6 +725,10 @@ fn index_to_py<'py>(py: Python<'py>, index: &IndexDescription) -> PyResult<Bound
     dict.set_item("index_size_bytes", index.index_size_bytes)?;
     dict.set_item("index_arn", &index.index_arn)?;
     dict.set_item("provisioned_throughput", throughput_to_py(index.provisioned_throughput.as_ref()))?;
+    dict.set_item(
+        "on_demand_throughput",
+        index.on_demand_throughput.map(|value| (value.max_read_request_units, value.max_write_request_units)),
+    )?;
     dict.set_item("backfilling", index.backfilling)?;
     Ok(dict)
 }

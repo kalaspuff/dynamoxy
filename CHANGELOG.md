@@ -73,8 +73,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   of `None`: a misspelt operation or error, `times` below 1 or a table name without the client's
   `table_prefix` raise `ValueError` (#190).
 - **The in-memory backend follows DynamoDB's table rules** (one TTL change an hour, no
-  `DeleteTable` while an index is being created, point-in-time restores within the window):
-  tests that toggle TTL twice or restore to "now" need to change.
+  `DeleteTable` while an index is being created, point-in-time restores within the window, no
+  reads or writes of a table being created): tests that toggle TTL twice, restore to a time
+  after the latest restorable one, or use a table created with `wait=False` before
+  `wait_until_active()` (`ResourceNotFoundError`) need to change.
 - **Stricter annotations** (nothing changes at runtime): conditions are typed `Condition`, not
   `Condition | bool`, so a comparison with a value of another type than the field's
   (`User.visits == "3"`, an enum field compared with a plain string) and a `bool` passed as a
@@ -90,6 +92,32 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `batch_get()` (pydantic models: `dynamoxy.attr(Account.account_id).eq("a1")`). The old forms work
   until 0.10 with a `DeprecationWarning`; type checkers refuse them now
   ([ADR 0047](docs/adr/0047-typed-key-values.md)).
+- **`ItemDecodeError` is no longer a `ValidationError`**: `except dynamoxy.ValidationError` does not catch
+  a stored item that does not fit its model any more, nor a `StreamRecordError`. Web handlers that answer
+  a `ValidationError` with a 400 or 422 need no change, and now leave such an item to be the server error
+  it is; an `except ItemDecodeError: raise` before them can go. Where you relied on catching both, write
+  `except (dynamoxy.ValidationError, dynamoxy.ItemDecodeError)`. `.errors`, `.key`, `.model` and the message
+  are unchanged ([ADR 0052](docs/adr/0052-a-stored-item-that-does-not-decode-is-no-validation-error.md)).
+- **`WriteOutcomeUnknownError` is no longer a `TransportError`**: `except dynamoxy.TransportError` does not
+  catch a write that may have been applied any more, so that code which tries again after connection
+  trouble does not apply it twice. Handle it by itself: repeat the call with the same `token=`, or read the
+  item, and answer a 504 rather than a 503. Where the two shared a handler on purpose, write
+  `except (dynamoxy.TransportError, dynamoxy.WriteOutcomeUnknownError)`. `.item`, `.retryable` (`False`) and the
+  message are unchanged ([ADR 0053](docs/adr/0053-an-unknown-outcome-is-no-transport-error.md)).
+- **A dynamoxy error of an `after_*` hook is raised as `AfterHookError`**: `except dynamoxy.TransportError`,
+  `except dynamoxy.ConditionalCheckFailedError` or `except dynamoxy.ValidationError` around a write does not catch what its
+  `after_save`, `after_update` or `after_delete` hooks raise any more (nor an `after_load` hook on the item the
+  write returned), because the write was applied. Where you handled a hook's error there, catch
+  `dynamoxy.AfterHookError` and look at `.error`; never make the write again for it. Exceptions that are not
+  dynamoxy's are raised as before ([ADR 0054](docs/adr/0054-an-after-hooks-error-is-not-the-writes.md)).
+- **An instance behind its item refuses `save()`, `put()` and batch puts**, before anything is sent, with
+  `ConditionalCheckFailedError` (`VersionConflictError` for a model with a version): an earlier write of it
+  was applied, and its item could not be read back or loaded. That call may have returned normally (an
+  update of a unique field, a transaction). Handle it as any conflict: `refresh()` the instance (with a
+  consistent read, the default), change it again and save. `update(instance, token=...)` raises
+  `WriteOutcomeUnknownError` there rather than return old values. A role that updates unique fields or
+  passes tokens needs `dynamodb:GetItem`
+  ([an instance behind its item](docs/guides/errors-and-retries.md#an-instance-behind-its-item)).
 
 ### Added
 
@@ -305,6 +333,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `AWS_SDK_UA_APP_ID` stays. The SDK's defaults are pinned to a dated behavior version, which an SDK
   upgrade no longer changes. `DYNAMOXY_WORKER_THREADS`, the number of I/O threads, is documented
   ([deployment](docs/guides/deployment.md#worker-threads)) (#180).
+- [**breaking**] `ItemDecodeError`, and with it `StreamRecordError`, derives from `DynamoxyError` instead of
+  `ValidationError` (see [Upgrading](#upgrading-to-090)). A codec that refuses a stored value with
+  dynamoxy's `ValidationError` makes the item undecodable (`ItemDecodeError`), and an update that sets a
+  nested object which would not read back raises `ValidationError` naming the field, where it raised an
+  `ItemDecodeError` about a "stored" value.
+- [**breaking**] `WriteOutcomeUnknownError` derives from `DynamoxyError` instead of `TransportError` (see
+  [Upgrading](#upgrading-to-090)). The guides show a handler that answers it with a 504.
 
 ### Deprecated
 
@@ -341,6 +376,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - CI and the release workflows pin every action to a commit, audit locked Rust and Python
   dependencies (`cargo deny`, `uv audit`), and fuzz the expression language, PartiQL, numbers and
   cursor decoding weekly, with stateful property tests of model operations.
+- Converting items to Python no longer takes quadratic time for map keys or numbers chosen to
+  collide: users whose JSON an application stores could block its event loop for seconds with the
+  names in a few items (131,072 names in 22 items: 3.6 s, now as fast as any others). `batch_get()`
+  and `batch_put()` of number keys chosen to collide take no longer than others either. Give sets
+  of numbers and `UUID`s that clients fill a `max_length=`: Python's own hash of them can't be keyed
+  ([security](docs/guides/security.md#what-the-application-must-do)).
 
 ### Fixed
 
@@ -551,14 +592,14 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   production fails with a `ValidationError`: a condition or filter whose first operand is named
   again by its others (`a = a`, `a IN (b, a)`, `begins_with(a, a)`; `contains` was refused
   already), a path into a key attribute of the table (`pk.x`) anywhere, or of an index (`gk.x`)
-  in a condition, filter or update, and `REMOVE` or `DELETE` of a path whose parent does not
+  in a condition or update, or in a read of that index, and `REMOVE` or `DELETE` of a path whose parent does not
   exist in an item that does (`REMOVE a.b` without `a`). Found by differential fuzzing against
   MiniStack, and measured against DynamoDB (docs/parity, round 6).
 - The in-memory backend answers as DynamoDB did in round 6 of the probes (eu-north-1,
   2026-12-22), where it had followed DynamoDB Local: an update of an item that does not exist
   that only removes attributes (`REMOVE`, `DELETE`) adds no item and returns no `ALL_NEW`
-  attributes, also for `REMOVE a.b`; a projection may name a path into an index key
-  (`gk[0]`); `TransactGetItems` returns no item where its projection matches nothing of one;
+  attributes, also for `REMOVE a.b`; a read of the table may name a path into an index key
+  (`gk[0]`), which matches nothing; `TransactGetItems` returns no item where its projection matches nothing of one;
   two identical paths of a projection or an update "overlap"; a path into an index key in a
   transaction's condition cancels it with a `ValidationError` reason (`IndexKey: gk`); a
   transaction's put or update of an index key of the wrong type cancels it with a reason,
@@ -574,6 +615,20 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An `after_save` hook that raised a plain `ConditionalCheckFailedError` (of a write of its own) on
   a model with unique attributes was taken for a conflict of the write it followed, which was made
   again with its hooks, several times. The hook's error is raised after the one write.
+- A dynamoxy error raised in an `after_save`, `after_update` or `after_delete` hook, or in an `after_load`
+  hook on the item a write returned, looked like the write's own: code that tried again after the
+  `TransportError` of a hook's own call applied the write twice. The caller gets an `AfterHookError`, which is not
+  `.retryable`, says that the write was applied and which hook failed, and holds the hook's error in
+  `.error` (see [Upgrading](#upgrading-to-090))
+  ([ADR 0054](docs/adr/0054-an-after-hooks-error-is-not-the-writes.md)).
+- A write whose answer was lost and whose next attempt was refused (a token that expired in between,
+  permissions, a missing table, a limit) was reported as refused although it may have been applied. It settles
+  by its write id as after a timeout, or raises `WriteOutcomeUnknownError` with the refusal in its message
+  ([ADR 0055](docs/adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)).
+- `patch(key, {})` and a transaction that only checks conditions write nothing, and no longer raise
+  `WriteOutcomeUnknownError` after a lost answer.
+- A `delete()` that settled an earlier write of the instance, and whose `after_delete` hook failed, left the
+  instance as if it were still stored.
 - A model of a `SortKeyPrefix` that another model's longer one starts with (`"order#"` next to
   `"order#line#"`) read that model's items as its own, in queries, scans, counts, reads by key,
   `from_item()`, collections and `streams.changes()` without the other model, and could overwrite
@@ -593,6 +648,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An `Any` field with `default=None` can be `None`, as an `X | None` field: its constructor refused its
   own default (`must not be None`), and `set(None)` and `remove()` were refused with the advice to
   give the field a default.
+- `save()`, `put()`, `create()` and `update()`, also in batches and transactions, stored an invalid value that was
+  put into a nested document in place (`box.inner.sizes.append("x")`), and the item did not decode any more. They
+  raise `ValidationError` naming the field, as for the model's own lists (#416).
 - A naive `datetime` in an instance of a nested pydantic model, or given to a path into a list or map
   (`Model.times[0] == value`, `Model.marks["start"].set(value)`), was taken for a time in the time zone of
   the process and stored so; in the key of a pydantic model's instance, `delete()`, `update()` and
@@ -609,6 +667,115 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - Answers are checked against DynamoDB's checksum of them (`x-amz-crc32`), as the AWS SDKs for Java
   and Go do and the one for Rust does not: a body damaged on the way that was still valid JSON was
   returned as read, with another value than the stored one. It is a lost answer now, retried as one.
+- The in-memory backend answers as DynamoDB did in rounds 4, 5 and 7 of the probes (eu-north-1,
+  2026-12-23, docs/parity). The idempotency token of a cancelled transaction stays used: the
+  identical request is evaluated again, and another request with the token gets
+  `IdempotentParameterMismatchError`, though nothing was written (#381). A table being created
+  takes no reads or writes. A `Scan` refuses the start key of another segment. An index key over
+  its size limit is refused with a message that names the index, and in a transaction cancels it
+  with a reason. `UpdateItem` checks the index keys it sets before its condition. In a
+  transaction, a table key that is missing or of the wrong type, an update of a key attribute and a path
+  into the table's key cancel it with a `ValidationError` reason instead of refusing the request.
+  `REMOVE a.b` beside a `SET` is refused for an item that does not exist, too.
+  `TransactGetItems` refuses items of 4 MiB in all. A restore in the first five minutes of point-in-time
+  recovery takes a time up to the current one, and the index being created can be deleted while
+  it backfills. Several messages are DynamoDB's own.
+- An error that an application kept (a logger, `sys.last_exc`) kept the client that raised it alive
+  in its traceback, and with it the pooled HTTP connections after `client.close()`, until their
+  idle timeout.
+- A write of an instance that settled an earlier one, cut after it was sent, raised `VersionConflictError`
+  when another cut write of the same instance reached DynamoDB in between, as if another writer had
+  changed the item. It settles that one too
+  ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)).
+- `update(key, ..., token=...)` whose read of the item after the update failed raised the read's error,
+  often a retryable one that says nothing was applied. It raises `WriteOutcomeUnknownError`, whose
+  message says that the update was applied; the same call with the same token returns the item. So
+  does a repeat that is not the same request (a later timestamp) when the item that tells whether the
+  first was applied cannot be read, where it raised `IdempotentParameterMismatchError`.
+- An instance could take back a change that it never read, or apply its own twice (#434):
+  - `update(instance, ..., token=...)` of a model without a version returned the old values when the read
+    of the item after it failed, and the next `save()` stored them. It raises `WriteOutcomeUnknownError`
+    as an update by key does. An instance whose write was applied and could not be read back or loaded (an
+    `after_load` hook that raises, an item that does not decode), also by a transaction, now refuses `save()`, `put()` and batch puts with `ConditionalCheckFailedError`
+    (`VersionConflictError` for a model with a version) until you `refresh()` it. An update settled by its
+    token takes the item as stored, not what an older copy of the instance would have become.
+  - A cut `update()` made again with `token=` or in a transaction, or cut in its read back or its
+    `after_update` hook, was applied twice, and so was one made again after an earlier call was repeated
+    with its token. An error that the hook itself raises, or an `after_load` hook, says that the update was
+    made: the same one made again is another.
+  - After a settling write was refused or cut, a partial instance passed for a whole one, whose `save()`
+    stored defaults, and other cut writes of the instance were forgotten; a `patch()` that failed dropped
+    the instance's unsaved fields.
+  - A `save(condition=...)` or `put(condition=...)` made again after it was applied raised
+    `ConditionalCheckFailedError`.
+  - An update by key with a token, settled after a `dynamoxy.deadline()` cut it, raised
+    `WriteOutcomeUnknownError`, since its read back had no time left.
+
+- A call that DynamoDB throttled with reasons raised a bare `TypeError` instead of its `ThrottlingError`
+  when a hook or the log (`dynamoxy` at INFO) wanted `operation.failed`. Whatever fails while a call is
+  told of (an event, a log line, a metric, a span; a log filter or a span processor that raises) is now
+  logged as an error of the `dynamoxy` logger, and the call keeps its result or error.
+- An attempt that timed out while it was still connecting (`timeout` shorter than `connect_timeout`, or
+  a slow credentials provider) counted as sent: a write ended as `WriteOutcomeUnknownError`, and an
+  `ADD` was not retried. dynamoxy now knows whether a request had a connection to go out on: without
+  one it is retried, and ends as a retryable `TransportError` that says `not sent`.
+- A call that waited for one of the `max_connections` slots and got none, the worst saturation, emitted
+  neither `request.queued` nor `request.gave_up`; it emits both. So does a call whose deadline had
+  passed before its first attempt emit `request.gave_up`.
+- `UnprocessedItemsError` has the `.attempts`, `.throttles`, `.requests` and `.duration` of its batch,
+  whichever way the batch ran; they were `None`.
+- `batch.incomplete` is emitted whenever a managed batch leaves items: also after an error that is not
+  retried (`reason="not_retried"`, and `"stopped"` for what was not sent because of it) and after a
+  timeout with `retry_timeouts=False` (`"retry_timeouts"`).
+- A transaction canceled because DynamoDB throttled one of its operations emits `request.throttled` and
+  counts in `.throttles`. `operation.failed` of a canceled transaction gives the codes in `reasons`.
+- `float("inf")` is a duration that means no limit; it was refused. `None` for `timeout`,
+  `connect_timeout` and other durations that need a value, and capacity units in `Throughput` that are
+  not `int`s, raise a `TypeError` that names them at once, not an obscure error of the first call.
+- One string where a list of names belongs is refused: `LoggingConfig(disabled="batch.*")` turned off
+  every event, as its letters include `*`. The same for `Projection(attributes=...)` and
+  `projection=`.
+- The error of an answer that holds a malformed number names its operation, and an error to connect
+  names the endpoint that `AWS_ENDPOINT_URL_DYNAMODB`, `AWS_ENDPOINT_URL` or the profile gave.
+- `AWS_RETRY_MODE=legacy`, which boto3 and the AWS CLI take, or a value of `AWS_MAX_ATTEMPTS` that is no
+  positive number made every call raise a `DynamoxyError` (`a dynamoxy task panicked`). dynamoxy ignores both
+  variables, and the same settings of a profile: `RetryPolicy` decides.
+- `IdempotentParameterMismatchError` no longer passes for proof that a write was made. DynamoDB keeps the token of a
+  transaction it canceled, too, so a repeat of a refused write gets it although nothing was written. Its message now
+  names what it may mean, and the guide's handler, which answered 200 for a withdrawal that had been refused, answers a
+  409. A repeated delete with a condition or a version, planned anew, gets the error too when its item is gone: another
+  writer may have deleted it. Check your handlers: a write that may be refused and sent again needs a record of the request instead of a `token=`
+  ([ADR 0056](docs/adr/0056-what-a-used-token-says.md)).
+- A write with a `token=` that dynamoxy or its caller made again after a version conflict was refused with
+  `IdempotentParameterMismatchError` for ten minutes, though it had not been applied: an `update()` or `delete()` of an
+  instance with an earlier write that was cut, a `patch()` that met another writer, a loop that loads the item again. It
+  goes on with a token derived from yours, and is still applied once. Without a version, an `update()` or `delete()`
+  with `token=` after a cut write of a unique field reads the item before it sends anything.
+- `add()` and `delete()` of a set that is an element of a list (`F("l")[0].delete({"x"})`, PartiQL's
+  `set_add()` and `set_delete()` too) were sent again after a lost answer and applied twice, and the call
+  succeeded: a delete that empties the set removes the element, and the second one changed the next
+  element; an add past the end appended two. They are not sent again now and raise
+  `WriteOutcomeUnknownError`, as `remove()` and `set()` of an element do.
+- `table.update(..., return_values="UPDATED_OLD")` that removes attributes returned `None` after a lost
+  answer, as if there had been nothing to remove. It raises `WriteOutcomeUnknownError`.
+- `Table.batch_write()` with two writes of one key more than 25 writes apart could store the earlier one,
+  without an error. It raises `ValidationError`, which gives their positions, before anything is sent; so
+  does the flush of a batch writer whose `put_item()` got no `key=`. A batch of more than 25 writes
+  asks for the table's key attributes once (`DescribeTable`); without permission for it the batch is
+  written unchecked ([low-level access](docs/guides/low-level-access.md#batches-of-raw-items)).
+- `batch_get()` of more than 1 MB of one partition failed with `UnprocessedItemsError` after half a minute, on a
+  table that was not throttled: DynamoDB returns the rest of the keys unprocessed, which was taken for
+  throttling. A request that read some of its keys counts against `batch_max_rounds` no more, and the rest is
+  asked for at once or after a short delay. The in-memory backend returns such partial answers too, as
+  AWS documents them ([ADR 0058](docs/adr/0058-a-batch-read-that-read-something-was-not-throttled.md)).
+- A lost answer to `UpdateTable` with on-demand limits of an index passed for success when the limits had not been
+  set, and one to `CreateTable` when a table of that name was being deleted (`create_tables()` then waited until
+  its timeout): both raise DynamoDB's refusal.
+- An endpoint URL that no request can be sent to (`http://`, a space or a letter outside ASCII in the host, a port
+  over 65535) made every write raise `WriteOutcomeUnknownError`. `Client(endpoint_url=...)` raises `ValueError`, and
+  one from `AWS_ENDPOINT_URL` or a profile `ConfigurationError` when the client connects.
+- With `consumed_capacity="INDEXES"`, managed batches left out the capacity of the table and of each index.
+- `batch.incomplete` gave `batch_max_rounds` as its reason when the batch's `total_timeout` or deadline had cut off the last round.
 
 ### Performance
 

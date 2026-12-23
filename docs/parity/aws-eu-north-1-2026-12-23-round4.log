@@ -1,0 +1,131 @@
+# dynamoxy DynamoDB probes, round 4, 2026-12-23T09:17:43Z, region eu-north-1, aws-cli/2.37.6 Python/3.14.6 Darwin/27.3.0 script-exe/arm64
+tables: dynamoxy-probe-58ec70-*
+## DeleteTable while the table is CREATING (the table has a global index gsi0 from the start)
+### setup: create dynamoxy-probe-58ec70-del
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "g0", "AttributeType": "S"}, {"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-58ec70-del", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "CREATING", "CreationDateTime": "2026-12-23T10:17:44.028000+01:00", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-del", "TableId": "9ccd5221-7f71-4908-88a6-598ffbd0f03e", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi0", "KeySchema": [{"AttributeName": "g0", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "CREATING", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-del/index/gsi0"}], "DeletionProtectionEnabled": false}}
+
+### del-creating: DeleteTable of a table still CREATING
+exit: 254
+err: aws: [ERROR]: An error occurred (ResourceInUseException) when calling the DeleteTable operation: Attempt to change a resource which is still in use: Table is being created: dynamoxy-probe-58ec70-del
+
+status: CREATING gsi0=CREATING
+## Reads and writes of a table still CREATING
+### setup: create dynamoxy-probe-58ec70-new
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-58ec70-new", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "CREATING", "CreationDateTime": "2026-12-23T10:17:45.833000+01:00", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-new", "TableId": "899aef31-0138-4478-b456-3a7aeb3bdb21", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false}}
+
+### creating-describe: DescribeTable right after CreateTable
+exit: 0
+out: {"Table": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-58ec70-new", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "CREATING", "CreationDateTime": "2026-12-23T10:17:45.833000+01:00", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-new", "TableId": "899aef31-0138-4478-b456-3a7aeb3bdb21", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false}}
+
+### creating-put: PutItem into the table still CREATING
+exit: 254
+err: aws: [ERROR]: An error occurred (ResourceNotFoundException) when calling the PutItem operation: Requested resource not found
+
+### creating-get: GetItem of the table still CREATING
+exit: 254
+err: aws: [ERROR]: An error occurred (ResourceNotFoundException) when calling the GetItem operation: Requested resource not found
+
+### creating-query: Query of the table still CREATING
+exit: 254
+err: aws: [ERROR]: An error occurred (ResourceNotFoundException) when calling the Query operation: Requested resource not found
+
+### creating-scan: Scan of the table still CREATING
+exit: 254
+err: aws: [ERROR]: An error occurred (ResourceNotFoundException) when calling the Scan operation: Requested resource not found
+
+status after them: CREATING
+### creating-get-active: GetItem of that item once the table is ACTIVE
+exit: 0
+
+### setup: add an index to dynamoxy-probe-58ec70-new
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S"}, {"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-58ec70-new", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "UPDATING", "CreationDateTime": "2026-12-23T10:17:45.833000+01:00", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-new", "TableId": "899aef31-0138-4478-b456-3a7aeb3bdb21", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST", "LastUpdateToPayPerRequestDateTime": "2026-12-23T10:17:45.833000+01:00"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "CREATING", "Backfilling": false, "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-new/index/gsi"}], "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 12000, "WriteUnitsPerSecond": 4000, "Status": "ACTIVE"}}}
+
+status: UPDATING gsi=CREATING
+### del-index-itself-creating: UpdateTable deleting that index while it is still CREATING
+exit: 254
+err: aws: [ERROR]: An error occurred (ResourceInUseException) when calling the UpdateTable operation: Attempt to change a resource which is still in use: Index creation is in resource allocation phase. Retry deletion during backfilling phase or when the index is active. Table: dynamoxy-probe-58ec70-new Index: gsi
+
+status: UPDATING gsi=CREATING
+status: ACTIVE gsi=CREATING/backfilling
+### del-index-itself-backfilling: UpdateTable deleting that index while it is backfilling
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-58ec70-new", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "UPDATING", "CreationDateTime": "2026-12-23T10:17:45.833000+01:00", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-new", "TableId": "899aef31-0138-4478-b456-3a7aeb3bdb21", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST", "LastUpdateToPayPerRequestDateTime": "2026-12-23T10:17:45.833000+01:00"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "IndexStatus": "DELETING", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-new/index/gsi"}], "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 12000, "WriteUnitsPerSecond": 4000, "Status": "ACTIVE"}}}
+
+status: UPDATING gsi=DELETING
+## DeleteTable while a global index is CREATING
+### setup: add an index
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S"}, {"AttributeName": "g0", "AttributeType": "S"}, {"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-58ec70-del", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "UPDATING", "CreationDateTime": "2026-12-23T10:17:44.028000+01:00", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-del", "TableId": "9ccd5221-7f71-4908-88a6-598ffbd0f03e", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST", "LastUpdateToPayPerRequestDateTime": "2026-12-23T10:17:44.028000+01:00"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi0", "KeySchema": [{"AttributeName": "g0", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-del/index/gsi0", "WarmThroughput": {"ReadUnitsPerSecond": 12000, "WriteUnitsPerSecond": 4000, "Status": "ACTIVE"}}, {"IndexName": "gsi", "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}, "IndexStatus": "CREATING", "Backfilling": false, "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-del/index/gsi"}], "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 12000, "WriteUnitsPerSecond": 4000, "Status": "ACTIVE"}}}
+
+### del-index-creating: DeleteTable while the index is CREATING
+exit: 254
+err: aws: [ERROR]: An error occurred (ResourceInUseException) when calling the DeleteTable operation: Attempt to change a resource which is still in use: Cannot delete table while indexes are being created, updated, or deleted.
+
+status: UPDATING gsi0=ACTIVE gsi=CREATING
+### del-other-index-creating: UpdateTable deleting gsi0 (ACTIVE) while gsi is CREATING
+exit: 254
+err: aws: [ERROR]: An error occurred (LimitExceededException) when calling the UpdateTable operation (reached max retries: 2): Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table
+
+status: UPDATING gsi0=ACTIVE gsi=CREATING
+status: ACTIVE gsi0=ACTIVE gsi=CREATING/backfilling
+### del-index-backfilling: DeleteTable while the table is ACTIVE again and the index still CREATING
+exit: 254
+err: aws: [ERROR]: An error occurred (ResourceInUseException) when calling the DeleteTable operation: Attempt to change a resource which is still in use: Cannot delete table while indexes are being created, updated, or deleted.
+
+## UpdateTimeToLive twice
+### setup: create dynamoxy-probe-58ec70-ttl2
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-58ec70-ttl2", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "CREATING", "CreationDateTime": "2026-12-23T10:18:47.605000+01:00", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-ttl2", "TableId": "50cce72d-80d6-4bc7-b20f-6b53335dc648", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false}}
+
+### ttl-enable: UpdateTimeToLive: enable
+exit: 0
+out: {"TimeToLiveSpecification": {"Enabled": true, "AttributeName": "expires"}}
+
+### ttl-describe: DescribeTimeToLive right after
+exit: 0
+out: {"TimeToLiveDescription": {"TimeToLiveStatus": "ENABLED", "AttributeName": "expires"}}
+
+### ttl-disable: UpdateTimeToLive: disable at once
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the UpdateTimeToLive operation: Time to live has been modified multiple times within a fixed interval
+
+### ttl-enable-again: UpdateTimeToLive: enable again (already enabled)
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the UpdateTimeToLive operation: TimeToLive is already enabled
+
+## Point-in-time restores
+### setup: item
+exit: 0
+
+### pitr-enable: UpdateContinuousBackups: enable
+exit: 0
+out: {"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": "2026-12-23T10:19:01+01:00", "LatestRestorableDateTime": "2026-12-23T10:19:01+01:00"}}}
+
+### setup: item
+exit: 0
+
+### pitr-window: DescribeContinuousBackups 20 s after enabling it
+exit: 0
+out: {"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": "2026-12-23T10:19:01+01:00", "LatestRestorableDateTime": "2026-12-23T10:19:01+01:00"}}}
+
+### pitr-latest: RestoreTableToPointInTime with UseLatestRestorableTime
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-58ec70-pitr-latest", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "CREATING", "CreationDateTime": "2026-12-23T10:19:23.327000+01:00", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-pitr-latest", "TableId": "8f08b922-0b2c-436a-8744-488c41ad877f", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "RestoreSummary": {"SourceTableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-ttl2", "RestoreDateTime": "2026-12-23T10:19:01+01:00", "RestoreInProgress": true}}}
+
+### pitr-now: RestoreTableToPointInTime at the current time (after the latest restorable time)
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-58ec70-pitr-now", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "CREATING", "CreationDateTime": "2026-12-23T10:19:24.006000+01:00", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-pitr-now", "TableId": "7fd0b712-8db2-4e75-a36c-d50274b389d5", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "RestoreSummary": {"SourceTableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-58ec70-ttl2", "RestoreDateTime": "2026-12-23T10:19:23+01:00", "RestoreInProgress": true}}}
+
+### pitr-latest-items: Scan of the table restored to the latest restorable time
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 0, "ConsumedCapacity": null}
+
+## cleanup
+deleted dynamoxy-probe-58ec70-del
+deleted dynamoxy-probe-58ec70-new
+deleted dynamoxy-probe-58ec70-ttl2
+deleted dynamoxy-probe-58ec70-pitr-latest
+deleted dynamoxy-probe-58ec70-pitr-now

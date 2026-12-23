@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use serde_json::{Value, json};
+
 use super::*;
+use crate::backend::aws::canned::{Canned, refused};
 use crate::backend::memory::{Fault, FaultKind, MemoryBackend};
 use crate::config::RetryConfig;
+use crate::error::CancellationReason;
 use crate::events::EventKind;
 use crate::expr::Names;
 use crate::types::{
@@ -49,6 +53,8 @@ async fn create_table(client: &Client, name: &str) {
         .await
         .result
         .unwrap();
+    // DynamoDB refuses the reads and writes of a table it is still creating.
+    client.wait_for_table(name, true, Duration::from_secs(30)).await.unwrap();
 }
 
 fn throttle(operation: &str, times: u32) -> Fault {
@@ -110,6 +116,15 @@ fn unknown_item<T: std::fmt::Debug>(call: &Call<T>) -> Option<Item> {
 
 fn kinds(client: &Client) -> Vec<EventKind> {
     client.events().drain(1000).into_iter().map(|event| event.kind).collect()
+}
+
+/// The values of `field` in the events of `kind`.
+fn of<'a>(events: &'a [Event], kind: EventKind, field: &str) -> Vec<&'a str> {
+    events
+        .iter()
+        .filter(|event| event.kind == kind)
+        .filter_map(|event| event.fields.iter().find(|(name, _)| *name == field).map(|(_, value)| value.as_str()))
+        .collect()
 }
 
 #[tokio::test(start_paused = true)]
@@ -323,6 +338,83 @@ async fn old_values_after_an_attempt_that_may_have_been_applied_are_unknown() {
     let call = client.delete_item(delete).await;
     assert_eq!(unknown_item(&call), None);
     assert!(stored(&client, "b").await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn set_changes_of_list_elements_are_not_sent_again() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let tags = |tags: &[&str]| AttributeValue::Ss(tags.iter().map(|&tag| tag.to_owned()).collect());
+    let stored_list =
+        |list: &[AttributeValue]| item([("pk", AttributeValue::s("a")), ("l", AttributeValue::L(list.to_vec()))]);
+    // (the list, the clause, the statement, the list with it applied once)
+    let cases = [
+        (
+            vec![tags(&["x"]), tags(&["x", "y"])],
+            "DELETE l[0] :v",
+            "UPDATE items SET l[0] = set_delete(l[0], <<'x'>>) WHERE pk = 'a'",
+            vec![tags(&["x", "y"])],
+        ),
+        (
+            vec![AttributeValue::n(1)],
+            "ADD l[5] :v",
+            "UPDATE items SET l[5] = set_add(l[5], <<'x'>>) WHERE pk = 'a'",
+            vec![AttributeValue::n(1), tags(&["x"])],
+        ),
+    ];
+    for (before, clause, statement, after) in cases {
+        let before = PutItemInput { item: stored_list(&before), ..put("a") };
+        client.put_item(before.clone()).await.result.unwrap();
+        backend.inject_fault(lose("UpdateItem")).unwrap();
+        let call = client.update_item(update("a", clause, tags(&["x"]))).await;
+        unknown_item(&call);
+        assert_eq!(call.stats.attempts, 1, "{clause}");
+        assert_eq!(stored(&client, "a").await, Some(stored_list(&after)), "{clause}");
+
+        client.put_item(before).await.result.unwrap();
+        backend.inject_fault(lose("ExecuteStatement")).unwrap();
+        let input = ExecuteStatementInput { statement: statement.into(), ..Default::default() };
+        let call = client.execute_statement(input).await;
+        unknown_item(&call);
+        assert_eq!(call.stats.attempts, 1, "{statement}");
+        assert_eq!(stored(&client, "a").await, Some(stored_list(&after)), "{statement}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn updated_old_values_after_a_lost_answer_are_unknown_unless_none_can_be_missing() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let tags = AttributeValue::Ss(vec!["x".into()]);
+    let coupon = item([("pk", AttributeValue::s("a")), ("code", AttributeValue::s("SECRET")), ("tags", tags.clone())]);
+    let updated_old = |expression: &str| UpdateItemInput {
+        return_values: ReturnValues::UpdatedOld,
+        ..update("a", expression, tags.clone())
+    };
+
+    // The first attempt took the values away, so the second one finds none to return.
+    for expression in ["REMOVE code", "DELETE tags :v", "REMOVE code DELETE tags :v"] {
+        client.put_item(PutItemInput { item: coupon.clone(), ..put("a") }).await.result.unwrap();
+        backend.inject_fault(lose("UpdateItem")).unwrap();
+        let mut input = updated_old(expression);
+        if !expression.contains(":v") {
+            input.expression_attribute_values.clear();
+        }
+        let call = client.update_item(input).await;
+        assert_eq!(unknown_item(&call), None, "{expression}");
+        assert_eq!(call.stats.attempts, 2, "{expression}");
+    }
+
+    // The second attempt returns what the first one wrote.
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    let call = client.update_item(updated_old("SET label = :v")).await;
+    assert_eq!(unknown_item(&call), Some(item([("label", tags.clone())])));
+
+    // None after a SET: an attempt that was applied would have left a value, so none was before.
+    backend.inject_fault(fail("UpdateItem", "InternalServerError", 1)).unwrap();
+    let call = client.update_item(updated_old("SET note = :v REMOVE gone")).await;
+    assert_eq!(call.stats.attempts, 2);
+    assert_eq!(call.result.unwrap().attributes, None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -660,6 +752,9 @@ async fn an_error_that_is_not_retried_stops_a_batch_and_reports_what_is_left() {
     expected.extend(["items"; 10]);
     assert_eq!(tables_of(&result.unprocessed), expected, "the failed chunk, then the one never sent");
     assert_eq!(call.stats.requests, 2);
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["not_retried", "stopped"]);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "count"), ["25", "10"]);
     assert!(stored(&client, "a24").await.is_some(), "the chunk before is written");
     assert!(stored(&client, "c0").await.is_none());
 
@@ -670,6 +765,9 @@ async fn an_error_that_is_not_retried_stops_a_batch_and_reports_what_is_left() {
     assert_eq!(result.items["items"].len(), 25);
     assert_eq!(result.unprocessed["missing"].keys.len(), 100);
     assert_eq!(result.unprocessed["other"].keys.len(), 3, "never sent");
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["not_retried", "stopped"]);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "count"), ["100", "3"]);
     assert_eq!(result.error.as_ref().and_then(Error::kind), Some(ErrorKind::ResourceNotFound));
 }
 
@@ -731,6 +829,9 @@ async fn batches_send_nothing_again_after_a_timeout_without_retry_timeouts() {
     let call = client.batch_write(writes, ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert_eq!(call.stats.requests, 2, "the chunk that lost its response is not sent again");
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["retry_timeouts"]);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "count"), ["25"]);
     assert_eq!(tables_of(&result.unprocessed), ["other"; 25]);
     assert!(matches!(result.error, Some(Error::Transport { retryable: true, .. })));
     assert!(stored(&client, "a9").await.is_some(), "the other chunks go on");
@@ -766,6 +867,152 @@ async fn keys_left_by_the_response_size_limit_are_requested_again_at_once() {
     assert_eq!(call.stats.requests, 2);
     assert_eq!(started.elapsed(), Duration::ZERO, "no backoff");
     assert!(kinds(&client).iter().all(|kind| *kind != EventKind::BatchUnprocessed));
+}
+
+/// A table `items` with a sort key, holding `count` items of 200 KB in partition `p`.
+async fn client_with_large_partition(
+    config: ClientConfig,
+    count: usize,
+) -> (Client, BTreeMap<String, KeysAndAttributes>) {
+    let client = Client::memory(config, None).unwrap();
+    client.events().set_enabled(EventKind::ALL);
+    let mut table = table_input("items", false);
+    table.key_schema.sort_key = Some("sk".into());
+    table.attribute_definitions.push(AttributeDefinition { name: "sk".into(), attribute_type: ScalarType::N });
+    client.create_table(table).await.result.unwrap();
+    client.wait_for_table("items", true, Duration::from_secs(5)).await.unwrap();
+    let data = AttributeValue::s("x".repeat(200 * 1024));
+    let key = |index: usize| [("pk", AttributeValue::s("p")), ("sk", AttributeValue::n(index as i64))];
+    let writes = (0..count)
+        .map(|index| {
+            let mut large = item(key(index));
+            large.insert("data".into(), data.clone());
+            ("items".to_owned(), WriteRequest::Put(large))
+        })
+        .collect();
+    assert!(client.batch_write(writes, ReturnConsumedCapacity::None).await.result.unwrap().unprocessed.is_empty());
+    kinds(&client);
+    let keys = KeysAndAttributes { keys: (0..count).map(|index| item(key(index))).collect(), ..Default::default() };
+    (client, BTreeMap::from([("items".to_owned(), keys)]))
+}
+
+#[tokio::test(start_paused = true)]
+async fn keys_left_by_the_limit_of_a_partition_are_requested_again_at_once() {
+    let (client, request) = client_with_large_partition(ClientConfig { batch_max_rounds: 1, ..config() }, 100).await;
+    let started = Instant::now();
+    let call = client.batch_get(request, ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!(result.items["items"].len(), 100, "although each response stopped at 1 MB of the partition");
+    assert!(result.unprocessed.is_empty());
+    assert_eq!(call.stats.requests, 17);
+    assert_eq!(started.elapsed(), Duration::ZERO, "no backoff");
+    assert!(kinds(&client).iter().all(|kind| *kind != EventKind::BatchUnprocessed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_cut_in_its_last_round_names_the_limit_that_cut_it() {
+    let slow = |operation: &str| Fault {
+        operation: Some(operation.into()),
+        table: None,
+        kind: FaultKind::Latency(Duration::from_millis(300)),
+        times: None,
+        after: 0,
+    };
+    let retry = RetryConfig { total_timeout: Some(1.0), ..config().retry };
+    let config = ClientConfig { batch_max_rounds: 1, retry, ..config() };
+    let (client, request) = client_with_large_partition(config, 100).await;
+    let backend = client.memory_backend().unwrap();
+    client.events().drain(1000);
+
+    // Three requests get a part of the keys each, and the fourth is cut off.
+    backend.inject_fault(slow("BatchGetItem")).unwrap();
+    let result = client.batch_get(request, ReturnConsumedCapacity::None).await.result.unwrap();
+    assert!(!result.unprocessed.is_empty() && !result.items["items"].is_empty());
+    let events = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["total_timeout"]);
+
+    backend.inject_fault(Fault { kind: FaultKind::Latency(Duration::from_secs(5)), ..slow("BatchWriteItem") }).unwrap();
+    let result = client.batch_write(puts("items", "w", 1), ReturnConsumedCapacity::None).await.result.unwrap();
+    assert_eq!(result.unprocessed.len(), 1);
+    let events = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["total_timeout"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_projection_that_hides_the_size_of_what_was_read_is_no_throttling() {
+    let (client, mut request) =
+        client_with_large_partition(ClientConfig { batch_max_rounds: 1, ..config() }, 100).await;
+    request.get_mut("items").unwrap().projection_expression = Some("sk".into());
+    let started = Instant::now();
+    let call = client.batch_get(request, ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!((result.items["items"].len(), result.unprocessed.len()), (100, 0));
+    assert_eq!(call.stats.requests, 17);
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(16 * 10), "no hot loop: {waited:?}");
+    assert!(waited <= Duration::from_millis(16 * 11), "nor the backoff after throttling: {waited:?}");
+}
+
+/// One table is read, and the other stays unprocessed for as long as it is throttled.
+#[tokio::test(start_paused = true)]
+async fn keys_of_a_throttled_table_back_off_when_the_other_tables_were_read() {
+    let retry = RetryConfig { throttle_base_delay: 1e6, throttle_max_delay: 1e6, ..config().retry };
+    let client = client_with_table(ClientConfig { batch_max_rounds: 3, retry, ..config() }).await;
+    create_table(&client, "orders").await;
+    let mut writes = puts("items", "i", 30);
+    writes.extend(puts("orders", "o", 5));
+    client.batch_write(writes, ReturnConsumedCapacity::None).await.result.unwrap();
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("BatchGetItem".into()),
+            table: Some("orders".into()),
+            kind: FaultKind::Unprocessed,
+            times: None,
+            after: 0,
+        })
+        .unwrap();
+    client.events().drain(1000);
+    let mut request = keys("items", "i", 30);
+    request.extend(keys("orders", "o", 5));
+    let started = Instant::now();
+    let call = client.batch_get(request, ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!((result.items["items"].len(), result.unprocessed["orders"].keys.len()), (30, 5));
+    assert_eq!(call.stats.requests, 4, "the round that read items is none of the three");
+    assert!(started.elapsed() > Duration::from_secs(10), "the two rounds after it back off as after throttling");
+    let events = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchUnprocessed, "round"), ["1", "1", "2"]);
+    assert_eq!(of(&events, EventKind::BatchUnprocessed, "count"), ["5", "5", "5"]);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["batch_max_rounds"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_batches_add_up_the_capacity_of_each_index_and_table() {
+    let client = active_client(&[table_input("things", true)]).await;
+    let writes = (0..30)
+        .map(|index| {
+            let item = item([("pk", AttributeValue::s(format!("k{index}"))), ("g", AttributeValue::s("g"))]);
+            ("things".to_owned(), WriteRequest::Put(item))
+        })
+        .collect();
+    let result = client.batch_write(writes, ReturnConsumedCapacity::Indexes).await.result.unwrap();
+    let [capacity] = result.consumed_capacity.as_slice() else { panic!("{:?}", result.consumed_capacity) };
+    assert_eq!(capacity.capacity_units, 60.0);
+    assert_eq!(capacity.table.unwrap().capacity_units, 30.0, "of two requests");
+    let index = capacity.global_secondary_indexes["by_g"];
+    assert_eq!((index.capacity_units, index.write_capacity_units, index.read_capacity_units), (30.0, 30.0, 0.0));
+    let local = Capacity { capacity_units: 2.0, read_capacity_units: 2.0, write_capacity_units: 0.0 };
+    let report = ConsumedCapacity {
+        table_name: "t".into(),
+        local_secondary_indexes: BTreeMap::from([("by_time".to_owned(), local)]),
+        ..Default::default()
+    };
+    let mut totals = BTreeMap::new();
+    merge_capacity(&mut totals, vec![report.clone(), report]);
+    assert_eq!(totals["t"].local_secondary_indexes["by_time"].read_capacity_units, 4.0);
+    assert_eq!(totals["t"].table, None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1048,6 +1295,88 @@ async fn a_table_an_attempt_created_settles_a_lost_create_table_response() {
     let call = client.create_table(table_input("tallies", false)).await;
     assert!(unknown_message(&call).contains("describing the table to find out failed"), "{:?}", call.result);
     assert!(kinds(&client).contains(&EventKind::RequestOutcomeUnknown));
+}
+
+/// A client of the AWS adapter that gets these answers.
+async fn canned_client(answers: Vec<(u16, Value)>) -> (Client, Canned) {
+    let (backend, canned) = Canned::backend(answers).await;
+    (Client::with_backend(Arc::new(backend), config()).unwrap(), canned)
+}
+
+/// DynamoDB's description of [`table_input`] without indexes, in `status`.
+fn described(name: &str, status: &str) -> (u16, Value) {
+    let table = json!({
+        "TableName": name,
+        "TableStatus": status,
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+    });
+    (200, json!({"Table": table}))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_table_being_deleted_is_not_the_one_a_lost_create_table_made() {
+    for (status, ours) in [("DELETING", false), ("CREATING", true), ("ACTIVE", true)] {
+        let answers = vec![
+            refused(500, "InternalServerError"),
+            refused(400, "ResourceInUseException"),
+            described("things", status),
+        ];
+        let (client, canned) = canned_client(answers).await;
+        let result = client.create_table(table_input("things", false)).await.result;
+        assert_eq!(canned.requests().len(), 3);
+        if ours {
+            assert_eq!(result.unwrap().table_status.as_str(), status);
+        } else {
+            assert_eq!(result.unwrap_err().kind(), Some(ErrorKind::ResourceInUse));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_demand_limits_an_index_does_not_show_were_not_set() {
+    let limits = |read: Option<i64>, write: Option<i64>| crate::types::OnDemandThroughput {
+        max_read_request_units: read,
+        max_write_request_units: write,
+    };
+    // (requested, described, whether the description shows what was requested)
+    let cases = [
+        (limits(Some(100), Some(50)), json!(null), false),
+        (limits(Some(100), Some(50)), json!({"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 40}), false),
+        (limits(Some(100), Some(50)), json!({"MaxReadRequestUnits": 90, "MaxWriteRequestUnits": 50}), false),
+        (limits(Some(100), Some(50)), json!({"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}), true),
+        (limits(Some(100), None), json!({"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}), true),
+        (limits(Some(-1), None), json!(null), true),
+        (limits(Some(-1), None), json!({"MaxReadRequestUnits": 100}), false),
+    ];
+    for of_index in [true, false] {
+        for (requested, shown, applied) in &cases {
+            let (_, mut description) = described("things", "ACTIVE");
+            let mut index = json!({"IndexName": "by_g", "IndexStatus": "ACTIVE"});
+            let holder = if of_index { &mut index } else { &mut description["Table"] };
+            holder["OnDemandThroughput"] = shown.clone();
+            description["Table"]["GlobalSecondaryIndexes"] = json!([index]);
+            let answers =
+                vec![refused(500, "InternalServerError"), refused(400, "ValidationException"), (200, description)];
+            let (client, _) = canned_client(answers).await;
+            let mut input = UpdateTableInput { table_name: "things".into(), ..Default::default() };
+            if of_index {
+                input.global_secondary_index_updates.push(GlobalSecondaryIndexUpdate::Update {
+                    index_name: "by_g".into(),
+                    provisioned_throughput: None,
+                    on_demand_throughput: Some(*requested),
+                });
+            } else {
+                input.on_demand_throughput = Some(*requested);
+            }
+            let result = client.update_table(input).await.result;
+            if *applied {
+                assert!(result.is_ok(), "{requested:?} {shown} {result:?}");
+            } else {
+                assert_eq!(result.unwrap_err().kind(), Some(ErrorKind::Validation), "{requested:?} {shown}");
+            }
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1653,6 +1982,11 @@ async fn a_wait_for_a_slot_ends_after_the_attempts_timeout_without_total_timeout
     assert!(matches!(error, Error::Transport { sent: false, retryable: true, .. }), "{error:?}");
     assert!(error.to_string().contains("max_connections slots (1) was free within timeout (3 seconds)"), "{error}");
     assert_eq!(third.stats.attempts, 0);
+    // The worst saturation is no less visible than a wait that ended with a slot.
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::RequestQueued, "wait_ms"), ["2000", "3000"]);
+    assert_eq!(of(&events, EventKind::RequestGaveUp, "reason"), ["max_connections"]);
+    assert_eq!(of(&events, EventKind::RequestGaveUp, "attempts"), ["0"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1684,6 +2018,7 @@ async fn a_retry_that_gets_no_slot_within_its_timeout_ends_with_the_error_it_ret
 async fn a_wait_for_a_slot_ends_at_total_timeout() {
     let client =
         client_with_table(ClientConfig { max_connections: Some(1), timeout: 10.0, ..with_total_timeout(1.0, 3) }).await;
+    kinds(&client);
     client.memory_backend().unwrap().inject_fault(latency("GetItem", 5, 1)).unwrap();
     let started = Instant::now();
     let (first, second) = tokio::join!(client.get_item(get("a")), client.get_item(get("b")));
@@ -1694,6 +2029,9 @@ async fn a_wait_for_a_slot_ends_at_total_timeout() {
     assert!(matches!(error, Error::Transport { sent: false, retryable: true, .. }), "{error:?}");
     assert!(error.to_string().contains("max_connections"), "{error}");
     assert_eq!(second.stats.attempts, 0);
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::RequestQueued, "wait_ms"), ["1000"]);
+    assert_eq!(of(&events, EventKind::RequestGaveUp, "reason"), ["total_timeout", "total_timeout"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1943,6 +2281,150 @@ async fn a_clock_skew_error_after_a_lost_response_leaves_the_outcome_unknown() {
     let error = client.put_item(put("lost")).await.result.unwrap_err();
     assert!(matches!(error, Error::OutcomeUnknown { .. }), "{error:?}");
     backend.clear_faults();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_lost_response_leaves_the_outcome_unknown() {
+    // An expired token, a table or permission taken away, a limit: they refuse this attempt, and
+    // say nothing about the earlier one, which wrote the item.
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let codes = [
+        "ExpiredTokenException",
+        "UnrecognizedClientException",
+        "AccessDeniedException",
+        "ResourceNotFoundException",
+        "LimitExceededException",
+        "ItemCollectionSizeLimitExceededException",
+        "SomethingNewException",
+    ];
+    for code in codes {
+        kinds(&client);
+        backend.inject_fault(lose("PutItem")).unwrap();
+        backend.inject_fault(fail("PutItem", code, 1)).unwrap();
+        let call = client.put_item(put(code)).await;
+        assert!(unknown_message(&call).contains(code), "{:?}", call.result);
+        assert_eq!(kinds(&client), [EventKind::RequestRetry, EventKind::RequestOutcomeUnknown], "{code}");
+        assert!(stored(&client, code).await.is_some());
+
+        let transaction = || TransactWriteItemsInput {
+            transact_items: vec![TransactWriteItem::Put {
+                target: TransactTarget { table_name: "items".into(), ..Default::default() },
+                item: put(&format!("tx-{code}")).item,
+            }],
+            ..Default::default()
+        };
+        backend.inject_fault(lose("TransactWriteItems")).unwrap();
+        backend.inject_fault(fail("TransactWriteItems", code, 1)).unwrap();
+        assert!(unknown_message(&client.transact_write_items(transaction()).await).contains(code));
+
+        // Without an earlier attempt that may have been applied, the refusal is the answer.
+        backend.inject_fault(fail("PutItem", code, 1)).unwrap();
+        let error = client.put_item(put("refused")).await.result.unwrap_err();
+        assert_eq!(error.as_service().map(|service| service.code.as_str()), Some(code));
+        backend.inject_fault(refuse("PutItem", 1)).unwrap();
+        backend.inject_fault(fail("PutItem", code, 1)).unwrap();
+        let error = client.put_item(put("refused")).await.result.unwrap_err();
+        assert_eq!(error.as_service().map(|service| service.code.as_str()), Some(code));
+    }
+    assert!(stored(&client, "refused").await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_invalid_request_after_a_lost_response_is_an_answer_unless_the_item_may_be_the_reason() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let lost_then_invalid = |operation: &str| {
+        backend.inject_fault(lose(operation)).unwrap();
+        backend.inject_fault(fail(operation, "ValidationException", 1)).unwrap();
+    };
+    lost_then_invalid("PutItem");
+    assert_eq!(client.put_item(put("a")).await.result.unwrap_err().kind(), Some(ErrorKind::Validation));
+    lost_then_invalid("UpdateItem");
+    let call = client.update_item(update("a", "SET m = :v", AttributeValue::s("x"))).await;
+    assert!(unknown_message(&call).contains("ValidationException"), "{:?}", call.result);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_that_writes_nothing_has_no_unknown_outcome() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    client.put_item(put("a")).await.result.unwrap();
+    let check = |key: &str, condition: &str| UpdateItemInput {
+        table_name: "items".into(),
+        key: item([("pk", AttributeValue::s(key))]),
+        condition_expression: Some(condition.into()),
+        expression_attribute_names: BTreeMap::from([("#pk".to_owned(), "pk".to_owned())]),
+        ..Default::default()
+    };
+    let exists = "attribute_exists(#pk) AND attribute_not_exists(gone)";
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    backend.inject_fault(throttle("UpdateItem", 10)).unwrap();
+    let error = client.update_item(check("a", exists)).await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::Throttling), "{error:?}");
+    backend.clear_faults();
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    let error = client.update_item(check("missing", exists)).await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::ConditionalCheckFailed), "no earlier attempt can have caused it");
+    // One that may create the item writes.
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    backend.inject_fault(throttle("UpdateItem", 10)).unwrap();
+    unknown_item(&client.update_item(check("new", "attribute_not_exists(#pk)")).await);
+    backend.clear_faults();
+    assert!(stored(&client, "new").await.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transaction_that_only_checks_has_no_unknown_outcome() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    client.put_item(put("a")).await.result.unwrap();
+    let target = || TransactTarget {
+        table_name: "items".into(),
+        condition_expression: Some("attribute_exists(pk)".into()),
+        ..Default::default()
+    };
+    let check = || TransactWriteItem::ConditionCheck { target: target(), key: item([("pk", AttributeValue::s("a"))]) };
+    let write = || TransactWriteItem::Put { target: target(), item: item([("pk", AttributeValue::s("a"))]) };
+    for (items, unknown) in [(vec![check()], false), (vec![check(), write()], true)] {
+        backend.inject_fault(lose("TransactWriteItems")).unwrap();
+        backend.inject_fault(fail("TransactWriteItems", "AccessDeniedException", 1)).unwrap();
+        let input = TransactWriteItemsInput { transact_items: items, ..Default::default() };
+        let error = client.transact_write_items(input).await.result.unwrap_err();
+        assert_eq!(matches!(error, Error::OutcomeUnknown { .. }), unknown, "{error:?}");
+        backend.clear_faults();
+    }
+    let exists = "EXISTS(SELECT * FROM items WHERE pk = 'a')";
+    backend.inject_fault(lose("ExecuteTransaction")).unwrap();
+    backend.inject_fault(fail("ExecuteTransaction", "AccessDeniedException", 1)).unwrap();
+    let input = ExecuteTransactionInput {
+        transact_statements: vec![ParameterizedStatement { statement: exists.into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let error = client.execute_transaction(input).await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::AccessDenied), "{error:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_lost_response_of_a_table_operation_is_settled_by_describing_the_table() {
+    let client = active_client(&[table_input("old", false), table_input("kept", false)]).await;
+    let backend = client.memory_backend().unwrap();
+    for (operation, code) in [("CreateTable", "ExpiredTokenException"), ("DeleteTable", "LimitExceededException")] {
+        backend.inject_fault(lose(operation)).unwrap();
+        backend.inject_fault(fail(operation, code, 1)).unwrap();
+    }
+    assert_eq!(client.create_table(table_input("made", false)).await.result.unwrap().table_name, "made");
+    assert_eq!(client.delete_table("old").await.result.unwrap().table_status, TableStatus::Deleting);
+
+    // The table shows that nothing was applied: the refusal stands. Without a table, nobody knows.
+    for operation in ["CreateTable", "DeleteTable"] {
+        backend.inject_fault(fail(operation, "InternalServerError", 1)).unwrap();
+        backend.inject_fault(fail(operation, "AccessDeniedException", 1)).unwrap();
+    }
+    let error = client.delete_table("kept").await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::AccessDenied));
+    let message = unknown_message(&client.create_table(table_input("never", false)).await);
+    assert!(message.contains("a later attempt was refused (AccessDeniedException"), "{message}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -2327,4 +2809,354 @@ async fn a_batch_cancelled_while_its_resend_is_in_flight_keeps_the_tokens() {
     let batch = client.batch_write(puts("items", "k", 10), ReturnConsumedCapacity::None);
     assert!(tokio::time::timeout(Duration::from_millis(500), batch).await.is_err());
     assert_eq!(client.retry_budget().unwrap().available(), 100 - THROTTLING_RETRY_COST, "the resend was sent");
+}
+
+/// Runs into the time limit of its attempt, `sent` or not.
+fn stuck(sent: bool) -> impl Future<Output = Result<WriteItemOutput>> {
+    Attempt::sending(move || sent);
+    std::future::pending()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_that_timed_out_before_it_was_sent_is_retried_and_leaves_no_unknown_outcome() {
+    // As an ADD, which is never sent twice when it may have been applied.
+    let client = client_with_table(config()).await;
+    kinds(&client);
+    let once = || Safety::once("sending it again could apply it twice".to_owned());
+    let unsent = client.run(Operation::PutItem, Some("items"), once(), || async { stuck(false).await }).await;
+    assert_eq!(unsent.stats.attempts, 3);
+    let error = unsent.result.unwrap_err();
+    assert!(matches!(error, Error::Transport { sent: false, retryable: true, .. }), "{error:?}");
+    assert!(error.to_string().contains("not sent: no connection within 1 seconds (timeout)"), "{error}");
+    assert_eq!(gave_up_reasons(&client), ["max_attempts"]);
+
+    let sent = client.run(Operation::PutItem, Some("items"), once(), || async { stuck(true).await }).await;
+    assert_eq!(sent.stats.attempts, 1);
+    assert!(matches!(sent.result, Err(Error::OutcomeUnknown { .. })), "{:?}", sent.result);
+
+    // A backend that says nothing may have sent it.
+    let silent = client.run(Operation::PutItem, Some("items"), once(), std::future::pending::<Result<_>>).await;
+    assert_eq!(silent.stats.attempts, 1);
+    assert!(matches!(silent.result, Err(Error::OutcomeUnknown { .. })), "{:?}", silent.result);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transaction_canceled_for_throttling_counts_as_throttled() {
+    let client = client_with_table(config()).await;
+    kinds(&client);
+    let canceled = || {
+        Error::Service(Box::new(ServiceError {
+            cancellation_reasons: ["None", "ThrottlingError"]
+                .map(|code| CancellationReason { code: code.into(), message: None, item: None })
+                .into(),
+            ..ServiceError::new("TransactionCanceledException", "canceled")
+        }))
+    };
+    let call = client
+        .run(Operation::TransactWriteItems, None, Safety::transaction(), || {
+            std::future::ready(Err::<TransactWriteItemsOutput, _>(canceled()))
+        })
+        .await;
+    assert_eq!((call.stats.attempts, call.stats.throttles), (3, 3));
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::RequestThrottled, "reasons"), ["ThrottlingError"; 3]);
+    assert_eq!(of(&events, EventKind::RequestThrottled, "code"), ["TransactionCanceledException"; 3]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn chunks_kept_back_by_the_deadline_say_so_without_retry_timeouts_too() {
+    let retry = RetryConfig { retry_timeouts: false, total_timeout: Some(0.5), ..config().retry };
+    let client = client_with_table(ClientConfig { retry, ..config() }).await;
+    kinds(&client);
+    let backend = client.memory_backend().unwrap();
+    backend.inject_fault(latency("BatchWriteItem", 5, 1)).unwrap();
+    let call = client.batch_write(puts("items", "a", 60), ReturnConsumedCapacity::None).await;
+    assert_eq!(call.result.unwrap().unprocessed.len(), 60);
+    let events: Vec<_> = client.events().drain(1000);
+    let expected = ["retry_timeouts", "total_timeout", "total_timeout"];
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), expected);
+
+    backend.inject_fault(latency("BatchGetItem", 5, 1)).unwrap();
+    client.batch_get(keys("items", "a", 250), ReturnConsumedCapacity::None).await.result.unwrap();
+    let events: Vec<_> = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn partiql_transactions_are_sent_again_with_a_token_made_for_them() {
+    let client = client_with_table(config()).await;
+    client
+        .put_item(PutItemInput {
+            item: item([("pk", AttributeValue::s("a")), ("n", AttributeValue::n(0))]),
+            ..put("a")
+        })
+        .await
+        .result
+        .unwrap();
+    client.memory_backend().unwrap().inject_fault(lose("ExecuteTransaction")).unwrap();
+    let statement = "UPDATE items SET n = n + 1 WHERE pk = 'a'";
+    let input = ExecuteTransactionInput {
+        transact_statements: vec![ParameterizedStatement { statement: statement.into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let call = client.execute_transaction(input).await;
+    assert!(call.result.is_ok(), "{:?}", call.result);
+    assert_eq!(call.stats.attempts, 2);
+    assert_eq!(stored(&client, "a").await.unwrap()["n"], AttributeValue::n(1), "applied once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_values_of_updates_and_statements_after_a_lost_answer_are_unknown() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let row = |n: i64| item([("pk", AttributeValue::s("a")), ("n", AttributeValue::n(n))]);
+    let statement = |text: &str| ExecuteStatementInput { statement: text.into(), ..Default::default() };
+    client.put_item(PutItemInput { item: row(1), ..put("a") }).await.result.unwrap();
+
+    // The second attempt returns, as the old item, what the first one wrote.
+    backend.inject_fault(lose("UpdateItem")).unwrap();
+    let input =
+        UpdateItemInput { return_values: ReturnValues::AllOld, ..update("a", "SET n = :v", AttributeValue::n(2)) };
+    let call = client.update_item(input).await;
+    assert_eq!((unknown_item(&call), call.stats.attempts), (Some(row(2)), 2));
+
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
+    let call = client.execute_statement(statement("UPDATE items SET n = 3 WHERE pk = 'a' RETURNING ALL OLD *")).await;
+    assert_eq!((unknown_item(&call), call.stats.attempts), (Some(row(3)), 2));
+
+    // One that returns nothing of the item is sent again, and answered.
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
+    let call = client.execute_statement(statement("UPDATE items SET n = 4 WHERE pk = 'a'")).await;
+    assert!(call.result.is_ok(), "{:?}", call.result);
+    assert_eq!(call.stats.attempts, 2);
+    assert_eq!(stored(&client, "a").await, Some(row(4)));
+
+    // New values are the same however often the update was applied.
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
+    let call = client.execute_statement(statement("UPDATE items SET n = 5 WHERE pk = 'a' RETURNING ALL NEW *")).await;
+    assert_eq!(call.result.unwrap().items, [row(5)]);
+    assert_eq!(call.stats.attempts, 2);
+
+    // A refusal may be about the item as it is by now, so it says nothing of the first attempt.
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
+    backend.inject_fault(fail("ExecuteStatement", "ValidationException", 1)).unwrap();
+    let call = client.execute_statement(statement("UPDATE items SET n = 6 WHERE pk = 'a'")).await;
+    assert_eq!((unknown_item(&call), call.stats.attempts), (None, 2));
+    assert_eq!(stored(&client, "a").await, Some(row(6)));
+
+    // The first attempt deleted the item: the second one finds nothing to return.
+    backend.inject_fault(lose("ExecuteStatement")).unwrap();
+    let call = client.execute_statement(statement("DELETE FROM items WHERE pk = 'a' RETURNING ALL OLD *")).await;
+    assert_eq!((unknown_item(&call), call.stats.attempts), (None, 2));
+}
+
+/// The description of [`table_input`]'s table, with `fields` changed.
+fn described_with(indexed: bool, fields: Value) -> (u16, Value) {
+    let (status, mut description) = described("things", "ACTIVE");
+    let table = description["Table"].as_object_mut().unwrap();
+    if indexed {
+        table["AttributeDefinitions"].as_array_mut().unwrap().push(json!({"AttributeName": "g", "AttributeType": "S"}));
+        table.insert("GlobalSecondaryIndexes".into(), json!([described_index("g", "INCLUDE", &["count", "label"])]));
+    }
+    table.extend(fields.as_object().unwrap().clone());
+    (status, description)
+}
+
+fn described_index(key: &str, projection: &str, attributes: &[&str]) -> Value {
+    json!({
+        "IndexName": "by_g", "KeySchema": [{"AttributeName": key, "KeyType": "HASH"}], "IndexStatus": "ACTIVE",
+        "Projection": {"ProjectionType": projection, "NonKeyAttributes": attributes},
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_table_that_differs_from_the_request_was_not_made_by_a_lost_create_table() {
+    let definitions = |kind: &str| json!([{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "g", "AttributeType": kind}]);
+    let local = json!([described_index("pk", "ALL", &[])]);
+    let cases = [
+        (true, json!({}), true),
+        (false, json!({}), false),
+        (true, json!({"KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}]}), false),
+        (true, json!({"AttributeDefinitions": definitions("S")}), true),
+        (true, json!({"AttributeDefinitions": definitions("N")}), false),
+        (true, json!({"GlobalSecondaryIndexes": [described_index("h", "INCLUDE", &["label", "count"])]}), false),
+        (true, json!({"GlobalSecondaryIndexes": [described_index("g", "INCLUDE", &["label"])]}), false),
+        (true, json!({"GlobalSecondaryIndexes": [described_index("g", "ALL", &[])]}), false),
+        (true, json!({"GlobalSecondaryIndexes": [described_index("g", "ALL", &["label", "count"])]}), false),
+        (true, json!({"LocalSecondaryIndexes": local}), false),
+    ];
+    for (indexed, fields, ours) in cases {
+        let answers = vec![
+            refused(500, "InternalServerError"),
+            refused(400, "ResourceInUseException"),
+            described_with(indexed, fields.clone()),
+        ];
+        let (client, _) = canned_client(answers).await;
+        let result = client.create_table(table_input("things", true)).await.result;
+        if ours {
+            assert!(result.is_ok(), "{fields} {result:?}");
+        } else {
+            assert_eq!(result.unwrap_err().kind(), Some(ErrorKind::ResourceInUse), "{indexed} {fields}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_the_description_does_not_show_was_not_made_by_a_lost_update_table() {
+    use crate::types::{ProvisionedThroughput, SseSpecification, StreamSpecification, StreamViewType, TableClass};
+    let request = || UpdateTableInput { table_name: "things".into(), ..Default::default() };
+    let index_update = |update| UpdateTableInput { global_secondary_index_updates: vec![update], ..request() };
+    let units = ProvisionedThroughput { read_capacity_units: 5, write_capacity_units: 6 };
+    let units_json = |read: i64| json!({"ReadCapacityUnits": read, "WriteCapacityUnits": 6});
+    let of_index = |fields: Value| {
+        let mut index = described_index("g", "INCLUDE", &["label", "count"]);
+        index.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        json!({"GlobalSecondaryIndexes": [index]})
+    };
+    let stream = |enabled: bool, view_type: Option<StreamViewType>| UpdateTableInput {
+        stream_specification: Some(StreamSpecification { enabled, view_type }),
+        ..request()
+    };
+    let streaming = |view: &str| json!({"StreamSpecification": {"StreamEnabled": true, "StreamViewType": view}});
+    let capacity = GlobalSecondaryIndexUpdate::Update {
+        index_name: "by_g".into(),
+        provisioned_throughput: Some(units),
+        on_demand_throughput: None,
+    };
+    let create = |key: &str| index_update(GlobalSecondaryIndexUpdate::Create(index("by_g", key)));
+    let delete = || index_update(GlobalSecondaryIndexUpdate::Delete { index_name: "by_g".into() });
+    let sse = SseSpecification { enabled: true, sse_type: None, kms_master_key_id: None };
+    // (the request, what the description shows, whether that is what was requested)
+    let cases = [
+        (
+            UpdateTableInput { billing_mode: Some(BillingMode::Provisioned), ..request() },
+            [
+                (json!({"BillingModeSummary": {"BillingMode": "PROVISIONED"}}), true),
+                (json!({"BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}}), false),
+            ],
+        ),
+        (
+            UpdateTableInput { provisioned_throughput: Some(units), ..request() },
+            [
+                (json!({"ProvisionedThroughput": units_json(5)}), true),
+                (json!({"ProvisionedThroughput": units_json(4)}), false),
+            ],
+        ),
+        (
+            index_update(capacity),
+            [
+                (of_index(json!({"ProvisionedThroughput": units_json(5)})), true),
+                (of_index(json!({"ProvisionedThroughput": units_json(4)})), false),
+            ],
+        ),
+        (create("g"), [(of_index(json!({})), true), (json!({}), false)]),
+        (
+            create("h"),
+            [
+                (json!({"GlobalSecondaryIndexes": [described_index("h", "INCLUDE", &["count", "label"])]}), true),
+                (of_index(json!({})), false),
+            ],
+        ),
+        (
+            create("g"),
+            [
+                (of_index(json!({"Projection": {"ProjectionType": "ALL"}})), false),
+                (of_index(json!({"Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["count"]}})), false),
+            ],
+        ),
+        (delete(), [(json!({}), true), (of_index(json!({})), false)]),
+        (
+            stream(true, Some(StreamViewType::NewImage)),
+            [(streaming("NEW_IMAGE"), true), (streaming("OLD_IMAGE"), false)],
+        ),
+        (stream(true, None), [(streaming("OLD_IMAGE"), true), (json!({}), false)]),
+        (stream(false, None), [(json!({}), true), (streaming("OLD_IMAGE"), false)]),
+        (
+            stream(false, None),
+            [(json!({"StreamSpecification": {"StreamEnabled": false}}), true), (streaming("NEW_IMAGE"), false)],
+        ),
+        (
+            UpdateTableInput { table_class: Some(TableClass::StandardInfrequentAccess), ..request() },
+            [
+                (json!({"TableClassSummary": {"TableClass": "STANDARD_INFREQUENT_ACCESS"}}), true),
+                (json!({"TableClassSummary": {"TableClass": "STANDARD"}}), false),
+            ],
+        ),
+        (
+            UpdateTableInput { deletion_protection_enabled: Some(true), ..request() },
+            [(json!({"DeletionProtectionEnabled": true}), true), (json!({}), false)],
+        ),
+        // Descriptions do not show encryption as it was requested.
+        (
+            UpdateTableInput { sse_specification: Some(sse), ..request() },
+            [(json!({"SSEDescription": {"Status": "ENABLED"}}), false), (json!({}), false)],
+        ),
+    ];
+    for (request, shown) in cases {
+        for (fields, applied) in shown {
+            // Refused after a 500, and no answer at all.
+            let refusals = [refused(400, "ValidationException"), refused(500, "InternalServerError")];
+            for (refusal, kind) in refusals.into_iter().zip([ErrorKind::Validation, ErrorKind::Internal]) {
+                let mut answers = vec![refused(500, "InternalServerError"), refusal.clone()];
+                if kind == ErrorKind::Internal {
+                    answers.push(refusal);
+                }
+                answers.push(described_with(false, fields.clone()));
+                let (client, _) = canned_client(answers).await;
+                let result = client.update_table(request.clone()).await.result;
+                if applied {
+                    assert!(result.is_ok(), "{request:?} {fields} {result:?}");
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), Some(kind), "{request:?} {fields}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deletes_that_no_attempt_answered_are_settled_by_what_is_left() {
+    let lost = || vec![refused(500, "InternalServerError"); 3];
+    let after = |answer: (u16, Value)| [lost(), vec![answer]].concat();
+
+    // The table is still there: nothing was deleted, and the error can be retried.
+    let (client, canned) = canned_client(after(described("things", "ACTIVE"))).await;
+    let error = client.delete_table("things").await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::Internal));
+    assert!(error.is_retryable());
+    assert_eq!(canned.requests().last().unwrap().0, "DescribeTable");
+    // It goes, or is gone.
+    let (client, _) = canned_client(after(described("things", "DELETING"))).await;
+    assert_eq!(client.delete_table("things").await.result.unwrap().table_status, TableStatus::Deleting);
+    let (client, _) = canned_client(after(refused(400, "ResourceNotFoundException"))).await;
+    assert_eq!(client.delete_table("things").await.result.unwrap().table_status, TableStatus::Deleting);
+    // Nobody can tell.
+    let (client, _) = canned_client(after(refused(400, "AccessDeniedException"))).await;
+    let call = client.delete_table("things").await;
+    assert!(unknown_message(&call).contains("describing the table to find out failed"), "{:?}", call.result);
+
+    let backup = |status: &str| {
+        let details = json!({
+            "BackupArn": "arn:b", "BackupName": "b", "BackupStatus": status, "BackupType": "USER",
+            "BackupCreationDateTime": 1.5,
+        });
+        (200, json!({"BackupDescription": {"BackupDetails": details}}))
+    };
+    let (client, canned) = canned_client(after(backup("AVAILABLE"))).await;
+    let error = client.delete_backup("arn:b").await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::Internal));
+    assert_eq!(canned.requests().last().unwrap().0, "DescribeBackup");
+    for answer in [backup("DELETED"), refused(400, "BackupNotFoundException")] {
+        let (client, _) = canned_client(after(answer)).await;
+        let call = client.delete_backup("arn:b").await;
+        assert!(unknown_message(&call).contains("no longer exists"), "{:?}", call.result);
+    }
+    // Refused for another reason than a backup that is gone.
+    let answers = vec![refused(500, "InternalServerError"), refused(400, "BackupInUseException"), backup("AVAILABLE")];
+    let (client, _) = canned_client(answers).await;
+    let error = client.delete_backup("arn:b").await.result.unwrap_err();
+    assert_eq!(error.as_service().unwrap().code, "BackupInUseException");
+    let (client, _) = canned_client(after(refused(400, "AccessDeniedException"))).await;
+    let call = client.delete_backup("arn:b").await;
+    assert!(unknown_message(&call).contains("describing the backup to find out failed"), "{:?}", call.result);
 }

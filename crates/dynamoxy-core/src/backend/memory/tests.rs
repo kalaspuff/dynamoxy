@@ -77,6 +77,11 @@ async fn backend_with_table() -> MemoryBackend {
     backend
 }
 
+/// Creates a table that takes reads and writes at once.
+fn create_active(backend: &MemoryBackend, input: CreateTableInput) {
+    backend.create_table_active(input, None).unwrap();
+}
+
 /// Polls `DescribeTable` until the table and its global indexes are active, like a waiter: a
 /// table or index being created is `CREATING` in the first describe after it.
 async fn wait_until_active(backend: &MemoryBackend, table: &str) -> TableDescription {
@@ -586,7 +591,7 @@ async fn scans_split_into_segments_and_page() {
     let mut input = table_input("items");
     input.local_secondary_indexes.clear();
     input.attribute_definitions.retain(|definition| definition.name != "rank");
-    backend.create_table(input).await.unwrap();
+    create_active(&backend, input);
     for partition in 0..50 {
         put(&backend, item([("pk", s(&format!("p{partition}"))), ("sk", n(0))])).await;
     }
@@ -1078,8 +1083,9 @@ async fn update_table_adds_and_backfills_global_indexes() {
 async fn tables_and_indexes_being_created_refuse_changes_like_dynamodb() {
     // Measured against DynamoDB in eu-north-1 on 2026-10-31 (docs/parity): a table DynamoDB is
     // still creating refuses UpdateTable and answers UpdateTimeToLive as if it did not exist, and
-    // a second index cannot be added while one is being created. The in-memory backend creates
-    // them at once, and they stay CREATING until a DescribeTable sees them, as a caller that waits.
+    // a second index cannot be added while one is being created. Its items cannot be read or
+    // written (round 4, 2026-12-23, creating-*). The in-memory backend creates them at once, and
+    // they stay CREATING until a DescribeTable sees them, as a caller that waits.
     let backend = MemoryBackend::default();
     backend.create_table(table_input("items")).await.unwrap();
     let ttl = UpdateTimeToLiveInput { table_name: "items".into(), enabled: true, attribute_name: "expires".into() };
@@ -1108,10 +1114,12 @@ async fn tables_and_indexes_being_created_refuse_changes_like_dynamodb() {
             "Attempt to change a resource which is still in use: Table is being created: items".into()
         )
     );
-    put(&backend, item([("pk", s("a")), ("sk", n(1))])).await; // items can be written meanwhile
     // A describe that sees it CREATING does not end it (a caller that looked once and did not
     // wait); the next poll sees it ACTIVE.
-    assert_eq!(backend.describe_table("items").await.unwrap().table_status, TableStatus::Creating);
+    let creating = backend.describe_table("items").await.unwrap();
+    assert_eq!(creating.table_status, TableStatus::Creating);
+    assert_eq!(creating.global_secondary_indexes[0].index_status, Some(IndexStatus::Creating));
+    assert!(!creating.global_secondary_indexes[0].backfilling);
     assert_eq!(backend.update_time_to_live(ttl.clone()).await.unwrap_err().kind(), Some(ErrorKind::ResourceNotFound));
     assert_eq!(backend.describe_table("items").await.unwrap().table_status, TableStatus::Active);
     backend.update_time_to_live(ttl).await.unwrap();
@@ -1133,12 +1141,125 @@ async fn tables_and_indexes_being_created_refuse_changes_like_dynamodb() {
             "Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table".into()
         )
     );
+    // While DynamoDB allocates the index, not even the index itself can be deleted (round 4,
+    // del-index-itself-creating); no other index can until it is ACTIVE (del-other-index-creating).
+    let delete = |name: &str| UpdateTableInput {
+        table_name: "items".into(),
+        global_secondary_index_updates: vec![GlobalSecondaryIndexUpdate::Delete { index_name: name.into() }],
+        ..Default::default()
+    };
+    let described = backend.describe_table("items").await.unwrap();
+    assert_eq!(described.table_status, TableStatus::Updating);
+    assert_eq!(status(&described, "by_email"), Some(IndexStatus::Creating));
+    let error = backend.update_table(delete("by_email")).await.unwrap_err();
+    assert_eq!(
+        (code(&error), message(&error)),
+        (
+            "ResourceInUseException",
+            "Attempt to change a resource which is still in use: Index creation is in resource allocation phase. Retry deletion during backfilling phase or when the index is active. Table: items Index: by_email".into()
+        )
+    );
+    assert_eq!(code(&backend.update_table(delete("by_status")).await.unwrap_err()), "LimitExceededException");
     let described = backend.describe_table("items").await.unwrap();
     assert_eq!(described.table_status, TableStatus::Active, "the table is ACTIVE again during the backfill");
     assert_eq!(status(&described, "by_email"), Some(IndexStatus::Creating));
+    assert!(described.global_secondary_indexes.iter().any(|index| index.backfilling));
     assert!(backend.update_table(index("by_name", "name")).await.is_err(), "still one index at a time");
+    assert_eq!(code(&backend.update_table(delete("by_status")).await.unwrap_err()), "LimitExceededException");
     assert_eq!(status(&backend.describe_table("items").await.unwrap(), "by_email"), Some(IndexStatus::Active));
     backend.update_table(index("by_name", "name")).await.unwrap();
+    // The index being created can be deleted while it backfills (del-index-itself-backfilling).
+    backend.describe_table("items").await.unwrap();
+    backend.describe_table("items").await.unwrap();
+    backend.update_table(delete("by_name")).await.unwrap();
+    let described = backend.describe_table("items").await.unwrap();
+    assert_eq!((described.table_status, status(&described, "by_name")), (TableStatus::Active, None));
+    backend.update_table(index("by_name", "name")).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_table_being_created_takes_no_reads_or_writes() {
+    // Measured in eu-north-1 on 2026-12-23, round 4: creating-put, creating-get, creating-query and
+    // creating-scan answer as if the table did not exist. A caller that tries its call again
+    // without looking at the table gets there too.
+    let refused = |error: Error| {
+        assert_eq!(
+            (code(&error), message(&error)),
+            ("ResourceNotFoundException", "Requested resource not found".into())
+        );
+    };
+    let key = item([("pk", s("a")), ("sk", n(1))]);
+    let write = PutItemInput { table_name: "items".into(), item: key.clone(), ..Default::default() };
+    let read = GetItemInput { table_name: "items".into(), key, ..Default::default() };
+    let scan = ScanInput { table_name: "items".into(), ..Default::default() };
+    let query = query("pk = :p", values(&[(":p", s("a"))]));
+
+    let backend = MemoryBackend::default();
+    backend.create_table(table_input("items")).await.unwrap();
+    refused(backend.put_item(write.clone()).await.unwrap_err());
+    refused(backend.put_item(write.clone()).await.unwrap_err());
+    backend.put_item(write.clone()).await.unwrap();
+
+    let backend = MemoryBackend::default();
+    backend.create_table(table_input("items")).await.unwrap();
+    refused(backend.get_item(read.clone()).await.unwrap_err());
+    refused(backend.scan(scan.clone()).await.unwrap_err());
+    assert_eq!(backend.get_item(read.clone()).await.unwrap().item, None);
+
+    let backend = MemoryBackend::default();
+    backend.create_table(table_input("items")).await.unwrap();
+    assert_eq!(backend.describe_table("items").await.unwrap().table_status, TableStatus::Creating);
+    refused(backend.query(query.clone()).await.unwrap_err());
+    assert_eq!(backend.describe_table("items").await.unwrap().table_status, TableStatus::Active);
+    assert_eq!(backend.query(query).await.unwrap().count, 0);
+}
+
+#[tokio::test]
+async fn every_statement_of_a_call_gets_the_same_answer_from_a_table_being_created() {
+    // The refused call counts once towards the table's becoming active, whatever it holds.
+    let statements = |texts: [&str; 4]| -> Vec<ParameterizedStatement> {
+        texts.map(|text| ParameterizedStatement { statement: text.into(), ..Default::default() }).into()
+    };
+    let inserts = || {
+        statements([
+            "INSERT INTO items VALUE {'pk': 'x', 'sk': 1}",
+            "INSERT INTO items VALUE {'pk': 'x', 'sk': 2}",
+            "INSERT INTO items VALUE {'pk': 'x', 'sk': 3}",
+            "INSERT INTO items VALUE {'pk': 'x', 'sk': 4}",
+        ])
+    };
+    let selects = || {
+        statements([
+            "SELECT * FROM items WHERE pk = 'x' AND sk = 1",
+            "SELECT * FROM items WHERE pk = 'x' AND sk = 2",
+            "SELECT * FROM items WHERE pk = 'x' AND sk = 3",
+            "SELECT * FROM items WHERE pk = 'x' AND sk = 4",
+        ])
+    };
+    for list in [inserts(), selects()] {
+        let backend = MemoryBackend::default();
+        backend.create_table(table_input("items")).await.unwrap();
+        let batch = BatchExecuteStatementInput { statements: list.clone(), ..Default::default() };
+        for _ in 0..2 {
+            let responses = backend.batch_execute_statement(batch.clone()).await.unwrap().responses;
+            assert_eq!(responses.len(), 4);
+            for response in responses {
+                assert_eq!(response.error.map(|error| error.code).as_deref(), Some("ResourceNotFound"));
+            }
+        }
+        let responses = backend.batch_execute_statement(batch).await.unwrap().responses;
+        assert!(responses.iter().all(|response| response.error.is_none()));
+
+        let backend = MemoryBackend::default();
+        backend.create_table(table_input("items")).await.unwrap();
+        let transaction = ExecuteTransactionInput { transact_statements: list, ..Default::default() };
+        for _ in 0..2 {
+            let error = backend.execute_transaction(transaction.clone()).await.unwrap_err();
+            let codes: Vec<String> = reasons(&error).into_iter().map(|(code, _)| code).collect();
+            assert_eq!(codes, ["ResourceNotFound"; 4]);
+        }
+        backend.execute_transaction(transaction).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1170,6 +1291,31 @@ async fn a_table_restored_while_its_source_was_creating_an_index_becomes_active(
         .unwrap();
     let restored = wait_until_active(&backend, "restored").await;
     assert!(restored.global_secondary_indexes.iter().all(|index| index.index_status == Some(IndexStatus::Active)));
+}
+
+#[tokio::test]
+async fn a_restored_table_becomes_active_with_its_indexes_when_reads_are_tried_until_it_takes_them() {
+    let backend = backend_with_table().await;
+    let backup = backend.create_backup("items", "backup").await.unwrap();
+    let restored = backend
+        .restore_table_from_backup(RestoreTableFromBackupInput {
+            target_table_name: "restored".into(),
+            backup_arn: backup.backup_arn,
+            overrides: RestoreOverrides::default(),
+        })
+        .await
+        .unwrap();
+    assert!(!restored.global_secondary_indexes.is_empty());
+    assert!(restored.global_secondary_indexes.iter().all(|index| index.index_status == Some(IndexStatus::Creating)));
+    let scan = ScanInput { table_name: "restored".into(), ..Default::default() };
+    for _ in 0..2 {
+        assert_eq!(code(&backend.scan(scan.clone()).await.unwrap_err()), "ResourceNotFoundException");
+    }
+    backend.scan(scan).await.unwrap();
+    let active = backend.describe_table("restored").await.unwrap();
+    assert_eq!(active.table_status, TableStatus::Active);
+    assert!(active.global_secondary_indexes.iter().all(|index| index.index_status == Some(IndexStatus::Active)));
+    backend.delete_table("restored").await.unwrap();
 }
 
 #[tokio::test]
@@ -1477,7 +1623,7 @@ async fn partiql_transactions_refuse_two_statements_on_one_item() {
     // Like TransactWriteItems and TransactGetItems, DynamoDB refuses a transaction that names an
     // item twice (whatever the key's order, number form or parameters) before it runs any of it.
     let backend = backend_with_table().await;
-    backend.create_table(table_input("other")).await.unwrap();
+    create_active(&backend, table_input("other"));
     put(&backend, item([("pk", s("x")), ("sk", n(1)), ("a", n(0)), ("b", n(0))])).await;
     let transaction = |statements: &[(&str, Vec<AttributeValue>)]| ExecuteTransactionInput {
         transact_statements: statements
@@ -1900,7 +2046,7 @@ async fn fault_handles_count_calls_and_faults_are_checked() {
 #[tokio::test]
 async fn faults_for_a_table_apply_to_calls_that_use_it_among_others() {
     let backend = backend_with_table().await;
-    backend.create_table(table_input("other")).await.unwrap();
+    create_active(&backend, table_input("other"));
     let fault =
         |kind: FaultKind| Fault { operation: None, table: Some("other".into()), kind, times: Some(1), after: 0 };
     let writes = || BatchWriteItemInput {
@@ -1999,8 +2145,9 @@ async fn queries_and_scans_match_a_reference_model() {
 
     let backend = MemoryBackend::default();
     let projection = Projection { projection_type: ProjectionType::All, non_key_attributes: vec![] };
-    backend
-        .create_table(CreateTableInput {
+    create_active(
+        &backend,
+        CreateTableInput {
             attribute_definitions: vec![
                 definition("pk", ScalarType::S),
                 definition("sk", ScalarType::S),
@@ -2022,9 +2169,8 @@ async fn queries_and_scans_match_a_reference_model() {
                 on_demand_throughput: None,
             }],
             ..table_input("diff")
-        })
-        .await
-        .unwrap();
+        },
+    );
     let mut rng = fastrand::Rng::with_seed(7);
     let mut items = Vec::new();
     for partition in ["a", "b", "c", "d", "e"] {
@@ -2398,7 +2544,7 @@ async fn key_conditions_refuse_empty_key_values() {
     };
     let error = backend.query(index("#s = :s", &[(":s", s(""))]).with_names(&[("#s", "status")])).await.unwrap_err();
     assert!(message(&error).ends_with("cannot contain an empty string value. Key: status"), "{}", message(&error));
-    backend.create_table(binary_table("blobs")).await.unwrap();
+    create_active(&backend, binary_table("blobs"));
     let error = backend
         .query(QueryInput {
             table_name: "blobs".into(),
@@ -2492,7 +2638,7 @@ async fn start_keys_must_fit_the_target_and_the_key_condition() {
         global_secondary_indexes: vec![],
         ..table_input("hash")
     };
-    backend.create_table(hash_only).await.unwrap();
+    create_active(&backend, hash_only);
     let error = backend
         .query(QueryInput {
             table_name: "hash".into(),
@@ -2520,6 +2666,7 @@ async fn start_keys_must_fit_the_target_and_the_key_condition() {
 
 #[tokio::test]
 async fn secondary_index_keys_have_the_size_limits_of_table_keys() {
+    // Measured in eu-north-1 on 2026-12-23, round 7: put-gk-*, put-lk-*, update-gk-*.
     let backend = backend_with_table().await;
     let write = |extra: (&str, AttributeValue)| PutItemInput {
         table_name: "items".into(),
@@ -2529,7 +2676,7 @@ async fn secondary_index_keys_have_the_size_limits_of_table_keys() {
     let error = backend.put_item(write(("status", s(&"x".repeat(3000))))).await.unwrap_err();
     assert_eq!(
         message(&error),
-        "One or more parameter values were invalid: Size of hashkey has exceeded the maximum size limit of2048 bytes"
+        "One or more parameter values were invalid: Size limit exceeded for Index Key status Actual Size: 3000 bytes Max Size: 2048 bytes IndexName: by_status"
     );
     backend.put_item(write(("status", s(&"x".repeat(2048))))).await.unwrap();
     let sorted = CreateTableInput {
@@ -2546,25 +2693,30 @@ async fn secondary_index_keys_have_the_size_limits_of_table_keys() {
         global_secondary_indexes: vec![],
         ..table_input("tagged")
     };
-    backend.create_table(sorted).await.unwrap();
+    create_active(&backend, sorted);
     let error = backend
         .put_item(PutItemInput { table_name: "tagged".into(), ..write(("tag", s(&"x".repeat(1025)))) })
         .await
         .unwrap_err();
     assert_eq!(
         message(&error),
-        "One or more parameter values were invalid: Aggregated size of all range keys has exceeded the size limit of 1024 bytes"
+        "One or more parameter values were invalid: Size limit exceeded for Index Key tag Actual Size: 1025 bytes Max Size: 1024 bytes IndexName: by_tag"
     );
+    // An update is refused for it before its condition is evaluated (update-gk-big-fails).
     let update = UpdateItemInput {
         table_name: "items".into(),
         key: item([("pk", s("a")), ("sk", n(1))]),
         update_expression: Some("SET #s = :s".into()),
         expression_attribute_names: names(&[("#s", "status")]),
         expression_attribute_values: values(&[(":s", s(&"y".repeat(2049)))]),
+        condition_expression: Some("attribute_exists(q)".into()),
         ..Default::default()
     };
     let error = backend.update_item(update).await.unwrap_err();
-    assert!(message(&error).contains("Size of hashkey has exceeded"), "{}", message(&error));
+    assert_eq!(
+        message(&error),
+        "One or more parameter values were invalid: Size limit exceeded for Index Key status Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: by_status"
+    );
 }
 
 #[tokio::test]
@@ -2602,16 +2754,16 @@ async fn the_payload_size_of_a_transaction_is_counted_like_dynamodb() {
     // Round 2 against DynamoDB in eu-north-1 on 2026-10-31 (docs/parity): eleven 390 KB updates,
     // one change at a time, and the payload size each was refused with.
     let backend = MemoryBackend::default();
-    backend
-        .create_table(CreateTableInput {
+    create_active(
+        &backend,
+        CreateTableInput {
             attribute_definitions: vec![definition("pk", ScalarType::S), definition("sk", ScalarType::S)],
             key_schema: keys("pk", Some("sk")),
             local_secondary_indexes: vec![],
             global_secondary_indexes: vec![],
             ..table_input("big")
-        })
-        .await
-        .unwrap();
+        },
+    );
     let filler = s(&"c".repeat(390 * 1024));
     let update = |pk: &str, sk: usize, expression: &str, names: Names, vals: Values| TransactWriteItem::Update {
         target: TransactTarget {
@@ -3456,8 +3608,8 @@ async fn time_to_live_changes_once_an_hour() {
 
 #[tokio::test]
 async fn delete_table_waits_for_the_table_and_its_indexes() {
-    // DynamoDB refuses to delete a table it is still creating or updating (DeleteTable's API
-    // reference); MiniStack 1.6.1 refuses it while an index is being created too, with this message.
+    // Measured in eu-north-1 on 2026-12-23, round 4: del-creating, del-index-creating and
+    // del-index-backfilling.
     let backend = MemoryBackend::default();
     backend.create_table(table_input("items")).await.unwrap();
     let error = backend.delete_table("items").await.unwrap_err();
@@ -3494,6 +3646,35 @@ async fn delete_table_waits_for_the_table_and_its_indexes() {
     );
     wait_until_active(&backend, "items").await;
     assert_eq!(backend.delete_table("items").await.unwrap().table_status, TableStatus::Deleting);
+}
+
+#[tokio::test]
+async fn a_restore_right_after_enabling_recovery_takes_the_current_time() {
+    // Measured in eu-north-1 on 2026-12-23, round 4, pitr-window and pitr-now: 20 s after enabling
+    // recovery, the earliest and latest restorable times are when it was enabled, and a restore at
+    // the current time is taken.
+    let backend = backend_with_table().await;
+    let at = 1_900_000_000.0;
+    backend.set_time(Some(at));
+    backend.update_continuous_backups("items", true, None).await.unwrap();
+    backend.advance_time(10.0);
+    put(&backend, item([("pk", s("a")), ("sk", n(1))])).await;
+    backend.advance_time(10.0);
+    let state = backend.describe_continuous_backups("items").await.unwrap();
+    assert_eq!((state.earliest_restorable_date_time, state.latest_restorable_date_time), (Some(at), Some(at)));
+    let restore = |target: &str, at: f64| RestoreTableToPointInTimeInput {
+        source_table_name: "items".into(),
+        target_table_name: target.into(),
+        use_latest_restorable_time: false,
+        restore_date_time: Some(at),
+        overrides: RestoreOverrides::default(),
+    };
+    let restored = backend.restore_table_to_point_in_time(restore("now", at + 20.0)).await.unwrap();
+    assert_eq!(restored.item_count, 1);
+    for outside in [at - 1.0, at + 21.0] {
+        let error = backend.restore_table_to_point_in_time(restore("outside", outside)).await.unwrap_err();
+        assert_eq!(code(&error), "InvalidRestoreTimeException");
+    }
 }
 
 #[tokio::test]
@@ -3684,11 +3865,12 @@ async fn remove_and_delete_refuse_a_path_whose_parent_is_missing() {
 async fn paths_into_key_attributes_are_refused() {
     // Key attributes are scalars: DynamoDB refuses a path into one of the table's (`pk.x`) in a
     // projection, a condition, a filter or an update before it reads an item, and a path into an
-    // index key (`rank[0]`) in a condition, filter or update, naming both `Key`; a projection may
-    // name a path into an index key. A transaction cancels for a path into an index key, with a
-    // ValidationError reason naming it `IndexKey`. Measured in eu-north-1 on 2026-12-22, round 6:
-    // keypath-projection, keypath-index-projection, keypath-condition, keypath-update-operand,
-    // keypath-transaction (MiniStack 1.6.4 reads such paths as missing).
+    // index key (`rank[0]`) in a condition or update, naming both `Key` (`IndexKey` in a function of
+    // an update). A read of the table takes a path into an index key, which matches nothing; a read
+    // of the index refuses it. A transaction cancels for either, with a ValidationError reason
+    // that names an index key `IndexKey`. Measured in eu-north-1 on 2026-12-22 and 2026-12-23, rounds 6
+    // (keypath-*) and 7 (gk-*, lk-*, pk-check, tx-pk-update-*); MiniStack 1.6.4 reads such paths as
+    // missing.
     let backend = backend_with_table().await;
     let key = item([("pk", s("a")), ("sk", n(1))]);
     put(&backend, item([("pk", s("a")), ("sk", n(1)), ("status", s("new")), ("rank", n(2))])).await;
@@ -3803,10 +3985,55 @@ async fn paths_into_key_attributes_are_refused() {
             "Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: IndexKey: status"
         )
     );
-    // A path into the table's key refuses the transaction as a whole (round 7 asks DynamoDB).
+    // pk-check: so does a path into the table's key, as `Key`.
     let error =
         backend.transact_write_items(check("attribute_exists(pk.x) OR attribute_exists(#s)")).await.unwrap_err();
-    refused(error, "Key", "pk");
+    assert_eq!(
+        reasons(&error),
+        [(
+            "ValidationError".to_owned(),
+            Some(
+                "Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key: pk"
+                    .to_owned()
+            )
+        )]
+    );
+    // gk-update-operand-function: a function of the update names the index key `IndexKey`.
+    let error = backend
+        .update_item(UpdateItemInput {
+            table_name: "items".into(),
+            key: key.clone(),
+            update_expression: Some("SET c = if_not_exists(#s.x, :one)".into()),
+            expression_attribute_names: names(&[("#s", "status")]),
+            expression_attribute_values: values(&[(":one", n(1))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    refused(error, "IndexKey", "status");
+    // gk-query, gk-query-filter, gk-scan-filter: reads of the table take paths into an index key.
+    let by_table = |filter: Option<&str>, projection: Option<&str>| QueryInput {
+        filter_expression: filter.map(str::to_owned),
+        projection_expression: projection.map(str::to_owned),
+        ..query("pk = :p", values(&[(":p", s("a"))])).with_names(&[("#s", "status")])
+    };
+    assert_eq!(backend.query(by_table(None, Some("#s.x"))).await.unwrap().items, [Item::new()]);
+    assert_eq!(backend.query(by_table(Some("attribute_exists(#s.x)"), None)).await.unwrap().count, 0);
+    let scan = |index: Option<&str>, filter: Option<&str>, projection: Option<&str>| ScanInput {
+        table_name: "items".into(),
+        index_name: index.map(str::to_owned),
+        filter_expression: filter.map(str::to_owned),
+        projection_expression: projection.map(str::to_owned),
+        expression_attribute_names: names(&[("#s", "status")]),
+        ..Default::default()
+    };
+    let output = backend.scan(scan(None, Some("attribute_exists(#s[0])"), None)).await.unwrap();
+    assert_eq!((output.count, output.scanned_count), (0, 1));
+    // gk-scan-index, gk-scan-index-filter: reads of the index refuse them.
+    let error = backend.scan(scan(Some("by_status"), None, Some("#s.x"))).await.unwrap_err();
+    refused(error, "Key", "status");
+    let error = backend.scan(scan(Some("by_status"), Some("attribute_exists(#s.x)"), None)).await.unwrap_err();
+    refused(error, "Key", "status");
     // A key attribute as a whole, and paths into other attributes, are read as usual.
     backend.get_item(get("pk, #s, a.b, l[0]")).await.unwrap();
     // The same path as first and remaining operand is refused first.
@@ -3849,8 +4076,8 @@ async fn updates_that_only_remove_add_no_item() {
     // An update of an item that does not exist that only removes attributes changes nothing: no
     // item is added and ALL_NEW returns none (measured in eu-north-1 on 2026-12-22, round 6,
     // remove-creates and remove-creates-get; DynamoDB Local adds the key-only item). DELETE is
-    // taken alike, in transactions too (round 7 asks). An update without an expression, or with a
-    // SET, still adds the item.
+    // taken alike, in transactions too (round 7, missing-* and tx-missing-*). An update without an
+    // expression, or with a SET, still adds the item.
     let backend = backend_with_table().await;
     let get = |pk: &str| {
         let backend = backend.clone();
@@ -3918,18 +4145,32 @@ async fn updates_that_only_remove_add_no_item() {
         .await
         .unwrap_err();
     assert_eq!(code(&error), "ValidationException", "{error}");
-    // With a SET, a REMOVE of a path whose parent is missing has nothing to act on either.
-    backend
+    // missing-remove-nested-set: beside a SET, a REMOVE of a path whose parent is missing is
+    // refused, and in a transaction a reason (tx-missing-remove-nested-set).
+    let expression = "SET b = :v REMOVE a.x";
+    let key = item([("pk", s("rn")), ("sk", n(1))]);
+    let error = backend
         .update_item(UpdateItemInput {
             table_name: "items".into(),
-            key: item([("pk", s("rn")), ("sk", n(1))]),
-            update_expression: Some("SET b = :v REMOVE a.x".into()),
+            key: key.clone(),
+            update_expression: Some(expression.into()),
             expression_attribute_values: values(&[(":v", n(1))]),
             ..Default::default()
         })
         .await
-        .unwrap();
-    assert_eq!(get("rn").await, Some(item([("pk", s("rn")), ("sk", n(1)), ("b", n(1))])));
+        .unwrap_err();
+    let invalid_path = "The document path provided in the update expression is invalid for update";
+    assert_eq!((code(&error), message(&error)), ("ValidationException", invalid_path.into()));
+    let error = backend
+        .transact_write_items(tx(vec![TransactWriteItem::Update {
+            target: tx_target(None, values(&[(":v", n(1))])),
+            key,
+            update_expression: expression.into(),
+        }]))
+        .await
+        .unwrap_err();
+    assert_eq!(reasons(&error), [("ValidationError".to_owned(), Some(invalid_path.to_owned()))]);
+    assert_eq!(get("rn").await, None);
 }
 
 #[tokio::test]
@@ -4052,13 +4293,85 @@ async fn transactions_place_validation_errors_as_dynamodb_does() {
         assert_eq!(message(&error), STATUS_EMPTY_UPDATE);
     }
 
-    // An index key over the key size limits cancels with a reason, as before round 6, which
-    // measured only the empty value: not a refusal of the whole request (round 7 asks, tx-gk-big-*).
+    // tx-gk-big-*: an index key over the key size limits cancels with a reason, before the
+    // condition, in a put and in an update.
     let oversized = || values(&[(":w", s("")), (":v", s(&"g".repeat(2049)))]);
-    let error =
-        backend.transact_write_items(tx(vec![update("SET #s = :v", Some("a = :w"), oversized())])).await.unwrap_err();
-    let [(reason_code, _)] = &reasons(&error)[..] else { panic!("{error}") };
-    assert_eq!(reason_code, "ValidationError");
+    let oversized_put = TransactWriteItem::Put {
+        target: tx_target(Some("a = :w"), values(&[(":w", s(""))])),
+        item: item([("pk", s("big")), ("sk", n(1)), ("status", s(&"g".repeat(2049)))]),
+    };
+    let too_large = "One or more parameter values were invalid: Size limit exceeded for Index Key status Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: by_status";
+    for operation in [update("SET #s = :v", Some("a = :w"), oversized()), oversized_put] {
+        let error = backend.transact_write_items(tx(vec![operation])).await.unwrap_err();
+        assert_eq!(reasons(&error), [reason("ValidationError", too_large)]);
+    }
+
+    // The table key's own size refuses the request, as its other limits do (not measured).
+    let error = backend
+        .transact_write_items(tx(vec![TransactWriteItem::Put {
+            target: tx_target(None, Values::new()),
+            item: item([("pk", s(&"k".repeat(2049))), ("sk", n(1))]),
+        }]))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "ValidationException");
+    assert_eq!(
+        message(&error),
+        "One or more parameter values were invalid: Size of hashkey has exceeded the maximum size limit of2048 bytes"
+    );
+
+    // tx-put-key-type, tx-put-key-missing, tx-update-key-type, tx-update-key: what the table's key
+    // refuses of an action is its reason.
+    let put_item = |item: Item| TransactWriteItem::Put { target: tx_target(None, Values::new()), item };
+    let wrong_key = TransactWriteItem::Update {
+        target: tx_target(None, values(&[(":v", n(1))])),
+        key: item([("pk", n(1)), ("sk", n(1))]),
+        update_expression: "SET a = :v".into(),
+    };
+    for (operation, expected) in [
+        (
+            put_item(item([("pk", n(1)), ("sk", n(1))])),
+            "One or more parameter values were invalid: Type mismatch for key pk expected: S actual: N",
+        ),
+        (put_item(item([("sk", n(1))])), "One or more parameter values were invalid: Missing the key pk in the item"),
+        (wrong_key, "The provided key element does not match the schema"),
+        (
+            update("SET pk = :v", None, values(&[(":v", s("y"))])),
+            "One or more parameter values were invalid: Cannot update attribute pk. This attribute is part of the key",
+        ),
+        // tx-pk-update-operand and tx-gk-update-operand.
+        (
+            update("SET c = pk.x", None, Values::new()),
+            "Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key: pk",
+        ),
+        (
+            update("SET c = #s.x", None, Values::new()),
+            "Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: IndexKey: status",
+        ),
+        // tx-plus-string, tx-append-to-string: an attribute of the wrong type.
+        (
+            update("SET c = a + :v", None, values(&[(":v", n(1))])),
+            "An operand in the update expression has an incorrect data type",
+        ),
+        (
+            update("SET a = list_append(a, :v)", None, values(&[(":v", AttributeValue::L(vec![]))])),
+            "An operand in the update expression has an incorrect data type",
+        ),
+    ] {
+        let error = backend.transact_write_items(tx(vec![operation])).await.unwrap_err();
+        assert_eq!(reasons(&error), [reason("ValidationError", expected)]);
+    }
+    // tx-put-gk-empty and tx-same-path refuse the request.
+    let error = backend
+        .transact_write_items(tx(vec![put_item(item([("pk", s("e")), ("sk", n(1)), ("status", s(""))]))]))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "ValidationException");
+    let error = backend
+        .transact_write_items(tx(vec![update("SET a = :v, a = :v", None, values(&[(":v", n(1))]))]))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "ValidationException");
 
     // tx-remove-missing-parent and tx-precision: reasons.
     let error = backend.transact_write_items(tx(vec![update("REMOVE q.x", None, Values::new())])).await.unwrap_err();
@@ -4088,4 +4401,238 @@ async fn transactions_place_validation_errors_as_dynamodb_does() {
     // Nothing was written.
     let output = backend.get_item(GetItemInput { table_name: "items".into(), key, ..Default::default() }).await;
     assert_eq!(output.unwrap().item.unwrap()["status"], s("g"));
+}
+
+#[tokio::test]
+async fn a_cancelled_transaction_keeps_its_token() {
+    // Measured in eu-north-1 on 2026-12-23, round 7: after a transaction cancelled for its condition,
+    // the identical request with its token is evaluated anew (tok-same-again: cancelled again;
+    // tok-holds-again: applied once the condition holds), and another request with that token is
+    // refused, though nothing was written (tok-other-again).
+    let backend = backend_with_table().await;
+    let at = 1_900_000_000.0;
+    backend.set_time(Some(at));
+    let key = item([("pk", s("x")), ("sk", n(1))]);
+    let account = |amount: i64| item([("pk", s("x")), ("sk", n(1)), ("amount", n(amount))]);
+    put(&backend, account(1)).await;
+    let withdraw = |amount: i64| TransactWriteItemsInput {
+        client_request_token: Some("withdrawal-1".into()),
+        ..tx(vec![TransactWriteItem::Update {
+            target: tx_target(Some("amount >= :a"), values(&[(":a", n(amount))])),
+            key: key.clone(),
+            update_expression: "SET amount = amount - :a".into(),
+        }])
+    };
+    let amount = || async {
+        let output =
+            backend.get_item(GetItemInput { table_name: "items".into(), key: key.clone(), ..Default::default() }).await;
+        output.unwrap().item.unwrap()["amount"].clone()
+    };
+    let cancelled = [("ConditionalCheckFailed".to_owned(), Some("The conditional request failed".to_owned()))];
+    let mismatch = |error: Error| {
+        assert_eq!(
+            (code(&error), message(&error)),
+            (
+                "IdempotentParameterMismatchException",
+                "Specified idempotent token was used with different request parameters within the idempotency window"
+                    .into()
+            )
+        );
+    };
+    assert_eq!(reasons(&backend.transact_write_items(withdraw(5)).await.unwrap_err()), cancelled);
+    assert_eq!(reasons(&backend.transact_write_items(withdraw(5)).await.unwrap_err()), cancelled);
+    mismatch(backend.transact_write_items(withdraw(1)).await.unwrap_err());
+    assert_eq!(amount().await, n(1));
+    put(&backend, account(7)).await;
+    backend.advance_time(300.0);
+    backend.transact_write_items(withdraw(5)).await.unwrap();
+    assert_eq!(amount().await, n(2));
+    // Applied: a repeat changes nothing, and another request is still refused.
+    backend.transact_write_items(withdraw(5)).await.unwrap();
+    assert_eq!(amount().await, n(2));
+    mismatch(backend.transact_write_items(withdraw(1)).await.unwrap_err());
+    // The token lasts ten minutes from the first request with it.
+    backend.advance_time(299.0);
+    mismatch(backend.transact_write_items(withdraw(1)).await.unwrap_err());
+    backend.advance_time(1.0);
+    backend.transact_write_items(withdraw(1)).await.unwrap();
+    assert_eq!(amount().await, n(1));
+
+    // ExecuteTransaction is taken to do the same (not measured).
+    let statement = |value: i64| ExecuteTransactionInput {
+        transact_statements: vec![ParameterizedStatement {
+            statement: "UPDATE items SET note = ? WHERE pk = 'x' AND sk = 1 AND amount = 9".into(),
+            parameters: vec![n(value)],
+            ..Default::default()
+        }],
+        client_request_token: Some("statement-1".into()),
+        ..Default::default()
+    };
+    assert_eq!(reasons(&backend.execute_transaction(statement(1)).await.unwrap_err()), cancelled);
+    mismatch(backend.execute_transaction(statement(2)).await.unwrap_err());
+    put(&backend, account(9)).await;
+    backend.execute_transaction(statement(1)).await.unwrap();
+    put(&backend, account(9)).await;
+    backend.execute_transaction(statement(1)).await.unwrap();
+    let output = backend.get_item(GetItemInput { table_name: "items".into(), key, ..Default::default() }).await;
+    assert_eq!(output.unwrap().item, Some(account(9)), "the repeat wrote nothing");
+}
+
+#[tokio::test]
+async fn a_scan_refuses_the_start_key_of_another_segment() {
+    // Measured in eu-north-1 on 2026-12-23, round 5: a start key is taken by the segment whose keys
+    // it is among, whatever the number of segments, and by a scan of the whole table.
+    let backend = backend_with_table().await;
+    for partition in 0..40 {
+        put(&backend, item([("pk", s(&format!("{partition}-partition"))), ("sk", n(1))])).await;
+    }
+    let scan = |segments: Option<(u32, u32)>, start: Option<Item>| ScanInput {
+        table_name: "items".into(),
+        segment: segments.map(|(segment, _)| segment),
+        total_segments: segments.map(|(_, total)| total),
+        limit: start.is_none().then_some(1),
+        exclusive_start_key: start,
+        ..Default::default()
+    };
+    for segment in 0..2 {
+        let start = backend.scan(scan(Some((segment, 2)), None)).await.unwrap().last_evaluated_key.unwrap();
+        backend.scan(scan(Some((segment, 2)), Some(start.clone()))).await.unwrap();
+        backend.scan(scan(None, Some(start.clone()))).await.unwrap();
+        let other = 1 - segment;
+        let error = backend.scan(scan(Some((other, 2)), Some(start.clone()))).await.unwrap_err();
+        assert_eq!(
+            (code(&error), message(&error)),
+            (
+                "ValidationException",
+                format!(
+                    "The provided starting key is invalid: Invalid ExclusiveStartKey. Please use ExclusiveStartKey with correct Segment. TotalSegments: 2 Segment: {other}"
+                )
+            )
+        );
+        let mut taken = 0;
+        for quarter in 0..4 {
+            taken += usize::from(backend.scan(scan(Some((quarter, 4)), Some(start.clone()))).await.is_ok());
+        }
+        assert_eq!(taken, 1, "one segment of four holds the key");
+    }
+}
+
+#[tokio::test]
+async fn transact_get_items_returns_less_than_four_mebibytes() {
+    // Measured in eu-north-1 on 2026-12-23, round 7, tget-4mib: items of exactly 4,194,304 bytes in all
+    // are refused, where round 2 got 4,000,900.
+    let backend = backend_with_table().await;
+    let mut left = 4 * 1024 * 1024_usize;
+    let mut transact_items = Vec::new();
+    for sk in 0..11 {
+        let key = item([("pk", s("a")), ("sk", n(sk))]);
+        let overhead = crate::value::item_size(&key) + 1;
+        let size = (left / (11 - sk as usize)).max(overhead);
+        left -= size;
+        let mut stored = key.clone();
+        stored.insert("z".into(), s(&"z".repeat(size - overhead)));
+        put(&backend, stored).await;
+        transact_items.push(TransactGet { table_name: "items".into(), key, ..Default::default() });
+    }
+    let all = TransactGetItemsInput { transact_items: transact_items.clone(), ..Default::default() };
+    let error = backend.transact_get_items(all).await.unwrap_err();
+    assert_eq!((code(&error), message(&error)), ("ValidationException", "Payload in response is too large.".into()));
+    transact_items.pop();
+    backend.transact_get_items(TransactGetItemsInput { transact_items, ..Default::default() }).await.unwrap();
+}
+
+#[tokio::test]
+async fn values_of_the_wrong_type_are_refused_before_the_condition() {
+    // Measured in eu-north-1 on 2026-12-23, round 7: add-string-value and append-strings (a value of the
+    // request), add-to-string (an attribute). That a value is refused before a failing condition
+    // follows from its envelope, that of the request's validation.
+    let backend = backend_with_table().await;
+    put(&backend, item([("pk", s("a")), ("sk", n(1)), ("a", s("x"))])).await;
+    let update = |expression: &str, value: AttributeValue, condition: Option<&str>| UpdateItemInput {
+        table_name: "items".into(),
+        key: item([("pk", s("a")), ("sk", n(1))]),
+        update_expression: Some(expression.into()),
+        condition_expression: condition.map(str::to_owned),
+        expression_attribute_values: values(&[(":v", value)]),
+        ..Default::default()
+    };
+    let literal =
+        "1 validation error detected: Invalid UpdateExpression: Incorrect operand type for operator or function; ";
+    for (expression, value, expected) in [
+        ("ADD c :v", s("x"), format!("{literal}operator: ADD, operand type: STRING, typeSet: ALLOWED_FOR_ADD_OPERAND")),
+        ("SET c = list_append(:v, :v)", s("x"), format!("{literal}operator or function: list_append, operand type: S")),
+        ("SET c = a + :v", s("x"), format!("{literal}operator: +, operand type: STRING")),
+    ] {
+        let error = backend.update_item(update(expression, value, Some("attribute_exists(q)"))).await.unwrap_err();
+        assert_eq!(message(&error), expected);
+    }
+    for (expression, value) in
+        [("SET c = a + :v", n(1)), ("SET c = list_append(a, :v)", AttributeValue::L(vec![])), ("ADD a :v", n(1))]
+    {
+        let error = backend.update_item(update(expression, value.clone(), None)).await.unwrap_err();
+        assert_eq!(message(&error), "An operand in the update expression has an incorrect data type", "{expression}");
+        let error = backend.update_item(update(expression, value, Some("attribute_exists(q)"))).await.unwrap_err();
+        assert_eq!(code(&error), "ConditionalCheckFailedException", "{expression}");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_read_stops_at_one_megabyte_of_a_partition() {
+    // As AWS's API reference says ("more than 1MB per partition is requested"); not measured.
+    let backend = backend_with_table().await;
+    let large = "x".repeat(300 * 1024);
+    let key = |partition: &str, sort: i64| item([("pk", s(partition)), ("sk", n(sort))]);
+    for (partition, sort) in (0..6).map(|sort| ("p", sort)).chain((0..3).map(|sort| ("q", sort))) {
+        let mut row = key(partition, sort);
+        row.insert("data".into(), s(&large));
+        let put = PutItemInput { table_name: "items".into(), item: row, ..Default::default() };
+        backend.put_item(put).await.unwrap();
+    }
+    let read = |keys: Vec<Item>, projection: Option<&str>| {
+        let request = KeysAndAttributes {
+            keys,
+            consistent_read: true,
+            projection_expression: projection.map(Into::into),
+            ..Default::default()
+        };
+        backend.batch_get_item(BatchGetItemInput {
+            request_items: BTreeMap::from([("items".into(), request)]),
+            ..Default::default()
+        })
+    };
+    let of_p = || (0..6).map(|sort| key("p", sort)).collect::<Vec<_>>();
+    for projection in [None, Some("sk")] {
+        // The missing key and the other partition's come after the ones that fill the partition.
+        let mut keys = of_p();
+        keys.extend([key("p", 9), key("q", 0), key("q", 1), key("q", 2)]);
+        let output = read(keys, projection).await.unwrap();
+        let left = &output.unprocessed_keys["items"];
+        assert_eq!(left.keys, [key("p", 4), key("p", 5), key("p", 9)], "{projection:?}");
+        assert!(left.consistent_read);
+        assert_eq!(left.projection_expression.as_deref(), projection);
+        assert_eq!(output.responses["items"].len(), 7);
+        let rest = read(left.keys.clone(), projection).await.unwrap();
+        assert!(rest.unprocessed_keys.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_description_shows_the_on_demand_limits_of_an_index() {
+    let backend = backend_with_table().await;
+    let limits = crate::types::OnDemandThroughput { max_read_request_units: Some(40), max_write_request_units: None };
+    let update = GlobalSecondaryIndexUpdate::Update {
+        index_name: "by_status".into(),
+        provisioned_throughput: None,
+        on_demand_throughput: Some(limits),
+    };
+    backend
+        .update_table(UpdateTableInput {
+            table_name: "items".into(),
+            global_secondary_index_updates: vec![update],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let described = wait_until_active(&backend, "items").await;
+    assert_eq!(described.global_secondary_indexes[0].on_demand_throughput, Some(limits));
 }

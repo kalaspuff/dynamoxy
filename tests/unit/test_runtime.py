@@ -184,7 +184,24 @@ async def test_large_results_are_converted_in_steps_between_which_other_tasks_ru
         assert ticks >= 3, f"other tasks ran {ticks} time(s) while the page was converted"
 
 
-async def test_a_call_cancelled_while_its_result_is_converted_drops_it() -> None:
+async def test_a_call_cancelled_while_its_result_is_converted_drops_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = asyncio.get_running_loop()
+    call_soon = loop.call_soon
+    steps_left = False  # whether a result is partly converted: the port scheduled its next step
+
+    def watched(callback: Callable[..., object], *args: Any, context: Any = None) -> asyncio.Handle:
+        if getattr(callback, "__name__", "") != "resume":
+            return call_soon(callback, *args, context=context)
+
+        def step() -> None:
+            nonlocal steps_left
+            steps_left = False
+            callback(*args)
+
+        nonlocal steps_left
+        steps_left = True
+        return call_soon(step, context=context)
+
     async with testing.memory_client() as client:
         read = await large_page(client)
         testing.inject_fault(client, operation="Query", latency=0.01)
@@ -192,12 +209,18 @@ async def test_a_call_cancelled_while_its_result_is_converted_drops_it() -> None
         async def query() -> Any:
             return await read()
 
-        call = asyncio.get_running_loop().create_task(query())
-        await wait_until(lambda: client.metrics().in_flight == 1)
-        await wait_until(lambda: client.metrics().in_flight == 0)  # finished: converting
+        monkeypatch.setattr(loop, "call_soon", watched)
+        call = loop.create_task(query())
+        async with asyncio.timeout(30):
+            # Turns of the loop, not a timer: it may take longer than the whole conversion (Windows'
+            # clock ticks about every 15 ms).
+            while not steps_left:  # noqa: ASYNC110 - there is no event for it
+                await asyncio.sleep(0)
+        assert not call.done()
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await call
+        monkeypatch.undo()
         (output, _), _ = await ticks_while(read())
         assert len(output["items"]) == 20_000
 
@@ -394,16 +417,22 @@ def test_uvloop() -> None:
 @pytest.mark.skipif(sys.platform != "linux", reason="counts threads by name in /proc")
 @pytest.mark.parametrize(("value", "threads"), [("1", {1}), ("3", {3}), ("0", {2, 3, 4}), ("many", {2, 3, 4})])
 def test_worker_threads_follow_the_environment_variable(value: str, threads: set[int]) -> None:
-    program = """
-import asyncio, pathlib
+    program = f"""
+import asyncio, pathlib, time
 from dynamoxy import testing
 
 async def main():
     async with testing.memory_client() as client:
         testing.inject_fault(client, operation="ListTables", latency=0.001)  # a call that runs on the runtime
         await client.list_tables()
-        names = [task.read_text().strip() for task in pathlib.Path("/proc/self/task").glob("*/comm")]
-        print(sum(name.startswith("dynamoxy-worke") for name in names))
+        deadline = time.monotonic() + 2
+        while True:  # a thread names itself once it runs, which may take a while on a busy machine
+            names = [task.read_text().strip() for task in pathlib.Path("/proc/self/task").glob("*/comm")]
+            count = sum(name.startswith("dynamoxy-worke") for name in names)
+            if count in {threads} or time.monotonic() > deadline:
+                break
+            await asyncio.sleep(0.01)
+        print(count)
 
 asyncio.run(main())
 """

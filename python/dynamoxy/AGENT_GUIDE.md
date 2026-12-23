@@ -39,7 +39,7 @@ optimistic locking · transactions · single-table design · tables · the dict-
    `UniqueConstraintError` and `ItemNotFoundError` say what went wrong; `ValidationError` is
    raised before any request for invalid values, keys and queries. Throttling, server errors
    and timeouts are retried for you; `WriteOutcomeUnknownError` means a write may have been
-   applied (section 13).
+   applied: repeat it with the same `token=`, or read (section 13).
 8. **Paginate with cursors.** `await query.page()` returns `items` and an opaque `cursor`;
    `query.after(cursor)` continues. `all()` reads every page: use it only for bounded results.
 9. **Treat request data as untrusted** (docs/guides/security.md): decide access from the
@@ -173,7 +173,7 @@ class Account(Model, table="accounts"):
     address: Attr[Address | None] = field(default=None)
     labels: Attr[dict[str, str]] = field(default_factory=dict)
     legacy_name: Attr[str | None] = field(default=None, attribute_name="name")  # stored as "name"
-    country: Attr[str] = field(default="SE", immutable=True)  # changes of a stored value are rejected
+    country: Attr[str] = field(default="SE", immutable=True)  # changes of a loaded value are rejected
 
 
 class Entry(Model, table="ledger"):
@@ -198,7 +198,7 @@ Automatic fields are set by dynamoxy and are not constructor arguments:
 
 | Specifier | Value |
 | --- | --- |
-| `dynamoxy.created_at()` | `datetime` of the first write |
+| `dynamoxy.created_at()` | `datetime` of the first write (a `put()` of a new instance over a stored item sets it again) |
 | `dynamoxy.updated_at()` | `datetime` of every write |
 | `dynamoxy.version()` | `str`, a random token, new on every write; enables optimistic locking |
 
@@ -315,7 +315,10 @@ class Booking(dynamoxy.Model, table="bookings"):
 
 The other hook points are `before_update`, `before_delete` and `after_delete`. Hooks run in
 repositories and transactions alike; writes by key run none. `before_update` hooks can abort, but
-the update only writes its actions, so changes they make to the instance are not stored. Client
+the update only writes its actions, so changes they make to the instance are not stored. `after_*`
+hooks run when the write is done: a dynamoxy error of one reaches the caller as `AfterHookError`
+(never `.retryable`; `.error` is the hook's), so don't make the write again; your own exceptions
+pass through. Around a failed `before_*` hook you get the hook's error, and the write was not made. Client
 hooks apply to any model and receive a `HookContext` (operation, model, client):
 
 <!-- example: setup
@@ -811,7 +814,9 @@ key), and `.error` holds the request's error; only the writes that were made upd
 instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
 validation raised) keeps the other writes queued; what its `UnprocessedItemsError` reports is no
 longer queued. A block that raises writes nothing more (also no automatic flush of what other tasks
-queue afterwards); `await batch.flush()` writes what is still queued. Tasks can share a writer: a
+queue afterwards); `await batch.flush()` writes what is still queued. That includes a block stopped by the
+`AfterHookError` of an `after_*` hook: its flush was written, the rest was not, and writing the whole
+block again is safe while nobody else changed the items. Tasks can share a writer: a
 flush waits for an earlier one still sending the same key, so the last write queued wins.
 
 A put (`put()`, batch puts) replaces the whole item, attributes that other writers set by
@@ -950,9 +955,10 @@ To make *your* retries idempotent (a client repeating a request), create a recor
 request's id in the transaction (section 12, Web applications). `client.transaction(token=request_id)`
 does it for 10 minutes without a record: a repeat that is no longer the same request (a new
 `updated_at()`) is settled by the write ids the token derives, or raises
-`IdempotentParameterMismatchError` when another writer wrote the items since. That means "applied
-already" only while the token names this one transaction: another transaction or write with a used
-token raises it too, and nothing of it is applied.
+`IdempotentParameterMismatchError` when no item holds one. That does not mean "applied already": the
+first one was applied and another writer wrote the items since, or it was canceled (DynamoDB keeps that
+token too), or the token names another write. Nothing tells which: read the items. The record has no such
+case, and lets a request that was refused be made later with its id.
 
 Updates and deletes by key take the model from the key values:
 `tx.update(Account.account_id.eq("a1"), Account.balance.add(5))`,
@@ -1131,6 +1137,10 @@ rows = await client.execute('SELECT * FROM "legacy" WHERE pk IN [?, ?] ORDER BY 
 await client.execute_transaction([("INSERT INTO \"legacy\" VALUE {'pk': ?, 'sk': ?}", ["b", 1])])
 ```
 
+`batch_write()` takes each key once: two writes of one key raise an error (`ValidationError` naming
+their positions in a batch of over 25 writes, looked up with one `DescribeTable` per table). Give the batch writer's
+`put_item()` the item's `key=` where the last write is to win.
+
 Values are plain Python values (`str`, `int`, `Decimal`, `bytes`, `bool`, `None`, `list`,
 `dict`, `set`). PartiQL statements take physical table names. `dynamoxy.to_wire()` and
 `dynamoxy.from_wire()` convert items to and from DynamoDB's typed JSON (boto3, Streams, exports).
@@ -1295,15 +1305,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 ```
 
 An API follows docs/guides/security.md (rule 9: access from the session, bounded input,
-allowlisted attribute names, sealed cursors, least-privilege IAM). Map `ItemDecodeError`
-(stored data that does not fit) to 500 before its base `ValidationError` (`InvalidCursorError`
-included) to 400 (or 422, whichever your API answers invalid input with),
+allowlisted attribute names, sealed cursors, least-privilege IAM). Map
+`ValidationError` (`InvalidCursorError` included) to 400 (or 422, whichever your API answers
+invalid input with), `ItemDecodeError` (stored data that does not fit its model) to 500,
 `ItemNotFoundError` to 404, `ConditionalCheckFailedError` (its subclasses included) to 409,
 `TransactionCanceledError` by its first specific error when it has one (`error.errors[0]`: an
 `ItemAlreadyExistsError` of a `tx.create()` is a 409 too; it is not a
 `ConditionalCheckFailedError` itself; `.errors` is empty for conflicts and throttling, a 503 when
-`.retryable`), retryable errors to 503 and `WriteOutcomeUnknownError` to
-504 (section 14). Measure what a request costs with
+`.retryable`), `WriteOutcomeUnknownError` to 504 (the write may have been applied: the caller
+repeats it with the same `token=` or idempotency key, or reads), `AfterHookError` to 500 (the write
+was applied, a hook of it failed) and other errors to 503 when
+`.retryable`, else 500 (section 14; docs/guides/patterns.md has the handler). Measure what a request costs with
 `dynamoxy.collect()` (section 15) and expose it in logs.
 
 A request the client sends again (a timeout, a dropped connection, a queue's redelivery) must
@@ -1375,8 +1387,11 @@ For a write that needs no record, pass the key as `token=` (1 to 36 characters) 
 `delete()` or `client.transaction()`: the retry returns what the first attempt wrote (twice the
 write units). It is weaker: it holds for 10 minutes, and the same key with another amount returns the
 first result rather than an error. A token names one write (`f"{key}:debit"` for a second one);
-`IdempotentParameterMismatchError` on a retry means the first was applied and another writer wrote
-the item since. `create()` alone needs neither. Bound handlers with `dynamoxy.deadline()` rather than
+`IdempotentParameterMismatchError` on a retry means that the first was applied and another writer wrote
+the item since, or that it was refused: never answer that it was made, read the item. A write that may be
+refused and sent again later (too little money) needs the record. After a `VersionConflictError`, load the
+item and use the same token again at once. `WriteOutcomeUnknownError`: make the same call again. `create()` alone needs neither.
+Bound handlers with `dynamoxy.deadline()` rather than
 `asyncio.timeout()`, so that a write cut by it is settled.
 
 A PATCH handler declares the body as a class of optional fields, and passes on what was sent:
@@ -1420,8 +1435,6 @@ async def patch_user(user_id: str, body: UserPatch) -> dict[str, str | None]:
         )
     except dynamoxy.ItemNotFoundError:
         raise HTTPException(404) from None
-    except dynamoxy.ItemDecodeError:  # a ValidationError too, but of the stored item: a server error
-        raise
     except dynamoxy.ValidationError as error:  # {"name": null}, {"name": ""}; nothing was written
         raise HTTPException(422, [{"field": e.path, "message": e.message} for e in error.errors]) from None
     return {"name": user.name, "bio": user.bio}
@@ -1500,6 +1513,9 @@ print(result.read, result.written, result.skipped, result.failed)
   (what that one returns is written too). Items written get a new `updated_at()`.
 - Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: write functions that can run twice on an item.
+- The function changes the instance and returns it, and must not write that same item in another way
+  (`save()`, an update by key, a transaction, a batch): it could be given the item again, up to 8 times.
+  One that writes the item itself returns `None`. What it does to other items must bear being repeated.
 - Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
   attributes are compared, up to 100): a changed item is read and given again, a deleted one stays
   deleted. Not seen, and lost: an attribute no field declares, added meanwhile (or any past the 100
@@ -1528,7 +1544,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `connect_timeout` | `3.1` | Connection establishment |
 | `max_connections` | `128` | Requests in flight (and HTTP connections) per client; calls beyond it wait for a slot (`request.queued`) for at most the attempt's `timeout` (then a retryable `TransportError` that sent nothing), never past `total_timeout`. Raise it for very high concurrency per process |
 | `connection_idle_timeout` | `30.0` | Idle connections closed after this, so none that a frozen Lambda environment lost is reused (in Lambda, `await client.wait_for_hooks()` before each invocation's `asyncio.run()` ends, so async event hooks finish) |
-| `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths; more attempts for batch jobs |
+| `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths (with `batch_max_rounds=1` for managed batches); more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | The time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
 | `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left; `request.gave_up` says `reason="deadline"` |
 | `RetryPolicy(budget=..., throttle_base_delay=..., throttle_max_delay=...)` | `500`, `1.0`, `20.0` | The client-wide retry budget (retries stop when an outage spends it; conflicts on a hot item take nothing from it; `None` disables it) and the longer backoff after throttling and between rounds of unprocessed batch items |
@@ -1536,7 +1552,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `table_prefix`, `table_names` | none | Environments sharing an account (section 10) |
 | `consumed_capacity` | `"TOTAL"` | `"INDEXES"` for per-index costs, `"NONE"` to skip reporting |
 | `batch_concurrency`, `batch_max_rounds` | `4`, `8` | Large batch jobs |
-| `slow_operation_threshold` | none | Emit `request.slow` events for slow calls |
+| `slow_operation_threshold` | none | Emit `request.slow` events for slow requests (each one of a managed batch, not the batch) |
 | `telemetry` | `Telemetry()` | `None` to disable OpenTelemetry spans and metrics |
 | `logging` | every event to `dynamoxy.*` loggers | Levels per kind, disabled kinds, structured fields |
 | `event_buffer` | `10000` | Very bursty hooks |
@@ -1550,12 +1566,12 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   builds at a time) and timeouts. A signature refused because the host's clock is off is retried
   once, at once (the AWS SDK corrects its clock from the response). Conditional and validation
   failures are never retried.
-- A failure to connect (refused, DNS, TLS, no file descriptors, and a connect timeout when
-  `connect_timeout` is shorter than `timeout`) sent nothing: every write is sent again after it,
-  increments too.
+- A failure to connect (refused, DNS, TLS, no file descriptors, a timeout while connecting) sent
+  nothing: every write is sent again after it, increments too.
 - A write whose attempt timed out, lost its connection, got a 5xx or an answer that cannot be read
   (empty, cut short, a proxy's page) may have been applied: it is sent again only when it applies
-  once even when sent twice (transactions, puts, deletes, `SET` updates).
+  once even when sent twice (transactions, puts, deletes, `SET` updates; not number increments,
+  `append()`, or a change of a list's element, such as `F("tags", 0).delete({"x"})`).
 - Model writes store a random write id (`_wid`) and settle such an outcome by reading the item:
   a `create()`, `put()`, `save()`, `update()` or `increment()` that was applied succeeds, applied
   once, also when it writes the guard items of `unique` fields. So do deletes of models with
@@ -1563,16 +1579,20 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   `client.transaction()` commits that put or update a model item, and `repair_unique()` fixes.
   Table operations check the table: a `create_tables()`, `delete_table()`, index or TTL change
   that its own lost attempt applied succeeds.
-- Otherwise (another writer wrote in between, other deletes, transactions that only delete or
-  check, the dict-level API, models declared with `write_ids=False`, `create_backup()` and
-  restores) the call raises `WriteOutcomeUnknownError`, never a conflict error or a retryable
-  `ThrottlingError`/`InternalServerError`: read the item (`.item`), then decide.
+- Otherwise (another writer wrote in between, other deletes, transactions that delete and
+  put or update nothing, the dict-level API, models declared with `write_ids=False`, `create_backup()` and
+  restores) the call raises `WriteOutcomeUnknownError`, never a conflict error, a retryable
+  `ThrottlingError`/`InternalServerError`, or the `AccessDeniedError` of a token that expired before a
+  later attempt: read the item (`.item`), then decide.
 - A cancelled call (`asyncio.timeout()`, a disconnected client, a failed `TaskGroup` sibling)
   raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
   wrote nothing; cut after, it may have been applied (guards stay consistent with their items). The
-  instance's next write settles it, whatever its kind: the same `create()` or `update()` returns
-  without applying it twice, another write is made on the item it left. A write by key, or of an
+  instance's next write settles it, whatever its kind: the same `create()`, `save()` or `update()` (its
+  condition too) returns without applying it twice, another write is made on the item it left. A write by key, or of an
   instance read again (a retried request), has nothing pending: see section 12, Web applications.
+  An error of an `after_*` or `after_load` hook is no cut: the write was made, and the same `update()` again is another one.
+  An instance keeps its last four cut writes: after more in a row, `refresh()` it, or a model
+  without a version may count an `update()` twice, or take it back with a `save()`, without an error.
   Bound request handlers with `with dynamoxy.deadline(seconds):` instead, which settles a write it cuts.
 
 ### Credentials and region
@@ -1603,19 +1623,21 @@ Every error derives from `dynamoxy.DynamoxyError` and has `.retryable`. Service 
 `.code`, `.message`, `.operation`, `.request_id`, `.status_code`, `.attempts`, `.throttles`,
 `.requests` and `.duration`. Catch the specific ones first: `ItemAlreadyExistsError`,
 `VersionConflictError` and `UniqueConstraintError` are `ConditionalCheckFailedError`s,
-`ItemDecodeError` and `ItemTooLargeError` are `ValidationError`s, `WriteOutcomeUnknownError` is a
-`TransportError`, and no dynamoxy error is a `ValueError` (the `ValueError`s dynamoxy raises are
+`InvalidCursorError` and `ItemTooLargeError` are `ValidationError`s. `WriteOutcomeUnknownError` is no
+`TransportError`: that one can be tried again, a write that may have been applied cannot.
+`ItemDecodeError` is not a `ValidationError`: the stored data is wrong, not the input. No dynamoxy error is a `ValueError` (the `ValueError`s dynamoxy raises are
 mistakes in the calling code, such as an unknown index):
 
 ```text
 DynamoxyError
-├── ValidationError (ItemTooLargeError, ItemDecodeError, InvalidCursorError)
+├── ValidationError (ItemTooLargeError, InvalidCursorError)
+├── ItemDecodeError (StreamRecordError)
 ├── ItemNotFoundError
 ├── ServiceError
 │   ├── ConditionalCheckFailedError (ItemAlreadyExistsError, VersionConflictError, UniqueConstraintError)
 │   ├── TransactionCanceledError, ThrottlingError (.reasons), ResourceNotFoundError, ClockSkewError, ...
 ├── UnprocessedItemsError
-├── TransportError (WriteOutcomeUnknownError)
+├── TransportError, WriteOutcomeUnknownError, AfterHookError (.hook, .error)
 └── ConfigurationError, CredentialsError, ShutdownError
 ```
 
@@ -1627,19 +1649,20 @@ DynamoxyError
 | `ItemAlreadyExistsError` | `create()` of an existing key | Conflict; choose another key |
 | `VersionConflictError` | `save()`/`update()`/`delete()` of a stale instance | Reload, re-apply, retry |
 | `UniqueConstraintError` | A unique value is taken (`.field`, `.value`) | Conflict; ask for another value |
-| `ConditionalCheckFailedError` | Your `condition=` failed (`.item` is the stored item) | Business rule violated |
+| `ConditionalCheckFailedError` | Your `condition=` failed (`.item` is the stored item), or an earlier write of the instance was applied and could not be read back or loaded (the message says `refresh()`; it can follow an `update()` of a unique field or a commit that returned normally, and takes a consistent read, so `GetItem` permission) | Business rule violated |
 | `TransactionCanceledError` | A transaction was canceled; see `.cancellation_reasons`, `.errors` | Inspect reasons. When those that `.failed` have the code `ConditionalCheckFailed` (of a condition on what you read) or `TransactionConflict`, another writer was first: read again and decide again. `.retryable` is true only without failed conditions |
 | `TransactionConflictError` | A single write met a transaction on its item (retried first). A transaction that meets another one raises `TransactionCanceledError` with the reason `TransactionConflict` | Retry later (503). Bursts on one item: `RetryPolicy(max_attempts=8, total_timeout=...)`; more writes than one item takes: a conditional `update()` instead of a transaction, or split the item |
 | `ThrottlingError` | Throughput exceeded after every retry; `.reasons` (`ThrottlingReason`: `.reason` such as `TableWriteKeyRangeThroughputExceeded`, `.resource` the table or index ARN) says which limit | Back off; a `KeyRange` reason is a hot partition key (spread the keys), others need more capacity |
 | `ReplicatedWriteConflictError` | A write to a multi-Region strongly consistent global table met a write of the same item in another Region, after every retry; nothing was applied | Retry later; route an item's writes to one Region |
 | `LimitExceededError` | Too many control-plane operations at once (after retries), one online index at a time per table, or a quota (tables, tags) | Wait for other table changes, or raise the quota |
-| `ResourceNotFoundError` | The table or index does not exist; the message names the table (with model, logical name and `table_prefix`) and where it looked, `.table` the physical name | Create it (`ensure_tables`), or fix `region`/`endpoint_url`/`table_prefix` |
+| `ResourceNotFoundError` | The table does not exist (a query of a missing index is a `ValidationError`); the message names the table (with model, logical name and `table_prefix`) and where it looked, `.table` the physical name | Create it (`ensure_tables`), or fix `region`/`endpoint_url`/`table_prefix` |
 | `ResourceInUseError` | The table exists or is being changed | Wait or skip |
 | `UnprocessedItemsError` | A batch left items unprocessed after every round, or a request of it failed (`.error`) | Retry `.unprocessed` later; check `.error` when `.retryable` is false |
-| `ItemDecodeError` | A stored item does not match its model (another type, a fraction in an `int`) | Fix the data, or declare the stored types (`int \| str`) |
+| `ItemDecodeError` | A stored item does not match its model (another type, a fraction in an `int`) | A server error (500), not the caller's input: fix the data, or declare the stored types (`int \| str`) |
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
-| `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`) | Read the item, then decide; never repeat an increment blindly |
-| `CredentialsError`, `AccessDeniedError` | Missing credentials or IAM permissions | Fix configuration |
+| `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (`.item`; not `.retryable`, and no `TransportError`); or an update with `token=` was, and reading its item back failed (`refresh()` the instance: until then its `save()`, `put()` and batch puts raise `ConditionalCheckFailedError`) | Answer 504. Repeat the call with the same `token=`, or read the item, then decide; never repeat an increment blindly |
+| `AfterHookError` | The write was applied, then an `after_*` hook of it failed with a dynamoxy error (`.error`, `.hook`, `.function`, `.key`) | Never make the write again, also when `.error.retryable`: do the hook's work. Answer 500 |
+| `CredentialsError`, `AccessDeniedError` | Missing credentials; missing IAM permissions, or expired or invalid credentials | Fix configuration |
 | `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first; `.retryable` is false once that retry was refused too) | Synchronize the clock (NTP) |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |
 
@@ -1829,7 +1852,7 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   attributes and transactions), `PartiQL*` for statements, `DescribeTable` and the table
   management operations for `ensure_tables()`.
 - **Limits** (DynamoDB's): items up to 400 KB, together with their entries in local indexes;
-  transactions up to 100 operations and 4 MB; queries and scans read up to 1 MB per page; batch writes 25 and batch gets 100 per request
+  transactions up to 100 operations and 4 MB; queries and scans read up to 1 MB per page; batch writes 25 and batch gets 100 per request (and 1 MB per partition: `batch_get()` asks for the rest itself)
   (dynamoxy chunks them); keys up to 2048 (partition) / 1024 (sort) bytes; numbers up to 38
   significant digits; lists and maps nested up to 32 levels; no empty sets.
 - **Global tables**: guarantees hold per Region. In multi-Region eventual consistency (MREC)

@@ -121,4 +121,11 @@ types were converted into new collections already.
   fail with `ConditionalCheckFailedError` under steady contention. An item that does not decode cannot be
   patched (`ItemDecodeError`): `update()` or `rewrite()` repairs it.
 * With `token=`, such a patch sent again after another writer changed the item raises
-  `IdempotentParameterMismatchError`: its condition names another item. It is not applied twice.
+  `IdempotentParameterMismatchError`: its condition names another item. It is not applied twice. Without write ids
+  that is so for a plain retry too, since nothing tells that the item is the one the first attempt left. A model
+  that turns write ids off gives that up; remembering tokens elsewhere would cost a second item for each patch.
+* Without write ids, a change of an attribute past the 100 compared is not seen. DynamoDB takes 300 operators in a
+  condition, and splitting it over a transaction is not possible for one item.
+* A validator that takes a `ValidationInfo` runs on the value alone first, without the other fields in `info.data`. One
+  that converts its input only with their help refuses the patch. Leaving that check to the whole item would report
+  such a value apart from the others, after a read.

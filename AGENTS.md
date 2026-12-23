@@ -27,6 +27,7 @@ python/dynamoxy/_core.pyi        Type stubs of the native module - keep in sync 
 python/dynamoxy/AGENT_GUIDE.md   Usage guide shipped in the wheel (`dynamoxy guide`)
 tests/unit|integration|e2e       pytest suites (integration runs on the memory backend AND MiniStack)
 tests/models.py                  Shared test models (plain, single-table, pydantic)
+tests/stored_items.py, stored/   Items as each release stored them (tests/stored/<release>.json), read by tests/integration/test_stored_items.py
 fuzz/                            cargo-fuzz targets (expr, partiql, number), seeds and dictionaries; not a workspace member
 tests/typecheck/                 Typing suite: what pyright, mypy, pyrefly and ty infer and refuse (scripts/check_typing.py)
 examples/                        Runnable examples (executed by tests/integration/test_examples.py)
@@ -169,6 +170,10 @@ protocol issue), fix, keep the test.
   `make fuzz` (nightly and cargo-fuzz, `fuzz/`), weekly in `.github/workflows/fuzz.yml`, and
   `tests/unit/test_untrusted_input.py` with hypothesis. A crash becomes a regular unit test;
   CONTRIBUTING.md (Fuzzing) has the details.
+* `tests/stored/<release>.json` holds items as that release stored them, guard items and cursors
+  included, and `tests/integration/test_stored_items.py` reads, saves and deletes them. Never edit a
+  file to make the test pass: a format changed. `tests/stored_items.py` says how to make a file; add
+  one when a release stores something new.
 * Examples are tests: if you change the API, update `examples/`.
 * Never pipe test output through `head`/`tail` without `set -o pipefail`.
 

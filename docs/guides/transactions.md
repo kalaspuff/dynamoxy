@@ -97,12 +97,16 @@ models without a version, or never loaded) read their item after the commit, one
 instance then holds what is stored, and a later `save()` of a versioned one cannot replace
 values it never saw. The commit succeeded either way, so `commit()` does not raise for this: if
 that read fails or the item is gone, the instance forgets its stored copy, as if it had not been
-loaded.
+loaded. After a read that failed it holds values from before the commit, so that `save()`, `put()`, a batch
+put, or a put or save in another transaction raises `ConditionalCheckFailedError`, or
+`VersionConflictError` for a model with a version, until you `refresh()` it
+([an instance behind its item](errors-and-retries.md#an-instance-behind-its-item)).
 
 Every instance is updated before the first `after_*` hook runs. When the commit is cancelled
 after DynamoDB applied it (`asyncio.timeout()`, a cancelled request), the instances are final
 all the same: an instance whose read was cut forgets its stored copy, and so do the ones after
-it, which are not read; the `after_*` hooks that had not run yet do not run. A commit cancelled
+it, which are not read; the `after_*` hooks that had not run yet do not run. The writes stay
+pending on their instances, so that the same `update()` made again is not applied twice. A commit cancelled
 (or failing in a `before_*` hook) while it plans, before it sends its request, can be committed
 again: nothing was written. One cancelled later (waiting for a connection slot, or after its
 request left) raises "committed already": commit a new transaction, with the same `token=` to
@@ -113,7 +117,8 @@ transaction's client), so instances stay bound to the repository that read them:
 `await account.save()` after the commit still goes through your `AccountRepository`.
 
 Update hooks (`before_update`/`after_update`) run for updates of instances, like save and delete
-hooks for theirs.
+hooks for theirs. `after_*` hooks run once the transaction is committed: a dynamoxy error of one
+raises `AfterHookError`, not `.retryable`, and the transaction was applied.
 
 ## When a transaction is canceled
 
@@ -154,7 +159,7 @@ time: [a hot item](errors-and-retries.md#a-hot-item) says what an application do
 When a commit's attempts run out after one whose answer was lost, the outcome is unknown. If the
 transaction puts or updates a model item, `commit()` reads those items (consistently) and succeeds
 when one holds the write id the transaction stored in it: a transaction is applied whole or not
-at all. Otherwise (only deletes and checks, models with `write_ids=False`, another writer
+at all. Otherwise (deletes without a put or an update, models with `write_ids=False`, another writer
 wrote the items since, or simply the transaction was not applied: an item without the write id
 cannot tell a commit that was not applied from one another writer overwrote) it raises
 `WriteOutcomeUnknownError`
@@ -167,15 +172,18 @@ Every commit sends a client request token (generated, or `client.transaction(tok
 characters, such as a UUID, and unique per logical operation across the account and region).
 DynamoDB treats a repeated request with the same token within 10 minutes as the same transaction:
 it succeeds without being applied again. A *different* transaction with a used token raises
-`IdempotentParameterMismatchError`. The version tokens of versioned models and the write ids
+`IdempotentParameterMismatchError`, also when the first one was canceled and wrote nothing. The version tokens of versioned models and the write ids
 (`_wid`) of the items it puts or updates derive from the token, so the same transaction planned
 again is the same request. A repeat that is not the same request (an `updated_at()` timestamp, a
 version loaded since: the retry of a web request reads its instances again) is settled by those
 write ids: when an item holds the id the token derives for it, the earlier transaction was
 applied, and `commit()` succeeds, its instances becoming their items as stored
-([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)). When another
-writer wrote the items in between, nothing shows it, and the repeat raises
-`IdempotentParameterMismatchError` (the token was used: read the items). After 10 minutes
+([ADR 0046](../adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)). When none does, the repeat
+raises `IdempotentParameterMismatchError`: the earlier transaction was applied and another writer wrote the
+items since, or it was canceled, and nothing tells which
+([a used token](errors-and-retries.md#a-used-token)). The same request again after a cancellation
+is evaluated again, and one canceled for a version that the item no longer has can be planned again with its
+token, by the client that was told, for a minute. After 10 minutes
 DynamoDB forgets the token; the transaction's puts and updates also require that their item does
 not hold the id yet, so a repeat then succeeds without being applied while nothing else wrote the
 items, and is applied again otherwise. For a guarantee that lasts, create an item keyed by the
@@ -187,9 +195,10 @@ see [Retrying a request](errors-and-retries.md#retrying-a-request)).
 A commit cut after its request was sent (cancelled, or `WriteOutcomeUnknownError`) keeps each
 instance's write pending on the instance: the instance's next write alone settles it, as after a
 write of its own ([errors and retries](errors-and-retries.md#cancellation)), and `refresh()`
-ends it. A transaction settles nothing: a `tx.put()` or `tx.save()` of an instance whose cut
-`update()` was applied is canceled (`TransactionCanceledError`, as a version check fails) rather
-than replace what the update did; write the instance alone, or `refresh()` it, first.
+ends it. A transaction settles nothing: a `tx.put()`, `tx.save()` or `tx.update()` of an instance whose cut
+`update()` was applied is canceled (`TransactionCanceledError`, as a version check fails; a
+`tx.update()` of a transaction with a `token=` raises `ConditionalCheckFailedError` before it is sent,
+so that a repeat stays the same request) rather than replace what the update did, or apply it twice; write the instance alone, or `refresh()` it, first.
 
 ## Limits and costs
 

@@ -191,6 +191,14 @@ async def test_failed_calls_record_their_throttling_reasons(otel: Telemetry) -> 
     )
 
 
+async def test_writes_with_an_unknown_outcome_are_failures_of_their_own_type(otel: Telemetry) -> None:
+    testing.inject_fault(otel.client, operation="UpdateItem", lose_response=True)
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await otel.client.table("events").update({"stream": "s", "seq": 1}, dynamoxy.F("n").add(1))
+    (span,) = otel.finished()
+    assert dict(span.attributes or {})["error.type"] == "WriteOutcomeUnknownError"
+
+
 async def test_batches_that_leave_items_unprocessed_are_failures(otel: Telemetry) -> None:
     testing.inject_fault(otel.client, operation="BatchWriteItem", unprocessed=True, times=100)
     with pytest.raises(dynamoxy.UnprocessedItemsError):

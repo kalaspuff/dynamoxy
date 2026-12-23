@@ -50,15 +50,19 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    items unique, run `verify_unique()` and `repair_unique()`. Backfills and migrations of stored
    items (12): `repository.rewrite(transform, on_decode_error=..., on_progress=...)`, never a scan
    loop that saves (on a model without a version it loses updates and brings deleted items back).
+   Its function can run again: it changes the instance and returns it, and writes that item in no other way.
 8. **Errors** (13, 14): catch `ItemAlreadyExistsError`, `UniqueConstraintError` and
    `VersionConflictError` before `ConditionalCheckFailedError`; `ItemNotFoundError`,
    `ValidationError` (`.errors`), `TransactionCanceledError` (`.cancellation_reasons`). Retries
    are built in (bound a call with `RetryPolicy(total_timeout=...)`, not `asyncio.timeout()`);
-   `WriteOutcomeUnknownError` means a write may have been applied: read the item before
-   repeating it. A request that may be retried (web handlers, queue consumers) creates a record
+   `WriteOutcomeUnknownError` (no `TransportError`, not `.retryable`) means a write may have been
+   applied: answer 504, and repeat it with the same `token=` or read the item first. `AfterHookError`: the write was applied and an
+   `after_*` hook of it failed, so never make it again (500). Other errors
+   are a 503 when `.retryable`. A request that may be retried (web handlers, queue consumers) creates a record
    keyed by its idempotency key in the transaction of its writes, and answers a repeat from it (12);
-   `token=` does that for 10 minutes only. Bound its calls with `dynamoxy.deadline()`.
-   `ItemDecodeError` is a `ValidationError` of stored data: a 500, not a 400.
+   `token=` does that for 10 minutes only, and its `IdempotentParameterMismatchError` does not say whether the
+   write was made or refused. Bound its calls with `dynamoxy.deadline()`.
+   `ItemDecodeError` (stored data that does not fit) is a 500, and no `ValidationError`.
 9. **Untrusted input** (1, docs/guides/security.md): access from the session, never from a key or
    cursor; `Client(cursor_secret=...)` seals a web API's cursors; allowlist attribute names; never
    format request data into `dynamoxy.condition()` or PartiQL text. Never log item contents.

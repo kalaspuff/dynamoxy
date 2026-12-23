@@ -11,6 +11,11 @@ pub const MAX_ITEM_SIZE: usize = 400 * 1024;
 /// Most data one `BatchGetItem` response returns (16 MB); the keys past it come back unprocessed.
 pub const BATCH_GET_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
+/// Most data of one partition key value that one `BatchGetItem` request reads (1 MB); its other
+/// keys come back unprocessed. As AWS's API reference says ("more than 1MB per partition is
+/// requested"); not measured yet (docs/parity).
+pub const BATCH_GET_PARTITION_LIMIT: usize = 1024 * 1024;
+
 /// Size of one value in bytes (without its attribute name).
 ///
 /// Strings and binaries count their bytes; numbers 1 byte per two significant digits of their

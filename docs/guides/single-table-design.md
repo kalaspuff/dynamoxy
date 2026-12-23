@@ -195,7 +195,8 @@ values, datetimes as ISO text, numbers as text). Numbers are rendered as DynamoD
 formatted in UTC, so an item read back renders the same key. DynamoDB sorts keys as text, where `EVENT#10` comes before
 `EVENT#9`: pad a number that a sort key orders by (`template="EVENT#{seq:08d}"`). Templated fields:
 
-- are never passed to the constructor and are recomputed on every write;
+- are never passed to the constructor and are recomputed on every write: on the instance they are
+  `None` before the first one, and keep the old text after a change of a field they use until the next;
 - are rendered, never parsed: items must store the fields a template uses. A table that another
   tool wrote, whose keys hold values no attribute does (`EVT#<time>#<id>`), needs plain key
   fields that your code builds (see [Entities of an existing layout](#entities-of-an-existing-layout));

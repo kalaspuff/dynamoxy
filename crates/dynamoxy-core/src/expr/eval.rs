@@ -227,7 +227,7 @@ pub fn validate_condition(kind: ExpressionKind, condition: &Condition) -> Result
                     return Err(invalid(
                         kind,
                         format!(
-                            "Invalid attribute type name found; type: {name}, valid types: {{ B,NULL,SS,BOOL,L,BS,N,NS,S,M }}"
+                            "Invalid attribute type name found; type: {name}, valid types: {{S,SS,N,NS,B,BS,BOOL,NULL,L,M}}"
                         ),
                     ));
                 }

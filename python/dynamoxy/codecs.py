@@ -1328,6 +1328,10 @@ class DocumentCodec(Codec[Any]):
         return self.model.__name__
 
 
+class RefusedByPydanticError(ValueError):
+    """Pydantic refused a value; the message names the fields and rules, and leaves the input out."""
+
+
 class RootModelCodec(Codec[Any]):
     """A pydantic ``RootModel`` as its root value (``class Tags(RootModel[list[str]])`` as ``L``)."""
 

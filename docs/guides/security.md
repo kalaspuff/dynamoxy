@@ -82,6 +82,11 @@ client = dynamoxy.Client(region="eu-west-1", cursor_secret=os.environ["CURSOR_SE
   (a parallel scan reads at most `concurrency=`, 16 by default, segments at once, but each of its
   `n` segments costs a request). Give
   text fields `max_length=` (a `pattern=` is checked after it, with Python's backtracking `re`).
+- **Give sets of numbers and of `UUID`s that clients fill a `max_length=`**, a few hundred, and
+  check it before you build the `set`. Python hashes both without a random key, so a client can
+  choose 10,000 of them that collide: building the set, which every read of the item does again,
+  then blocks the event loop for a second. Text and bytes are hashed with a random key, and
+  dynamoxy's own maps of stored names and keys are safe.
 - **Say which fields a request may change.** `users.patch(key, body, fields=[User.name, User.nickname])`
   refuses the others, and in any case keys, automatic, derived and immutable fields, unknown names, and
   values that the model's validators refuse for the item as stored.
@@ -148,5 +153,6 @@ assert await list_articles("a1", ["title"]) == []
   `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are honoured, as the AWS SDKs do.
 - **Map errors to answers.** `ValidationError` (`InvalidCursorError` included) is invalid input
   (400 or 422), whichever operation the value reached: a single write, a transaction, a batch or
-  a PartiQL statement; except its subclass `ItemDecodeError`, a stored item that does not fit (500); `ItemNotFoundError` 404; `ConditionalCheckFailedError` 409. Do not return
-  `str(error)` of other errors to clients.
+  a PartiQL statement; `ItemNotFoundError` 404; `ConditionalCheckFailedError` 409; `ItemDecodeError`, a
+  stored item that does not fit its model, 500; `WriteOutcomeUnknownError` 504 (the write may have been
+  applied), `AfterHookError` 500 (it was applied, its hook failed), and others 503 when `.retryable`. Do not return `str(error)` of other errors to clients.

@@ -79,6 +79,41 @@ def test_submodules_the_type_checkers_cannot_see_fail_the_checks(
     assert [problem in found for found in check_consistency.submodules_typed()] == [True]
 
 
+@pytest.mark.parametrize(
+    ("check", "path", "edit", "problem"),
+    [
+        (
+            "configuration_reference",
+            "docs/reference/configuration.md",
+            ("| `timeout` | `10.0` |", "| `timeout` | `5.0` |"),
+            "gives `5.0` as the default of `timeout`, the code 10.0",
+        ),
+        (
+            "configuration_reference",
+            "docs/reference/configuration.md",
+            ("| `budget` | `500` |", "| `budget` | five hundred |"),
+            "gives five hundred as the default of `budget`, the code 500",
+        ),
+        (
+            "error_reference",
+            "docs/reference/errors.md",
+            ("| `ThrottlingError` | yes |", "| `ThrottlingError` | no |"),
+            "says 'no' of `ThrottlingError`, whose .retryable is True",
+        ),
+    ],
+)
+def test_reference_tables_that_contradict_the_code_fail_the_checks(
+    monkeypatch: pytest.MonkeyPatch, check: str, path: str, edit: tuple[str, str], problem: str
+) -> None:
+    check_consistency = load("check_consistency")
+    read = check_consistency.read
+    text = read(path)
+    assert edit[0] in text
+    monkeypatch.setattr(check_consistency, "read", lambda name: text.replace(*edit) if name == path else read(name))
+    (found,) = getattr(check_consistency, check)()
+    assert problem in found
+
+
 def test_generated_reference_is_current() -> None:
     generate_reference = load("generate_reference")
     assert generate_reference.EVENTS.read_text(encoding="utf-8") == generate_reference.render_events()

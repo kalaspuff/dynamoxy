@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 import collections
 import copy
+import functools
 import pickle
+import queue
+import threading
+import types
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -1146,8 +1150,9 @@ async def test_an_error_after_the_write_does_not_write_again(client: dynamoxy.Cl
         for body in bodies:
             for token in (None, uuid.uuid4().hex):
                 calls.clear()
-                with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+                with pytest.raises(dynamoxy.AfterHookError) as caught:
                     await slots.patch(slot, body, fields=ALL_FIELDS, token=token)
+                assert isinstance(caught.value.error, dynamoxy.ConditionalCheckFailedError)
                 assert calls == [body["end"]]
                 assert (await raw(slots, {"id": "1"}))["end"] == body["end"]
 
@@ -1583,6 +1588,387 @@ async def test_an_upsert_leaves_an_empty_immutable_set_out(client: dynamoxy.Clie
     assert "labels" not in await raw(items, {"id": "1"})
     assert (await items.patch(key, {"name": "labeled"}, fields=ALL_FIELDS)).labels == {"a"}
     assert (await items.patch(key, {"name": "y"}, fields=ALL_FIELDS, upsert=True)).labels == {"a"}
+
+
+async def test_what_a_hook_changes_is_checked_as_save_checks_it(client: dynamoxy.Client) -> None:
+    class Coded(Model, table="patch-hook-rules"):
+        id: Attr[str] = partition_key()
+        name: Attr[str] = field(default="")
+        slug: Attr[str] = field(default="", pattern="[a-z]*")
+        note: Attr[str] = field(default="", max_length=3)
+
+        @dynamoxy.before_save
+        def make(self) -> None:
+            self.slug = self.name
+
+    await client.create_tables(Coded)
+    items = client.model(Coded)
+    key = Coded.id.eq("1")
+    await items.table.put({"id": "1", "name": "a", "note": "older, and longer than allowed now"})
+    held = await items.get_or_raise(key, consistent=True)
+    with pytest.raises(dynamoxy.ValidationError, match="slug: must match the pattern"):
+        await items.patch(key, {"name": "A 1"}, fields=ALL_FIELDS)
+    held.name = "A 1"
+    with pytest.raises(dynamoxy.ValidationError, match="slug: must match the pattern"):
+        dynamoxy.changes(held)
+    patched = await items.patch(key, {"name": "b"}, fields=ALL_FIELDS)
+    assert (patched.name, patched.slug) == ("b", "b"), "a field that nobody changed may break a newer rule"
+
+
+async def test_changes_of_an_instance_that_holds_a_lock(client: dynamoxy.Client) -> None:
+    class Locked(Model, table="patch-locked"):
+        id: Attr[str] = partition_key()
+        tags: Attr[list[str]] = field(default_factory=list)
+
+        @dynamoxy.before_save
+        def order(self) -> None:
+            self.tags.sort()
+
+    class LockedPydantic(PydanticModel, table="patch-locked-pydantic"):
+        id: Annotated[str, dynamoxy.PartitionKey()]
+        tags: list[str] = pydantic.Field(default_factory=list)
+        _lock: Any = pydantic.PrivateAttr(default_factory=threading.Lock)
+
+        @dynamoxy.before_save
+        def order(self) -> None:
+            assert self._lock is not None
+            self.tags.sort()
+
+    await client.create_tables(Locked, LockedPydantic)
+    for model in (Locked, LockedPydantic):
+        items: Any = client.model(model)
+        await items.create(model(id="1"))
+        held: Any = await items.get_or_raise(dynamoxy.attr(model.id).eq("1"), consistent=True)
+        if model is Locked:
+            held.lock = threading.Lock()
+        held.tags += ["b", "a"]
+        actions = dynamoxy.changes(held)
+        assert held.tags == ["b", "a"], "the hook ran on a copy"
+        assert (await held.update(*actions)).tags == ["a", "b"]
+
+
+class Line(Model):
+    sku: Attr[str]
+    price: Attr[int]
+    quantity: Attr[int]
+    total: Attr[int] = field(default=0)
+
+
+class Basket(Model, table="patch-basket"):
+    """Hooks that reach the fields through a cached index, and that empty a list which is no field."""
+
+    id: Attr[str] = partition_key()
+    title: Attr[str] = field(default="")
+    lines: Attr[list[Line]] = field(default_factory=list)
+    history: Attr[list[str]] = field(default_factory=list)
+
+    @functools.cached_property
+    def by_sku(self) -> dict[str, Line]:
+        return {line.sku: line for line in self.lines}
+
+    @functools.cached_property
+    def notes(self) -> list[str]:
+        return []
+
+    @dynamoxy.before_save
+    def finish(self) -> None:
+        for line in self.by_sku.values():
+            line.total = line.price * line.quantity
+        self.history = [*self.history, *self.notes]
+        self.notes.clear()
+
+
+class PydanticLine(pydantic.BaseModel):
+    sku: str
+    price: int
+    quantity: int
+    total: int = 0
+
+
+class PydanticBasket(PydanticModel, table="patch-basket-pydantic"):
+    id: Annotated[str, dynamoxy.PartitionKey()]
+    title: str = ""
+    lines: list[PydanticLine] = pydantic.Field(default_factory=list)
+    history: list[str] = pydantic.Field(default_factory=list)
+    _notes: list[str] = pydantic.PrivateAttr(default_factory=list)
+    _lock: Any = pydantic.PrivateAttr(default=None)
+
+    @functools.cached_property
+    def by_sku(self) -> dict[str, PydanticLine]:
+        return {line.sku: line for line in self.lines}
+
+    @property
+    def notes(self) -> list[str]:
+        return self._notes
+
+    @dynamoxy.before_save
+    def finish(self) -> None:
+        for line in self.by_sku.values():
+            line.total = line.price * line.quantity
+        self.history = [*self.history, *self._notes]
+        self._notes.clear()
+
+
+def give_lock(basket: Any) -> None:
+    basket._lock = threading.Lock()
+
+
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize(("model", "line"), [(Basket, Line), (PydanticBasket, PydanticLine)])
+async def test_hooks_of_changes_leave_everything_the_instance_holds_alone(
+    client: dynamoxy.Client, model: type[Any], line: type[Any], locked: bool
+) -> None:
+    await client.create_tables(model)
+    items: Any = client.model(model)
+    key = dynamoxy.attr(model.id).eq("1")
+    await items.create(model(id="1", lines=[line(sku="a", price=5, quantity=1)]))
+    held = await items.get_or_raise(key, consistent=True)
+    if locked:
+        give_lock(held)
+    held.by_sku["a"].quantity = 3
+    held.notes.append("changed")
+    actions = dynamoxy.changes(held)
+    assert (held.lines[0].total, held.notes, held.history) == (5, ["changed"], [])
+    assert held.by_sku["a"] is held.lines[0]
+    await items.update(key, *actions)
+    now = await items.get_or_raise(key, consistent=True)
+    assert (now.lines[0].total, now.history) == (15, ["changed"])
+
+    now.title = "x"
+    now.notes.append("saved")
+    if locked:
+        give_lock(now)
+    dynamoxy.changes(now)
+    await now.save()
+    assert (await items.get_or_raise(key, consistent=True)).history == ["changed", "saved"]
+
+
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize("model", [Basket, PydanticBasket])
+async def test_an_upserting_patch_that_starts_again_keeps_what_its_hooks_consume(
+    model: type[Any], locked: bool
+) -> None:
+    async with dynamoxy.testing.memory_client(tables=(model,)) as memory:
+        items: Any = memory.model(model)
+        new = model(id="1")
+        new.notes.append("made")
+        if locked:
+            give_lock(new)
+        dynamoxy.testing.inject_fault(memory, operation="UpdateItem", error="conflict", times=4)
+        await items.patch(new, {"title": "t"}, fields=ALL_FIELDS, upsert=True)
+        now = await items.get_or_raise(dynamoxy.attr(model.id).eq("1"), consistent=True)
+        assert (now.title, now.history) == ("t", ["made"])
+
+
+async def test_changes_refuses_to_share_a_container_that_cannot_be_copied(client: dynamoxy.Client) -> None:
+    await client.create_tables(Basket)
+    items = client.model(Basket)
+    await items.create(Basket(id="1"))
+    held: Any = await items.get_or_raise(Basket.id.eq("1"), consistent=True)
+    held.title = "x"
+    held.state = {"lock": threading.Lock(), "notes": ["a"]}
+    with pytest.raises(TypeError, match=r"Basket.state cannot be copied .* in an attribute of its own"):
+        dynamoxy.changes(held)
+    lock = threading.Lock()
+    held.state = {"notes": ["a"], "basket": held}
+    held.lock = lock
+    assert len(dynamoxy.changes(held)) == 1, "what refers back to the instance is copied with it"
+    assert held.lock is lock
+
+
+class Totals:
+    """An index with a lock: it refers to the rows of the instance that made it."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.lock = threading.Lock()
+
+    def fill(self) -> None:
+        with self.lock:
+            for row in self.rows:
+                row["total"] = row["price"] * row["quantity"]
+
+
+class Slotted:
+    """The same without a ``__dict__``."""
+
+    __slots__ = ("lock", "rows")
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.lock = threading.Lock()
+
+    fill = Totals.fill
+
+
+class Queue:
+    """A buffer that is not Python's: nothing tells that it holds anything."""
+
+    def __new__(cls, rows: list[dict[str, Any]]) -> Any:
+        made: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        made.put(rows)
+        return made
+
+
+def chained(rows: list[dict[str, Any]]) -> Any:
+    link: Any = types.SimpleNamespace(rows=rows, next=None)
+    for _ in range(100_000):
+        link = types.SimpleNamespace(rows=rows, next=link)
+    return link
+
+
+class Sheet(Model, table="patch-sheet"):
+    id: Attr[str] = partition_key()
+    title: Attr[str] = field(default="")
+    rows: Attr[list[dict[str, Any]]] = field(default_factory=list)
+
+    @dynamoxy.before_save
+    def fill(self) -> None:
+        use_index(self)
+
+
+class PydanticSheet(PydanticModel, table="patch-sheet-pydantic"):
+    id: Annotated[str, dynamoxy.PartitionKey()]
+    title: str = ""
+    rows: list[dict[str, Any]] = pydantic.Field(default_factory=list)
+    _index: Any = pydantic.PrivateAttr(default=None)
+
+    @dynamoxy.before_save
+    def fill(self) -> None:
+        use_index(self)
+
+
+def use_index(sheet: Any) -> None:
+    index = getattr(sheet, "_index", None)
+    if index is None:
+        return
+    if isinstance(index, queue.SimpleQueue):
+        index = Totals(index.get())
+    elif isinstance(index, types.GeneratorType):
+        index = Totals(list(index))
+    elif isinstance(index, types.SimpleNamespace):
+        index = Totals(index.rows)
+    index.fill()
+
+
+@pytest.mark.parametrize("model", [Sheet, PydanticSheet])
+@pytest.mark.parametrize("make", [Totals, Slotted, Queue, lambda rows: (row for row in rows), chained])
+async def test_what_cannot_be_copied_and_holds_something_is_not_shared_with_hooks(
+    client: dynamoxy.Client, model: type[Any], make: Callable[[Any], Any]
+) -> None:
+    await client.create_tables(model)
+    items: Any = client.model(model)
+    key = dynamoxy.attr(model.id).eq("1")
+    await items.create(model(id="1", rows=[{"price": 5, "quantity": 1, "total": 5}]))
+    held = await items.get_or_raise(key, consistent=True)
+    held._index = make(held.rows)
+    held.rows[0]["quantity"] = 3
+    with pytest.raises(TypeError, match=r"_index cannot be copied .* __deepcopy__"):
+        dynamoxy.changes(held)
+    assert held.rows == [{"price": 5, "quantity": 3, "total": 5}]
+    await held.save()  # the way that the error names: the hook has the instance itself
+    assert (await items.get_or_raise(key, consistent=True)).rows[0]["total"] == 15
+
+    new = model(id="2", rows=[{"price": 5, "quantity": 3, "total": 5}])
+    new._index = make(new.rows)
+    with pytest.raises(TypeError, match="_index cannot be copied"):
+        await items.patch(new, {"title": "t"}, fields=ALL_FIELDS, upsert=True)
+    assert new.rows[0]["total"] == 5
+    assert await items.get(dynamoxy.attr(model.id).eq("2"), consistent=True) is None
+
+
+@pytest.mark.parametrize("make", [threading.Lock, threading.RLock])
+async def test_hooks_share_a_lock_and_a_client(client: dynamoxy.Client, make: Callable[[], Any]) -> None:
+    await client.create_tables(PydanticSheet)
+    seen: list[Any] = []
+
+    class Watched(PydanticSheet, table="patch-sheet-pydantic"):
+        _lock: Any = pydantic.PrivateAttr(default_factory=make)
+        _client: Any = pydantic.PrivateAttr(default=None)
+
+        @dynamoxy.before_save
+        def look(self) -> None:
+            seen.append((self._lock, self._client))
+
+    items = client.model(Watched)
+    await items.create(Watched(id="1"))
+    held: Any = await items.get_or_raise(dynamoxy.attr(Watched.id).eq("1"), consistent=True)
+    held._client = client
+    held.title = "x"
+    dynamoxy.changes(held)
+    assert seen[-1][0] is held._lock
+    assert seen[-1][1] is client
+
+
+async def test_a_model_whose_copy_is_itself_is_refused(client: dynamoxy.Client) -> None:
+    class Same(Model, table="patch-same"):
+        id: Attr[str] = partition_key()
+        name: Attr[str] = field(default="")
+
+        def __copy__(self) -> Same:
+            return self
+
+        @dynamoxy.before_save
+        def upper(self) -> None:
+            self.name = self.name.upper()
+
+    await client.create_tables(Same)
+    items = client.model(Same)
+    await items.create(Same(id="1"))
+    held: Any = await items.get_or_raise(Same.id.eq("1"), consistent=True)
+    held.lock = threading.Lock()
+    held.name = "a"
+    with pytest.raises(TypeError, match=r"Same.__copy__\(\) returned the instance itself"):
+        dynamoxy.changes(held)
+    assert held.name == "a"
+
+
+async def test_a_rule_of_a_field_that_is_only_stored_anew_does_not_refuse_a_patch(client: dynamoxy.Client) -> None:
+    """A list encrypted in place with a new nonce, and stored before ``max_length`` was made shorter."""
+
+    class Sealed(Model, table="patch-sealed"):
+        id: Attr[str] = partition_key()
+        name: Attr[str] = field(default="")
+        tags: Attr[list[str]] = field(default_factory=list, max_length=1)
+
+        @dynamoxy.before_save
+        def seal(self) -> None:
+            self.tags[:] = [f"{uuid.uuid4().hex}:{tag}" for tag in self.tags]
+
+        @dynamoxy.after_load
+        def unseal(self) -> None:
+            self.tags[:] = [tag.rpartition(":")[2] for tag in self.tags]
+
+    await client.create_tables(Sealed)
+    items = client.model(Sealed)
+    key = Sealed.id.eq("1")
+    await items.table.put({"id": "1", "name": "a", "tags": ["n:x", "n:y"]})
+    assert (await items.patch(key, {"name": "b"}, fields=ALL_FIELDS)).name == "b"
+    held = await items.get_or_raise(key, consistent=True)
+    held.name = "c"
+    assert len(dynamoxy.changes(held)) == 1
+    raw = await items.table.get({"id": "1"}, consistent=True)
+    assert raw is not None
+    assert raw["tags"] == ["n:x", "n:y"]
+
+
+async def test_an_update_of_an_item_that_does_not_decode_says_so(client: dynamoxy.Client) -> None:
+    class Ranked(Model, table="patch-ranked"):
+        id: Attr[str] = partition_key()
+        level: Attr[int] = field(default=0)
+        name: Attr[str] = field(default="")
+        rank: Attr[str] = field(template="{level}#{name}")
+
+    await client.create_tables(Ranked)
+    items = client.model(Ranked)
+    await items.table.put({"id": "1", "level": "secret"})
+    for write in (
+        lambda: items.update(Ranked.id.eq("1"), Ranked.name.set("x")),
+        lambda: items.patch(Ranked.id.eq("1"), {"name": "x"}, fields=ALL_FIELDS),
+    ):
+        with pytest.raises(dynamoxy.ItemDecodeError, match="level: cannot decode a stored str as int") as caught:
+            await write()
+        assert "secret" not in str(caught.value)
 
 
 class Login(Model, table="patch-login"):

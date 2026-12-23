@@ -14,8 +14,9 @@ DynamoDB also carry ``.code`` (e.g. ``"ConditionalCheckFailedException"``), ``.m
     ├── ConfigurationError
     ├── ValidationError                  (.errors: field errors for model validation)
     │   ├── InvalidCursorError           a cursor query.after() cannot continue
-    │   ├── ItemTooLargeError            an item over DynamoDB's 400 KB limit
-    │   └── ItemDecodeError              a stored item does not match its model
+    │   └── ItemTooLargeError            an item over DynamoDB's 400 KB limit
+    ├── ItemDecodeError                  a stored item does not match its model (.errors, .key)
+    │   └── StreamRecordError            a stream record cannot become a change
     ├── ItemNotFoundError                get_or_raise() found nothing
     ├── ServiceError
     │   ├── ConditionalCheckFailedError  (.item)
@@ -28,8 +29,9 @@ DynamoDB also carry ``.code`` (e.g. ``"ConditionalCheckFailedException"``), ``.m
     │   ├── ClockSkewError               the host's clock is more than 5 minutes off
     │   ├── ResourceNotFoundError, ResourceInUseError, LimitExceededError, AccessDeniedError, ...
     ├── UnprocessedItemsError            a managed batch could not finish (.unprocessed, .error)
-    ├── TransportError
-    │   └── WriteOutcomeUnknownError     a write may have been applied (.item)
+    ├── TransportError                   a network failure or a timeout: safe to try again
+    ├── WriteOutcomeUnknownError         a write may have been applied, or not (.item)
+    ├── AfterHookError                   an after_* hook failed; the write was applied (.hook, .error)
     ├── CredentialsError, ShutdownError
 """
 
@@ -77,6 +79,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AccessDeniedError",
+    "AfterHookError",
     "BackupError",
     "CancellationReason",
     "ClockSkewError",
@@ -229,12 +232,18 @@ def name_missing_table(
     error.args = (f"{prefix}{subject} {location}: {advice} ({service})",)
 
 
-class ItemDecodeError(ValidationError):
+class ItemDecodeError(DynamoxyError):
     """A stored item does not match its model (wrong types, missing required attributes).
+
+    The data in the table is wrong, or the model is, not what the caller passed: it is no
+    :class:`ValidationError`, so that a handler that answers invalid input with a 400 leaves it to
+    become a server error.
 
     Attributes:
         model: The model the item was decoded into.
         key: The primary key of the item, when known.
+        errors: A :class:`FieldError` for each attribute that does not fit, with the stored value in
+            ``.value`` (never in the message).
     """
 
     def __init__(self, message: str, *, model: type[Any] | None = None, key: dict[str, Any] | None = None) -> None:
@@ -311,6 +320,20 @@ def condition_failed(
     error.key = key
     error.message = message
     _copy_service_fields(error, cause)
+    return error
+
+
+def token_mismatch(cause: IdempotentParameterMismatchError) -> IdempotentParameterMismatchError:
+    """The error of a used idempotency token that no item explains: what it may mean, and what to do."""
+    message = (
+        "the token was used by another request in the last 10 minutes, and no item shows that it was this write. It "
+        "may have been applied, and its items written since; it may have been canceled, and DynamoDB keeps such a "
+        "token too; or the token names another write. Nothing of this call was applied: read the items (or the "
+        "record that the transaction creates) before you send it with another token"
+    )
+    error = IdempotentParameterMismatchError(message)
+    _copy_service_fields(error, cause)
+    error.message = message  # pyrefly: ignore[missing-attribute]
     return error
 
 
@@ -414,6 +437,44 @@ class UniqueConstraintError(ConditionalCheckFailedError):
         _copy_service_fields(self, cause)
 
 
+class AfterHookError(DynamoxyError):
+    """A write was applied, and then one of its ``after_*`` hooks failed with a dynamoxy error.
+
+    The hook's own error (of a call it made, say) is not the write's: a ``TransportError`` of the
+    hook does not mean that the write can be made again, nor its ``ConditionalCheckFailedError``
+    that the write was refused. So it is never ``.retryable``, whatever ``.error`` is: do what the
+    hook should have done, not the write. Also raised for an ``after_load`` hook that fails on the
+    item a write returned. Exceptions of the application's own that a hook raises are not wrapped.
+
+    Attributes:
+        hook: The hook point (``"after_update"``).
+        function: The name of the hook's function (``"Account.audit"``).
+        model: The model class of the instance written.
+        key: The primary key of the item written, when known.
+        error: The hook's error, also the exception's ``__cause__``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hook: str = "",
+        function: str = "",
+        model: type[Any] | None = None,
+        key: dict[str, Any] | None = None,
+        error: DynamoxyError | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message: str | None = message
+        self.hook = hook
+        self.function = function
+        self.model = model
+        self.key = key
+        self.error = error
+        if error is not None:
+            self.__cause__: BaseException | None = error
+
+
 class UnprocessedItemsError(DynamoxyError):
     """A managed batch did not make every write or read every key; the others were done.
 
@@ -455,18 +516,24 @@ class UnprocessedItemsError(DynamoxyError):
 
 
 def unprocessed_items_error(
-    what: str, unprocessed: list[tuple[str, dict[str, Any]]], error: DynamoxyError | None
+    what: str, unprocessed: list[tuple[str, dict[str, Any]]], output: Mapping[str, Any]
 ) -> UnprocessedItemsError:
     """The error of a managed batch that left ``unprocessed`` (``what``: ``"writes of users"``).
 
     ``unprocessed`` pairs a kind the core or the batch named (``"put"``, ``"delete"`` or ``"get"``)
-    with the item or key.
+    with the item or key. ``output`` is the batch's: the ``error`` of its request that failed, if
+    one did, and its ``stats`` (attempts, throttles, requests, duration), which the error carries.
     """
+    error: DynamoxyError | None = output.get("error")
     reason = "throttling" if error is None else str(error)
     kinds = cast("list[tuple[Literal['put', 'delete', 'get'], dict[str, Any]]]", unprocessed)
-    return UnprocessedItemsError(
+    incomplete = UnprocessedItemsError(
         f"{len(unprocessed)} {what} stayed unprocessed ({reason})", unprocessed=kinds, error=error
     )
+    stats = output.get("stats")
+    if stats is not None:  # None: a middleware answered the batch
+        incomplete.attempts, incomplete.throttles, incomplete.requests, incomplete.duration = stats
+    return incomplete
 
 
 @dataclass(frozen=True, slots=True)

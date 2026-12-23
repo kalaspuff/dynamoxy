@@ -19,10 +19,11 @@ import operator
 import os
 import re
 import string
+import sys
 import threading
 import typing
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -31,7 +32,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, override
 from uuid import UUID
 
 from dynamoxy import _core
-from dynamoxy._utils import MISSING, number_text, stored_identity
+from dynamoxy._utils import MISSING, count, number_text, stored_identity, strings
 from dynamoxy.attributes import FieldPath
 from dynamoxy.codecs import (
     _UNCHANGED,
@@ -47,6 +48,8 @@ from dynamoxy.codecs import (
     ListCodec,
     LiteralCodec,
     OptionalCodec,
+    RefusedByPydanticError,
+    RootModelCodec,
     SetCodec,
     _check_datetime_format,
     _decoder,
@@ -294,8 +297,8 @@ class Throughput:
     write: int
 
     def __post_init__(self) -> None:
-        if self.read < 1 or self.write < 1:
-            raise ValueError(f"provisioned throughput must be at least 1 read and 1 write unit, got {self}")
+        count(self.read, "Throughput.read")
+        count(self.write, "Throughput.write")
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +315,9 @@ class Projection:
     # The arguments of include() while one of them is a field not yet bound to its name (a field
     # of the class body that declares the index): the model's schema resolves them.
     _pending: tuple[str | FieldPath[Any], ...] = field(default=(), compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "attributes", strings(self.attributes, "Projection.attributes"))
 
     @classmethod
     def all(cls) -> Projection:
@@ -767,6 +773,9 @@ class ModelState:
             (``create``, ``put``, ``save``), upserts and ``copy()`` refuse it, since they would
             store defaults for the other fields; ``update()``, ``delete()`` and ``refresh()``
             work as by this key.
+        behind: Whether a write of the instance is known to have been applied, and its item could not
+            be read back or did not load: the instance refuses the writes of the whole item until it is read again
+            or a write answers with its item (ADR 0046).
     """
 
     stored: dict[str, Any] | None = None
@@ -776,6 +785,7 @@ class ModelState:
     #: ``(stored, values)``: the stored form, by attribute, of the fields that hold defaults which each
     #: read makes anew (``uuid4``), as this one made them. Of the stored item it names only.
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
+    behind: bool = False
 
     @property
     def loaded(self) -> bool:
@@ -783,7 +793,7 @@ class ModelState:
         return self.stored is not None
 
     def __copy__(self) -> ModelState:
-        return ModelState(self.stored, self.repository, self.partial, made=self.made)
+        return ModelState(self.stored, self.repository, self.partial, made=self.made, behind=self.behind)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ModelState:
         return ModelState(
@@ -791,10 +801,11 @@ class ModelState:
             self.repository,
             copy.deepcopy(self.partial, memo),
             made=copy.deepcopy(self.made, memo),  # the memo keeps the stored item the same object
+            behind=self.behind,
         )
 
     def __reduce__(self) -> tuple[type[ModelState], tuple[Any, ...]]:
-        return ModelState, (self.stored, None, self.partial, None, self.made)
+        return ModelState, (self.stored, None, self.partial, None, self.made, self.behind)
 
 
 class ModelAdapter(Protocol):
@@ -1075,6 +1086,20 @@ def table_claims(table: str, model: type[Any]) -> EntityClaims | None:
     return EntityClaims(typed, prefixes) if typed or prefixes else None
 
 
+def _inside(error: ItemDecodeError) -> str:
+    return "; ".join(str(problem) for problem in error.errors) or str(error)
+
+
+def invalid_given(problem: str) -> str:
+    """The message for a value the caller gave, from ``problem``: what a read says of it once it is stored."""
+    return f"holds an invalid value: {problem}".replace("a stored ", "a ")
+
+
+def unreadable(error: ItemDecodeError) -> str:
+    """What is wrong with a value the caller gave, which a read could not decode, as the message of its error."""
+    return invalid_given(_inside(error))
+
+
 class ModelSchema:
     """Everything dynamoxy needs to persist one model class."""
 
@@ -1213,9 +1238,15 @@ class ModelSchema:
             operator.itemgetter(*attributes) if attributes else lambda _: ()
         )
         # Number keys may hold floats where stored keys hold Decimals: a raw key a caller gives
-        # ({"n": 0.1}) is the item DynamoDB returns as Decimal("0.1").
-        if any(spec.codec.key_type() == "N" for spec in self._key_specs):
-            self._key_identity = lambda key: tuple(_float_key(key[attribute]) for attribute in attributes)
+        # ({"n": 0.1}) is the item DynamoDB returns as Decimal("0.1"). See _number_key also for
+        # numbers chosen to collide.
+        if len(attributes) == 2 and all(spec.codec.key_type() == "N" for spec in self._key_specs):
+            # The hash of a tuple has no random key either: pairs of plain ints can be chosen to
+            # collide, unless something in front of the second one is unknown to who chooses them.
+            partition, sort = attributes
+            self._key_identity = lambda key: (_number_key(key[partition], plain=False), _number_key(key[sort]))
+        elif any(spec.codec.key_type() == "N" for spec in self._key_specs):
+            self._key_identity = lambda key: tuple(_number_key(key[attribute]) for attribute in attributes)
         self._immutable: tuple[FieldSpec, ...] = tuple(
             spec for spec in fields if spec.immutable and spec.role is None and spec.template is None
         )
@@ -1571,6 +1602,29 @@ class ModelSchema:
             item[self.type_attribute] = self.entity
         return item
 
+    @functools.cached_property
+    def _documents(self) -> tuple[FieldSpec, ...]:
+        return tuple(spec for spec in self.fields.values() if _holds_documents(spec.codec))
+
+    def check_documents(self, item: Mapping[str, Any]) -> None:
+        """Refuses an ``item`` to write whose nested documents could not be read back.
+
+        They were validated when they were made, and nothing saw what changed in place inside them since
+        (``box.inner.sizes.append("x")``).
+
+        Raises:
+            ValidationError: Naming every such field.
+        """
+        errors: list[FieldError] = []
+        for spec in self._documents:
+            encoded = item.get(spec.attribute)
+            if encoded is not None and (problem := unreadable_document(spec.codec, encoded)) is not None:
+                errors.append(FieldError(spec.name, problem))
+        if errors:
+            raise validation_error(
+                f"{self.model.__name__} is invalid: " + "; ".join(str(problem) for problem in errors), errors
+            )
+
     def encode_field(self, spec: FieldSpec, value: Any) -> Any:
         """``value`` of a field in its stored form.
 
@@ -1594,8 +1648,64 @@ class ModelSchema:
         detail = f" ({', '.join(missing)})" if missing else ""
         raise ValueError(f"{self.model.__name__}.{spec.name} (a key attribute) has no value{detail}")
 
+    def decode_given(self, spec: FieldSpec, value: Any) -> Any:
+        """The Python value of ``value``, the stored form of one the caller gave for ``spec``.
+
+        Raises:
+            ValidationError: It would not read back (a nested object that was changed in place, whose
+                own validators refuse it): the caller's mistake, not the stored item's.
+        """
+        try:
+            return spec.codec.decode(value)
+        except ItemDecodeError as error:
+            raise self._refused(spec, value, ValidationError(unreadable(error))) from None
+
+    def decode_problems(self, item: Mapping[str, Any]) -> list[FieldError]:
+        """What is wrong with the attributes present in ``item`` that do not decode, one error per field."""
+        problems: list[FieldError] = []
+        for attribute, raw in item.items():
+            spec = self.attributes.get(attribute)
+            if spec is None:
+                continue
+            try:
+                self.decode_values({attribute: raw})
+            except ItemDecodeError as error:  # a nested object, which says what is wrong inside it
+                problems.append(FieldError(spec.name, _inside(error), raw))
+            except _DECODE_ERRORS:
+                problems.append(_undecodable(spec, raw))
+        return problems
+
+    def decode_stored(self, item: Mapping[str, Any]) -> dict[str, Any]:
+        """:meth:`decode_values` of an item read from the table, whose bad values are the item's fault.
+
+        Raises:
+            ItemDecodeError: An attribute does not decode, with ``.key`` and ``.errors``.
+        """
+        try:
+            return self.decode_values(item)
+        except (*_DECODE_ERRORS, ItemDecodeError):
+            problems = self.decode_problems(item)
+            if not problems:
+                raise
+        raise self.stored_error(item, problems)
+
+    def stored_error(self, item: Mapping[str, Any], problems: Sequence[FieldError]) -> ItemDecodeError:
+        """The error of a stored item with ``problems``."""
+        key = self.key_values(item) if self.is_table else None
+        error = ItemDecodeError(
+            f"cannot decode {self.model.__name__} from a stored item{' (see .key)' if key else ''}: "
+            + "; ".join(str(problem) for problem in problems),
+            model=self.model,
+            key=key,
+        )
+        error.errors = tuple(problems)
+        return error
+
     def decode_values(self, item: Mapping[str, Any]) -> dict[str, Any]:
-        """Python values by field name of the attributes present in a stored item."""
+        """Python values by field name of the attributes present in a stored item.
+
+        Errors are the codecs' own: :meth:`decode_stored` says that the item is wrong.
+        """
         values: dict[str, Any] = {}
         decoders = self._decoders
         for attribute, raw in item.items():
@@ -1850,11 +1960,8 @@ class ModelSchema:
                 raw = item[attribute]
                 try:
                     values[spec.name] = spec.codec.decode(raw)
-                except (ValueError, TypeError, ArithmeticError):
-                    expected = spec.codec.describe()
-                    errors.append(
-                        FieldError(spec.name, f"cannot decode a stored {type(raw).__name__} as {expected}", raw)
-                    )
+                except _DECODE_ERRORS:
+                    errors.append(_undecodable(spec, raw))
                 continue
             value = spec.empty()
             if value is MISSING:
@@ -1910,11 +2017,8 @@ class ModelSchema:
                 continue
             try:
                 values[name] = decode(raw)
-            except (ValueError, TypeError, ArithmeticError):
-                # Not the error's text, which may quote the value (int("x"), Enum("x")): values may be
-                # personal data, and messages end up in logs.
-                expected = self.fields[name].codec.describe()
-                errors.append(FieldError(name, f"cannot decode a stored {type(raw).__name__} as {expected}", raw))
+            except _DECODE_ERRORS:
+                errors.append(_undecodable(self.fields[name], raw))
         if len(values) < len(self._encoders):
             undecoded = {problem.path for problem in errors}
             for name, _, _, spec in self._encoders:
@@ -1932,15 +2036,7 @@ class ModelSchema:
                         continue
                 values[name] = value
         if errors:
-            key = self.key_values(item) if self.is_table else None
-            error = ItemDecodeError(
-                f"cannot decode {self.model.__name__} from a stored item{' (see .key)' if key else ''}: "
-                + "; ".join(str(problem) for problem in errors),
-                model=self.model,
-                key=key,
-            )
-            error.errors = tuple(errors)
-            raise error
+            raise self.stored_error(item, errors)
         return values
 
     def validate(self, instance: Any) -> None:
@@ -2023,7 +2119,7 @@ class ModelSchema:
             return stored_key
         try:
             rendered = self._key_from_values(self.decode_values(stored))
-        except (ValueError, TypeError, ArithmeticError):
+        except (*_DECODE_ERRORS, ItemDecodeError):
             return None
         return stored_key if stored_identity(rendered) == stored_identity(expected) else None
 
@@ -2338,9 +2434,32 @@ def _inner_codec(codec: Codec[Any]) -> Codec[Any]:
     return codec.inner if isinstance(codec, OptionalCodec) else codec
 
 
-def _float_key(value: Any) -> Any:
-    """A float key value as the number DynamoDB stores (equal and hashed like ``Decimal`` and ``int``)."""
-    return Decimal(number_text(value)) if type(value) is float else value
+#: Integers below it hash to themselves; larger ones, and fractions, hash modulo it (``hash()`` of numbers).
+_HASH_MODULUS = sys.hash_info.modulus
+
+
+def _number_key(value: Any, *, plain: bool = True) -> Any:
+    """A number key value in a form that is equal, and hashed, as the number DynamoDB stores is.
+
+    Python's hash of numbers has no random key: every multiple of ``2**61 - 1`` hashes to 0, so
+    key values chosen by a client could make a dict of them quadratic. Numbers that can collide
+    are therefore their text, whose hash is keyed for each process; the others are plain ints
+    unless ``plain`` is off.
+    """
+    kind = type(value)
+    if plain and kind is int and -_HASH_MODULUS < value < _HASH_MODULUS:
+        return value  # the common case
+    if kind is bool or not isinstance(value, (int, float, Decimal)):
+        return value  # refused by the request
+    try:
+        text = number_text(value)
+    except ValueError:
+        # Likewise, but a dict holds it until then: multiples of the modulus collide out of range too.
+        # hex() has no limit of digits, as the text of an int has.
+        return ("N", hex(value) if isinstance(value, int) else str(value))
+    if plain and "." not in text and -_HASH_MODULUS < (number := int(text)) < _HASH_MODULUS:
+        return number  # equal to the plain int (Decimal("5.0"), 5.0)
+    return ("N", text)
 
 
 def _with_separators(fields: list[FieldSpec]) -> list[FieldSpec]:
@@ -2487,7 +2606,15 @@ def _decoding(codec: Codec[Any]) -> tuple[Callable[[Any], Any] | None, type | No
 _PARTIAL_DECODERS = 64
 
 #: What the generated decoders catch: the errors that :meth:`ModelSchema._decoded_values` reports.
-_DECODE_ERRORS = (ValueError, TypeError, ArithmeticError)
+#: A codec of the application's may refuse a stored value with dynamoxy's ValidationError: that says that
+#: the item is wrong, not the caller's input.
+_DECODE_ERRORS = (ValueError, TypeError, ArithmeticError, ValidationError)
+
+
+def _undecodable(spec: FieldSpec, raw: Any) -> FieldError:
+    # Not the codec error's text, which may quote the value (int("x"), Enum("x")): values may be
+    # personal data, and messages end up in logs.
+    return FieldError(spec.name, f"cannot decode a stored {type(raw).__name__} as {spec.codec.describe()}", raw)
 
 
 def _compile_decoder(
@@ -2782,3 +2909,27 @@ def collect_hooks(model: type[Any]) -> tuple[list[Callable[[Any], None]], dict[H
             else:
                 hooks[mark].append(function)
     return validators, hooks
+
+
+def _holds_documents(codec: object) -> bool:
+    inner = getattr(codec, "inner", None)
+    return isinstance(codec, (DocumentCodec, RootModelCodec)) or (isinstance(inner, Codec) and _holds_documents(inner))
+
+
+def unreadable_document(codec: Any, encoded: Any) -> str | None:
+    """Why ``codec`` could not read back a value it encoded, if that holds nested documents (``None``: it can).
+
+    The text quotes no value, which may be personal data.
+    """
+    if not _holds_documents(codec):
+        return None
+    try:
+        codec.decode(encoded)
+    except (ValueError, TypeError, ArithmeticError, ValidationError, ItemDecodeError) as error:
+        if isinstance(error, (ValidationError, ItemDecodeError)) and error.errors:
+            problem = "; ".join(map(str, error.errors)).replace("a stored ", "a ")
+        else:
+            told = next((one for one in (error, error.__cause__) if isinstance(one, RefusedByPydanticError)), None)
+            problem = str(told) if told is not None else f"it does not read back as {codec.describe()}"
+        return f"holds an invalid value: {problem}"
+    return None

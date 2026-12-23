@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::ops::Bound;
 
 use super::State;
-use super::items::check_key_paths;
+use super::items::check_read_paths;
 use super::table::{CapacityMeter, Index, KeyInfo, PageRead, StoredKey, Table};
 use crate::error::{Error, Result};
 use crate::expr::{
@@ -299,7 +299,7 @@ pub fn query(state: &State, input: &QueryInput) -> Result<QueryOutput> {
     )?;
     let table = state.table(&input.table_name)?;
     let target = Target::new(table, input.index_name.as_deref(), input.consistent_read)?;
-    check_key_paths(table, &parsed, true)?;
+    check_read_paths(table, target.index, &parsed)?;
     let key = target.key();
     let start = match &input.exclusive_start_key {
         Some(start) => Some((start, target.start_position(start, false)?)),
@@ -592,7 +592,7 @@ pub fn scan(state: &State, input: &ScanInput) -> Result<QueryOutput> {
     )?;
     let table = state.table(&input.table_name)?;
     let target = Target::new(table, input.index_name.as_deref(), input.consistent_read)?;
-    check_key_paths(table, &parsed, true)?;
+    check_read_paths(table, target.index, &parsed)?;
     if let Some(index) = target.index {
         check_index_projection(index, &table.key, parsed.projection.as_deref())?;
     }
@@ -608,7 +608,20 @@ pub fn scan(state: &State, input: &ScanInput) -> Result<QueryOutput> {
     };
     let in_segment = |stored: &StoredKey| segment_end.is_none_or(|end| stored.hash < end);
     let start = match &input.exclusive_start_key {
-        Some(start) => Some(target.start_position(start, true)?),
+        Some(start) => {
+            let position = target.start_position(start, true)?;
+            // DynamoDB refuses a start key of another segment, and takes any key of the segment's
+            // own hashes, whatever number of segments the scan that returned it had (measured in
+            // eu-north-1 on 2026-12-23, round 5).
+            if let (Some(segment), Some(total), Some(first)) = (input.segment, input.total_segments, &segment_start)
+                && (position.0.hash < first.hash || !in_segment(&position.0))
+            {
+                return Err(invalid(format!(
+                    "The provided starting key is invalid: Invalid ExclusiveStartKey. Please use ExclusiveStartKey with correct Segment. TotalSegments: {total} Segment: {segment}"
+                )));
+            }
+            Some(position)
+        }
         None => None,
     };
     let request = PageRequest {
@@ -624,7 +637,6 @@ pub fn scan(state: &State, input: &ScanInput) -> Result<QueryOutput> {
     Ok(match target.index {
         None => {
             let lower = match (&start, &segment_start) {
-                (Some((start, _)), Some(first)) if start < first => Bound::Included(first),
                 (Some((start, _)), _) => Bound::Excluded(start),
                 (None, Some(first)) => Bound::Included(first),
                 (None, None) => Bound::Unbounded,
@@ -637,7 +649,6 @@ pub fn scan(state: &State, input: &ScanInput) -> Result<QueryOutput> {
             let start = start.map(|(start, start_table)| (start, start_table.unwrap_or_else(StoredKey::min)));
             let segment_start = segment_start.map(|first| (first, StoredKey::min()));
             let lower = match (&start, &segment_start) {
-                (Some(start), Some(first)) if start < first => Bound::Included(first),
                 (Some(start), _) => Bound::Excluded(start),
                 (None, Some(first)) => Bound::Included(first),
                 (None, None) => Bound::Unbounded,

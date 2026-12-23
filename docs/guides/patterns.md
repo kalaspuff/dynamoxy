@@ -91,7 +91,7 @@ class CheckoutService:
 
     async def checkout(self, cart: Cart, payment_id: str) -> Order:
         order = Order.from_cart(cart, payment_id)
-        async with self.client.transaction(token=payment_id) as tx:  # a UUID: at most 36 characters
+        async with self.client.transaction() as tx:  # the order is the record of the payment: made once
             tx.create(order)
             tx.delete(cart)
             for line in order.lines:
@@ -108,6 +108,10 @@ order = await CheckoutService(client).checkout(cart, "3f1c2b9e-5a7d-4e8f-9b0a-1c
 assert (await OrderRepository(client).mark_paid(order)).status == OrderStatus.PAID
 assert (await Stock.get(client, Stock.sku.eq("sku-1"))) == Stock(sku="sku-1", available=3)
 -->
+
+The order's id is the payment's, so a repeat is canceled with an `ItemAlreadyExistsError` in
+`error.errors`: answer it with that order, as in [retrying a request](errors-and-retries.md#retrying-a-request).
+A checkout that was refused (too little stock) left no order, and can be repeated with the same payment.
 
 Keep transactions small (they are limited to 100 operations and conflict with concurrent writers)
 and free of slow work: compute everything first, then commit.
@@ -205,12 +209,54 @@ class DefaultClient:
             await self.app(scope, receive, send)
 ```
 
-Map errors to responses in one exception handler (`ItemNotFoundError` → 404,
-`UniqueConstraintError`/`ItemAlreadyExistsError`/`VersionConflictError` → 409,
-`ItemDecodeError` → 500, before `ValidationError` → 400 or 422 with `.errors`, since a stored item
-that does not decode is a `ValidationError` too and not the caller's fault, `TransactionCanceledError` by its first specific
-error in `.errors` when it has one, else 503 when `.retryable`; it is not a
-`ConditionalCheckFailedError` itself).
+Map errors to responses in one exception handler:
+
+<!-- example: setup
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+app = FastAPI()
+-->
+
+```python
+@app.exception_handler(dynamoxy.DynamoxyError)
+async def answer(request: Request, error: dynamoxy.DynamoxyError) -> JSONResponse:
+    reason = error
+    if isinstance(error, dynamoxy.TransactionCanceledError) and error.errors:
+        reason = error.errors[0]  # the condition that failed: a tx.create() of an existing key, say
+    if isinstance(reason, dynamoxy.ItemNotFoundError):
+        return JSONResponse({"error": "not found"}, 404)
+    if isinstance(reason, dynamoxy.ConditionalCheckFailedError):  # also exists, version conflict, value taken
+        return JSONResponse({"error": "conflict"}, 409)
+    if isinstance(reason, dynamoxy.ValidationError):
+        return JSONResponse({"errors": [{"field": e.path, "message": e.message} for e in reason.errors]}, 422)
+    if isinstance(reason, dynamoxy.WriteOutcomeUnknownError):
+        return JSONResponse({"error": "the change may have been made: repeat it with the same key, or look"}, 504)
+    if reason.retryable:  # the same request may succeed later
+        return JSONResponse({"error": "try again later"}, 503, headers={"Retry-After": "1"})
+    raise error
+```
+
+<!-- example: setup
+request = Request({"type": "http"})
+unknown, conflict = dynamoxy.WriteOutcomeUnknownError("?"), dynamoxy.VersionConflictError("?")
+assert (await answer(request, unknown)).status_code == 504
+assert (await answer(request, conflict)).status_code == 409
+assert (await answer(request, dynamoxy.TransportError("?"))).status_code == 503
+hook_failed = dynamoxy.AfterHookError("?", error=dynamoxy.TransportError("?"))
+try:
+    await answer(request, hook_failed)
+except dynamoxy.AfterHookError as error:
+    assert error is hook_failed
+else:
+    raise AssertionError
+-->
+
+A 504 leaves the outcome open: the caller repeats the request with the same idempotency key
+([Retrying a request](errors-and-retries.md#retrying-a-request)), or reads what is there. What is
+left, `ItemDecodeError` among it, becomes a 500 that your monitoring sees: a stored item that does
+not fit its model is nothing a caller can fix. So does an `AfterHookError`, whatever the hook met: the
+write was applied, and a 503 would have it made again.
 
 ## Message consumers
 
@@ -355,7 +401,12 @@ to the function again, and so is an item that another writer changed meanwhile. 
 therefore recognise an item that needs nothing any more, as `add_plan` does; one that adds 1 to a
 counter would add it twice. A cursor of `None` means that the whole table was handled.
 
-Change the instance and return it, rather than write it in the function, which costs a second write.
+**What the function may do.** It can run more than once for an item, so it changes the instance and
+returns it, and does not write that same item in another way: not with `save()`, an update by key, a
+transaction or a batch. Such a write can look like another writer's; the function is then given the item
+again, up to 8 times, and the rewrite of the item fails with a `ConditionalCheckFailedError` or a
+`VersionConflictError`. A function that has to write the item itself returns `None`. What it does to
+other items must bear being repeated: `put()` a copy, rather than add 1 to a total.
 
 **Other writers** keep their changes. An item is written only while it is the item that was read; one
 that changed is read again and given to the function again (up to 8 times), and one that was deleted

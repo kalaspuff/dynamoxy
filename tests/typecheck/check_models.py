@@ -252,8 +252,23 @@ async def errors(client: dynamoxy.Client) -> None:
         await User.create(client, user_id="u2", email="ada@example.com", name="Imposter")
     except dynamoxy.UniqueConstraintError as error:
         assert_type(error.field, str)
+    except dynamoxy.WriteOutcomeUnknownError as error:
+        assert_type(error.item, dict[str, Any] | None)
+        try_again(error)  # type: ignore[arg-type]
+    except dynamoxy.AfterHookError as error:
+        assert_type(error.error, dynamoxy.DynamoxyError | None)
+        assert_type(error.key, dict[str, Any] | None)
+        try_again(error)  # type: ignore[arg-type]
     except dynamoxy.DynamoxyError as error:
         assert_type(error, dynamoxy.DynamoxyError)
+
+
+def try_again(error: dynamoxy.TransportError) -> None:
+    """A write that may have been applied is no connection trouble: its error does not fit."""
+
+
+def bad_request(error: dynamoxy.ValidationError) -> None:
+    """Bad data in the table is no invalid input: a decode error does not fit."""
 
 
 def stream_changes(event: dict[str, Any], client: dynamoxy.Client) -> None:
@@ -271,6 +286,8 @@ def stream_changes(event: dict[str, Any], client: dynamoxy.Client) -> None:
         next(dynamoxy.streams.changes(event, User))
     except dynamoxy.StreamRecordError as error:
         assert_type(error.sequence_number, str | None)
+        assert_type(error.errors, tuple[dynamoxy.FieldError, ...])
+        bad_request(error)  # type: ignore[arg-type]
 
 
 class Session(Model, table="typing-sessions"):
