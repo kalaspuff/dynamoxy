@@ -30,5 +30,10 @@ async def main():
         except dynamoxy.ValidationError as e: print(n,"refused as said")
     await x.delete()
     x=User(user_id="n"); x2=pickle.loads(pickle.dumps(await User.create(client,user_id="n2",email="z")))
+    from dynamoxy import F
+    pt=client.table("orders"); print(len(await pt.scan().filter(F("order_id").begins_with("o")).all()),"by dict-level filter")
+    for f in (lambda:Order.query(client,Order.customer_id.eq("c1")).limit(0),lambda:Order.query(client,Order.customer_id.eq("c1")).page_size(0)):
+        try: f(); print("no error")
+        except ValueError as e: print("limit/page_size:",type(e).__name__)
     await client.close()
 asyncio.run(main())

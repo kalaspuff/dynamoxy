@@ -10,10 +10,11 @@ error, warning or type checker will tell you.
 
 - **A model of a `SortKeyPrefix` no longer reads items under another model's longer prefix.** With
   `"plan#"` and `"plan#step#"` in one table, `Plan` queries, scans, counts and reads by key returned the
-  steps too, and now leave them out. An item that was stored as a `Plan` under such a key reads as a step only.
+  steps too, and now leave them out. An item that was stored as a `Plan` under such a key reads as a step only,
+  and writing one raises `ValidationError`.
 - **A transaction made again with its `token=` succeeds when the first one was applied, also when the two
-  differ** (another amount, a new `updated_at()` or version), as long as an item still holds the write id
-  of the first. It raised `IdempotentParameterMismatchError`. Where a client could reuse a key for another
+  differ** (another amount, a new `updated_at()`, even another order next to the same counter), as long as an
+  item both write still holds the write id of the first. The second is then not written. It raised `IdempotentParameterMismatchError`. Where a client could reuse a key for another
   request, store the request in the same transaction and compare it
   ([retrying a request](docs/guides/errors-and-retries.md#retrying-a-request)).
 - **A batch writer whose `async with` block raised sends nothing more by itself.** Writes queued on it
@@ -58,15 +59,18 @@ async def refused_values(client: dynamoxy.Client, *models: type[Any]) -> None:
             try:
                 dynamoxy.schema_of(model).validate(item)
             except dynamoxy.ValidationError as error:
-                print(model.__name__, [problem.path for problem in error.errors])
+                print(model.__name__, item.primary_key(), [problem.path for problem in error.errors])
 ```
 
 For each field it names, allow the values with
 `KeyTemplate("ORDER#{order_id}", allow_separators=["order_id"])` as the `template=`, or
-write the items anew under other values. Email addresses may contain `#`: check fields that hold them even
+write the items anew under other values. 0.8.1 does not know `allow_separators`: the change ships with 0.9.0. Email addresses may contain `#`: check fields that hold them even
 if no stored value does yet. Also look for
 
-- items of a `SortKeyPrefix` model under another model's longer prefix (above): give them other keys;
+- items of a `SortKeyPrefix` model under another model's longer prefix (above). Only you can tell a plan stored as
+  `plan#step#1` from a step, by its attributes; read them as dicts
+  (`client.table("plans").scan().filter(F("sk").begins_with("plan#step#"))`), and store them under
+  another key with `client.table("plans").put(...)` and `.delete(...)`;
 - partition keys that start with `_unique#`, the guard items' key space, which every model write
   refuses ([ADR 0032](docs/adr/0032-writes-refuse-keys-of-guard-items.md)).
 
@@ -78,7 +82,8 @@ where it answered 400. `ValidationError` is not a `ValueError`.
   attribute, invalid cursors (`InvalidCursorError`), two sort key conditions, and query mistakes that DynamoDB would
   refuse (`consistent=True` on a global index, a query filter or a global index projection of an
   attribute the index does not hold). Catch `dynamoxy.ValidationError` where you caught `ValueError`, which stays
-  for mistakes in the call, such as a missing key argument or an unknown index
+  for mistakes in the call: a missing key argument, an unknown index, or a `limit()` or `page_size()` below 1.
+  Check a page size from a request yourself
   ([ADR 0030](docs/adr/0030-refused-key-values-raise-validation-error.md),
   [0034](docs/adr/0034-query-mistakes-raise-dynamodbs-error-before-the-request.md),
   [0041](docs/adr/0041-the-last-refused-keys-raise-validation-error.md)). Values that DynamoDB cannot store
@@ -102,9 +107,21 @@ where it answered 400. `ValidationError` is not a `ValueError`.
   at class creation; rename it and keep the stored name with `attribute_name=`
   ([ADR 0039](docs/adr/0039-model-classmethods-for-every-read-by-key.md)).
 
-**4. Give reads by key values of fields.** This is most of the edits, and the least urgent: the old forms
+**4. Change your tests.**
+
+- `testing.inject_fault(client, error="conflict")` cancels a transaction: the commit raises
+  `TransactionCanceledError`, not `TransactionConflictError`.
+- `testing.inject_fault()` checks its arguments and returns a `testing.Fault` instead of `None`: a misspelt
+  operation or error, `times` below 1, or a table name without the client's `table_prefix` raise `ValueError` (#190).
+- With a `retry=` of your own, tests that inject throttling set `throttle_base_delay=0` and
+  `throttle_max_delay=0`; `testing.memory_client()` already waits only briefly.
+- The in-memory backend follows DynamoDB's table rules (one TTL change an hour, no `DeleteTable` while an
+  index is being created, point-in-time restores within the window): tests that toggle TTL twice or
+  restore to "now" need to change.
+
+**5. Give reads by key values of fields.** This is most of the edits, and the least urgent: the old forms
 work until 0.10, with a `DeprecationWarning`, and type checkers refuse them now. If your tests turn
-warnings into errors, ignore this one until the steps above pass
+warnings into errors, run them with `-W ignore::DeprecationWarning` until the steps above pass
 ([ADR 0047](docs/adr/0047-typed-key-values.md)).
 
 | 0.8.1 | 0.9.0 |
@@ -116,9 +133,9 @@ warnings into errors, ignore this one until the steps above pass
 | `User.key("u1")`, `dynamoxy.Get(User, "u1")` | `User.key(User.user_id.eq("u1"))`, `dynamoxy.Get(User, User.user_id.eq("u1"))` |
 | pydantic: `accounts.get("a1")` | `accounts.get(dynamoxy.attr(Account.account_id).eq("a1"))` |
 
-Stored keys as a `dict` stay as they are.
+Keys given as a `dict` (`users.get({"user_id": "u1"})`) stay as they are, and so do keys of writes.
 
-**5. Run your type checkers.** Annotations are stricter, and nothing here changes at runtime
+**6. Run your type checkers.** Annotations are stricter, and nothing here changes at runtime
 ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 
 - Conditions are typed `Condition`, not `Condition | bool`: compare enum fields with their members
@@ -126,18 +143,6 @@ Stored keys as a `dict` stay as they are.
 - Conditions and update actions belong to their model: another model's are refused.
 - A `default=` or `default_factory=` must fit the field's type, and a factory of the other fields' values
   gets them as `object`: narrow them with `cast()`.
-
-**6. Change your tests.**
-
-- `testing.inject_fault(client, error="conflict")` cancels a transaction: the commit raises
-  `TransactionCanceledError`, not `TransactionConflictError`.
-- `testing.inject_fault()` checks its arguments and returns a `testing.Fault` instead of `None`: a misspelt
-  operation or error, `times` below 1, or a table name without the client's `table_prefix` raise `ValueError` (#190).
-- With a `retry=` of your own, tests that inject throttling set `throttle_base_delay=0` and
-  `throttle_max_delay=0`; `testing.memory_client()` already waits only briefly.
-- The in-memory backend follows DynamoDB's table rules (one TTL change an hour, no `DeleteTable` while an
-  index is being created, point-in-time restores within the window): tests that toggle TTL twice or
-  restore to "now" need to change.
 
 #### During the deploy
 
@@ -165,7 +170,7 @@ Once no 0.8.1 process is left:
 
 1. **Run `repair_unique()` for each model with unique fields.** An `update()` by 0.8.1 of a field that a
    unique *template* reads (`email_key = field(template="{tenant}#{email}", unique=True)`) left the old value reserved and the new
-   one free. 0.9.0 keeps writing such items without an error, but does not repair them:
+   one free. 0.9.0 writes such items without an error, but leaves the old guards:
    `verify_unique()` shows what is wrong, and `repair_unique()` fixes it
    ([constraints](docs/guides/constraints-and-concurrency.md)).
 2. List the refused values again (step 1): 0.8.1 may have stored more of them meanwhile.
