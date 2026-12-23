@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import itertools
 import pickle
 import random
 from collections import Counter
@@ -182,15 +183,26 @@ async def test_items_that_share_a_value(people: dynamoxy.Repository[Person]) -> 
 
 
 @pytest.mark.parametrize("concurrency", [1, 4])
-async def test_the_item_without_the_guard_waits_for_its_owner(
-    people: dynamoxy.Repository[Person], concurrency: int
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))), ids=str)
+@pytest.mark.parametrize("most", [2, 100])  # operations of a transaction: each item alone, or together
+async def test_items_without_the_guard_wait_for_its_owner(
+    people: dynamoxy.Repository[Person],
+    monkeypatch: pytest.MonkeyPatch,
+    concurrency: int,
+    order: tuple[int, ...],
+    most: int,
 ) -> None:
-    """Two items, each a request of its own: the one that does not own the shared guard item comes first."""
-    owner, other = await fill(people, 2)
-    await people.table.update({"tenant": "t1", "person": other.person}, dynamoxy.F("email").set(owner.email))
-    await people.table.delete(guard_key(people.schema, people.schema.fields["email"], other.email))
+    """Three items hold one value, and the first owns its guard item: they are deleted in whatever order they come."""
+    monkeypatch.setattr("dynamoxy._deleting._MAX_OPERATIONS", most)
+    owner, *others = await fill(people, 3)
+    for other in others:
+        await people.table.update({"tenant": "t1", "person": other.person}, dynamoxy.F("email").set(owner.email))
+        await people.table.delete(guard_key(people.schema, people.schema.fields["email"], other.email))
     stored = await people.query(Person.tenant.eq("t1"), consistent=True).all()
-    assert await people.delete_many(reversed(stored), concurrency=concurrency) == 2
+    with pytest.raises(dynamoxy.ItemsNotDeletedError) as caught:  # it ends without the owner
+        await people.delete_many(stored[1:], concurrency=concurrency)
+    assert [type(one.error) for one in caught.value.failed] == [dynamoxy.UniqueConstraintError] * 2
+    assert await people.delete_many([stored[n] for n in order], concurrency=concurrency) == 3
     assert await left(people) == []
 
 

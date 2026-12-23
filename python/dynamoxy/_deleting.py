@@ -118,14 +118,25 @@ class DeleteMany:
                 for worker in workers:
                     worker.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
-            # The one that owns a shared guard item was deleted by now, or is before the one that does not.
-            for job in sorted(self._last, key=lambda job: job.error is not None):
-                await self._alone(job, last=True)
+            await self._sharers()
             self._report()
         except BaseException:
             self._keep_deleted()
             raise
         return len(self._jobs)
+
+    async def _sharers(self) -> None:
+        """Deletes the items that share a guard item with another, one by one.
+
+        One that does not own it is refused until the owner is gone, which may come after it: those refused are tried
+        again for as long as others are deleted.
+        """
+        while self._last and self._stopped is None:
+            jobs, self._last = self._last, []
+            for job in jobs:
+                await self._alone(job)
+            if not any(job.deleted for job in jobs):
+                return
 
     def _report(self) -> None:
         failed = tuple(FailedDelete(job.target, job.key, job.error) for job in self._jobs if not job.deleted)
@@ -351,10 +362,10 @@ class DeleteMany:
             repository._emit_settled("delete")
             await self._written(gone)
 
-    async def _alone(self, job: _Job, *, last: bool = False) -> None:
+    async def _alone(self, job: _Job) -> None:
         """Deletes one item as ``delete()`` does: planned again when it changed, settling an earlier write.
 
-        One whose guard item another item owns is tried once more, ``last``: the owner may be deleted by then.
+        One whose guard item another item owns is tried again after the others: the owner may be deleted by then.
         """
         if self._stopped is not None:
             return
@@ -368,7 +379,7 @@ class DeleteMany:
                 await self._settled(job, job.earlier)
             else:
                 job.error = error
-                if isinstance(error, UniqueConstraintError) and not last:
+                if isinstance(error, UniqueConstraintError):
                     self._last.append(job)
         except Exception as error:  # noqa: BLE001 - reported
             job.error = error
