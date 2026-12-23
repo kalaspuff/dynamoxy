@@ -153,7 +153,7 @@ class Edit[M]:
             kept = None if updated_at is None else schema.adapter.get(instance, updated_at.name)
             if updated_at is not None and repository._elsewhere(self.state):
                 with contextlib.suppress(Exception):  # the function wrote it to another table, which set a time
-                    kept = schema.decode_values({updated_at.attribute: self.item[updated_at.attribute]})[
+                    kept = schema.decode_attributes({updated_at.attribute: self.item[updated_at.attribute]})[
                         updated_at.name
                     ]
             unread = written_as(schema, self.item) != written_as(schema, item)

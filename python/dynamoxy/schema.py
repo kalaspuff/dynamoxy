@@ -1748,20 +1748,19 @@ class ModelSchema:
             raise self._refused(spec, value, ValidationError(unreadable(error))) from None
 
     def decode_problems(self, item: Mapping[str, Any]) -> list[FieldError]:
-        """What is wrong with the attributes present in ``item`` that do not decode, one error per field."""
+        """What is wrong with the attributes of ``item`` (and the key it lacks fields for), one error per field."""
         problems: list[FieldError] = []
         for attribute, raw in item.items():
             spec = self.attributes.get(attribute)
             if spec is None:
                 continue
             try:
-                self.decode_values({attribute: raw})
-            except KeyFormError as error:
-                problems.append(FieldError(error.name, str(error), raw))
+                self.decode_attributes({attribute: raw})
             except ItemDecodeError as error:  # a nested object, which says what is wrong inside it
                 problems.append(FieldError(spec.name, _inside(error), raw))
             except _DECODE_ERRORS:
                 problems.append(_undecodable(spec, raw))
+        self._key_part(item, problems)
         return problems
 
     def decode_stored(self, item: Mapping[str, Any]) -> dict[str, Any]:
@@ -1790,18 +1789,23 @@ class ModelSchema:
         error.errors = tuple(problems)
         return error
 
-    def decode_values(self, item: Mapping[str, Any]) -> dict[str, Any]:
-        """Python values by field name of the attributes present in a stored item, and of what its key says.
+    def decode_attributes(self, attributes: Mapping[str, Any]) -> dict[str, Any]:
+        """Python values by field name of some attributes of a stored item. No key is parsed.
 
         Errors are the codecs' own: :meth:`decode_stored` says that the item is wrong.
         """
         values: dict[str, Any] = {}
         decoders = self._decoders
-        for attribute, raw in item.items():
+        for attribute, raw in attributes.items():
             entry = decoders.get(attribute)
             if entry is not None:
                 name, decode, unchanged = entry
                 values[name] = raw if decode is None or raw.__class__ is unchanged else decode(raw)
+        return values
+
+    def decode_values(self, item: Mapping[str, Any]) -> dict[str, Any]:
+        """:meth:`decode_attributes` of a whole stored item, with the fields that only its key holds."""
+        values = self.decode_attributes(item)
         for parser in self.key_parsers:
             if parser.attribute in item and parser.needed(item):
                 for name, value in parser.values(item[parser.attribute]).items():

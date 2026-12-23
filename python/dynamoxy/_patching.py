@@ -200,7 +200,7 @@ def _check_readable(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> None:
             _validate_read(validate, empty)
         return
     try:
-        read = schema.decode_values(_as_stored({spec.attribute: encoded}))
+        read = schema.decode_attributes(_as_stored({spec.attribute: encoded}))
     except ItemDecodeError as error:
         raise ValueError(unreadable(error)) from None
     if validate is not None:
@@ -426,7 +426,7 @@ def _as_made(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> _Held:
     if encoded is None:
         return _Held(None)
     try:
-        return _Held(encoded, schema.decode_values({spec.attribute: encoded})[spec.name])
+        return _Held(encoded, schema.decode_attributes({spec.attribute: encoded})[spec.name])
     except Exception:  # noqa: BLE001 - codecs raise anything for an invalid default
         return _Held(encoded)
 

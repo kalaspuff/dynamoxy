@@ -1432,7 +1432,7 @@ class Repository[M]:
                     fields = schema.fields
                     changes.update(
                         (name, value)
-                        for name, value in schema.decode_values(kept).items()
+                        for name, value in schema.decode_attributes(kept).items()
                         if fields[name].template is not None
                     )
                 item = self._with_undeclared(stored, item)
@@ -2883,12 +2883,20 @@ class Repository[M]:
         """The values of the ``from_key`` fields in a stored key to write.
 
         Raises:
-            ValidationError: They cannot be read from it: the model could not read an item with this key.
+            ValidationError: They cannot be read from it, or pydantic, whose models check every read, refuses one:
+                the model could not read an item with this key.
         """
         if not self.schema.key_parsers:
             return {}
         problems: list[FieldError] = []
         values = self.schema._key_part(key, problems)
+        for name, value in values.items():
+            spec = self.schema.fields[name]
+            if spec.outside_validator is not None:
+                try:
+                    spec.outside_validator(value)
+                except ValueError as error:
+                    problems.append(FieldError(name, str(error), value))
         if problems:
             raise validation_error(f"{self.model_class.__name__}.{problems[0]}", problems)
         return values

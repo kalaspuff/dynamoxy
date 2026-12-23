@@ -10,6 +10,7 @@ from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID, uuid4
 
+import pydantic
 import pytest
 
 import dynamoxy
@@ -443,6 +444,52 @@ async def test_a_key_is_not_parsed_for_an_item_that_has_the_attributes(client: d
     await ledger.table.put({**key, "kind": "a"})
     with pytest.raises(dynamoxy.ItemDecodeError, match="sk: the stored key"):
         await ledger.get(key)
+
+
+async def test_an_item_that_has_the_attributes_is_written_under_its_own_key(client: dynamoxy.Client) -> None:
+    await client.ensure_tables(Ledger)
+    ledger = client.model(Ledger)
+    before = {"pk": "BOOK#b", "sk": "EVT#7", "book": "b", "seq": 7, "kind": "a", "label": "a#7"}
+    await ledger.table.put(before)
+    item = await ledger.get_or_raise(Ledger.pk.eq("BOOK#b"), Ledger.sk.eq("EVT#7"))
+    await item.save()
+    await ledger.put(item)
+    assert (await ledger.rewrite(lambda found: found)).written == 0
+    assert await stored(ledger) == [before]
+    item.kind = "b"
+    async with client.transaction() as tx:
+        tx.save(item)
+    assert item.sk == "EVT#7"
+    await ledger.patch(item, {"kind": "c"}, fields=[Ledger.kind])
+
+    def change(found: Ledger) -> Ledger:
+        found.kind = "d"
+        return found
+
+    assert (await ledger.rewrite(change)).written == 1
+    assert await stored(ledger) == [{**before, "kind": "d", "label": "d#7"}]
+    await ledger.delete(item)
+    assert await stored(ledger) == []
+
+
+async def test_a_pydantic_upsert_refuses_a_key_that_it_could_not_read(client: dynamoxy.Client) -> None:
+    class Badge(PydanticModel, table="badges-281", write_ids=False):
+        pk: Annotated[str | None, dynamoxy.PartitionKey(template="U#{uid}")] = None
+        uid: Annotated[str, FromKey(), pydantic.Field(max_length=3)]
+        scans: int = 0
+
+    await client.ensure_tables(Badge)
+    badges = client.model(Badge)
+    for call in (
+        badges.update({"pk": "U#abcdef"}, dynamoxy.attr(Badge.scans).set(1), upsert=True),
+        badges.patch({"pk": "U#abcdef"}, {"scans": 1}, fields=["scans"], upsert=True),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=r"Badge\.uid: .*at most 3") as failure:
+            await call
+        assert "abcdef" not in str(failure.value)
+    assert await stored(badges) == []
+    made = await badges.update({"pk": "U#abc"}, dynamoxy.attr(Badge.scans).set(1), upsert=True)
+    assert (made.uid, made.scans) == ("abc", 1)
 
 
 async def test_an_upsert_uses_a_stored_key_as_it_is(client: dynamoxy.Client) -> None:
