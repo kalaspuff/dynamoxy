@@ -532,7 +532,7 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   outside the years 1 to 9999 in UTC (`0001-01-01T00:00:00+02:00`), raise `ValidationError` as other
   invalid input does, in writes, keys, conditions and nested values; they raised `OverflowError`.
   So do values that a `RootModel`, enum, nested document or JSON field refuses only when it encodes
-  them, which raised `ValueError`.
+  them, which raised `ValueError` (or `TypeError`, from a JSON field).
 
 ### Performance
 
