@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import enum
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -339,3 +340,41 @@ async def test_values_given_outside_instances_run_the_fields_validators(client: 
     ).visits == 5
     with pytest.raises(pydantic.ValidationError, match="too many visits"):
         Member(handle="b", email="b@b", name="abc", visits=301)
+
+
+class Open(dynamoxy.PydanticModel, table="pydantic-open"):
+    """A model that keeps input no field declares."""
+
+    model_config = pydantic.ConfigDict(extra="allow")
+
+    id: Annotated[str, dynamoxy.PartitionKey()]
+    count: int = 0
+    version: Annotated[str | None, dynamoxy.Version()] = None
+
+    @pydantic.model_validator(mode="after")
+    def positive(self) -> Open:
+        if self.count < 0:
+            raise ValueError("must not be negative")
+        return self
+
+
+async def test_assignments_keep_a_loaded_model_with_extra_values_loaded(client: dynamoxy.Client) -> None:
+    await client.create_tables(Open)
+    opened = client.model(Open)
+    await opened.create(Open(id="1"))
+    item: Any = await opened.get_or_raise(dynamoxy.attr(Open.id).eq("1"))
+    item.count = 1
+    item.color = "red"  # an extra value, declared by no field
+    with pytest.raises(pydantic.ValidationError, match="must not be negative"):
+        item.count = -1
+    item.count = 1  # pydantic keeps a value that a validator with mode="after" refused
+    for copied in (item, copy.copy(item), copy.deepcopy(item), item.model_copy(), item.__replace__(count=1)):
+        assert copied.is_loaded
+        assert copied.model_extra == {"color": "red"}
+        assert copied.model_dump(exclude={"version"}) == {"id": "1", "count": 1, "color": "red"}
+    await item.save()  # checks the version it was loaded with, and writes to its repository
+    assert (await opened.get_or_raise(dynamoxy.attr(Open.id).eq("1"), consistent=True)).count == 1
+    new: Any = Open(id="2")
+    new.color = "red"
+    assert not new.is_loaded
+    assert new.model_extra == {"color": "red"}

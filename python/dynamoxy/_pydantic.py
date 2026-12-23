@@ -635,6 +635,18 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
     def __dynamoxy_build_schema__(cls) -> ModelSchema:
         return _build(cls, cls.__dynamoxy_options__)
 
+    if not TYPE_CHECKING:  # as pydantic does: checkers would allow any attribute
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            try:
+                super().__setattr__(name, value)
+            finally:
+                # With extra="allow", validating the assignment makes the persistence state, which no
+                # field declares, one of the extra values: it goes back to where state() finds it.
+                extra = getattr(self, "__pydantic_extra__", None)
+                if extra and _STATE in extra:
+                    self.__dict__[_STATE] = extra.pop(_STATE)
+
     @override
     def __copy__(self) -> Self:
         # model_copy() and copy.copy(): a persistence state of its own, as for native models.
