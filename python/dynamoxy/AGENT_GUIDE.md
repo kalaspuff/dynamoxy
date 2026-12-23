@@ -219,8 +219,8 @@ count, such as an idempotency record.
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
 (equal, but its JSON differs). Where the exponent matters, such as prices in an API, quantize in
 a property or the API's response model; `field(validators=...)` and constraints (`min_length`,
-`ge`, ...) run on construction and assignment, not on reads (a `PydanticModel`'s validators, model
-validators too, do run on reads: an older item that breaks one does not decode): `instance.validate()` checks a read instance.
+`ge`, ...) run on construction and assignment, not on reads (pydantic's own validators, model
+validators too, do run on reads: an older item that breaks one does not decode; `@dynamoxy.validator` does not): `instance.validate()` checks a read instance.
 
 Timestamp formats: `"iso"` (default, `2026-10-13T08:48:47.966937+00:00`), `"iso_z"`
 (`2026-10-13T08:48:47.966937Z`, the RFC 3339 style with a `Z` suffix), `"epoch"` and
@@ -1542,7 +1542,8 @@ print(result.read, result.written, result.skipped, result.failed)
 Adding `unique=True` to a field with stored items (or renaming the entity type or a unique
 field's stored name): deploy the model, run `verify_unique()`, resolve its `duplicates`, then
 `repair_unique()` until `verify_unique().ok`; until then the stored values are not guarded.
-Values are compared as stored: where a validator normalizes them (lower case), `rewrite()` the items first.
+Values are compared as stored: where a validator normalizes them (lower case), `rewrite()` the items first, with a function
+that assigns the field again (`user.email = user.email`): reads do not run `field(validators=...)`.
 
 ## 13. Configuration cheat sheet
 
