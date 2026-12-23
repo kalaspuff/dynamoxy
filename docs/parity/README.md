@@ -14,14 +14,14 @@ masked), and deletes the tables at the end, also when interrupted. A maintainer 
 account runs it:
 
 ```bash
-AWS_PROFILE=<test-account-profile> AWS_REGION=eu-north-1 bash scripts/probe_dynamodb.sh 7   # or 1 to 6
+AWS_PROFILE=<test-account-profile> AWS_REGION=eu-north-1 bash scripts/probe_dynamodb.sh 8   # or 1 to 7
 ```
 
 `DYNAMODB_PROBE_ENDPOINT=<url>` sends the same requests to an emulator. Round 1 asks the
 questions issues #84 to #106 left open; round 2 asks what round 1 left open; round 3 asks where
 LocalStack and dynamoxy's tests disagree; round 4 what MiniStack 1.6 began to refuse; round 5
 parallel scans' cursors; round 6 what the differential test below found; round 7 what round 6
-left open. Write a new round for new questions, with every open question in it, try it against
+left open; round 8 every question that was open after it (below, "Open questions"). Write a new round for new questions, with every open question in it, try it against
 MiniStack, merge it, and then ask the maintainer directly to run it (the exact command, what it
 creates and costs, how long it takes, which log to send back), never through a GitHub issue. Keep
 the logs here. The emulator logs were taken with AWS CLI 1.46.2 (rounds 1 to 3) and 1.46.3.
@@ -33,7 +33,7 @@ the logs here. The emulator logs were taken with AWS CLI 1.46.2 (rounds 1 to 3) 
 | [localstack-2026.3.0-round1.log](localstack-2026.3.0-round1.log), [round 2](localstack-2026.3.0-round2.log), [round 3](localstack-2026.3.0-round3.log) | LocalStack 2026.3.0, whose DynamoDB is DynamoDB Local 3.3.2 |
 | [aws-eu-north-1-2026-12-22-round6.log](aws-eu-north-1-2026-12-22-round6.log) | Round 6 on DynamoDB, eu-north-1, 2026-12-22 (AWS CLI 2.37.6) |
 | [aws-eu-north-1-2026-12-23-round4.log](aws-eu-north-1-2026-12-23-round4.log), [round 5](aws-eu-north-1-2026-12-23-round5.log), [round 7](aws-eu-north-1-2026-12-23-round7.log) | Rounds 4, 5 and 7 on DynamoDB, eu-north-1, 2026-12-23 (AWS CLI 2.37.6) |
-| [ministack-1.6.4-round4.log](ministack-1.6.4-round4.log), [round 5](ministack-1.6.4-round5.log), [round 6](ministack-1.6.4-round6.log), [round 7](ministack-1.6.4-round7.log) | Rounds 4 to 7 on MiniStack 1.6.4, the emulator of dynamoxy's tests and CI since 2026-12-22 (AWS CLI 1.46.3) |
+| [ministack-1.6.4-round4.log](ministack-1.6.4-round4.log), [round 5](ministack-1.6.4-round5.log), [round 6](ministack-1.6.4-round6.log), [round 7](ministack-1.6.4-round7.log), [round 8](ministack-1.6.4-round8.log) | Rounds 4 to 8 on MiniStack 1.6.4, the emulator of dynamoxy's tests and CI since 2026-12-22 (AWS CLI 1.46.3) |
 | [ministack-1.6.2-round5.log](ministack-1.6.2-round5.log), [round 6](ministack-1.6.2-round6.log), [localstack-2026.3.0-round6.log](localstack-2026.3.0-round6.log) | Rounds 5 and 6 on MiniStack 1.6.2, which answers every probe of rounds 4 to 7 as 1.6.4 does, and round 6 on LocalStack 2026.3.0 |
 
 ## Probing dynamoxy itself
@@ -365,18 +365,31 @@ MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out 
 
 ### Open questions
 
-For the next round of `scripts/probe_dynamodb.sh`:
+Round 8 of `scripts/probe_dynamodb.sh` asks them. It has run on MiniStack 1.6.4, not on DynamoDB yet:
 
+- what `BatchGetItem` returns of more than 1 MB of one partition (AWS's API reference says only that
+  such a request may get a partial result): whether the limit counts what a projection leaves out, whether the item that reaches it
+  is returned, and whether it is one for each partition. The in-memory backend counts whole items for each
+  partition key value and returns the item that reaches it
+  ([ADR 0058](../adr/0058-a-batch-read-that-read-something-was-not-throttled.md)); MiniStack returns everything;
+- what `ADD` and `DELETE` of a set that is a list's element do when they are sent twice. In both the
+  in-memory backend and MiniStack an emptied set leaves the list, so that the second `DELETE` changes the next
+  element, and an `ADD` past the end appends twice; dynamoxy sends neither again;
+- what `UPDATED_OLD` returns when an update that removes is sent twice (nothing the second time);
 - whether a nested map may hold a member with an empty name (`{"data": {"M": {"": {"N": "1"}}}}`) in
   an item, in `ExpressionAttributeValues` and in a transaction. The in-memory backend refuses it
-  (`Empty attribute name for key :v0`), and MiniStack 1.6.4 accepts it in a transaction;
-- whether a transaction cancelled with a `ValidationError` reason, or a request refused as a
-  whole, keeps its `ClientRequestToken`, whether `ExecuteTransaction` does, and whether the ten
-  minutes start anew when the identical request is evaluated again;
+  (`Empty attribute name for key :v0`), and MiniStack accepts it everywhere;
+- whether a transaction cancelled with a `ValidationError` reason, for a `TransactionConflict` or for
+  throttling, or a request refused as a whole, keeps its `ClientRequestToken`, whether
+  `ExecuteTransaction` does, and whether the ten minutes start anew when the identical request is
+  evaluated again (MiniStack has neither conflicts nor throttling, so its log lacks those two);
 - whether a table key that is empty or over its size limit refuses a `TransactWriteItems` as a whole
-  (as the in-memory backend does) or cancels it with a reason;
+  (as the in-memory backend does) or cancels it with a reason. MiniStack refuses a `Put` as a whole and
+  takes an oversized key in an `Update`, a `Delete` and a `ConditionCheck`;
+- which on-demand limits `DescribeTable` shows after one of the two is changed, or removed with `-1`;
+- where between 4,000,900 bytes and 4 MiB `TransactGetItems` begins to refuse;
 - the answer to a restore after the latest restorable time once recovery has been enabled for more
-  than five minutes.
+  than five minutes. MiniStack takes the current time and refuses one an hour ahead.
 
 ### What no probe settles
 
