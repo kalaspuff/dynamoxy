@@ -1986,9 +1986,11 @@ async def test_a_token_made_again_keeps_the_writes_cut_after_it_pending(
     [(Counter, "save"), (Counter, "put"), (Counter, "update"), (Memo, "save"), (Memo, "delete"), (Memo, "token")],
 )
 async def test_a_write_whose_cut_update_does_not_load_can_be_made_again(
-    client: dynamoxy.Client, model: Any, write: str
+    client: dynamoxy.Client, model: Any, write: str, backend: str, request: pytest.FixtureRequest
 ) -> None:
     """The item it finds stored fails its ``after_load`` hook once: the update stays pending."""
+    if backend == "memory" and write == "token":
+        token_of_a_cancelled_transaction(request)
     late, repository = await _late(client, model), client.model(model)
     item = await repository.create(Counter(counter_id="c1") if model is Counter else Memo(memo_id="m1", note="0"))
     key, name = (Counter.counter_id.eq("c1"), "hits") if model is Counter else (Memo.memo_id.eq("m1"), "seen")
@@ -2374,8 +2376,10 @@ async def test_a_value_set_back_after_two_cut_puts_with_a_token_is_saved(
 
 @pytest.mark.parametrize("model", [Memo, Slip, Counter])
 async def test_a_change_is_saved_after_a_repeated_token_that_settled_another_cut_update(
-    client: dynamoxy.Client, model: Any
+    client: dynamoxy.Client, model: Any, backend: str, request: pytest.FixtureRequest
 ) -> None:
+    if backend == "memory" and model is not Counter:
+        token_of_a_cancelled_transaction(request)
     late, repository = await _late(client, model), client.model(model)
     item = await repository.create(Counter(counter_id="c1") if model is Counter else model(memo_id="m1", note="0"))
     number = model.hits if model is Counter else model.seen
