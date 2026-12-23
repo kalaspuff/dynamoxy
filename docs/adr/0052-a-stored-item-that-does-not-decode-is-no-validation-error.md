@@ -28,6 +28,9 @@ readers to catch `ItemDecodeError` first, which only helps those who read it.
     `ItemDecodeError` there, naming a "stored" value that nobody had stored. It is a
     `ValidationError` naming the field, before any request that writes. When the item as stored does not
     decode either, that is reported.
+* An update that renders a template from the item as read raises `ItemDecodeError`, with `.key` and
+  `.errors`, when a stored value does not decode, whatever its codec raised. When only the update's
+  own actions make a value unreadable, it is a `ValidationError` naming each field.
 * A write that was applied and whose answer does not decode raises `ItemDecodeError`, saying that it was
   applied ([0015](0015-stored-values-decode-exactly.md)). As a `ValidationError` it told a handler that
   nothing was written.

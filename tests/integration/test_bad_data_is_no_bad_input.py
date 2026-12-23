@@ -182,7 +182,7 @@ async def test_values_of_the_caller_that_do_not_read_back_are_validation_errors(
         # `label` is rendered from what the update makes of the item: all of it is evaluated.
         "evaluated": (
             lambda: parcels.update(key, Parcel.count.add(1), Parcel.zip["code"].set("0")),
-            "Parcel: the update holds an invalid value",
+            "Parcel.zip: holds an invalid value",
         ),
     }
     for name, (call, message) in calls.items():
@@ -190,12 +190,51 @@ async def test_values_of_the_caller_that_do_not_read_back_are_validation_errors(
             await call()
         assert str(caught.value).startswith(message), name
         assert "stored" not in str(caught.value), name
+        assert [problem.path for problem in caught.value.errors] == [message.split(":")[0].split(".")[1]], name
     assert await parcels.table.get({"parcel_id": "p1"}) == before
 
     # The same update of an item that is wrong as stored.
     await parcels.table.update({"parcel_id": "p1"}, dynamoxy.F("zip").set({"code": "0"}))
     with pytest.raises(dynamoxy.ItemDecodeError):
         await parcels.update(key, Parcel.count.add(1), Parcel.numbers["items"].set([1]))
+
+
+class Tint(Model, table="bad-data-tints"):
+    tint_id: Attr[str] = partition_key()
+    count: Attr[int] = field(default=0)
+    size: Attr[str] = field(default="s")
+    color: Attr[Annotated[str, UseCodec(ColorCodec())]] = field(default="red")
+    label: Attr[str] = field(template="N#{count}#{size}")
+
+
+@pytest.mark.parametrize("bad", [{"size": 5}, {"color": "secret-value"}], ids=["type", "codec"])
+async def test_updates_that_render_a_template_from_bad_stored_values_say_the_item_is_wrong(
+    client: dynamoxy.Client, bad: dict[str, Any]
+) -> None:
+    # `label` is rendered from the item as read, before anything is written.
+    await client.create_tables(Tint)
+    tints = client.model(Tint)
+    key = Tint.tint_id.eq("t1")
+    item = {"tint_id": "t1", "count": 1, "size": "s", "color": "red", "label": "N#1#s", **bad}
+    await tints.table.put(item)
+
+    async def transact() -> None:
+        async with client.transaction() as tx:
+            tx.update(key, Tint.count.set(2))
+
+    calls: dict[str, Callable[[], Awaitable[Any]]] = {
+        "set": lambda: tints.update(key, Tint.count.set(2)),
+        "add": lambda: tints.update(key, Tint.count.add(1)),
+        "transaction": transact,
+        "patch": lambda: tints.patch(key, {"count": 2}, fields=dynamoxy.ALL_FIELDS),
+    }
+    for name, call in calls.items():
+        with pytest.raises(dynamoxy.ItemDecodeError) as caught:
+            await call()
+        assert caught.value.key == {"tint_id": "t1"}, name
+        assert [(problem.path, problem.value) for problem in caught.value.errors] == list(bad.items()), name
+        assert "secret-value" not in str(caught.value), name
+        assert await tints.table.get({"tint_id": "t1"}) == item, name
 
 
 async def test_a_stale_instance_that_no_longer_decodes_is_read_again_before_a_patch(

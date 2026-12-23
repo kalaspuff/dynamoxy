@@ -22,7 +22,7 @@ import string
 import threading
 import typing
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -1075,10 +1075,18 @@ def table_claims(table: str, model: type[Any]) -> EntityClaims | None:
     return EntityClaims(typed, prefixes) if typed or prefixes else None
 
 
+def _inside(error: ItemDecodeError) -> str:
+    return "; ".join(str(problem) for problem in error.errors) or str(error)
+
+
+def invalid_given(problem: str) -> str:
+    """The message for a value the caller gave, from ``problem``: what a read says of it once it is stored."""
+    return f"holds an invalid value: {problem}".replace("a stored ", "a ")
+
+
 def unreadable(error: ItemDecodeError) -> str:
     """What is wrong with a value the caller gave, which a read could not decode, as the message of its error."""
-    inside = "; ".join(str(problem) for problem in error.errors) or str(error)
-    return f"holds an invalid value: {inside}".replace("a stored ", "a ")
+    return invalid_given(_inside(error))
 
 
 class ModelSchema:
@@ -1612,8 +1620,52 @@ class ModelSchema:
         except ItemDecodeError as error:
             raise self._refused(spec, value, ValidationError(unreadable(error))) from None
 
+    def decode_problems(self, item: Mapping[str, Any]) -> list[FieldError]:
+        """What is wrong with the attributes present in ``item`` that do not decode, one error per field."""
+        problems: list[FieldError] = []
+        for attribute, raw in item.items():
+            spec = self.attributes.get(attribute)
+            if spec is None:
+                continue
+            try:
+                self.decode_values({attribute: raw})
+            except ItemDecodeError as error:  # a nested object, which says what is wrong inside it
+                problems.append(FieldError(spec.name, _inside(error), raw))
+            except _DECODE_ERRORS:
+                problems.append(_undecodable(spec, raw))
+        return problems
+
+    def decode_stored(self, item: Mapping[str, Any]) -> dict[str, Any]:
+        """:meth:`decode_values` of an item read from the table, whose bad values are the item's fault.
+
+        Raises:
+            ItemDecodeError: An attribute does not decode, with ``.key`` and ``.errors``.
+        """
+        try:
+            return self.decode_values(item)
+        except (*_DECODE_ERRORS, ItemDecodeError):
+            problems = self.decode_problems(item)
+            if not problems:
+                raise
+        raise self.stored_error(item, problems)
+
+    def stored_error(self, item: Mapping[str, Any], problems: Sequence[FieldError]) -> ItemDecodeError:
+        """The error of a stored item with ``problems``."""
+        key = self.key_values(item) if self.is_table else None
+        error = ItemDecodeError(
+            f"cannot decode {self.model.__name__} from a stored item{' (see .key)' if key else ''}: "
+            + "; ".join(str(problem) for problem in problems),
+            model=self.model,
+            key=key,
+        )
+        error.errors = tuple(problems)
+        return error
+
     def decode_values(self, item: Mapping[str, Any]) -> dict[str, Any]:
-        """Python values by field name of the attributes present in a stored item."""
+        """Python values by field name of the attributes present in a stored item.
+
+        Errors are the codecs' own: :meth:`decode_stored` says that the item is wrong.
+        """
         values: dict[str, Any] = {}
         decoders = self._decoders
         for attribute, raw in item.items():
@@ -1869,10 +1921,7 @@ class ModelSchema:
                 try:
                     values[spec.name] = spec.codec.decode(raw)
                 except _DECODE_ERRORS:
-                    expected = spec.codec.describe()
-                    errors.append(
-                        FieldError(spec.name, f"cannot decode a stored {type(raw).__name__} as {expected}", raw)
-                    )
+                    errors.append(_undecodable(spec, raw))
                 continue
             value = spec.empty()
             if value is MISSING:
@@ -1929,10 +1978,7 @@ class ModelSchema:
             try:
                 values[name] = decode(raw)
             except _DECODE_ERRORS:
-                # Not the error's text, which may quote the value (int("x"), Enum("x")): values may be
-                # personal data, and messages end up in logs.
-                expected = self.fields[name].codec.describe()
-                errors.append(FieldError(name, f"cannot decode a stored {type(raw).__name__} as {expected}", raw))
+                errors.append(_undecodable(self.fields[name], raw))
         if len(values) < len(self._encoders):
             undecoded = {problem.path for problem in errors}
             for name, _, _, spec in self._encoders:
@@ -1950,15 +1996,7 @@ class ModelSchema:
                         continue
                 values[name] = value
         if errors:
-            key = self.key_values(item) if self.is_table else None
-            error = ItemDecodeError(
-                f"cannot decode {self.model.__name__} from a stored item{' (see .key)' if key else ''}: "
-                + "; ".join(str(problem) for problem in errors),
-                model=self.model,
-                key=key,
-            )
-            error.errors = tuple(errors)
-            raise error
+            raise self.stored_error(item, errors)
         return values
 
     def validate(self, instance: Any) -> None:
@@ -2041,7 +2079,7 @@ class ModelSchema:
             return stored_key
         try:
             rendered = self._key_from_values(self.decode_values(stored))
-        except (ValueError, TypeError, ArithmeticError):
+        except (*_DECODE_ERRORS, ItemDecodeError):
             return None
         return stored_key if stored_identity(rendered) == stored_identity(expected) else None
 
@@ -2508,6 +2546,12 @@ _PARTIAL_DECODERS = 64
 #: A codec of the application's may refuse a stored value with dynamoxy's ValidationError: that says that
 #: the item is wrong, not the caller's input.
 _DECODE_ERRORS = (ValueError, TypeError, ArithmeticError, ValidationError)
+
+
+def _undecodable(spec: FieldSpec, raw: Any) -> FieldError:
+    # Not the codec error's text, which may quote the value (int("x"), Enum("x")): values may be
+    # personal data, and messages end up in logs.
+    return FieldError(spec.name, f"cannot decode a stored {type(raw).__name__} as {spec.codec.describe()}", raw)
 
 
 def _compile_decoder(

@@ -144,10 +144,10 @@ from dynamoxy.schema import (
     ModelSchema,
     ModelState,
     _KnownValues,
+    invalid_given,
     prefix_of,
     registry_generation,
     schema_of,
-    unreadable,
 )
 
 if TYPE_CHECKING:
@@ -2223,11 +2223,11 @@ class Repository[M]:
                 evaluated = self._evaluate(base, actions_list)
                 try:
                     known.update(schema.decode_values(evaluated))
-                except ItemDecodeError as error:
-                    schema.decode_values(base)  # raises when what is stored is wrong, not what the actions make of it
-                    raise validation_error(f"{self.model_class.__name__}: the update {unreadable(error)}") from None
+                except Exception:
+                    self._explain_evaluated(base, evaluated)
+                    raise
             elif stored_old is not None:
-                known.update(schema.decode_values(stored_old))
+                known.update(schema.decode_stored(stored_old))
             elif values_from is not None:
                 known.update(schema.values(values_from))
             else:
@@ -2586,6 +2586,24 @@ class Repository[M]:
             if current is None and state is not None:
                 state.stored = None
         return current
+
+    def _explain_evaluated(self, stored: Mapping[str, Any], evaluated: Mapping[str, Any]) -> None:
+        """Raises the error of an update that makes ``evaluated``, which does not decode, of the ``stored`` item.
+
+        Raises:
+            ItemDecodeError: Fields that do not decode were stored so.
+            ValidationError: The update's actions make them so, with an error for each field.
+        """
+        schema = self.schema
+        problems = schema.decode_problems(evaluated)
+        refused = {problem.path for problem in problems}
+        already = [problem for problem in schema.decode_problems(stored) if problem.path in refused]
+        if already:
+            raise schema.stored_error(stored, already) from None
+        if problems:
+            errors = [FieldError(one.path, invalid_given(one.message), one.value) for one in problems]
+            message = "; ".join(f"{self.model_class.__name__}.{error}" for error in errors)
+            raise validation_error(message, errors) from None
 
     def _evaluate(
         self, item: dict[str, Any], actions: Sequence[UpdateAction], rendered: _RenderedUpdate | None = None
