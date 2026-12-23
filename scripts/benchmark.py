@@ -571,10 +571,8 @@ def summary(results: Results) -> str:
 
 def measured_with(now: datetime) -> str:
     """The README's line on what was measured, and when: it goes with the numbers above it."""
-    versions = [f"dynamoxy {dynamoxy.__version__}"]
-    for name in ("boto3", "aiobotocore"):
-        if installed(name):
-            versions.append(f"{name} {'.'.join(importlib.metadata.version(name).split('.')[:2])}")
+    others = {name: importlib.metadata.version(name).split(".")[:2] for name in LIBRARIES[1:] if installed(name)}
+    versions = [f"dynamoxy {dynamoxy.__version__}", *(f"{name} {'.'.join(short)}" for name, short in others.items())]
     python = ".".join(platform.python_version_tuple()[:2])
     machine = f"{platform.machine()} {platform.system()}"
     return f"Measured with {', '.join(versions)} on Python {python}, {machine}, {now:%B %Y}."
