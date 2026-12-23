@@ -35,6 +35,11 @@ dynamoxy 0.5.1).
   collections, `from_item()` (which refuses it as another model's) and `streams.changes()`, also
   for records without images, where a prefix decides before keys that several models fit. A
   model with a type attribute refuses an item without one that another model's prefix claims.
+  Where a model's prefix starts another model's longer one (`order#` and `order#line#`), reads of
+  the first leave the items of the second out as a model without an entity leaves out claimed
+  items ([ADR 0028](0028-models-without-an-entity-read-the-items-no-other-model-claims.md)):
+  scans filter, queries that read the sort key check it on the client, reads by key find no item,
+  and its writes refuse such keys.
 * Prefixes and field values are part of the stored format as entity names are: changing one
   needs a data migration.
 

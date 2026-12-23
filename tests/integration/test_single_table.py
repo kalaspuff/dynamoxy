@@ -1129,3 +1129,99 @@ async def test_a_collection_refuses_two_models_of_one_entity_type(client: dynamo
     legacy = await client.model(LegacyCustomer).get(LegacyCustomer.customer_id.eq("c1"))
     assert legacy is not None
     assert legacy.name == "Ada"
+
+
+class Purchase(Model, table="purchases", entity=dynamoxy.SortKeyPrefix("order#")):
+    """A hierarchy of prefixes: the lines' prefix starts with the orders'."""
+
+    customer: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    note: Attr[str] = field(default="")
+    region: Attr[str | None] = field(default=None)
+
+    by_region = GlobalIndex("by-region", partition_key=region)
+    by_sk = GlobalIndex("by-sk", partition_key=sk, sort_key=region)
+
+
+class PurchaseLine(Model, table="purchases", entity=dynamoxy.SortKeyPrefix("order#line#")):
+    customer: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    quantity: Attr[int]
+    region: Attr[str | None] = field(default=None)
+
+
+async def purchases(client: dynamoxy.Client) -> dynamoxy.Repository[Purchase]:
+    await client.create_tables(Purchase, PurchaseLine)
+    await Purchase.create(client, customer="c", sk="order#1", note="first", region="eu")
+    await PurchaseLine.create(client, customer="c", sk="order#line#1", quantity=2, region="eu")
+    await Purchase.create(client, customer="c", sk="order#z", note="last", region="eu")
+    return client.model(Purchase)
+
+
+async def test_items_of_nested_sort_key_prefixes_belong_to_the_longest(client: dynamoxy.Client) -> None:
+    orders = await purchases(client)
+    line_key = Purchase.key(Purchase.customer.eq("c"), Purchase.sk.eq("order#line#1"))
+    # Read as a Purchase, a line would lose its quantity on the next put().
+    partition = orders.query(Purchase.customer.eq("c"))
+    assert [order.note for order in await partition.all()] == ["first", "last"]
+    assert await partition.count() == 2
+    assert [order.note for order in await partition.limit(2).all()] == ["first", "last"]
+    assert [order.note for order in await partition.where(Purchase.sk > "order#2").all()] == ["last"]
+    assert await orders.query(Purchase.customer.eq("c"), Purchase.sk.eq("order#line#1")).all() == []
+    assert sorted(order.note for order in await orders.scan().all()) == ["first", "last"]
+    assert await orders.count() == 2
+    by_region = orders.query(Purchase.region.eq("eu"), index=Purchase.by_region)
+    assert sorted(order.note for order in await by_region.all()) == ["first", "last"]
+    assert await by_region.count() == 2
+    for sk, notes in (("order#1", ["first"]), ("order#line#1", [])):  # keyed on the sort key: checked on the client
+        by_sk = orders.query(Purchase.sk.eq(sk), index=Purchase.by_sk)
+        assert [order.note for order in await by_sk.all()] == notes
+        assert await by_sk.count() == len(notes)
+    # By key and decoded, as ADR 0027 has it for another model's item.
+    assert await orders.get(line_key) is None
+    assert not await orders.exists(line_key)
+    assert await orders.batch_get([line_key]) == []
+    with pytest.raises(dynamoxy.ItemNotFoundError, match=r"another model's, PurchaseLine \(its sort key starts with"):
+        await orders.get_or_raise(line_key)
+    stored = await client.table("purchases").get({"customer": "c", "sk": "order#line#1"})
+    assert stored is not None
+    with pytest.raises(dynamoxy.ItemDecodeError, match="it stores another model, PurchaseLine"):
+        Purchase.from_item(stored)
+    # The lines are read by their own model.
+    lines = client.model(PurchaseLine)
+    assert [line.quantity for line in await lines.query(PurchaseLine.customer.eq("c")).all()] == [2]
+    assert [line.quantity for line in await lines.scan().all()] == [2]
+
+
+async def test_collections_leave_nested_sort_key_prefixes_to_their_models(client: dynamoxy.Client) -> None:
+    await purchases(client)
+    both = client.collection(Purchase, PurchaseLine)
+    assert [type(item).__name__ for item in await both.query(Purchase.customer.eq("c")).all()] == [
+        "Purchase",
+        "PurchaseLine",
+        "Purchase",
+    ]
+    assert await both.scan().count() == 3
+    only = client.collection(Purchase)  # the line's model is not of the collection
+    assert [item.note for item in await only.query(Purchase.customer.eq("c")).all()] == ["first", "last"]
+    assert await only.query(Purchase.customer.eq("c")).count() == 2
+    assert sorted(item.note for item in await only.scan().all()) == ["first", "last"]
+    assert await only.scan().count() == 2
+
+
+async def test_a_model_writes_no_item_that_a_longer_sort_key_prefix_claims(client: dynamoxy.Client) -> None:
+    orders = await purchases(client)
+    line_key = Purchase.key(Purchase.customer.eq("c"), Purchase.sk.eq("order#line#1"))
+    claimed = r"^Purchase: an item with this key is another model's, PurchaseLine \(its sort key starts with"
+    order = Purchase(customer="c", sk="order#line#1", note="x")
+    for write in (
+        lambda: orders.put(order),
+        lambda: orders.create(order),
+        lambda: orders.update(line_key, Purchase.note.set("x")),
+        lambda: orders.delete(line_key),
+        lambda: orders.batch_put([order]),
+        lambda: client.transaction().put(order).commit(),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=claimed):
+            await write()
+    assert await client.model(PurchaseLine).count() == 1
