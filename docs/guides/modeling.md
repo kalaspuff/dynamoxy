@@ -113,7 +113,9 @@ class Product(dynamoxy.Model, table="products"):
 The constraints (`pattern`, which must match the whole value, unlike pydantic's and FastAPI's,
 `min_length`, `ge`, ...) check the value as given, and then the validators run in order, each
 taking what the one before returned: a validator that normalizes (`str.strip`) runs after
-`pattern`, so check the format of the normalized value in the validator itself.
+`pattern`, so check the format of the normalized value in the validator itself. Only a write of the
+whole item checks the constraints on what the validators returned: with `min_length=1`, a name `" "`
+stripped to `""` passes the constructor and `update()`, and `put()`, `create()` and `save()` refuse it.
 
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
 and `Decimal("2.000")` as `Decimal("2")`, equal values but not the same text. Where the exponent
@@ -206,7 +208,7 @@ await accounts.query(index=Account.by_email, key={"email": "Ada@Example.com"}).a
 
 | Specifier | Behaviour |
 | --- | --- |
-| `created_at()` | Set on the first write (`create`, `put` of a new item, upserts) |
+| `created_at()` | Set on the first write (`create`, `put` of a new instance, also over a stored item, upserts) |
 | `updated_at()` | Set on every write, including `update()` |
 | `version()` | a random token (`str`), new on every write; enables optimistic locking |
 

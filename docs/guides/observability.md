@@ -71,7 +71,8 @@ async def alert(event: dynamoxy.Event) -> None:
     await pager.notify(event.message, event.fields)
 ```
 
-Hooks may be sync or async and match kinds or globs (a typo raises `ValueError`). A failing hook
+`event.fields` of the events the core emits (`request.*`, `batch.*`, `table.*`) are text (`"attempts":
+"4"`), those of `operation.*` Python values (`4`). Hooks may be sync or async and match kinds or globs (a typo raises `ValueError`). A failing hook
 never affects the operation; it emits `hook.failed`. Events of a call reach hooks before the call
 returns, however many there are; async hooks run as tasks, at most `Client(hook_tasks=...)`
 (1000) at once: past it, events are dropped for async hooks (`client.events.dropped_hooks`

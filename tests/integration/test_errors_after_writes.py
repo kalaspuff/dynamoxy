@@ -214,3 +214,56 @@ async def test_an_empty_patch_never_has_an_unknown_outcome() -> None:
         testing.inject_fault(client, operation="UpdateItem", lose_response=True)
         with pytest.raises(dynamoxy.ItemNotFoundError):
             await accounts.patch(Account.account_id.eq("missing"), {}, fields=ALL_FIELDS)
+
+
+def other_update(accounts: dynamoxy.Repository[Any], account: Any) -> Awaitable[Any]:
+    return accounts.update(account, accounts.model_class.balance.add(7))
+
+
+SETTLING: dict[str, tuple[Call, bool]] = {
+    # The call, and whether the write that was cut before it is the call itself: then it is applied.
+    "save": (lambda accounts, account: accounts.save(account), False),
+    "another update": (other_update, False),
+    "delete": (lambda accounts, account: accounts.delete(account), False),
+    "delete with a token": (lambda accounts, account: accounts.delete(account, token=uuid.uuid4().hex), False),
+    "empty patch": (lambda accounts, account: accounts.patch(account, {}, fields=ALL_FIELDS), False),
+    "patch": (lambda accounts, account: accounts.patch(account, {"balance": 5}, fields=ALL_FIELDS), False),
+    "the same update": (UPDATES["update"], True),
+}
+
+
+class Audited(Account, table="after-writes-audited"):
+    version: Attr[str] = dynamoxy.version()
+
+    @dynamoxy.before_save
+    def check(self) -> None:
+        """Makes a patch one of the whole item, which settles an earlier write by itself."""
+
+
+@pytest.mark.parametrize("name", SETTLING)
+async def test_a_hook_that_fails_before_the_calls_own_write_is_not_said_to_follow_it(name: str) -> None:
+    call, same = SETTLING[name]
+    async with testing.memory_client(tables=(Audited,)) as client:
+        accounts = client.model(Audited)
+        account = await accounts.create(Audited(account_id="a1", balance=100))
+        # An update whose answer is lost, and which cannot be read back: it stays pending.
+        testing.inject_fault(client, operation="UpdateItem", lose_response=True)
+        testing.inject_fault(client, operation="GetItem", error="AccessDeniedException")
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+            await UPDATES["update"](accounts, account)
+        testing.clear_faults(client)
+        error = dynamoxy.TransportError("the hook's")
+
+        def refuse(instance: Audited, context: dynamoxy.HookContext) -> None:
+            raise error
+
+        client.hooks.add("after_load", refuse, Audited)
+        with pytest.raises(dynamoxy.DynamoxyError) as caught:
+            await call(accounts, account)
+        if same:
+            assert isinstance(caught.value, dynamoxy.AfterHookError)
+            assert caught.value.error is error
+        else:
+            assert caught.value is error, "nothing of this call was written"
+        stored = await accounts.table.get({"account_id": "a1"}, consistent=True)
+        assert (stored or {})["balance"] == 110  # by the earlier update alone

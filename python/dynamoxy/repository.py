@@ -650,8 +650,15 @@ class Repository[M]:
             message += f": the item with this key is {whose} ({why})"
         return ItemNotFoundError(message, model=self.model_class, key=key)
 
-    def _load_written(self, item: dict[str, Any], operation: str) -> M:
-        """:meth:`_load` of the item a write returned: its errors say that the write was made."""
+    def _load_written(self, item: dict[str, Any], operation: str, *, applied: bool = True) -> M:
+        """:meth:`_load` of the item a write returned: its errors say that the write was made.
+
+        Not ``applied``: the call has written nothing (yet), and its errors are a read's. The item
+        is the one an earlier write of the instance left, which the call's own write is made on, or
+        the one an update without actions found.
+        """
+        if not applied:
+            return self._load(item)
         try:
             instance = self._decode_own(item)
         except ItemDecodeError as error:
@@ -884,8 +891,8 @@ class Repository[M]:
             state.pending = None
         return instance
 
-    def _assign_written(self, instance: M, item: dict[str, Any], operation: str) -> None:
-        """Sets ``instance`` to the item a write returned (see :meth:`_load_written`).
+    def _assign_written(self, instance: M, item: dict[str, Any], operation: str, *, applied: bool = True) -> None:
+        """Sets ``instance`` to the item a write returned (``applied``: see :meth:`_load_written`).
 
         Decoded straight into the instance when nothing else needs to see it decoded first: no
         ``after_load`` hooks, an adapter that can (native models: pydantic models validate a new
@@ -911,7 +918,7 @@ class Repository[M]:
                     if schema._remade:
                         schema.remember_made(instance)
                     return
-        self._assign(instance, self._load_written(item, operation), item)
+        self._assign(instance, self._load_written(item, operation, applied=applied), item)
 
     def _assign(self, instance: M, source: M, item: dict[str, Any]) -> None:
         adapter = self.schema.adapter
@@ -1266,7 +1273,7 @@ class Repository[M]:
         pending = output["unprocessed_keys"].get(self.table_name)
         if pending and pending["keys"]:
             raise unprocessed_items_error(
-                f"keys of {self.table_name}", [("get", key) for key in pending["keys"]], output["error"]
+                f"keys of {self.table_name}", [("get", key) for key in pending["keys"]], output
             )
         found = {identity(item): item for item in output["items"].get(self.table_name, [])}
         result: list[M] = []
@@ -1781,7 +1788,7 @@ class Repository[M]:
         changed = {
             name: value for name, value in current.items() if name in snapshot and _differs(value, snapshot[name])
         }
-        self._assign_written(instance, item, mode)
+        self._assign_written(instance, item, mode, applied=False)  # the call's own write comes next
         adapter = self.schema.adapter
         for name, value in changed.items():
             adapter.set(instance, name, value)
@@ -1926,8 +1933,9 @@ class Repository[M]:
         adapter = self.schema.adapter
         kept = {name: adapter.get(instance, name) for name in self.schema.fields}
         before = copy.copy(state)
-        self._assign_written(instance, item, "update")
-        if earlier.call is not None and self._same_update(earlier.call, (tuple(actions), condition, upsert)):
+        same = earlier.call is not None and self._same_update(earlier.call, (tuple(actions), condition, upsert))
+        self._assign_written(instance, item, "update", applied=same)  # another update is yet to be sent
+        if same:
             state.pending = None  # the call succeeds: the next one is another update, not its retry
             if earlier.after is not None:
                 await earlier.after()
@@ -2362,7 +2370,7 @@ class Repository[M]:
                     stored_old, instance, actions_list, key, rendered_update, exact=exact, read=read
                 )
             if attributes is not None:
-                self._assign_written(instance, attributes, "update")
+                self._assign_written(instance, attributes, "update", applied=bool(actions_list))
 
         async def after() -> None:
             if changing and instance is not None and hooks.has("after_update", type(instance)):
@@ -3019,7 +3027,7 @@ class Repository[M]:
             await write.finalize(attributes)
         if isinstance(target, self.model_class):
             return target
-        return self._load_written(attributes, "update")
+        return self._load_written(attributes, "update", applied=bool(actions))
 
     async def _with_token(self, token: str, add: Callable[[Any], object], *, hooked: bool = False) -> None:
         """Commits one write as a transaction with the idempotency ``token`` (ADR 0046).
@@ -3289,7 +3297,7 @@ class Repository[M]:
         adapter = self.schema.adapter
         kept = {name: adapter.get(target, name) for name in self.schema.fields}
         before = copy.copy(state)
-        self._assign_written(target, item, "delete")
+        self._assign_written(target, item, "delete", applied=False)  # the delete is yet to be sent
         try:
             if token is not None:
                 await self._delete_with_token(target, condition, token, hooked=True)
@@ -3881,11 +3889,11 @@ class Repository[M]:
             prepared[identity] = (instance, item, changes)
         if not prepared:
             return
-        left, error = await self._batch_write([("put", item) for _, item, _ in prepared.values()])
+        left, output = await self._batch_write([("put", item) for _, item, _ in prepared.values()])
         done = [entry for identity, entry in prepared.items() if identity not in left]
         for instance, item, changes in done:
             self._apply(instance, changes, item)
-        await self._run_hooks("after_save", [instance for instance, _, _ in done], "batch_put", left, error)
+        await self._run_hooks("after_save", [instance for instance, _, _ in done], "batch_put", left, output)
 
     async def batch_delete(self, targets: Iterable[M | Mapping[str, Any] | Any]) -> None:
         """Deletes many items by instance or key (managed ``BatchWriteItem``; not atomic).
@@ -3906,7 +3914,7 @@ class Repository[M]:
         keys = {key_identity(key): key for key in (self._write_key(target) for target in targets)}
         if not keys:
             return
-        left, error = await self._batch_write([("delete", key) for key in keys.values()])
+        left, output = await self._batch_write([("delete", key) for key in keys.values()])
         done = [
             target
             for target in targets
@@ -3914,16 +3922,16 @@ class Repository[M]:
         ]
         for target in done:
             self._apply(target, {}, None)
-        await self._run_hooks("after_delete", done, "batch_delete", left, error)
+        await self._run_hooks("after_delete", done, "batch_delete", left, output)
 
     async def _batch_write(
         self, requests: list[tuple[str, dict[str, Any]]]
-    ) -> tuple[dict[Any, tuple[str, dict[str, Any]]], DynamoxyError | None]:
+    ) -> tuple[dict[Any, tuple[str, dict[str, Any]]], dict[str, Any]]:
         """Sends a managed ``BatchWriteItem``.
 
         Returns:
-            The unprocessed requests by key identity, and the error of the request that left
-            them, if one failed.
+            The unprocessed requests by key identity, and the output, which has the ``error`` of the
+            request that left them, if one failed.
         """
         output = await self.client.call(
             "batch_write",
@@ -3934,7 +3942,7 @@ class Repository[M]:
         )
         key_identity = self.schema._key_identity
         left = {key_identity(item): (kind, item) for _, kind, item in output["unprocessed"]}
-        return left, output["error"]
+        return left, output
 
     async def _run_hooks(
         self,
@@ -3942,7 +3950,7 @@ class Repository[M]:
         instances: list[M],
         operation: str,
         left: dict[Any, tuple[str, dict[str, Any]]],
-        failure: DynamoxyError | None,
+        output: dict[str, Any],
     ) -> None:
         """Runs ``after_*`` hooks of written instances, then raises what failed.
 
@@ -3959,7 +3967,7 @@ class Repository[M]:
                 except Exception as error:  # noqa: BLE001 - raised once every hook ran
                     errors.append(error)
         if left:
-            unprocessed = unprocessed_items_error(f"writes of {self.table_name}", list(left.values()), failure)
+            unprocessed = unprocessed_items_error(f"writes of {self.table_name}", list(left.values()), output)
             if errors:
                 raise unprocessed from errors[0]
             raise unprocessed

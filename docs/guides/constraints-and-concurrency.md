@@ -310,6 +310,8 @@ another read.
 
 `field(immutable=True)` fields cannot change once stored: `update()` actions on them raise
 `ValueError`, and so do `put()`, `save()` and batch puts of a loaded instance whose value changed.
+A `put()` of a new instance replaces the stored item whole, its immutable values included: use
+`create()` for an item that must not exist yet.
 Keys are always immutable, and so are the fields a key template uses: `update()` actions on
 them raise `ValueError`, and so does every write through a loaded instance whose key changed.
 

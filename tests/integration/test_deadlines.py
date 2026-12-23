@@ -87,7 +87,9 @@ async def test_nested_deadlines_keep_the_earliest() -> None:
     assert not block.expired
     with block, pytest.raises(RuntimeError, match="active already"):
         block.__enter__()
-    for value in (float("nan"), float("inf"), float("-inf")):
+    with dynamoxy.deadline(float("inf")) as unlimited:
+        assert not unlimited.expired
+    for value in (float("nan"), float("-inf")):
         with pytest.raises(ValueError, match="deadline must be"):
             dynamoxy.deadline(value)
 

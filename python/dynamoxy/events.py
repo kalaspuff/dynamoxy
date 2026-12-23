@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from dynamoxy._utils import report_failure, strings
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
@@ -126,7 +128,8 @@ class Event:
     Attributes:
         kind: What happened.
         message: Human readable summary.
-        fields: Structured context (names, ids, sizes, durations; never item contents).
+        fields: Structured context (names, ids, sizes, durations; never item contents): text in
+            the core's events, Python values in ``operation.*``.
         level: Severity (``"debug"``, ``"info"``, ``"warning"``, ``"error"``).
         timestamp: When the Python layer received the event (seconds since the epoch).
     """
@@ -159,7 +162,7 @@ class LoggingConfig:
             An exact kind wins over globs, and of the globs that match a kind the longest wins
             (``"request.gave_*"`` over ``"request.*"``, which wins over ``"*"``); of globs as long,
             the first in the mapping.
-        disabled: Kinds or globs never logged.
+        disabled: Kinds or globs never logged, as a list or tuple.
         include_fields: Append ``key=value`` fields to the message.
     """
 
@@ -169,6 +172,11 @@ class LoggingConfig:
     include_fields: bool = True
 
     def __post_init__(self) -> None:
+        if isinstance(self.levels, str) or not isinstance(self.levels, Mapping):
+            raise TypeError(
+                f"LoggingConfig.levels takes a dict of levels by kind or glob, got {type(self.levels).__name__}"
+            )
+        object.__setattr__(self, "disabled", strings(self.disabled, "LoggingConfig.disabled"))
         for pattern, level in self.levels.items():
             if level not in _LEVELS:
                 raise ValueError(f"LoggingConfig.levels[{pattern!r}] must be one of {sorted(_LEVELS)}, got {level!r}")
@@ -436,6 +444,12 @@ class EventDispatcher:
                     _logger.exception("event hook %r failed for hook.failed", other)
 
     def _log(self, event: Event, exc_info: BaseException | None = None) -> None:
+        try:
+            self._write_log(event, exc_info)
+        except Exception as error:  # noqa: BLE001 - a logging handler or filter that raises must not break a call
+            report_failure(f"log {event.kind.value}", error)
+
+    def _write_log(self, event: Event, exc_info: BaseException | None) -> None:
         if event.level == self.level(event.kind):
             route = self._route(event.kind)
             logger, level = route.logger, route.level

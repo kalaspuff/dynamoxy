@@ -33,9 +33,13 @@ aws-sdk-dynamodb = { version = "1.134", default-features = false, features = [
 aws-smithy-http-client = { version = "1.5", default-features = false, features = ["rustls-aws-lc"] }
 # DynamoDB's checksum of its answers (`x-amz-crc32`), which the SDK does not check.
 crc32fast = "1.5"
-# Benchmarks only: the SDK's interceptors, to leave them out, and its traits for an HTTP client that
-# answers from memory (Apache-2.0; the SDK depends on both already, so they add nothing to build).
+# Benchmarks only: the SDK's interceptors, to leave them out (Apache-2.0; the SDK depends on it and
+# on the next two already, so they add nothing to build).
 aws-runtime = "1.10"
+# The endpoint that the environment or a profile configures (`AWS_ENDPOINT_URL_DYNAMODB`).
+aws-types = "1.7"
+# The connection the SDK's HTTP client took for a request, if any; benchmarks: its traits for an HTTP
+# client that answers from memory.
 aws-smithy-runtime-api = { version = "1.23", features = ["client", "http-1x"] }
 fastrand = "2"
 # Only to recognize the SDK's failures to connect (`legacy::Error::is_connect`): the same version

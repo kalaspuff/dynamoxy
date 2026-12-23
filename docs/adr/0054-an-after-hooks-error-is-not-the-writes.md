@@ -25,7 +25,8 @@ bad input.
 * Other exceptions of a hook pass through as they are. No handler of dynamoxy's errors takes them
   for the write's, and an application that raises its own class in a hook wants to catch it.
 * `before_*` hooks and `after_load` hooks of reads keep raising their errors as they are: nothing was
-  written.
+  written. So does an `after_load` hook on the item that an earlier, cut write of the instance left,
+  while the call's own write is yet to be made on it, and one on the item an empty `patch()` found.
 * Hooks still run in order and stop at the first that fails, and the instance holds what was written.
 
 ## Alternatives

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import math
 import os
@@ -18,16 +19,19 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 from dynamoxy import _core, _utils
 from dynamoxy._core import CoreClient, MemoryStore
-from dynamoxy._utils import LoopLocal, count, seconds
+from dynamoxy._utils import LoopLocal, count, report_failure, seconds
 from dynamoxy.errors import (
     AccessDeniedError,
     DynamoxyError,
     MissingTable,
     ResourceInUseError,
     ResourceNotFoundError,
+    ThrottlingError,
+    TransactionCanceledError,
     UnprocessedItemsError,
     ValidationError,
     WriteOutcomeUnknownError,
+    cancellation_reasons,
     name_missing_table,
     unprocessed_items_error,
 )
@@ -121,7 +125,8 @@ class RetryPolicy:
     """How failed requests are retried (throttling, 5xx errors, transaction conflicts, timeouts).
 
     Attributes:
-        max_attempts: Attempts per request, the first included (1 disables retries).
+        max_attempts: Attempts per request, the first included (1 disables retries; a
+            managed batch still has its ``batch_max_rounds``).
         base_delay: Seconds (or a ``timedelta``) before the first retry; doubles each time, with
             full jitter. Stored as float seconds.
         max_delay: Longest delay between attempts, in seconds (or a ``timedelta``).
@@ -172,7 +177,7 @@ class RetryPolicy:
         max_delay = seconds(self.max_delay, "max_delay", allow_zero=True)
         object.__setattr__(self, "base_delay", base_delay)
         object.__setattr__(self, "max_delay", max_delay)
-        object.__setattr__(self, "total_timeout", seconds(self.total_timeout, "total_timeout"))
+        object.__setattr__(self, "total_timeout", seconds(self.total_timeout, "total_timeout", optional=True))
         throttle_base_delay = seconds(self.throttle_base_delay, "throttle_base_delay", allow_zero=True)
         throttle_max_delay = seconds(self.throttle_max_delay, "throttle_max_delay", allow_zero=True)
         object.__setattr__(self, "throttle_base_delay", throttle_base_delay)
@@ -193,7 +198,7 @@ class RetryPolicy:
 
     @classmethod
     def none(cls) -> RetryPolicy:
-        """No retries."""
+        """One attempt per request (``batch_max_rounds=1`` also ends the rounds of a managed batch)."""
         return cls(max_attempts=1)
 
     def to_core(self) -> dict[str, Any]:
@@ -336,9 +341,10 @@ class Client:
     Args:
         region: AWS region (default: from the environment or profile).
         endpoint_url: A DynamoDB-compatible endpoint (DynamoDB Local, MiniStack, VPC endpoint).
-        profile: Named AWS profile.
+        profile: Named AWS profile (credentials and ``AWS_REGION`` of the environment win over it).
         credentials: Static credentials (default: the AWS credential chain).
-        timeout: Time limit of one attempt of a request (seconds or ``timedelta``).
+        timeout: Time limit of one attempt of a request, connecting included (seconds or
+            ``timedelta``; ``float("inf")``: no limit).
         connect_timeout: Time limit to establish a connection.
         max_connections: Requests the client has in flight at once, and so its HTTP connections
             (default 128; ``None``: no limit). An attempt takes a slot before its ``timeout``
@@ -357,7 +363,8 @@ class Client:
             powers metrics, spans and ``collect()``), ``"INDEXES"`` or ``"NONE"``.
         batch_concurrency: Requests of one managed batch sent in parallel.
         batch_max_rounds: Rounds for unprocessed batch items before they are reported.
-        slow_operation_threshold: Calls slower than this emit ``request.slow``.
+        slow_operation_threshold: Requests slower than this emit ``request.slow`` (each one of a
+            managed batch, not the batch).
         telemetry: OpenTelemetry settings (``None`` disables spans and OpenTelemetry metrics).
         logging: How events are logged (default: every event to ``dynamoxy.*`` loggers).
         event_buffer: Core events buffered for hooks before new ones are dropped.
@@ -436,7 +443,9 @@ class Client:
         self.consumed_capacity = consumed_capacity
         self.batch_concurrency = batch_concurrency
         self.batch_max_rounds = batch_max_rounds
-        self.slow_operation_threshold: float | None = seconds(slow_operation_threshold, "slow_operation_threshold")
+        self.slow_operation_threshold: float | None = seconds(
+            slow_operation_threshold, "slow_operation_threshold", optional=True
+        )
         self.telemetry = telemetry
         self.event_buffer = event_buffer
         self.hook_tasks = hook_tasks
@@ -823,12 +832,7 @@ class Client:
                 raise
             self._name_batch_error(output, operation, table, model, params)
             incomplete = _incomplete(method, output, stats)
-            if incomplete is not None:
-                self._finish(
-                    core, _success_record(operation, table, model, params, output, stats, incomplete), incomplete
-                )
-                return output, stats
-            self._succeeded(core, operation, table, model, params, output, stats)
+            self._succeeded(core, operation, table, model, params, output, stats, incomplete)
             return output, stats
         finally:
             # The traceback of an error keeps this frame: one that an application keeps (a logger,
@@ -853,15 +857,20 @@ class Client:
                 except DynamoxyError as error:
                     if isinstance(error, ResourceNotFoundError):
                         self._name_missing_table(error, operation, table, model, params)
-                    entry = _failure_record(operation, table, model, started, error)
-                    self._recorder.finish_span(span, None, entry, error)
-                    self._finish(core, entry, error)
+                    self._recorder.finish_span(
+                        span, None, functools.partial(_failure_record, operation, table, model, started, error), error
+                    )
+                    self._failed(core, operation, table, model, started, error)
                     raise
                 self._name_batch_error(output, operation, table, model, params)
                 incomplete = _incomplete(method, output, stats)
-                entry = _success_record(operation, table, model, params, output, stats, incomplete)
-                self._recorder.finish_span(span, output, entry, incomplete)
-            self._finish(core, entry, incomplete, returns_rows=_returns_rows(operation, params))
+                self._recorder.finish_span(
+                    span,
+                    output,
+                    lambda: _success_record(operation, table, model, params, output, stats, incomplete),
+                    incomplete,
+                )
+            self._succeeded(core, operation, table, model, params, output, stats, incomplete)
             return output, stats
         finally:
             del core, native  # as in _perform()
@@ -889,6 +898,14 @@ class Client:
         """Names the table that does not exist in the error of an item, query or table call (see ``errors``)."""
         if operation not in _TABLE_OPERATIONS or getattr(error, "table", None) is not None:
             return
+        try:
+            self._rename_missing_table(error, operation, table, model, params)
+        except Exception as failure:  # noqa: BLE001 - DynamoDB's own message stays
+            report_failure("name the missing table", failure)
+
+    def _rename_missing_table(
+        self, error: ResourceNotFoundError, operation: str, table: str | None, model: type[Any] | None, params: Any
+    ) -> None:
         names = [table] if table is not None else _tables_of(params)
         tables = [MissingTable(name, self._logical_name(name), model if len(names) == 1 else None) for name in names]
         check = "the client's region, endpoint_url and table_prefix"
@@ -896,6 +913,8 @@ class Client:
             location, check = "in the client's in-memory store", "the client's table_prefix"
         elif self.endpoint_url is not None:
             location = f"at {self.endpoint_url}"
+        elif endpoint := _configured_endpoint():
+            location = f"at {endpoint}"
         else:
             region = self.region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
             location = f"in region {region}" if region else "in the client's region"
@@ -925,23 +944,15 @@ class Client:
         params: dict[str, Any],
         output: Any,
         stats: tuple[int, int, int, float],
+        incomplete: UnprocessedItemsError | None,
     ) -> None:
-        # Like _finish, but the record is only built when metrics, collectors or events want it.
-        entry: OperationRecord | None = None
-        if self._recorder.recording_metrics():
-            entry = _success_record(operation, table, model, params, output, stats)
-            self._recorder.record_metrics(entry, returns_rows=_returns_rows(operation, params))
-        collectors = active_collectors()
-        if collectors:
-            if entry is None:
-                entry = _success_record(operation, table, model, params, output, stats)
-            for collector in collectors:
-                collector.records.append(entry)
-        self._dispatch_buffered(core)
-        if self.events.wants(EventKind.OPERATION_SUCCEEDED):
-            if entry is None:
-                entry = _success_record(operation, table, model, params, output, stats)
-            self._emit_succeeded(entry)
+        """Reports a call that was answered (``incomplete``: a managed batch that left items, a failed call)."""
+        self._report(
+            core,
+            lambda: _success_record(operation, table, model, params, output, stats, incomplete),
+            incomplete,
+            returns_rows=incomplete is None and _returns_rows(operation, params),
+        )
 
     def _failed(
         self,
@@ -952,34 +963,44 @@ class Client:
         started: float,
         error: DynamoxyError,
     ) -> None:
-        entry: OperationRecord | None = None
-        if self._recorder.recording_metrics():
-            entry = _failure_record(operation, table, model, started, error)
-            self._recorder.record_metrics(entry)
-        collectors = active_collectors()
-        if collectors:
-            if entry is None:
-                entry = _failure_record(operation, table, model, started, error)
-            for collector in collectors:
-                collector.records.append(entry)
-        self._dispatch_buffered(core)
-        if self.events.wants(EventKind.OPERATION_FAILED):
-            if entry is None:
-                entry = _failure_record(operation, table, model, started, error)
-            self._emit_failed(entry, error)
+        self._report(core, functools.partial(_failure_record, operation, table, model, started, error), error)
 
-    def _finish(
-        self, core: CoreClient, entry: OperationRecord, error: DynamoxyError | None, *, returns_rows: bool = False
+    def _report(
+        self,
+        core: CoreClient,
+        build: Callable[[], OperationRecord],
+        error: DynamoxyError | None,
+        *,
+        returns_rows: bool = False,
     ) -> None:
-        self._recorder.record_metrics(entry, returns_rows=returns_rows)
-        for collector in active_collectors():
-            collector.records.append(entry)
-        self._dispatch_buffered(core)
-        if error is None:
-            if self.events.wants(EventKind.OPERATION_SUCCEEDED):
-                self._emit_succeeded(entry)
-        elif self.events.wants(EventKind.OPERATION_FAILED):
-            self._emit_failed(entry, error)
+        """Tells metrics, collectors and hooks of a call; whatever fails in it leaves the call's outcome alone.
+
+        The record is only built when one of them wants it.
+        """
+        entry: OperationRecord | None = None
+        try:
+            if self._recorder.recording_metrics():
+                entry = build()
+                self._recorder.record_metrics(entry, returns_rows=returns_rows)
+            collectors = active_collectors()
+            if collectors:
+                if entry is None:
+                    entry = build()
+                for collector in collectors:
+                    collector.records.append(entry)
+        except Exception as failure:  # noqa: BLE001 - see above
+            report_failure("record a call", failure)
+        try:
+            self._dispatch_buffered(core)
+            if self.events.wants(EventKind.OPERATION_SUCCEEDED if error is None else EventKind.OPERATION_FAILED):
+                if entry is None:
+                    entry = build()
+                if error is None:
+                    self._emit_succeeded(entry)
+                else:
+                    self._emit_failed(entry, error)
+        except Exception as failure:  # noqa: BLE001 - see above
+            report_failure("emit the events of a call", failure)
 
     def _emit_succeeded(self, entry: OperationRecord) -> None:
         self.events.emit(
@@ -990,9 +1011,13 @@ class Client:
 
     def _emit_failed(self, entry: OperationRecord, error: DynamoxyError) -> None:
         fields = _fields(entry)
-        reasons = getattr(error, "reasons", None)
+        reasons: list[str] = []
+        if isinstance(error, ThrottlingError):
+            reasons = [reason.reason for reason in error.reasons]
+        elif isinstance(error, TransactionCanceledError):
+            reasons = [reason.code for reason in cancellation_reasons(error)]
         if reasons:
-            fields["reasons"] = ",".join(str(reason[0]) for reason in reasons)
+            fields["reasons"] = ",".join(reasons)
         self.events.emit(
             EventKind.OPERATION_FAILED,
             f"{entry.operation} {entry.table or ''}".rstrip() + f" failed: {entry.error}",
@@ -1612,7 +1637,7 @@ def deadline(seconds: float | timedelta) -> Deadline:
     Below 0, as the time left less a margin can be, the deadline has passed: no call is sent.
 
     Raises:
-        ValueError: ``seconds`` is not finite.
+        ValueError: ``seconds`` is NaN or minus infinity.
     """
     left = seconds.total_seconds() if isinstance(seconds, timedelta) else seconds
     return Deadline(_utils.seconds(0.0 if left < 0 and math.isfinite(left) else left, "deadline", allow_zero=True))
@@ -1675,6 +1700,18 @@ def _current() -> Client | None:
     return client if client is not None else _default
 
 
+def _configured_endpoint() -> str | None:
+    """The endpoint that the environment gives the AWS SDK, for messages (without credentials in it)."""
+    if os.environ.get("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "").lower() == "true":
+        return None
+    endpoint = os.environ.get("AWS_ENDPOINT_URL_DYNAMODB") or os.environ.get("AWS_ENDPOINT_URL")
+    if not endpoint:
+        return None
+    scheme, separator, rest = endpoint.partition("://")
+    authority, slash, path = rest.partition("/")
+    return f"{scheme}{separator}{authority.rpartition('@')[2]}{slash}{path}"
+
+
 def _incomplete(method: str, output: Any, stats: tuple[int, int, int, float]) -> UnprocessedItemsError | None:
     """The error of a managed batch that left items unprocessed, which its caller raises.
 
@@ -1684,9 +1721,8 @@ def _incomplete(method: str, output: Any, stats: tuple[int, int, int, float]) ->
     unprocessed = _unprocessed(method, output)
     if not unprocessed:
         return None
-    error = unprocessed_items_error("keys" if method == "batch_get" else "writes", unprocessed, output.get("error"))
-    error.attempts, error.throttles, error.requests, error.duration = stats
-    return error
+    output["stats"] = stats  # for the error its caller raises
+    return unprocessed_items_error("keys" if method == "batch_get" else "writes", unprocessed, output)
 
 
 def _success_record(
