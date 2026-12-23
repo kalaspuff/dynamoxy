@@ -289,6 +289,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Fixed
 
+- A parallel scan with a limit (`.segments(n).limit(k)`) dropped the cancellation or error a
+  segment met (middleware that cancels its task or raises) when the other segments filled the
+  limit before it reached the reader, and returned the items as if nothing had happened. It now
+  raises it, as a read without background tasks does. Found by running the e2e tests on Windows.
 - A `save()`, `put()`, `create()`, `update()` or `delete()` of an instance that settles its own
   earlier write, cut after it was sent (a timeout, `dynamoxy.deadline()`, a cancelled task), ran
   its `before_save`, `before_update` or `before_delete` hooks twice in one call: once for the

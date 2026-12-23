@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import gc
 from collections.abc import Awaitable, Callable, Generator
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -23,6 +23,7 @@ from tests.models import Event
 type Read = Callable[[dynamoxy.Repository[Event]], Awaitable[object]]
 
 ITEMS = 12
+LIMIT = 7
 
 READS: list[Any] = [
     pytest.param(lambda events: events.query(Event.stream.eq("s")).page_size(2).all(), id="query"),
@@ -32,7 +33,7 @@ READS: list[Any] = [
     ),
     pytest.param(lambda events: events.scan().page_size(2).prefetch(2).all(), id="scan-prefetch"),
     pytest.param(lambda events: events.scan().page_size(2).segments(2).all(), id="parallel-scan"),
-    pytest.param(lambda events: events.scan().page_size(2).segments(4).limit(7).all(), id="parallel-scan-limit"),
+    pytest.param(lambda events: events.scan().page_size(2).segments(4).limit(LIMIT).all(), id="parallel-scan-limit"),
     pytest.param(lambda events: events.scan().page_size(2).segments(3).count(), id="parallel-count"),
 ]
 
@@ -41,9 +42,19 @@ class MiddlewareBug(BaseException):
     """An exception that is no ``Exception``, as a broken middleware may raise."""
 
 
-def cancel_at(nth: int, *, after: bool) -> dynamoxy.Middleware:
-    """Middleware that cancels the task making the ``nth`` read request (before it, or after it answered)."""
+def cancel_at(nth: int, *, after: bool, fired: list[bool] | None = None) -> dynamoxy.Middleware:
+    """Middleware that cancels the task making the ``nth`` read request (before it, or after it answered).
+
+    It appends to ``fired`` when it cancels: a read whose other segments fill its limit first
+    stops the ``nth`` request before it answers, and then nothing was cancelled.
+    """
     seen = 0
+
+    async def cancel() -> None:
+        if fired is not None:
+            fired.append(True)
+        asyncio.current_task().cancel()  # type: ignore[union-attr]
+        await asyncio.sleep(0)
 
     async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         nonlocal seen
@@ -52,12 +63,10 @@ def cancel_at(nth: int, *, after: bool) -> dynamoxy.Middleware:
             seen += 1
             hit = seen == nth
         if hit and not after:
-            asyncio.current_task().cancel()  # type: ignore[union-attr]
-            await asyncio.sleep(0)
+            await cancel()
         response = await call_next(request)
         if hit and after:
-            asyncio.current_task().cancel()  # type: ignore[union-attr]
-            await asyncio.sleep(0)
+            await cancel()
         return response
 
     return middleware
@@ -128,10 +137,17 @@ async def test_a_background_task_cancelled_by_middleware_cancels_the_reader(
     client: dynamoxy.Client, events: dynamoxy.Repository[Event], read: Read, nth: int, after: bool
 ) -> None:
     before = asyncio.all_tasks()
-    remove = client.use(cancel_at(nth, after=after))
+    fired: list[bool] = []
+    remove = client.use(cancel_at(nth, after=after, fired=fired))
     with nothing_left_behind() as reported:
         reader = await outcome_of(read(events))
-        assert reader.cancelled(), "the reader raises the cancellation, as on a read without a background task"
+        if fired:
+            assert reader.cancelled(), "the reader raises the cancellation, as on a read without a background task"
+        else:
+            # Only a limited parallel scan can end first: its other segments filled the limit
+            # before the nth request answered, and it stopped that request (seen on Windows).
+            assert not reader.cancelled()
+            assert len(cast("list[Event]", reader.result())) == LIMIT
         assert await settled(before) == set(), "the other segments' tasks, and those reading ahead, are stopped"
     remove()
     assert reported == []
@@ -154,6 +170,49 @@ async def test_a_background_task_that_raises_hands_the_error_to_the_reader(
         assert await settled(before) == set()
     remove()
     assert reported == []
+
+
+@pytest.mark.parametrize("after", [False, True], ids=["before-request", "after-answer"])
+async def test_a_cancellation_met_before_a_limited_parallel_scan_filled_its_limit_is_not_dropped(after: bool) -> None:
+    """The other segments fill the limit while the cancelled segment's cancellation is still on its
+    way: queued behind the last item, or pending in its task. The reader raises it all the same."""
+    async with testing.memory_client(tables=(Event,)) as client:
+        events = client.model(Event)
+        # One partition per item: the memory backend splits a scan's segments by partition.
+        await events.batch_put([Event(stream=f"s{seq}", seq=seq, kind="k") for seq in range(40)])
+        release, fired = asyncio.Event(), asyncio.Event()
+
+        async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            if request.operation != "Scan" or request.params.get("segment") != 0:
+                return await call_next(request)
+            await release.wait()  # until the reader has its first item
+            if not after:
+                fired.set()
+                asyncio.current_task().cancel()  # type: ignore[union-attr]
+            response = await call_next(request)
+            if after:
+                fired.set()
+                asyncio.current_task().cancel()  # type: ignore[union-attr]
+            await asyncio.sleep(0)
+            return response
+
+        client.use(middleware)
+        before = asyncio.all_tasks()
+        received: list[Event] = []
+
+        async def read() -> None:
+            async for event in events.scan().page_size(2).segments(4).limit(LIMIT):
+                received.append(event)
+                if len(received) == 1:
+                    release.set()
+                    await fired.wait()  # meanwhile the other segments queue the rest of the limit
+
+        with nothing_left_behind() as reported:
+            reader = await outcome_of(read())
+            assert reader.cancelled(), "the segment's cancellation reaches the reader"
+            assert len(received) == LIMIT, "the other segments had filled the limit"
+            assert await settled(before) == set()
+        assert reported == []
 
 
 def held_requests(release: asyncio.Event, started: asyncio.Event) -> dynamoxy.Middleware:

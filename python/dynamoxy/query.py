@@ -1294,6 +1294,7 @@ class _Reader[T]:
         tasks = [asyncio.get_running_loop().create_task(worker()) for _ in range(workers)]
         remaining = self._limit
         finished = 0
+        complete = False  # the scan reached its limit
         try:
             while finished < workers:
                 kind, value = await queue.get()
@@ -1306,12 +1307,27 @@ class _Reader[T]:
                     if remaining is not None:
                         remaining -= 1
                         if remaining == 0:
+                            complete = True
                             return
         finally:
             stopping = True
+            # Other segments may have filled the limit after a segment met an error or a
+            # cancellation that is not this reader's (middleware runs in the workers): it is queued
+            # behind the last item, or still pending in the worker. Raise it rather than drop it,
+            # as a read without background tasks would have.
+            missed: BaseException | None = None
+            if complete:
+                while not queue.empty():
+                    kind, value = queue.get_nowait()
+                    if kind == "error" and missed is None:
+                        missed = value
+                if missed is None and any(task.cancelling() for task in tasks if not task.done()):
+                    missed = asyncio.CancelledError()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if missed is not None:
+                raise missed
 
     async def first(self) -> T | None:
         """The first item, or ``None``."""
