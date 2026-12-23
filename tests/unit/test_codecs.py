@@ -523,6 +523,21 @@ def test_models_refuse_numbers_outside_dynamodbs_range_from_requests() -> None:
     assert time.perf_counter() - started < 1
 
 
+def test_values_python_cannot_convert_are_invalid_not_overflows() -> None:
+    # float(10**400) and datetime.min.astimezone(UTC) of an offset raise OverflowError, no ValueError.
+    for number in (10**400, -(10**400)):
+        with pytest.raises(ValueError, match="outside the range of float"):
+            resolve_codec(float).validate(number)
+    east, west = timezone(timedelta(hours=2)), timezone(timedelta(hours=-2))
+    for format in ("iso", "iso_z", "epoch", "epoch_ms"):
+        codec = codecs.DateTimeCodec(format)
+        for value in (datetime(1, 1, 1, 1, tzinfo=east), datetime(9999, 12, 31, 23, tzinfo=west)):
+            with pytest.raises(ValueError, match="outside the years 1 to 9999 in UTC"):
+                codec.validate(value)
+        for value in (datetime(1, 1, 1, 2, tzinfo=east), datetime(9999, 12, 31, 21, tzinfo=west)):
+            assert codec.decode(codec.encode(codec.validate(value))) == value
+
+
 class Tier(enum.StrEnum):
     GOLD = "gold"
 
@@ -540,3 +555,35 @@ def test_a_required_field_that_does_not_decode_is_not_also_reported_missing() ->
         ("tier", "cannot decode a stored str as Tier")
     ]
     assert "has no" not in str(caught.value)
+
+
+def test_encoding_a_value_that_is_no_member_raises_validation_error() -> None:
+    # The value a pydantic model with use_enum_values=True holds, assigned without validation.
+    codec = resolve_codec(Tier)
+    assert codec.encode("gold") == "gold"  # type: ignore[arg-type]
+    with pytest.raises(dynamoxy.ValidationError, match="expected a Tier: one of 'gold'"):
+        codec.encode("bronze")  # type: ignore[arg-type]
+
+
+class Percent(pydantic.RootModel[float]):
+    pass
+
+
+class Place(dynamoxy.Document):
+    city: dynamoxy.Attr[str]
+
+
+class PostalPlace(Place):
+    postcode: dynamoxy.Attr[str]
+
+
+def test_values_that_validation_has_not_seen_are_refused_by_encode_as_invalid_input() -> None:
+    # A value given to a path into a list or map (Model.percents[0] == value) is only encoded.
+    for codec, value, message in (
+        (resolve_codec(Percent), "abc", "valid number"),
+        (resolve_codec(Percent), Percent.model_construct(float("nan")), "cannot store nan"),
+        (resolve_codec(Place), PostalPlace(city="Lund", postcode="22100"), "expected Place, got PostalPlace"),
+        (codecs.JsonCodec(), {1, 2}, "not JSON-serializable"),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=message):
+            codec.encode(value)
