@@ -55,8 +55,9 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    `VersionConflictError` before `ConditionalCheckFailedError`; `ItemNotFoundError`,
    `ValidationError` (`.errors`), `TransactionCanceledError` (`.cancellation_reasons`). Retries
    are built in (bound a call with `RetryPolicy(total_timeout=...)`, not `asyncio.timeout()`);
-   `WriteOutcomeUnknownError` means a write may have been applied: read the item before
-   repeating it. A request that may be retried (web handlers, queue consumers) creates a record
+   `WriteOutcomeUnknownError` (no `TransportError`, not `.retryable`) means a write may have been
+   applied: answer 504, and repeat it with the same `token=` or read the item first. Other errors
+   are a 503 when `.retryable`. A request that may be retried (web handlers, queue consumers) creates a record
    keyed by its idempotency key in the transaction of its writes, and answers a repeat from it (12);
    `token=` does that for 10 minutes only. Bound its calls with `dynamoxy.deadline()`.
    `ItemDecodeError` (stored data that does not fit) is a 500, and no `ValidationError`.

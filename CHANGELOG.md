@@ -96,6 +96,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   it is; an `except ItemDecodeError: raise` before them can go. Where you relied on catching both, write
   `except (dynamoxy.ValidationError, dynamoxy.ItemDecodeError)`. `.errors`, `.key`, `.model` and the message
   are unchanged ([ADR 0052](docs/adr/0052-a-stored-item-that-does-not-decode-is-no-validation-error.md)).
+- **`WriteOutcomeUnknownError` is no longer a `TransportError`**: `except dynamoxy.TransportError` does not
+  catch a write that may have been applied any more, so that code which tries again after connection
+  trouble does not apply it twice. Handle it by itself: repeat the call with the same `token=`, or read the
+  item, and answer a 504 rather than a 503. Where the two shared a handler on purpose, write
+  `except (dynamoxy.TransportError, dynamoxy.WriteOutcomeUnknownError)`. `.item`, `.retryable` (`False`) and the
+  message are unchanged ([ADR 0053](docs/adr/0053-an-unknown-outcome-is-no-transport-error.md)).
 
 ### Added
 
@@ -316,6 +322,8 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   dynamoxy's `ValidationError` makes the item undecodable (`ItemDecodeError`), and an update that sets a
   nested object which would not read back raises `ValidationError` naming the field, where it raised an
   `ItemDecodeError` about a "stored" value.
+- [**breaking**] `WriteOutcomeUnknownError` derives from `DynamoxyError` instead of `TransportError` (see
+  [Upgrading](#upgrading-to-090)). The guides show a handler that answers it with a 504.
 
 ### Deprecated
 

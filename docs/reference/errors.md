@@ -43,7 +43,7 @@ DynamoxyError
 │   └── AccessDeniedError, ClockSkewError, InternalServerError
 ├── UnprocessedItemsError                   .unprocessed, .error
 ├── TransportError
-│   └── WriteOutcomeUnknownError            .item
+├── WriteOutcomeUnknownError                .item
 ├── CredentialsError
 └── ShutdownError
 ```
@@ -106,5 +106,5 @@ DynamoxyError
 | `CredentialsError` | no | AWS credentials are missing or could not be loaded |
 | `InternalServerError` | yes | DynamoDB failed internally (HTTP 5xx) on every attempt |
 | `TransportError` | yes | A network failure, a timeout (`timeout`, `connect_timeout`) or an answer that cannot be read (empty, cut short, not DynamoDB's) on every attempt. A failure to connect says so in one line with the endpoint and the cause (`GetItem failed: cannot connect to http://localhost:8000: Connection refused (os error 111)`, `DNS lookup failed: ...`, a TLS failure), not the AWS SDK's chain of errors |
-| `WriteOutcomeUnknownError` | no | A write may have been applied, and no answer said whether it was: an attempt timed out, lost its connection, got a 5xx or an answer that cannot be read, and the write was not sent again (it would apply twice: `ADD` of a number, `list_append`), or the next attempt failed its condition, or returned old values, which the earlier attempt may have caused, or the attempts ran out without an answer (throttled, or the last one timed out or got a 5xx). Also a write with a `token=` whose item could not be read after it: an update by key that was applied, as the message says, or a repeat that is not the same request. `.item` is the item DynamoDB returned to that next attempt, or, after a model write's settlement read, the item as stored now. A `TransportError`, not a `ConditionalCheckFailedError` |
+| `WriteOutcomeUnknownError` | no | A write may have been applied, and no answer said whether it was: an attempt timed out, lost its connection, got a 5xx or an answer that cannot be read, and the write was not sent again (it would apply twice: `ADD` of a number, `list_append`), or the next attempt failed its condition, or returned old values, which the earlier attempt may have caused, or the attempts ran out without an answer (throttled, or the last one timed out or got a 5xx). Also a write with a `token=` whose item could not be read after it: an update by key that was applied, as the message says, or a repeat that is not the same request. `.item` is the item DynamoDB returned to that next attempt, or, after a model write's settlement read, the item as stored now. Neither a `TransportError` nor a `ConditionalCheckFailedError`: trying again as after those may apply the write twice. Answer a 504, and repeat the call with its `token=`, or read the item |
 | `ShutdownError` | no | The client was closed, or the interpreter is exiting; create a new client |

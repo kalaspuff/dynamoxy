@@ -97,6 +97,16 @@ def test_bad_stored_data_is_no_invalid_input() -> None:
         assert (error.errors, error.key, error.message, error.retryable) == ((), None, "bad", False)
 
 
+def test_a_write_that_may_have_been_applied_is_no_connection_trouble() -> None:
+    # A handler that tries again after a TransportError must not apply such a write twice.
+    error = dynamoxy.WriteOutcomeUnknownError("lost")
+    assert type(error).__mro__[1] is dynamoxy.DynamoxyError
+    assert (error.retryable, error.item, error.code, str(error)) == (False, None, None, "lost")
+    assert dynamoxy.TransportError("refused").retryable
+    copy = round_trip(error)
+    assert (type(copy), str(copy), copy.retryable) == (type(error), "lost", False)
+
+
 def test_validation_errors_leave_out_values_that_do_not_pickle() -> None:
     with pytest.raises(dynamoxy.ValidationError) as caught:
         User(user_id="u1", email=lambda: 1, name="", age=-1)  # type: ignore[arg-type]
