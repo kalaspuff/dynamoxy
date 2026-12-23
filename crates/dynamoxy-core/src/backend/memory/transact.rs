@@ -114,7 +114,7 @@ pub fn transact_get_items(state: &State, input: &TransactGetItemsInput) -> Resul
 
 /// A hash of every parameter of a transaction's operations (an idempotency token may only be
 /// reused for the same request).
-fn fingerprint(input: &TransactWriteItemsInput) -> u64 {
+pub fn fingerprint(input: &TransactWriteItemsInput) -> u64 {
     let mut hasher = DefaultHasher::new();
     input.transact_items.len().hash(&mut hasher);
     for operation in &input.transact_items {

@@ -1607,6 +1607,14 @@ pub fn batch_execute_statement(
     Ok(output)
 }
 
+/// A hash of a transaction's statements (an idempotency token may only be reused for the same request).
+pub fn fingerprint(input: &ExecuteTransactionInput) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    format!("{:?}", input.transact_statements).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// `ExecuteTransaction`: all reads or all writes; writes are applied all or nothing.
 ///
 /// DynamoDB checks the request members, then each statement's parse and `RETURNING` clause,
@@ -1659,12 +1667,7 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
         }
     }
     let current = state.clock.now();
-    let token = input.client_request_token.as_ref().map(|token| {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        format!("{:?}", input.transact_statements).hash(&mut hasher);
-        (token.clone(), hasher.finish())
-    });
+    let token = input.client_request_token.as_ref().map(|token| (token.clone(), fingerprint(input)));
     if let Some((token, fingerprint)) = &token
         && state.tokens.replayed(token, *fingerprint, current)?.is_some()
     {

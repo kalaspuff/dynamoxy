@@ -163,6 +163,15 @@ impl Tokens {
         self.records.insert(token, TokenRecord { fingerprint, at: now, applied });
     }
 
+    /// Records that a `TransactionConflict` cancelled a request with `token`, unless DynamoDB would
+    /// have answered it for the token: a transaction that was applied stays so, and the record of
+    /// another request is not this one's to change.
+    fn conflicted(&mut self, token: String, fingerprint: u64, now: f64) {
+        if matches!(self.replayed(&token, fingerprint, now), Ok(None)) {
+            self.record(token, fingerprint, now, None);
+        }
+    }
+
     fn clear(&mut self) {
         self.records.clear();
         self.arrivals.clear();
@@ -647,6 +656,21 @@ impl MemoryBackend {
     }
 }
 
+impl MemoryBackend {
+    /// An injected conflict uses the transaction's token as DynamoDB's does (measured in eu-north-1 on
+    /// 2026-12-23, round 8, tok8-conflict-*): the identical request is evaluated, and another refused.
+    fn keep_token_of_conflict(&self, error: &Error, token: Option<&String>, fingerprint: impl FnOnce() -> u64) {
+        let conflict = error
+            .as_service()
+            .is_some_and(|error| error.cancellation_reasons.iter().any(|reason| reason.code == "TransactionConflict"));
+        if let Some(token) = token.filter(|_| conflict) {
+            let mut state = self.state.lock();
+            let now = state.clock.now();
+            state.tokens.conflicted(token.clone(), fingerprint(), now);
+        }
+    }
+}
+
 fn named<T>(operation: &'static str, result: Result<T>) -> Result<T> {
     result.map_err(|error: Error| error.with_operation(operation))
 }
@@ -721,7 +745,9 @@ impl Backend for MemoryBackend {
 
     async fn transact_write_items(&self, input: TransactWriteItemsInput) -> Result<TransactWriteItemsOutput> {
         let tables: Vec<&str> = input.transact_items.iter().map(|item| item.target().table_name.as_str()).collect();
-        let fault = self.fault("TransactWriteItems", &tables).await?;
+        let fault = self.fault("TransactWriteItems", &tables).await.inspect_err(|error| {
+            self.keep_token_of_conflict(error, input.client_request_token.as_ref(), || transact::fingerprint(&input));
+        })?;
         fault.deliver(
             "TransactWriteItems",
             named("TransactWriteItems", transact::transact_write_items(&mut self.state.lock(), input)),
@@ -756,7 +782,10 @@ impl Backend for MemoryBackend {
                 partiql::statement_tables([(&statement.statement, &statement.parameters)]).pop().unwrap_or_default()
             })
             .collect();
-        let fault = self.fault("ExecuteTransaction", &tables.iter().map(String::as_str).collect::<Vec<_>>()).await?;
+        let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
+        let fault = self.fault("ExecuteTransaction", &tables).await.inspect_err(|error| {
+            self.keep_token_of_conflict(error, input.client_request_token.as_ref(), || partiql::fingerprint(&input));
+        })?;
         fault.deliver(
             "ExecuteTransaction",
             named("ExecuteTransaction", partiql::execute_transaction(&mut self.state.lock(), &input)),

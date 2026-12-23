@@ -367,8 +367,8 @@ class Client:
             powers metrics, spans and ``collect()``), ``"INDEXES"`` or ``"NONE"``.
         batch_concurrency: Requests of one managed batch sent in parallel.
         batch_max_rounds: Rounds for unprocessed batch items before they are reported. A request of
-            a ``batch_get()`` that read some of its keys counts as none: DynamoDB returns at most
-            1 MB of a partition and 16 MB in all.
+            a ``batch_get()`` that read some of its keys counts as none: DynamoDB leaves
+            keys of a request for more than 1 MB of a partition, or 16 MB in all.
         slow_operation_threshold: Requests slower than this emit ``request.slow`` (each one of a
             managed batch, not the batch).
         telemetry: OpenTelemetry settings (``None`` disables spans and OpenTelemetry metrics).

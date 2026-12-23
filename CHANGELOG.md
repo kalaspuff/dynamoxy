@@ -853,7 +853,8 @@ Once no 0.8.1 process is left:
   - `batch_get()` of more than 1 MB of one partition leaves keys unprocessed: what is over 1 MB in each
     16 keys, whole items counted whatever the projection. The keys left cost read units too.
   - The ten minutes of a cancelled transaction's token start anew when the identical request is evaluated
-    again. A request refused for its table key, or as a whole, uses no token.
+    again. A request refused for its table key, or as a whole, uses no token. A
+    `TransactionConflictException` that a test injects uses the transaction's token, as a real one does.
   - A table key over its size limit cancels a transaction with a `ValidationError` reason, also in
     `TransactGetItems` and in updates, deletes and condition checks. The other actions' conditions
     are not looked at.

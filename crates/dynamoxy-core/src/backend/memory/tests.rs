@@ -4516,6 +4516,60 @@ async fn a_cancelled_transaction_keeps_its_token() {
 }
 
 #[tokio::test]
+async fn an_injected_conflict_uses_the_token_of_its_transaction() {
+    // Measured in eu-north-1 on 2026-12-23, round 8, tok8-conflict-*: another request with the token of a
+    // transaction cancelled for a conflict is refused, and the identical one evaluated.
+    let backend = backend_with_table().await;
+    let conflict = |operation: &str| Fault {
+        operation: Some(operation.into()),
+        table: None,
+        kind: FaultKind::Error { code: "TransactionConflictException".into(), message: "ongoing".into() },
+        times: Some(1),
+        after: 0,
+    };
+    let key = item([("pk", s("x")), ("sk", n(1))]);
+    let hits = || async {
+        let input = GetItemInput { table_name: "items".into(), key: key.clone(), ..Default::default() };
+        backend.get_item(input).await.unwrap().item.map(|item| item["hits"].clone())
+    };
+    let add = |amount: i64| TransactWriteItemsInput {
+        client_request_token: Some("write".into()),
+        ..tx(vec![TransactWriteItem::Update {
+            target: tx_target(None, values(&[(":a", n(amount))])),
+            key: key.clone(),
+            update_expression: "ADD hits :a".into(),
+        }])
+    };
+    let mismatch = "IdempotentParameterMismatchException";
+    let conflicted = [("TransactionConflict".to_owned(), Some("ongoing".to_owned()))];
+    backend.inject_fault(conflict("TransactWriteItems")).unwrap();
+    assert_eq!(reasons(&backend.transact_write_items(add(1)).await.unwrap_err()), conflicted);
+    assert_eq!(code(&backend.transact_write_items(add(5)).await.unwrap_err()), mismatch);
+    backend.transact_write_items(add(1)).await.unwrap();
+    assert_eq!(hits().await, Some(n(1)));
+    // A conflict after it was applied does not make a repeat apply it again.
+    backend.inject_fault(conflict("TransactWriteItems")).unwrap();
+    backend.transact_write_items(add(1)).await.unwrap_err();
+    backend.transact_write_items(add(1)).await.unwrap();
+    assert_eq!(hits().await, Some(n(1)));
+
+    let statement = |value: i64| ExecuteTransactionInput {
+        transact_statements: vec![ParameterizedStatement {
+            statement: "UPDATE items SET hits = ? WHERE pk = 'x' AND sk = 1".into(),
+            parameters: vec![n(value)],
+            ..Default::default()
+        }],
+        client_request_token: Some("statement".into()),
+        ..Default::default()
+    };
+    backend.inject_fault(conflict("ExecuteTransaction")).unwrap();
+    assert_eq!(reasons(&backend.execute_transaction(statement(7)).await.unwrap_err()), conflicted);
+    assert_eq!(code(&backend.execute_transaction(statement(8)).await.unwrap_err()), mismatch);
+    backend.execute_transaction(statement(7)).await.unwrap();
+    assert_eq!(hits().await, Some(n(7)));
+}
+
+#[tokio::test]
 async fn a_request_refused_for_its_own_content_uses_no_token() {
     // Measured in eu-north-1 on 2026-12-23, round 8: after a transaction cancelled for a table key of the
     // wrong type (tok8-reason-*) or refused as a whole (tok8-whole-*), another request with its token is
