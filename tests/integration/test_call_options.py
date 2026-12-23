@@ -114,15 +114,16 @@ async def test_every_read_asks_for_the_consistency_it_was_given() -> None:
         assert asked == [True], "refresh() is strongly consistent unless asked otherwise"
 
 
-async def test_a_delete_with_a_token_checks_its_condition(client: dynamoxy.Client) -> None:
+async def test_a_delete_with_a_token_checks_its_condition(client: dynamoxy.Client, name: Callable[[str], str]) -> None:
     await client.create_tables(Page)
     pages = client.model(Page)
     page = await pages.create(Page(book="b", number=1, text="new"))
+    refused, applied = name("refused"), name("applied")  # an emulator keeps tokens longer than a run
     for target in (page, Page.key(Page.book.eq("b"), Page.number.eq(1))):
         with pytest.raises(dynamoxy.ConditionalCheckFailedError):
-            await pages.delete(target, condition=Page.text == "old", token="delete-1")
+            await pages.delete(target, condition=Page.text == "old", token=refused)
     assert await pages.exists(Page.book.eq("b"), Page.number.eq(1), consistent=True)
-    await pages.delete(page, condition=Page.text == "new", token="delete-2")
+    await pages.delete(page, condition=Page.text == "new", token=applied)
     assert not await pages.exists(Page.book.eq("b"), Page.number.eq(1), consistent=True)
 
 
