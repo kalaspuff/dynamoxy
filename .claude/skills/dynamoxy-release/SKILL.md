@@ -7,9 +7,6 @@ description: Prepare and publish a dynamoxy release - version bump, changelog fr
 
 1. **Check main is green** (CI; `gh run list --workflow ci.yml --branch main --limit 1`) and
    `CHANGELOG.md` `[Unreleased]` notes are accurate.
-   For a new minor version, also measure the README's Performance section again with `scripts/benchmark.py`
-   (its docstring says how), in a pull request of its own: PyPI shows the README of the release. Replace the
-   numbers and the "Measured with" line together.
 2. **Prepare**: GitHub → Actions → "Prepare release" → version (`0.2.0`, or `patch`/`minor`/
    `major`; while 0.x, `major` bumps the minor), or
    `gh workflow run prepare-release.yml -f version=<version>`. It runs `scripts/release.py` (bumps
@@ -22,6 +19,9 @@ description: Prepare and publish a dynamoxy release - version bump, changelog fr
    If the docs check fails because a deprecated API is due for removal in this version
    (`DEPRECATED` in `scripts/check_consistency.py`), remove it in a pull request of its own
    (`feat!:`) and merge that first.
+   For a new minor version, also measure the README's Performance section again on this branch, whose version is
+   the new one (`scripts/benchmark.py`; its docstring says how to build the wheel). Commit the numbers and the
+   "Measured with" line together: PyPI shows the README of the release.
 4. **Automatic**: `tag-release.yml` tags `vX.Y.Z` and dispatches `release.yml`, which verifies the
    version, builds wheels (Linux x86_64/aarch64 glibc+musl via zig, macOS arm64/x86_64, Windows
    x64, Windows arm64 best effort) and the sdist, smoke-tests them, creates the GitHub release
