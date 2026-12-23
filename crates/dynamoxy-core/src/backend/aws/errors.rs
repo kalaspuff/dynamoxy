@@ -4,7 +4,9 @@
 //! failures keep the returned item and canceled transactions their reasons. Timeouts and I/O
 //! failures are retryable transport errors; credential problems are [`Error::Credentials`].
 //! Failures to connect (refused, DNS, TLS, no file descriptors, connect timeout) sent nothing:
-//! their transport errors say so (`sent: false`), so a write may be sent again.
+//! their transport errors say so (`sent: false`), so a write may be sent again. A `200 OK` that
+//! cannot be read (cut short, damaged, a proxy's page) is a lost answer: DynamoDB may have applied
+//! the request.
 
 use aws_sdk_dynamodb::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 use aws_sdk_dynamodb::operation::RequestId;
@@ -140,6 +142,16 @@ fn cause(error: &(dyn std::error::Error + 'static)) -> String {
     }
 }
 
+/// An answer that did not arrive whole, or is not DynamoDB's: the request may have been applied.
+fn unreadable(operation: &'static str, detail: &str) -> Error {
+    Error::Transport {
+        operation,
+        message: format!("could not read the response: {detail}"),
+        retryable: true,
+        sent: true,
+    }
+}
+
 /// Converts an SDK error. `endpoint` is where the request went (for failures to connect) and
 /// `extra` extracts code-specific details from the modeled error.
 pub fn map_error<E, R>(
@@ -156,11 +168,20 @@ where
     // where its text decides the kind (credentials), and only then.
     let render = |error: &SdkError<E, R>| DisplayErrorContext(error).to_string();
     match error {
+        // The SDK reports a success it cannot parse as an error of the service without a code.
+        SdkError::ServiceError(context) if context.raw().status_code() < 300 => {
+            unreadable(operation, &cause(context.err()))
+        }
         SdkError::ServiceError(context) => {
             let status = context.raw().status_code();
             let error = context.err();
             let code = error.code().unwrap_or("UnknownError").to_owned();
-            let message = error.message().unwrap_or_default().to_owned();
+            let message = match (error.code(), error.message()) {
+                (None, None) => {
+                    format!("HTTP {status} without an error of DynamoDB's (a proxy or load balancer may have answered)")
+                }
+                (_, message) => message.unwrap_or_default().to_owned(),
+            };
             let mut service = ServiceError::new(code, message).with_operation(operation);
             service.status = Some(status);
             service.request_id = error.request_id().map(str::to_owned);
@@ -206,14 +227,9 @@ where
             };
             Error::Transport { operation, message, retryable, sent: !connect }
         }
-        SdkError::ResponseError(ref response) => {
-            let detail = std::error::Error::source(&error).map_or_else(|| format!("{response:?}"), cause);
-            Error::Transport {
-                operation,
-                message: format!("could not read the response: {detail}"),
-                retryable: true,
-                sent: true,
-            }
+        SdkError::ResponseError(_) => {
+            let detail = std::error::Error::source(&error).map_or_else(|| "it was lost".to_owned(), cause);
+            unreadable(operation, &detail)
         }
         SdkError::ConstructionFailure(_) => {
             let rendered = render(&error);
@@ -275,43 +291,51 @@ mod tests {
         assert_eq!(reason_code(Some("Exception")), "Exception");
     }
 
-    /// A put through the SDK to `endpoint` (a local address), with static credentials.
-    async fn put_to(endpoint: String) -> Error {
-        use crate::backend::Backend;
-        use crate::config::ClientConfig;
-        use crate::types::PutItemInput;
-        use crate::value::{AttributeValue, item};
-
-        let config = ClientConfig {
+    /// A backend of `endpoint` (a local address), with static credentials.
+    async fn connect_to(endpoint: String) -> super::super::AwsBackend {
+        let config = crate::config::ClientConfig {
             region: Some("us-east-1".into()),
             endpoint_url: Some(endpoint),
             access_key_id: Some("key".into()),
             secret_access_key: Some("secret".into()),
-            ..ClientConfig::default()
+            ..Default::default()
         };
-        let backend = super::super::AwsBackend::connect(&config).await.unwrap();
-        let input =
-            PutItemInput { table_name: "t".into(), item: item([("pk", AttributeValue::s("a"))]), ..Default::default() };
-        backend.put_item(input).await.unwrap_err()
+        super::super::AwsBackend::connect(&config).await.unwrap()
     }
 
-    /// A put answered by a local server with `status`, the extra `headers` and `body`.
-    async fn put_answered(status: &str, headers: &str, body: &str) -> Error {
+    /// The outcome of a put through the SDK to `endpoint`.
+    async fn put_to(endpoint: String) -> Error {
+        use crate::backend::Backend;
+        use crate::types::PutItemInput;
+        use crate::value::{AttributeValue, item};
+
+        let input =
+            PutItemInput { table_name: "t".into(), item: item([("pk", AttributeValue::s("a"))]), ..Default::default() };
+        connect_to(endpoint).await.put_item(input).await.unwrap_err()
+    }
+
+    /// The URL of a local server that sends `answer` to its first request.
+    fn answering(answer: String) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let response = format!(
-            "HTTP/1.1 {status}\r\ncontent-type: application/x-amz-json-1.0\r\nx-amzn-requestid: req-1\r\n\
-             {headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buffer = [0; 8192];
             let _ = stream.read(&mut buffer);
-            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(answer.as_bytes()).unwrap();
         });
-        let error = put_to(format!("http://127.0.0.1:{port}")).await;
+        (format!("http://127.0.0.1:{port}"), server)
+    }
+
+    /// A put answered by a local server with `status`, the extra `headers` and `body`.
+    async fn put_answered(status: &str, headers: &str, body: &str) -> Error {
+        let (endpoint, server) = answering(format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/x-amz-json-1.0\r\nx-amzn-requestid: req-1\r\n\
+             {headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let error = put_to(endpoint).await;
         server.join().unwrap();
         error
     }
@@ -392,6 +416,78 @@ mod tests {
         let error = put_answered("400 Bad Request", "", body).await;
         assert_eq!(error.kind(), Some(ErrorKind::ReplicatedWriteConflict), "{error:?}");
         assert!(error.is_retryable() && !error.may_have_been_applied());
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_says_nothing_about_the_write() {
+        // Cut short with a matching content-length, damaged, sent twice, and a proxy's page.
+        for body in [r#"{"Attributes":{"pk":{"S":"ada@exa"#, "{]", "{}{}", "<html><body>Welcome</body></html>"] {
+            let error = put_answered("200 OK", "", body).await;
+            assert!(matches!(error, Error::Transport { retryable: true, sent: true, .. }), "{body}: {error:?}");
+            assert!(error.may_have_been_applied());
+            let message = error.to_string();
+            assert!(message.starts_with("PutItem failed: could not read the response: "), "{message}");
+            assert!(!message.contains("ada") && !message.contains("Welcome"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_answer_makes_no_sense_is_an_unknown_outcome() {
+        let body = r#"{"Attributes":{"n":{"N":"not a number"}}}"#;
+        let error = put_answered("200 OK", "", body).await;
+        assert!(matches!(error, Error::Transport { retryable: false, sent: true, .. }), "{error:?}");
+
+        let (endpoint, server) =
+            answering(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()));
+        let backend = std::sync::Arc::new(connect_to(endpoint).await);
+        let client = crate::Client::with_backend(backend, crate::config::ClientConfig::default()).unwrap();
+        let input = crate::types::PutItemInput { table_name: "t".into(), ..Default::default() };
+        let error = client.put_item(input).await.result.unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(error, Error::OutcomeUnknown { .. }), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_is_no_success() {
+        let error = put_answered("200 OK", "", "").await;
+        assert!(matches!(error, Error::Transport { retryable: true, sent: true, .. }), "{error:?}");
+        assert!(error.to_string().contains("could not read the response: it is empty"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_page_of_a_load_balancer_names_its_status() {
+        let error = put_answered("502 Bad Gateway", "", "<html><h1>502 Bad Gateway</h1></html>").await;
+        assert_eq!(error.kind(), Some(ErrorKind::Internal), "{error:?}");
+        assert!(error.is_retryable() && error.may_have_been_applied());
+        assert!(error.to_string().contains("HTTP 502 without an error of DynamoDB's"), "{error}");
+        let error = put_answered("403 Forbidden", "", "<html>Blocked: ada@example.com</html>").await;
+        assert!(!error.is_retryable() && !error.may_have_been_applied(), "{error:?}");
+        assert!(error.to_string().contains("HTTP 403 without an error of DynamoDB's"), "{error}");
+        assert!(!error.to_string().contains("ada"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn tags_are_answered_with_an_empty_body() {
+        use crate::backend::Backend;
+        // DynamoDB answers with no body, emulators with `{}`; the SDK reads neither, nor a page.
+        for (body, answered) in [("", true), ("{}", true), ("<html>Welcome</html>", false), ("{", false)] {
+            let answer =
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let arn = "arn:aws:dynamodb:us-east-1:123456789012:table/t";
+            let (endpoint, server) = answering(answer.clone());
+            let tags = std::collections::BTreeMap::from([("team".into(), "a".into())]);
+            let tagged = connect_to(endpoint).await.tag_resource(arn, tags).await;
+            server.join().unwrap();
+            let (endpoint, server) = answering(answer);
+            let untagged = connect_to(endpoint).await.untag_resource(arn, vec!["team".into()]).await;
+            server.join().unwrap();
+            for result in [tagged, untagged] {
+                assert_eq!(result.is_ok(), answered, "{body:?}: {result:?}");
+                if let Err(error) = result {
+                    assert!(matches!(error, Error::Transport { retryable: true, sent: true, .. }), "{error:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
