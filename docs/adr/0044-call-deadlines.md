@@ -1,6 +1,6 @@
 # 0044: A deadline for the calls of a block, `dynamoxy.deadline()`, and cancelled writes settled by the next one
 
-Status: Accepted, amended by [0046](0046-retried-writes-by-key-transactions-and-other-kinds.md) (writes by key, transactions, writes of other kinds)
+Status: Accepted, amended by [0046](0046-retried-writes-by-key-transactions-and-other-kinds.md) (writes by key, transactions, writes of other kinds) and [0053](0053-an-unknown-outcome-is-no-transport-error.md) (the error's base class)
 
 ## Context
 

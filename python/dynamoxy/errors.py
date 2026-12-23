@@ -29,8 +29,8 @@ DynamoDB also carry ``.code`` (e.g. ``"ConditionalCheckFailedException"``), ``.m
     │   ├── ClockSkewError               the host's clock is more than 5 minutes off
     │   ├── ResourceNotFoundError, ResourceInUseError, LimitExceededError, AccessDeniedError, ...
     ├── UnprocessedItemsError            a managed batch could not finish (.unprocessed, .error)
-    ├── TransportError
-    │   └── WriteOutcomeUnknownError     a write may have been applied (.item)
+    ├── TransportError                   a network failure or a timeout: safe to try again
+    ├── WriteOutcomeUnknownError         a write may have been applied, or not (.item)
     ├── CredentialsError, ShutdownError
 """
 
