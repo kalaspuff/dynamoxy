@@ -5,14 +5,15 @@
 returns the instance to ``save()``, and a write that met another writer's starts over from the item as
 stored then.
 
-That ``save()`` is an ordinary one, hooks and overrides included, but for what it sends: while the instance's
-state holds a :class:`Basis`, the repository writes only the attributes that differ from the item as read, on
-condition that the item is still that one (:func:`unchanged`).
+That ``save()`` is an ordinary one, hooks and overrides included, whose ``condition`` is that the item is still the
+one that was read (:class:`Unchanged`). By it the repository also knows what was read, and writes only the
+attributes that differ. An overridden ``save()`` may use the condition for any other write as well.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import random
 from typing import TYPE_CHECKING, Any
@@ -34,9 +35,9 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping
 
     from dynamoxy.repository import Repository
-    from dynamoxy.schema import ModelSchema
+    from dynamoxy.schema import ModelSchema, ModelState
 
-__all__ = ["ATTEMPTS", "Basis", "Edit", "conflicts", "differences", "render", "unchanged"]
+__all__ = ["ATTEMPTS", "Edit", "Unchanged", "conflicts", "differences", "encoded", "render", "unchanged"]
 
 #: The most attributes compared to tell that an item is unchanged. DynamoDB takes 300 operators in an
 #: expression: two for each attribute, and those of the caller's condition.
@@ -52,47 +53,36 @@ _BASE_DELAY = 0.005
 _MAX_DELAY = 0.2
 
 
-class Basis:
-    """The item that one ``save()`` of an :class:`Edit` is made on, held by the state of the instance it saves.
+class Unchanged(Condition):
+    """That an item is still the one an :class:`Edit` read, and the caller's own condition.
 
-    Copies of the instance share it: a repository that overrides ``save()`` may save one. It serves one save, and
-    follows the other writes of the instance that an overridden ``save()`` makes before or after it.
+    A ``save()`` by the edit's repository of the very instance the edit made (:meth:`saves`) writes what changed.
+    For any other write, of a copy or in another table, it is a condition like others.
     """
 
-    __slots__ = ("check", "item", "keep_updated_at", "left", "open", "pending", "planned", "repository", "written")
+    __slots__ = ("edit", "item", "loaded", "planned", "state", "updated_at", "written")
 
-    def __init__(
-        self,
-        repository: Repository[Any],
-        item: dict[str, Any],
-        check: Callable[[dict[str, Any]], object] | None,
-        keep: bool,
-    ) -> None:
-        #: Whose item it is: writes by another client, or to another table, are not this edit's.
-        self.repository: Repository[Any] = repository
-        self.item: dict[str, Any] = item
-        #: Given the item that would be stored, before it is: it raises to refuse it.
-        self.check: Callable[[dict[str, Any]], object] | None = check
-        #: Whether ``updated_at`` stays as the instance has it.
-        self.keep_updated_at: bool = keep
-        #: Whether a save of the instance is still this edit's.
-        self.open: bool = True
-        #: Whether the repository planned a write of the instance: an overridden ``save()`` may write in another way.
+    def __init__(self, edit: Edit[Any], loaded: Mapping[str, Any], updated_at: Any) -> None:
+        self.edit: Edit[Any] = edit
+        self.item: dict[str, Any] = edit.item
+        self.state: ModelState | None = edit.state
+        #: Attributes that are left as ``item`` has them while they would be stored so (see :meth:`Edit.run`).
+        self.loaded: Mapping[str, Any] = loaded
+        #: The value that ``updated_at`` keeps, if any.
+        self.updated_at: Any = updated_at
+        #: Whether the repository planned the save, and whether that was applied.
         self.planned: bool = False
-        #: Whether the write was applied (what its call raises then came after it), and the item it left.
         self.written: bool = False
-        self.left: dict[str, Any] | None = None
-        #: The write, when it was cut: its outcome is unknown to the caller.
-        self.pending: Any = None
 
-    def moved(self, left: dict[str, Any] | None) -> None:
-        """The instance was written, by this save or another call of an overridden ``save()``, which ``left`` this item.
+    def saves(self, repository: Repository[Any], state: ModelState | None, mode: str) -> bool:
+        """Whether a write (``mode``) of the instance with ``state`` by ``repository`` is the save of the edit."""
+        if mode == "create" or self.written or state is None or state is not self.state:
+            return False
+        return self.edit.repository.shares_table(repository)
 
-        A save that is still to come is made on that item. ``None``: it is not known, or was deleted.
-        """
-        self.written, self.left = True, left
-        if left is not None:
-            self.item = left
+    def compile(self, builder: ExpressionBuilder) -> str:
+        same = unchanged(self.edit.repository.schema, self.item)
+        return (same if self.edit.condition is None else and_(same, self.edit.condition)).compile(builder)
 
 
 class Edit[M]:
@@ -108,25 +98,29 @@ class Edit[M]:
     ) -> None:
         self.repository = repository
         self.condition = condition
+        #: Given the item that would be stored, before it is: it raises to refuse it.
         self.check = check
         self.keep_updated_at = keep_updated_at
-        #: The last write that was tried, if any.
-        self.basis: Basis | None = None
+        #: The state of the instance that was saved last, if any, and the item it is a change of.
+        self.state: ModelState | None = None
+        self.item: dict[str, Any] = {}
+        #: Whether the item was written (what ``save()`` raised then came after it), and the item that left, if known.
+        self.written = False
+        self.left: dict[str, Any] | None = None
         #: The item was deleted (or is another model's by now): it stays so.
         self.gone = False
 
-    @property
-    def written(self) -> bool:
-        """Whether the item was written."""
-        return self.basis is not None and self.basis.written
-
     async def run(
-        self, item: dict[str, Any], change: Callable[[dict[str, Any]], Awaitable[tuple[M, dict[str, Any]] | None]]
+        self,
+        item: dict[str, Any],
+        change: Callable[[dict[str, Any]], Awaitable[tuple[M, dict[str, Any], Mapping[str, Any]] | None]],
     ) -> Exception | None:
         """Gives ``item`` (as stored) to ``change`` and saves the instance it returns.
 
-        ``change`` returns the item that its instance is a change of as well: the one given, unless it wrote
-        the item itself. ``None``: there is nothing to save.
+        ``change`` returns two more: the item that its instance is a change of (the one given, unless it wrote
+        the item itself), and attributes that the item holds in another form than the instance as loaded, with
+        the stored form of the latter. Those are left alone unless they would be stored in a third form: nobody
+        changed what an ``after_load`` hook masked. ``None``: there is nothing to save.
 
         Returns:
             What ``save()`` raised, unless reading the item again helps. What ``change`` raises, and a
@@ -136,27 +130,30 @@ class Edit[M]:
         schema = repository.schema
         key = schema.key_values(item)
         for attempt in itertools.count(1):
-            self.basis = None
+            self.state = None
             made = await change(item)
             if made is None:
                 return None
-            instance, base = made
-            state = schema.state(instance)
-            assert state is not None, "a loaded instance has a state"
-            self.basis = state.basis = Basis(repository, base, self.check, self.keep_updated_at)
+            instance, self.item, loaded = made
+            self.state = schema.state(instance)
+            before = repository._stored(instance)
+            updated_at = schema.updated_at_field if self.keep_updated_at else None
+            kept = None if updated_at is None else schema.adapter.get(instance, updated_at.name)
+            same = Unchanged(self, loaded, kept)
             try:
-                await repository.save(instance, condition=self.condition)
-            except Exception as error:  # noqa: BLE001 - returned, but for conflicts
+                await repository.save(instance, condition=same)
+            except BaseException as error:
+                self._note(same, before)
+                if not isinstance(error, Exception):
+                    raise
                 if self.written or not isinstance(error, DynamoxyError) or not conflicts(error):
                     return error
                 failure = error
             else:
-                if self.basis.left is None and (self.written or not self.basis.planned):
-                    await self._read_what_save_wrote(key, self.basis)
+                self._note(same, before)
+                if self.left is None and not (same.planned and repository._stored(instance) is before):
+                    await self._read_what_save_wrote(key)  # an overridden save() wrote in a way of its own
                 return None
-            finally:
-                self.basis.open = False
-                state.basis = None
             if attempt > 1:
                 await asyncio.sleep(random.uniform(0, min(_MAX_DELAY, _BASE_DELAY * 2**attempt)))  # noqa: S311
             now = await repository._get_raw(key)
@@ -164,20 +161,29 @@ class Edit[M]:
                 self.gone = True
                 return None
             transient = isinstance(failure, TransactionConflictError) or "TransactionConflict" in _codes(failure)
-            if not transient and stored_identity(now) == stored_identity(base):
+            if not transient and stored_identity(now) == stored_identity(self.item):
                 return failure  # the item is the one that was read: a condition of the caller's does not hold
             if attempt == ATTEMPTS:
                 failure.add_note(
                     f"the item changed during each of {ATTEMPTS} attempts to change it. If no other writer changes it "
-                    "that often, the function of rewrite(), or a before_save hook, writes it itself: it must only "
-                    "change the instance (a function may also return None after writing the item in another way)."
+                    "that often, the function of rewrite(), a before_save hook or an overridden save() writes it "
+                    "itself first: change the instance only (a function may also return None after writing the item "
+                    "in another way)."
                 )
                 return failure
             item = now
         raise AssertionError("unreachable")
 
-    async def _read_what_save_wrote(self, key: dict[str, Any], basis: Basis) -> None:
-        """After an overridden ``save()`` that wrote the item in a way of its own (an ``update()``), if at all.
+    def _note(self, same: Unchanged, before: dict[str, Any] | None) -> None:
+        """What the instance, whose stored item was ``before`` the save, tells of the writes that were made."""
+        state = self.state
+        assert state is not None
+        mine = state.repository is not None and self.repository.shares_table(state.repository)
+        self.left = state.stored if mine and state.stored is not before and not state.behind else None
+        self.written = same.written or self.left is not None or (mine and state.behind)
+
+    async def _read_what_save_wrote(self, key: dict[str, Any]) -> None:
+        """Reads the item that an overridden ``save()`` left, if it wrote it.
 
         Raises:
             WriteOutcomeUnknownError: The item could not be read.
@@ -185,12 +191,12 @@ class Edit[M]:
         try:
             now = await self.repository._get_raw(key)
         except DynamoxyError as error:
-            basis.written = True
+            self.written = True
             raise self.repository._applied_unread(error) from error
         if now is None or self.repository._not_own(now):
             self.gone = True
-        elif basis.written or stored_identity(now) != stored_identity(basis.item):
-            basis.moved(now)
+        elif stored_identity(now) != stored_identity(self.item):
+            self.written, self.left = True, now
 
 
 def conflicts(error: DynamoxyError) -> bool:
@@ -241,13 +247,31 @@ def differences(
             and not automatic.keys().isdisjoint(spec.template.fields)
         ]
         if derived:  # as they would be rendered had the write not changed the version and the time
-            before = schema.decode_values({**item, **{name: base[name] for name in automatic.values()}})
-            ignored |= {
-                spec.attribute
-                for spec in derived
-                if spec.attribute in base and _same(base[spec.attribute], schema.render_template(spec, before))
-            }
+            try:
+                before = schema.decode_values({**item, **{name: base[name] for name in automatic.values()}})
+                ignored |= {
+                    spec.attribute
+                    for spec in derived
+                    if spec.attribute in base and _same(base[spec.attribute], schema.render_template(spec, before))
+                }
+            except Exception:  # noqa: BLE001, S110 - the old version or time does not decode: a change repairs it
+                pass
     return changed, any(name not in ignored for name in left)
+
+
+def encoded(schema: ModelSchema, instance: Any) -> dict[str, Any]:
+    """The stored form, by attribute, of what ``instance`` holds (``None``: nothing), with templates rendered anew.
+
+    A value that does not encode is left out.
+    """
+    values = dict(schema.values(instance))
+    with contextlib.suppress(Exception):  # a value that a template cannot take
+        values.update(schema.render_derived(values))
+    forms: dict[str, Any] = {}
+    for name, attribute, encode, _ in schema._encoders:
+        with contextlib.suppress(Exception):  # codecs raise anything for an invalid value
+            forms[attribute] = None if values.get(name) is None else encode(values[name])
+    return forms
 
 
 def unchanged(schema: ModelSchema, stored: Mapping[str, Any], first: Iterable[str] = ()) -> Condition:

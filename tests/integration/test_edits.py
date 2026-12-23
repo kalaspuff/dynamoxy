@@ -274,8 +274,7 @@ async def test_a_deleted_item_does_not_come_back(client: dynamoxy.Client, model:
         result = await change(tickets, {"title": "b"})
         assert (result.written, result.skipped) == (0, 1)
     else:
-        gone = change is patch_instance and model in (Versioned, Unique)
-        with pytest.raises(dynamoxy.VersionConflictError if gone else dynamoxy.ItemNotFoundError):
+        with pytest.raises(dynamoxy.ItemNotFoundError):
             await change(tickets, {"title": "b"})
     assert await raw(tickets) is None
 
@@ -448,7 +447,7 @@ class Overridden(Repository[Any]):
     journal: list[tuple[str, Any]]
 
     async def save(self, item: Any, *, condition: Any = None) -> Any:
-        self.journal.append(("save", condition))
+        self.journal.append(("save", str(condition)))
         return await super().save(item, condition=condition)
 
     async def update(self, target: Any, *actions: Any, **options: Any) -> Any:
@@ -465,7 +464,10 @@ async def test_an_overridden_save_sees_each_write(client: dynamoxy.Client, chang
     for point in ("before_save", "after_save", "after_update"):
         client.hook(point, Ticket)(lambda _, context, point=point: ran.append((point, context.operation)))
     await change(tickets, {"title": "b"})
-    assert (tickets.journal, ran) == ([("save", None)], [("before_save", "save"), ("after_save", "save")])
+    ((call, condition),) = tickets.journal
+    assert call == "save"
+    assert "attribute_exists" in condition, "that the item is the one that was read, for whatever the override writes"
+    assert ran == [("before_save", "save"), ("after_save", "save")]
 
 
 class Updating(Repository[Any]):
@@ -486,7 +488,15 @@ class UpdatingByKey(Repository[Any]):
         return item
 
 
-@pytest.mark.parametrize("repository", [Updating, UpdatingByKey])
+class UpdatingInTransaction(Repository[Any]):
+    async def save(self, item: Any, *, condition: Any = None) -> Any:
+        if changed := dynamoxy.changes(item):
+            async with self.client.transaction() as tx:
+                tx.update(item, *changed, condition=condition)
+        return item
+
+
+@pytest.mark.parametrize("repository", [Updating, UpdatingByKey, UpdatingInTransaction])
 @changing
 @modelled
 async def test_an_overridden_save_that_updates_the_item_is_seen(
@@ -502,6 +512,68 @@ async def test_an_overridden_save_that_updates_the_item_is_seen(
         else:
             assert result.title == "b"
             await result.refresh(consistent=True)
+
+
+class PuttingACopy(Repository[Any]):
+    async def save(self, item: Any, *, condition: Any = None) -> Any:
+        await self.put(copy.copy(item), condition=condition)
+        return item
+
+
+class NotingFirst(Repository[Any]):
+    """Its ``save()`` updates a copy, which the instance does not see."""
+
+    async def save(self, item: Any, *, condition: Any = None) -> Any:
+        await self.update(copy.copy(item), F("note").set("seen"))
+        return await super().save(item, condition=condition)
+
+
+WRITERS = (Updating, UpdatingByKey, UpdatingInTransaction, PuttingACopy, NotingFirst)
+
+
+@pytest.mark.parametrize("repository", WRITERS)
+@changing
+@modelled
+async def test_an_overridden_save_that_passes_the_condition_on_loses_nothing(
+    client: dynamoxy.Client, model: type[Any], change: Change, repository: type[Repository[Any]]
+) -> None:
+    """Whatever it writes with it: another writer's change is kept, or the call fails."""
+    await make(client, model, title="a")
+    direct = client.model(model)
+    done: list[int] = []
+
+    class Meddling(repository):  # type: ignore[valid-type, misc]
+        async def save(self, item: Any, *, condition: Any = None) -> Any:
+            if not done:
+                done.append(1)
+                await direct.table.update(KEY, F("status").set("theirs"))
+            return await super().save(item, condition=condition)
+
+    if repository is NotingFirst:
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+            await change(Meddling(client, model), {"title": "b"})
+    else:
+        await change(Meddling(client, model), {"title": "b"})
+    stored = await raw(direct) or {}
+    assert (stored["status"], stored["title"]) == ("theirs", "a" if repository is NotingFirst else "b")
+
+
+async def test_an_override_that_combines_the_condition_keeps_it(client: dynamoxy.Client) -> None:
+    class Open(Repository[Any]):
+        async def save(self, item: Any, *, condition: Any = None) -> Any:
+            unlocked = F("locked").not_exists()
+            return await super().save(item, condition=unlocked if condition is None else condition & unlocked)
+
+    await make(client, Ticket, title="a", status="open")
+    tickets = Open(client, Ticket)
+    mine = Ticket.status == "open"
+    assert (
+        await tickets.patch(Ticket.ticket_id.eq("1"), {"title": "b"}, fields=ALL_FIELDS, condition=mine)
+    ).title == "b"
+    await tickets.table.update(KEY, F("locked").set(True))
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await tickets.patch(Ticket.ticket_id.eq("1"), {"title": "c"}, fields=ALL_FIELDS)
+    assert (await raw(tickets) or {})["title"] == "b"
 
 
 class Counting(Repository[Any]):
@@ -533,13 +605,18 @@ class Counting(Repository[Any]):
 async def test_an_overridden_save_that_writes_the_item_twice(
     client: dynamoxy.Client, model: type[Any], change: Change, order: str, transaction: bool
 ) -> None:
-    """Each write is made once, on the item that the last one left, which the instance becomes."""
+    """After the save, another write leaves the item that the instance becomes; before it, the condition fails."""
     await make(client, model, title="a", note="")
     tickets = Counting(client, model)
     tickets.before, tickets.after, tickets.transaction = order != "after", order != "before", transaction
+    if tickets.before:
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+            await change(tickets, {"title": "b"})
+        assert (await raw(tickets) or {})["note"] == "+", "it is not made again"
+        return
     result = await change(tickets, {"title": "b"})
     stored = await raw(tickets) or {}
-    assert (stored["title"], stored["note"]) == ("b", "++" if order == "both" else "+")
+    assert (stored["title"], stored["note"]) == ("b", "+")
     if change is rewrite:
         assert (result.written, result.failed) == (1, 0)
     else:
@@ -721,6 +798,138 @@ async def test_templates_of_the_time_and_the_version_are_no_change(client: dynam
     assert (await items.table.get(key, consistent=True) or {})["by_time"].startswith("done#")
 
 
+@pytest.mark.parametrize("bad", ["23/12/2026", 1798027200, None])
+async def test_a_time_that_does_not_decode_is_repaired(client: dynamoxy.Client, bad: Any) -> None:
+    await client.create_tables(Recent)
+    items = client.model(Recent)
+    stored = {"recent_id": "1", "status": "open", "version": "v1", "by_time": "open#x", "by_version": "V#v1"}
+    await items.table.put({**stored, "updated_at": bad})
+
+    def convert(_: Exception, item: dict[str, Any]) -> Recent:
+        return items.from_item({**item, "updated_at": "2026-12-23T00:00:00+00:00"})
+
+    assert (await items.rewrite(lambda item: item, on_decode_error=convert)).written == 1
+    item = await items.get_or_raise(Recent.recent_id.eq("1"), consistent=True)
+    assert item.by_time == f"open#{(await items.table.get({'recent_id': '1'}, consistent=True) or {})['updated_at']}"
+    assert (await items.rewrite(lambda item: item, on_decode_error=convert)).written == 0
+
+
+class Person(Model, table="edit-people"):
+    """Shows less than it stores."""
+
+    person_id: Attr[str] = partition_key()
+    title: Attr[str] = field(default="")
+    ssn: Attr[str] = field(default="")
+    plan: Attr[str] = field(default="free")
+    seen: Attr[datetime | None] = field(default=None)
+    by_plan: Attr[str] = field(template="{plan}#{person_id}")
+    by_ssn: Attr[str] = field(template="SSN#{ssn}")
+
+    @dynamoxy.after_load
+    def mask(self) -> None:
+        self.ssn = "***" + self.ssn[-2:]
+
+    @dynamoxy.before_save
+    def tidy(self) -> None:
+        self.title = self.title.strip()
+
+
+async def test_a_patch_stores_what_it_names_and_not_what_a_read_makes(client: dynamoxy.Client) -> None:
+    await client.create_tables(Person)
+    people = client.model(Person)
+    key = {"person_id": "1"}
+    item = {**key, "title": "a", "ssn": "123456789", "by_ssn": "SSN#123456789", "seen": "2025-01-01T00:00:00Z"}
+    await people.table.put(item)
+
+    async def stored() -> dict[str, Any]:
+        found = await people.table.get(key, consistent=True) or {}
+        return {name: value for name, value in found.items() if name != "_wid"}
+
+    patched = await people.patch(Person.person_id.eq("1"), {"title": "b"}, fields=ALL_FIELDS)
+    assert (patched.ssn, patched.plan) == ("***89", "free")
+    assert await stored() == {**item, "title": "b"}
+    # What it names is stored, with what is made of it, also when a read gives that already.
+    await people.patch(Person.person_id.eq("1"), {"plan": "free"}, fields=ALL_FIELDS)
+    assert await stored() == {**item, "title": "b", "plan": "free", "by_plan": "free#1"}
+    await people.patch(Person.person_id.eq("1"), {"ssn": "987"}, fields=ALL_FIELDS)
+    assert (await stored())["by_ssn"] == "SSN#987"
+
+
+class Sealed(Model, table="edit-sealed"):
+    """Encrypts before a save, and decrypts after a read."""
+
+    sealed_id: Attr[str] = partition_key()
+    title: Attr[str] = field(default="")
+    secret: Attr[str] = field(default="")
+
+    @dynamoxy.after_load
+    def unseal(self) -> None:
+        self.secret = self.secret.removeprefix("sealed:")[::-1]
+
+    @dynamoxy.before_save
+    def seal(self) -> None:
+        self.secret = "sealed:" + self.secret[::-1]
+
+
+@pytest.mark.parametrize("by_key", [True, False])
+async def test_a_pair_of_hooks_keeps_a_field_encrypted(client: dynamoxy.Client, by_key: bool) -> None:
+    await client.create_tables(Sealed)
+    items = client.model(Sealed)
+    key = Sealed.sealed_id.eq("1")
+    await items.create(Sealed(sealed_id="1", title="a", secret="xyz"))
+    for values, secret in (({"title": "b"}, "xyz"), ({"secret": "abc"}, "abc")):
+        target = key if by_key else await items.get_or_raise(key, consistent=True)
+        assert (await items.patch(target, values, fields=ALL_FIELDS)).secret == secret
+        found = await items.table.get({"sealed_id": "1"}, consistent=True) or {}
+        assert (found["title"], found["secret"]) == ("b", f"sealed:{secret[::-1]}")
+
+    def rename(item: Sealed) -> Sealed:
+        item.title = "c"
+        return item
+
+    assert (await items.rewrite(rename)).written == 1
+    found = await items.table.get({"sealed_id": "1"}, consistent=True) or {}
+    assert (found["title"], found["secret"]) == ("c", "sealed:cba")
+
+
+async def test_a_function_that_mirrors_the_item_itself_changes_it_too(
+    client_factory: Callable[..., dynamoxy.Client],
+) -> None:
+    client = client_factory()
+    other = client_factory(table_prefix=f"{client.table_prefix}mirror-")
+    await other.create_tables(Versioned)
+    tickets, mirror = await make(client, Versioned, title="a"), other.model(Versioned)
+
+    async def move(ticket: Any) -> Any:
+        ticket.title = "b"
+        return await mirror.put(ticket)
+
+    assert (await tickets.rewrite(move)).written == 1
+    assert [(await raw(each) or {})["title"] for each in (tickets, mirror)] == ["b", "b"]
+
+
+@modelled
+async def test_a_mirror_does_not_move_a_time_that_is_kept(
+    client_factory: Callable[..., dynamoxy.Client], model: type[Any]
+) -> None:
+    client = client_factory()
+    other = client_factory(table_prefix=f"{client.table_prefix}mirror-")
+    await other.create_tables(model)
+    await make(client, model, title="a")
+    tickets = Mirroring(client, model)
+    tickets.mirror, tickets.before = other.model(model), True
+    before = await raw(tickets) or {}
+    assert (await tickets.rewrite(lambda ticket: ticket, keep_updated_at=True)).written == 0
+
+    def rename(ticket: Any) -> Any:
+        ticket.title = "b"
+        return ticket
+
+    assert (await tickets.rewrite(rename, keep_updated_at=True)).written == 1
+    after = await raw(tickets) or {}
+    assert (after["title"], after["updated_at"]) == ("b", before["updated_at"])
+
+
 async def test_a_rewrite_that_keeps_updated_at_may_repair_it(client: dynamoxy.Client) -> None:
     tickets = await make(client, Ticket)
     repaired = datetime(2020, 1, 1, tzinfo=UTC)
@@ -803,7 +1012,8 @@ async def test_an_overridden_save_sees_the_condition_of_the_caller(client: dynam
     tickets.journal = []
     condition = Ticket.status == "open"
     await tickets.patch(Ticket.ticket_id.eq("1"), {"title": "b"}, fields=ALL_FIELDS, condition=condition)
-    assert tickets.journal == [("save", condition)]
+    ((_, seen),) = tickets.journal
+    assert "'open'" in seen
 
 
 @modelled

@@ -422,7 +422,7 @@ async def test_an_item_that_keeps_changing_fails_after_some_attempts(
     before_each_write(notes.client, update, times=1000)
     with pytest.raises(dynamoxy.ConditionalCheckFailedError) as caught:
         await notes.rewrite(raise_level)
-    assert "a before_save hook, writes it itself" in caught.value.__notes__[0]
+    assert "a before_save hook or an overridden save() writes it itself" in caught.value.__notes__[0]
     failures: list[tuple[type, str]] = []
     result = await notes.rewrite(raise_level, on_error=lambda error, note: failures.append((type(error), note.note_id)))
     assert (result.failed, result.read) == (1, 2)

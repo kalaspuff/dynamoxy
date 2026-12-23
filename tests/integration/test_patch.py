@@ -1240,7 +1240,7 @@ async def test_a_stale_instance_does_not_refuse_what_the_item_accepts(client: dy
     with pytest.raises(dynamoxy.VersionConflictError, match="expected version"):
         await versioned.patch(held, {"end": 3}, fields=ALL_FIELDS)
     await versioned.delete(dynamoxy.attr(VersionedSlot.id).eq("1"))
-    with pytest.raises(dynamoxy.VersionConflictError, match="was deleted"):
+    with pytest.raises(dynamoxy.ItemNotFoundError):
         await versioned.patch(held, {"end": 3}, fields=ALL_FIELDS)
 
 

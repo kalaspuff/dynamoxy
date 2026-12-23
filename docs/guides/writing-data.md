@@ -306,12 +306,14 @@ request may change, and `tx.save()` it.
 ### Patches of models with rules or hooks
 
 A model with rules of the whole item, or with `before_save` hooks (its own or the client's, which may encrypt or
-normalize what is stored), cannot be patched without its item. `patch()` then does what you would write by hand, without the race: it reads the item, assigns the values, and calls `save()`, which here writes only the attributes that changed.
+normalize what is stored), cannot be patched without its item. `patch()` then does what you would write by hand, without the race: it reads the item, assigns the values, and calls `save()`, which here writes only the attributes that changed. What a
+read only shows in another form (a field that an `after_load` hook masks, a default that the item lacks) is not stored, unless the patch names it.
 
 - **Hooks and overrides** are `save()`'s: `before_save` and `after_save` run, `before_update` and `after_update` do not. A
   repository that overrides `save()` sees these patches, one that overrides `update()` sees those of other models.
-  An override may write the instance with `update()` too, best after `super().save()`: an `update()` makes the instance the
-  item as stored, so before it, changes not saved yet are lost, as in any `save()`. An audit is
+  The `condition=` that the override is given says that the item is still the one that was read: pass it on to
+  whatever writes the item, or another writer's change can be lost. An `update()` of the item before `super().save()` makes that
+  condition fail, so update after it. An audit is
   best kept in client-level `after_save` and `after_update` hooks: they also run when the same patch is made again after a cancellation
   and finds that it was applied, which writes nothing and calls no `save()`.
 - **Other writers** keep their changes. The write is made on condition that the item is the one that was read. When it is
@@ -327,7 +329,7 @@ normalize what is stored), cannot be patched without its item. `patch()` then do
   once, load the item, assign the fields that the request may change, and `tx.save()` it in `client.transaction(token=...)`.
 - **An instance** given as the target is not changed until the patch is stored, and becomes the item as stored then; what you
   changed on it and did not save is not written. If another writer changed the item since it was loaded, a model with a version
-  raises `VersionConflictError`.
+  raises `VersionConflictError`; when the item is gone, every model raises `ItemNotFoundError`.
 
 It costs one consistent read more than other patches, and needs the permission `dynamodb:GetItem`. A dynamoxy error of an `after_save` hook is an
 `AfterHookError`: the patch is stored ([hooks](modeling.md#lifecycle-hooks)).

@@ -332,12 +332,13 @@ class Rewrite[M]:
         """Rewrites one item, and counts what became of it."""
         changed: Any = None  # what is saved: on_error is given it
 
-        async def change(item: dict[str, Any]) -> tuple[M, dict[str, Any]] | None:
+        async def change(item: dict[str, Any]) -> tuple[M, dict[str, Any], dict[str, Any]] | None:
             nonlocal changed
             made = await self._changed(item)
-            if made is not None:
-                changed = made[0]
-            return made
+            if made is None:
+                return None
+            changed, base = made
+            return changed, base, {}  # what an after_load hook upgraded is written
 
         edit = Edit(self._repository, keep_updated_at=self._keep_updated_at)
         failure = await edit.run(item, change)
@@ -345,11 +346,11 @@ class Rewrite[M]:
             await self._fail(failure, changed, written=edit.written)
         elif edit.written:
             self._written += 1
-        elif edit.gone or edit.basis is not None:  # deleted meanwhile, or nothing to write
+        elif edit.gone or edit.state is not None:  # deleted meanwhile, or nothing to write
             self._skipped += 1
 
     async def _changed(self, item: dict[str, Any]) -> tuple[M, dict[str, Any]] | None:
-        """What the application's functions make of a stored item, and the item that it is a change of.
+        """What the application's functions make of a stored item, for :meth:`Edit.run`.
 
         ``None``: there is nothing to save, and the item was counted.
 
@@ -383,7 +384,9 @@ class Rewrite[M]:
             self._skipped += 1
             return None
         self._check_returned(changed, key, "the transform")
-        current = repository._stored(changed)
+        state = schema.state(changed)  # another table's item is not what this one holds
+        ours = state is not None and state.repository is not None and repository.shares_table(state.repository)
+        current = repository._stored(changed) if ours else None
         version = schema.version_field
         tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
         if current and any(current.get(name) != before.get(name) for name in tells):

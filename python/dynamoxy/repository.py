@@ -56,7 +56,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
-from dynamoxy._editing import Edit, differences, render, unchanged
+from dynamoxy._editing import Edit, Unchanged, differences, encoded, render, unchanged
 from dynamoxy._patching import (
     EMPTY_PATCH,
     AllFields,
@@ -145,7 +145,6 @@ from dynamoxy.schema import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
 
-    from dynamoxy._editing import Basis
     from dynamoxy._rewriting import Place
     from dynamoxy.client import Client
     from dynamoxy.query import DecodeErrorHandler
@@ -1347,7 +1346,7 @@ class Repository[M]:
         *,
         version_seed: str | None = None,
         write_seed: str | None = None,
-        keep_updated_at: bool = False,
+        edited: Unchanged | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
         """Validates and computes the stored item. Returns (item, changes to apply, expected version).
 
@@ -1366,8 +1365,9 @@ class Repository[M]:
             if schema.created_at_field is not None and values.get(schema.created_at_field.name) is None:
                 changes[schema.created_at_field.name] = now
             updated_at = schema.updated_at_field
-            if updated_at is not None and not (keep_updated_at and values.get(updated_at.name) is not None):
-                changes[updated_at.name] = now
+            if updated_at is not None:
+                kept = edited.updated_at if edited is not None else None
+                changes[updated_at.name] = now if kept is None else kept
         expected: str | None = None
         if schema.version_field is not None:
             expected = values.get(schema.version_field.name)
@@ -1478,20 +1478,9 @@ class Repository[M]:
         undeclared = {name: value for name, value in stored.items() if name not in declared}
         return {**undeclared, **item} if undeclared else item
 
-    def _basis(self, state: ModelState | None) -> Basis | None:
-        """The item that ``rewrite()`` or ``patch()`` saves the instance on, for a write to its table (ADR 0057).
-
-        An overridden ``save()`` may write the instance to another table, or by another client, too.
-        """
-        basis = state.basis if state is not None else None
-        if basis is None or basis.repository.client is not self.client:
-            return None
-        return basis if basis.repository.table_name == self.table_name else None
-
-    def _open_basis(self, state: ModelState | None, mode: str) -> Basis | None:
-        """The same, if the write is the ``save()`` that it is for."""
-        basis = self._basis(state)
-        return basis if basis is not None and basis.open and mode != "create" else None
+    def shares_table(self, other: Repository[Any]) -> bool:
+        """Whether ``other`` reads and writes the same table by the same client."""
+        return self.client is other.client and self.table_name == other.table_name
 
     def _apply(self, instance: M, changes: Mapping[str, Any], item: dict[str, Any] | None) -> None:
         adapter = self.schema.adapter
@@ -1502,9 +1491,6 @@ class Repository[M]:
             state.stored = dict(item) if item is not None else None
             state.repository = self
             state.behind = False
-            basis = self._basis(state)
-            if basis is not None:
-                basis.moved(item)
 
     @staticmethod
     def _guarded(old: Mapping[str, Any], specs: Iterable[FieldSpec]) -> dict[str, Any]:
@@ -1652,7 +1638,7 @@ class Repository[M]:
         hooks = self.client.hooks
         fresh = prepared is not None
         state = schema.state(instance)
-        basis = self._open_basis(state, mode)
+        edited = condition if isinstance(condition, Unchanged) and condition.saves(self, state, mode) else None
         # The instance's values when a put of a transaction was called (copies), for settling it
         # later (ADR 0046); a put alone takes them only if it is kept pending (_WritePlan.keep_snapshot).
         snapshot = None if standalone else {name: _copied(schema.adapter.get(instance, name)) for name in schema.fields}
@@ -1661,22 +1647,14 @@ class Repository[M]:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
             if not hooked and hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context(mode))
-            keep = basis is not None and basis.keep_updated_at
-            prepared = self._prepare(
-                instance, mode, version_seed=version_seed, write_seed=write_seed, keep_updated_at=keep
-            )
-        if basis is not None:
-            write = self._plan_changes(instance, mode, as_condition(condition), basis, prepared, standalone=standalone)
+            prepared = self._prepare(instance, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
+        if edited is not None:
+            write = self._plan_changes(instance, mode, edited, prepared, standalone=standalone)
             write.owner, write.call = instance, ((), condition, False)
             write.snapshot, write.called = snapshot, called
             return write
         item, changes, expected = prepared
         key = schema.key_values(item)
-        edited = self._basis(state)
-        if state is not None and edited is not None:
-            identity = schema._key_identity
-            if identity(key) != identity(schema.key_values(edited.item)):
-                state.basis = None  # a create() of a copy, another item than the one that the edit saves
         loaded = state.stored if state is not None and state.loaded else None
         assert schema.partition_key is not None
         partition = schema._path(schema.partition_key.attribute)
@@ -1816,7 +1794,7 @@ class Repository[M]:
         """
         state = self.schema.state(instance)
         pending = list(state.pending or ()) if state is not None else []
-        edit = self._open_basis(state, mode) is not None
+        edit = isinstance(condition, Unchanged) and condition.saves(self, state, mode)
         write = await self._plan_put(instance, mode, condition, standalone=True, hooked=settling)
         if edit:
             assert state is not None
@@ -1867,46 +1845,50 @@ class Repository[M]:
         self,
         instance: M,
         mode: WriteMode,
-        condition: Condition | None,
-        basis: Basis,
+        edited: Unchanged,
         prepared: tuple[dict[str, Any], dict[str, Any], str | None],
         *,
         standalone: bool,
     ) -> _WritePlan:
         """Plans the ``save()`` of an instance that ``rewrite()`` or ``patch()`` changed (ADR 0057).
 
-        ``prepared`` as for any other ``save()``, but only the attributes that differ from ``basis`` are
-        written, on condition that the stored item is still that one. Without any, there is nothing to send (no
-        operations); with a ``condition``, a request that only checks it. In a transaction, which an overridden
-        ``save()`` may make, the item is always written.
+        ``prepared`` as for any other ``save()``, but only the attributes that differ from the item that was
+        ``edited`` are written, on condition that the stored item is still that one. Without any, there is nothing
+        to send (no operations); with a condition of the caller's, a request that only checks it. In a
+        transaction, which an overridden ``save()`` may make, the item is always written.
         """
         schema = self.schema
         hooks = self.client.hooks
         item, changes, expected = prepared
-        basis.planned = True
-        if basis.check is not None:
-            basis.check(item)
-        changed, writes = differences(schema, basis.item, item, keep_updated_at=basis.keep_updated_at)
+        base, condition = edited.item, edited.edit.condition
+        for name, value in edited.loaded.items():
+            if stored_identity(item.get(name)) == stored_identity(value):  # nobody changed it: it stays as stored
+                item.pop(name, None)
+                if name in base:
+                    item[name] = base[name]
+        if edited.edit.check is not None:
+            edited.edit.check(item)
+        edited.planned = True
+        changed, writes = differences(schema, base, item, keep_updated_at=edited.updated_at is not None)
         writes = writes or (not standalone and bool(changed))
         if not writes:
             changed = []
         key = schema.key_values(item)
         plan = _Plan()
         if writes or condition is not None or not standalone:
-            parts = [unchanged(schema, basis.item, changed)]
+            parts = [unchanged(schema, base, changed)]
             if condition is not None:
                 parts.append(condition)
             operation = render(self.table_name, key, item, changed, and_(*parts), standalone=standalone)
             plan.add(operation, ("item", mode))
         if writes and schema.unique_fields:
-            self._plan_guards(plan, basis.item, item, key, schema.unique_fields)
+            self._plan_guards(plan, base, item, key, schema.unique_fields)
 
         async def apply(attributes: dict[str, Any] | None, read: bool = True) -> None:
             if not writes:
                 return
-            basis.open = False
+            edited.written = True
             # The attributes that others added since are in what an update returns; a transaction returns nothing.
-            basis.moved(attributes or item)  # the instance may be a copy with a state of its own
             self._apply(instance, changes, attributes or item)
 
         async def after() -> None:
@@ -2137,11 +2119,6 @@ class Repository[M]:
         state = self.schema.state(instance) if instance is not None else None
         if state is not None:
             state.pending = None
-            basis = self._basis(state)
-            if basis is not None:
-                if write.prepared is not None:  # a save
-                    basis.open = False
-                basis.moved(item or (write.prepared[0] if write.prepared is not None else None))
         if item is None:
             if state is not None:
                 self._fall_behind(instance)
@@ -2191,9 +2168,6 @@ class Repository[M]:
         if unknown and (kept or write.write_id is not None):
             write.keep_snapshot()
             state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
-            basis = write.repository._basis(state)
-            if basis is not None:
-                basis.pending = write
             if write.applied:  # the instance holds what it left
                 write.repository._stand_on(write.owner, state.pending)
 
@@ -2702,9 +2676,6 @@ class Repository[M]:
                 attributes = await self._refreshed_after_commit(
                     write, stored_old, instance, actions_list, rendered_update, exact=exact, read=read
                 )
-            basis = self._basis(self.schema.state(instance))
-            if basis is not None and actions_list:
-                basis.moved(attributes)
             if attributes is not None:
                 self._assign_written(instance, attributes, "update", applied=bool(actions_list))
 
@@ -3201,7 +3172,7 @@ class Repository[M]:
         key = self._write_key(target)
         settled: tuple[_WritePlan, dict[str, Any]] | None = None
 
-        async def change(item: dict[str, Any]) -> tuple[M, dict[str, Any]] | None:
+        async def change(item: dict[str, Any]) -> tuple[M, dict[str, Any], dict[str, Any]] | None:
             nonlocal settled
             earlier = self._own_pending(pending, item)
             if earlier is not None:
@@ -3213,46 +3184,43 @@ class Repository[M]:
                     return None
             elif version is not None and expected and item.get(version.attribute) != expected:
                 raise self._version_conflict(key, expected, item)
-            return patched(schema, self._load(copy.deepcopy(item)), given), item
-
-        def missing(found: dict[str, Any] | None) -> DynamoxyError:
-            if found is None and expected:
-                return self._version_conflict(key, expected, None)
-            return self._not_found(key, found, "does not exist")
+            instance = self._load(copy.deepcopy(item))
+            # Only what the patch names, and what is made of that, is stored although the item reads so already.
+            loaded = encoded(schema, instance)
+            for spec in schema.fields.values():
+                if spec.name in given or (
+                    spec.template is not None and not given.keys().isdisjoint(spec.template.fields)
+                ):
+                    loaded.pop(spec.attribute, None)
+            return patched(schema, instance, given), item, loaded
 
         stored = await self._get_raw(key)
         if stored is None or self._not_own(stored):
-            raise missing(stored)
+            raise self._not_found(key, stored, "does not exist")
         edit = Edit(self, condition=condition, check=lambda item: read_back(schema, item, self))
-        failure: BaseException | None = None
         try:
             failure = await edit.run(stored, change)
-        except BaseException as error:
-            failure = error
+            if failure is not None:
+                raise failure  # noqa: TRY301 - handled as what it raises itself
+        except BaseException:
+            if own is not None and state is not None:
+                self._keep_cut_patch(own, state, pending, edit, called, call)
             raise
-        finally:
-            if failure is not None and own is not None and state is not None and edit.basis is not None:
-                self._keep_cut_patch(own, state, pending, edit.basis, called, call)
-        if failure is not None:
-            raise failure
         if edit.gone:
-            raise missing(None)
+            raise self._not_found(key, None, "does not exist")
         if settled is not None and own is not None and state is not None:
             earlier, stored = settled
             self._assign_written(own, stored, "patch", applied=False)
             await self._end_settled(own, state, [write for write in pending if not write.is_same(earlier)], earlier)
             return own
-        basis = edit.basis
-        assert basis is not None
-        written = basis.left is not None
-        left = basis.left if basis.left is not None else basis.item
+        left = edit.left if edit.left is not None else edit.item
         if own is None:
-            return self._load_written(left, "patch", applied=written)
+            return self._load_written(left, "patch", applied=edit.written)
         assert state is not None
         try:
-            self._assign_written(own, left, "patch", applied=written)
+            self._assign_written(own, left, "patch", applied=edit.written)
         except Exception:
-            if written:
+            if edit.written:
                 state.pending = None
                 self._fall_behind(own)
             raise
@@ -3264,7 +3232,7 @@ class Repository[M]:
         own: M,
         state: ModelState,
         pending: list[_WritePlan],
-        basis: Basis,
+        edit: Edit[M],
         called: dict[str, Any],
         call: tuple[dict[str, Any], Condition | None],
     ) -> None:
@@ -3273,15 +3241,14 @@ class Repository[M]:
         One that was applied: ``own`` holds the item it left. One whose outcome its caller does not know
         stays pending, as an update does: the same patch again finds it (ADR 0046).
         """
-        if basis.left is not None:
+        if edit.written:
             state.pending = None
-            try:
-                self._assign_written(own, basis.left, "patch")
-            except Exception:  # noqa: BLE001 - the patch's own error is raised
-                self._fall_behind(own)
-        elif basis.written:  # by an overridden save(), and not read since
             self._fall_behind(own)
-        write = basis.pending
+            if edit.left is not None:
+                with contextlib.suppress(Exception):  # the patch's own error is raised
+                    self._assign_written(own, edit.left, "patch")
+        cut = (edit.state.pending if edit.state is not None else None) or ()
+        write = next((one for one in reversed(cut) if self.shares_table(one.repository)), None)
         if write is None:
             return
 
@@ -3300,7 +3267,7 @@ class Repository[M]:
         write.patch = call if write.prepared is not None else None
         write.snapshot = {name: _copied(value) for name, value in called.items()}
         state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
-        if basis.left is not None:
+        if edit.left is not None:
             self._stand_on(own, state.pending)
 
     @staticmethod

@@ -34,22 +34,31 @@ when another writer changed the item meanwhile (8 times at most). `rewrite()` ru
 whose function assigns the values.
 
 * **It is an ordinary `save()`** of a loaded instance: validation, hooks, guards, versions, `updated_at`, derived
-  attributes, immutable fields, write ids. Only the request differs. While an edit is open the instance's state has the item it
-  is made on (`ModelState.basis`), and the repository renders an `UpdateItem` of the attributes that differ from it.
-  So a `save()` that an application overrides to write the item and a journal entry in one transaction has the same condition.
-  One that writes the instance in another way too, or only (an `update()` with `changes()`), has that call's condition. The edit
-  follows such writes: a save after one is made on the item it left, and `patch()` returns, and `rewrite()` counts, the last.
-  What it writes by another client, to another table or under another key (a mirror, a history item) is an ordinary write.
+  attributes, immutable fields, write ids. Its `condition=` is that the item is still the one that was
+  read, with the caller's own. The condition also knows that item (`_editing.Unchanged`): the repository that saves the very
+  instance of the edit on it renders an `UpdateItem` of the attributes that differ.
   A separate "partial save" on the public API was left out: an application that wants one has `changes()`.
+* **An override that passes `condition=` on is never protected less than by a plain condition**, whatever it writes with it: an
+  `update()` with `changes()`, a transaction with a journal entry, a put of a copy, the condition combined with another. These are
+  ordinary writes on that condition. Writes of a copy, by another client, to another table or under another key (a
+  mirror, a history item) have nothing to do with the edit. Nor does the edit follow what an override writes besides: an
+  `update()` of the item before `super().save(condition=condition)` makes that fail. An earlier version kept the item in a hidden state of
+  the instance and followed such writes; each review found another one that it did not see. After the save the item is
+  read again when the instance does not tell what was stored, for what `patch()` returns and `rewrite()` counts.
 * **The condition covers what was read**: the write id, the unique values, the attributes that the write changes, those of the
   other fields (missing ones too) and the rest of the item, 100 at most, in this order. A field that nobody here changed may still
   have decided what the function or a validator did, so comparing only what is written is not enough. An attribute that the
-  condition cannot see (added since, declared by no field; or past the 100) is not named by the write either, and stays.
+  condition cannot see (added since, declared by no field; or past the 100) stays, unless the write changes it: of more than about
+  a hundred changes, those past the 100 can overwrite a change by a writer that leaves the write id.
 * **An item that does not change is not written**, and `after_save` hooks do not run. The write id, the version and
   `updated_at` alone are no change, nor are derived fields whose template names them, unless the item has no version or time
   yet, or a rewrite with `keep_updated_at=True` sets the time itself. A caller's `condition=` is still
   checked, by an `UpdateItem` that writes nothing. A field that a hook or a codec stores differently each time (a
   nonce) is a change on every write, as for every `save()`: a rewrite is how such fields get a new key.
+* **`patch()` stores what it names**, what is made of that, and what a hook or a validator changed then. A field that a read gives in
+  another form than stored (masked by an `after_load` hook, a default the item lacks, a time in another format) stays as
+  stored, unless it is saved in a third form. `rewrite()` stores these: an upgrade in `after_load`, a new default and a new format
+  are what a function that returns every item is for, and nothing tells them from what the function set.
 * **More changes than an expression takes** (4 KB) are a put of the whole item on the same condition. Splitting them would
   show readers half of a change.
 * **`patch()` of a model with such rules is a `save()`** of an instance of its own. So `before_save` and `after_save` hooks run,
@@ -78,7 +87,7 @@ whose function assigns the values.
   still compares values, since its actions go into an `update()` of the application's.
 * A write sends the new value of what changed and the old one of what is compared. Its capacity is that of a put: DynamoDB
   charges an update for the whole item. An item that needs nothing costs its read only.
-* What another writer changes past the 100 compared attributes is kept, but not seen: a rule was then checked with the older value.
+* What another writer changes past the 100 compared attributes is not seen: a rule was then checked with the older value.
   Only the put of more than 4 KB of changes can still lose an attribute that the condition does not see.
 * A guarded write (unique fields) is a transaction, which returns no item: the instance after a `patch()` does not hold what
   others added since the read, as after an `update()`.
