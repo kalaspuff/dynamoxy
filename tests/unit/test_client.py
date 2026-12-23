@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import logging
+import sys
 import traceback
 import typing
 import warnings
@@ -744,6 +746,29 @@ async def test_an_error_keeps_no_core_client(traced: bool) -> None:
             kept = [name for name, value in frame.f_locals.items() if isinstance(value, _core.CoreClient)]
             assert not kept, f"{frame.f_code.co_qualname} keeps the core client in {kept}"
     assert seen > 10
+
+
+async def test_a_cancelled_close_keeps_no_core_client() -> None:
+    """Also not through the event pump it was ending, whose task keeps the traceback it ended with."""
+    async with testing.memory_client() as client:
+        core = client._core_client
+        assert core is not None
+        client.on("operation.failed", lambda event: asyncio.sleep(60))
+        with pytest.raises(dynamoxy.ResourceNotFoundError):
+            await client.table("missing").get({"pk": "a"})
+
+        kept: list[BaseException] = []
+        try:
+            async with asyncio.timeout(0.01):
+                await client.close()
+        except TimeoutError as error:
+            kept.append(error)
+        assert kept
+        assert client.closed
+        references = sys.getrefcount(core)
+        kept.clear()
+        gc.collect()  # the error and the frame of close() refer to each other
+        assert sys.getrefcount(core) == references, "the error of close() kept the core client"
 
 
 async def test_a_call_refused_while_the_client_closes_keeps_no_core_client() -> None:
