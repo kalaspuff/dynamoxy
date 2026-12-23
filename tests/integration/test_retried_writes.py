@@ -531,3 +531,233 @@ async def test_a_field_assigned_while_a_cut_write_was_in_flight_is_a_change_sinc
     await player.save()  # settles the update, and keeps the name assigned since it was called
     stored = await players.get_or_raise(Player.player_id.eq("p1"), consistent=True)
     assert (stored.name, stored.score, player.name) == ("Bo", 3, "Bo")
+
+
+# ---- settling transactions: what the items show ---------------------------------------------------
+
+
+class Ticket(Model, table="retried-tickets"):
+    """A version and no timestamps: planned again with its token, a write is the same request."""
+
+    ticket_id: Attr[str] = partition_key()
+    seat: Attr[str] = field(default="")
+    version: Attr[str] = dynamoxy.version()
+
+
+class Unmarked(Model, table="retried-tickets", write_ids=False):
+    """Items that store no write id."""
+
+    ticket_id: Attr[str] = partition_key()
+    seat: Attr[str] = field(default="")
+
+
+NO_DELAYS = dynamoxy.RetryPolicy(max_attempts=3, base_delay=0, max_delay=0, throttle_base_delay=0, throttle_max_delay=0)
+
+
+def lose_then_throttle(client: dynamoxy.Client) -> None:
+    """The next transaction is applied and its response lost; its other attempts are throttled."""
+    testing.inject_fault(client, operation="TransactWriteItems", lose_response=True)
+    testing.inject_fault(client, operation="TransactWriteItems", error="throttling", times=2)
+
+
+@pytest.mark.parametrize("kind", ["create", "put", "save", "update"])
+async def test_a_versioned_write_planned_again_with_its_token_is_the_same_request(
+    client: dynamoxy.Client, kind: str
+) -> None:
+    await client.create_tables(Ticket)
+    sent: list[object] = []
+
+    async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "TransactWriteItems":
+            sent.append(request.params["transact_items"])
+        return await call_next(request)
+
+    if kind == "update":
+        await client.model(Ticket).create(Ticket(ticket_id="t1"))
+    client.use(record)
+    for _ in range(2):
+        tx = client.transaction(token=t("same"))
+        ticket = Ticket(ticket_id="t1", seat="7A")
+        match kind:
+            case "create":
+                tx.create(ticket)
+            case "put":
+                tx.put(ticket)
+            case "save":
+                tx.save(ticket)
+            case _:
+                tx.update(Ticket.key(Ticket.ticket_id.eq("t1")), Ticket.seat.set("7A"))
+        await tx.commit()  # the second is answered as the first: DynamoDB refuses another request
+    assert sent[0] == sent[1]
+    assert (await client.model(Ticket).get_or_raise(Ticket.ticket_id.eq("t1"), consistent=True)).seat == "7A"
+
+
+async def test_a_repeated_put_does_not_replace_a_later_write_of_its_transaction() -> None:
+    # After DynamoDB forgot the token: an item that still holds the id settles the repeat as a
+    # whole, so its other writes are not applied over what other writers stored since.
+    async with testing.memory_client(tables=(Counter,)) as client:
+        counters = client.model(Counter)
+        testing.set_time(client, 1_000_000)
+
+        async def request() -> None:
+            async with client.transaction(token="tx-1") as tx:
+                tx.put(Counter(counter_id="c1", hits=1))
+                tx.update(Counter.key(Counter.counter_id.eq("c2")), Counter.hits.add(1), upsert=True)
+
+        await request()
+        await counters.update(Counter.key(Counter.counter_id.eq("c2")), Counter.hits.add(10))
+        testing.advance_time(client, 11 * 60)
+        await request()
+        assert (await counters.get_or_raise(Counter.counter_id.eq("c2"))).hits == 11, "applied once"
+
+
+async def test_an_item_written_since_is_forgotten_by_a_settled_transactions_instance(client: dynamoxy.Client) -> None:
+    await client.create_tables(Player)
+    players = client.model(Player)
+    for player_id in ("p0", "p1", "p2"):
+        await players.create(Player(player_id=player_id, name="Ada"))
+
+    async def load(player_id: str) -> Player:
+        return await players.get_or_raise(Player.player_id.eq(player_id), consistent=True)
+
+    async def request(gone: Player, first: Player, second: Player) -> None:
+        async with client.transaction(token=t("tx-1")) as tx:
+            tx.delete(gone).update(first, Player.score.add(1)).update(second, Player.score.add(1))
+
+    gone = await load("p0")
+    stale_first, stale_second = await load("p1"), await load("p2")
+    await request(await load("p0"), await load("p1"), await load("p2"))
+    # Another writer writes p2; the request is made again with instances read before the first.
+    await players.update(Player.key(Player.player_id.eq("p2")), Player.name.set("Bo"))
+    await request(gone, stale_first, stale_second)
+    first, second = await load("p1"), await load("p2")
+    assert (first.score, second.score) == (1, 1), "applied once"
+    assert (stale_first.score, stale_first.version, stale_first.is_loaded) == (1, first.version, True)
+    assert not stale_second.is_loaded, "its item is another writer's now"
+    assert not gone.is_loaded
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await stale_second.save()
+    assert (await load("p2")).name == "Bo"
+
+
+async def test_a_token_of_deletes_settles_only_when_every_item_is_gone(client: dynamoxy.Client) -> None:
+    # Two deletes that are another request when made again (a condition changed): applied if both items are gone.
+    await client.create_tables(Counter)
+    counters = client.model(Counter)
+    for counter_id in ("c1", "c2"):
+        await counters.create(Counter(counter_id=counter_id))
+
+    async def request(hits: int) -> None:
+        async with client.transaction(token=t("tx-1")) as tx:
+            for counter_id in ("c1", "c2"):
+                tx.delete(
+                    Counter.key(Counter.counter_id.eq(counter_id)),
+                    condition=Counter.hits.not_exists() | (Counter.hits < hits),
+                    model=Counter,
+                )
+
+    await request(5)
+    await request(6)
+    await counters.create(Counter(counter_id="c2"))  # stored again: the token's transaction did not leave this
+    with pytest.raises(dynamoxy.IdempotentParameterMismatchError):
+        await request(7)
+    assert await counters.exists(Counter.counter_id.eq("c2"), consistent=True)
+
+
+async def test_a_write_of_another_kind_with_a_used_token_does_not_settle_by_missing_items(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(Counter)
+    counters = client.model(Counter)
+    async with client.transaction(token=t("tx-1")) as tx:
+        tx.put(Counter(counter_id="c1"))
+    other = client.transaction(token=t("tx-1"))
+    other.delete(Counter.key(Counter.counter_id.eq("c8")), model=Counter)
+    other.put(Counter(counter_id="c9"))
+    with pytest.raises(dynamoxy.IdempotentParameterMismatchError):
+        await other.commit()
+    assert not await counters.exists(Counter.counter_id.eq("c9"), consistent=True)
+
+
+async def test_an_unknown_commit_settles_by_any_item_that_stores_an_id() -> None:
+    async with testing.memory_client(tables=(Ticket,), retry=NO_DELAYS) as client:
+        tickets, unmarked = client.model(Ticket), client.model(Unmarked)
+        await tickets.create(Ticket(ticket_id="t0"))
+        events = settled_events(client)
+        lose_then_throttle(client)
+        async with client.transaction() as tx:  # the first two store no id
+            tx.delete(Ticket.key(Ticket.ticket_id.eq("t0")), model=Ticket)
+            tx.put(Unmarked(ticket_id="t1"))
+            tx.create(Ticket(ticket_id="t2"))
+        assert len(events) == 1
+        # Without any id in its items, it stays unknown, whatever they hold.
+        lose_then_throttle(client)
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+            async with client.transaction() as tx:
+                tx.put(Unmarked(ticket_id="t3"))
+        assert await unmarked.exists(Unmarked.ticket_id.eq("t3"))
+
+
+async def test_a_commit_whose_settling_read_fails_stays_pending_on_its_instances() -> None:
+    async with testing.memory_client(tables=(Ticket, Counter), retry=NO_DELAYS) as client:
+        tickets = client.model(Ticket)
+        ticket = await tickets.create(Ticket(ticket_id="t1"))
+        ticket.seat = "7A"
+        lose_then_throttle(client)
+        testing.inject_fault(client, operation="GetItem", error="throttling", times=3)
+        tx = client.transaction().put(Unmarked(ticket_id="t2"))  # stores no id: nothing pending
+        tx.put(Counter(counter_id="c1")).save(ticket)
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError):  # not the read's ThrottlingError
+            await tx.commit()
+        testing.clear_faults(client)
+        ticket.seat = "8B"
+        await ticket.save()  # its version is the lost commit's: settled, not a VersionConflictError
+        assert (await tickets.get_or_raise(Ticket.ticket_id.eq("t1"))).seat == "8B"
+
+
+async def test_reads_that_plan_or_settle_a_write_are_strongly_consistent() -> None:
+    # An eventually consistent read may miss the write it looks for, and plan guards on old values.
+    async with testing.memory_client(tables=(User, Ticket, Counter), retry=NO_DELAYS) as client:
+        reads: list[bool] = []
+
+        async def record(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            if request.operation == "GetItem":
+                reads.append(request.params["consistent_read"])
+            return await call_next(request)
+
+        client.use(record)
+        users, counters = client.model(User), client.model(Counter)
+
+        async def read_by(write: object) -> list[bool]:
+            reads.clear()
+            await write  # type: ignore[misc]
+            return list(reads)
+
+        async def settled_transaction() -> None:
+            lose_then_throttle(client)
+            async with client.transaction() as tx:
+                tx.put(Counter(counter_id="c1"))
+
+        async def repeated_transaction(hits: int) -> None:
+            async with client.transaction(token="tx-1") as tx:
+                tx.put(Counter(counter_id="c2", hits=hits))
+
+        async def repeated_delete(hits: int) -> None:
+            async with client.transaction(token="tx-2") as tx:
+                tx.delete(Counter.key(Counter.counter_id.eq("c2")), condition=Counter.hits < hits, model=Counter)
+
+        async def settled_put() -> None:
+            testing.inject_fault(client, operation="PutItem", lose_response=True)
+            testing.inject_fault(client, operation="PutItem", error="throttling", times=2)
+            await counters.put(Counter(counter_id="c3"))
+
+        by_key = User.key(User.user_id.eq("u1"))
+        await repeated_transaction(1)
+        assert await read_by(settled_transaction()) == [True]
+        assert await read_by(repeated_transaction(2)) == [True, True]
+        await repeated_delete(5)
+        assert await read_by(repeated_delete(6)) == [True]
+        assert await read_by(settled_put()) == [True]
+        assert await read_by(users.put(User(user_id="u1", email="a@example.com", name="Ada"))) == [True]
+        assert await read_by(users.update(by_key, User.email.set("b@example.com"))) == [True, True]
+        assert await read_by(users.delete(by_key)) == [True]
