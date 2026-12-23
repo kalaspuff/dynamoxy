@@ -29,7 +29,10 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    `dynamoxy.set_default_client(client)` in a web app's lifespan, or `with dynamoxy.use(client):`
    per test.
 4. **The write that states the intent** (5): `create` (new only), `save` (version-checked),
-   `update` with atomic actions (`User.visits.add(1)`), `put` (overwrite), `delete`.
+   `update` with atomic actions (`User.visits.add(1)`), `put` (overwrite), `delete`. A PATCH body or
+   form: `users.patch(key, body.model_dump(exclude_unset=True), fields=[User.name, ...])`, never
+   `setattr()`/`getattr()` over request names. Only what changed on a loaded instance:
+   `user.update(*dynamoxy.changes(user))` (`[]` when nothing did: skip the update).
 5. **Keys** (3, 4): every query needs a partition key value; add a `GlobalIndex` per access pattern,
    never `scan()` on request paths. Give keys as values of fields
    (`users.get(User.user_id.eq("u1"))`, which type checkers check), or of the fields key templates

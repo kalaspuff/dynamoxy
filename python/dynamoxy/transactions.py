@@ -26,6 +26,7 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Never, Self, overload
 
+from dynamoxy._rewriting import sending
 from dynamoxy._utils import request_identity
 from dynamoxy.client import renewed_deadline
 from dynamoxy.errors import (
@@ -387,12 +388,13 @@ class Transaction:
         settled: dict[int, dict[str, Any] | None] | None = None  # by plan: its item, when settled
         if operations:
             try:
-                await self.client.call(
-                    "transact_write_items",
-                    "TransactWriteItems",
-                    transact_items=operations,
-                    client_request_token=self._request_token,
-                )
+                with sending():
+                    await self.client.call(
+                        "transact_write_items",
+                        "TransactWriteItems",
+                        transact_items=operations,
+                        client_request_token=self._request_token,
+                    )
             except TransactionCanceledError as error:
                 if self.token is None or not self._applied_before(error, owners):
                     self._explain(error, owners)
@@ -423,6 +425,8 @@ class Transaction:
                 # write pending, which its next write settles (ADR 0046).
                 self._keep_pending(plans)
                 raise
+        for planned in plans:
+            planned.note_applied()
         # Every write was made: every instance is final before the first after_* hook runs, also
         # when a read-back (an update that checked no version) fails or is cancelled. A cancelled
         # one leaves the instances after it without a read-back (they forget their stored copy).

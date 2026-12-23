@@ -68,6 +68,14 @@ async def reads(client: dynamoxy.Client) -> None:
         client, dynamoxy.attr(ArticleRecord.author).eq("ada"), index=ArticleRecord.by_author
     )
     assert_type(by_author, dynamoxy.Query[ArticleRecord])
+    records = client.model(ArticleRecord)
+    assert_type(
+        await records.patch(record, {"title": "Hi"}, fields=[ArticleRecord.title, dynamoxy.attr(ArticleRecord.author)]),
+        ArticleRecord,
+    )
+    await records.patch(record, {"title": "Hi"}, fields=[3])  # type: ignore[list-item]
+    assert_type(dynamoxy.changes(record), list[dynamoxy.UpdateAction[ArticleRecord]])
+    await record.update(*dynamoxy.changes(record))
     with dynamoxy.use(client):
         assert_type(await Draft.get_or_raise(dynamoxy.attr(Draft.article_id).eq("a2")), Draft)
         assert_type(await Draft.batch_get([dynamoxy.attr(Draft.article_id).eq("a2")]), list[Draft])

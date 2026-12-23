@@ -784,16 +784,15 @@ class Table:
     async def wait_until_active(self, *, timeout: float | timedelta = 300.0) -> TableDescription:
         """Waits until the table and its global indexes are ``ACTIVE`` (``timeout`` in seconds)."""
         limit = seconds(timeout, "timeout", allow_zero=True)
-        core = await self.client._core()
-        raw = await core.wait_for_table(self.physical_name, exists=True, timeout=limit)
+        # The core client in no local: an error's traceback would keep it (see Client._perform()).
+        raw = await (await self.client._core()).wait_for_table(self.physical_name, exists=True, timeout=limit)
         assert raw is not None
         return TableDescription.from_core(raw)
 
     async def wait_until_deleted(self, *, timeout: float | timedelta = 300.0) -> None:
         """Waits until the table no longer exists (``timeout`` in seconds)."""
         limit = seconds(timeout, "timeout", allow_zero=True)
-        core = await self.client._core()
-        await core.wait_for_table(self.physical_name, exists=False, timeout=limit)
+        await (await self.client._core()).wait_for_table(self.physical_name, exists=False, timeout=limit)
 
     async def update_settings(
         self,

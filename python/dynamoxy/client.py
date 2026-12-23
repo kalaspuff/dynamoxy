@@ -628,6 +628,7 @@ class Client:
             # metrics() keeps answering with the counters as they were.
             self._closed_metrics = MetricsSnapshot.from_core(core.metrics())
             self._core_client = None
+        del core  # as in _perform(): the traceback of a cancelled close() keeps this frame
         self._models.clear()
         self.events.emit(EventKind.CLIENT_CLOSED, "client closed")
         if cancelled is not None:
@@ -645,6 +646,7 @@ class Client:
         core = self._core_client  # read once: close() of another thread may clear it
         if core is not None:
             self._dispatch_buffered(core)
+        del core  # as in _perform(): the traceback of a cancelled wait keeps this frame
         await self.events.drain()
 
     @property
@@ -797,28 +799,35 @@ class Client:
         self, method: str, operation: str, table: str | None, model: type[Any] | None, params: dict[str, Any]
     ) -> tuple[Any, tuple[int, int, int, float]]:
         core = self._core_client
-        if core is None or self._closed:
-            core = await self._core()
-        limit = _DEADLINE.get()
-        if limit is not None:  # in a dynamoxy.deadline() block: the call ends by it
-            core = core.with_deadline(max(0.0, limit[0] - time.monotonic()))
-        if self._recorder.recording_tracer() is not None:
-            return await self._perform_traced(core, method, operation, table, model, params)
-        started = time.perf_counter()
         try:
-            output, stats = await getattr(core, method)(**params)
-        except DynamoxyError as error:
-            if isinstance(error, ResourceNotFoundError):
-                self._name_missing_table(error, operation, table, model, params)
-            self._failed(core, operation, table, model, started, error)
-            raise
-        self._name_batch_error(output, operation, table, model, params)
-        incomplete = _incomplete(method, output, stats)
-        if incomplete is not None:
-            self._finish(core, _success_record(operation, table, model, params, output, stats, incomplete), incomplete)
+            if core is None or self._closed:
+                core = await self._core()
+            limit = _DEADLINE.get()
+            if limit is not None:  # in a dynamoxy.deadline() block: the call ends by it
+                core = core.with_deadline(max(0.0, limit[0] - time.monotonic()))
+            if self._recorder.recording_tracer() is not None:
+                return await self._perform_traced(core, method, operation, table, model, params)
+            started = time.perf_counter()
+            try:
+                output, stats = await getattr(core, method)(**params)
+            except DynamoxyError as error:
+                if isinstance(error, ResourceNotFoundError):
+                    self._name_missing_table(error, operation, table, model, params)
+                self._failed(core, operation, table, model, started, error)
+                raise
+            self._name_batch_error(output, operation, table, model, params)
+            incomplete = _incomplete(method, output, stats)
+            if incomplete is not None:
+                self._finish(
+                    core, _success_record(operation, table, model, params, output, stats, incomplete), incomplete
+                )
+                return output, stats
+            self._succeeded(core, operation, table, model, params, output, stats)
             return output, stats
-        self._succeeded(core, operation, table, model, params, output, stats)
-        return output, stats
+        finally:
+            # The traceback of an error keeps this frame: one that an application keeps (a logger,
+            # sys.last_exc) would keep the connections of a client it has closed since.
+            del core
 
     async def _perform_traced(
         self,
@@ -831,22 +840,25 @@ class Client:
     ) -> tuple[Any, tuple[int, int, int, float]]:
         started = time.perf_counter()
         native = getattr(core, method)
-        with self._recorder.span(operation, table, params) as span:
-            try:
-                output, stats = await native(**params)
-            except DynamoxyError as error:
-                if isinstance(error, ResourceNotFoundError):
-                    self._name_missing_table(error, operation, table, model, params)
-                entry = _failure_record(operation, table, model, started, error)
-                self._recorder.finish_span(span, None, entry, error)
-                self._finish(core, entry, error)
-                raise
-            self._name_batch_error(output, operation, table, model, params)
-            incomplete = _incomplete(method, output, stats)
-            entry = _success_record(operation, table, model, params, output, stats, incomplete)
-            self._recorder.finish_span(span, output, entry, incomplete)
-        self._finish(core, entry, incomplete, returns_rows=_returns_rows(operation, params))
-        return output, stats
+        try:
+            with self._recorder.span(operation, table, params) as span:
+                try:
+                    output, stats = await native(**params)
+                except DynamoxyError as error:
+                    if isinstance(error, ResourceNotFoundError):
+                        self._name_missing_table(error, operation, table, model, params)
+                    entry = _failure_record(operation, table, model, started, error)
+                    self._recorder.finish_span(span, None, entry, error)
+                    self._finish(core, entry, error)
+                    raise
+                self._name_batch_error(output, operation, table, model, params)
+                incomplete = _incomplete(method, output, stats)
+                entry = _success_record(operation, table, model, params, output, stats, incomplete)
+                self._recorder.finish_span(span, output, entry, incomplete)
+            self._finish(core, entry, incomplete, returns_rows=_returns_rows(operation, params))
+            return output, stats
+        finally:
+            del core, native  # as in _perform()
 
     def _outcome_unknown(self, message: str, *, table: str | None, operation: str = "TransactWriteItems") -> Exception:
         """The error of a write whose item could not be read to tell its outcome, reported as the core does."""
@@ -1438,8 +1450,9 @@ async def _pump(client: weakref.ref[Client], core: CoreClient) -> None:
         current = client()
         if current is not None:
             current._dispatch_buffered(core)
-        # The cancelled task keeps this frame in its traceback, and weakref.finalize keeps the task.
-        del current
+        # The cancelled task keeps this frame in its traceback, and weakref.finalize keeps the task,
+        # as does the traceback of a cancelled close().
+        del current, core
         raise
 
 

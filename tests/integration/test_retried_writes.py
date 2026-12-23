@@ -911,3 +911,22 @@ async def test_a_write_settled_by_its_repetition_returns_and_runs_its_after_hook
     assert Audited.ran == ["save", "update", "update", "delete"]
     assert not await repository.exists(Audited.audit_id.eq("a1"), consistent=True)
     assert len(events) >= 2
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_update_of_a_versioned_instance_that_was_never_loaded_is_applied_once(client: dynamoxy.Client) -> None:
+    """It checks no version, so only the write id tells that the cut update was applied."""
+    users = client.model(User)
+    await users.create(User(user_id="u1", email="ada@x", name="Ada"))
+    unloaded = User(user_id="u1", email="ada@x", name="Ada")
+    assert unloaded.version is None
+    await cut(client, "UpdateItem", users.update(unloaded, User.visits.add(1)))
+    assert await users.update(unloaded, User.visits.add(1)) is unloaded
+    assert unloaded.visits == 1
+    assert (await users.get_or_raise(User.user_id.eq("u1"), consistent=True)).visits == 1
+
+    # Another update than the cut one is applied on the item that one left.
+    unloaded = User(user_id="u1", email="ada@x", name="Ada")
+    await cut(client, "UpdateItem", users.update(unloaded, User.visits.add(1)))
+    await users.update(unloaded, User.visits.add(5))
+    assert (await users.get_or_raise(User.user_id.eq("u1"), consistent=True)).visits == 7
