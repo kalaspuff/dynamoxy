@@ -87,6 +87,10 @@ class NoOffset(tzinfo):
     """A time zone that does not know its offset: such a datetime is naive."""
 
     @override
+    def __repr__(self) -> str:  # part of a test id, which every xdist worker must give alike
+        return "NoOffset()"
+
+    @override
     def utcoffset(self, dt: datetime | None) -> None:
         return None
 
