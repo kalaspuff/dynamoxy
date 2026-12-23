@@ -1250,6 +1250,9 @@ class _Reader[T]:
         claimed = 0  # the items the segments decoded and queued: at most the limit
         segments = iter(range(total))
         stopping = False  # set by the consumer before it cancels the workers
+        # What ended a worker, recorded before it is queued: when the other segments fill the
+        # limit first, it sits behind the last item, or its worker waits to queue it.
+        failures: list[BaseException] = []
 
         async def worker() -> None:
             nonlocal claimed
@@ -1260,12 +1263,21 @@ class _Reader[T]:
                     await read(segment)
             except asyncio.CancelledError as error:
                 if stopping:
-                    raise  # the consumer stopped: nobody reads the queue any more
-                # Anything else that cancelled this task (middleware runs in it), or a request
-                # that raised another task's cancellation: the consumer raises it.
+                    # The consumer stopped: nobody reads the queue any more. A second cancel
+                    # request still outstanding is another's (middleware runs in this task),
+                    # made before the consumer's; one that middleware withdrew (an expired
+                    # asyncio.timeout() it handles) is not counted.
+                    task = asyncio.current_task()
+                    if task is not None and task.cancelling() > 1:
+                        failures.append(error)
+                    raise
+                # Anything else that cancelled this task, or a request that raised another
+                # task's cancellation: the consumer raises it.
+                failures.append(error)
                 await queue.put(("error", error))
                 return
             except BaseException as error:  # noqa: BLE001 - forwarded to the consumer
+                failures.append(error)
                 await queue.put(("error", error))
                 return
             await queue.put(("done", None))
@@ -1311,23 +1323,14 @@ class _Reader[T]:
                             return
         finally:
             stopping = True
-            # Other segments may have filled the limit after a segment met an error or a
-            # cancellation that is not this reader's (middleware runs in the workers): it is queued
-            # behind the last item, or still pending in the worker. Raise it rather than drop it,
-            # as a read without background tasks would have.
-            missed: BaseException | None = None
-            if complete:
-                while not queue.empty():
-                    kind, value = queue.get_nowait()
-                    if kind == "error" and missed is None:
-                        missed = value
-                if missed is None and any(task.cancelling() for task in tasks if not task.done()):
-                    missed = asyncio.CancelledError()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            if missed is not None:
-                raise missed
+            # The other segments filled the limit after a segment met an error or a cancellation
+            # that is not this reader's: raise it rather than drop it, as a read without
+            # background tasks would have.
+            if complete and failures:
+                raise failures[0]
 
     async def first(self) -> T | None:
         """The first item, or ``None``."""

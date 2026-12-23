@@ -172,27 +172,67 @@ async def test_a_background_task_that_raises_hands_the_error_to_the_reader(
     assert reported == []
 
 
-@pytest.mark.parametrize("after", [False, True], ids=["before-request", "after-answer"])
-async def test_a_cancellation_met_before_a_limited_parallel_scan_filled_its_limit_is_not_dropped(after: bool) -> None:
-    """The other segments fill the limit while the cancelled segment's cancellation is still on its
-    way: queued behind the last item, or pending in its task. The reader raises it all the same."""
+# How segment 0's middleware ends its request once the reader has its first item, the limit of the
+# scan, and whether the reader then raises (the error, a cancellation) or returns its items.
+SEGMENT_ENDINGS: list[Any] = [
+    pytest.param("cancel-before-request", LIMIT, asyncio.CancelledError, id="cancel-before-request"),
+    pytest.param("cancel-after-answer", LIMIT, asyncio.CancelledError, id="cancel-after-answer"),
+    # The queue holds 16 items: the worker waits to queue its error when the others filled it.
+    pytest.param("raise", 17, MiddlewareBug, id="raise-with-a-full-queue"),
+    # Middleware that cancels its own task and withdraws the cancellation (as an expired
+    # asyncio.timeout() it handles does) just as the reader stops: nothing to raise.
+    pytest.param("cancel-and-withdraw", LIMIT, None, id="cancel-and-withdraw"),
+]
+
+
+@pytest.mark.parametrize(("ending", "limit", "raised"), SEGMENT_ENDINGS)
+async def test_what_ends_a_segment_before_a_limited_parallel_scan_fills_its_limit_is_not_dropped(
+    ending: str, limit: int, raised: type[BaseException] | None
+) -> None:
+    """The other segments fill the limit while what ended segment 0 is still on its way to the reader:
+    queued behind the last item, waiting to be queued, or pending in its task. The reader raises it."""
     async with testing.memory_client(tables=(Event,)) as client:
         events = client.model(Event)
         # One partition per item: the memory backend splits a scan's segments by partition.
-        await events.batch_put([Event(stream=f"s{seq}", seq=seq, kind="k") for seq in range(40)])
-        release, fired = asyncio.Event(), asyncio.Event()
+        await events.batch_put([Event(stream=f"s{seq}", seq=seq, kind="k") for seq in range(60)])
+        release, fired, filled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        error = MiddlewareBug()
+        answered = 0  # the items the other segments' requests returned
 
         async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-            if request.operation != "Scan" or request.params.get("segment") != 0:
+            nonlocal answered
+            if request.operation != "Scan":
                 return await call_next(request)
+            if request.params.get("segment") != 0:
+                response = await call_next(request)
+                answered += len(response.output["items"])
+                if answered >= limit:
+                    filled.set()
+                return response
             await release.wait()  # until the reader has its first item
-            if not after:
+            await filled.wait()  # and the other segments' answers hold the rest
+            for _ in range(10):  # in which time their workers queue them (or wait to)
+                await asyncio.sleep(0)
+            task = asyncio.current_task()
+            assert task is not None
+            if ending == "raise":
                 fired.set()
-                asyncio.current_task().cancel()  # type: ignore[union-attr]
+                raise error
+            if ending == "cancel-and-withdraw":
+                task.cancel()
+                fired.set()  # the reader takes the rest of its items and stops, then:
+                try:
+                    await asyncio.sleep(0)
+                except asyncio.CancelledError:
+                    task.uncancel()
+                return await call_next(request)
+            if ending == "cancel-before-request":
+                fired.set()
+                task.cancel()
             response = await call_next(request)
-            if after:
+            if ending == "cancel-after-answer":
                 fired.set()
-                asyncio.current_task().cancel()  # type: ignore[union-attr]
+                task.cancel()
             await asyncio.sleep(0)
             return response
 
@@ -201,7 +241,7 @@ async def test_a_cancellation_met_before_a_limited_parallel_scan_filled_its_limi
         received: list[Event] = []
 
         async def read() -> None:
-            async for event in events.scan().page_size(2).segments(4).limit(LIMIT):
+            async for event in events.scan().page_size(2).segments(4).limit(limit):
                 received.append(event)
                 if len(received) == 1:
                     release.set()
@@ -209,8 +249,14 @@ async def test_a_cancellation_met_before_a_limited_parallel_scan_filled_its_limi
 
         with nothing_left_behind() as reported:
             reader = await outcome_of(read())
-            assert reader.cancelled(), "the segment's cancellation reaches the reader"
-            assert len(received) == LIMIT, "the other segments had filled the limit"
+            assert len(received) == limit, "the other segments had filled the limit"
+            if raised is asyncio.CancelledError:
+                assert reader.cancelled(), "the segment's cancellation reaches the reader"
+            elif raised is not None:
+                assert reader.exception() is error, "the segment's error reaches the reader"
+            else:
+                assert not reader.cancelled()
+                assert reader.exception() is None
             assert await settled(before) == set()
         assert reported == []
 
