@@ -71,7 +71,7 @@ _PAGE_UNITS = 128
 _ITEM_UNITS = 50
 
 
-def unchanged(schema: ModelSchema, stored: Mapping[str, Any]) -> Condition:
+def unchanged(schema: ModelSchema, stored: Mapping[str, Any], *, shared: bool = False) -> Condition:
     """The condition that an item is still ``stored``.
 
     It compares the write id (which every model write changes), the attributes of the model's
@@ -80,12 +80,17 @@ def unchanged(schema: ModelSchema, stored: Mapping[str, Any]) -> Condition:
     declares that was added since by a write that left the write id: one that is not a model's, or
     any on a model with ``write_ids=False``. A version is one of the fields, and not enough by itself:
     applications that are not dynamoxy's do not change it.
+
+    ``shared`` leaves out lists, maps and sets: ``stored`` shares them with an instance, whose
+    application may have changed them in place since.
     """
     assert schema.partition_key is not None
     names = dict.fromkeys((WRITE_ID_ATTRIBUTE, *(spec.attribute for spec in schema.fields.values()), *stored))
     keys = schema._key_attribute_set
     parts: list[Condition] = [F(schema.partition_key.attribute).exists()]
     for name in [name for name in names if name not in keys][:MAX_COMPARED]:
+        if shared and isinstance(stored.get(name), (list, dict, set, frozenset)):
+            continue
         if name not in stored:
             parts.append(F(name).not_exists())
         elif stored[name] is None:
@@ -461,8 +466,11 @@ class Rewrite[M]:
                 version = schema.version_field
                 tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
                 if current and any(current.get(name) != before.get(name) for name in tells):
-                    before = current  # the transform wrote or refreshed the instance itself
-                condition = unchanged(schema, before)
+                    # The transform wrote or refreshed the instance itself. The version, if there is one,
+                    # tells what a comparison of values changed in place since cannot.
+                    condition = unchanged(schema, current, shared=version is not None)
+                else:
+                    condition = unchanged(schema, before)
             failure = await self._save(changed, condition)
             if failure is None:
                 return

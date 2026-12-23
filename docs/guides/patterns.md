@@ -354,7 +354,7 @@ to the function again, and so is an item that another writer changed meanwhile. 
 therefore recognise an item that needs nothing any more, as `add_plan` does; one that adds 1 to a
 counter would add it twice. A cursor of `None` means that the whole table was handled.
 
-Change the instance and return it, rather than write it in the function. An item
+Change the instance and return it, rather than write it in the function. Without a version, an item
 that the function wrote with `update()` and whose `after_load` hook changes nested values in place
 no longer compares equal: the rewrite reports a conflict (`ConditionalCheckFailedError`) for it.
 

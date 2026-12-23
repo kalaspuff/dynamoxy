@@ -447,7 +447,24 @@ class Tally(Model, table="rewrite-notes", write_ids=False):
 
     note_id: Attr[str] = partition_key()
     level: Attr[int] = field(default=0)
+    extra: Attr[dict[str, Any]] = field(default_factory=dict)
     version: Attr[str] = version()
+
+
+async def test_a_versioned_instance_that_a_transform_writes_and_then_changes_in_place_is_no_conflict(
+    notes: Repository[Note],
+) -> None:
+    tallies = notes.client.model(Tally)
+    await tallies.create(Tally(note_id="n0", extra={"a": {"c": 1}}))
+
+    async def transform(tally: Tally) -> Tally:
+        await tally.increment(Tally.level)
+        tally.extra["a"]["c"] = 2  # the instance shares this map with the item it was read from
+        return tally
+
+    assert counts(await tallies.rewrite(transform)) == (1, 1, 0, 0)
+    item = (await stored(tallies))["n0"]
+    assert (item["level"], item["extra"]) == (1, {"a": {"c": 2}})
 
 
 async def test_a_transform_that_writes_an_instance_without_write_ids_is_no_conflict(notes: Repository[Note]) -> None:
