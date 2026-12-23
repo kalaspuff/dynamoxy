@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::items::{
-    Failure, Prepared, apply, check_key_paths, prepare_check, prepare_delete, prepare_put, prepare_update,
-    validate_update_for,
+    Failure, Prepared, apply, check_key_paths, index_key_path, prepare_check, prepare_delete, prepare_put,
+    prepare_update, updated_item, validate_update_for,
 };
 use super::table::{CapacityMeter, read_units};
 use super::{State, TokenRecord};
@@ -55,7 +55,7 @@ pub fn transact_get_items(state: &State, input: &TransactGetItemsInput) -> Resul
             &get.expression_attribute_names,
             &Default::default(),
         )?;
-        check_key_paths(table, &expressions)?;
+        check_key_paths(table, &expressions, true)?;
         parsed.push((table, key, expressions.projection));
     }
     let mut meter = CapacityMeter::default();
@@ -64,10 +64,14 @@ pub fn transact_get_items(state: &State, input: &TransactGetItemsInput) -> Resul
     for (table, key, projection) in parsed {
         let found = table.items.get(&key);
         meter.read(&table.name, None, 2.0 * read_units(found.map_or(0, item_size), true));
-        let response = found.map(|item| match &projection {
-            Some(paths) => project(item, paths),
-            None => item.clone(),
-        });
+        // A projection that matches nothing of an item returns no item, where GetItem returns
+        // an empty one (measured in eu-north-1 on 2026-12-22, round 6, tget-empty-projection).
+        let response = found
+            .map(|item| match &projection {
+                Some(paths) => project(item, paths),
+                None => item.clone(),
+            })
+            .filter(|item| !item.is_empty());
         returned += response.as_ref().map_or(0, item_size);
         responses.push(response);
     }
@@ -199,17 +203,29 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
         )?;
         let table = state.table(&target.table_name)?;
         let key = match operation {
-            TransactWriteItem::Put { item, .. } => table.validate_item(item)?,
+            TransactWriteItem::Put { item, .. } => table.validate_transaction_put(item)?,
             TransactWriteItem::ConditionCheck { key, .. }
             | TransactWriteItem::Delete { key, .. }
             | TransactWriteItem::Update { key, .. } => table.key.exact_key(key)?,
         };
         if let Some(update) = &expressions.update {
             validate_update_for(table, update)?;
+            // An update that sets an index key to an empty value refuses the whole request, also
+            // when its condition fails or another action's does (measured in eu-north-1 on
+            // 2026-12-22, round 6, tx-index-key-empty*); a value of the wrong type cancels it with
+            // a reason (prepare_update), and so does a value over the key size limits, which
+            // round 6 did not measure.
+            if let TransactWriteItem::Update { key, .. } = operation
+                && let Ok(Some(new)) = updated_item(table, key, update)
+            {
+                for index in &table.indexes {
+                    index.check_empty_values(&new, true)?;
+                }
+            }
         }
-        // No check_key_paths here: DynamoDB Local (LocalStack 2026.3.0) evaluates a condition
-        // check of `gk.x` (a key attribute's path) to false rather than refusing it; round 6 of
-        // scripts/probe_dynamodb.sh asks DynamoDB.
+        // Paths into the table's key attributes refuse the request; paths into an index key
+        // cancel it with a reason (index_key_path, below).
+        check_key_paths(table, &expressions, false)?;
         // DynamoDB's payload size, from the request alone (measured, docs/parity): a put's item;
         // an update's key, its request charge and 8 bytes; a delete's and a check's key; and each
         // one's condition. Table names and placeholder names count nothing.
@@ -240,11 +256,12 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
         let on_failure = target.return_values_on_condition_check_failure;
         let condition = expressions.condition.as_ref();
         let result = match operation {
+            _ if let Some(error) = index_key_path(table, expressions) => Err(Failure::Invalid(error)),
             TransactWriteItem::ConditionCheck { key, .. } => prepare_check(table, key, condition, on_failure),
             TransactWriteItem::Put { item, .. } => prepare_put(table, item.clone(), condition, on_failure),
             TransactWriteItem::Delete { key, .. } => prepare_delete(table, key, condition, on_failure),
             TransactWriteItem::Update { key, .. } => {
-                prepare_update(table, key, expressions.update.as_ref(), condition, on_failure)
+                prepare_update(table, key, expressions.update.as_ref(), condition, on_failure, true)
             }
         };
         match result {

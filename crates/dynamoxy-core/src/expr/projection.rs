@@ -58,16 +58,11 @@ impl Node {
 pub fn validate_projection(paths: &[Path]) -> Result<()> {
     for (index, first) in paths.iter().enumerate() {
         for second in &paths[index + 1..] {
-            let relation = if first == second {
-                Some("conflict")
-            } else if first.is_prefix_of(second) || second.is_prefix_of(first) {
-                Some("overlap")
-            } else {
-                None
-            };
-            if let Some(relation) = relation {
+            // Two identical paths "overlap" too (measured in eu-north-1 on 2026-12-22, round 6:
+            // `a, a`, path one: [a], path two: [a]).
+            if first == second || first.is_prefix_of(second) || second.is_prefix_of(first) {
                 return Err(Error::validation_exception(format!(
-                    "Invalid ProjectionExpression: Two document paths {relation} with each other; must remove or rewrite one of these paths; path one: {}, path two: {}",
+                    "Invalid ProjectionExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: {}, path two: {}",
                     first.error_notation(),
                     second.error_notation()
                 )));

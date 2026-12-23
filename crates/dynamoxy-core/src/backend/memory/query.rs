@@ -299,7 +299,7 @@ pub fn query(state: &State, input: &QueryInput) -> Result<QueryOutput> {
     )?;
     let table = state.table(&input.table_name)?;
     let target = Target::new(table, input.index_name.as_deref(), input.consistent_read)?;
-    check_key_paths(table, &parsed)?;
+    check_key_paths(table, &parsed, true)?;
     let key = target.key();
     let start = match &input.exclusive_start_key {
         Some(start) => Some((start, target.start_position(start, false)?)),
@@ -592,7 +592,7 @@ pub fn scan(state: &State, input: &ScanInput) -> Result<QueryOutput> {
     )?;
     let table = state.table(&input.table_name)?;
     let target = Target::new(table, input.index_name.as_deref(), input.consistent_read)?;
-    check_key_paths(table, &parsed)?;
+    check_key_paths(table, &parsed, true)?;
     if let Some(index) = target.index {
         check_index_projection(index, &table.key, parsed.projection.as_deref())?;
     }

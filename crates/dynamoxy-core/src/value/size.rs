@@ -13,13 +13,14 @@ pub const BATCH_GET_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Size of one value in bytes (without its attribute name).
 ///
-/// Strings and binaries count their bytes; numbers 1 byte per two significant digits plus 1;
+/// Strings and binaries count their bytes; numbers 1 byte per two significant digits of their
+/// integer part and of their fraction, plus 1, plus 1 if negative ([`super::Number::size_bytes`]);
 /// booleans and nulls 1; lists and maps 3 bytes plus 1 byte and the size of each element (and
 /// each key's length for maps); sets the sum of their elements.
 pub fn value_size(value: &AttributeValue) -> usize {
     match value {
         AttributeValue::S(text) => text.len(),
-        AttributeValue::N(number) => number.significant_digits().div_ceil(2) + 1,
+        AttributeValue::N(number) => number.size_bytes(),
         AttributeValue::B(bytes) => bytes.len(),
         AttributeValue::Bool(_) | AttributeValue::Null => 1,
         AttributeValue::L(values) => 3 + values.iter().map(|value| value_size(value) + 1).sum::<usize>(),
@@ -27,7 +28,7 @@ pub fn value_size(value: &AttributeValue) -> usize {
             3 + values.iter().map(|(name, value)| name.len() + value_size(value) + 1).sum::<usize>()
         }
         AttributeValue::Ss(values) => values.iter().map(String::len).sum(),
-        AttributeValue::Ns(values) => values.iter().map(|number| number.significant_digits().div_ceil(2) + 1).sum(),
+        AttributeValue::Ns(values) => values.iter().map(super::Number::size_bytes).sum(),
         AttributeValue::Bs(values) => values.iter().map(Vec::len).sum(),
     }
 }
@@ -50,5 +51,41 @@ mod tests {
         assert_eq!(value_size(&AttributeValue::L(vec![AttributeValue::s("ab")])), 6);
         let doc = item([("pk", AttributeValue::s("user#1")), ("age", AttributeValue::n(42))]);
         assert_eq!(item_size(&doc), 2 + 6 + 3 + 2);
+    }
+
+    #[test]
+    fn numbers_count_their_integer_and_fraction_digits_and_their_sign() {
+        // Measured byte-exact against DynamoDB by dynoxide-rs (src/types.rs, number_size).
+        let size = |text: &str| value_size(&AttributeValue::N(text.parse().unwrap()));
+        for (text, expected) in [
+            ("1", 2),
+            ("12", 2),
+            ("123", 3),
+            ("1234", 3),
+            ("12345", 4),
+            ("123456789", 6),
+            ("1234567890123456789", 11),
+            ("12345678901234567890123456789012345678", 20),
+            ("0042", 2),
+            ("100", 2),
+            ("1010", 3),
+            ("0.0000001", 2),
+            ("0", 1),
+            ("1E125", 2),
+            ("1E-100", 2),
+            ("1.5", 3),
+            ("1.200", 3),
+            ("1.234", 4),
+            ("3.14159", 5),
+            ("100.5", 4),
+            ("0.15", 2),
+            ("-42", 3),
+            ("-12345", 5),
+            ("-1E125", 3),
+            ("-0.15", 3),
+            ("-0", 1),
+        ] {
+            assert_eq!(size(text), expected, "{text}");
+        }
     }
 }

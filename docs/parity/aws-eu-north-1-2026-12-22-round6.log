@@ -1,0 +1,180 @@
+# dynamoxy DynamoDB probes, round 6, 2026-12-22T22:58:04Z, region eu-north-1, aws-cli/2.37.6 Python/3.14.6 Darwin/27.3.0 script-exe/arm64
+tables: dynamoxy-probe-2fe4ab-*
+### setup: create dynamoxy-probe-2fe4ab-diff
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "gk", "AttributeType": "S"}, {"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-2fe4ab-diff", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "CREATING", "CreationDateTime": "2026-12-22T23:58:04.710000+01:00", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-2fe4ab-diff", "TableId": "43d71fe6-00ba-4471-9ca6-d3f6ca671178", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}, "IndexStatus": "CREATING", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-2fe4ab-diff/index/gsi"}], "DeletionProtectionEnabled": false}}
+
+### setup: item
+exit: 0
+
+## Comparisons of missing attributes (MiniStack: equal; DynamoDB Local: = false, <> true)
+### missing-eq: a condition q = r, both missing
+exit: 254
+err: aws: [ERROR]: An error occurred (ConditionalCheckFailedException) when calling the PutItem operation: The conditional request failed
+
+### missing-ne: a condition q <> r, both missing
+exit: 0
+
+### missing-ne-value: a condition q <> :v, q missing
+exit: 0
+
+## A first operand its other operands name again (DynamoDB Local refuses each; dynoxide-rs captured contains)
+### distinct-a_=_a: a filter a = a
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the Scan operation: Invalid FilterExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: =, first operand: [a]
+
+### distinct-a_<_a: a filter a < a
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the Scan operation: Invalid FilterExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: <, first operand: [a]
+
+### distinct-m.x_=_m.x: a filter m.x = m.x
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the Scan operation: Invalid FilterExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: =, first operand: [m, x]
+
+### distinct-a_IN_(b,_a): a filter a IN (b, a)
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the Scan operation: Invalid FilterExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: IN, first operand: [a]
+
+### distinct-a_BETWEEN_b_AND_a: a filter a BETWEEN b AND a
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the Scan operation: Invalid FilterExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: BETWEEN, first operand: [a]
+
+### distinct-begins_with(a,_a): a filter begins_with(a, a)
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the Scan operation: Invalid FilterExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: begins_with, first operand: [a]
+
+### distinct-contains(a,_a): a filter contains(a, a)
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the Scan operation: Invalid FilterExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: contains, first operand: [a]
+
+### distinct-attribute_type(a,_a): a filter attribute_type(a, a)
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the Scan operation: Invalid FilterExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: attribute_type, first operand: [a]
+
+### distinct-size(a)_=_a: a filter size(a) = a
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 2, "ConsumedCapacity": null}
+
+### distinct-placeholders: a filter #x = #y, both placeholders naming a
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the Scan operation: Invalid FilterExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: =, first operand: [a]
+
+## Paths into key attributes (DynamoDB Local: Key attributes must be scalars)
+### keypath-projection: GetItem projecting pk.x
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the GetItem operation: Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key: pk
+
+### keypath-index-projection: GetItem projecting gk[0] (an index key)
+exit: 0
+out: {"Item": {}}
+
+### keypath-condition: PutItem with attribute_exists(gk.x)
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the PutItem operation: Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key: gk
+
+### keypath-update-operand: UpdateItem SET c = pk.x
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the UpdateItem operation: Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: Key: pk
+
+### keypath-transaction: TransactWriteItems ConditionCheck attribute_exists(gk.x) (DynamoDB Local: ConditionalCheckFailed)
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: IndexKey: gk"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+## REMOVE and DELETE under a missing parent
+### remove-missing-parent: UpdateItem REMOVE q.x (no q)
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the UpdateItem operation: The document path provided in the update expression is invalid for update
+
+### remove-missing-item: UpdateItem REMOVE q.x of an item that does not exist
+exit: 0
+
+### delete-missing-parent: UpdateItem DELETE q.x :s (no q)
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the UpdateItem operation: The document path provided in the update expression is invalid for update
+
+### remove-missing-member: UpdateItem REMOVE m.q (m a map without q)
+exit: 0
+
+### remove-creates: UpdateItem REMOVE a of an item that does not exist, ALL_NEW (DynamoDB Local adds the key)
+exit: 0
+
+### remove-creates-get: GetItem of that item
+exit: 0
+
+## An update of a key attribute whose condition fails (dynoxide-rs: refused first; DynamoDB Local: the condition first)
+### key-update-condition: UpdateItem SET pk = :v with attribute_exists(q)
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the UpdateItem operation: One or more parameter values were invalid: Cannot update attribute pk. This attribute is part of the key
+
+### same-path-projection: GetItem projecting a, a (conflict or overlap?)
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the GetItem operation: Invalid ProjectionExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a]
+
+### same-path-update: UpdateItem SET a = :v, a = :v (conflict or overlap?)
+exit: 254
+err: aws: [ERROR]: An error occurred (ValidationException) when calling the UpdateItem operation: 1 validation error detected: Invalid UpdateExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a]
+
+## TransactGetItems projecting nothing of an item (MiniStack: no Item; DynamoDB Local: an empty Item)
+### tget-empty-projection: TransactGetItems projecting q of the item
+exit: 0
+out: {"Responses": [{}]}
+
+## Validation errors in transactions: as a whole, or as a cancellation reason
+### tx-index-key-type: TransactWriteItems Put of gk as a number (DynamoDB Local: reason ValidationError)
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-index-key-empty: TransactWriteItems Update SET gk = '' (DynamoDB Local: as a whole)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
+
+### tx-remove-missing-parent: TransactWriteItems Update REMOVE q.x (DynamoDB Local: as a whole)
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"The document path provided in the update expression is invalid for update"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-precision: TransactWriteItems Update SET n = :a + :b beyond 38 digits (DynamoDB Local: as a whole)
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"Number overflow. Attempting to store a number with magnitude larger than supported range"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+## An invalid index key value and a failing condition in one transaction update (DynamoDB Local: the condition first)
+### tx-index-key-type-condition: TransactWriteItems Update SET gk = 1 (a number) with a failing condition
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-index-key-empty-condition: TransactWriteItems Update SET gk = '' with a failing condition
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
+
+## Each action's reason when one fails validation and another its condition (DynamoDB Local: [ValidationError, ConditionalCheckFailed]; MiniStack: [ValidationError, None])
+### tx-reasons-validation-condition: TransactWriteItems Update SET gk = 1 (a number), then a Put whose condition fails
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"},{"Code":"ConditionalCheckFailed","Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, ConditionalCheckFailed]"}'
+
+### tx-index-key-empty-condition-put: TransactWriteItems Update SET gk = '' with a failing condition, then a Put that succeeds
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
+
+## size() of a number (MiniStack: a size; DynamoDB Local: no value, so the comparison is false)
+### setup: an item with a number
+exit: 0
+
+### size-number: a condition size(n) >= :zero, n a number
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","message":"The conditional request failed"}'
+
+### size-number-filter: a scan filter size(n) >= :zero
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 3, "ConsumedCapacity": null}
+body: b'{"Count":0,"Items":[],"ScannedCount":3}'
+
+### tx-index-key-empty-condition-fails: TransactWriteItems Put whose condition fails, then Update SET gk = '' with a failing condition
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
+
+## Two problems in one transaction: which is reported (MiniStack: the size; the in-memory backend: the first item)
+### tx-type-then-size: TransactWriteItems Put of gk as a number, then a Put over 400 KB
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Item size has exceeded the maximum allowed size"}'
+
+## cleanup
+deleted dynamoxy-probe-2fe4ab-diff

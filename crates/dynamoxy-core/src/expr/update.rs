@@ -97,14 +97,9 @@ pub fn validate_update(update: &UpdateExpression, key_names: &[&str]) -> Result<
     }
     for (index, first) in paths.iter().enumerate() {
         for second in &paths[index + 1..] {
-            if first == second {
-                return Err(invalid(format!(
-                    "Two document paths conflict with each other; must remove or rewrite one of these paths; path one: {}, path two: {}",
-                    first.error_notation(),
-                    second.error_notation()
-                )));
-            }
-            if first.is_prefix_of(second) || second.is_prefix_of(first) {
+            // Two identical paths "overlap" too (measured in eu-north-1 on 2026-12-22, round 6:
+            // `SET a = :v, a = :v`, path one: [a], path two: [a]).
+            if first == second || first.is_prefix_of(second) || second.is_prefix_of(first) {
                 return Err(invalid(format!(
                     "Two document paths overlap with each other; must remove or rewrite one of these paths; path one: {}, path two: {}",
                     first.error_notation(),
@@ -169,16 +164,15 @@ fn evaluate_set_value(value: &SetValue, item: &Item) -> Result<AttributeValue> {
             ))),
         }
     };
-    let number_error = |error: crate::value::NumberError| Error::validation_exception(error.to_string());
     match value {
         SetValue::Operand(operand) => evaluate_operand(operand, item),
         SetValue::Plus(left, right) => {
             let (left, right) = arithmetic(left, right, "+")?;
-            Ok(AttributeValue::N(left.checked_add(&right).map_err(number_error)?))
+            Ok(AttributeValue::N(left.checked_add(&right).map_err(arithmetic_error)?))
         }
         SetValue::Minus(left, right) => {
             let (left, right) = arithmetic(left, right, "-")?;
-            Ok(AttributeValue::N(left.checked_sub(&right).map_err(number_error)?))
+            Ok(AttributeValue::N(left.checked_sub(&right).map_err(arithmetic_error)?))
         }
     }
 }
@@ -235,9 +229,23 @@ fn has_parent(item: &mut Item, path: &Path) -> bool {
     )
 }
 
+/// The refusal of arithmetic (`+`, `-`, `ADD` of numbers) whose exact result DynamoDB cannot
+/// store. DynamoDB calls a result past 38 significant digits an overflow too: `1 + 1E+125` answers
+/// "Number overflow. ..." (measured in eu-north-1 on 2026-12-22, round 6, tx-precision), where a
+/// written number of 39 digits answers "Attempting to store more than 38 significant digits".
+/// Round 7 asks the same of results inside the range (`1 + 1E+50`, `1 + 1E-100`).
+fn arithmetic_error(error: crate::value::NumberError) -> Error {
+    let error = match error {
+        crate::value::NumberError::TooPrecise => crate::value::NumberError::Overflow,
+        other => other,
+    };
+    Error::validation_exception(error.to_string())
+}
+
 /// Removes the value at `path`; a missing value is ignored, but not a missing parent: DynamoDB
-/// refuses `REMOVE a.b` where `a` does not exist (measured against DynamoDB Local, LocalStack
-/// 2026.3.0, and MiniStack 1.6.2), also on an item that does not exist.
+/// refuses `REMOVE a.b` where `a` does not exist (measured in eu-north-1 on 2026-12-22, round 6,
+/// remove-missing-parent). Of an item that does not exist, the in-memory backend applies no
+/// `REMOVE` at all (`backend/memory/items.rs`), as DynamoDB takes `REMOVE a.b` there.
 fn remove(item: &mut Item, path: &Path) -> Result<()> {
     if path.is_top_level() {
         item.remove(path.root());
@@ -274,12 +282,11 @@ fn set_difference<T: Eq + Hash>(current: &mut Vec<T>, removed: &[T]) {
 }
 
 fn add(item: &mut Item, path: &Path, value: &AttributeValue) -> Result<()> {
-    let number_error = |error: crate::value::NumberError| Error::validation_exception(error.to_string());
     let existing = resolve(item, path).cloned();
     let updated = match (existing, value) {
         (None, value) => value.clone(),
         (Some(AttributeValue::N(current)), AttributeValue::N(delta)) => {
-            AttributeValue::N(current.checked_add(delta).map_err(number_error)?)
+            AttributeValue::N(current.checked_add(delta).map_err(arithmetic_error)?)
         }
         (Some(AttributeValue::Ss(mut current)), AttributeValue::Ss(added)) => {
             set_union(&mut current, added);
@@ -660,8 +667,8 @@ mod tests {
             ],
             before,
         );
-        // ADD and DELETE on the same path overlap.
-        assert!(after.unwrap_err().to_string().contains("Two document paths conflict"));
+        // ADD and DELETE on the same path overlap (identical paths overlap: round 6, same-path-update).
+        assert!(after.unwrap_err().to_string().contains("Two document paths overlap"));
         let before = item([("tags", AttributeValue::Ss(vec!["a".into()]))]);
         let after = run("DELETE tags :a", &[(":a", AttributeValue::Ss(vec!["a".into()]))], before).unwrap();
         assert!(!after.contains_key("tags"), "deleting every element removes the attribute");

@@ -1066,7 +1066,7 @@ fn prepare_write(
             if !table.items.contains_key(&stored) {
                 return Err(Failure::Condition(None));
             }
-            Ok((prepare_update(table, &key, Some(update), Some(condition), on_failure)?, *returning))
+            Ok((prepare_update(table, &key, Some(update), Some(condition), on_failure, false)?, *returning))
         }
         Statement::Delete { condition, returning, .. } => {
             let key = write_key(table, condition)?;

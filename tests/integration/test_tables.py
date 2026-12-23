@@ -498,7 +498,7 @@ async def test_dict_level_consistent_reads(client: dynamoxy.Client) -> None:
         await table.scan(index="by_kind", consistent=True).all()
 
 
-async def test_writes_return_item_collection_metrics(client: dynamoxy.Client, backend: str, target: str) -> None:
+async def test_writes_return_item_collection_metrics(client: dynamoxy.Client, target: str) -> None:
     # Tables with a local index have item collections; Event has one (by_kind_local).
     if target == "localstack":
         pytest.skip("LocalStack (DynamoDB Local) returns no item collection metrics")
@@ -531,13 +531,12 @@ async def test_writes_return_item_collection_metrics(client: dynamoxy.Client, ba
     )
     unasked = await client.call("batch_write_item", "BatchWriteItem", request_items={name: writes[:1]})
     assert unasked["item_collection_metrics"] == {}
-    if backend == "memory":  # MiniStack returns metrics for single-item writes only
-        assert {table: collections(metrics) for table, metrics in batch["item_collection_metrics"].items()} == {
-            name: [{"stream": "t"}, {"stream": "s"}]
-        }
-        assert {table: collections(metrics) for table, metrics in transaction["item_collection_metrics"].items()} == {
-            name: [{"stream": "u"}]
-        }
+    assert {table: collections(metrics) for table, metrics in batch["item_collection_metrics"].items()} == {
+        name: [{"stream": "t"}, {"stream": "s"}]
+    }
+    assert {table: collections(metrics) for table, metrics in transaction["item_collection_metrics"].items()} == {
+        name: [{"stream": "u"}]
+    }
 
 
 class Visit(Model, table="visits"):
