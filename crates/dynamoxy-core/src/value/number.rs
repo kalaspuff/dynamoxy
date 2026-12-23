@@ -391,6 +391,21 @@ impl Number {
         }
     }
 
+    /// The bytes DynamoDB counts for this number in an item's size: 1, plus a byte per two
+    /// significant digits before the decimal point and per two after it, plus 1 for a negative
+    /// number (`42` 2, `-42` 3, `1.5` 3, `1000` 2, `0` 1). Measured byte-exact against DynamoDB by
+    /// dynoxide-rs (src/types.rs, number_size, eu-west-2, bisecting the 400 KB item limit).
+    pub fn size_bytes(&self) -> usize {
+        let decimal = self.decimal();
+        if decimal.digits.is_empty() {
+            return 1;
+        }
+        let digits = decimal.digits.len() as i64;
+        let integer = (digits + decimal.exponent).clamp(0, digits) as usize;
+        let fraction = decimal.digits.len() - integer;
+        integer.div_ceil(2) + fraction.div_ceil(2) + 1 + usize::from(decimal.negative)
+    }
+
     fn decimal(&self) -> Decimal {
         // The canonical text always parses.
         Decimal::parse(&self.0).unwrap_or_else(Decimal::zero)

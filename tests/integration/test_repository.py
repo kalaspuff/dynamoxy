@@ -1946,7 +1946,7 @@ async def test_batches_write_repeated_keys_once(events: dynamoxy.Repository[Even
     assert not last.is_loaded
 
 
-async def test_index_reads_never_make_up_values(client: dynamoxy.Client, backend: str) -> None:
+async def test_index_reads_never_make_up_values(client: dynamoxy.Client) -> None:
     await client.create_tables(Counter, Event)
     counters = client.model(Counter)
     await counters.create(Counter(counter_id="c1", count=42, note="important"))
@@ -1961,9 +1961,8 @@ async def test_index_reads_never_make_up_values(client: dynamoxy.Client, backend
     await events.put(Event(stream="x", seq=1, kind="k", payload={"a": 1}, expires_at=expires))
     local = await events.query(Event.stream.eq("x"), index="by_kind_local").all()
     projected = await events.query(Event.stream.eq("x"), index="by_kind_local").project("kind", "expires_at").all()
-    if backend == "memory":  # MiniStack never reads the table for local indexes; DynamoDB does
-        assert [event.expires_at for event in local] == [expires], "a local index reads the other attributes"
-        assert projected == [{"kind": "k", "expires_at": expires}], "also for a projection"
+    assert [event.expires_at for event in local] == [expires], "a local index reads the other attributes"
+    assert projected == [{"kind": "k", "expires_at": expires}], "also for a projection"
     # DynamoDB refuses a query filter on what a local index does not hold too, although it reads
     # the items from the table; a filter on what it holds goes through.
     by_kind = events.query(Event.stream.eq("x"), index="by_kind_local")
@@ -1973,8 +1972,7 @@ async def test_index_reads_never_make_up_values(client: dynamoxy.Client, backend
     # A scan of a local index reads the items from the table (Select=ALL_ATTRIBUTES), and its
     # filter sees them; one that projects only what the index holds would never match.
     scanned = events.scan(index="by_kind_local").filter(Event.expires_at.exists())
-    if backend == "memory":  # MiniStack never reads the table for local indexes
-        assert [event.seq for event in await scanned.all()] == [1]
+    assert [event.seq for event in await scanned.all()] == [1]
     # Requests that return no items from the table filter the entries, and would never match.
     for never in (scanned.project("kind").all(), scanned.hydrate().all(), scanned.count(), scanned.exists()):
         with pytest.raises(ValueError, match="'by_kind_local' does not hold 'expires_at'"):
@@ -2289,3 +2287,35 @@ async def test_epoch_datetimes_hold_what_a_read_returns(client: dynamoxy.Client)
     assert in_transaction.expires_at == when.replace(microsecond=0)
     for instance in (batched[0], written, in_transaction):
         assert await repository.get(dynamoxy.attr(PydanticExpiring.item_id).eq(instance.item_id)) == instance
+
+
+async def test_updates_that_only_remove_create_no_item(client: dynamoxy.Client, target: str) -> None:
+    if target == "localstack":
+        pytest.skip(
+            "DynamoDB Local adds the key-only item and returns an empty item from TransactGetItems "
+            "(docs/parity/localstack-2026.3.0-round6.log)"
+        )
+    # DynamoDB answers an update of a missing item that only removes with no item, and returns no
+    # ALL_NEW attributes (docs/parity, round 6: remove-creates); MiniStack answers alike. An update
+    # that sets something creates the item.
+    await client.create_tables(Logged)
+    table = client.table("logged")
+    assert await table.update({"stream": "gone", "seq": 1}, F("kind").remove()) is None
+    assert await table.get({"stream": "gone", "seq": 1}) is None
+    created = await table.update({"stream": "made", "seq": 1}, F("kind").remove(), F("note").set("x"))
+    assert created == {"stream": "made", "seq": 1, "note": "x"}
+    # A transactional read whose projection matches nothing of an item returns no item (round 6,
+    # tget-empty-projection), where GetItem returns an empty one.
+    output = await client.call(
+        "transact_get_items",
+        "TransactGetItems",
+        transact_items=[
+            {
+                "table_name": table.physical_name,
+                "key": {"stream": "made", "seq": 1},
+                "projection_expression": "#q",
+                "expression_attribute_names": {"#q": "missing"},
+            }
+        ],
+    )
+    assert output["responses"] == [None]

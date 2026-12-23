@@ -478,13 +478,28 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   writes the item the update left with the fields changed since on top. An `update()` after a
   cut `save()` applies on the saved item, and a `delete()` deletes it
   ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md), #337).
-- The in-memory backend took three kinds of request DynamoDB refuses, so tests on it passed
-  where production fails with a `ValidationError`: a condition or filter whose first operand
-  is named again by its others (`a = a`, `a IN (b, a)`, `begins_with(a, a)`; `contains` was
-  refused already), a path into a key attribute of the table or an index (`pk.x`, `gk[0]`) in
-  a projection, condition, filter or update, and `REMOVE` or `DELETE` of a path whose parent
-  does not exist (`REMOVE a.b` without `a`, also on an item that does not exist). Found by
-  differential fuzzing against MiniStack and DynamoDB Local.
+- The in-memory backend took kinds of request DynamoDB refuses, so tests on it passed where
+  production fails with a `ValidationError`: a condition or filter whose first operand is named
+  again by its others (`a = a`, `a IN (b, a)`, `begins_with(a, a)`; `contains` was refused
+  already), a path into a key attribute of the table (`pk.x`) anywhere, or of an index (`gk.x`)
+  in a condition, filter or update, and `REMOVE` or `DELETE` of a path whose parent does not
+  exist in an item that does (`REMOVE a.b` without `a`). Found by differential fuzzing against
+  MiniStack, and measured against DynamoDB (docs/parity, round 6).
+- The in-memory backend answers as DynamoDB did in round 6 of the probes (eu-north-1,
+  2026-12-22), where it had followed DynamoDB Local: an update of an item that does not exist
+  that only removes attributes (`REMOVE`, `DELETE`) adds no item and returns no `ALL_NEW`
+  attributes, also for `REMOVE a.b`; a projection may name a path into an index key
+  (`gk[0]`); `TransactGetItems` returns no item where its projection matches nothing of one;
+  two identical paths of a projection or an update "overlap"; a path into an index key in a
+  transaction's condition cancels it with a `ValidationError` reason (`IndexKey: gk`); a
+  transaction's put or update of an index key of the wrong type cancels it with a reason,
+  checked before the update's condition, while an update of an index key to `""` refuses the
+  whole request, and a put over 400 KB is refused before another action's type mismatch;
+  arithmetic past 38 digits reads "Number overflow".
+- The in-memory backend counted numbers in item sizes as a byte per two significant digits plus
+  one; DynamoDB counts the digits before and after the decimal point apart, and a byte more for
+  a negative number (`-1` 3 bytes, `1.5` 3, `0` 1; measured by dynoxide-rs), so items near
+  400 KB that DynamoDB refuses were taken, and capacity and page sizes were off by those bytes.
 
 ### Performance
 

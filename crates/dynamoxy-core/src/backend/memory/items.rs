@@ -149,11 +149,15 @@ fn update_sources(update: &UpdateExpression) -> Vec<&Path> {
     paths
 }
 
-/// Refuses a path into a key attribute of the table or of one of its indexes (`pk.x`, `gk[0]`)
-/// that an update, condition, filter or projection names: key attributes are scalars, and DynamoDB
-/// refuses such paths before it reads an item (measured against DynamoDB Local, LocalStack
-/// 2026.3.0: `Key: <name>` for the table's key attributes, `IndexKey: <name>` for its indexes').
-pub fn check_key_paths(table: &Table, parsed: &ParsedExpressions) -> Result<()> {
+fn key_path_error(label: &str, root: &str) -> Error {
+    Error::validation_exception(format!(
+        "Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: {label}: {root}"
+    ))
+}
+
+/// The paths of an update (its targets and `SET` operands), condition and filter, which may not
+/// lead into an index key.
+fn expression_paths(parsed: &ParsedExpressions) -> Vec<&Path> {
     let mut paths: Vec<&Path> = Vec::new();
     if let Some(update) = &parsed.update {
         // The table's own key attributes as targets are refused before ("Cannot update attribute").
@@ -163,21 +167,44 @@ pub fn check_key_paths(table: &Table, parsed: &ParsedExpressions) -> Result<()> 
     for condition in [&parsed.condition, &parsed.filter].into_iter().flatten() {
         paths.extend(condition_paths(condition));
     }
-    paths.extend(parsed.projection.iter().flatten());
-    for path in paths.into_iter().filter(|path| !path.is_top_level()) {
-        let root = path.root();
-        let label = if table.key.has(root) {
-            "Key"
-        } else if table.indexes.iter().any(|index| index.key.has(root)) {
-            "IndexKey"
-        } else {
-            continue;
-        };
-        return Err(Error::validation_exception(format!(
-            "Key attributes must be scalars; list random access '[]' and map lookup '.' are not allowed: {label}: {root}"
-        )));
+    paths
+}
+
+/// Refuses a path into a key attribute (`pk.x`, `gk[0]`) before any item is read: key attributes
+/// are scalars. DynamoDB refuses a path into one of the table's key attributes anywhere, a
+/// projection included (`Key: pk`), and a path into an index key in a condition, naming it `Key`
+/// too (`PutItem` with `attribute_exists(gk.x)`), but takes one in a projection (`GetItem`
+/// projecting `gk[0]` returns an empty item): measured in eu-north-1 on 2026-12-22, round 6,
+/// keypath-*. Paths into index keys in filters and updates are refused like conditions (round 7
+/// asks). Transactions check the index keys per action ([`index_key_path`]): with
+/// `index_keys: false` only the table's key attributes are checked.
+pub fn check_key_paths(table: &Table, parsed: &ParsedExpressions, index_keys: bool) -> Result<()> {
+    let expressions = expression_paths(parsed);
+    let projection = parsed.projection.iter().flatten();
+    for path in expressions.iter().copied().chain(projection).filter(|path| !path.is_top_level()) {
+        if table.key.has(path.root()) {
+            return Err(key_path_error("Key", path.root()));
+        }
+    }
+    if index_keys && let Some(root) = index_key_root(table, &expressions) {
+        return Err(key_path_error("Key", root));
     }
     Ok(())
+}
+
+fn index_key_root<'a>(table: &Table, paths: &[&'a Path]) -> Option<&'a str> {
+    paths
+        .iter()
+        .filter(|path| !path.is_top_level())
+        .map(|path| path.root())
+        .find(|root| table.indexes.iter().any(|index| index.key.has(root)))
+}
+
+/// A transaction action's path into an index key, in its condition or update: DynamoDB cancels the
+/// transaction with a `ValidationError` reason naming it `IndexKey` (measured in eu-north-1 on
+/// 2026-12-22, round 6, keypath-transaction: a `ConditionCheck` of `attribute_exists(gk.x)`).
+pub fn index_key_path(table: &Table, parsed: &ParsedExpressions) -> Option<Error> {
+    index_key_root(table, &expression_paths(parsed)).map(|root| key_path_error("IndexKey", root))
 }
 
 /// Validates an update against the table's key (before any item is looked at).
@@ -185,21 +212,72 @@ pub fn validate_update_for(table: &Table, update: &UpdateExpression) -> Result<(
     validate_update(update, &table.key.names())
 }
 
+/// Whether an update only removes (`REMOVE` and `DELETE` actions): of an item that does not
+/// exist, it changes nothing and adds no item. DynamoDB answers `REMOVE a` of a missing item with
+/// no item and `ALL_NEW` attributes, and `REMOVE q.x` (whose parent is missing) without an error
+/// (measured in eu-north-1 on 2026-12-22, round 6, remove-creates and remove-missing-item);
+/// `DELETE` is taken alike (round 7 asks).
+pub fn removes_only(update: &UpdateExpression) -> bool {
+    update.set.is_empty() && update.add.is_empty()
+}
+
+/// Applies `update` to the stored item `old`, or to the key of an item that does not exist: then
+/// its `REMOVE` and `DELETE` actions have nothing to act on and are left out, nested paths whose
+/// parent is missing included (DynamoDB takes `REMOVE q.x` of a missing item: round 6,
+/// remove-missing-item; with a `SET` beside it, round 7 asks).
+fn apply_to(update: &UpdateExpression, old: Option<&Item>, key: &Item) -> Result<Item> {
+    match old {
+        Some(old) => apply_update(update, old),
+        None if update.remove.is_empty() && update.delete.is_empty() => apply_update(update, key),
+        None => {
+            let setting = UpdateExpression { remove: Vec::new(), delete: Vec::new(), ..update.clone() };
+            apply_update(&setting, key)
+        }
+    }
+}
+
+/// The item an update leaves of the item stored at `key` (`None`: an update that only removes,
+/// of an item that does not exist, leaves none).
+pub fn updated_item(table: &Table, key: &Item, update: &UpdateExpression) -> Result<Option<Item>> {
+    let stored = table.key.exact_key(key)?;
+    match table.items.get(&stored) {
+        None if removes_only(update) => Ok(None),
+        old => apply_to(update, old, key).map(Some),
+    }
+}
+
 /// Prepares an `UpdateItem`. A missing item is created from its key (an upsert), unless the
-/// condition prevents it.
+/// condition prevents it or the update only removes attributes ([`removes_only`]).
+/// `index_first`: a transaction's update, which DynamoDB cancels for an index key of the wrong
+/// type before it evaluates the condition (measured in eu-north-1 on 2026-12-22, round 6,
+/// tx-index-key-type-condition); a single `UpdateItem` checks the condition first.
 pub fn prepare_update(
     table: &Table,
     key: &Item,
     update: Option<&UpdateExpression>,
     condition: Option<&Condition>,
     return_on_failure: ReturnValuesOnConditionCheckFailure,
+    index_first: bool,
 ) -> Result<Prepared, Failure> {
     let stored = table.key.exact_key(key)?;
     let old = table.items.get(&stored);
+    if index_first
+        && let Some(update) = update
+        && let Ok(Some(new)) = updated_item(table, key, update)
+    {
+        for index in &table.indexes {
+            index.check_item(&new, true)?;
+        }
+    }
     check_condition(condition, old, return_on_failure)?;
+    if old.is_none() && update.is_some_and(removes_only) {
+        // Nothing is written, but the key is held to its limits as for any other update.
+        table.validate_updated(key)?;
+        return Ok(Prepared::write(table, stored, None, Vec::new()));
+    }
     let base = old.unwrap_or(key);
     let (new, updated_paths) = match update {
-        Some(update) => (apply_update(update, base)?, update.paths().cloned().collect()),
+        Some(update) => (apply_to(update, old, key)?, update.paths().cloned().collect()),
         None => (base.clone(), Vec::new()),
     };
     // An item without an update (a key alone) is written as given; an updated one has the
@@ -271,7 +349,7 @@ pub fn get_item(state: &State, input: &GetItemInput) -> Result<GetItemOutput> {
         &input.expression_attribute_names,
         &Default::default(),
     )?;
-    check_key_paths(table, &parsed)?;
+    check_key_paths(table, &parsed, true)?;
     let key = table.key.exact_key(&input.key)?;
     let found = table.items.get(&key);
     let mut meter = CapacityMeter::default();
@@ -293,7 +371,7 @@ pub fn put_item(state: &mut State, input: PutItemInput) -> Result<WriteItemOutpu
     )
     .map_err(enveloped)?;
     let table = state.table(&input.table_name)?;
-    check_key_paths(table, &parsed)?;
+    check_key_paths(table, &parsed, true)?;
     let mut meter = CapacityMeter::default();
     let prepared =
         prepare_put(table, input.item, parsed.condition.as_ref(), input.return_values_on_condition_check_failure)
@@ -323,7 +401,7 @@ pub fn delete_item(state: &mut State, input: DeleteItemInput) -> Result<WriteIte
     )
     .map_err(enveloped)?;
     let table = state.table(&input.table_name)?;
-    check_key_paths(table, &parsed)?;
+    check_key_paths(table, &parsed, true)?;
     let mut meter = CapacityMeter::default();
     let prepared =
         prepare_delete(table, &input.key, parsed.condition.as_ref(), input.return_values_on_condition_check_failure)
@@ -367,7 +445,7 @@ pub fn update_item(state: &mut State, input: UpdateItemInput) -> Result<WriteIte
         }
     }
     // Also for an update that has a condition and no update expression.
-    check_key_paths(table, &parsed)?;
+    check_key_paths(table, &parsed, true)?;
     let mut meter = CapacityMeter::default();
     let prepared = prepare_update(
         table,
@@ -375,6 +453,7 @@ pub fn update_item(state: &mut State, input: UpdateItemInput) -> Result<WriteIte
         parsed.update.as_ref(),
         parsed.condition.as_ref(),
         input.return_values_on_condition_check_failure,
+        false,
     )
     .map_err(Failure::into_error)?;
     let metrics = if input.return_item_collection_metrics {

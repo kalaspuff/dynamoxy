@@ -1077,13 +1077,31 @@ class Quirk:
             names = part.get("expression_attribute_names") or {}
             table = str(part.get("table_name"))
             if part.get("filter_expression"):
-                found.append((part["filter_expression"], names, list(self.before.get(table, []))))
+                index = part.get("index_name")
+                items: list[dict[str, Any] | None] = [
+                    index_entry(index, table, item) for item in self.before.get(table, [])
+                ]
+                if index is not None and index.startswith("lsi"):
+                    # A local index's read sees its entries, or the items it fetches from the table.
+                    items += self.before.get(table, [])
+                found.append((part["filter_expression"], names, items))
             if part.get("condition_expression"):
                 key = part.get("key")
                 if key is None:
                     key = {name: part["item"][name] for name in TABLE_KEYS[table] if name and name in part["item"]}
                 found.append((part["condition_expression"], names, [self.stored(table, key)]))
         return found
+
+
+def index_entry(index: str | None, table: str, item: dict[str, Any]) -> dict[str, Any]:
+    """The entry of ``item`` in ``index``: the attributes its projection holds."""
+    if index is None:
+        return item
+    partition, sort, projection = INDEXES[index]
+    if projection == "ALL":
+        return item
+    held = {*TABLE_KEYS[table], partition, sort, *(INCLUDED.get(index, ()) if projection == "INCLUDE" else ())}
+    return {name: value for name, value in item.items() if name in held}
 
 
 MISSING = object()
@@ -1126,34 +1144,17 @@ def compares_missing(quirk: Quirk) -> bool:
     return False
 
 
-def adds_no_key_only_item(quirk: Quirk) -> bool:
-    """An update of a missing item that leaves only its key: MiniStack adds no item, and returns none."""
-    if quirk.memory.error or quirk.ministack.error:
+def bills_no_removal_of_a_missing_item(quirk: Quirk) -> bool:
+    """A transaction with an update of a missing item that only removes: both backends store
+    nothing (DynamoDB too: round 6, remove-creates), but MiniStack bills no capacity for that
+    action, where the in-memory backend bills it as a write."""
+    if quirk.operation.operation != "TransactWriteItems" or quirk.memory.error or quirk.ministack.error:
         return False
-    if quirk.operation.operation == "TransactWriteItems":
-        # Its capacity counts the item MiniStack does not add.
-        return any(
-            action["kind"] == "update" and quirk.stored(str(action["table_name"]), action["key"]) is None
-            for action in quirk.request["transact_items"]
-        )
-    if quirk.operation.operation != "UpdateItem":
-        return False
-    key = quirk.request["key"]
-    return (
-        quirk.stored(str(quirk.request["table_name"]), key) is None
-        and quirk.memory.output["attributes"] in (canonical(key), None)
-        and quirk.ministack.output["attributes"] is None
-    )
-
-
-def empty_projection_as_none(quirk: Quirk) -> bool:
-    """A transactional read whose projection matched nothing of an item: MiniStack returns no item."""
-    if quirk.operation.operation != "TransactGetItems" or quirk.memory.error or quirk.ministack.error:
-        return False
-    memory, ministack = quirk.memory.output["responses"], quirk.ministack.output["responses"]
-    empty = canonical({})
-    return len(memory) == len(ministack) and all(
-        left == right or (left == empty and right is None) for left, right in zip(memory, ministack, strict=True)
+    return any(
+        action["kind"] == "update"
+        and not re.search(r"\b(SET|ADD) ", str(action.get("update_expression") or ""))
+        and quirk.stored(str(action["table_name"]), action["key"]) is None
+        for action in quirk.request["transact_items"]
     )
 
 
@@ -1171,37 +1172,10 @@ def refused_by_ministack(pattern: str) -> Case:
     return matches
 
 
-def removes_under_missing_item(quirk: Quirk) -> bool:
-    """REMOVE or DELETE of a nested path of an item that does not exist: MiniStack changes nothing
-    (in a transaction that another action cancels, its reason for the update is None)."""
-    if "document path provided in the update expression is invalid" not in (quirk.memory.message or ""):
-        return False
-
-    def missing(update: Mapping[str, Any]) -> bool:
-        return update["kind"] == "update" and quirk.stored(str(update["table_name"]), update["key"]) is None
-
-    if quirk.operation.operation == "UpdateItem":
-        return (
-            quirk.ministack.error is None
-            and quirk.stored(str(quirk.request["table_name"]), quirk.request["key"]) is None
-        )
-    if quirk.operation.operation != "TransactWriteItems":
-        return False
-    actions = quirk.request["transact_items"]
-    if quirk.ministack.error is None:
-        return any(missing(action) for action in actions)
-    memory, ministack = quirk.memory.reasons, quirk.ministack.reasons
-    if memory is None or ministack is None or not len(memory) == len(ministack) == len(actions):
-        return False
-    return memory != ministack and all(
-        mine == theirs or (mine == "ValidationError" and theirs == "None" and missing(action))
-        for mine, theirs, action in zip(memory, ministack, actions, strict=True)
-    )
-
-
 def value_size(value: Any) -> int:
     """The bytes DynamoDB counts for a value (Developer Guide, "Item sizes and formats"; value/size.rs):
-    a number 1 byte per two significant digits plus 1, lists and maps 3 bytes plus 1 per element."""
+    a number 1 byte, plus 1 per two significant digits of its integer part and of its fraction, plus
+    1 if negative (measured by dynoxide-rs), lists and maps 3 bytes plus 1 per element."""
     if isinstance(value, str):
         return len(value.encode())
     if isinstance(value, (bytes, bytearray)):
@@ -1209,7 +1183,7 @@ def value_size(value: Any) -> int:
     if isinstance(value, bool) or value is None:
         return 1
     if isinstance(value, (int, Decimal)):
-        return -(-significant_digits(Decimal(value)) // 2) + 1
+        return number_size(Decimal(value))
     if isinstance(value, (set, frozenset)):
         return sum(value_size(element) for element in value)
     if isinstance(value, list):
@@ -1219,8 +1193,14 @@ def value_size(value: Any) -> int:
     return 0
 
 
-def significant_digits(number: Decimal) -> int:
-    return max(1, len(number.normalize(NUMBERS).as_tuple().digits)) if number else 1
+def number_size(number: Decimal) -> int:
+    if not number:
+        return 1
+    sign, digits, exponent = number.normalize(NUMBERS).as_tuple()
+    assert isinstance(exponent, int)
+    integer = min(max(len(digits) + exponent, 0), len(digits))
+    fraction = len(digits) - integer
+    return -(-integer // 2) + -(-fraction // 2) + 1 + sign
 
 
 def item_size(item: Mapping[str, Any]) -> int:
@@ -1357,18 +1337,6 @@ def reasons_left_out(quirk: Quirk) -> bool:
     return all(mine == theirs or theirs == "None" for mine, theirs in zip(memory, ministack, strict=True))
 
 
-def validation_placed_otherwise(quirk: Quirk) -> bool:
-    """A transaction one backend refused as a whole with a ValidationError and the other cancelled
-    with ValidationError reasons."""
-    if quirk.operation.operation != "TransactWriteItems":
-        return False
-    sides = (quirk.memory, quirk.ministack)
-    whole = [side for side in sides if side.error == "ValidationError"]
-    # The reasons of the other actions (a failing condition) are what that side found besides.
-    reasons = [side for side in sides if side.reasons is not None and "ValidationError" in side.reasons]
-    return len(whole) == 1 and len(reasons) == 1 and whole[0] is not reasons[0]
-
-
 def size_of_number(quirk: Quirk) -> bool:
     """A condition or filter with ``size(path)`` of a stored number: size() of a number has no
     value (Developer Guide: size takes a string, binary, set, list or map), so its comparison is
@@ -1409,86 +1377,6 @@ def binary_contains(quirk: Quirk) -> bool:
     return False
 
 
-def size_reported_first(quirk: Quirk) -> bool:
-    """A request with two problems, a put over 400 KB and another the in-memory backend reports:
-    MiniStack reports the size. Which DynamoDB reports first is open (#381)."""
-    if not (quirk.memory.code == quirk.ministack.code == "ValidationException"):
-        return False
-    if quirk.memory.error == "ItemTooLargeError" or not re.search(SIZE_REFUSAL, quirk.ministack.message or ""):
-        return False
-    parts = [quirk.request, *quirk.request.get("transact_items", ())]
-    batch = quirk.request.get("request_items")
-    if quirk.operation.operation == "BatchWriteItem" and batch:
-        parts = [
-            {"table_name": t, "item": item} for t, writes in batch.items() for kind, item in writes if kind == "put"
-        ]
-    return any("item" in part and item_over_limit(str(part.get("table_name")), part["item"]) for part in parts)
-
-
-INDEX_KEYS = {name for partition, sort, _ in INDEXES.values() for name in (partition, sort) if name} - {"pk"}
-
-
-def index_key_checked_before_condition(quirk: Quirk) -> bool:
-    """A transaction's update that sets an index key to an empty value or one of the wrong type,
-    with a condition that fails: the in-memory backend cancels it with ConditionalCheckFailed, as
-    DynamoDB Local does; MiniStack refuses the value first (as a whole, or as a ValidationError
-    reason)."""
-    if quirk.operation.operation != "TransactWriteItems" or quirk.memory.reasons is None:
-        return False
-    actions = quirk.request["transact_items"]
-    whole = quirk.ministack.error == "ValidationError" and "secondary index key" in (quirk.ministack.message or "")
-    theirs = quirk.ministack.reasons
-    if not whole and (theirs is None or len(theirs) != len(actions)):
-        return False
-    found = False
-    for number, (action, mine) in enumerate(zip(actions, quirk.memory.reasons, strict=False)):
-        other = None if whole or theirs is None else theirs[number]
-        if mine == other or (whole and mine == "None"):
-            continue
-        names = action.get("expression_attribute_names") or {}
-        values = action.get("expression_attribute_values") or {}
-        invalid = any(
-            names.get(name) in INDEX_KEYS
-            and value in values
-            and (values[value] in ("", b"") or not matches_key_type(values[value], KEY_TYPES[names[name]]))
-            for name, value in assigned_values(action.get("update_expression") or "")
-        )
-        if not (action["kind"] == "update" and action.get("condition_expression") and invalid):
-            # Beside a whole refusal, another action whose own condition fails.
-            if whole and mine == "ConditionalCheckFailed":
-                continue
-            return False
-        if mine != "ConditionalCheckFailed" or other not in (None, "ValidationError"):
-            return False
-        found = True
-    return found
-
-
-def assigned_values(update: str) -> list[tuple[str, str]]:
-    """(name placeholder, value placeholder) of each value a SET action may assign to a top-level
-    attribute: ``SET #n0 = if_not_exists(#n1, :v0)`` gives ``("#n0", ":v0")``."""
-    found = []
-    for clause in re.split(r"\b(?=SET |REMOVE |ADD |DELETE )", update):
-        if not clause.startswith("SET "):
-            continue
-        for target, value in re.findall(r"(#n\d+)\s*=\s*(.*?)(?=,\s*#n\d+(?:\.#n\d+|\[\d+\])*\s*=|$)", clause[4:]):
-            found += [(target, placeholder) for placeholder in re.findall(r":v\d+", value)]
-    return found
-
-
-def matches_key_type(value: Any, kind: KeyType) -> bool:
-    if kind == "S":
-        return isinstance(value, str)
-    if kind == "B":
-        return isinstance(value, bytes)
-    return isinstance(value, (int, Decimal)) and not isinstance(value, bool)
-
-
-#: Where MiniStack 1.6 answers otherwise than DynamoDB: (what MiniStack does, what shows that
-#: DynamoDB answers as the in-memory backend, the case). The first that matches names the
-#: difference; docs/parity/README.md lists them. "DynamoDB Local" is LocalStack 2026.3.0's, AWS's
-#: own emulator, which answered each such case as the in-memory backend does; round 6 of
-#: scripts/probe_dynamodb.sh asks DynamoDB itself where nothing else settles a case.
 type Case = Callable[[Quirk], bool]
 QUIRKS: list[tuple[str, str, Case]] = [
     (
@@ -1528,9 +1416,10 @@ QUIRKS: list[tuple[str, str, Case]] = [
         too_large,
     ),
     (
-        "adds no item for an update of a missing item that leaves only its key",
-        "API reference, UpdateItem: it 'adds a new item to the table if it does not already exist'; DynamoDB Local",
-        adds_no_key_only_item,
+        "bills no capacity for a transaction's update of a missing item that only removes",
+        "Developer Guide, Capacity units of transactions: each item a TransactWriteItems writes costs two write "
+        "units (round 7 asks DynamoDB for this case)",
+        bills_no_removal_of_a_missing_item,
     ),
     (
         "stores the result of arithmetic beyond 38 significant digits or DynamoDB's range",
@@ -1549,29 +1438,21 @@ QUIRKS: list[tuple[str, str, Case]] = [
     ),
     (
         "takes a condition whose first operand its other operands name again (a = a, contains(a, a))",
-        "DynamoDB Local for every comparator and function; dynoxide-rs captured DynamoDB's for contains",
+        "DynamoDB refuses each, measured in eu-north-1 on 2026-12-22 (docs/parity, round 6, distinct-*)",
         refused_with(r"The first operand must be distinct from the remaining operands"),
     ),
     (
-        "reads a path into a key attribute (pk.x, gk[0]) as missing",
-        "DynamoDB Local: 'Key attributes must be scalars' in projections, conditions, filters and updates",
+        "reads a path into a key attribute (pk.x, gk.x) as missing",
+        "DynamoDB refuses a path into a table key anywhere and into an index key in conditions, filters and updates "
+        "(round 6, keypath-*; a transaction cancels with a ValidationError reason); projections may name index "
+        "key paths",
         refused_with(r"Key attributes must be scalars"),
-    ),
-    (
-        "takes REMOVE or DELETE of a nested path of an item that does not exist",
-        "DynamoDB Local refuses it as an invalid document path, as MiniStack does for an item that exists",
-        removes_under_missing_item,
     ),
     (
         "takes BETWEEN with bounds in the wrong order",
         "Developer Guide, Comparison operator reference: BETWEEN requires the upper bound >= the lower bound; "
         "DynamoDB refuses it in the request",
         refused_with(r"The BETWEEN operator requires upper bound to be greater than or equal to lower bound"),
-    ),
-    (
-        "returns no item from TransactGetItems for an item its projection matches nothing of",
-        "DynamoDB Local returns an empty item, as GetItem and BatchGetItem do on every backend",
-        empty_projection_as_none,
     ),
     (
         "refuses a function of an item's attribute of another type than its operand",
@@ -1581,26 +1462,19 @@ QUIRKS: list[tuple[str, str, Case]] = [
     ),
     (
         "refuses an update of a key attribute only after its condition held",
-        "open: dynoxide-rs refuses it first, as the in-memory backend does, but DynamoDB Local checks the "
-        "condition first; round 6 of scripts/probe_dynamodb.sh",
+        "DynamoDB refuses it first, also when the condition fails (round 6, key-update-condition)",
         refused_with(r"Cannot update attribute \w+\. This attribute is part of the key"),
     ),
     (
         "reports None for a transaction's other actions once one fails validation",
-        "DynamoDB Local reports each action's reason ([ValidationError, ConditionalCheckFailed]), as the in-memory "
-        "backend does; API reference, TransactWriteItems: CancellationReasons holds one reason per action",
+        "DynamoDB reports each action's reason ([ValidationError, ConditionalCheckFailed]; round 6, "
+        "tx-reasons-validation-condition), as the in-memory backend does",
         reasons_left_out,
     ),
     (
-        "places a transaction's validation error otherwise: as a whole, or as a ValidationError reason",
-        "open: DynamoDB Local cancels a put of an index key of the wrong type with a reason, but refuses an update "
-        "of an index key to '' or of a path it cannot follow as a whole; round 6 of scripts/probe_dynamodb.sh",
-        validation_placed_otherwise,
-    ),
-    (
         "gives a number a size() (size(n) >= 0 is true for a number n)",
-        "Developer Guide, Condition and filter expressions: size() takes a string, binary, set, list or map; "
-        "DynamoDB Local finds such a comparison false, as the in-memory backend does",
+        "Developer Guide: size() takes a string, binary, set, list or map; DynamoDB finds such a comparison false "
+        "(round 6, size-number, size-number-filter), as the in-memory backend does",
         size_of_number,
     ),
     (
@@ -1610,20 +1484,8 @@ QUIRKS: list[tuple[str, str, Case]] = [
         binary_contains,
     ),
     (
-        "reports a put over 400 KB before the request's other problem",
-        "open (#381): which of several problems of a request DynamoDB reports first; DynamoDB Local reports the "
-        "size too, as it cancels an index key's type mismatch alone with a reason (the first open question)",
-        size_reported_first,
-    ),
-    (
-        "refuses a transaction's update of an index key to '' or another type before the update's condition fails",
-        "DynamoDB Local cancels it with ConditionalCheckFailed when the condition fails, as the in-memory backend "
-        "does (and with the index key's refusal only when it holds)",
-        index_key_checked_before_condition,
-    ),
-    (
         "compares two missing attributes as equal (a = b holds, a <> b does not)",
-        "DynamoDB Local: a comparison with a missing operand is false, but '<>' true",
+        "DynamoDB: a comparison with a missing operand is false, but '<>' true (round 6, missing-eq, missing-ne)",
         compares_missing,
     ),
 ]
@@ -1637,22 +1499,6 @@ def ministack_quirk(quirk: Quirk) -> str | None:
     for what, _source, matches in QUIRKS:
         if matches(quirk):
             return what
-    return None
-
-
-def ministack_store_quirk(quirk: Quirk, table: str, key: Mapping[str, Any], memory: Any, ministack: Any) -> str | None:
-    """The documented reason MiniStack stores the item at ``key`` of ``table`` (its full name)
-    otherwise after the step ``quirk`` holds, or ``None``."""
-    updates = [quirk.request] if quirk.operation.operation == "UpdateItem" else []
-    if quirk.operation.operation == "TransactWriteItems":
-        updates = [action for action in quirk.request["transact_items"] if action["kind"] == "update"]
-    updated = any(
-        update["table_name"] == table and canonical(dict(update["key"])) == canonical(dict(key)) for update in updates
-    )
-    if updated and quirk.stored(table, key) is None and memory == canonical(dict(key)) and ministack is None:
-        # API reference, UpdateItem: "Edits an existing item's attributes, or adds a new item to the
-        # table if it does not already exist": also when the update only removes attributes.
-        return "adds no item for an update of a missing item that leaves only its key"
     return None
 
 
@@ -1790,13 +1636,6 @@ async def run_example(backends: Backends, steps: list[Operation]) -> None:
         for table, key in operation.touches:
             stored_memory = await get(backends.memory, table, key)
             stored_ministack = await get(backends.ministack, table, key)
-            if stored_memory != stored_ministack and (
-                quirk := ministack_store_quirk(
-                    step, backends.memory.table_name(table), key, stored_memory, stored_ministack
-                )
-            ):
-                event(f"MiniStack {quirk}")
-                return
             assert stored_memory == stored_ministack, (
                 f"after step {number} the backends store {key} of {table} differently:\n"
                 f"memory:    {stored_memory!r}\nministack: {stored_ministack!r}"
@@ -1858,8 +1697,8 @@ def fixed(operation: str, table: str | None, touches: list[tuple[str, dict[str, 
 
 #: Examples that failed CI runs once (each a MiniStack difference the quirks missed at first).
 EXAMPLES_FOUND = [
-    # A transaction updating an index key to "" with a failing condition: MiniStack refuses it as a
-    # whole, the in-memory backend cancels it with ConditionalCheckFailed, as DynamoDB Local does.
+    # A transaction updating an index key to "" with a failing condition: refused as a whole, by
+    # DynamoDB (round 6, tx-index-key-empty-condition) and by both backends.
     [
         fixed(
             "TransactWriteItems",
@@ -1906,7 +1745,8 @@ EXAMPLES_FOUND = [
             expression_attribute_values={":v0": b""},
         ),
     ],
-    # The same with a value of the wrong type: MiniStack cancels it with a ValidationError reason.
+    # The same with a value of the wrong type: cancelled with a ValidationError reason before the
+    # condition (round 6, tx-index-key-type-condition).
     [
         fixed(
             "TransactWriteItems",
@@ -1925,7 +1765,7 @@ EXAMPLES_FOUND = [
             ],
         )
     ],
-    # The same beside a put that succeeds (from review): MiniStack still refuses it as a whole.
+    # The same beside a put that succeeds (from review): still refused as a whole.
     [
         fixed(
             "TransactWriteItems",
@@ -2065,6 +1905,88 @@ EXAMPLES_FOUND = [
                 {"kind": "put", "table": BIN, "item": {"pk": b"\x00", "sk": "a", "z": "z" * 409_700}},
             ],
         )
+    ],
+    # A transaction's update of a missing item that only removes, beside a put (found by a long run):
+    # neither backend stores it, and MiniStack bills it nothing.
+    [
+        fixed(
+            "TransactWriteItems",
+            None,
+            [(MAIN, {"pk": "p0", "sk": 0}), (MAIN, {"pk": "p0", "sk": 1})],
+            transact_items=[
+                {
+                    "kind": "update",
+                    "table": MAIN,
+                    "key": {"pk": "p0", "sk": 0},
+                    "update_expression": "REMOVE #n0",
+                    "expression_attribute_names": {"#n0": "a"},
+                    "return_values_on_condition_check_failure": "NONE",
+                },
+                {
+                    "kind": "put",
+                    "table": MAIN,
+                    "item": {"pk": "p0", "sk": 1},
+                    "return_values_on_condition_check_failure": "NONE",
+                },
+            ],
+            return_consumed_capacity="TOTAL",
+        )
+    ],
+    # A SET beside a REMOVE under a missing parent, of an item that does not exist (found by a long
+    # run): the REMOVE has nothing to act on.
+    [
+        fixed(
+            "UpdateItem",
+            MAIN,
+            [(MAIN, {"pk": "p0", "sk": 0})],
+            key={"pk": "p0", "sk": 0},
+            update_expression="SET #n0 = :v0 REMOVE #n1.#n2",
+            expression_attribute_names={"#n0": "b", "#n1": "a", "#n2": "x"},
+            expression_attribute_values={":v0": ""},
+            return_values="NONE",
+        )
+    ],
+    # An item whose negative numbers cost a byte each for their sign: 409,601 bytes, refused (found
+    # by a long run; the in-memory backend counted 409,599 before).
+    [
+        fixed(
+            "PutItem",
+            HASH,
+            [(HASH, {"pk": "p0"})],
+            item={
+                "pk": "p0",
+                "a": {"x": "a", "y": "aaa"},
+                "b": [{"x": {"x": "aa", "y": {1, -1}}, "y": {"x": {"aaa", "aab", "aa"}}}],
+                "c": {"x": "", "y": [[None], ["aaa", "aaa"], {"x": {1, -1}}], "a": []},
+                "z": "z" * 409_500,
+            },
+            return_values="NONE",
+        )
+    ],
+    # Two attributes a KEYS_ONLY global index does not hold, compared in a filter of its scan (found
+    # by a long run): missing in the entries, so the comparison is MiniStack's quirk.
+    [
+        fixed("PutItem", MAIN, [(MAIN, {"pk": "p0", "sk": 0})], item={"pk": "p0", "sk": 0, "gk": "g0", "a": 1, "b": 2}),
+        fixed(
+            "Scan",
+            MAIN,
+            [],
+            index_name="gsi_keys",
+            filter_expression="#n0 = #n1",
+            expression_attribute_names={"#n0": "a", "#n1": "b"},
+        ),
+    ],
+    # The same in a scan of a local index that reads only its entries (found by a long run).
+    [
+        fixed("PutItem", MAIN, [(MAIN, {"pk": "p0", "sk": 0})], item={"pk": "p0", "sk": 0, "ln": 0, "a": ""}),
+        fixed(
+            "Scan",
+            MAIN,
+            [],
+            index_name="lsi_inc",
+            filter_expression="#n0 = #n1",
+            expression_attribute_names={"#n0": "a", "#n1": "b"},
+        ),
     ],
     # 409,552 bytes, and 50 more of its entry in the INCLUDE local index: over 409,600.
     [
