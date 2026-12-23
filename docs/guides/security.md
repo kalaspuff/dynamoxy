@@ -126,8 +126,8 @@ assert await list_articles("a1", ["title"]) == []
   `names=`/`values=` and `?` parameters only.
 - **Key template values hold no separator.** A value that holds the template's separator (`#`)
   could render another item's key (`order_id="5#LINE#1"`, the key of a line of order 5): dynamoxy
-  refuses such text values with `ValidationError` before any request, and refuses stored keys
-  given positionally that their template cannot have rendered. A template that must take them
+  refuses such text values with `ValidationError` before any request, and refuses values of a key
+  field itself (`Order.sk.eq(...)`) that its template cannot have rendered. A template that must take them
   names the fields in `KeyTemplate(..., allow_separators=[...])` and then tells values apart
   itself ([single-table design](single-table-design.md#separators-in-values),
   [ADR 0037](../adr/0037-key-template-values-hold-no-separator.md)).
