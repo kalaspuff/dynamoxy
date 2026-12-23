@@ -55,10 +55,13 @@ whose function assigns the values.
   yet, or a rewrite with `keep_updated_at=True` sets the time itself. A caller's `condition=` is still
   checked, by an `UpdateItem` that writes nothing. A field that a hook or a codec stores differently each time (a
   nonce) is a change on every write, as for every `save()`: a rewrite is how such fields get a new key.
-* **`patch()` stores what it names**, what is made of that, and what a hook or a validator changed then. A field that a read gives in
-  another form than stored (masked by an `after_load` hook, a default the item lacks, a time in another format) stays as
-  stored, unless it is saved in a third form. `rewrite()` stores these: an upgrade in `after_load`, a new default and a new format
-  are what a function that returns every item is for, and nothing tells them from what the function set.
+* **`patch()` leaves alone what only a read changed, `rewrite()` writes it.** A read may give a field in another form than stored:
+  masked or upgraded by an `after_load` hook, a default the item lacks, a time in another format. `patch()` is told the fields to change, so
+  it stores those, what is made of them, and what a hook or a validator changed then; a patch of the title must not store the
+  mask of another field. `rewrite()` is given an instance to store and not told what its function set: it writes what a `save()` of
+  that instance would. Such changes are often the purpose of a rewrite (the guide upgrades old shapes in `after_load` and returns every item),
+  and a mask and an upgrade look alike, so leaving them out would skip these items without an error. The guide warns not to
+  return items of a model whose hook masks a field.
 * **More changes than an expression takes** (4 KB) are a put of the whole item on the same condition. Splitting them would
   show readers half of a change.
 * **`patch()` of a model with such rules is a `save()`** of an instance of its own. So `before_save` and `after_save` hooks run,
