@@ -11,7 +11,10 @@ else for throttling: a round of `batch_max_rounds=8`, then a wait of up to 1, 2,
 100 items of 200 KB in one partition got 5 or 6 of them a round, and failed after 28 seconds with
 `UnprocessedItemsError`, on a table that nobody else used.
 
-The limit is documented and not measured: whether it counts what a projection leaves out is not known.
+The limit was first known from the documentation alone. Measured in eu-north-1 on 2026-12-23
+([docs/parity](../parity/README.md), round 8), it counts what a projection leaves out, returns the item that crosses
+it, and applies to groups of a partition's keys, 16 by all the answers: 30 items of 100 KB come back as 22 and 8
+unprocessed keys. Which keys are left is arbitrary, and each costs what a missing item does.
 
 ## Options
 
@@ -39,6 +42,7 @@ A key read counts whether or not its item exists.
   One that lets a few keys through each time is asked again sooner than before, for as long as it does.
 - `batch_max_rounds=1` still sends another request after one that read some of its keys. `total_timeout` and
   `dynamoxy.deadline()` bound the whole batch.
-- The in-memory backend stops at 1 MB of a partition key value, counting whole items, as its reading of the
-  documentation until DynamoDB's answer is measured (round 8 of `scripts/probe_dynamodb.sh`).
+- The in-memory backend stops as DynamoDB does, after more than 1 MB of each 16 keys of a partition key value. It leaves
+  the last of them, so that tests get the same answer every time.
+- A batch of many large items of one partition pays 0.5 read units (1 consistent) for each key it has to ask for again.
 - Batch writes are unchanged: DynamoDB leaves writes for throttling, and a request's size is checked as a whole.

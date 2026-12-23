@@ -154,11 +154,12 @@ Restores create new tables; indexes and settings come from the backup, but TTL, 
 and auto scaling must be configured again. A point-in-time restore reads the table as it was at
 `at`, between the earliest restorable time (when recovery was enabled, or the start of the
 recovery period) and the latest, which is about five minutes behind the current time: without
-`at` it restores to the latest, so the writes of the last five minutes are not in the copy, and
-an `at` outside the window raises `BackupError` (`InvalidRestoreTimeException`). In the first five
-minutes both are when recovery was enabled, and an `at` up to the current time is taken. The in-memory
-backend keeps the history of a table with point-in-time recovery enabled (every write of the
-recovery period, in memory) and restores the same way.
+`at` it restores to the latest, so the writes of the last five minutes are not in the copy. DynamoDB
+also takes an `at` between the latest restorable time and the current one, but don't rely on the
+copy to hold the writes since; an `at` before the earliest or in the future raises `BackupError`
+(`InvalidRestoreTimeException`). The in-memory backend keeps the history of a table with
+point-in-time recovery enabled (every write of the recovery period, in memory) and restores the
+same way.
 
 ## Tags
 

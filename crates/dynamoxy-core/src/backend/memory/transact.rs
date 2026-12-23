@@ -20,6 +20,11 @@ use crate::value::{AttributeValue, Item, item_size};
 /// Largest total item size of one transaction (4 MB).
 const TRANSACTION_SIZE_LIMIT: usize = 4 * 1024 * 1024;
 
+/// Most item data `TransactGetItems` returns. Its documented 4 MB is 4 MiB less a little that is not
+/// the items: measured in eu-north-1 on 2026-12-23 (docs/parity, round 8, tget-limit), eleven items of
+/// 4,194,067 bytes in all are returned, and of 4,194,115 refused.
+const TRANSACT_GET_SIZE_LIMIT: usize = 4_194_067;
+
 /// DynamoDB's refusal of a `TransactWriteItems` over 4 MB (measured in eu-north-1 on 2026-10-31,
 /// docs/parity: eleven updates writing 390 KB each).
 fn payload_too_large(size: usize) -> Error {
@@ -39,14 +44,34 @@ fn check_count(count: usize) -> Result<()> {
     Ok(())
 }
 
+/// The reason of an action whose key the table refuses, or none.
+fn key_reason(error: Option<&Error>) -> CancellationReason {
+    error.map_or_else(CancellationReason::none, validation_reason)
+}
+
+/// The `ValidationError` reason of a cancelled transaction for what an action's request may not do.
+fn validation_reason(error: &Error) -> CancellationReason {
+    let message = match error {
+        Error::Service(service) => service.message.clone(),
+        other => other.to_string(),
+    };
+    CancellationReason { code: "ValidationError".into(), message: Some(message), item: None }
+}
+
 /// `TransactGetItems`.
 pub fn transact_get_items(state: &State, input: &TransactGetItemsInput) -> Result<TransactGetItemsOutput> {
     check_count(input.transact_items.len())?;
     let mut seen = BTreeSet::new();
     let mut parsed = Vec::with_capacity(input.transact_items.len());
+    let (mut key_reasons, mut invalid_key) = (Vec::with_capacity(input.transact_items.len()), false);
     for get in &input.transact_items {
         let table = state.table(&get.table_name)?;
         let key = table.key.exact_key(&get.key)?;
+        // A key over its size limit cancels the transaction (measured in eu-north-1 on 2026-12-23,
+        // round 8, key-pk-big-get, key-sk-big-get).
+        let too_large = table.key.transaction_key(&get.key)?.err();
+        invalid_key |= too_large.is_some();
+        key_reasons.push(key_reason(too_large.as_ref()));
         if !seen.insert((get.table_name.clone(), key.clone())) {
             return Err(invalid("Transaction request cannot include multiple operations on one item"));
         }
@@ -57,6 +82,9 @@ pub fn transact_get_items(state: &State, input: &TransactGetItemsInput) -> Resul
         )?;
         check_read_paths(table, None, &expressions)?;
         parsed.push((table, key, expressions.projection));
+    }
+    if invalid_key {
+        return Err(ServiceError::transaction_canceled(key_reasons).into());
     }
     let mut meter = CapacityMeter::default();
     let mut responses = Vec::with_capacity(parsed.len());
@@ -77,11 +105,8 @@ pub fn transact_get_items(state: &State, input: &TransactGetItemsInput) -> Resul
     }
     // DynamoDB refuses to return more than 4 MB (measured in eu-north-1 on 2026-10-31,
     // docs/parity: eleven 390 KB items). Counted here as the size of the items returned (round 2:
-    // the items, not the response). Items of exactly 2^22 bytes are refused too, where a
-    // `TransactWriteItems` of that size is taken (measured in eu-north-1 on 2026-12-23, round 7,
-    // tget-4mib, tw-4mib): the response's limit lies below them, and above the 4,000,900 bytes
-    // round 2 got.
-    if returned >= TRANSACTION_SIZE_LIMIT {
+    // the items, not the response). A `TransactWriteItems` of exactly 4 MiB is taken (round 7, tw-4mib).
+    if returned > TRANSACT_GET_SIZE_LIMIT {
         return Err(invalid("Payload in response is too large."));
     }
     Ok(TransactGetItemsOutput { responses, consumed_capacity: meter.reports(input.return_consumed_capacity) })
@@ -158,25 +183,10 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
     };
     let request_fingerprint = fingerprint(&input);
     let current = state.clock.now();
-    if let Some(token) = &token
-        && let Some(sizes) = state.tokens.replayed(token, request_fingerprint, current)?
-    {
-        // A replay of a transaction that succeeded: nothing is written again, and DynamoDB bills
-        // it as a transactional read of the items the first call wrote (2 units per 4 KB, of the
-        // larger of each item's old and new image), in the replay's own capacity mode.
-        let mut meter = CapacityMeter::default();
-        for (table, size) in sizes {
-            meter.read(table, None, 2.0 * read_units(*size, true));
-        }
-        return Ok(TransactWriteItemsOutput {
-            consumed_capacity: meter.reports(input.return_consumed_capacity),
-            ..TransactWriteItemsOutput::default()
-        });
-    }
-
     // Request-level validation: expressions, keys, duplicate items, size.
     let mut seen = BTreeSet::new();
     let mut parsed = Vec::with_capacity(input.transact_items.len());
+    let (mut key_reasons, mut invalid_key) = (Vec::with_capacity(input.transact_items.len()), false);
     let mut total_size = 0usize;
     for operation in &input.transact_items {
         let target = operation.target();
@@ -230,7 +240,9 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
             }
             TransactWriteItem::ConditionCheck { key, .. } | TransactWriteItem::Delete { key, .. } => item_size(key),
         };
-        if let Some(key) = key
+        invalid_key |= key.is_err();
+        key_reasons.push(key_reason(key.as_ref().err()));
+        if let Ok(key) = key
             && !seen.insert((target.table_name.clone(), key))
         {
             return Err(invalid("Transaction request cannot include multiple operations on one item"));
@@ -239,6 +251,28 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
     }
     if total_size > TRANSACTION_SIZE_LIMIT {
         return Err(payload_too_large(total_size));
+    }
+
+    // What the table's key refuses cancels the transaction before anything else is looked at: the
+    // token, which stays unused (tok8-reason-*), and the conditions of the other actions
+    // (key-*-after-failing; both measured in eu-north-1 on 2026-12-23, round 8).
+    if invalid_key {
+        return Err(ServiceError::transaction_canceled(key_reasons).into());
+    }
+    if let Some(token) = &token
+        && let Some(sizes) = state.tokens.replayed(token, request_fingerprint, current)?
+    {
+        // A replay of a transaction that succeeded: nothing is written again, and DynamoDB bills
+        // it as a transactional read of the items the first call wrote (2 units per 4 KB, of the
+        // larger of each item's old and new image), in the replay's own capacity mode.
+        let mut meter = CapacityMeter::default();
+        for (table, size) in sizes {
+            meter.read(table, None, 2.0 * read_units(*size, true));
+        }
+        return Ok(TransactWriteItemsOutput {
+            consumed_capacity: meter.reports(input.return_consumed_capacity),
+            ..TransactWriteItemsOutput::default()
+        });
     }
 
     // Prepare every operation; any failure cancels the whole transaction. Every operation gets
@@ -277,11 +311,7 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
             }
             Err(Failure::Invalid(error)) => {
                 canceled = true;
-                let message = match &error {
-                    Error::Service(service) => service.message.clone(),
-                    other => other.to_string(),
-                };
-                reasons.push(CancellationReason { code: "ValidationError".into(), message: Some(message), item: None });
+                reasons.push(validation_reason(&error));
             }
         }
     }

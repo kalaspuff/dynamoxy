@@ -92,8 +92,10 @@ pub(crate) struct Backup {
 #[derive(Clone, Debug)]
 pub(crate) struct TokenRecord {
     fingerprint: u64,
-    /// When the first request with the token was answered: "a client request token is valid for
-    /// 10 minutes after the first request that uses it is completed" (DynamoDB API reference).
+    /// When the last request with the token that was evaluated was answered. DynamoDB's API reference
+    /// says "10 minutes after the first request that uses it is completed", but the time starts
+    /// anew when a cancelled request is evaluated again, whether it is cancelled again or applied; the
+    /// repeat of an applied one does not (measured in eu-north-1 on 2026-12-23, round 8, window-*).
     at: f64,
     /// What the applied transaction wrote: the table and item size each operation's capacity was
     /// computed from, which a replay with the token is billed for as a transactional read
@@ -134,9 +136,10 @@ impl Tokens {
     /// repeats, or `None` when it is to be evaluated. DynamoDB remembers the token of a
     /// cancelled transaction too: the identical request is evaluated anew (and applied, if its
     /// conditions hold by then), and any other request with the token is refused, as after a
-    /// transaction that was applied (measured in eu-north-1 on 2026-12-23, round 7, tok-*, for
-    /// `TransactWriteItems` cancelled by a condition; the same is assumed of a transaction cancelled
-    /// for another reason and of `ExecuteTransaction`).
+    /// transaction that was applied (measured in eu-north-1 on 2026-12-23: round 7, tok-*, for
+    /// `TransactWriteItems` cancelled by a condition; round 8, tok8-*, for one cancelled by a
+    /// `TransactionConflict`, and for `ExecuteTransaction`). A request refused for its own content
+    /// gets here neither to look for its token nor to record it (tok8-reason-*, tok8-whole-*).
     fn replayed(&mut self, token: &str, fingerprint: u64, now: f64) -> Result<Option<&[(String, usize)]>> {
         self.expire(now);
         // Arrivals are in clock order unless the clock went back: check the age too.
@@ -156,10 +159,6 @@ impl Tokens {
     /// Records the answer to a request with `token` that was evaluated ([`Self::replayed`] gave
     /// `None`): `applied` with the sizes it wrote, or cancelled.
     fn record(&mut self, token: String, fingerprint: u64, now: f64, applied: Option<Vec<(String, usize)>>) {
-        if let Some(record) = self.records.get_mut(&token).filter(|record| now - record.at < TOKEN_LIFETIME) {
-            record.applied = applied;
-            return;
-        }
         self.arrivals.push_back((now, token.clone()));
         self.records.insert(token, TokenRecord { fingerprint, at: now, applied });
     }

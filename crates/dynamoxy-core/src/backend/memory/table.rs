@@ -20,6 +20,9 @@ const MAX_PARTITION_KEY_SIZE: usize = 2048;
 /// Largest sort key value (bytes).
 const MAX_SORT_KEY_SIZE: usize = 1024;
 
+/// DynamoDB's refusal of a key without exactly the key attributes, of the right types.
+const KEY_MISMATCH: &str = "The provided key element does not match the schema";
+
 /// DynamoDB's refusal of a partition key value over [`MAX_PARTITION_KEY_SIZE`].
 const HASH_KEY_TOO_LARGE: &str =
     "One or more parameter values were invalid: Size of hashkey has exceeded the maximum size limit of2048 bytes";
@@ -204,17 +207,35 @@ impl KeyInfo {
         std::iter::once(&self.partition).chain(&self.sort)
     }
 
-    /// The key of a transaction's action, as the request is checked: `None` when it does not match
-    /// the schema (an attribute missing or of another type), which cancels the transaction with a
-    /// reason once the action is prepared (measured in eu-north-1 on 2026-12-23, round 7,
-    /// tx-update-key-type). An empty key value refuses the request (measured for
-    /// `TransactGetItems`, empty-key-tget).
-    pub fn transaction_key(&self, key: &Item) -> Result<Option<StoredKey>> {
+    /// The key of a transaction's action, as the request is checked. An empty key value refuses the
+    /// request; the inner error is the reason that cancels the transaction for a key that does not
+    /// match the schema (an attribute missing or of another type) or is over a size limit
+    /// (measured in eu-north-1 on 2026-12-23, round 7, tx-update-key-type, and round 8, key-*).
+    pub fn transaction_key(&self, key: &Item) -> Result<Result<StoredKey>> {
         let matches = key.len() == self.names().len()
             && self.attributes().all(|attribute| {
                 key.get(&attribute.name).is_some_and(|value| value.value_type() == attribute.kind.value_type())
             });
-        if matches { self.exact_key(key).map(Some) } else { Ok(None) }
+        if !matches {
+            return Ok(Err(invalid(KEY_MISMATCH)));
+        }
+        let stored = self.exact_key(key)?;
+        Ok(self.check_size(key).map(|()| stored))
+    }
+
+    /// Refuses a table key over DynamoDB's size limits, in an item or alone.
+    fn check_size(&self, item: &Item) -> Result<()> {
+        if let Some(partition) = item.get(&self.partition.name)
+            && value_size(partition) > MAX_PARTITION_KEY_SIZE
+        {
+            return Err(invalid(HASH_KEY_TOO_LARGE));
+        }
+        if let Some(sort) = self.sort.as_ref().and_then(|sort| item.get(&sort.name))
+            && value_size(sort) > MAX_SORT_KEY_SIZE
+        {
+            return Err(invalid(RANGE_KEY_TOO_LARGE));
+        }
+        Ok(())
     }
 
     /// Validates the key attributes of a full item (`PutItem`) and returns its key.
@@ -233,7 +254,7 @@ impl KeyInfo {
 
     /// Validates a key (`GetItem`, `DeleteItem`, ...): exactly the key attributes, right types.
     pub fn exact_key(&self, key: &Item) -> Result<StoredKey> {
-        let mismatch = || invalid("The provided key element does not match the schema");
+        let mismatch = || invalid(KEY_MISMATCH);
         if key.len() != self.names().len() {
             return Err(mismatch());
         }
@@ -647,20 +668,19 @@ impl Table {
         self.validate_written(item, false)
     }
 
-    /// [`Self::validate_item`] for a transaction's put as a request, which returns `None` for an
-    /// item without the table's key. DynamoDB refuses the request for the item's size, its
-    /// values, an empty key value and a table key over the size limits (the last not measured), but cancels the transaction with a `ValidationError` reason
-    /// for a table key that is missing or has the wrong type, and for an index key of the wrong
-    /// type or over its size limit ([`Self::validate_item`], once the action is prepared). So an
-    /// item over 400 KB later in the request is refused first, as a whole. Measured in eu-north-1
-    /// on 2026-12-22 and 2026-12-23, rounds 6 (tx-index-key-type, tx-type-then-size) and 7 (tx-put-*,
-    /// tx-gk-big-put-*, tx-lk-big-put-*).
-    pub fn validate_transaction_put(&self, item: &Item) -> Result<Option<StoredKey>> {
+    /// [`Self::validate_item`] for a transaction's put as a request. DynamoDB refuses the request
+    /// for the item's size, its values and an empty key value, but cancels the transaction with a
+    /// `ValidationError` reason for a table key that is missing, has the wrong type or is over a size limit
+    /// (the inner error), and for an index key of the wrong type or over its size limit
+    /// ([`Self::validate_item`], once the action is prepared). So an item over 400 KB later in the
+    /// request is refused first, as a whole. Measured in eu-north-1 on 2026-12-22 and 2026-12-23,
+    /// rounds 6 (tx-index-key-type, tx-type-then-size), 7 (tx-put-*, tx-gk-big-put-*,
+    /// tx-lk-big-put-*) and 8 (key-*).
+    pub fn validate_transaction_put(&self, item: &Item) -> Result<Result<StoredKey>> {
         Self::validate_names(item)?;
+        // An item says which attribute is wrong, where a key only "does not match the schema".
         let key = self.key.transaction_key(&self.key.key_of(item))?;
-        if key.is_some() {
-            self.check_key_size(item)?;
-        }
+        let key = key.or_else(|error| self.key.item_key(item).and(Err(error)));
         Self::validate_attributes(item, false)?;
         for index in &self.indexes {
             index.check_empty_values(item, false)?;
@@ -699,25 +719,10 @@ impl Table {
         Ok(())
     }
 
-    /// Refuses a table key over DynamoDB's size limits.
-    fn check_key_size(&self, item: &Item) -> Result<()> {
-        if let Some(partition) = item.get(&self.key.partition.name)
-            && value_size(partition) > MAX_PARTITION_KEY_SIZE
-        {
-            return Err(invalid(HASH_KEY_TOO_LARGE));
-        }
-        if let Some(sort) = self.key.sort.as_ref().and_then(|sort| item.get(&sort.name))
-            && value_size(sort) > MAX_SORT_KEY_SIZE
-        {
-            return Err(invalid(RANGE_KEY_TOO_LARGE));
-        }
-        Ok(())
-    }
-
     fn validate_written(&self, item: &Item, update: bool) -> Result<StoredKey> {
         Self::validate_names(item)?;
         let key = self.key.item_key(item)?;
-        self.check_key_size(item)?;
+        self.key.check_size(item)?;
         Self::validate_attributes(item, update)?;
         for index in &self.indexes {
             index.check_item(item, update)?;
