@@ -476,13 +476,23 @@ class Updating(Repository[Any]):
         return item
 
 
+class UpdatingByKey(Repository[Any]):
+    """The same by key, which the instance does not see."""
+
+    async def save(self, item: Any, *, condition: Any = None) -> Any:
+        if changed := dynamoxy.changes(item):
+            await self.update(Ticket.ticket_id.eq(item.ticket_id), *changed, condition=condition)
+        return item
+
+
+@pytest.mark.parametrize("repository", [Updating, UpdatingByKey])
 @changing
 @modelled
 async def test_an_overridden_save_that_updates_the_item_is_seen(
-    client: dynamoxy.Client, model: type[Any], change: Change
+    client: dynamoxy.Client, model: type[Any], change: Change, repository: type[Repository[Any]]
 ) -> None:
     await make(client, model, title="a")
-    tickets = Updating(client, model)
+    tickets = repository(client, model)
     for title, written in (("b", 1), ("b", 0)):
         result = await change(tickets, {"title": title})
         assert (await raw(tickets) or {})["title"] == "b"
@@ -493,9 +503,54 @@ async def test_an_overridden_save_that_updates_the_item_is_seen(
             await result.refresh(consistent=True)
 
 
+class Counting(Repository[Any]):
+    """Its ``save()`` writes the instance in another way too, before or after the save itself."""
+
+    before = after = transaction = False
+
+    async def note(self, item: Any) -> None:
+        actions = [*dynamoxy.changes(item), F("note").set((item.note or "") + "+")]
+        if self.transaction:
+            async with self.client.transaction() as tx:
+                tx.update(item, *actions)
+        else:
+            await self.update(item, *actions)
+
+    async def save(self, item: Any, *, condition: Any = None) -> Any:
+        if self.before:
+            await self.note(item)
+        await super().save(item, condition=condition)
+        if self.after:
+            await self.note(item)
+        return item
+
+
+@pytest.mark.parametrize("transaction", [False, True], ids=["update", "transaction"])
+@pytest.mark.parametrize("order", ["before", "after", "both"])
+@changing
+@modelled
+async def test_an_overridden_save_that_writes_the_item_twice(
+    client: dynamoxy.Client, model: type[Any], change: Change, order: str, transaction: bool
+) -> None:
+    """Each write is made once, on the item that the last one left, which the instance becomes."""
+    await make(client, model, title="a", note="")
+    tickets = Counting(client, model)
+    tickets.before, tickets.after, tickets.transaction = order != "after", order != "before", transaction
+    result = await change(tickets, {"title": "b"})
+    stored = await raw(tickets) or {}
+    assert (stored["title"], stored["note"]) == ("b", "++" if order == "both" else "+")
+    if change is rewrite:
+        assert (result.written, result.failed) == (1, 0)
+    else:
+        assert (result.title, result.note) == (stored["title"], stored["note"])
+        result.title = "c"
+        await client.model(model).save(result)  # it is not stale
+        assert (await raw(tickets) or {})["title"] == "c"
+
+
 async def test_a_patch_whose_overridden_save_cannot_be_read_back_leaves_the_instance_behind() -> None:
     async with dynamoxy.testing.memory_client(tables=(Ticket,)) as client:
-        tickets = Updating(client, Ticket)
+        tickets = UpdatingByKey(client, Ticket)
         ticket = await tickets.create(Ticket(ticket_id="1", title="a"))
         dynamoxy.testing.inject_fault(client, operation="GetItem", error="AccessDeniedException", after=1)
         with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match="was applied"):

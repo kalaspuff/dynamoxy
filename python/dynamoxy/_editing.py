@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 
 from dynamoxy._utils import stored_identity
 from dynamoxy.errors import (
-    AfterHookError,
     ConditionalCheckFailedError,
     DynamoxyError,
     ItemAlreadyExistsError,
@@ -56,7 +55,8 @@ _MAX_DELAY = 0.2
 class Basis:
     """The item that one ``save()`` of an :class:`Edit` is made on, held by the state of the instance it saves.
 
-    Copies of the instance share it: a repository that overrides ``save()`` may save one. It serves one write.
+    Copies of the instance share it: a repository that overrides ``save()`` may save one. It serves one save, and
+    follows the other writes of the instance that an overridden ``save()`` makes before or after it.
     """
 
     __slots__ = ("check", "item", "keep_updated_at", "left", "open", "pending", "planned", "written")
@@ -76,6 +76,15 @@ class Basis:
         self.left: dict[str, Any] | None = None
         #: The write, when it was cut: its outcome is unknown to the caller.
         self.pending: Any = None
+
+    def moved(self, left: dict[str, Any] | None) -> None:
+        """The instance was written, by this save or another call of an overridden ``save()``, which ``left`` this item.
+
+        A save that is still to come is made on that item. ``None``: it is not known, or was deleted.
+        """
+        self.written, self.left = True, left
+        if left is not None:
+            self.item = left
 
 
 class Edit[M]:
@@ -130,13 +139,11 @@ class Edit[M]:
             try:
                 await repository.save(instance, condition=self.condition)
             except Exception as error:  # noqa: BLE001 - returned, but for conflicts
-                if isinstance(error, AfterHookError) and not self.basis.planned:  # of a write by an overridden save()
-                    self.basis.written = True
                 if self.written or not isinstance(error, DynamoxyError) or not conflicts(error):
                     return error
                 failure = error
             else:
-                if not self.basis.planned:
+                if self.basis.left is None and (self.written or not self.basis.planned):
                     await self._read_what_save_wrote(key, self.basis)
                 return None
             finally:
@@ -174,8 +181,8 @@ class Edit[M]:
             raise self.repository._applied_unread(error) from error
         if now is None or self.repository._not_own(now):
             self.gone = True
-        elif stored_identity(now) != stored_identity(basis.item):
-            basis.written, basis.left = True, now
+        elif basis.written or stored_identity(now) != stored_identity(basis.item):
+            basis.moved(now)
 
 
 def conflicts(error: DynamoxyError) -> bool:

@@ -1493,6 +1493,8 @@ class Repository[M]:
             state.stored = dict(item) if item is not None else None
             state.repository = self
             state.behind = False
+            if state.basis is not None:
+                state.basis.moved(item)
 
     @staticmethod
     def _guarded(old: Mapping[str, Any], specs: Iterable[FieldSpec]) -> dict[str, Any]:
@@ -1887,10 +1889,10 @@ class Repository[M]:
         async def apply(attributes: dict[str, Any] | None, read: bool = True) -> None:
             if not writes:
                 return
-            basis.open, basis.written = False, True
+            basis.open = False
             # The attributes that others added since are in what an update returns; a transaction returns nothing.
-            basis.left = attributes or item
-            self._apply(instance, changes, basis.left)
+            basis.moved(attributes or item)  # the instance may be a copy with a state of its own
+            self._apply(instance, changes, attributes or item)
 
         async def after() -> None:
             if writes and hooks.has("after_save", type(instance)):
@@ -2120,9 +2122,10 @@ class Repository[M]:
         state = self.schema.state(instance) if instance is not None else None
         if state is not None:
             state.pending = None
-            if state.basis is not None and write.prepared is not None:
-                state.basis.open, state.basis.written = False, True
-                state.basis.left = item or write.prepared[0]
+            if state.basis is not None:
+                if write.prepared is not None:  # a save
+                    state.basis.open = False
+                state.basis.moved(item or (write.prepared[0] if write.prepared is not None else None))
         if item is None:
             if state is not None:
                 self._fall_behind(instance)
@@ -2682,6 +2685,9 @@ class Repository[M]:
                 attributes = await self._refreshed_after_commit(
                     write, stored_old, instance, actions_list, rendered_update, exact=exact, read=read
                 )
+            state = self.schema.state(instance)
+            if state is not None and state.basis is not None and actions_list:
+                state.basis.moved(attributes)
             if attributes is not None:
                 self._assign_written(instance, attributes, "update", applied=bool(actions_list))
 
@@ -3256,7 +3262,7 @@ class Repository[M]:
                 self._assign_written(own, basis.left, "patch")
             except Exception:  # noqa: BLE001 - the patch's own error is raised
                 self._fall_behind(own)
-        elif basis.written:  # by an overridden save() in a way of its own, and not read since
+        elif basis.written:  # by an overridden save(), and not read since
             self._fall_behind(own)
         write = basis.pending
         if write is None:
@@ -3272,7 +3278,9 @@ class Repository[M]:
         version = self.schema.version_field
         if version is not None and write.prepared is not None:
             write.new_version = write.prepared[0].get(version.attribute)
-        write.owner, write.after, write.patch = own, after, call
+        write.owner, write.after = own, after
+        # An update() of an overridden save() is not the whole patch: the same one again is made on its item.
+        write.patch = call if write.prepared is not None else None
         write.snapshot = {name: _copied(value) for name, value in called.items()}
         state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
         if basis.left is not None:
