@@ -418,7 +418,8 @@ others that the item had.
 
 Only what changed is written, so an attribute that no field declares stays, also when another application added it a moment
 ago. Two limits are left, both for writers that **leave the write id** (other tools and applications,
-`client.table(...)`, PartiQL, models with `write_ids=False`, batch writes of dynamoxy before 0.9):
+`client.table(...)`, PartiQL, models with `write_ids=False`, batch writes and
+transactions of dynamoxy before 0.9 to a model that has neither a `version()` nor an `updated_at()`):
 
 - When they change an attribute that is not among the 100 compared, the function is not called again. The attribute is kept, unless
   the function changes it too: of more than about 100 changes to one item, those past the 100 replace theirs. If the function reads more than that, compare what it read in an update by key, and return `None`.
