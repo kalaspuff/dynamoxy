@@ -29,7 +29,8 @@ open the pull request. Only an agent that cannot push hands its work over as a p
   title runs the check again.
 - **CI** (`ci.yml`) runs on every pull request, also on one based on another branch: lint, types
   and docs consistency; Rust tests and the MiniStack parity scenarios; Python 3.12-3.15 on Linux
-  x86_64 and arm64 with the e2e tests; macOS and Windows on 3.12 and 3.15 without them; packaging.
+  x86_64 and arm64 with the e2e tests; macOS and Windows on 3.15 with them (MiniStack per worker;
+  Windows' proactor loop wakes the asyncio bridge threadsafe) and on 3.12 without them; packaging.
   CodeQL runs too.
 - **Merging is the maintainer's call.** Do not merge pull requests, push to main or start a
   release unless you are asked to.
