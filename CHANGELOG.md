@@ -35,6 +35,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   them ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
 - **Partition key values starting with `_unique#`** (the guard items' key space) are refused by
   every model write ([ADR 0032](docs/adr/0032-writes-refuse-keys-of-guard-items.md)).
+- **Naive datetimes in nested pydantic models** (`default_factory=datetime.now`) are refused as a
+  model's own fields refuse them: use `datetime.now(UTC)`. They were stored as times in the time
+  zone of the process.
 - **`get_or_raise`, `exists` and `batch_get` are model API names**: a field of that name raises
   `TypeError` at class creation; rename it and keep the stored name with `attribute_name=`
   ([ADR 0039](docs/adr/0039-model-classmethods-for-every-read-by-key.md)).
@@ -531,6 +534,9 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An integer above the largest float given to a `float` field, and a `datetime` whose offset puts it
   outside the years 1 to 9999 in UTC (`0001-01-01T00:00:00+02:00`), raise `ValidationError` as other
   invalid input does, in writes, keys, conditions and nested values; they raised `OverflowError`.
+- A naive `datetime` in an instance of a nested pydantic model, or given to a path into a list or map
+  (`Model.times[0] == value`, `Model.marks["start"].set(value)`), was taken for a time in the time zone of
+  the process and stored so. It raises `ValidationError`, as naive datetimes of fields do.
 
 ### Performance
 

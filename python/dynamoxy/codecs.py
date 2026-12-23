@@ -416,6 +416,7 @@ def _check_datetime_format(format: Any, what: str) -> DateTimeFormat:
     return format
 
 
+_NAIVE = "naive datetimes are ambiguous; use timezone-aware values such as datetime.now(UTC)"
 _OUTSIDE_UTC_YEARS = "outside the years 1 to 9999 in UTC, in which datetimes are stored"
 
 
@@ -451,7 +452,7 @@ class DateTimeCodec(Codec[datetime]):
         if not isinstance(value, datetime):
             raise _type_error("datetime", value)
         if value.tzinfo is None or value.utcoffset() is None:
-            raise ValueError("naive datetimes are ambiguous; use timezone-aware values such as datetime.now(UTC)")
+            raise ValueError(_NAIVE)
         if value.year in (MINYEAR, MAXYEAR):  # the offset may put it in the year 0 or 10000
             try:
                 value.astimezone(UTC)
@@ -466,9 +467,13 @@ class DateTimeCodec(Codec[datetime]):
 
     @override
     def encode(self, value: datetime) -> Any:
+        # Values that validate() has not seen: in an instance of a nested pydantic model, or given to
+        # a path into a list or map.
+        if value.utcoffset() is None:  # astimezone() would take it for the process's local time
+            raise validation_error(_NAIVE)
         try:
             utc = value.astimezone(UTC)
-        except OverflowError:  # not validated: in a nested pydantic model, or given to a path into a list or map
+        except OverflowError:
             raise validation_error(f"a datetime is {_OUTSIDE_UTC_YEARS}") from None
         if self.format == "iso":
             return utc.isoformat(timespec="microseconds")

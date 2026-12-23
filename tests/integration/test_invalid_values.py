@@ -241,12 +241,22 @@ class Shift(Model, table="shifts-overflow"):
     times: Attr[Times | None] = field(default=None)
 
 
-async def test_nested_datetimes_that_overflow_raise_validation_error(client: dynamoxy.Client) -> None:
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=2))), "outside the years 1 to 9999 in UTC"),
+        # Encoded, it would be taken for a time in the time zone of the process.
+        (datetime(2026, 1, 1), "naive datetimes are ambiguous"),
+    ],
+    ids=["overflow", "naive"],
+)
+async def test_nested_datetimes_that_cannot_be_stored_raise_validation_error(
+    client: dynamoxy.Client, value: datetime, message: str
+) -> None:
     # Instances of pydantic models and values given to paths into lists and maps are encoded as they are.
     await client.create_tables(Shift)
     shifts = client.model(Shift)
     stored = await shifts.create(Shift(shift_id="s1"))
-    value = datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=2)))
     span = Span(begins=value)
     for call in (
         lambda: shifts.create(Shift(shift_id="s2", span=span)),
@@ -262,5 +272,5 @@ async def test_nested_datetimes_that_overflow_raise_validation_error(client: dyn
         lambda: shifts.update(stored, Shift.marks["start"].set(value)),
         lambda: shifts.update(stored, Shift.marks["start"].set_if_not_exists(value)),
     ):
-        await _refused(call, "outside the years 1 to 9999 in UTC")
+        await _refused(call, message)
     assert await shifts.scan().all() == [stored]
