@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -83,10 +84,24 @@ def expected_of(sample: Any) -> dict[str, Any]:
     return {**values_of(sample), **derived}
 
 
-def without_automatic(items: Items) -> Items:
+def form_of(value: Any) -> Any:
+    """How a value that each write sets anew is stored: its type and layout (``0000-00-00T...``, digits)."""
+    return type(value), re.sub(r"[0-9a-f]", "0", str(value))
+
+
+def with_forms(items: Items) -> Items:
+    """``items`` with the form of the attributes that each write sets anew in the place of their values."""
     return {
-        key: {name: value for name, value in item.items() if name not in SET_BY_WRITES} for key, item in items.items()
+        key: {name: form_of(value) if name in SET_BY_WRITES else value for name, value in item.items()}
+        for key, item in items.items()
     }
+
+
+def instant(stored_value: Any) -> datetime:
+    """The time that a stored timestamp is, read without dynamoxy's codecs: ISO text or epoch seconds."""
+    if isinstance(stored_value, str):
+        return datetime.fromisoformat(stored_value)
+    return datetime.fromtimestamp(int(stored_value), UTC)
 
 
 async def load(client: dynamoxy.Client, name: str) -> Any:
@@ -106,8 +121,10 @@ async def test_items_read_as_they_were_written(name: str, shop: dynamoxy.Client,
     instance = await load(shop, name)
     expected = expected_of(sample)
     assert values_of(instance) == expected
+    (item,) = await shop.model(type(sample)).table.batch_get([sample.primary_key()])
     for automatic in stored_items.AUTOMATIC & set(dynamoxy.schema_of(type(sample)).fields):
-        assert isinstance(getattr(instance, automatic), str if automatic == "revision" else datetime)
+        written = item[automatic]
+        assert getattr(instance, automatic) == (written if automatic == "revision" else instant(written))
     scanned = [
         item for item in await shop.model(type(sample)).scan().all() if item.primary_key() == sample.primary_key()
     ]
@@ -119,7 +136,7 @@ async def test_saves_store_items_as_they_were(shop: dynamoxy.Client, stored: dic
     for name in stored["samples"]:
         await (await load(shop, name)).save()
     after = await items_of(shop, stored)
-    assert without_automatic(after) == without_automatic(before)
+    assert with_forms(after) == with_forms(before)
 
 
 async def test_unique_values_stay_reserved_and_are_freed(shop: dynamoxy.Client, stored: dict[str, Any]) -> None:
