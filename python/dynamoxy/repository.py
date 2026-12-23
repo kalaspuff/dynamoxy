@@ -422,6 +422,8 @@ class _WritePlan:
         # (encoded; None: the model has none), by which its next update() settles it (ADR 0044).
         self.call: tuple[tuple[UpdateAction, ...], Condition | None, bool] | None = None
         self.new_version: Any = None
+        # An upsert that requires the item, as it would create it without the instance's unique values.
+        self.needs_item: bool = False
         # The version an update stores, of an instance or not; one sent again stores another (_same_version).
         self.stores_version: str | None = None
         # The instance a write of an instance writes (also a put's or a delete's), on which a
@@ -2524,11 +2526,14 @@ class Repository[M]:
         # Values the update sets outright, automatic ones (updated_at) included.
         assigned = {**literals, **{name: value for name, value in automatic.items() if value is not MISSING}}
         changed = touched.keys() | automatic.keys()
+        # The item and its guards existed when the instance was loaded. Any other upsert may create the item,
+        # and renders every unique derived attribute, so that it writes their guards too.
+        creates = upsert and not (state is not None and state.loaded)
         derived_specs = (
             [
                 spec
                 for spec in schema._derived
-                if spec.role is None and set(spec.template.fields) & changed  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+                if spec.role is None and (set(spec.template.fields) & changed or (creates and spec.unique))  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
             ]
             if schema._derived
             else []
@@ -2536,6 +2541,26 @@ class Repository[M]:
         # Unique derived attributes the update renders again: their guards move with them.
         unique_derived = [spec for spec in derived_specs if spec.unique]
         unique_touched.extend(unique_derived)
+        # The upsert of a loaded instance leaves its other unique values to the item, which has their guards: it
+        # must not create one without them, once another writer deleted it.
+        needs_item = (
+            upsert
+            and not creates
+            and expected is None  # a version that is checked requires the item
+            and state is not None
+            and any(
+                spec not in unique_touched
+                and (
+                    state.behind
+                    or adapter.get(instance, spec.name) is not None
+                    # An item stored before the model had the field lacks the value that a new one gets.
+                    or (spec.template is not None and schema.render_template(spec, schema.values(instance)) is not None)
+                )
+                for spec in schema.unique_fields
+            )
+        )
+        if needs_item:
+            parts.append(schema._path(schema.partition_key.attribute).exists())
         needs_read = bool(unique_touched) and stored_old is None
         # Derived attributes are rendered from the stored item: an instance that was not loaded
         # holds values that are not necessarily the stored ones.
@@ -2551,17 +2576,8 @@ class Repository[M]:
                 raise ItemNotFoundError(
                     f"{self.model_class.__name__} does not exist (see .key)", model=self.model_class, key=key
                 )
-            untouched = any(spec not in unique_touched for spec in schema.unique_fields)
-            behind = state is not None and state.behind and state.loaded
-            if stored_old is None and behind and untouched and expected is None:
-                # The completion left out the unique values that the actions do not set, as those of a
-                # loaded instance have guards: they went with the item.
-                raise condition_failed(
-                    f"{self.model_class.__name__}: the item was deleted since the instance was loaded, and this upsert "
-                    "would create it without the unique values that it does not set: create() the instance instead",
-                    None,
-                    key,
-                )
+            if stored_old is None and needs_item:
+                raise self._item_gone(key, None)
         if derived_specs:
             known: dict[str, Any] = {}
             # Changed by arithmetic, functions or in nested paths (the version is set: assigned).
@@ -2593,6 +2609,8 @@ class Repository[M]:
             else:
                 known.update(completion)  # an upsert that creates the item writes these values
             known.update(assigned)
+            if stored_old is None:
+                known.update(self._key_field_values(key))  # a template may use them; a created item has them
             for spec in derived_specs:
                 rendered = schema.render_template(spec, known)
                 schema.check_key_values({spec.attribute: rendered})
@@ -2621,6 +2639,8 @@ class Repository[M]:
             created = {**completion, **literals}
             for spec in schema.fields.values():
                 if spec.template is None or spec.role is not None or spec in derived_specs:
+                    continue
+                if spec.unique:  # only with its guard: a save() of the instance writes both
                     continue
                 rendered = schema.render_template(spec, created)
                 if rendered is not None:
@@ -2725,6 +2745,7 @@ class Repository[M]:
         )
         write.evaluated = evaluated
         write.stores_version = stored_version
+        write.needs_item = needs_item
         if instance is not None:
             write.call = (tuple(actions), condition, upsert)
             write.new_version = stored_version
@@ -3034,7 +3055,8 @@ class Repository[M]:
         Raises:
             ItemNotFoundError: The item does not exist (unless ``upsert``).
             VersionConflictError: The instance's version is stale.
-            ConditionalCheckFailedError: ``condition`` did not hold.
+            ConditionalCheckFailedError: ``condition`` did not hold; or, with ``upsert``, the item of a
+                loaded instance is gone, and the actions do not set all its unique values.
             UniqueConstraintError: A new unique value is taken.
             ValueError: An action targets a key, immutable or derived attribute (or a field a
                 key template uses), a unique attribute is set with something other than a plain
@@ -3802,12 +3824,24 @@ class Repository[M]:
             )
         if mode == "update" and stored is None and not write.upsert:
             return ItemNotFoundError(f"{name} does not exist (see .key)", model=self.model_class, key=key)
+        if write.needs_item and stored is None:
+            return self._item_gone(key, error)
         if version is not None and (mode in ("save", "update", "delete")) and (expected or mode == "save"):
             if stored is None and (expected or write.loaded):
                 return self._version_conflict(key, expected, None, error)
             if stored is not None and stored_version != (expected or None):
                 return self._version_conflict(key, expected, stored, error)
         return None
+
+    def _item_gone(self, key: dict[str, Any], cause: DynamoxyError | None) -> ConditionalCheckFailedError:
+        """The error of an upsert of a loaded instance whose item is gone, with unique values it does not set."""
+        return condition_failed(
+            f"{self.model_class.__name__}: the item was deleted since the instance was loaded, and this upsert "
+            "would create it without the unique values that it does not set: create() the instance instead",
+            None,
+            key,
+            cause,
+        )
 
     def _version_conflict(
         self, key: dict[str, Any], expected: Any, stored: dict[str, Any] | None, cause: DynamoxyError | None = None

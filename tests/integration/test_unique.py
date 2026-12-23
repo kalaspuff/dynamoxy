@@ -881,3 +881,186 @@ async def test_updates_of_fields_a_unique_template_reads_move_its_guard(client: 
     assert (await users.verify_unique()).ok
     await users.create(TenantUser(tenant_id="t1", user_id="u5", email="ada@lovelace.org"))
     assert (await users.verify_unique()).ok
+
+
+class Paired(Model, table="paired"):
+    """Two unique values, a required field without one, and no version."""
+
+    person_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    handle: Attr[str | None] = field(default=None, unique=True)
+    name: Attr[str] = field()
+    visits: Attr[int] = field(default=0)
+
+
+ANY_VISITS = Paired.visits.not_exists() | (Paired.visits >= 0)
+
+
+@pytest.mark.parametrize(
+    ("actions", "options"),
+    [
+        ([Paired.visits.add(1)], {}),
+        ([Paired.visits.add(1)], {"condition": ANY_VISITS}),
+        ([Paired.visits.add(1)], {"token": True}),
+        ([Paired.email.set("c")], {}),
+        ([Paired.email.set("c")], {"condition": ANY_VISITS}),
+        ([Paired.email.set("c")], {"condition": ANY_VISITS, "token": True}),
+    ],
+)
+async def test_an_upsert_of_a_loaded_instance_creates_no_item_without_its_unique_values(
+    client: dynamoxy.Client, actions: list[Any], options: dict[str, Any]
+) -> None:
+    """Another writer deleted the item: one without ``email`` does not load, one without ``handle`` lost it (#441)."""
+    await client.create_tables(Paired)
+    people = client.model(Paired)
+    person = await people.create(Paired(person_id="p1", email="a", handle="h", name="Ada"))
+    if "token" in options:
+        options = {**options, "token": uuid.uuid4().hex}
+    # While the item is there, the upsert is an update that leaves the other values alone.
+    await people.update(person, *actions, upsert=True, **options)
+    assert (person.handle, person.name) == ("h", "Ada")
+    await people.delete(Paired.person_id.eq("p1"))
+    if "token" in options:
+        options = {**options, "token": uuid.uuid4().hex}
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="the item was deleted since") as caught:
+        await people.update(person, *actions, upsert=True, **options)
+    assert caught.value.item is None
+    assert caught.value.key == {"person_id": "p1"}
+    assert await people.table.scan(consistent=True).all() == [], "nothing was stored"
+    # What the error says to do stores the whole item, with its guards.
+    await people.create(person)
+    assert (await people.get_or_raise(Paired.person_id.eq("p1"), consistent=True)).handle == "h"
+    assert (await people.verify_unique()).ok
+
+
+async def test_an_upsert_in_a_transaction_creates_no_item_without_its_unique_values(client: dynamoxy.Client) -> None:
+    await client.create_tables(Paired)
+    people = client.model(Paired)
+    person = await people.create(Paired(person_id="p1", email="a", name="Ada"))
+    await people.delete(Paired.person_id.eq("p1"))
+    with pytest.raises(dynamoxy.TransactionCanceledError) as caught:
+        async with client.transaction() as tx:
+            tx.update(person, Paired.visits.add(1), upsert=True)
+    assert "the item was deleted since the instance was loaded" in str(caught.value.errors[0])
+    assert await people.table.scan(consistent=True).all() == []
+
+
+async def test_upserts_of_instances_still_create_items_that_are_whole(client: dynamoxy.Client) -> None:
+    await client.create_tables(Paired, Profile)
+    # Not loaded: the actions set every unique value, and the instance gives the required field.
+    people, profiles = client.model(Paired), client.model(Profile)
+    new = Paired(person_id="p1", email="x", name="Ada")
+    assert (await people.update(new, Paired.email.set("a"), upsert=True)).name == "Ada"
+    # Loaded, and it holds no unique value that the created item would miss.
+    profile = await profiles.create(Profile(profile_id="p1"))
+    await profiles.delete(Profile.profile_id.eq("p1"))
+    await profiles.update(profile, Profile.handle.remove(), upsert=True)
+    assert (await profiles.get_or_raise(Profile.profile_id.eq("p1"), consistent=True)).handle is None
+    assert (await people.verify_unique()).ok
+    assert (await profiles.verify_unique()).ok
+
+
+class Room(Model, table="rooms"):
+    """A unique derived attribute, which an update may leave untouched."""
+
+    room_id: Attr[str] = partition_key()
+    floor: Attr[str] = field(default="1")
+    name: Attr[str]
+    bookings: Attr[int] = field(default=0)
+    place: Attr[str] = field(template="{floor}#{name}", unique=True)
+
+
+async def test_an_upsert_that_creates_an_item_writes_the_guards_of_its_derived_values(client: dynamoxy.Client) -> None:
+    await client.create_tables(Room)
+    rooms = client.model(Room)
+    await rooms.update(Room(room_id="r1", name="Ada"), Room.bookings.add(1), upsert=True)
+    assert (await rooms.verify_unique()).ok
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await rooms.update(Room(room_id="r2", name="Ada"), Room.bookings.add(1), upsert=True)
+    # Of an item that is there, the stored values count, not those of the instance.
+    again = await rooms.update(Room(room_id="r1", name="Bo"), Room.bookings.add(1), upsert=True)
+    assert (again.name, again.place, again.bookings) == ("Ada", "1#Ada", 2)
+    assert (await rooms.verify_unique()).ok
+    # The upsert of a loaded instance leaves the value to the item, which has to be there.
+    await rooms.delete(Room.room_id.eq("r1"))
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="the item was deleted since"):
+        await rooms.update(again, Room.bookings.add(1), upsert=True)
+    assert await rooms.table.scan(consistent=True).all() == []
+
+
+@pytest.mark.parametrize("by_field_values", [False, True])
+async def test_an_upsert_by_key_guards_a_derived_value_made_from_the_key(
+    client: dynamoxy.Client, by_field_values: bool
+) -> None:
+    await client.create_tables(TenantUser)
+    users = client.model(TenantUser)
+
+    async def upsert(user_id: str, *actions: Any) -> TenantUser:
+        key = (TenantUser.tenant_id.eq("t1"), TenantUser.user_id.eq(user_id))
+        target = key if by_field_values else TenantUser.key(*key)
+        return await users.update(target, *actions, upsert=True)
+
+    assert (await upsert("u1", TenantUser.email.set("a@x"))).email_key == "EMAIL#t1#a@x"
+    assert len(await guards(users)) == 1
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await upsert("u2", TenantUser.email.set_if_not_exists("a@x"))
+    assert (await upsert("u1", TenantUser.email.set("b@x"))).email_key == "EMAIL#t1#b@x"
+    assert len(await guards(users)) == 1
+    assert (await users.verify_unique()).ok
+
+
+class Seat(Model, table="seats"):
+    """A key field stored under another name, in a unique template."""
+
+    seat_id: Attr[str] = partition_key(attribute_name="pk")
+    holder: Attr[str]
+    place: Attr[str] = field(template="{seat_id}#{holder}", unique=True)
+
+
+@pytest.mark.parametrize("target", ["instance", "values", "dict", "stored key"])
+async def test_an_upsert_guards_a_derived_value_made_from_the_key_for_every_target(
+    client: dynamoxy.Client, target: str
+) -> None:
+    await client.create_tables(Seat, TenantUser)
+    seats, users = client.model(Seat), client.model(TenantUser)
+    seat: Any = {
+        "instance": Seat(seat_id="s1", holder="x"),
+        "values": Seat.seat_id.eq("s1"),
+        "dict": {"seat_id": "s1"},
+        "stored key": {"pk": "s1"},
+    }[target]
+    # Computed by DynamoDB, not set outright.
+    assert (await seats.update(seat, Seat.holder.set_if_not_exists("Ada"), upsert=True)).place == "s1#Ada"
+    user: Any = {
+        "instance": TenantUser(tenant_id="t1", user_id="u1", email="x"),
+        "values": (TenantUser.tenant_id.eq("t1"), TenantUser.user_id.eq("u1")),
+    }.get(target, {"tenant_id": "t1", "user_id": "u1"})
+    created = await users.update(user, TenantUser.email.set_if_not_exists("a@x"), upsert=True)
+    assert created.email_key == "EMAIL#t1#a@x"
+    assert (len(await guards(seats)), len(await guards(users))) == (1, 1)
+    assert (await seats.verify_unique()).ok
+    assert (await users.verify_unique()).ok
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_an_upsert_adds_no_derived_value_without_its_guard_to_an_older_item(
+    client: dynamoxy.Client, deleted: bool
+) -> None:
+    """The item was stored before the model had the unique derived field."""
+    await client.create_tables(Room)
+    rooms = client.model(Room)
+    await rooms.table.put({"room_id": "r1", "floor": "1", "name": "Ada"})
+    room = await rooms.get_or_raise(Room.room_id.eq("r1"), consistent=True)
+    if deleted:
+        await rooms.table.delete({"room_id": "r1"})
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="the item was deleted since"):
+            await rooms.update(room, Room.bookings.add(1), upsert=True)
+        assert await rooms.table.scan(consistent=True).all() == []
+    else:
+        await rooms.update(room, Room.bookings.add(1), upsert=True)
+        assert room.bookings == 1
+        (item,) = await rooms.table.scan(consistent=True).all()
+        assert "place" not in item
+        await rooms.save(room)
+        assert len(await guards(rooms)) == 1
+    assert (await rooms.verify_unique()).ok

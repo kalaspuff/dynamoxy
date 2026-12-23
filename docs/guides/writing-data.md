@@ -400,7 +400,9 @@ created item must be a complete model item, so dynamoxy:
   no attribute, which `if_not_exists` cannot tell from a new item, so it would replace an
   existing item's. A created item reads `None` or an empty set there unless the actions set it
   (an instance's value fills an existing item's `None` or empty set the same way);
-- renders derived (templated) attributes from those values, also only where missing;
+- renders derived (templated) attributes from those values, also only where missing. A `unique` one needs its guard item:
+  an upsert by key, or of an instance that was not loaded, reads the item first and writes the value with its guard.
+  One of a loaded instance leaves it to the item, also when an older item lacks it: the next `save()` writes both;
 - refuses, before any I/O, an upsert that leaves a required field without a value. Provide it in
   the actions, usually with `set_if_not_exists(...)`, which never overwrites an existing value:
 
@@ -417,7 +419,9 @@ Models with templated keys need the values the templates use: pass the key as fi
 (`orders.update((Order.customer_id.eq("c1"), Order.order_id.eq("o1")), ..., upsert=True)`, or a
 dict of them) instead of a stored key.
 Unique attributes must be set by the actions of an upsert that may create the item (so the guard
-item is written), unless the target is a loaded instance.
+item is written), unless the target is a loaded instance: the item has their guards then, so an upsert
+that does not set them requires the item, and raises `ConditionalCheckFailedError` when another writer
+deleted it (`create()` the instance instead).
 
 ## Batches
 

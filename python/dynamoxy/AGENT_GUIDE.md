@@ -857,7 +857,8 @@ keep the guards consistent; a taken value raises `UniqueConstraintError` (`.fiel
 - When another writer changed the unique values of a loaded instance, `put()`, and `save()`,
   `update()` and `delete()` of unversioned models without a `condition=`, read the stored item
   and write again. In a transaction, or for an upsert (`update(..., upsert=True)`), such a write
-  raises `ConditionalCheckFailedError` instead: `refresh()` the instance and retry.
+  raises `ConditionalCheckFailedError` instead: `refresh()` the instance and retry. So does an upsert of
+  a loaded instance that does not set all its unique values, when the item is gone: `create()` the instance.
 - Guard items are hidden from repository reads: at a guard's key, `get()` returns `None`,
   `exists()` `False` and `get_or_raise()` raises `ItemNotFoundError`, and queries of its partition
   read nothing (without a request), so no read tells whether a value is taken. Scans and counts
