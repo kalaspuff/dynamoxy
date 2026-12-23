@@ -32,7 +32,7 @@
 # end (also when interrupted: Ctrl-C once, then let the cleanup finish; it lists any table it could
 # not delete, with the command that does). It costs cents: on-demand tables (round 1 also has one provisioned
 # at 1 read and 1 write unit for a few minutes). Round 1 takes 15-30 minutes, mostly waiting for
-# index creation and billing switches; round 2 about 5; round 4 15-30 (an index and a
+# index creation and billing switches; round 2 about 5; round 4 15-40 (two indexes and a
 # point-in-time restore); rounds 5, 6 and 7 a few minutes each, mostly waiting for their tables.
 # Rounds use tables of their own, so several may run at the same time. Every request and answer goes to
 # dynamoxy-probe-<round>-<time>.log, with 12-digit numbers (account ids) replaced by <account>;
@@ -675,6 +675,20 @@ log "status: $(status "$P-new")"
 probe del-index-itself-creating "UpdateTable deleting that index while it is still CREATING" update-table --table-name "$P-new" \
     --global-secondary-index-updates '[{"Delete": {"IndexName": "gsi"}}]'
 log "status: $(status "$P-new")"
+local st
+for _ in $(seq 900); do # until the index is backfilling (DynamoDB's guide: deletable then), ACTIVE or gone
+    st=$(status "$P-new")
+    case "$st" in *" gsi=CREATING/backfilling"* | *" gsi=ACTIVE"* | *" gsi=DELETING"* | MISSING) break ;; *" gsi="*) ;; *) break ;; esac
+    sleep 1
+done
+log "status: $st"
+if [[ "$st" == *" gsi=CREATING/backfilling"* ]]; then
+    probe del-index-itself-backfilling "UpdateTable deleting that index while it is backfilling" update-table --table-name "$P-new" \
+        --global-secondary-index-updates '[{"Delete": {"IndexName": "gsi"}}]'
+    log "status: $(status "$P-new")"
+else
+    log "(del-index-itself-backfilling not asked: the index was not seen backfilling)"
+fi
 wait_active "$P-del"
 
 log "## DeleteTable while a global index is CREATING"

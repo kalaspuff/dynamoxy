@@ -330,8 +330,8 @@ pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableD
     if index_operations > 1 || (index_operations == 1 && index_being_created) {
         // Measured for an index added while another is being created, also once the table is
         // ACTIVE again during the other's backfill (docs/parity). A deletion then is refused too,
-        // as the message says, but was not measured (round 4 asks, del-other-index-creating and
-        // del-index-itself-creating).
+        // as the message says, but was not measured (round 4 asks, del-other-index-creating,
+        // del-index-itself-creating and del-index-itself-backfilling).
         return Err(ServiceError::new(
             "LimitExceededException",
             "Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table",
