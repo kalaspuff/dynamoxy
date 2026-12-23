@@ -91,6 +91,7 @@ from dynamoxy.collection import Collection
 from dynamoxy.constraints import DuplicateValue, MissingGuard, OrphanedGuard, UniqueRepair, UniqueReport
 from dynamoxy.errors import (
     AccessDeniedError,
+    AfterHookError,
     BackupError,
     CancellationReason,
     ClockSkewError,
@@ -180,6 +181,7 @@ __all__ = [
     "ALL_FIELDS",
     "TTL",
     "AccessDeniedError",
+    "AfterHookError",
     "Attr",
     "AttributeName",
     "Backup",
