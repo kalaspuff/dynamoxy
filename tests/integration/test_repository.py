@@ -1498,8 +1498,8 @@ def test_any_behind_an_alias_or_annotated_can_default_to_none() -> None:
 
     item = Aliased(aliased_id="a1")
     assert (item.alias, item.annotated) == (None, None)
-    assert Aliased.alias.set(None) is not None
-    assert dynamoxy.attr(PydanticAliased.alias).set(None) is not None
+    for model in (Aliased, PydanticAliased):
+        assert schema_of(model).fields["alias"].optional
 
 
 async def test_any_fields_that_default_to_none_are_optional(client: dynamoxy.Client) -> None:
