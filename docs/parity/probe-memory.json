@@ -1,6 +1,22 @@
 {
-  "dynamoxy": "0.4.0",
+  "dynamoxy": "0.9.1",
   "facts": {
+    "batch_get": {
+      "1_mib_and_1_and_a_small_item": {
+        "found_at_least": 4
+      },
+      "1_mib_and_a_small_item": {
+        "found_at_least": 5
+      },
+      "1_mib_less_1_and_a_small_item": {
+        "found_at_least": 5
+      },
+      "60_items_of_300_kb": {
+        "found": 56,
+        "left": 4,
+        "units": 2074.0
+      }
+    },
     "constraints": {
       "condition": {
         "code": "ConditionalCheckFailedException",
@@ -17,6 +33,109 @@
         "error": "UniqueConstraintError",
         "message": "Account.email: the value is already used by another item (see .value)"
       }
+    },
+    "cursors": {
+      "plain_global": {
+        "found": 50,
+        "once": true
+      },
+      "plain_local": {
+        "found": 25,
+        "once": true
+      },
+      "plain_of_another_partition": {
+        "error": "InvalidCursorError",
+        "message": "invalid cursor: it continues a query of another partition (or of another table or index); give a cursor only to the query whose page returned it"
+      },
+      "plain_of_another_segment": {
+        "error": "InvalidCursorError",
+        "message": "invalid cursor: it continues segment 0 of a parallel scan of 2 segments, not segment 1 of 2; give a cursor only to the segment whose page returned it"
+      },
+      "plain_scan": {
+        "found": 50,
+        "once": true
+      },
+      "plain_segment": {
+        "once": true
+      },
+      "plain_table": {
+        "found": 25,
+        "once": true
+      },
+      "scan_of_5_segments": 50,
+      "scan_of_5_segments_items": 50,
+      "sealed_global": {
+        "found": 50,
+        "once": true
+      },
+      "sealed_local": {
+        "found": 25,
+        "once": true
+      },
+      "sealed_of_another_partition": {
+        "error": "InvalidCursorError",
+        "message": "invalid cursor: it is not a cursor this query returned (cursors are sealed with the client's cursor_secret, and continue only the query, table, index, partition and scan segment whose page returned them)"
+      },
+      "sealed_of_another_segment": {
+        "error": "InvalidCursorError",
+        "message": "invalid cursor: it is not a cursor this query returned (cursors are sealed with the client's cursor_secret, and continue only the query, table, index, partition and scan segment whose page returned them)"
+      },
+      "sealed_scan": {
+        "found": 50,
+        "once": true
+      },
+      "sealed_segment": {
+        "once": true
+      },
+      "sealed_table": {
+        "found": 25,
+        "once": true
+      }
+    },
+    "delete_many": {
+      "by_key": {
+        "ok": 2
+      },
+      "items_and_guards_left": 1,
+      "left": {
+        "deleted": 59,
+        "failed": [
+          [
+            "d07",
+            "VersionConflictError"
+          ]
+        ],
+        "stopped": false
+      },
+      "unique": true
+    },
+    "edits": {
+      "changes": {
+        "ok": "Ida"
+      },
+      "changes_keeps_theirs": true,
+      "patch": {
+        "ok": "Eva"
+      },
+      "patch_condition": {
+        "code": "ConditionalCheckFailedException",
+        "error": "ConditionalCheckFailedError",
+        "message": "The conditional request failed"
+      },
+      "patch_missing": {
+        "error": "ItemNotFoundError",
+        "message": "Player does not exist (see .key)"
+      },
+      "rewrite": {
+        "ok": [
+          30,
+          0
+        ]
+      },
+      "rewritten": [
+        30,
+        30635
+      ]
     },
     "expressions": {
       "attribute_type_path_filter": {
@@ -199,13 +318,103 @@
         ]
       }
     },
+    "restore": {
+      "holds_the_item_from_before": true,
+      "latest_restorable_is_behind": true,
+      "restore_to_now": {
+        "ok": true
+      },
+      "writes_of_two_minutes_missing": []
+    },
+    "settling": {
+      "cut-create_again": {
+        "ok": true
+      },
+      "cut-create_holds": 1,
+      "cut-delete_again": {
+        "ok": true
+      },
+      "cut-delete_holds": null,
+      "cut-save_again": {
+        "ok": true
+      },
+      "cut-save_holds": 2,
+      "cut-transaction_holds": 2,
+      "cut-transaction_then_save": {
+        "ok": true
+      },
+      "cut-update_again": {
+        "ok": true
+      },
+      "cut-update_holds": 2,
+      "cut-update_token_again": {
+        "ok": true
+      },
+      "cut-update_token_holds": 2,
+      "cut_unique_create_again": {
+        "ok": true
+      },
+      "cut_unique_save_then_another": {
+        "ok": true
+      },
+      "lost-create": {
+        "ok": true
+      },
+      "lost-create_holds": 1,
+      "lost-delete": {
+        "error": "WriteOutcomeUnknownError",
+        "message": "the answer was lost"
+      },
+      "lost-delete_holds": null,
+      "lost-save": {
+        "ok": true
+      },
+      "lost-save_holds": 2,
+      "lost-transaction": {
+        "ok": true
+      },
+      "lost-transaction_holds": 2,
+      "lost-update": {
+        "ok": true
+      },
+      "lost-update_holds": 2,
+      "lost-update_token": {
+        "ok": true
+      },
+      "lost-update_token_holds": 2,
+      "unique_after_cut_writes": [
+        true,
+        1,
+        1
+      ]
+    },
+    "single_table": {
+      "collection": [
+        "Invoice",
+        "Invoice",
+        "Invoice",
+        "Tenant"
+      ],
+      "from_the_index": [
+        "001"
+      ],
+      "transact_get": {
+        "ok": [
+          "Tenant",
+          "Invoice"
+        ]
+      },
+      "update": {
+        "ok": "001"
+      }
+    },
     "sizes": {
       "local_index_put_204800": {
         "ok": true
       },
       "local_index_put_204801": {
         "code": "ValidationException",
-        "error": "ValidationError",
+        "error": "ItemTooLargeError",
         "message": "Item size has exceeded the maximum allowed size"
       },
       "local_index_transaction_put": {
@@ -221,7 +430,7 @@
       },
       "local_index_update": {
         "code": "ValidationException",
-        "error": "ValidationError",
+        "error": "ItemTooLargeError",
         "message": "Item size to update has exceeded the maximum allowed size"
       },
       "payload_puts_11": {
@@ -347,7 +556,7 @@
       },
       "update_charge_over_400kb": {
         "code": "ValidationException",
-        "error": "ValidationError",
+        "error": "ItemTooLargeError",
         "message": "Item size to update has exceeded the maximum allowed size"
       }
     },
@@ -416,11 +625,143 @@
         "message": "Cannot describe time to live while table is in CREATING state: Current table state is CREATING"
       }
     },
-    "transactions": {
-      "one_item_twice": {
+    "throttled_token": {},
+    "time_to_live": {
+      "after_ensure_tables": [
+        "ENABLED",
+        "expires_at"
+      ],
+      "disabled_at_once": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction request cannot include multiple operations on one item"
+        "message": "cannot disable TTL of sessions: its TTL was changed less than an hour ago, and DynamoDB allows one change of a table's TTL an hour; try again later (DynamoDB: Time to live has been modified multiple times within a fixed interval)"
+      },
+      "enabled_for_another_attribute": {
+        "error": "ValidationError",
+        "message": "TTL of sessions is enabled on 'expires_at'; disable it before using 'other'"
+      },
+      "ensure_tables_again": {
+        "ok": []
+      },
+      "stored_as_whole_seconds": true
+    },
+    "tokens": {
+      "another_write_after_applied": {
+        "ok": true
+      },
+      "another_write_after_refused": {
+        "code": "IdempotentParameterMismatchException",
+        "error": "IdempotentParameterMismatchError",
+        "message": "the token was used by another request in the last 10 minutes, and no item shows that it was this write. It may have been applied, and its items written since; it may have been canceled, and DynamoDB keeps such a token too; or the token names another write. Nothing of this call was applied: read the items (or the record that the transaction creates) before you send it with another token"
+      },
+      "balance": 7,
+      "fresh_instance_same_token": {
+        "ok": true
+      },
+      "reason_index_key": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
+        "reasons": [
+          [
+            "ValidationError",
+            "One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"
+          ]
+        ]
+      },
+      "reason_index_key_then_another": {
+        "code": "IdempotentParameterMismatchException",
+        "error": "IdempotentParameterMismatchError",
+        "message": "Specified idempotent token was used with different request parameters within the idempotency window"
+      },
+      "reason_index_key_then_the_first": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
+        "reasons": [
+          [
+            "ValidationError",
+            "One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"
+          ]
+        ]
+      },
+      "reason_operand": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
+        "reasons": [
+          [
+            "ValidationError",
+            "An operand in the update expression has an incorrect data type"
+          ]
+        ]
+      },
+      "reason_operand_then_another": {
+        "code": "IdempotentParameterMismatchException",
+        "error": "IdempotentParameterMismatchError",
+        "message": "Specified idempotent token was used with different request parameters within the idempotency window"
+      },
+      "reason_operand_then_the_first": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
+        "reasons": [
+          [
+            "ValidationError",
+            "An operand in the update expression has an incorrect data type"
+          ]
+        ]
+      },
+      "refused": {
+        "code": "TransactionCanceledException",
+        "error": "ConditionalCheckFailedError",
+        "message": "Wallet: the condition of update failed (see .key)"
+      },
+      "stale_instance": {
+        "code": "TransactionCanceledException",
+        "error": "VersionConflictError",
+        "message": "Wallet changed since it was loaded: stored version <token>, expected version <token> (see .key)"
+      }
+    },
+    "tokens_by_the_clock": {
+      "alone_another_at_690s": {
+        "ok": true
+      },
+      "alone_refused_at_0s": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]",
+        "reasons": [
+          [
+            "ConditionalCheckFailed",
+            "The conditional request failed"
+          ]
+        ]
+      },
+      "asked_another_at_300s": {
+        "code": "IdempotentParameterMismatchException",
+        "error": "IdempotentParameterMismatchError",
+        "message": "Specified idempotent token was used with different request parameters within the idempotency window"
+      },
+      "asked_another_at_690s": {
+        "ok": true
+      },
+      "asked_refused_at_0s": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]",
+        "reasons": [
+          [
+            "ConditionalCheckFailed",
+            "The conditional request failed"
+          ]
+        ]
+      }
+    },
+    "transactions": {
+      "one_item_twice": {
+        "error": "ValidationError",
+        "message": "the transaction writes one Wallet item twice (step 1 (update Wallet) and step 2 (check Wallet)), and DynamoDB allows one operation per item in a transaction: write them in separate transactions"
       },
       "planned_again_with_token": 10,
       "reasons": {
