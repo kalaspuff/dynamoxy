@@ -527,6 +527,37 @@ async def test_a_batch_write_needs_no_permission_to_describe_the_table() -> None
         assert len(await table.scan(consistent=True).all()) == 26
 
 
+async def test_an_expired_token_does_not_end_the_check_of_batch_writes() -> None:
+    async with testing.memory_client() as client:
+        table = client.table("plain")
+        await table.create(partition_key=("pk", "S"))
+        rows = [{"pk": str(number)} for number in range(30)]
+        testing.inject_fault(client, operation="DescribeTable", error="ExpiredTokenException")
+        with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
+            await table.batch_write(puts=rows)
+        assert isinstance(caught.value.error, dynamoxy.AccessDeniedError)
+        with pytest.raises(dynamoxy.ValidationError, match="has the same key as"):
+            await table.batch_write(puts=[*rows, rows[0]])
+
+
+async def test_a_large_batch_write_to_a_missing_table_or_with_an_invalid_key_fails_as_a_small_one(
+    client: dynamoxy.Client,
+) -> None:
+    missing = client.table("missing")
+    for count in (1, 30):
+        with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
+            await missing.batch_write(puts=[{"pk": str(number)} for number in range(count)])
+        assert isinstance(caught.value.error, dynamoxy.ResourceNotFoundError)
+        assert len(caught.value.unprocessed) == count
+    table = client.table("plain")
+    await table.create(partition_key=("pk", "S"), sort_key=("sk", "N"))
+    for count in (1, 30):
+        with pytest.raises(dynamoxy.ValidationError, match="NaN"):
+            await table.batch_write(
+                puts=[{"pk": "a", "sk": number} for number in range(count)], deletes=[{"pk": "a", "sk": float("nan")}]
+            )
+
+
 async def test_a_batch_write_whose_key_lookup_fails_reports_every_write_as_unprocessed() -> None:
     async with dynamoxy.testing.memory_client(retry=dynamoxy.RetryPolicy.none()) as client:
         table = client.table("plain")

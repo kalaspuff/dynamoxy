@@ -108,6 +108,23 @@ async def test_a_flush_refuses_raw_items_of_one_key_queued_without_it(client: dy
     assert sorted((item["seq"], item["kind"]) for item in items) == [(number, "first") for number in range(30)]
 
 
+async def test_a_missing_table_does_not_keep_a_flush_from_writing_the_other_tables(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    batch = client.batch_writer()
+    await batch.put_item("missing", {"pk": "a"})
+    for number in range(30):
+        await batch.put_item("events", {"stream": "s", "seq": number, "kind": "a"})
+    with pytest.raises(dynamoxy.UnprocessedItemsError) as caught:
+        await batch.flush()
+    assert isinstance(caught.value.error, dynamoxy.ResourceNotFoundError)
+    assert ("put", {"pk": "a"}) in caught.value.unprocessed
+    assert len(batch) == 0, "what a flush reports is no longer queued"
+    for number in range(30):
+        await batch.put_item("events", {"stream": "s", "seq": number, "kind": "a"})
+    await batch.flush()
+    assert len(await client.table("events").scan(consistent=True).all()) == 30
+
+
 async def test_models_with_unique_attributes_and_flush_sizes_below_one_are_refused(client: dynamoxy.Client) -> None:
     await client.create_tables(User)
     batch = client.batch_writer()
