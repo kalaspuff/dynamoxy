@@ -66,7 +66,7 @@ SHARES: dict[str, tuple[int, Budget]] = {
     "killed": (8, Budget(5_000, 5_000, 6_000, 15e6)),
     "slow": (1, Budget(5_000, 5_000, 10_000, 10e6)),
     "network": (1, Budget(30_000, 40_000, 40_000, 60e6)),
-    "latency": (1, Budget(25_000, 25_000, 30_000, 80e6)),
+    "latency": (1, Budget(25_000, 25_000, 30_000, 110e6)),
     "connections": (1, Budget(6_000, 6_000, 8_000, 20e6)),
     "prepare": (1, Budget(6_000, 1_000, 1_000, 5e6)),
     "checks": (1, Budget(1_000, 20_000, 5_000, 80e6)),
@@ -90,7 +90,7 @@ dynamoxy {dynamoxy.__version__} on {args.target}{f" in {args.region}" if args.re
   costs     at most {most.dollars:.2f} USD, at {WRITE_PRICE:.2f} USD for a million write units
             and {READ_PRICE:.2f} for as many read units (eu-north-1: 0.67 and 0.13):
             {most.writes:,.0f} write units, {most.reads:,.0f} read units, {most.requests:,} requests,
-            {most.received / 1e6:,.0f} MB received; what would go over it is not sent. About a third of it is expected
+            {most.received / 1e6:,.0f} MB received; what would go over it is not sent. About half of it is expected
 """
 
 

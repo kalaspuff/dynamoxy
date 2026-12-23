@@ -52,8 +52,8 @@ if TYPE_CHECKING:
 PREFIX = "dynamoxy-probe-"
 WAIT = 1500  # seconds: DynamoDB took up to 506 s to backfill a global index of one item
 KB = 1024
-#: What a run may cost at most: 0.30 USD at the prices of ``probe_budget.py``.
-BUDGET = Budget(writes=150_000, reads=100_000, requests=5_000, received=800e6)
+#: What a run may cost at most: 0.20 USD at the prices of ``probe_budget.py``.
+BUDGET = Budget(writes=90_000, reads=70_000, requests=5_000, received=600e6)
 #: The size in KB that no item of a table reaches; 4 for the others.
 LARGEST = {"big": 400, "lsi": 400, "expr": 130, "batch": 310, "throttled": 160}
 DEFAULT_ENDPOINTS = {"localstack": "http://127.0.0.1:4566"}
@@ -1078,7 +1078,9 @@ async def delete_many(probe: Probe) -> None:
         left = [[failed.key["ticket_id"], type(failed.error).__name__] for failed in error.failed]
         probe.note("left", {"deleted": error.deleted, "failed": left, "stopped": error.error is not None})
     await probe.fact("by_key", tickets.delete_many([Ticket.ticket_id.eq("d07"), Ticket.ticket_id.eq("none")]), int)
-    mine = [item for item in await tickets.table.scan(consistent=True).all() if "d0" in str(item)]
+    keys = {f"d{number:02}" for number in range(60)}
+    stored = await tickets.table.scan(consistent=True).all()
+    mine = [item for item in stored if any(str(value).rpartition("#")[2] in keys for value in item.values())]
     probe.note("items_and_guards_left", len(mine))
     report = await tickets.verify_unique()
     probe.note("unique", report.ok)

@@ -96,7 +96,7 @@
       "by_key": {
         "ok": 2
       },
-      "items_and_guards_left": 1,
+      "items_and_guards_left": 0,
       "left": {
         "deleted": 59,
         "failed": [
