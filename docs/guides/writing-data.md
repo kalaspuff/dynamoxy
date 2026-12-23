@@ -10,6 +10,7 @@
 | `update(item_or_key, *actions)` | changes attributes in place | item missing (`ItemNotFoundError`, unless `upsert=True`) | counters, partial changes |
 | `patch(item_or_key, values, fields=...)` | changes the fields that a dict names | as `update()`; names or values that a request may not write (`ValidationError`) | PATCH endpoints, admin forms |
 | `delete(item_or_key)` | removes it | version (instances) or `condition=` | deletes |
+| `delete_many(items_or_keys)` | removes each, as `delete()` | reports the items it could not delete (`ItemsNotDeletedError`) | many items of a model with unique fields |
 
 All writes validate first, run hooks, maintain automatic and derived fields and unique guards,
 and refresh the instance from DynamoDB's response.
@@ -467,7 +468,8 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
 - Raw items name no key: `Table.batch_write()` refuses two writes of one key with a `ValidationError` that
   gives their positions, and so does the flush of a batch writer that was given a `put_item()` without `key=`
   ([low-level access](low-level-access.md#batches-of-raw-items)).
-- Refused for models with unique attributes (use transactions or single writes).
+- Refused for models with unique attributes: use transactions or single writes, and
+  [`delete_many()`](constraints-and-concurrency.md#unique-values) to delete many items with their guards.
 - `before_save` hooks run for batch puts; conditions and versions do not apply.
 
 ## Attributes the model does not declare
@@ -494,6 +496,11 @@ As in DynamoDB, a `condition=` also applies when nothing is stored:
 `await users.delete("u1", condition=User.visits == 0)` raises `ConditionalCheckFailedError` when
 there is no item `u1` (and cancels a transaction that has it), while `User.visits.not_exists()`
 holds for a missing item.
+
+To delete many items, `batch_delete()` is the cheapest, and checks nothing. `delete_many()` deletes each item as `delete()`
+does, in packed transactions: with its unique guards, its version and its hooks, and with a report of the items it
+could not delete ([Deleting many items](constraints-and-concurrency.md#unique-values)). It takes models without unique
+fields too, at twice the write units of `batch_delete()`, when versions have to be checked.
 
 ## Time to Live
 

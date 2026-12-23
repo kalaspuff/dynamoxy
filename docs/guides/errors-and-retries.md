@@ -779,6 +779,9 @@ items with that `TransportError` in `.error`.
 
 ## Batches
 
+`delete_many()` is no batch write: its deletes have conditions, and `ItemsNotDeletedError` says for each item it left why
+([Deleting many items](constraints-and-concurrency.md#unique-values)).
+
 Managed batches retry unprocessed items for `batch_max_rounds` rounds. `BatchGetItem` also leaves keys
 unprocessed when a request asks for more than 1 MB of one partition, or 16 MB in all, and doesn't
 say why it left them. So only a round that read none of its keys counts, and waits as after throttling;

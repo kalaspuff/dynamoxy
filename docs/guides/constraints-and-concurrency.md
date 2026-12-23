@@ -170,7 +170,8 @@ the write raises a `ConditionalCheckFailedError` that says so and to retry.
   find the old values (one consistent read); a write of a loaded instance whose unique values
   changed meanwhile costs that read and a second transaction.
 - The table's partition key must be a string attribute (guards share it).
-- Batch writes are refused (they cannot be transactional).
+- Batch writes are refused (they cannot be transactional). `delete_many()` deletes many items with their guards
+  (below).
 - `update()` must set unique fields with `set()` or `remove()`. A removed value has no guard,
   also when the field reads back its default.
 - An `update()` of a unique field reads the item back, unless the instance's version was checked. When
@@ -183,6 +184,52 @@ the write raises a `ConditionalCheckFailedError` that says so and to retry.
 - Only writes made by dynamoxy maintain guards. If other services write the table, they must
   follow the same protocol, or uniqueness is not guaranteed. The same holds for items stored
   before a field became `unique=True`: they have no guards.
+
+**Deleting many items.** `delete_many()` deletes instances, keys, or what a query or scan returns, with their guards. It
+packs the deletes into transactions of up to 100 operations, 50 items with one unique value each:
+
+<!-- example: setup
+users = client.model(User)
+await users.create(User(user_id="u2", email="bob@example.com"))
+stale_accounts = await users.scan(consistent=True).all()
+-->
+
+```python
+try:
+    deleted = await users.delete_many(stale_accounts)  # or keys, or users.scan().filter(...)
+except dynamoxy.ItemsNotDeletedError as error:
+    if error.error is not None:
+        raise  # throttling, the network, a missing permission: make the same call again later
+    for failed in error.failed:
+        failed.error  # VersionConflictError: another writer changed .target since it was read
+```
+
+<!-- example: setup
+assert deleted == 2
+-->
+
+- Each delete has the conditions of `delete()`: the version of an instance, the unique values, the owner of each guard. It
+  is not one transaction for all: DynamoDB cancels a transaction in which one condition fails, so the items it names are
+  taken out and the rest is sent again. The call raises `ItemsNotDeletedError` once every other item is deleted.
+- **What to do with the report.** `.failed` has the `target`, `key` and `error` of each item that was not deleted, and
+  `.deleted` counts the others. `VersionConflictError`: read the item again (`refresh()`, or run your query again) and decide
+  whether it still has to go; `.error.item` is `None` when it is gone already. `UniqueConstraintError`: another item owns its
+  guard (see above). An error of your `before_delete` hook: the hook kept the item. `.error` of the report itself is set
+  when the call stopped early, for a reason that all items share; the items it did not try have the error `None`.
+- **Making the same call again is safe**, also after an unknown outcome, a cancellation or a crash: keys whose item is gone
+  count as deleted, and so do the instances that the first call deleted. An item whose outcome is unknown is
+  reported with `WriteOutcomeUnknownError`, never as deleted; the same call again tells. `.retryable` says whether
+  that can delete more.
+- `before_delete` and `after_delete` hooks run for each instance, as for `delete()`. An `after_delete` hook that fails does not stop
+  the others: its error is raised at the end. Items are not decoded, and keys have no instance and run no hooks.
+- Up to 4 transactions run at once (`concurrency=`). Sustained throttling ends the call after at most 60 of the 500 tokens of
+  the client's retry budget, so that other calls can still retry.
+- It costs what one `delete()` each costs in write units, in fewer requests: 1,000 items with one unique value take 20 requests rather
+  than 1,000, and 4,000 write units either way. Keys and instances that were not loaded are read first (100 in a request). A refused
+  transaction uses its write units too, and costs one more request.
+
+[ADR 0062](../adr/0062-delete-many-items-with-their-guards.md) has the reasons and the measurements, and the single-table guide
+[a recipe that deletes an item collection](single-table-design.md#deleting-an-item-collection).
 
 **Case-insensitive uniqueness.** Normalize the value before it is stored, with a validator:
 `email: Attr[str] = field(unique=True, validators=(str.lower,))`. Lookups by the value run the

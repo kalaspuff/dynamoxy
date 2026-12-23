@@ -89,7 +89,10 @@ class BatchWriter:
         if repository is None:
             repository = self.client.model(model)
             if repository.schema.unique_fields:
-                raise TypeError(f"{model.__name__} has unique attributes; batch writes cannot maintain them")
+                raise TypeError(
+                    f"{model.__name__} has unique attributes; batch writes cannot maintain them "
+                    "(Repository.delete_many() deletes many items with their guard items)"
+                )
             self._repositories[model] = repository
         return bound_repository(target, model, self.client) or repository
 
