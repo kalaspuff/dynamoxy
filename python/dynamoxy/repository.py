@@ -2783,11 +2783,17 @@ class Repository[M]:
                 if earlier.after is not None:
                     await earlier.after()
                 return own
+            pending = list(state.pending)
             try:
                 await self._update(own, (), None, False)
             except ItemNotFoundError:
                 if not upsert:  # it was not applied, and this patch may create the item
                     raise
+            else:
+                # The others may still be on their way, and that update left the version they check:
+                # one that lands before the patch is written is settled by it.
+                found = self._own_pending(pending, self._stored(own))
+                state.pending = [write for write in pending if write is not found] or None
         base = self._stored(own) if own is not None else None
         loaded = base is not None  # with the instance: it may be stale
         if base is None:
