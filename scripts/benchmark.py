@@ -21,7 +21,8 @@ machine; the script warns when the load is high:
 
     maturin build --locked --profile dist --out target/benchmark
     uv venv -p 3.14 target/benchmark/venv
-    uv pip install --python target/benchmark/venv target/benchmark/dynamoxy-*.whl boto3 aiobotocore ministack
+    uv pip install --python target/benchmark/venv target/benchmark/dynamoxy-*.whl \\
+        pydantic boto3 aiobotocore ministack
     target/benchmark/venv/bin/python scripts/benchmark.py
 """
 

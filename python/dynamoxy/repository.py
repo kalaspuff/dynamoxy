@@ -1299,7 +1299,8 @@ class Repository[M]:
         Raises:
             ItemDecodeError: A stored item does not decode, and there is no ``on_decode_error``.
             UnprocessedItemsError: DynamoDB left keys unprocessed after the retries. No item was
-                decoded, and ``on_decode_error`` not called.
+                decoded, and ``on_decode_error`` not called: for the items that were read, make a
+                call for each 100 keys, and handle the error of each.
         """
         if on_decode_error is not None:
             check_decode_error_handler(on_decode_error)
@@ -4016,8 +4017,9 @@ class Repository[M]:
                 rewrite goes on. An item that was written before its ``after_save`` hook raised
                 counts as written. Without it, such an error ends the rewrite. Failures that are not
                 the item's (throttling, the network, credentials, an unknown outcome) always do.
-            on_progress: Called after each page that was handled, one call at a time: store
-                ``.cursor`` to be able to continue after a crash.
+            on_progress: Called (sync or async) after each page that was handled, one call at a time: store
+                ``.cursor`` to be able to continue after a crash. A page may hold no item of the model
+                (guard items of ``unique`` fields, other models' items).
 
         Returns:
             The counts of this run; ``cursor`` is ``None``: the whole table was handled.

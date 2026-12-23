@@ -313,13 +313,14 @@ class Booking(dynamoxy.Model, table="bookings"):
         ...
 ```
 
-The other hook points are `before_update`, `before_delete` and `after_delete`. Hooks run in
-repositories and transactions alike; writes by key run none. `before_update` hooks can abort, but
-the update only writes its actions, so changes they make to the instance are not stored. `after_*`
+The other hook points are `before_update`, `before_delete` and `after_delete`; all but `after_load` may
+be async. Hooks run in repositories and transactions alike; writes by key run none. `before_update` hooks
+can abort, but the update only writes its actions, so changes they make to the instance are not stored. `after_*`
 hooks run when the write is done: a dynamoxy error of one reaches the caller as `AfterHookError`
 (never `.retryable`; `.error` is the hook's), so don't make the write again; your own exceptions
-pass through. Around a failed `before_*` hook you get the hook's error, and the write was not made. Client
-hooks apply to any model and receive a `HookContext` (operation, model, client):
+pass through. Around a failed `before_*` hook you get the hook's error, and the write was not made.
+What must be stored with an item goes in its transaction, not in a hook. Client hooks apply to any model
+and receive a `HookContext` (operation, model, `client`; a model's own hook has only the default client):
 
 <!-- example: setup
 client = dynamoxy.testing.memory_client()
@@ -396,18 +397,20 @@ class Wallet(dynamoxy.PydanticModel, table="wallets"):
 
 Pydantic validates; dynamoxy maps. Declare indexes of pydantic models `ClassVar` as above (the
 unannotated form works at runtime, but pydantic's mypy plugin refuses it). Markers: `PartitionKey`, `SortKey`, `Unique`,
-`AttributeName`, `Template`, `CreatedAt`, `UpdatedAt`, `Version`, `TTL`, `UseCodec`. Class
+`AttributeName`, `Template`, `CreatedAt`, `UpdatedAt`, `Version`, `TTL`, `UseCodec`. Give automatic fields
+the default `None`: `created_at` keeps any other. Class
 attributes are expression paths at runtime; wrap them in `dynamoxy.attr()` for static typing:
 `dynamoxy.attr(Wallet.balance) >= 10`. Install with `pip install 'dynamoxy[pydantic]'`.
-`use_enum_values=True`, forward references to classes declared later, `RootModel` fields
-(stored as their root value) and default factories that take the data work as in pydantic.
+`use_enum_values=True`, forward references, `RootModel` fields (stored as their root value) and
+default factories that take the data work as in pydantic.
 Aliases (`Field(alias=...)`, `alias_generator`) rename fields in pydantic's input and output
-only: items store field names (or `AttributeName`), and read back with or without
-`populate_by_name`; only an `AliasPath` validation alias needs `populate_by_name=True`.
+only: items store field names (or `AttributeName`); only an `AliasPath` validation alias needs `populate_by_name=True`.
+Derive a stored value from others in a `before_save` hook: pydantic's "after" model
+validators run on every assignment, so one that assigns calls itself without end.
 A union of pydantic models (a discriminated union such as `list[Paragraph | Image]`) is not
 stored: the first use of the model raises `TypeError`; give the field a codec of its own
-(`UseCodec`, a `dynamoxy.codecs.Codec` around pydantic's `TypeAdapter`). mypy reads the models
-with and without pydantic's mypy plugin (`plugins = ["pydantic.mypy"]`); with the plugin, set
+(`UseCodec`, a `dynamoxy.codecs.Codec` around pydantic's `TypeAdapter`). With pydantic's
+mypy plugin (`plugins = ["pydantic.mypy"]`), set
 `init_typed = true` and `init_forbid_extra = true` in its `[pydantic-mypy]` section, or it types
 constructor values as `Any` and takes any keyword.
 
@@ -415,7 +418,7 @@ To store an existing pydantic model without changing it, subclass it together wi
 `dynamoxy.PydanticModel` and re-declare only the fields that need a marker
 (`class ContactRecord(Contact, dynamoxy.PydanticModel, table="contacts")` with
 `contact_id: Annotated[str, dynamoxy.PartitionKey()]`). Fields, defaults and validators are
-inherited, and loaded records are instances of the original model.
+inherited.
 
 ## 4. Reading
 
@@ -474,9 +477,9 @@ many = await users.batch_get(
 ```
 
 The model's classmethods `create`, `get`, `get_or_raise`, `exists`, `batch_get`, `query` and
-`scan` take the client first (optional with a default client), then the same arguments as the
-repository's methods of the same names, and call `client.model(User)`, a plain repository (code
-that relies on a repository subclass's overrides calls the subclass). `User.key(...)` and
+`scan` take the client first (optional with a default client), then the arguments of the same methods
+of `client.model(User)`, which they call (not a repository subclass). A key of two fields is two
+arguments in `get()` and `exists()`, a tuple in `batch_get()` and in writes. `User.key(...)` and
 `User.from_item(item)` take no client.
 Every other operation (`count`, `batch_put`, `batch_delete`, `verify_unique`, ...) is only the
 repository's (`dynamoxy.current_client().model(User)` with a default client); count a partition
@@ -511,8 +514,7 @@ predates a constraint or validator with `users.get({"user_id": "Ada"})`, and ind
 The client of model calls is optional. A call without one uses the innermost
 `dynamoxy.use(client)` block of the current context, else the process-wide
 `dynamoxy.set_default_client(client)`; with neither, it raises `RuntimeError` before any I/O
-(classmethods and instance methods alike; passing something else than a client is a `TypeError`). A
-client passed explicitly always wins.
+(instance methods too). One passed explicitly always wins.
 
 ```python
 with dynamoxy.use(client):  # this block and the tasks created in it; blocks nest
@@ -528,16 +530,14 @@ dynamoxy.set_default_client(None)  # clears it
 ```
 
 - Instances read or written without a client stay bound to the client that did it, also after
-  the block. Methods of instances nothing read or wrote use the current client, as
-  `client.model(User).save(user)` would.
+  the block. Methods of instances nothing read or wrote use the current client.
 - Concurrent tasks do not see each other's blocks; a thread sees one only through a copied
-  context (`asyncio.to_thread` copies it, and `threading.Thread` does on free-threaded 3.14+).
+  context (`asyncio.to_thread` copies it).
 - Web applications set the process-wide default in the lifespan (section 12): a `use()` block
   there does not reach request handlers, which run in other tasks. Tests use a `use()` block per
   test (section 16), never the process-wide default.
 - Repository subclasses (`UserRepository(client)`), transactions, batch writers and
-  `client.table()` keep taking the client explicitly. Pass clients explicitly where an
-  application has several.
+  `client.table()` keep taking the client explicitly.
 
 ### Queries
 
@@ -634,18 +634,19 @@ after the page's last item. `first()` and `limit()` read only what they need, al
 short) and for models with an entity type or unique attributes (whose reads carry a filter
 dynamoxy adds); only the items returned are decoded.
 
-`.prefetch(pages=1)` makes iteration, `pages()` and `all()` request up to `pages` pages ahead, so
-the next round trip overlaps with decoding, hydration and your loop's work (exports, backfills,
-migrations). Results, cursors and errors are the same; a read that stops early may have read up to
-`pages` pages for nothing.
+`.prefetch(pages=1)` makes iteration, `pages()` and `all()` request up to `pages` pages ahead of your
+loop's work.
 
 One stored item that does not decode raises `ItemDecodeError` and stops a query, scan or
 `batch_get()`, before any item of its page is returned. Jobs that must read the others pass a
-handler (sync or async), which gets the error (`.key`, `.errors`) and the item as stored:
+handler (sync or async), which gets the error (`.errors`: `.path` and `.message` of each) and the item as stored:
 `users.scan().on_decode_error(handler)`, also on queries and collection reads, and
 `users.batch_get(keys, on_decode_error=handler)`. Each item left out emits `item.decode_failed`
 (no values or keys) and does not count toward `limit()`; cursors lose and repeat none; what the
-handler raises ends the read. `count()` and `exists()` decode nothing, so they count such items.
+handler raises ends the read. `count()` and `exists()` count such items.
+
+A `batch_get()` that leaves keys unread raises `UnprocessedItemsError` and returns none of the items it
+read: for a partial answer, make a call for each 100 keys (`asyncio.gather()`), each with its own `except`.
 
 ### Scans
 
@@ -746,10 +747,9 @@ name that is unknown, a key (or used by a key template), automatic, derived, imm
 Values are validated as assignments (pydantic models: as pydantic does, aliases included). `None`
 empties an `X | None` field and is refused by every other one, with a default or not; a name left out
 changes nothing, so pass `body.model_dump(exclude_unset=True)`. A nested object replaces the stored one
-(change one member with `User.address["city"].set(...)`). `{}` writes nothing and returns the item, after
-the checks of an update. Rules that span fields hold (`@dynamoxy.validator`, pydantic model validators,
+(change one member with `User.address["city"].set(...)`). `{}` writes nothing and returns the item. Rules that span fields hold (`@dynamoxy.validator`, pydantic model validators,
 validators with a `ValidationInfo`), and `before_save` hooks run: for a model with any of these, `patch()` reads
-the item, assigns the values and calls `save()`, which writes the attributes that changed, only while the item is the one read
+the item, assigns the values at once and calls `save()`, which writes the attributes that changed, only while the item is the one read
 (retried otherwise). So `after_save` hooks and an overridden `save()` see it (not `after_update`, `update()`; pass its `condition=` on to whatever writes the item), nothing is written when
 nothing changes, the whole item must be valid, and `upsert=` and `token=` raise `TypeError` (`create()` the item; `tx.save()`
 it in a transaction with a token). Other models take one `update()` and no read. `update()`
@@ -759,16 +759,16 @@ with the fields your own actions change left out of `fields=`; models with such 
 it (`TypeError`): load, assign, `tx.save()`.
 
 `dynamoxy.changes(instance)` compares a loaded instance with its item as read: fields that others
-changed and the instance did not are not written. It sets whole fields (use `increment()` for counters),
+changed and the instance did not are not written. It sets whole fields, a set or map changed in place too
+(`increment()` a counter; keep others' tags with `condition=User.tags == tags_as_read`),
 stores what `save()` would (validators and `before_save` hooks run, on a copy; asynchronous ones raise
 `TypeError`), and refuses instances that were not loaded and changed keys (`ValueError`). An unpickled instance
 is bound to no repository: call it inside `with dynamoxy.use(client):`, or it raises `RuntimeError`.
 
 ### Writing through an instance
 
-An instance that a repository read or wrote (`get`, queries, scans, `create`, `save`,
-transactions, ...) remembers that repository and writes itself through it, with the same
-semantics (validation, hooks, versions, unique guards, overrides of repository subclasses):
+An instance that a repository read or wrote (also in a query or transaction) remembers that repository
+and writes itself through it, hooks, versions and overrides of repository subclasses included:
 
 ```python
 user = await users.get_or_raise(User.user_id.eq("u1"))
@@ -786,8 +786,8 @@ deleted = await user.delete()  # users.delete(user)
 missing lists). `add`, `increment` and `decrement` take nested paths too
 (`player.increment(Player.stats["wins"])`) and validate the value against the attribute before
 any I/O. New instances, `copy()` results and unpickled instances are not bound: their methods
-use the default client (section 4) as `client.model(User)` would, and raise `RuntimeError`
-before any I/O without one; write them with a repository first (`await user.create(client)`).
+use the default client (section 4), and raise `RuntimeError` before any I/O without one; write
+them with a repository first (`await user.create(client)`).
 Instance writes check the version of versioned models (section 7).
 
 ### Batches
@@ -808,7 +808,7 @@ async with client.batch_writer() as batch:  # buffers and flushes every 100 oper
 ```
 
 Batch writes are unconditional and not atomic, and DynamoDB allows no two writes to the same key
-in one request: `batch_put()`, `batch_delete()` and the batch writer keep the last one. They are
+in one request: the last one is kept. They are
 refused for models with unique attributes (guard items need transactions). If items stay
 unprocessed after every retry round, or their request failed (a retryable error in every round,
 or one that stops the batch: not retried, or a clock skew error), `UnprocessedItemsError.unprocessed` lists
@@ -817,9 +817,9 @@ key), and `.error` holds the request's error; only the writes that were made upd
 instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
 validation raised) keeps the other writes queued; what its `UnprocessedItemsError` reports is no
 longer queued. A block that raises writes nothing more (also no automatic flush of what other tasks
-queue afterwards); `await batch.flush()` writes what is still queued. That includes a block stopped by the
-`AfterHookError` of an `after_*` hook: its flush was written, the rest was not, and writing the whole
-block again is safe while nobody else changed the items. Tasks can share a writer: a
+queue afterwards); `await batch.flush()` writes what is still queued. After the
+`AfterHookError` of a flush, that flush was written and the rest was not; writing the whole block again is
+safe while nobody else changed the items. Tasks can share a writer: a
 flush waits for an earlier one still sending the same key, so the last write queued wins.
 
 A put (`put()`, batch puts) replaces the whole item, attributes that other writers set by
@@ -892,7 +892,7 @@ async def rename(user_id: str, name: str) -> User:
 `update()` of a key does not (the atomic actions are safe without it). A version a client sent
 (an HTTP `If-Match`) needs no read:
 `users.update(User.user_id.eq(user_id), User.name.set(name), condition=User.version == expected)`
-raises `ConditionalCheckFailedError` (`.item` is the stored item; `ItemNotFoundError` when it is
+(`patch()` takes the condition too) raises `ConditionalCheckFailedError` (`.item` is the stored item; `ItemNotFoundError` when it is
 missing). Every write, `update()` by key included, gives the item a new version and
 `updated_at`: a counter on a versioned item (comments, views) makes every editor's version
 stale and moves it in indexes sorted by `updated_at`, so keep hot counters in an item of their
@@ -1388,14 +1388,14 @@ assert (await Account.get_or_raise(client, Account.account_id.eq("a1"))).balance
 
 For a write that needs no record, pass the key as `token=` (1 to 36 characters) to `update()`,
 `delete()` or `client.transaction()`: the retry returns what the first attempt wrote (twice the
-write units). It is weaker: it holds for 10 minutes, and the same key with another amount returns the
+write units). It holds for 10 minutes only, and the same key with another amount returns the
 first result rather than an error. A token names one write (`f"{key}:debit"` for a second one);
 `IdempotentParameterMismatchError` on a retry means that the first was applied and another writer wrote
 the item since, or that it was refused: never answer that it was made, read the item. A write that may be
 refused and sent again later (too little money) needs the record. After a `VersionConflictError`, load the
 item and use the same token again at once. `WriteOutcomeUnknownError`: make the same call again. `create()` alone needs neither.
-Bound handlers with `dynamoxy.deadline()` rather than
-`asyncio.timeout()`, so that a write cut by it is settled.
+Bound handlers with `dynamoxy.deadline()`, half of the time there is, rather than
+`asyncio.timeout()`: a write it cuts is settled, for as long again.
 
 A PATCH handler declares the body as a class of optional fields, and passes on what was sent:
 
@@ -1495,7 +1495,7 @@ def upgrade(member: Member) -> Member | None:
     if member.plan is not None:
         return None  # nothing to do: an item may be given again
     member.plan = "free"
-    return member  # the instance given, changed (not a copy())
+    return member  # the instance given, changed (not a copy()); written when it stores differently
 
 
 def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Member | None:
@@ -1512,23 +1512,25 @@ result = await members.rewrite(
 print(result.read, result.written, result.skipped, result.failed)
 ```
 
-- For a dry run, count in functions that return `None`, both the transform and `on_decode_error`
-  (what that one returns is written too). Items written get a new `updated_at()`, unless `keep_updated_at=True`.
-- Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
-  never misses an item, but gives some again: write functions that can run twice on an item.
+- For a dry run, return `None` in the transform and in `on_decode_error`, and count there. Items written get a new `updated_at()`, unless `keep_updated_at=True`.
+- Store the `cursor` of the `RewriteResult` that `on_progress` (sync or async) is given after each page, which may hold
+  no item of the model (guard items); after a crash, `rewrite(..., after=cursor)` continues. It
+  never misses an item, but gives some again: functions must bear running twice on one.
 - The function changes the instance and returns it, and must not write that same item in another way
   (`save()`, an update by key, a transaction, a batch): it could be given the item again, up to 8 times.
-  One that writes the item itself returns `None`. What it does to other items must bear being repeated.
+  One that writes the item itself returns `None`.
 - Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
   attributes are compared, up to 100): a changed item is read and given again, a deleted one stays
-  deleted, and an attribute that no field declares stays. Only an item with more than 4 KB of update expression (some 300
-  attributes changed at once) is put whole.
+  deleted, and an attribute that no field declares stays.
 - A model without `entity=` in a shared table also gets the items of entity types whose models the
-  process did not import: `on_decode_error` must check the item (`_type`, its key) before it
-  converts it, or it stores them as its own model. It cannot change values the key is made from.
+  process did not import: `on_decode_error` must check the item (`_type`, its key) before
+  converting it, or it stores them as its own model. It cannot change values the key is made from.
   What it raises ends the rewrite, also with `on_error`: return `None` for what it cannot convert.
+- Until it is done, `update()` by key of an item in the old shape is applied and then raises `ItemDecodeError`:
+  give the field a codec that reads both. `client.table(...).update()` leaves `version()` and the guards of
+  `unique` fields as they were, and creates a missing item.
 - The first item that does not decode, or whose write is refused, ends the rewrite, unless
-  `on_decode_error`, or `on_error` (given the error and the instance), takes it; failures of the service always end it.
+  `on_decode_error`, or `on_error` (given the error and the instance), takes it; service failures always end it.
 
 Adding `unique=True` to a field with stored items (or renaming the entity type or a unique
 field's stored name): deploy the model, run `verify_unique()`, resolve its `duplicates`, then
@@ -1546,7 +1548,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `connection_idle_timeout` | `30.0` | Idle connections closed after this, so none that a frozen Lambda environment lost is reused (in Lambda, `await client.wait_for_hooks()` before each invocation's `asyncio.run()` ends, so async event hooks finish) |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths (with `batch_max_rounds=1` for managed batches); more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | The time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
-| `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left; `request.gave_up` says `reason="deadline"` |
+| `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left (`with ... as d`: `d.remaining`, `None` before the block). Of nested blocks the earliest end counts |
 | `RetryPolicy(budget=..., throttle_base_delay=..., throttle_max_delay=...)` | `500`, `1.0`, `20.0` | The client-wide retry budget (retries stop when an outage spends it; conflicts on a hot item take nothing from it; `None` disables it) and the longer backoff after throttling and between rounds of unprocessed batch items |
 | `cursor_secret` | none | Seal cursors in web APIs (section 4, "Pagination") |
 | `table_prefix`, `table_names` | none | Environments sharing an account (section 10) |
@@ -1564,7 +1566,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   conflicts, replicated write conflicts of global tables, too many control-plane operations at
   once (`LimitExceededException`, with throttling's backoff; not the one online index a table
   builds at a time) and timeouts. A signature refused because the host's clock is off is retried
-  once, at once (the AWS SDK corrects its clock from the response). Conditional and validation
+  once, at once. Conditional and validation
   failures are never retried.
 - A failure to connect (refused, DNS, TLS, no file descriptors, a timeout while connecting) sent
   nothing: every write is sent again after it, increments too.
@@ -1809,36 +1811,32 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   the whole process.
 - `testing.memory_client(store=...)`: clients sharing a `dynamoxy.MemoryStore` share data.
 - `testing.create_tables(client_or_store, *models)` and `testing.memory_client(tables=(User,))`
-  create tables at once, without awaiting (`ACTIVE`, TTL enabled), for synchronous fixtures and
-  factories; `testing.clear(client_or_store)` empties every table and keeps its definition, and
+  create tables at once, without awaiting (`ACTIVE`, TTL enabled); `testing.clear(client_or_store)` empties every table and keeps its definition, and
   `testing.reset(...)` deletes the tables too.
 - `testing.inject_fault(client, operation="PutItem", error="throttling", times=2)`: throttling,
-  server errors, latency (`latency=0.5`), unprocessed batch items (`unprocessed=True`) and
+  server errors (`"internal"`), latency (`latency=0.5`), unprocessed batch items (`unprocessed=True`) and
   lost responses of applied writes (`lose_response=True`) and refused connections, which send
-  nothing (`refuse_connection=True`); `error="conflict"` on `TransactWriteItems` cancels a
+  nothing (`refuse_connection=True`), one kind in a call; `error="conflict"` on `TransactWriteItems` cancels a
   transaction as another writer's does. Faults belong to the store, so every client of it
   (`client.store`) meets them; they are used in the order they were injected, and
   `testing.clear_faults(client)` drops the rest. `inject_fault()` returns the fault
   (`fault.triggered` calls affected, `fault.pending`, `fault.cancel()`), and
-  `testing.pending_faults(client)` lists those still waiting: assert on them rather than assume a
-  fault fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
-  `table=User` names a model's table. Misspelt operations or errors, `times=0` and table names
-  without the client's `table_prefix` raise `ValueError`. A lost response followed by throttling
-  of every retry (`times=3`) makes an unknown outcome, which settles or raises
-  `WriteOutcomeUnknownError` as section 13 says (writes with guard items of `unique` fields are
+  `testing.pending_faults(client)` lists those still waiting: assert that a fault fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
+  `table=User` names a model's table. A lost response followed by throttling
+  of every retry (`times=3`) makes an unknown outcome, which a model write settles by a `GetItem`:
+  throttle that too (`times=None`) for a `WriteOutcomeUnknownError` (section 13; writes with guard items of `unique` fields are
   one `TransactWriteItems`: inject the faults on that operation).
-- Concurrent calls (`asyncio.gather`) interleave on the memory backend as they would on DynamoDB;
+- Concurrent calls (`asyncio.gather`) interleave on the memory backend as on DynamoDB;
   `latency=` widens a race window.
 - `testing.purge_expired(client, at=...)` (synchronous; returns the number deleted): deletes
   expired TTL items, as DynamoDB eventually does; without `at`, by the store's clock when a test
   set it, else by Python's `time.time()` (time-machine and freezegun patch it).
 - `testing.set_time(client, datetime(...))` and `testing.advance_time(client, timedelta(...))`
-  control the in-memory store's clock: TTL purges, transaction token lifetimes (10 minutes),
-  point-in-time recovery and, while it is set, models' `created_at()`/`updated_at()` read it.
+  control the in-memory store's clock: TTL purges, transaction tokens (10 minutes), point-in-time
+  recovery and, while it is set, `created_at()`/`updated_at()` read it.
   `testing.set_time(client, None)` returns to the system clock.
 - `testing.capture_events(client, "request.*")`: collects events in a block.
-- Emulators (MiniStack, DynamoDB Local) work with `Client(endpoint_url=..., region="us-east-1",
-  credentials=dynamoxy.Credentials("test", "test"))`.
+- Emulators: `Client(endpoint_url=..., region="us-east-1", credentials=dynamoxy.Credentials("test", "test"))`.
 
 ## 17. Deployment, permissions and limits
 

@@ -367,7 +367,11 @@ key (`customers.update(Customer.customer_id.eq("c1"), ...)`,
 `customers.delete(Customer.customer_id.eq("c1"))`) have no instance and run no hooks. Client-level
 hooks (`@client.hook("after_update", Customer)`, or without a model for every model) receive
 `(instance, HookContext)` (`operation`, `model`, `client`), run after the model's own and suit
-cross-cutting concerns such as auditing.
+cross-cutting concerns such as auditing. A hook that writes another model's items takes `context.client`;
+a model's own hook gets no client, so it has only the default one (`dynamoxy.current_client()`, which raises
+`RuntimeError` when there is none). An `after_*` hook's own write can fail, or be lost in a crash, when the item
+is stored already: what must be stored with the item, such as an outbox row, goes in the same
+[`client.transaction()`](transactions.md), not in a hook.
 
 An `after_*` hook runs when the write is done, so nothing it raises undoes the write. A dynamoxy
 error it raises, say of a call of its own that cannot connect, reaches the caller as `AfterHookError`

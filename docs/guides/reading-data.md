@@ -455,7 +455,9 @@ await users.table.delete({"user_id": "u3"})
   the page before, and the handler is given that page's items again. Leaving a parallel scan early
   (`break`) cancels the handlers its other segments are running; reaching its limit waits for them.
 - `count()` and `exists()` decode nothing, and count such items too. A `batch_get()` whose keys
-  DynamoDB left unprocessed raises `UnprocessedItemsError` before it calls the handler.
+  DynamoDB left unprocessed raises `UnprocessedItemsError` before it calls the handler, and returns none
+  of the items it read. For a partial answer (a list page under a deadline), make a call for each 100 keys
+  with `asyncio.gather()`, and catch the error in each: only that call's keys are missing.
 
 ## Counting
 

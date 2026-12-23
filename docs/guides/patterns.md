@@ -466,6 +466,12 @@ nothing to change in that item and skips it, so its hook does not run again: do 
 Throttling after the retries, network failures, missing permissions and
 unknown outcomes always end it: continue from the cursor.
 
+**The service meanwhile** meets items in the old shape until the rewrite is done. An `update()` by key of
+one is applied, and then raises `ItemDecodeError`, because the item it returns does not decode: don't make
+it again. Give the field a codec that reads both shapes and writes the new one. `client.table(...).update()`
+decodes nothing, but knows nothing of the model either: it leaves `version()` as it was, so a stale `save()`
+overwrites it, leaves the guard items of `unique` fields, and creates an item that is missing.
+
 Convert only the items you recognise. A model without `entity=` in a table that other models share is
 given every item that no model *known to the process* claims: also those of an entity type whose
 model it did not import. A handler that converts whatever it is given stores them as its own model.

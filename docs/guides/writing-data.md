@@ -351,7 +351,8 @@ if changed := dynamoxy.changes(user):                 # [] when nothing changed,
   model without a version that is the difference to `save()`, which replaces the item. The update of an
   instance checks its version, so with a version another writer's change is a `VersionConflictError`;
   `users.update(User.user_id.eq("u1"), *changed)` writes the changes on whatever is stored.
-- A field is set as a whole: of two writers that change two members of one map, the last one wins. A counter
+- A field is set as a whole: of two writers that change two members of one map or set, the last one wins,
+  unless the update has `condition=User.tags == tags_as_read` (read again and repeat it when that fails). A counter
   changed with `user.visits += 1` sets the number; use `increment()` for counters.
 - A field changed when its value differs from what a read of the item as loaded gives. The comparison
   decodes that item again and runs the `after_load` hooks on it, so that what they change (a field they
