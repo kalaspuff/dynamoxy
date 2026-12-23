@@ -2399,6 +2399,15 @@ class Repository[M]:
                 raise ItemNotFoundError(
                     f"{self.model_class.__name__} does not exist (see .key)", model=self.model_class, key=key
                 )
+            if stored_old is None and state is not None and state.behind and state.loaded and expected is None:
+                # The completion left out the unique values that the actions do not set, as those of a
+                # loaded instance have guards: they went with the item.
+                raise condition_failed(
+                    f"{self.model_class.__name__}: the item was deleted since the instance was loaded, and this upsert "
+                    "would create it without the unique values that it does not set: create() the instance instead",
+                    None,
+                    key,
+                )
         if derived_specs:
             known: dict[str, Any] = {}
             # Changed by arithmetic, functions or in nested paths (the version is set: assigned).

@@ -446,8 +446,13 @@ class Transaction:
             if owner_state is not None:
                 if self.token is not None and plan.write_id is not None:
                     # Perhaps a repeat, which DynamoDB answers as the first attempt: a write that was cut
-                    # after that one may be stored on top of it.
-                    kept = [write for write in owner_state.pending or () if write.write_id != plan.write_id]
+                    # after that one may be stored on top of it. Not a delete: only an item that is gone tells
+                    # of it, which may be another writer's doing by now.
+                    kept = [
+                        write
+                        for write in owner_state.pending or ()
+                        if write.write_id != plan.write_id and write.mode != "delete"
+                    ]
                 owner_state.pending = None  # its write is applied: what else was pending is settled or not stored
             try:
                 if settled is not None and position in settled:
