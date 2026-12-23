@@ -71,7 +71,6 @@ from dynamoxy._patching import (
 )
 from dynamoxy._rewriting import MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
 from dynamoxy._utils import MISSING, maybe_await, stored_identity
-from dynamoxy.attributes import FieldPath
 from dynamoxy.client import renewed_deadline
 from dynamoxy.constraints import (
     GUARD_PREFIX,
@@ -2467,9 +2466,8 @@ class Repository[M]:
         schema.check_expression(condition)  # before anything is read
         for position, action in enumerate(actions_list):
             elements = action.path.elements
-            spec = attributes.get(str(elements[0]))
-            if spec is None and isinstance(action.path._field, FieldPath) and not action.path._field.spec.stored:
-                spec = action.path._field.spec  # refused below as a part of the key
+            # (A field that items do not hold is refused below as a part of the key.)
+            spec = attributes.get(str(elements[0])) or schema.unstored.get(str(elements[0]))
             if spec is None:
                 continue
             if spec.role is not None or spec.template is not None:

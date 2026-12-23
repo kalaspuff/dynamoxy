@@ -65,7 +65,7 @@ from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, valida
 from dynamoxy.expressions import Condition, ExpressionBuilder, KeyValue, Path, as_condition, named_attributes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Collection, Iterable, Sequence
 
     from dynamoxy.client import Client
     from dynamoxy.codecs import DateTimeFormat
@@ -1195,14 +1195,16 @@ class ModelSchema:
                 raise TypeError(f"{model.__name__} has {len(sorts)} sort key fields; at most one is allowed")
         self.partition_key: FieldSpec | None = partitions[0] if partitions else None
         self.sort_key: FieldSpec | None = sorts[0] if sorts else None
+        #: The fields that items do not hold (``from_key=True``), by the attribute they would be. They are not in
+        #: :attr:`attributes`: an attribute of that name is as any other that no field declares (ADR 0014).
+        self.unstored: dict[str, FieldSpec] = {}
         for spec in fields:
             if spec.from_key is not False:
                 problem = refusal(f"{model.__name__}.{spec.name}", spec, self.key_fields())
                 if problem is not None:
                     raise TypeError(problem)
             if not spec.stored:
-                # Not an attribute of the items: one of that name is as any other that no field declares (ADR 0014).
-                del self.attributes[spec.attribute]
+                self.unstored[spec.attribute] = self.attributes.pop(spec.attribute)
         for spec in (self.partition_key, self.sort_key):
             if spec is not None and spec.codec.key_type() is None:
                 raise TypeError(
@@ -2102,36 +2104,23 @@ class ModelSchema:
             return {}
 
     def check_expression(self, condition: Condition | None) -> Condition | None:
-        """``condition``, checked by :func:`as_condition`, that names no field which items do not store.
-
-        Fields are refused wherever the expression is compiled, also where no model is known. This does so before
-        anything is read, and finds the untyped names too (``F("device_id")``, ``dynamoxy.condition()``) of the
-        fields declared with ``from_key=True``, which would match nothing.
-
-        Raises:
-            ValidationError: It names a field that is read from the key.
-        """
-        condition = as_condition(condition)
-        if condition is not None and self.key_parsers:
-            condition.compile(ExpressionBuilder())  # refuses the fields themselves (FieldPath.check_stored)
-            named = named_attributes(condition)
-            for spec in self.fields.values():
-                if not spec.stored and spec.attribute in named:
-                    raise self.not_stored(spec)
-        return condition
+        """:func:`checked_condition` for this model."""
+        return checked_condition(condition, (self,))
 
     def not_stored(self, spec: FieldSpec) -> ValidationError:
         """The error of an expression that names a ``from_key`` field, which items need not store."""
         model = self.model.__name__
         keys = [key for key in self._key_specs if key.template is not None and spec.name in key.template.fields]
-        names = " and ".join(f"{model}.{key.name}" for key in keys)
         some = "not every item has" if spec.stored else "items do not have"
+        stored_key = f"{model}.{keys[-1].name}"
+        if keys[-1].role == "sort":
+            instead = f"compare the stored sort key (.where({stored_key}.begins_with(...)) or between())"
+        else:
+            instead = f"name the stored key ({stored_key})"
         problem = (
             f"is read from the key (from_key), and {some} it as an attribute: DynamoDB cannot compare, filter, "
-            "project or change it. "
-            f"Name the stored key instead ({names}: .where({model}.{keys[-1].name}.begins_with(...)) or between()), "
-            f"give the value to a read by key or query() ({self.key_argument(spec.name)}), or compare it in Python "
-            "once the items are read"
+            f"project or change it. Give its value to query() or a read by key ({self.key_argument(spec.name)}), "
+            f"{instead}, or compare it in Python once the items are read"
         )
         return validation_error(f"{model}.{spec.name} {problem}", [FieldError(spec.name, problem)])
 
@@ -2950,6 +2939,42 @@ def bound_repository(target: Any, model: type[Any], client: Client) -> Repositor
     if repository is None or repository.client is not client or repository.model_class is not model:
         return None
     return repository
+
+
+def checked_condition(condition: Condition | None, schemas: Sequence[ModelSchema]) -> Condition | None:
+    """``condition``, checked by :func:`as_condition`, that names no field which items of the models do not store.
+
+    Fields are refused wherever the expression is compiled, also where no model is known. This does so before
+    anything is read, and finds the untyped names too (``F("device_id")``, ``dynamoxy.condition()``) of the
+    fields declared with ``from_key=True``, which would match nothing.
+
+    Raises:
+        ValidationError: It names a field that is read from the key.
+    """
+    condition = as_condition(condition)
+    if condition is not None and any(schema.key_parsers for schema in schemas):
+        condition.compile(ExpressionBuilder())  # refuses the fields themselves (FieldPath.check_stored)
+        refuse_unstored(named_attributes(condition), schemas)
+    return condition
+
+
+def refuse_unstored(names: Collection[str], schemas: Sequence[ModelSchema], *, missing: bool = False) -> None:
+    """Refuses the names of ``from_key=True`` fields that no other of the models stores under that name.
+
+    With ``missing``, also those of ``"if_missing"`` fields, which some items lack.
+
+    Raises:
+        ValidationError: See :meth:`ModelSchema.not_stored`.
+    """
+    for schema in schemas:
+        if not schema.key_parsers:
+            continue
+        for spec in schema.fields.values():
+            if not spec.from_key or spec.attribute not in names or (spec.stored and not missing):
+                continue
+            held = (other.attributes.get(spec.attribute) for other in schemas if other is not schema)
+            if not any(other is not None and not other.from_key for other in held):
+                raise schema.not_stored(spec)
 
 
 def check_keys(model: type[Any], options: ModelOptions, paths: Iterable[FieldPath[Any]]) -> None:

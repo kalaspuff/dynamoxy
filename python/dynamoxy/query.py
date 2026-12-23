@@ -671,6 +671,7 @@ class _Reader[T]:
         *,
         decode: Callable[[dict[str, Any]], T],
         model: type[Any] | None = None,
+        models: tuple[type[Any], ...] = (),
         index: str | None = None,
         global_index: bool = False,
         key_condition: Condition | None = None,
@@ -698,6 +699,8 @@ class _Reader[T]:
         self._decode_partial = decode_partial
         self._as_model = False  # project(..., as_model=True)
         self._model = model
+        #: The models whose items are read: the model, or those of a collection.
+        self._models = (model,) if model is not None else models
         self._index = index
         self._global_index = global_index
         self._key_condition = key_condition
@@ -785,12 +788,12 @@ class _Reader[T]:
         return self._replace(filter=combined)
 
     def _checked_condition(self, condition: Condition | None) -> Condition | None:
-        """``condition``, refused where it names a field of the model that items do not store (``from_key``)."""
-        if self._model is None:
+        """``condition``, refused where it names a field that items do not store (``from_key``)."""
+        if not self._models:
             return as_condition(condition)
-        from dynamoxy.schema import schema_of
+        from dynamoxy.schema import checked_condition, schema_of
 
-        return schema_of(self._model).check_expression(condition)
+        return checked_condition(condition, [schema_of(model) for model in self._models])
 
     def _owner(self) -> str:
         """The call that built this read, for messages."""
@@ -1037,14 +1040,10 @@ class _Reader[T]:
             raise ValueError("project() needs at least one attribute")
         projected = tuple(path_of(path) for path in paths)
         requested = frozenset(str(path.elements[0]) for path in projected)
-        if self._model is not None:
-            from dynamoxy.schema import schema_of
+        if self._models:
+            from dynamoxy.schema import refuse_unstored, schema_of
 
-            schema = schema_of(self._model)
-            if schema.key_parsers:
-                for spec in schema.fields.values():
-                    if spec.from_key and spec.attribute in requested:
-                        raise schema.not_stored(spec)
+            refuse_unstored(requested, [schema_of(model) for model in self._models], missing=True)
         if as_model:
             if self._decode_partial is None:
                 raise TypeError("project(..., as_model=True) needs a model read (repository.query / repository.scan)")

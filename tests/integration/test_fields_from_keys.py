@@ -264,6 +264,27 @@ async def test_expressions_that_name_the_fields_are_refused(
     assert await stored(readings) == before
 
 
+async def test_collections_refuse_the_names_that_no_model_stores(readings: dynamoxy.Repository[Reading]) -> None:
+    client = readings.client
+    both = client.collection(Reading, Device)
+    for call in (
+        lambda: both.query(Reading.device_id.eq("d1")).filter(F("at") == "x"),
+        lambda: both.scan().filter(Reading.at == NOON),
+        lambda: both.scan().project("device_id"),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match="is read from the key"):
+            call()
+
+    class Note(Model, table="telemetry-281", entity=SortKeyPrefix("NOTE#")):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+        at: Attr[str]  # an attribute of these items
+
+    await client.model(Note).create(Note(pk="DEVICE#d1", sk="NOTE#1", at="noon"))
+    found = await client.collection(Reading, Note).scan().filter(F("at") == "noon").all()
+    assert [type(item) for item in found] == [Note]
+
+
 async def test_transaction_conditions_that_name_the_fields_are_refused(
     readings: dynamoxy.Repository[Reading],
 ) -> None:
@@ -294,6 +315,8 @@ async def test_updates_of_the_fields_are_refused(readings: dynamoxy.Repository[R
     first = await readings.get_or_raise(raw_key())
     with pytest.raises(ValueError, match="part of the key"):
         await first.update(Reading.at.set(NOON + timedelta(1)))
+    with pytest.raises(ValueError, match="part of the key"):
+        await readings.update(raw_key(), F("at").set("noon"))
     first.at = NOON + timedelta(1)
     with pytest.raises(ValueError, match="key"):
         await first.save()
@@ -378,7 +401,7 @@ async def test_pydantic_models(client: dynamoxy.Client) -> None:
     await client.ensure_tables(Parcel)
     parcels = client.model(Parcel)
     await parcels.table.put({"pk": "DEPOT#north", "sk": "PARCEL#12", "weight": Decimal(2)})
-    (parcel,) = await parcels.query(Parcel.depot.eq("north")).all()
+    (parcel,) = await parcels.query(dynamoxy.attr(Parcel.depot).eq("north")).all()
     assert (parcel.depot, parcel.number, parcel.weight) == ("north", 12, Decimal(2))
     parcel.weight = Decimal(3)
     await parcel.save()
@@ -388,9 +411,8 @@ async def test_pydantic_models(client: dynamoxy.Client) -> None:
     await parcels.table.put({"pk": "DEPOT#north", "sk": "PARCEL#012", "weight": Decimal(2)})
     with pytest.raises(dynamoxy.ItemDecodeError, match="sk: the stored key"):
         await parcels.scan().all()
-    part = (await parcels.query(Parcel.depot.eq("north"), Parcel.number.eq(12)).project("weight", as_model=True).all())[
-        0
-    ]
+    keys = (dynamoxy.attr(Parcel.depot).eq("north"), dynamoxy.attr(Parcel.number).eq(12))
+    (part,) = await parcels.query(*keys).project("weight", as_model=True).all()
     assert (part.depot, part.number) == ("north", 12)
 
 
@@ -403,7 +425,7 @@ async def test_stream_records(readings: dynamoxy.Repository[Reading]) -> None:
     changes = list(streams.changes(records(before, await snapshot(client, Reading), client, (Reading,)), *models))
     assert [change.event_name for change in changes] == ["MODIFY", "REMOVE"]
     for change, at in zip(changes, (NOON, NOON + timedelta(hours=12)), strict=True):
-        assert change.old is not None
+        assert isinstance(change.old, Reading)
         assert (change.old.device_id, change.old.at) == ("d1", at)
     # A stream of keys only says whose item changed.
     keys_only = records(before, {}, client, (Reading,))

@@ -45,7 +45,9 @@ class Reversed(Codec[bytes]):
         return "reversed text"
 
 
-def define(template: str | KeyTemplate, annotations: dict[str, Any], **fields: Any) -> type[Model]:
+def define(
+    template: str | KeyTemplate, annotations: dict[str, Any], **fields: Any
+) -> Any:  # a type[Model] whose fields no checker sees
     """A model whose sort key has ``template``, and whose annotated fields are read from it."""
     body: dict[str, Any] = {
         "__annotations__": {"pk": Attr[str], "sk": Attr[str]} | {name: Attr[of] for name, of in annotations.items()},
@@ -165,8 +167,8 @@ def test_a_field_may_be_stored_though_its_neighbour_is_not() -> None:
 
 def test_templates_that_start_alike_tell_their_items_apart() -> None:
     order, line = define("ORDER#{o}", {"o": str}), define("ORDER#{o}#LINE#{n}", {"o": str, "n": int})
-    assert order.from_item({"pk": "p", "sk": "ORDER#5"}).o == "5"  # type: ignore[attr-defined]
-    assert line.from_item({"pk": "p", "sk": "ORDER#5#LINE#1"}).n == 1  # type: ignore[attr-defined]
+    assert order.from_item({"pk": "p", "sk": "ORDER#5"}).o == "5"
+    assert line.from_item({"pk": "p", "sk": "ORDER#5#LINE#1"}).n == 1
     with pytest.raises(dynamoxy.ItemDecodeError, match="does not have the form of its template"):
         order.from_item({"pk": "p", "sk": "ORDER#5#LINE#1"})
     with pytest.raises(dynamoxy.ItemDecodeError, match="does not have the form of its template"):
@@ -175,7 +177,7 @@ def test_templates_that_start_alike_tell_their_items_apart() -> None:
 
 def test_a_field_in_both_keys_must_agree() -> None:
     row = define("A#{a}#{a}", {"a": str}, pk=partition_key(template="P#{a}"))
-    assert row.from_item({"pk": "P#x", "sk": "A#x#x"}).a == "x"  # type: ignore[attr-defined]
+    assert row.from_item({"pk": "P#x", "sk": "A#x#x"}).a == "x"
     for item in ({"pk": "P#x", "sk": "A#x#secret"}, {"pk": "P#secret", "sk": "A#x#x"}):
         with pytest.raises(dynamoxy.ItemDecodeError, match="two values of a") as failure:
             row.from_item(item)
@@ -186,7 +188,7 @@ def test_an_applications_codec_is_checked_as_the_key_is_written() -> None:
     row = define("A#{a}#{b}", {"a": bytes, "b": str}, a=field(from_key=True, codec=Reversed()))
     schema = schema_of(row)
     assert schema.encode(row(pk="p", a=b"abc", b="x"))["sk"] == "A#cba#x"
-    assert row.from_item({"pk": "p", "sk": "A#cba#x"}).a == b"abc"  # type: ignore[attr-defined]
+    assert row.from_item({"pk": "p", "sk": "A#cba#x"}).a == b"abc"
     with pytest.raises(dynamoxy.ValidationError, match=r"Row\.sk: .*could not be read back") as failure:
         schema.encode(row(pk="p", a=b"se#cret", b="x"))
     assert "cret" not in str(failure.value)
@@ -213,10 +215,10 @@ VALUES: dict[Any, st.SearchStrategy[Any]] = {
     Literal[1, 2]: st.sampled_from([1, 2]),
 }
 KINDS = list(VALUES)
-ROWS: dict[Any, type[Model]] = {}
+ROWS: dict[Any, Any] = {}
 
 
-def row_of(template: str, kinds: tuple[Any, ...], opened: str | None) -> type[Model] | None:
+def row_of(template: str, kinds: tuple[Any, ...], opened: str | None) -> Any:
     """The model of a drawn declaration (``None``: refused), built once."""
     name = (template, tuple(map(repr, kinds)), opened)
     if name not in ROWS:
@@ -225,7 +227,7 @@ def row_of(template: str, kinds: tuple[Any, ...], opened: str | None) -> type[Mo
             ROWS[name] = define(declared, dict(zip("abc", kinds, strict=False)))
         except TypeError as error:
             assert "without doubt" in str(error)  # noqa: PT017 - the refusal of a template, and no other
-            ROWS[name] = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+            ROWS[name] = None
     return ROWS[name]
 
 
@@ -379,7 +381,7 @@ def test_a_subclass_of_text_codecs_is_the_applications() -> None:
             return value.lower()
 
     row = define("A#{a}", {"a": str}, a=field(from_key=True, codec=Upper()))
-    assert row.from_item({"pk": "p", "sk": "A#ADA"}).a == "ada"  # type: ignore[attr-defined]
+    assert row.from_item({"pk": "p", "sk": "A#ADA"}).a == "ada"
     with pytest.raises(dynamoxy.ItemDecodeError, match="another form than the field writes"):
         row.from_item({"pk": "p", "sk": "A#Ada"})
 

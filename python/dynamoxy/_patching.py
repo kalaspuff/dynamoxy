@@ -122,9 +122,7 @@ def _allowed(schema: ModelSchema, fields: Fields) -> set[str]:
         if isinstance(field, Path):
             name = str(field.elements[0])
             # (A field read from the key is no attribute: it is refused below as a part of the key.)
-            spec = schema.attributes.get(name) or next(
-                (spec for spec in schema.fields.values() if spec.attribute == name), None
-            )
+            spec = schema.attributes.get(name) or schema.unstored.get(name)
             spec = spec if len(field.elements) == 1 else None
         else:
             spec = schema.fields.get(field)
