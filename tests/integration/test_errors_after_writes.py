@@ -253,11 +253,14 @@ class Audited(Versioned, table="after-writes-audited"):
         """Makes a patch one of the whole item, which settles an earlier write by itself."""
 
 
-async def cut(client: dynamoxy.Client, call: Awaitable[Any]) -> None:
-    """Makes an update whose answer is lost, and which cannot be read back: it stays pending."""
+async def cut(client: dynamoxy.Client, call: Awaitable[Any], reads: int = 0) -> None:
+    """Makes an update whose answer is lost, and which cannot be read back: it stays pending.
+
+    ``reads``: how many times the call reads the item before it writes it.
+    """
     testing.inject_fault(client, operation="UpdateItem", lose_response=True)
     testing.inject_fault(client, operation="UpdateItem", error="AccessDeniedException")
-    testing.inject_fault(client, operation="GetItem", error="AccessDeniedException")
+    testing.inject_fault(client, operation="GetItem", error="AccessDeniedException", after=reads)
     with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
         await call
     testing.clear_faults(client)
@@ -277,7 +280,7 @@ async def test_a_hook_that_fails_as_an_earlier_write_is_settled_leaves_it_pendin
     async with testing.memory_client(tables=(model,)) as client:
         accounts = client.model(model)
         account = await accounts.create(model(account_id="a1", balance=100))
-        await cut(client, earlier(accounts, account))
+        await cut(client, earlier(accounts, account), reads=int(earlier is patched and model is Audited))
         left = await stored_balance(accounts)
 
         def refuse(instance: Any, context: dynamoxy.HookContext) -> None:

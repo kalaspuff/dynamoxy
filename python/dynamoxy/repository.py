@@ -1405,13 +1405,13 @@ class Repository[M]:
         check_item_size(item, f"a {self.model_class.__name__} item")
         return item, changes, expected
 
-    def _check_readable(self, spec: FieldSpec, codec: object, encoded: Any) -> None:
+    def _check_readable(self, spec: FieldSpec, codec: object, encoded: Any, *, part: bool = False) -> None:
         """Refuses a value that an update stores in ``spec`` and that cannot be read back (:func:`unreadable_document`).
 
         Raises:
             ValidationError: It holds a nested document with an invalid value, changed in place.
         """
-        problem = unreadable_document(codec, encoded)
+        problem = unreadable_document(codec, encoded, part=part)
         if problem is not None:
             raise validation_error(
                 f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)]
@@ -2387,8 +2387,8 @@ class Repository[M]:
                 first.append(action.path)
             touched[spec.name] = spec
             encoder = spec.codec if len(elements) == 1 else action.path._encoder
-            for codec, value in stored_literals(action.operand, encoder) if action.kind == "SET" else ():
-                self._check_readable(spec, codec, value)
+            for value, part in stored_literals(action.operand) if action.kind == "SET" else ():
+                self._check_readable(spec, encoder, value, part=part)
             if len(elements) == 1:
                 is_literal, value = action.literal()
                 if is_literal and value is not None:
@@ -3164,9 +3164,14 @@ class Repository[M]:
                 raise self._version_conflict(key, expected, item)
             return patched(schema, self._load(copy.deepcopy(item)), given), item
 
+        def missing(found: dict[str, Any] | None) -> DynamoxyError:
+            if found is None and expected:
+                return self._version_conflict(key, expected, None)
+            return self._not_found(key, found, "does not exist")
+
         stored = await self._get_raw(key)
         if stored is None or self._not_own(stored):
-            raise self._not_found(key, stored, "does not exist")
+            raise missing(stored)
         edit = Edit(self, condition=condition, check=lambda item: read_back(schema, item, self))
         failure: BaseException | None = None
         try:
@@ -3180,7 +3185,7 @@ class Repository[M]:
         if failure is not None:
             raise failure
         if edit.gone:
-            raise self._not_found(key, None, "does not exist")
+            raise missing(None)
         if settled is not None and own is not None and state is not None:
             earlier, stored = settled
             self._assign_written(own, stored, "patch", applied=False)

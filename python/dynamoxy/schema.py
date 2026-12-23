@@ -2923,15 +2923,21 @@ def _holds_documents(codec: object) -> bool:
     return isinstance(codec, (DocumentCodec, RootModelCodec)) or (isinstance(inner, Codec) and _holds_documents(inner))
 
 
-def unreadable_document(codec: Any, encoded: Any) -> str | None:
+def unreadable_document(codec: Any, encoded: Any, *, part: bool = False) -> str | None:
     """Why ``codec`` could not read back a value it encoded, if that holds nested documents (``None``: it can).
+
+    ``part``: the value is appended to a list, whose rules it need not keep by itself (a ``RootModel``'s).
 
     The text quotes no value, which may be personal data.
     """
     if not _holds_documents(codec):
         return None
     try:
-        codec.decode(encoded)
+        model = codec.inner if isinstance(codec, OptionalCodec) else codec
+        if part and isinstance(model, RootModelCodec):
+            model.check_part(encoded)
+        else:
+            codec.decode(encoded)
     except (ValueError, TypeError, ArithmeticError, ValidationError, ItemDecodeError) as error:
         if isinstance(error, (ValidationError, ItemDecodeError)) and error.errors:
             problem = "; ".join(map(str, error.errors)).replace("a stored ", "a ")

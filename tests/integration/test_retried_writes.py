@@ -1458,7 +1458,7 @@ async def test_a_patch_that_fails_keeps_what_its_instance_did_not_save(client: d
     late.script = ["lost"]
     with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
         await memos.save(memo)
-    late.script = ["", step]
+    late.script = [step]
     with pytest.raises((asyncio.CancelledError, dynamoxy.WriteOutcomeUnknownError)):
         await memos.patch(memo, {"seen": 5}, fields={"seen"})
     assert (memo.note, memo.seen) == ("mine", 0)
@@ -1759,19 +1759,23 @@ async def test_a_transaction_with_a_token_refuses_an_instance_whose_cut_update_i
 
 
 async def test_a_patch_that_settles_a_cut_save_is_made_when_hooks_fail(client: dynamoxy.Client) -> None:
-    """The save's ``after_save`` hook does not run for the patch, so that its error cannot stop the patch."""
+    """The ``after_save`` hook runs once, for the patch, whose error comes after its write."""
     late, memos = await _late(client, HookedMemo), client.model(HookedMemo)
     memo = await memos.create(HookedMemo(memo_id="m1", note="0"))
     memo.note = "saved"
+    ran: list[int] = []
     late.script = ["applied and cut"]
     with pytest.raises(asyncio.CancelledError):
         await memos.save(memo)
 
     @client.hook("after_save", HookedMemo)
     def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        ran.append(_instance.seen)
         raise RuntimeError("the hook's")
 
-    await memos.patch(memo, {"seen": 1}, fields={"seen"})
+    with pytest.raises(RuntimeError, match="the hook's"):
+        await memos.patch(memo, {"seen": 1}, fields={"seen"})
+    assert ran == [1]
     stored = await memos.get_or_raise(HookedMemo.memo_id.eq("m1"), consistent=True)
     assert (stored.note, stored.seen) == (memo.note, memo.seen) == ("saved", 1)
 

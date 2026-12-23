@@ -520,6 +520,14 @@ async def test_parts_of_a_root_model_are_not_checked_as_whole_values(client: dyn
     await tally.update(typed.names.append_or_create(["a", "b"]))
     await tally.update(typed.names.append(["c", "d"]))
     assert (tally.count.root, tally.names) == (4, Pair(["a", "b", "c", "d"]))
+    # Neither is one appended through an untyped path, where the list it is a part of has two (#422).
+    await tally.update(dynamoxy.F("names").append(["e"]))
+    await tally.update(dynamoxy.F("names").prepend(["z"]))
+    assert tally.names == Pair(["z", "a", "b", "c", "d", "e"])
+    with pytest.raises(dynamoxy.ValidationError, match=r"^Tally\.names: holds an invalid value"):
+        await tally.update(dynamoxy.F("names").append([1]))
+    with pytest.raises(dynamoxy.ValidationError, match=r"^Tally\.names: holds an invalid value"):
+        await tally.update(dynamoxy.F("names").set(["e"]))
 
 
 class Nums(RootModel[list[Annotated[int, Field(ge=0)]]]):

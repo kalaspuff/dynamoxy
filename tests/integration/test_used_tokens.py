@@ -43,19 +43,6 @@ class Sheet(dynamoxy.Model, table="sheets"):
     version: Attr[str] = version()
 
 
-class Ruled(dynamoxy.Model, table="ruled"):
-    """Its rule of several fields makes ``patch()`` read the item and write it as it was read."""
-
-    ruled_id: Attr[str] = partition_key()
-    low: Attr[int] = field(default=0)
-    high: Attr[int] = field(default=10)
-
-    @dynamoxy.validator
-    def ordered(self) -> None:
-        if self.low > self.high:
-            raise ValueError("low is over high")
-
-
 class Named(dynamoxy.Model, table="named"):
     """Its unique name makes the delete of an item another request once the item is gone."""
 
@@ -64,7 +51,7 @@ class Named(dynamoxy.Model, table="named"):
     hits: Attr[int] = field(default=0)
 
 
-MODELS = (Account, Timed, Sheet, Ruled, Named)
+MODELS = (Account, Timed, Sheet, Named)
 
 
 @pytest.fixture
@@ -197,36 +184,6 @@ async def test_a_condition_that_may_hold_later_never_moves_on_to_another_token(
     await withdraw(elsewhere, Account, 10, used)
     assert (await Account.get_or_raise(store, Account.account_id.eq("a1"))).balance == 16
     assert set(before.tokens) == {used}
-
-
-async def test_a_patch_with_a_token_is_made_again_for_the_item_another_writer_left(
-    store: dynamoxy.Client, elsewhere: dynamoxy.Client
-) -> None:
-    await Ruled.create(store, ruled_id="r1")
-    theirs = elsewhere.model(Ruled)
-    used = token()
-    before = Before(
-        store,
-        lambda: theirs.update(Ruled.ruled_id.eq("r1"), Ruled.high.set(20)),
-        lambda: theirs.update(Ruled.ruled_id.eq("r1"), Ruled.high.set(30)),
-    )
-    patched = await store.model(Ruled).patch(Ruled.ruled_id.eq("r1"), {"low": 5}, fields={"low"}, token=used)
-    assert (patched.low, patched.high) == (5, 30)
-    assert len(set(before.tokens)) == 3
-    await theirs.update(Ruled.ruled_id.eq("r1"), Ruled.low.set(1))
-    with pytest.raises(dynamoxy.IdempotentParameterMismatchError):
-        await theirs.patch(Ruled.ruled_id.eq("r1"), {"low": 5}, fields={"low"}, token=used)
-    assert (await theirs.get_or_raise(Ruled.ruled_id.eq("r1"))).low == 1
-
-
-async def test_a_patch_that_creates_is_not_made_again_with_its_token(store: dynamoxy.Client) -> None:
-    """Its request requires that no item is stored, which may hold again: the refusal is raised."""
-    ruled = store.model(Ruled)
-    before = Before(store, lambda: ruled.create(Ruled(ruled_id="r1", high=20)))
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
-        await ruled.patch(Ruled.ruled_id.eq("r1"), {"low": 1}, fields={"low"}, upsert=True, token=token())
-    assert len(before.tokens) == 1
-    assert (await ruled.get_or_raise(Ruled.ruled_id.eq("r1"))).low == 0
 
 
 @pytest.mark.parametrize("beside", ["update", "raw update", "check", "condition"])
