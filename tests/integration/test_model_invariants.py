@@ -428,6 +428,10 @@ class Step:
     def patches(self) -> bool:
         return self.style == "patch"
 
+    def target(self) -> Any:
+        """What a call that deletes many items is given."""
+        return self.instance if self.instance is not None else (self.member_id,)
+
     def run(self, machine: MemberMachine) -> Awaitable[Any]:
         model, repository = machine.model, machine.repository
         instance = self.instance
@@ -700,6 +704,18 @@ class MemberMachine(InvariantMachine):
     @rule(member_id=st.sampled_from(IDS), name=st.none() | st.sampled_from(NAMES))
     def delete_by_key(self, member_id: str, name: str | None) -> None:
         self.attempt(Operation([Step("delete", member_id, condition=name)]))
+
+    @rule(
+        held=st.lists(held, max_size=4),
+        by_key=st.sets(st.sampled_from(IDS), max_size=3),
+        concurrency=st.sampled_from((1, 3)),
+        most=st.sampled_from((3, 6, 100)),
+    )
+    def delete_many(self, held: list[Held], by_key: set[str], concurrency: int, most: int) -> None:
+        """Deletes of instances and by key, in one call (#282)."""
+        steps = {member_id: Step("delete", member_id) for member_id in sorted(by_key)}
+        steps |= {one.instance.member_id: self.instance_step("delete", one) for one in held}
+        self.attempt_many(self.repository, list(steps.values()), concurrency=concurrency, most=most)
 
     by_key_steps = st.one_of(
         st.builds(
@@ -1023,5 +1039,45 @@ def test_pairs_of_writes_with_a_change_of_another_application_in_between(
             machine.consistent()
         except AssertionError as error:
             raise AssertionError(f"{first} cut by {fault}, then {second}") from error
+        finally:
+            machine.teardown()
+
+
+def another_updates(machine: MemberMachine, held: list[Held]) -> None:
+    machine.attempt(Operation([Step("update", "m1", chosen=(Action("set_email", "d@x"),))]))
+
+
+def another_deletes(machine: MemberMachine, held: list[Held]) -> None:
+    machine.attempt(Operation([Step("delete", "m1")]))
+
+
+def the_application_changes(machine: MemberMachine, held: list[Held]) -> None:
+    held[0].instance.email = "e@x"
+
+
+@pytest.mark.parametrize("between", [None, another_updates, another_deletes, the_application_changes])
+@pytest.mark.parametrize("fault", [None, *FAULTS])
+def test_delete_many_after_a_cut_one(fault: str | None, between: Any) -> None:
+    """A call that met each fault, a change, and the same call twice, one of them cut (#282): enumerated, not drawn."""
+    for loaded, most, concurrency, second in itertools.product(
+        (True, False), (3, 100), (1, 3), (None, "lose_then_throttle", "cancel_after_call_1")
+    ):
+        machine = MemberMachine()
+        try:
+            values = {"m1": Values("a@x"), "m2": Values("b@x", "h1"), "m3": Values("c@x")}
+            held = [Held(name, machine.new(name, value)) for name, value in values.items()]
+            for one in held:
+                machine.attempt(Operation([machine.instance_step("create", one)]))
+                if not loaded:
+                    one.instance = machine.new(one.label, values[one.label])
+            for meets, change in ((fault, between), (second, None), (None, None)):
+                if meets is not None:
+                    machine.fault_next(meets)
+                machine.delete_many(held=held, by_key={"m4"}, concurrency=concurrency, most=most)
+                if change is not None:
+                    change(machine, held)
+            machine.consistent()
+        except AssertionError as error:
+            raise AssertionError(f"{fault}, {loaded=}, {most=}, {concurrency=}, then {second}") from error
         finally:
             machine.teardown()

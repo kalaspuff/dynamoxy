@@ -83,6 +83,7 @@ def test_python_errors_keep_their_attributes() -> None:
         dynamoxy.ItemDecodeError("bad", model=User, key={"user_id": "u1"}),
         dynamoxy.StreamRecordError("bad", model=User, key={"user_id": "u1"}, sequence_number="7", event_id="e7"),
         dynamoxy.UnprocessedItemsError("left", unprocessed=[("put", {"user_id": "u1"})]),
+        dynamoxy.ItemsNotDeletedError("left", failed=[dynamoxy.FailedDelete("u1", {"user_id": "u1"})], deleted=3),
     ]
     for error in errors:
         copy = round_trip(error)

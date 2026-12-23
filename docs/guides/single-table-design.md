@@ -395,6 +395,71 @@ assert len(paid) == 1 and len(items) == 2
 A collection reads a partition (or scans the table) once and decodes each item by its entity.
 Items of entities not in the collection are skipped.
 
+## Deleting an item collection
+
+A tenant is often one partition: its documents, its members, their settings. Guard items of unique values are not in it (each
+has a partition of its own), and a batch write of the members' keys would leave them behind, so the emails would stay taken.
+Read the collection, delete the items of models with unique values with
+[`delete_many()`](constraints-and-concurrency.md#unique-values), and the others in batches:
+
+<!-- example: setup
+class Member(Model, table="tenants", entity="Member"):
+    pk: Attr[str] = partition_key(template="TENANT#{tenant_id}")
+    sk: Attr[str] = sort_key(template="MEMBER#{member_id}")
+    tenant_id: Attr[str]
+    member_id: Attr[str]
+    email: Attr[str] = field(unique=True)
+
+
+class Document(Model, table="tenants", entity="Document"):
+    pk: Attr[str] = partition_key(template="TENANT#{tenant_id}")
+    sk: Attr[str] = sort_key(template="DOC#{document_id}")
+    tenant_id: Attr[str]
+    document_id: Attr[str]
+
+
+client = dynamoxy.testing.memory_client(tables=(Member, Document))
+for number in range(130):
+    await Member.create(client, tenant_id="t1", member_id=f"m{number}", email=f"m{number}@example.com")
+    await Document.create(client, tenant_id="t1", document_id=f"d{number}")
+-->
+
+```python
+async def delete_tenant(client: dynamoxy.Client, tenant_id: str) -> None:
+    """Deletes every item of a tenant, guard items included. Safe to call again."""
+    members, documents = client.model(Member), client.model(Document)
+    everything = client.collection(Member, Document).query(Member.tenant_id.eq(tenant_id), consistent=True)
+    for _ in range(5):
+        items = await everything.all()
+        if not items:
+            return
+        await documents.batch_delete(item for item in items if isinstance(item, Document))
+        try:
+            await members.delete_many(item for item in items if isinstance(item, Member))
+        except dynamoxy.ItemsNotDeletedError as error:
+            if error.error is not None:
+                raise  # throttling, the network, a permission: run the job again later
+            # Other writers changed some members since the query: the next pass reads them again.
+    raise RuntimeError(f"tenant {tenant_id} is still written to")
+
+
+await delete_tenant(client, "t1")
+```
+
+<!-- example: setup
+assert await client.table("tenants").scan(consistent=True).all() == []
+-->
+
+- Stop the writes first: mark the tenant as `deleting` in an item outside of the partition, and have the application refuse writes for it.
+  An item created behind the query would otherwise stay.
+- The last pass reads the partition once more, and ends the job only when nothing is left. A job that crashed or was cancelled runs
+  again from the start: what is gone is not read again.
+- The collection has to name every model of the partition: it skips the items of others.
+- Instances are deleted on condition of their `version()`. To delete whatever is stored now, pass keys instead:
+  `members.delete_many([(Member.tenant_id.eq(m.tenant_id), Member.member_id.eq(m.member_id)) for m in found])`. `delete_many()`
+  reads them again for their guards, and runs no hooks.
+- For a partition that does not fit into memory, handle each page: `async for page in everything.pages():` and `page.items`.
+
 ## Creating the table
 
 `client.create_tables(Customer, Order)` merges the models of a table: key schema, attribute

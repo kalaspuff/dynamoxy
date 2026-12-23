@@ -483,7 +483,7 @@ The model's classmethods `create`, `get`, `get_or_raise`, `exists`, `batch_get`,
 of `client.model(User)`, which they call (not a repository subclass). A key of two fields is two
 arguments in `get()` and `exists()`, a tuple in `batch_get()` and in writes. `User.key(...)` and
 `User.from_item(item)` take no client.
-Every other operation (`count`, `batch_put`, `batch_delete`, `verify_unique`, ...) is only the
+Every other operation (`count`, `batch_put`, `batch_delete`, `delete_many`, `verify_unique`, ...) is only the
 repository's (`dynamoxy.current_client().model(User)` with a default client); count a partition
 with `await Order.query(client, Order.customer_id.eq("c1")).count()`.
 
@@ -812,7 +812,7 @@ async with client.batch_writer() as batch:  # buffers and flushes every 100 oper
 
 Batch writes are unconditional and not atomic, and DynamoDB allows no two writes to the same key
 in one request: the last one is kept. They are
-refused for models with unique attributes (guard items need transactions). If items stay
+refused for models with unique attributes (guard items need transactions; `delete_many()` deletes many, section 6). If items stay
 unprocessed after every retry round, or their request failed (a retryable error in every round,
 or one that stops the batch: not retried, or a clock skew error), `UnprocessedItemsError.unprocessed` lists
 them, as `("put", item)` or `("delete", key)` pairs of stored dicts (match them to your data by
@@ -859,6 +859,14 @@ keep the guards consistent; a taken value raises `UniqueConstraintError` (`.fiel
   and write again. In a transaction, or for an upsert (`update(..., upsert=True)`), such a write
   raises `ConditionalCheckFailedError` instead: `refresh()` the instance and retry. So does an upsert of
   a loaded instance that does not set all its unique values, when the item is gone: `create()` the instance.
+- **Delete many items** (a tenant's members) with `await members.delete_many(instances_or_keys_or_query)`: 50 items with one
+  unique value in a transaction, guards included, each on the conditions of `delete()`; returns how many. One
+  conflict does not keep the others. `ItemsNotDeletedError` reports what is left: `.failed` (`.target`, `.key`, `.error`), `.deleted`.
+  When its `.error` is set, the call stopped early (throttling, network, permission): make it again later. Else the
+  items changed (`VersionConflictError`): read them again, then delete those. The same call again is always safe. Never delete
+  such items with `table.batch_write()` or `delete_item()`: their values would stay taken. To delete a partition of several models,
+  query a `client.collection(...)`, `batch_delete()` the models without unique fields, `delete_many()` the others, and
+  repeat until the query is empty.
 - Guard items are hidden from repository reads: at a guard's key, `get()` returns `None`,
   `exists()` `False` and `get_or_raise()` raises `ItemNotFoundError`, and queries of its partition
   read nothing (without a request), so no read tells whether a value is taken. Scans and counts
@@ -1662,6 +1670,7 @@ DynamoxyError
 │   ├── ConditionalCheckFailedError (ItemAlreadyExistsError, VersionConflictError, UniqueConstraintError)
 │   ├── TransactionCanceledError, ThrottlingError (.reasons), ResourceNotFoundError, ClockSkewError, ...
 ├── UnprocessedItemsError
+├── ItemsNotDeletedError (.failed, .deleted, .error)
 ├── TransportError, WriteOutcomeUnknownError, AfterHookError (.hook, .error)
 └── ConfigurationError, CredentialsError, ShutdownError
 ```
@@ -1682,6 +1691,7 @@ DynamoxyError
 | `LimitExceededError` | Too many control-plane operations at once (after retries), one online index at a time per table, or a quota (tables, tags) | Wait for other table changes, or raise the quota |
 | `ResourceNotFoundError` | The table does not exist (a query of a missing index is a `ValidationError`); the message names the table (with model, logical name and `table_prefix`) and where it looked, `.table` the physical name | Create it (`ensure_tables`), or fix `region`/`endpoint_url`/`table_prefix` |
 | `ResourceInUseError` | The table exists or is being changed | Wait or skip |
+| `ItemsNotDeletedError` | `delete_many()` left items (`.failed`: `.target`, `.error`); the others are deleted | `.error` set: the same call later; else read the changed items again |
 | `UnprocessedItemsError` | A batch left items unprocessed after every round, or a request of it failed (`.error`) | Retry `.unprocessed` later; check `.error` when `.retryable` is false |
 | `ItemDecodeError` | A stored item does not match its model (another type, a fraction in an `int`) | A server error (500), not the caller's input: fix the data, or declare the stored types (`int \| str`) |
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |

@@ -197,6 +197,15 @@ and read the next ([ADR 0049](adr/0049-rewriting-stored-items.md)). An item that
 error stops the other segments after the item they are at. `ReadBudget` spaces the scan's requests: each
 reserves the most a page can cost until its answer says what it did.
 
+### Many deletes (`repository.delete_many(targets)`)
+
+`_deleting.py` plans each delete with `Repository._plan_delete()`, as `delete()` does, after one `BatchGetItem` for up to 100 targets that were
+not loaded ([ADR 0062](adr/0062-delete-many-items-with-their-guards.md)). A few workers take *packs* from that one planner,
+up to 100 operations each. The items that a canceled pack names leave it, and the rest is sent again. An item that left is
+reported (a version conflict), or deleted alone by `Repository._delete()`, which plans again and settles earlier writes. A pack whose outcome
+is unknown is settled by reading its items. Errors that are not about an item stop the call. Instances that were deleted keep
+the delete as pending when the call raises, so that the same call again finds it.
+
 ### An edit: read, change, save (`_editing.Edit`)
 
 `rewrite()`, for each item, and `patch()`, for a model with rules or hooks of the whole item, share one loop

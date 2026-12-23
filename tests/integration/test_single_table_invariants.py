@@ -604,6 +604,21 @@ class SingleTableMachine(InvariantMachine):
             self.run(self.check_store(after))
             self.reference = after
 
+    @rule(
+        model=model_names,
+        held=st.lists(held, max_size=4),
+        data=st.data(),
+        concurrency=st.sampled_from((1, 3)),
+        most=st.sampled_from((2, 100)),
+    )
+    def delete_many(self, model: str, held: list[Held], data: st.DataObject, concurrency: int, most: int) -> None:
+        """Deletes of one model's instances and by key, in one call (#282)."""
+        by_key = [Step("delete", model, ids) for ids in data.draw(st.lists(ids_strategy(model), max_size=3))]
+        mine = [self.instance_step("delete", one) for one in held if type(one.instance).__name__ == model]
+        steps = {step.key: step for step in (*by_key, *mine)}
+        repository = self.client.model(MODELS[model])
+        self.attempt_many(repository, list(steps.values()), concurrency=concurrency, most=most)
+
     @rule(data=st.data(), model=model_names, segments=st.sampled_from((1, 3)), page_size=st.sampled_from((1, 100)))
     def rewrite(self, data: st.DataObject, model: str, segments: int, page_size: int) -> None:
         """A rewrite of one model's items, while another writer updates or deletes some of them.
