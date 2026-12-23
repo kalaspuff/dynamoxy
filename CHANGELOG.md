@@ -122,7 +122,7 @@ where it answered 400. `ValidationError` is not a `ValueError`.
   [0034](docs/adr/0034-query-mistakes-raise-dynamodbs-error-before-the-request.md),
   [0041](docs/adr/0041-the-last-refused-keys-raise-validation-error.md)). Values that DynamoDB
   cannot store raise it too in transactions, `batch_get()` keys and transactions or batches of PartiQL
-  statements, where they raised `TypeError`.
+  statements, where they raised `TypeError` (`ValueError` for a NaN in a key).
 - **`WriteOutcomeUnknownError` is no longer a `TransportError`**, so that code which tries again
   after connection trouble does not apply a write twice. Handle it by itself: repeat the call with
   the same `token=`, or read the item, and answer a 504 rather than a 503. Where the two shared a
@@ -606,8 +606,8 @@ Once no 0.8.1 process is left:
   again but left its guard item behind: the new value was not reserved and the old one stayed
   taken. The update moves the guard now, as `save()` did.
 - A value DynamoDB cannot store (a NaN, a number out of range) in a transaction, a `batch_get()` key
-  or a transaction or batch of PartiQL statements raised `TypeError` where the same value in a `put()`
-  raised `ValidationError`; all raise `ValidationError` now (#304).
+  or a transaction or batch of PartiQL statements raised `TypeError` (`ValueError` for a NaN in a key)
+  where the same value in a `put()` raised `ValidationError`; all raise `ValidationError` now (#304).
 - Writes of models with unique attributes that read the item first (`put()` of an instance that
   was not loaded, `update()` and `delete()` by key) are planned again when another writer created
   the item or changed its unique values in between, as writes of loaded instances were, where
@@ -657,9 +657,10 @@ Once no 0.8.1 process is left:
 - `update()` of a unique attribute read the item back after its transaction was applied and
   raised that read's error (a `ThrottlingError` that says nothing was applied) or its
   cancellation with the instance on its old version: an instance whose version was checked is
-  evaluated locally, as in a transaction, and a failed or cancelled read-back no longer fails
-  the update: the instance (or the item returned for a key) takes the update evaluated on the
-  item the plan read, and the instance refuses `save()` until you `refresh()` it.
+  evaluated locally, as in a transaction, and a failed read-back no longer fails the update: the
+  instance (or the item returned for a key) takes the update evaluated on the item the plan read,
+  and the instance refuses `save()` until you `refresh()` it. A cancelled read-back still raises the
+  cancellation, and the instance holds the update.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
 - Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
   five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
@@ -719,8 +720,8 @@ Once no 0.8.1 process is left:
 - A write of an instance, alone or in a `client.transaction()`, that was cut after it was sent (cancelled, or ended by
   `WriteOutcomeUnknownError`) left the instance on its old state, so the next write of it raised
   `ItemAlreadyExistsError` or `VersionConflictError` for its own earlier write, and without a version a
-  relative `update()` could be applied twice. The instance keeps the write's id, and its next write of any
-  kind settles it by the stored item: the same `create()` or `update()` returns as
+  relative `update()` could be applied twice. The instance keeps the write's id, and its next write made
+  alone (a `client.transaction()` settles nothing) settles it by the stored item: the same `create()` or `update()` returns as
   applied, another write goes on from what the earlier one left (with the fields changed since on top), and
   a `delete()` that finds the item gone returns as deleted
   ([ADR 0044](docs/adr/0044-call-deadlines.md),
