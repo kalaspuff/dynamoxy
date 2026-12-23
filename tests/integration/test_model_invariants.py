@@ -289,10 +289,20 @@ class Step:
     loaded: Values | None = None  # the values of the item it was loaded with
     token: str | None = None  # an update by key with an idempotency token (ADR 0046)
     replayed: bool = False  # its token was used by an update that was applied: nothing changes
+    repeated: bool = False  # its token was sent before, by an update that was not applied
 
     def tolerated(self, reference: Reference) -> tuple[type[BaseException], ...]:
         """A repeat of an applied update: its request differs (a later timestamp) and another writer
-        wrote the item since, or another writer deleted the item it reads back."""
+        wrote the item since, or another writer deleted the item it reads back.
+
+        A repeat of an update that was cancelled differs too, and DynamoDB keeps the token of a
+        cancelled transaction (docs/parity, round 7, tok-other-again)."""
+        if self.repeated:
+            return (dynamoxy.IdempotentParameterMismatchError,)
+        if self.token is not None and self.held is not None and self.held.pending:
+            # A write that settles an earlier one of its instance is sent again with the token of its
+            # cancelled transaction: a defect (test_retried_writes.py, token_of_a_cancelled_transaction).
+            return (dynamoxy.IdempotentParameterMismatchError,)
         if not self.replayed:
             return ()
         return (dynamoxy.IdempotentParameterMismatchError, dynamoxy.ItemNotFoundError)
@@ -742,7 +752,8 @@ class MemberMachine(InvariantMachine):
             step = Step("update", member_id, chosen=tuple(chosen), upsert=upsert, token=self.label("token"))
         token = step.token
         assert token is not None
-        step = dataclasses.replace(step, replayed=self.tokens.get(token, False))
+        applied_before = self.tokens.get(token)
+        step = dataclasses.replace(step, replayed=applied_before is True, repeated=applied_before is False)
         self.attempt(Operation([step]))
         items, _ = self.run(self.items())
         item = items.get(step.member_id)

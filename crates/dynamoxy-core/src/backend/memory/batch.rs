@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::State;
-use super::items::check_key_paths;
+use super::items::check_read_paths;
 use super::items::{Failure, apply, prepare_delete, prepare_put};
 use super::table::{CapacityMeter, StoredKey, read_units};
 use crate::error::{Error, Result};
@@ -58,7 +58,7 @@ pub fn batch_get_item(
             &request.expression_attribute_names,
             &Default::default(),
         )?;
-        check_key_paths(table, &expressions, true)?;
+        check_read_paths(table, None, &expressions)?;
         let projection = expressions.projection;
         parsed.push((stored, projection.as_deref().map(Projector::new)));
     }

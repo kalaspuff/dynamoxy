@@ -4,14 +4,14 @@
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use super::State;
 use super::items::{
-    Failure, Prepared, apply, check_key_paths, index_key_path, prepare_check, prepare_delete, prepare_put,
-    prepare_update, updated_item, validate_update_for,
+    Failure, Prepared, action_key_error, apply, check_read_paths, prepare_check, prepare_delete, prepare_put,
+    prepare_update, updated_item,
 };
 use super::table::{CapacityMeter, read_units};
-use super::{State, TokenRecord};
 use crate::error::{CancellationReason, Error, Result, ServiceError};
-use crate::expr::{ExpressionInput, UpdateExpression, parse_request, project};
+use crate::expr::{ExpressionInput, UpdateExpression, parse_request, project, validate_update};
 use crate::types::{
     TransactGetItemsInput, TransactGetItemsOutput, TransactWriteItem, TransactWriteItemsInput, TransactWriteItemsOutput,
 };
@@ -55,7 +55,7 @@ pub fn transact_get_items(state: &State, input: &TransactGetItemsInput) -> Resul
             &get.expression_attribute_names,
             &Default::default(),
         )?;
-        check_key_paths(table, &expressions, true)?;
+        check_read_paths(table, None, &expressions)?;
         parsed.push((table, key, expressions.projection));
     }
     let mut meter = CapacityMeter::default();
@@ -77,8 +77,11 @@ pub fn transact_get_items(state: &State, input: &TransactGetItemsInput) -> Resul
     }
     // DynamoDB refuses to return more than 4 MB (measured in eu-north-1 on 2026-10-31,
     // docs/parity: eleven 390 KB items). Counted here as the size of the items returned (round 2:
-    // the items, not the response); whether 4 MB is 2^22 bytes, round 7 asks at the byte.
-    if returned > TRANSACTION_SIZE_LIMIT {
+    // the items, not the response). Items of exactly 2^22 bytes are refused too, where a
+    // `TransactWriteItems` of that size is taken (measured in eu-north-1 on 2026-12-23, round 7,
+    // tget-4mib, tw-4mib): the response's limit lies below them, and above the 4,000,900 bytes
+    // round 2 got.
+    if returned >= TRANSACTION_SIZE_LIMIT {
         return Err(invalid("Payload in response is too large."));
     }
     Ok(TransactGetItemsOutput { responses, consumed_capacity: meter.reports(input.return_consumed_capacity) })
@@ -156,20 +159,13 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
     let request_fingerprint = fingerprint(&input);
     let current = state.clock.now();
     if let Some(token) = &token
-        && let Some(record) = state.tokens.get(token, current)
+        && let Some(sizes) = state.tokens.replayed(token, request_fingerprint, current)?
     {
-        if record.fingerprint != request_fingerprint {
-            return Err(ServiceError::new(
-                "IdempotentParameterMismatchException",
-                "Specified idempotency token has already been used for a different request",
-            )
-            .into());
-        }
         // A replay of a transaction that succeeded: nothing is written again, and DynamoDB bills
         // it as a transactional read of the items the first call wrote (2 units per 4 KB, of the
         // larger of each item's old and new image), in the replay's own capacity mode.
         let mut meter = CapacityMeter::default();
-        for (table, size) in &record.sizes {
+        for (table, size) in sizes {
             meter.read(table, None, 2.0 * read_units(*size, true));
         }
         return Ok(TransactWriteItemsOutput {
@@ -206,15 +202,15 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
             TransactWriteItem::Put { item, .. } => table.validate_transaction_put(item)?,
             TransactWriteItem::ConditionCheck { key, .. }
             | TransactWriteItem::Delete { key, .. }
-            | TransactWriteItem::Update { key, .. } => table.key.exact_key(key)?,
+            | TransactWriteItem::Update { key, .. } => table.key.transaction_key(key)?,
         };
         if let Some(update) = &expressions.update {
-            validate_update_for(table, update)?;
+            validate_update(update, &[])?;
             // An update that sets an index key to an empty value refuses the whole request, also
             // when its condition fails or another action's does (measured in eu-north-1 on
-            // 2026-12-22, round 6, tx-index-key-empty*); a value of the wrong type cancels it with
-            // a reason (prepare_update), and so does a value over the key size limits, which
-            // round 6 did not measure (round 7 asks, tx-gk-big-*, tx-lk-big-*).
+            // 2026-12-22, round 6, tx-index-key-empty*); a value of the wrong type or over the key
+            // size limits cancels it with a reason (prepare_update; round 7, tx-gk-big-*,
+            // tx-lk-big-*).
             if let TransactWriteItem::Update { key, .. } = operation
                 && let Ok(Some(new)) = updated_item(table, key, update)
             {
@@ -223,9 +219,6 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
                 }
             }
         }
-        // Paths into the table's key attributes refuse the request; paths into an index key
-        // cancel it with a reason (index_key_path, below).
-        check_key_paths(table, &expressions, false)?;
         // DynamoDB's payload size, from the request alone (measured, docs/parity): a put's item;
         // an update's key, its request charge and 8 bytes; a delete's and a check's key; and each
         // one's condition. Table names and placeholder names count nothing.
@@ -237,7 +230,9 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
             }
             TransactWriteItem::ConditionCheck { key, .. } | TransactWriteItem::Delete { key, .. } => item_size(key),
         };
-        if !seen.insert((target.table_name.clone(), key)) {
+        if let Some(key) = key
+            && !seen.insert((target.table_name.clone(), key))
+        {
             return Err(invalid("Transaction request cannot include multiple operations on one item"));
         }
         parsed.push(expressions);
@@ -246,7 +241,10 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
         return Err(payload_too_large(total_size));
     }
 
-    // Prepare every operation; any failure cancels the whole transaction.
+    // Prepare every operation; any failure cancels the whole transaction. Every operation gets
+    // its own reason here. DynamoDB does not always look at the others once one is invalid: beside
+    // a ValidationError, a put whose condition fails was reported ConditionalCheckFailed in round 6
+    // (tx-reasons-validation-condition) and None in round 7 (tx-gk-big-update-other-fails).
     let mut prepared: Vec<Prepared> = Vec::with_capacity(parsed.len());
     let mut reasons = Vec::with_capacity(parsed.len());
     let mut canceled = false;
@@ -256,12 +254,12 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
         let on_failure = target.return_values_on_condition_check_failure;
         let condition = expressions.condition.as_ref();
         let result = match operation {
-            _ if let Some(error) = index_key_path(table, expressions) => Err(Failure::Invalid(error)),
+            _ if let Some(error) = action_key_error(table, expressions) => Err(Failure::Invalid(error)),
             TransactWriteItem::ConditionCheck { key, .. } => prepare_check(table, key, condition, on_failure),
             TransactWriteItem::Put { item, .. } => prepare_put(table, item.clone(), condition, on_failure),
             TransactWriteItem::Delete { key, .. } => prepare_delete(table, key, condition, on_failure),
             TransactWriteItem::Update { key, .. } => {
-                prepare_update(table, key, expressions.update.as_ref(), condition, on_failure, true)
+                prepare_update(table, key, expressions.update.as_ref(), condition, on_failure)
             }
         };
         match result {
@@ -288,6 +286,9 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
         }
     }
     if canceled {
+        if let Some(token) = token {
+            state.tokens.record(token, request_fingerprint, current, None);
+        }
         return Err(ServiceError::transaction_canceled(reasons).into());
     }
     let mut meter = CapacityMeter::default();
@@ -315,7 +316,7 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
         }
     }
     if let Some(token) = token {
-        state.tokens.insert(token, TokenRecord { fingerprint: request_fingerprint, at: current, sizes });
+        state.tokens.record(token, request_fingerprint, current, Some(sizes));
     }
     output.consumed_capacity = meter.reports(input.return_consumed_capacity);
     Ok(output)

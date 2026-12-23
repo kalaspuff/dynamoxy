@@ -1158,6 +1158,37 @@ def bills_no_removal_of_a_missing_item(quirk: Quirk) -> bool:
     )
 
 
+def takes_a_missing_parent_of_a_missing_item(quirk: Quirk) -> bool:
+    """An update of a missing item that removes or deletes a nested path beside a ``SET`` or
+    ``ADD``: DynamoDB refuses it for the missing parent, as of an item that exists; MiniStack
+    creates the item without it."""
+    refused = "document path provided in the update expression is invalid" in (quirk.memory.message or "")
+    if not refused and "ValidationError" not in (quirk.memory.reasons or ()):
+        return False
+    for action in [quirk.request, *quirk.request.get("transact_items", ())]:
+        text = str(action.get("update_expression") or "")
+        if (
+            re.search(r"\b(SET|ADD) ", text)
+            and re.search(r"\b(REMOVE|DELETE) .*#n\d+[.\[]", text)
+            and quirk.stored(str(action["table_name"]), action["key"]) is None
+        ):
+            return True
+    return False
+
+
+def condition_before_index_keys(quirk: Quirk) -> bool:
+    """An ``UpdateItem`` that sets an index key to an empty value or one of the wrong type, with a
+    condition that fails: DynamoDB refuses the value first, MiniStack evaluates the condition first."""
+    return (
+        quirk.operation.operation == "UpdateItem"
+        and quirk.ministack.error == "ConditionalCheckFailedError"
+        and re.search(
+            r"Type mismatch for Index Key|update a secondary index key to a value", quirk.memory.message or ""
+        )
+        is not None
+    )
+
+
 def refused_by_ministack(pattern: str) -> Case:
     """MiniStack refused the request with a message matching ``pattern``; the in-memory backend did not."""
     expression = re.compile(pattern)
@@ -1328,7 +1359,7 @@ def refused_with(pattern: str) -> Case:
 
 def reasons_left_out(quirk: Quirk) -> bool:
     """A transaction cancelled with a ValidationError reason: MiniStack reports None for the other
-    actions, the in-memory backend what they found (a failing condition), as DynamoDB Local does."""
+    actions, the in-memory backend what they found (a failing condition). DynamoDB did both."""
     if quirk.operation.operation != "TransactWriteItems":
         return False
     memory, ministack = quirk.memory.reasons, quirk.ministack.reasons
@@ -1352,7 +1383,7 @@ def size_of_number(quirk: Quirk) -> bool:
 
 def binary_contains(quirk: Quirk) -> bool:
     """A condition or filter ``contains(path, :v)`` of a binary value in a stored binary that holds
-    it: MiniStack finds it false (also b'\\x01' in b'\\x01\\x02'), DynamoDB Local true."""
+    it: MiniStack finds it false (also b'\\x01' in b'\\x01\\x02'), DynamoDB true (round 7)."""
     for part in [quirk.request, *quirk.request.get("transact_items", ())]:
         values = part.get("expression_attribute_values") or {}
         names = part.get("expression_attribute_names") or {}
@@ -1381,34 +1412,37 @@ type Case = Callable[[Quirk], bool]
 QUIRKS: list[tuple[str, str, Case]] = [
     (
         "accepts an empty string or binary as a key value",
-        "Developer Guide, Supported data types: key attributes cannot be empty",
+        "DynamoDB refuses it, measured in eu-north-1 on 2026-12-23 (docs/parity, round 7, empty-key-*)",
         refused_by_memory(r"key attribute cannot contain an empty (string|binary) value", or_other_problem=True),
     ),
     (
         "takes values of the wrong type for an expression's operators and functions",
-        "API reference, UpdateItem (ADD and DELETE take a number or a set, list_append lists, + and - numbers), "
-        "docs/parity 'Expression limits', and DynamoDB Local: DynamoDB refuses them in the request",
-        refused_with(r"Incorrect operand type for operator or function"),
+        "DynamoDB refuses them in the request (round 7, add-string-value, append-strings, compare-list; docs/parity "
+        "'Expression limits'), and an attribute of the wrong type as it applies the update (tx-append-to-string)",
+        refused_with(
+            r"Incorrect operand type for operator or function|An operand in the update expression has an incorrect data"
+        ),
     ),
     (
         "accepts a projection naming a path twice or a path inside another (or fails with InternalError)",
-        "Developer Guide, Projection expressions: DynamoDB refuses overlapping document paths; DynamoDB Local",
+        "DynamoDB refuses overlapping document paths (round 6, same-path-projection; round 7, tget-same-path, "
+        "tget-nested-path)",
         refused_with(r"Invalid ProjectionExpression: Two document paths"),
     ),
     (
         "accepts a clause given twice in an update expression, or two actions on overlapping paths",
-        "Developer Guide, Update expressions: each clause once, no overlapping document paths; DynamoDB Local",
+        "DynamoDB refuses both (round 7, clause-twice, update-overlap, tx-same-path)",
         refused_with(r"Invalid UpdateExpression: (The \"\w+\" section can only be used once|Two document paths)"),
     ),
     (
         "runs a query filter on a key attribute",
-        "API reference, Query: a filter expression cannot contain partition key or sort key attributes",
+        "DynamoDB refuses it (round 7, query-filter-key)",
         refused_by_memory(r"Filter Expression can only contain non-primary key attributes"),
     ),
     (
         "runs '<>' in a key condition",
-        "Developer Guide, Key condition expressions for query: '<>' is not among the comparators",
-        refused_by_memory(r"Unsupported operator in KeyConditionExpression: <>|KeyConditionExpression.*<>"),
+        "DynamoDB refuses it (round 7, query-key-ne)",
+        refused_by_memory(r"Invalid operator used in KeyConditionExpression"),
     ),
     (
         "takes items over 400 KB, counted with their local index entries",
@@ -1417,23 +1451,22 @@ QUIRKS: list[tuple[str, str, Case]] = [
     ),
     (
         "bills no capacity for a transaction's update of a missing item that only removes",
-        "Developer Guide, Capacity units of transactions: each item a TransactWriteItems writes costs two write "
-        "units (round 7 asks DynamoDB for this case)",
+        "DynamoDB bills two write units for it (round 7, tx-missing-remove, tx-missing-delete)",
         bills_no_removal_of_a_missing_item,
     ),
     (
         "stores the result of arithmetic beyond 38 significant digits or DynamoDB's range",
-        "Developer Guide, Supported data types (Number): up to 38 digits of precision, exceeding them is an exception",
+        "DynamoDB refuses it as an overflow (round 6, tx-precision; round 7, precision-*)",
         beyond_38_digits,
     ),
     (
         "takes an unknown type name in attribute_type",
-        "Developer Guide, Condition expressions: attribute_type takes S, SS, N, NS, B, BS, BOOL, NULL, L or M",
+        "DynamoDB refuses it (round 7, attribute-type-unknown)",
         refused_with(r"Invalid attribute type name found"),
     ),
     (
         "takes a key condition value of another type than the key attribute's",
-        "API reference, Query: key condition values must match the key schema's types",
+        "DynamoDB refuses it (round 7, query-key-type)",
         refused_with(r"Condition parameter type does not match schema type"),
     ),
     (
@@ -1443,21 +1476,19 @@ QUIRKS: list[tuple[str, str, Case]] = [
     ),
     (
         "reads a path into a key attribute (pk.x, gk.x) as missing",
-        "DynamoDB refuses a path into a table key anywhere and into an index key in conditions, filters and updates "
-        "(round 6, keypath-*; a transaction cancels with a ValidationError reason); projections may name index "
-        "key paths",
+        "DynamoDB refuses a path into a table key anywhere, and into an index key in the conditions and updates of "
+        "writes and in reads of that index (rounds 6 and 7, keypath-*, gk-*, lk-*; a transaction cancels with a "
+        "ValidationError reason)",
         refused_with(r"Key attributes must be scalars"),
     ),
     (
         "takes BETWEEN with bounds in the wrong order",
-        "Developer Guide, Comparison operator reference: BETWEEN requires the upper bound >= the lower bound; "
-        "DynamoDB refuses it in the request",
+        "DynamoDB refuses it in the request (round 7, query-between-reversed)",
         refused_with(r"The BETWEEN operator requires upper bound to be greater than or equal to lower bound"),
     ),
     (
         "refuses a function of an item's attribute of another type than its operand",
-        "Developer Guide, Comparison operator and function reference: a function of an attribute of another "
-        "type is false (DynamoDB refuses only values of the wrong type, in the request)",
+        "DynamoDB finds it false (round 7, begins-with-number) and refuses only values of the wrong type",
         refused_by_ministack(r"Incorrect operand type for operator or function"),
     ),
     (
@@ -1467,8 +1498,9 @@ QUIRKS: list[tuple[str, str, Case]] = [
     ),
     (
         "reports None for a transaction's other actions once one fails validation",
-        "DynamoDB reports each action's reason ([ValidationError, ConditionalCheckFailed]; round 6, "
-        "tx-reasons-validation-condition), as the in-memory backend does",
+        "DynamoDB sometimes reports each action's reason ([ValidationError, ConditionalCheckFailed]; round 6, "
+        "tx-reasons-validation-condition; round 7, tx-lk-big-update-other-fails), as the in-memory backend always "
+        "does, and sometimes None (round 7, tx-gk-big-update-other-fails)",
         reasons_left_out,
     ),
     (
@@ -1479,14 +1511,24 @@ QUIRKS: list[tuple[str, str, Case]] = [
     ),
     (
         "finds no binary value contains() another (contains(b'\\x01\\x02', b'\\x01') is false)",
-        "API reference, Condition expressions: contains(path, operand) is true where a binary path holds the "
-        "operand; DynamoDB Local finds it true, as the in-memory backend does",
+        "DynamoDB finds it true (round 7, contains-binary), as the in-memory backend does",
         binary_contains,
     ),
     (
         "compares two missing attributes as equal (a = b holds, a <> b does not)",
         "DynamoDB: a comparison with a missing operand is false, but '<>' true (round 6, missing-eq, missing-ne)",
         compares_missing,
+    ),
+    (
+        "evaluates an UpdateItem's condition before it checks the index keys the update sets",
+        "DynamoDB checks them first (round 7, update-gk-type-condition, update-gk-empty-condition)",
+        condition_before_index_keys,
+    ),
+    (
+        "takes REMOVE of a path under a missing parent beside a SET or ADD that creates the item",
+        "DynamoDB refuses it as of an item that exists (round 7, missing-remove-nested-set, "
+        "tx-missing-remove-nested-set)",
+        takes_a_missing_parent_of_a_missing_item,
     ),
 ]
 

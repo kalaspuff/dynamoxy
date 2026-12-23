@@ -1,0 +1,773 @@
+# dynamoxy DynamoDB probes, round 7, 2026-12-23T09:27:18Z, region eu-north-1, aws-cli/2.37.6 Python/3.14.6 Darwin/27.3.0 script-exe/arm64
+tables: dynamoxy-probe-b04c27-*
+### setup: create dynamoxy-probe-b04c27-r7
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "gk", "AttributeType": "S"}, {"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-b04c27-r7", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "CREATING", "CreationDateTime": "2026-12-23T10:27:18.623000+01:00", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-b04c27-r7", "TableId": "183075af-022d-4085-a796-48a3e18afd56", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}, "IndexStatus": "CREATING", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-b04c27-r7/index/gsi"}], "DeletionProtectionEnabled": false}}
+
+### setup: create dynamoxy-probe-b04c27-r7l
+exit: 0
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "lk", "AttributeType": "S"}, {"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-b04c27-r7l", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "CREATING", "CreationDateTime": "2026-12-23T10:27:19.178000+01:00", "ProvisionedThroughput": {"NumberOfDecreasesToday": 0, "ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-b04c27-r7l", "TableId": "0dfc2421-cbe7-4122-bbca-9440bf80a6e9", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "LocalSecondaryIndexes": [{"IndexName": "lsi", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "lk", "KeyType": "RANGE"}], "Projection": {"ProjectionType": "ALL"}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-b04c27-r7l/index/lsi"}], "DeletionProtectionEnabled": false}}
+
+### setup: item x
+exit: 0
+body: b'{}'
+
+### setup: item x of the table with a local index
+exit: 0
+body: b'{}'
+
+### setup: a 300 KB item
+exit: 0
+body: b'{}'
+
+### setup: item ob
+exit: 0
+body: b'{}'
+
+### setup: item ob of the table with a local index
+exit: 0
+body: b'{}'
+
+## ClientRequestToken of a transaction cancelled for its condition (#381, ADR 0046; within 10 minutes)
+### setup: item tok-same, a = 1
+exit: 0
+body: b'{}'
+
+### tok-same-first: a transaction whose condition (a = 2) fails, with a new token
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}'
+
+### tok-same-again: (a) the identical request with that token
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}'
+
+### tok-same-get: GetItem of tok-same
+exit: 0
+out: {"Item": {"a": {"N": "1"}, "pk": {"S": "tok-same"}}}
+body: b'{"Item":{"a":{"N":"1"},"pk":{"S":"tok-same"}}}'
+
+### setup: item tok-holds, a = 1
+exit: 0
+body: b'{}'
+
+### tok-holds-first: a transaction whose condition (a = 2) fails, with a new token
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}'
+
+### setup: change tok-holds: a = 2, so that the condition holds
+exit: 0
+body: b'{}'
+
+### tok-holds-again: (b) the identical request with that token, the condition now holding
+exit: 0
+body: b'{}'
+
+### tok-holds-get: GetItem of tok-holds
+exit: 0
+out: {"Item": {"pk": {"S": "tok-holds"}, "a": {"N": "2"}, "c": {"N": "1"}}}
+body: b'{"Item":{"pk":{"S":"tok-holds"},"a":{"N":"2"},"c":{"N":"1"}}}'
+
+### setup: item tok-other, a = 1
+exit: 0
+body: b'{}'
+
+### tok-other-first: a transaction whose condition (a = 2) fails, with a new token
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}'
+
+### tok-other-again: (c) another request (SET c = 9) with that token
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#IdempotentParameterMismatchException","Message":"Specified idempotent token was used with different request parameters within the idempotency window"}'
+
+### tok-other-get: GetItem of tok-other
+exit: 0
+out: {"Item": {"a": {"N": "1"}, "pk": {"S": "tok-other"}}}
+body: b'{"Item":{"a":{"N":"1"},"pk":{"S":"tok-other"}}}'
+
+### tok-ok-first: control: a transaction that succeeds, with a new token
+exit: 0
+body: b'{}'
+
+### tok-ok-again: control: the identical request with that token
+exit: 0
+body: b'{}'
+
+### tok-ok-other: control: another request (SET c = 9) with that token
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#IdempotentParameterMismatchException","Message":"Specified idempotent token was used with different request parameters within the idempotency window"}'
+
+### tok-ok-get: GetItem of tok-ok
+exit: 0
+out: {"Item": {"pk": {"S": "tok-ok"}, "c": {"N": "1"}}}
+body: b'{"Item":{"pk":{"S":"tok-ok"},"c":{"N":"1"}}}'
+
+## Updates of an item that does not exist (round 6: REMOVE alone succeeds and stores nothing)
+### missing-delete: UpdateItem DELETE s :s of an item that does not exist, ALL_NEW
+exit: 0
+out: {"ConsumedCapacity": {"TableName": "dynamoxy-probe-b04c27-r7", "CapacityUnits": 1.0}}
+body: b'{"ConsumedCapacity":{"CapacityUnits":1.0,"TableName":"dynamoxy-probe-b04c27-r7"}}'
+
+### missing-delete-get: GetItem of that item
+exit: 0
+body: b'{}'
+
+### missing-remove-add: UpdateItem REMOVE a ADD c :one of an item that does not exist, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "gone-remove-add"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-b04c27-r7", "CapacityUnits": 1.0}}
+body: b'{"Attributes":{"pk":{"S":"gone-remove-add"},"c":{"N":"1"}},"ConsumedCapacity":{"CapacityUnits":1.0,"TableName":"dynamoxy-probe-b04c27-r7"}}'
+
+### missing-remove-add-get: GetItem of that item
+exit: 0
+out: {"Item": {"c": {"N": "1"}, "pk": {"S": "gone-remove-add"}}}
+body: b'{"Item":{"c":{"N":"1"},"pk":{"S":"gone-remove-add"}}}'
+
+### missing-remove-set: UpdateItem REMOVE a SET c = :one of an item that does not exist, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "gone-remove-set"}, "c": {"N": "1"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-b04c27-r7", "CapacityUnits": 1.0}}
+body: b'{"Attributes":{"pk":{"S":"gone-remove-set"},"c":{"N":"1"}},"ConsumedCapacity":{"CapacityUnits":1.0,"TableName":"dynamoxy-probe-b04c27-r7"}}'
+
+### missing-remove-set-get: GetItem of that item
+exit: 0
+out: {"Item": {"c": {"N": "1"}, "pk": {"S": "gone-remove-set"}}}
+body: b'{"Item":{"c":{"N":"1"},"pk":{"S":"gone-remove-set"}}}'
+
+### missing-remove-nested: UpdateItem REMOVE q.x of an item that does not exist, ALL_NEW
+exit: 0
+out: {"ConsumedCapacity": {"TableName": "dynamoxy-probe-b04c27-r7", "CapacityUnits": 1.0}}
+body: b'{"ConsumedCapacity":{"CapacityUnits":1.0,"TableName":"dynamoxy-probe-b04c27-r7"}}'
+
+### missing-remove-nested-get: GetItem of that item
+exit: 0
+body: b'{}'
+
+### missing-remove-nested-set: UpdateItem REMOVE q.x SET c = :one of an item that does not exist, ALL_NEW
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"The document path provided in the update expression is invalid for update"}'
+
+### missing-remove-nested-set-get: GetItem of that item
+exit: 0
+body: b'{}'
+
+### missing-remove-delete: UpdateItem REMOVE a DELETE s :s of an item that does not exist, ALL_NEW
+exit: 0
+out: {"ConsumedCapacity": {"TableName": "dynamoxy-probe-b04c27-r7", "CapacityUnits": 1.0}}
+body: b'{"ConsumedCapacity":{"CapacityUnits":1.0,"TableName":"dynamoxy-probe-b04c27-r7"}}'
+
+### missing-remove-delete-get: GetItem of that item
+exit: 0
+body: b'{}'
+
+### missing-no-expression: UpdateItem without an UpdateExpression of an item that does not exist, ALL_NEW
+exit: 0
+out: {"Attributes": {"pk": {"S": "gone-no-expression"}}, "ConsumedCapacity": {"TableName": "dynamoxy-probe-b04c27-r7", "CapacityUnits": 1.0}}
+body: b'{"Attributes":{"pk":{"S":"gone-no-expression"}},"ConsumedCapacity":{"CapacityUnits":1.0,"TableName":"dynamoxy-probe-b04c27-r7"}}'
+
+### missing-no-expression-get: GetItem of that item
+exit: 0
+out: {"Item": {"pk": {"S": "gone-no-expression"}}}
+body: b'{"Item":{"pk":{"S":"gone-no-expression"}}}'
+
+### missing-remove-old: UpdateItem REMOVE a of an item that does not exist, ALL_OLD
+exit: 0
+body: b'{}'
+
+### missing-remove-updated: UpdateItem REMOVE a of an item that does not exist, UPDATED_NEW
+exit: 0
+body: b'{}'
+
+### missing-remove-condition: UpdateItem REMOVE a of an item that does not exist, with attribute_not_exists(pk)
+exit: 0
+body: b'{}'
+
+### missing-remove-condition-get: GetItem of that item
+exit: 0
+body: b'{}'
+
+### missing-remove-sk: UpdateItem REMOVE a of an item that does not exist, in a table with a sort key and a local index
+exit: 0
+body: b'{}'
+
+### missing-remove-sk-get: GetItem of that item
+exit: 0
+body: b'{}'
+
+### tx-missing-remove: TransactWriteItems: the same update (remove) of an item that does not exist, with its capacity
+exit: 0
+out: {"ConsumedCapacity": [{"TableName": "dynamoxy-probe-b04c27-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}
+body: b'{"ConsumedCapacity":[{"CapacityUnits":2.0,"TableName":"dynamoxy-probe-b04c27-r7","WriteCapacityUnits":2.0}]}'
+
+### tx-missing-remove-nested: TransactWriteItems: the same update (remove-nested) of an item that does not exist, with its capacity
+exit: 0
+out: {"ConsumedCapacity": [{"TableName": "dynamoxy-probe-b04c27-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}
+body: b'{"ConsumedCapacity":[{"CapacityUnits":2.0,"TableName":"dynamoxy-probe-b04c27-r7","WriteCapacityUnits":2.0}]}'
+
+### tx-missing-delete: TransactWriteItems: the same update (delete) of an item that does not exist, with its capacity
+exit: 0
+out: {"ConsumedCapacity": [{"TableName": "dynamoxy-probe-b04c27-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}
+body: b'{"ConsumedCapacity":[{"CapacityUnits":2.0,"TableName":"dynamoxy-probe-b04c27-r7","WriteCapacityUnits":2.0}]}'
+
+### tx-missing-remove-add: TransactWriteItems: the same update (remove-add) of an item that does not exist, with its capacity
+exit: 0
+out: {"ConsumedCapacity": [{"TableName": "dynamoxy-probe-b04c27-r7", "CapacityUnits": 2.0, "WriteCapacityUnits": 2.0}]}
+body: b'{"ConsumedCapacity":[{"CapacityUnits":2.0,"TableName":"dynamoxy-probe-b04c27-r7","WriteCapacityUnits":2.0}]}'
+
+### tx-missing-remove-nested-set: TransactWriteItems: the same update (remove-nested-set) of an item that does not exist, with its capacity
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"The document path provided in the update expression is invalid for update"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-missing-get-1: GetItem of tx-gone-1
+exit: 0
+body: b'{}'
+
+### tx-missing-get-2: GetItem of tx-gone-2
+exit: 0
+body: b'{}'
+
+### tx-missing-get-3: GetItem of tx-gone-3
+exit: 0
+body: b'{}'
+
+### tx-missing-get-4: GetItem of tx-gone-4
+exit: 0
+out: {"Item": {"pk": {"S": "tx-gone-4"}, "c": {"N": "1"}}}
+body: b'{"Item":{"pk":{"S":"tx-gone-4"},"c":{"N":"1"}}}'
+
+### tx-missing-get-5: GetItem of tx-gone-5
+exit: 0
+body: b'{}'
+
+### scan-missing: Scan of the table: what the updates of missing items stored
+exit: 0
+out: {"Items": [{"pk": {"S": "tx-gone-4"}, "c": {"N": "1"}}, {"c": {"N": "1"}, "pk": {"S": "gone-remove-set"}}, {"pk": {"S": "gone-no-expression"}}, {"c": {"N": "1"}, "pk": {"S": "gone-remove-add"}}], "Count": 4, "ScannedCount": 11, "ConsumedCapacity": null}
+body: b'{"Count":4,"Items":[{"pk":{"S":"tx-gone-4"},"c":{"N":"1"}},{"c":{"N":"1"},"pk":{"S":"gone-remove-set"}},{"pk":{"S":"gone-no-expression"}},{"c":{"N":"1"},"pk":{"S":"gone-remove-add"}}],"ScannedCount":11}'
+
+## Paths into an index key (round 6: GetItem projecting gk[0] taken, a PutItem condition on gk.x refused)
+### gk-get: GetItem projecting gk.x
+exit: 0
+out: {"Item": {}}
+body: b'{"Item":{}}'
+
+### gk-get-missing: GetItem projecting gk.x of an item that does not exist
+exit: 0
+body: b'{}'
+
+### gk-batch-get: BatchGetItem projecting gk.x
+exit: 0
+out: {"Responses": {"dynamoxy-probe-b04c27-r7": [{}]}, "UnprocessedKeys": {}}
+body: b'{"Responses":{"dynamoxy-probe-b04c27-r7":[{}]},"UnprocessedKeys":{}}'
+
+### gk-tget: TransactGetItems projecting gk.x
+exit: 0
+out: {"Responses": [{}]}
+body: b'{"Responses":[{}]}'
+
+### gk-tget-index: TransactGetItems projecting gk[0]
+exit: 0
+out: {"Responses": [{}]}
+body: b'{"Responses":[{}]}'
+
+### gk-query: Query of the table projecting gk.x
+exit: 0
+out: {"Items": [{}], "Count": 1, "ScannedCount": 1, "ConsumedCapacity": null}
+body: b'{"Count":1,"Items":[{}],"ScannedCount":1}'
+
+### gk-scan: Scan of the table projecting gk.x
+exit: 0
+out: {"Items": [{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}], "Count": 11, "ScannedCount": 11, "ConsumedCapacity": null}
+body: b'{"Count":11,"Items":[{},{},{},{},{},{},{},{},{},{},{}],"ScannedCount":11}'
+
+### gk-query-index: Query of the index projecting gk.x
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: gk"}'
+
+### gk-scan-index: Scan of the index projecting gk.x
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: gk"}'
+
+### gk-query-filter: Query of the table, filter attribute_exists(gk.x)
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 1, "ConsumedCapacity": null}
+body: b'{"Count":0,"Items":[],"ScannedCount":1}'
+
+### gk-scan-filter: Scan of the table, filter attribute_exists(gk.x)
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 11, "ConsumedCapacity": null}
+body: b'{"Count":0,"Items":[],"ScannedCount":11}'
+
+### gk-scan-filter-index: Scan of the table, filter attribute_exists(gk[0])
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 11, "ConsumedCapacity": null}
+body: b'{"Count":0,"Items":[],"ScannedCount":11}'
+
+### gk-scan-index-filter: Scan of the index, filter attribute_exists(gk.x)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: gk"}'
+
+### gk-update-operand: UpdateItem SET c = gk.x
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: gk"}'
+
+### gk-update-operand-function: UpdateItem SET c = if_not_exists(gk.x, :one)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: IndexKey: gk"}'
+
+### gk-update-target: UpdateItem SET gk.x = :one
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: gk"}'
+
+### gk-update-remove: UpdateItem REMOVE gk.x
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: gk"}'
+
+### gk-update-condition: UpdateItem SET c = :one with attribute_exists(gk.x)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: gk"}'
+
+### gk-put-condition-index: PutItem with attribute_exists(gk[0])
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: gk"}'
+
+### gk-delete-condition: DeleteItem with attribute_exists(gk.x)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: gk"}'
+
+### gk-check-index: TransactWriteItems ConditionCheck attribute_exists(gk[0])
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: IndexKey: gk"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### gk-update-condition-tx: TransactWriteItems Update with attribute_exists(gk.x)
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: IndexKey: gk"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### pk-check: TransactWriteItems ConditionCheck attribute_exists(pk.x) (a table key)
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: pk"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### lk-get: GetItem projecting lk.x (a local index's sort key)
+exit: 0
+out: {"Item": {}}
+body: b'{"Item":{}}'
+
+### sk-get: GetItem projecting sk.x (the table's sort key)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: sk"}'
+
+### lk-put-condition: PutItem with attribute_exists(lk.x)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: lk"}'
+
+### lk-check: TransactWriteItems ConditionCheck attribute_exists(lk.x)
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: IndexKey: lk"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+## Transactions: refused as a whole, or cancelled with a ValidationError reason
+### tx-put-gk-empty: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "p1"}, "gk": {"S": ""}}}}]
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty string value. IndexName: gsi, IndexKey: gk"}'
+
+### tx-put-gk-empty-condition: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "p1"}, "gk": {"S": ""}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty string value. IndexName: gsi, IndexKey: gk"}'
+
+### tx-put-gk-type-condition: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "p1"}, "gk": {"N": "1"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-put-key-type: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"N": "1"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Type mismatch for key pk expected: S actual: N"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-put-key-missing: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"a": {"S": "1"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Missing the key pk in the item"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-update-key-type: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"N": "1"}}, "UpdateExpression": "SET a = :v", "ExpressionAttributeValues": {":v": {"S": "v"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"The provided key element does not match the schema"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-update-grows: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "big"}}, "UpdateExpression": "SET y = :v", "ExpressionAttributeValues": {":v": {"S": "<153600 characters>"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"Item size to update has exceeded the maximum allowed size"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-put-big: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "p2"}, "z": {"S": "<409700 characters>"}}}}]
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Item size has exceeded the maximum allowed size"}'
+
+### tx-condition-then-big: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "p3"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}, {"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "p2"}, "z": {"S": "<409700 characters>"}}}}]
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Item size has exceeded the maximum allowed size"}'
+
+### tx-gk-type-then-big-update: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "p4"}, "gk": {"N": "1"}}}}, {"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "big"}}, "UpdateExpression": "SET y = :v", "ExpressionAttributeValues": {":v": {"S": "<153600 characters>"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"},{"Code":"None"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, None]"}'
+
+### tx-add-to-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "ADD a :one", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"An operand in the update expression has an incorrect data type"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-plus-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = a + :one", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"An operand in the update expression has an incorrect data type"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-append-to-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET a = list_append(a, :l)", "ExpressionAttributeValues": {":l": {"L": [{"N": "1"}]}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"An operand in the update expression has an incorrect data type"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-delete-from-string: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "DELETE a :s", "ExpressionAttributeValues": {":s": {"SS": ["s"]}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"An operand in the update expression has an incorrect data type"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-distinct: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = :one", "ConditionExpression": "a = a", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid ConditionExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: =, first operand: [a]"}'
+
+### tx-put-overflow: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "p5"}, "n": {"N": "1E+126"}}}}]
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Number overflow. Attempting to store a number with magnitude larger than supported range"}'
+
+### tx-precision-condition: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = :a + :b", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":a": {"N": "1"}, ":b": {"N": "1E+125"}, ":no": {"S": "no"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}'
+
+### tx-remove-missing-parent-condition: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "REMOVE q.x", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ConditionalCheckFailed","Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ConditionalCheckFailed]"}'
+
+### tx-gk-empty-fallback: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET gk = if_not_exists(q, :v)", "ExpressionAttributeValues": {":v": {"S": ""}}}}]
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
+
+### tx-same-path: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET a = :v, a = :v", "ExpressionAttributeValues": {":v": {"S": "v"}}}}]
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid UpdateExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a]"}'
+
+### tx-pk-update-condition: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = :one", "ConditionExpression": "attribute_exists(pk.x)", "ExpressionAttributeValues": {":one": {"N": "1"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: pk"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-pk-update-operand: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = pk.x"}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: Key: pk"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-gk-update-operand: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET c = gk.x"}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"Key attributes must be scalars; list random access \'[]\' and map lookup \'.\' are not allowed: IndexKey: gk"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-update-key: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "x"}}, "UpdateExpression": "SET pk = :v", "ExpressionAttributeValues": {":v": {"S": "y"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Cannot update attribute pk. This attribute is part of the key"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tget-same-path: TransactGetItems projecting a, a
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid ProjectionExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [a], path two: [a]"}'
+
+### tget-nested-path: TransactGetItems projecting m, m.x
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid ProjectionExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [m], path two: [m, x]"}'
+
+### put-gk-type-condition: PutItem of gk as a number with a failing condition
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"}'
+
+### put-gk-empty-condition: PutItem of gk as '' with a failing condition
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty string value. IndexName: gsi, IndexKey: gk"}'
+
+### update-gk-type-condition: UpdateItem SET gk = 1 (a number) with a failing condition
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"}'
+
+### update-gk-empty-condition: UpdateItem SET gk = '' with a failing condition
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
+
+### update-gk-empty-fallback: UpdateItem SET gk = if_not_exists(q, :v), :v '' (an empty value through a function)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty string value."}'
+
+### update-precision-condition: UpdateItem SET c = :a + :b beyond 38 digits with a failing condition
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","message":"The conditional request failed"}'
+
+### precision-in-range: UpdateItem SET c = :a + :b, 1 + 1E+50 (39 digits, inside the range)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Number overflow. Attempting to store a number with magnitude larger than supported range"}'
+
+### precision-small: UpdateItem SET c = :a + :b, 1 + 1E-100
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Number overflow. Attempting to store a number with magnitude larger than supported range"}'
+
+### precision-add: UpdateItem ADD n :b, n = 5 and :b = 1E+50
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Number overflow. Attempting to store a number with magnitude larger than supported range"}'
+
+### precision-overflow-single: UpdateItem SET c = :a + :b, 1 + 1E+125 (as round 6's transaction)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Number overflow. Attempting to store a number with magnitude larger than supported range"}'
+
+### update-grows: UpdateItem growing the 300 KB item past 400 KB
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Item size to update has exceeded the maximum allowed size"}'
+
+## Index keys over the key size limits (gk: a global index's partition key, 2049 bytes; lk: a local index's sort key, 1025 bytes)
+### put-gk-limit: PutItem of gk at the limit (2048 bytes)
+exit: 0
+body: b'{}'
+
+### put-gk-big: PutItem of gk over the limit
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi"}'
+
+### put-gk-big-holds: PutItem of gk over the limit, condition attribute_not_exists(pk) holds
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi"}'
+
+### put-gk-big-fails: PutItem of gk over the limit, condition a = :no fails
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi"}'
+
+### update-gk-big-holds: UpdateItem SET gk over the limit, condition attribute_exists(a) holds
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi"}'
+
+### update-gk-big-fails: UpdateItem SET gk over the limit, condition a = :no fails
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi"}'
+
+### tx-gk-big-put-holds: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "ob-gk-tx"}, "gk": {"S": "<2049 characters>"}}, "ConditionExpression": "attribute_not_exists(pk)"}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-gk-big-put-fails: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "ob-gk-tx"}, "gk": {"S": "<2049 characters>"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-gk-big-update-holds: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "ob"}}, "UpdateExpression": "SET gk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<2049 characters>"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-gk-big-update-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "ob"}}, "UpdateExpression": "SET gk = :v", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":v": {"S": "<2049 characters>"}, ":no": {"S": "no"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-gk-big-update-other-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7", "Key": {"pk": {"S": "ob"}}, "UpdateExpression": "SET gk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<2049 characters>"}}}}, {"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "p3"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Size limit exceeded for Index Key gk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi"},{"Code":"None"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, None]"}'
+
+### gk-big-count: Scan counting the items stored with gk over the limit
+exit: 0
+out: {"Count": 0, "ScannedCount": 12, "ConsumedCapacity": null}
+body: b'{"Count":0,"ScannedCount":12}'
+
+### put-lk-limit: PutItem of lk at the limit (1024 bytes)
+exit: 0
+body: b'{}'
+
+### put-lk-big: PutItem of lk over the limit
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Size limit exceeded for Index Key lk Actual Size: 1025 bytes Max Size: 1024 bytes IndexName: lsi"}'
+
+### put-lk-big-holds: PutItem of lk over the limit, condition attribute_not_exists(pk) holds
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Size limit exceeded for Index Key lk Actual Size: 1025 bytes Max Size: 1024 bytes IndexName: lsi"}'
+
+### put-lk-big-fails: PutItem of lk over the limit, condition a = :no fails
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Size limit exceeded for Index Key lk Actual Size: 1025 bytes Max Size: 1024 bytes IndexName: lsi"}'
+
+### update-lk-big-holds: UpdateItem SET lk over the limit, condition attribute_exists(a) holds
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Size limit exceeded for Index Key lk Actual Size: 1025 bytes Max Size: 1024 bytes IndexName: lsi"}'
+
+### update-lk-big-fails: UpdateItem SET lk over the limit, condition a = :no fails
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Size limit exceeded for Index Key lk Actual Size: 1025 bytes Max Size: 1024 bytes IndexName: lsi"}'
+
+### tx-lk-big-put-holds: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7l", "Item": {"pk": {"S": "ob-lk-tx"}, "lk": {"S": "<1025 characters>"}, "sk": {"S": "1"}}, "ConditionExpression": "attribute_not_exists(pk)"}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Size limit exceeded for Index Key lk Actual Size: 1025 bytes Max Size: 1024 bytes IndexName: lsi"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-lk-big-put-fails: TransactWriteItems [{"Put": {"TableName": "dynamoxy-probe-b04c27-r7l", "Item": {"pk": {"S": "ob-lk-tx"}, "lk": {"S": "<1025 characters>"}, "sk": {"S": "1"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Size limit exceeded for Index Key lk Actual Size: 1025 bytes Max Size: 1024 bytes IndexName: lsi"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-lk-big-update-holds: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7l", "Key": {"pk": {"S": "ob"}, "sk": {"S": "1"}}, "UpdateExpression": "SET lk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<1025 characters>"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Size limit exceeded for Index Key lk Actual Size: 1025 bytes Max Size: 1024 bytes IndexName: lsi"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-lk-big-update-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7l", "Key": {"pk": {"S": "ob"}, "sk": {"S": "1"}}, "UpdateExpression": "SET lk = :v", "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":v": {"S": "<1025 characters>"}, ":no": {"S": "no"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Size limit exceeded for Index Key lk Actual Size: 1025 bytes Max Size: 1024 bytes IndexName: lsi"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]"}'
+
+### tx-lk-big-update-other-fails: TransactWriteItems [{"Update": {"TableName": "dynamoxy-probe-b04c27-r7l", "Key": {"pk": {"S": "ob"}, "sk": {"S": "1"}}, "UpdateExpression": "SET lk = :v", "ConditionExpression": "attribute_exists(a)", "ExpressionAttributeValues": {":v": {"S": "<1025 characters>"}}}}, {"Put": {"TableName": "dynamoxy-probe-b04c27-r7", "Item": {"pk": {"S": "p3"}}, "ConditionExpression": "a = :no", "ExpressionAttributeValues": {":no": {"S": "no"}}}}]
+exit: 254
+body: b'{"__type":"com.amazonaws.dynamodb.v20120810#TransactionCanceledException","CancellationReasons":[{"Code":"ValidationError","Message":"One or more parameter values were invalid: Size limit exceeded for Index Key lk Actual Size: 1025 bytes Max Size: 1024 bytes IndexName: lsi"},{"Code":"ConditionalCheckFailed","Message":"The conditional request failed"}],"Message":"Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError, ConditionalCheckFailed]"}'
+
+### lk-big-count: Scan counting the items stored with lk over the limit
+exit: 0
+out: {"Count": 0, "ScannedCount": 3, "ConsumedCapacity": null}
+body: b'{"Count":0,"ScannedCount":3}'
+
+## The 4 MB limits of transactions at the byte (4 MiB of item sizes, and one byte more)
+### setup: item m00 (381 KB)
+exit: 0
+body: b'{}'
+
+### setup: item m01 (381 KB)
+exit: 0
+body: b'{}'
+
+### setup: item m02 (381 KB)
+exit: 0
+body: b'{}'
+
+### setup: item m03 (381 KB)
+exit: 0
+body: b'{}'
+
+### setup: item m04 (381 KB)
+exit: 0
+body: b'{}'
+
+### setup: item m05 (381 KB)
+exit: 0
+body: b'{}'
+
+### setup: item m06 (381 KB)
+exit: 0
+body: b'{}'
+
+### setup: item m07 (381 KB)
+exit: 0
+body: b'{}'
+
+### setup: item m08 (381 KB)
+exit: 0
+body: b'{}'
+
+### setup: item m09 (381 KB)
+exit: 0
+body: b'{}'
+
+### setup: item m10 (381 KB)
+exit: 0
+body: b'{}'
+
+### setup: item m11 (381 KB)
+exit: 0
+body: b'{}'
+
+### tw-4mib: TransactWriteItems of eleven Puts (m00..m10, written again) whose items come to 4,194,304 bytes
+exit: 0
+body: b'{}'
+
+### tw-4mib-plus: TransactWriteItems of eleven Puts (m00..m09, m11) whose items come to 4,194,305 bytes
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Transaction payload size cannot exceed 4MB. Payload Size: 4194305"}'
+
+### tget-4mib: TransactGetItems of eleven items of 4,194,304 bytes in all
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Payload in response is too large."}'
+
+### tget-4mib-plus: TransactGetItems of eleven items of 4,194,305 bytes in all
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Payload in response is too large."}'
+
+## What QUIRKS takes from the documentation or DynamoDB Local alone
+### empty-key-get: GetItem of the key pk = ''
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk"}'
+
+### empty-key-tget: TransactGetItems of the key pk = ''
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk"}'
+
+### empty-key-batch-write: BatchWriteItem of an item with pk = ''
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk"}'
+
+### add-to-string: UpdateItem ADD a :one, a a string
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"An operand in the update expression has an incorrect data type"}'
+
+### add-string-value: UpdateItem ADD c :s, :s a string (a value of the wrong type for ADD)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Invalid UpdateExpression: Incorrect operand type for operator or function; operator: ADD, operand type: STRING, typeSet: ALLOWED_FOR_ADD_OPERAND"}'
+
+### append-strings: UpdateItem SET c = list_append(:s, :s), :s a string
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Invalid UpdateExpression: Incorrect operand type for operator or function; operator or function: list_append, operand type: S"}'
+
+### compare-list: UpdateItem with the condition :v < :l, :l a list
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Invalid ConditionExpression: Incorrect operand type for operator or function; operator or function: <, operand type: L"}'
+
+### update-overlap: UpdateItem SET m = :v, m.x = :v (a path and a path inside it)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Invalid UpdateExpression: Two document paths overlap with each other; must remove or rewrite one of these paths; path one: [m], path two: [m, x]"}'
+
+### query-filter-key: Query with the filter pk = :x (a key attribute)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Filter Expression can only contain non-primary key attributes: Primary key attribute: pk"}'
+
+### query-key-ne: Query with the key condition pk = :x AND sk <> :a (on the sort key)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid KeyConditionExpression: Invalid operator used in KeyConditionExpression"}'
+
+### query-key-type: Query with the key condition pk = :n, :n a number
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Condition parameter type does not match schema type"}'
+
+### query-between-reversed: Query with sk BETWEEN :b AND :a (bounds in the wrong order)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid KeyConditionExpression: The BETWEEN operator requires upper bound to be greater than or equal to lower bound; lower bound operand: AttributeValue: {S:2}, upper bound operand: AttributeValue: {S:1}"}'
+
+### attribute-type-unknown: Scan filter attribute_type(a, :t), :t an unknown type name
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"Invalid FilterExpression: Invalid attribute type name found; type: STRING, valid types: {S,SS,N,NS,B,BS,BOOL,NULL,L,M}"}'
+
+## Other answers the emulators disagree on
+### clause-twice: UpdateItem SET a = :v SET b = :v (a clause twice)
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Invalid UpdateExpression: The \\"SET\\" section can only be used once in an update expression;"}'
+
+### begins-with-number: Scan filter begins_with(n, :s), n a number
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 24, "ConsumedCapacity": null}
+body: b'{"Count":0,"Items":[],"ScannedCount":2}'
+
+### contains-binary: Scan filter contains(bin, :b), bin holding the bytes 01 02, :b 01
+exit: 0
+out: {"Items": [{"bin": {"B": "AQI="}, "n": {"N": "5"}, "pk": {"S": "x"}, "gk": {"S": "g"}, "a": {"S": "s"}, "b": {"S": "t"}, "m": {"M": {"x": {"N": "1"}}}}], "Count": 1, "ScannedCount": 24, "ConsumedCapacity": null}
+body: b'{"Count":0,"Items":[],"ScannedCount":2}'
+
+### missing-lt: Scan filter q < r, both missing
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 24, "ConsumedCapacity": null}
+body: b'{"Count":0,"Items":[],"ScannedCount":2}'
+
+### missing-in: Scan filter q IN (r, :v), q and r missing
+exit: 0
+out: {"Items": [], "Count": 0, "ScannedCount": 24, "ConsumedCapacity": null}
+body: b'{"Count":0,"Items":[],"ScannedCount":2}'
+
+### missing-not-eq: Scan filter NOT (q = r), both missing
+exit: 0
+out: {"Items": [{"c": {"N": "1"}, "a": {"N": "2"}, "pk": {"S": "tok-holds"}}, {"pk": {"S": "big"}, "z": {"S": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+body: b'{"Count":2,"Items":[{"pk":{"S":"ob-gk-limit"},"gk":{"S":"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"}},{"z":{"S":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+
+### set-same-operand: UpdateItem SET a = a (a path as its own operand, no comparison)
+exit: 0
+body: b'{}'
+
+### distinct-condition: UpdateItem with the condition a = a
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"1 validation error detected: Invalid ConditionExpression: The first operand must be distinct from the remaining operands for this operator or function; operator: =, first operand: [a]"}'
+
+### key-update-condition-holds: UpdateItem SET pk = :v with a condition that holds
+exit: 254
+body: b'{"__type":"com.amazon.coral.validate#ValidationException","message":"One or more parameter values were invalid: Cannot update attribute pk. This attribute is part of the key"}'
+
+## cleanup
+deleted dynamoxy-probe-b04c27-r7
+deleted dynamoxy-probe-b04c27-r7l

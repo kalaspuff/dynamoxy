@@ -14,9 +14,10 @@ The integration review of 0.9.0 (issue #328) found three inconsistencies:
 * A cursor of `scan().segment(0, 2)` was taken by `segment(1, 2)`: the in-memory backend
   returned nothing, and sealed cursors ([ADR 0031](0031-sealed-cursors.md)) did not bind the
   segment. DynamoDB's documentation says a Scan with `ExclusiveStartKey` "must specify the same
-  segment whose previous Scan returned" it, but not what it does with another one; that is not
-  measured yet (round 5 of `scripts/probe_dynamodb.sh` asks it). Whatever it does, the result
-  is not the rest of either segment.
+  segment whose previous Scan returned" it, but not what it does with another one: it refuses the
+  key where the segment does not hold it, and takes it where it does (measured on 2026-12-23,
+  after this decision; round 5 in [docs/parity](../parity/README.md)), and then the result is
+  not the rest of the cursor's segment.
 * Without a client, the model classmethods (`Model.get()`, `create()`, `query()`, ...) raised
   `TypeError`, and the methods of unbound instances and `dynamoxy.current_client()` raised
   `RuntimeError` ([ADR 0029](0029-a-default-client-for-model-calls.md)).

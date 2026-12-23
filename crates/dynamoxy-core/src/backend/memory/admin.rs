@@ -8,15 +8,17 @@
 //! A created table, and a global index added to one, is `CREATING` in the first `DescribeTable`
 //! after it and `ACTIVE` from the second on, the way a caller that polls until it is active sees
 //! it (the client's waiter polls the in-memory backend without sleeping). Until then DynamoDB
-//! refuses to change the table (`UpdateTable`, `UpdateTimeToLive`) or to add another index, with
-//! its messages (measured in eu-north-1 on 2026-10-31, docs/parity), and the in-memory backend a
-//! deletion of an index too (as DynamoDB's message says, not measured; round 4 asks). `DeleteTable`
-//! is refused while the table or one of its global indexes is being created (MiniStack 1.6's
-//! message; round 4 asks). Reads and writes of its items are not refused (round 4 asks).
+//! refuses to change or delete the table and to read or write its items, as if it did not exist
+//! (`State::table`). An added index takes one `DescribeTable` more: the first sees the table
+//! `UPDATING` while DynamoDB allocates the index, the second `ACTIVE` with the index backfilling,
+//! and the third the index `ACTIVE`. Until then no other index can be added or deleted and the table
+//! cannot be deleted; the index itself can be deleted while it backfills, not before. Measured in
+//! eu-north-1 on 2026-10-31 and 2026-12-23 (round 4), docs/parity.
 //!
 //! Time to Live changes once an hour, and point-in-time recovery keeps the history of the
 //! recovery period (`table::Pitr`), as DynamoDB documents them.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::table::{Index, KeyInfo, Pitr, TTL_CHANGE_INTERVAL, Table};
@@ -229,7 +231,7 @@ pub fn create_table(state: &mut State, input: CreateTableInput) -> Result<TableD
         tags: input.tags,
         ttl_changed_at: None,
         pitr: None,
-        describes_until_active: CREATING_DESCRIBES,
+        describes_until_active: Cell::new(CREATING_DESCRIBES),
         index_describes_until_active: 0,
     };
     let description = table.describe(TableStatus::Creating);
@@ -247,14 +249,24 @@ fn not_found(table_name: &str) -> Error {
     ServiceError::resource_not_found(format!("Requested resource not found: Table: {table_name} not found")).into()
 }
 
-/// `DescribeTable` calls that see a table or global index being created: the first sees it
-/// `CREATING`, the next one `ACTIVE`.
+/// `DescribeTable` calls until a created table is `ACTIVE`: the first sees it `CREATING`, the
+/// next one `ACTIVE`.
 const CREATING_DESCRIBES: u8 = 2;
+
+/// `DescribeTable` calls until an added global index is `ACTIVE`: the first sees the table
+/// `UPDATING`, the second the table `ACTIVE` and the index backfilling, the next one the index
+/// `ACTIVE`.
+const INDEX_CREATING_DESCRIBES: u8 = 3;
+
+/// Whether DynamoDB is still allocating an added index (it does not backfill yet).
+fn allocating_index(table: &Table) -> bool {
+    table.index_describes_until_active > 1
+}
 
 /// `DescribeTable`: each call counts towards a table or index being created becoming active.
 pub fn describe_table(state: &mut State, table_name: &str) -> Result<TableDescription> {
     let table = state.tables.get_mut(table_name).ok_or_else(|| not_found(table_name))?;
-    table.describes_until_active = table.describes_until_active.saturating_sub(1);
+    table.describes_until_active.set(table.describes_until_active.get().saturating_sub(1));
     if table.index_describes_until_active > 0 {
         table.index_describes_until_active -= 1;
         if table.index_describes_until_active == 0 {
@@ -263,7 +275,13 @@ pub fn describe_table(state: &mut State, table_name: &str) -> Result<TableDescri
             }
         }
     }
-    Ok(table.describe(if table.describes_until_active > 0 { TableStatus::Creating } else { TableStatus::Active }))
+    Ok(table.describe(if table.describes_until_active.get() > 0 {
+        TableStatus::Creating
+    } else if allocating_index(table) {
+        TableStatus::Updating
+    } else {
+        TableStatus::Active
+    }))
 }
 
 /// DynamoDB's refusal to change a table it is still creating (measured, docs/parity).
@@ -283,12 +301,12 @@ pub fn delete_table(state: &mut State, table_name: &str) -> Result<TableDescript
             "Resource cannot be deleted as it is currently protected against deletion. Disable deletion protection first.",
         ));
     }
-    if table.describes_until_active > 0 {
+    if table.describes_until_active.get() > 0 {
         return Err(being_created(table));
     }
     if table.index_describes_until_active > 0 {
-        // MiniStack 1.6.1's answer, as DynamoDB's documentation describes it (not measured;
-        // round 4 asks, del-index-creating).
+        // Also once the table is ACTIVE again and the index backfills (measured in eu-north-1 on
+        // 2026-12-23, round 4, del-index-creating and del-index-backfilling).
         return Err(ServiceError::new(
             "ResourceInUseException",
             "Attempt to change a resource which is still in use: Cannot delete table while indexes are being created, updated, or deleted.",
@@ -303,7 +321,7 @@ pub fn delete_table(state: &mut State, table_name: &str) -> Result<TableDescript
 /// `UpdateTable`.
 pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableDescription> {
     let table = state.tables.get_mut(&input.table_name).ok_or_else(|| not_found(&input.table_name))?;
-    if table.describes_until_active > 0 {
+    if table.describes_until_active.get() > 0 {
         return Err(being_created(table));
     }
     let nothing = input.billing_mode.is_none()
@@ -326,12 +344,29 @@ pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableD
             matches!(update, GlobalSecondaryIndexUpdate::Create(_) | GlobalSecondaryIndexUpdate::Delete { .. })
         })
         .count();
-    let index_being_created = table.indexes.iter().any(|index| index.status == IndexStatus::Creating);
-    if index_operations > 1 || (index_operations == 1 && index_being_created) {
-        // Measured for an index added while another is being created, also once the table is
-        // ACTIVE again during the other's backfill (docs/parity). A deletion then is refused too,
-        // as the message says, but was not measured (round 4 asks, del-other-index-creating,
-        // del-index-itself-creating and del-index-itself-backfilling).
+    let index_being_created = table.indexes.iter().find(|index| index.status == IndexStatus::Creating);
+    // The index being created can be deleted, once it backfills (measured in eu-north-1 on
+    // 2026-12-23, round 4, del-index-itself-creating and del-index-itself-backfilling).
+    let deletes_it = index_operations == 1
+        && input.global_secondary_index_updates.iter().any(|update| {
+            matches!(update, GlobalSecondaryIndexUpdate::Delete { index_name }
+                if index_being_created.is_some_and(|index| index.name == *index_name))
+        });
+    if deletes_it && allocating_index(table) {
+        return Err(ServiceError::new(
+            "ResourceInUseException",
+            format!(
+                "Attempt to change a resource which is still in use: Index creation is in resource allocation phase. Retry deletion during backfilling phase or when the index is active. Table: {} Index: {}",
+                table.name,
+                index_being_created.map_or("", |index| index.name.as_str())
+            ),
+        )
+        .into());
+    }
+    if index_operations > 1 || (index_operations == 1 && index_being_created.is_some() && !deletes_it) {
+        // Measured for an index added or deleted while another is being created, also once the
+        // table is ACTIVE again during the other's backfill (docs/parity; round 4,
+        // del-other-index-creating).
         return Err(ServiceError::new(
             "LimitExceededException",
             "Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table",
@@ -475,7 +510,7 @@ pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableD
                     }
                 }
                 table.indexes.push(index);
-                table.index_describes_until_active = CREATING_DESCRIBES;
+                table.index_describes_until_active = INDEX_CREATING_DESCRIBES;
                 table.attribute_definitions = definitions;
                 table.retain_used_definitions();
             }
@@ -491,6 +526,9 @@ pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableD
             }
             GlobalSecondaryIndexUpdate::Delete { index_name } => {
                 table.indexes.retain(|index| !(index.global && index.name == index_name));
+                if deletes_it {
+                    table.index_describes_until_active = 0;
+                }
                 table.retain_used_definitions();
             }
         }
@@ -532,7 +570,7 @@ pub fn list_tables(state: &State, input: &ListTablesInput) -> Result<ListTablesO
 /// `UpdateTimeToLive`.
 pub fn update_time_to_live(state: &mut State, input: &UpdateTimeToLiveInput) -> Result<TimeToLiveDescription> {
     let table = state.tables.get_mut(&input.table_name).ok_or_else(|| not_found(&input.table_name))?;
-    if table.describes_until_active > 0 {
+    if table.describes_until_active.get() > 0 {
         // DynamoDB answers as if the table did not exist yet (measured, docs/parity).
         return Err(not_found(&input.table_name));
     }
@@ -560,7 +598,7 @@ pub fn update_time_to_live(state: &mut State, input: &UpdateTimeToLiveInput) -> 
 /// `DescribeTimeToLive`.
 pub fn describe_time_to_live(state: &State, table_name: &str) -> Result<TimeToLiveDescription> {
     let table = state.tables.get(table_name).ok_or_else(|| not_found(table_name))?;
-    if table.describes_until_active > 0 {
+    if table.describes_until_active.get() > 0 {
         // Measured through dynamoxy's probe in eu-north-1 on 2026-10-31 (docs/parity).
         return Err(invalid(
             "Cannot describe time to live while table is in CREATING state: Current table state is CREATING",
@@ -773,12 +811,12 @@ fn restore(
     table.stream_specification = None;
     table.stream_label = None;
     table.deletion_protection = false;
-    // The restored table and its global indexes (also one the source was still creating) become
-    // ACTIVE together.
-    table.describes_until_active = CREATING_DESCRIBES;
-    table.index_describes_until_active = CREATING_DESCRIBES;
-    for index in table.indexes.iter_mut().filter(|index| index.global) {
-        index.status = IndexStatus::Creating;
+    // The restored table's global indexes (also one the source was still creating) become ACTIVE
+    // with it, like a created table's: `describe` reports them CREATING until then.
+    table.describes_until_active = Cell::new(CREATING_DESCRIBES);
+    table.index_describes_until_active = 0;
+    for index in &mut table.indexes {
+        index.status = IndexStatus::Active;
     }
     if let Some(mode) = overrides.billing_mode {
         table.billing_mode = mode;
@@ -803,7 +841,10 @@ pub fn restore_table_from_backup(state: &mut State, input: RestoreTableFromBacku
 
 /// `RestoreTableToPointInTime`: the items as they were at the requested time, which must lie
 /// between the earliest and the latest restorable time (the latest is five minutes behind the
-/// current time, so writes of the last five minutes are not restored).
+/// current time, so writes of the last five minutes are not restored). In the first five minutes of
+/// point-in-time recovery, when both are the time it was enabled, DynamoDB takes any time up to
+/// the current one (measured in eu-north-1 on 2026-12-23, round 4, pitr-now: 20 s after enabling
+/// it); how it answers a time after the latest one later on was not measured.
 pub fn restore_table_to_point_in_time(
     state: &mut State,
     input: RestoreTableToPointInTimeInput,
@@ -830,9 +871,9 @@ pub fn restore_table_to_point_in_time(
         Some(at) if !input.use_latest_restorable_time => at,
         _ => latest,
     };
-    if at < earliest || at > latest {
-        // The rule of DynamoDB's API reference; the message is MiniStack 1.6.1's (not measured;
-        // round 4 asks, pitr-now).
+    let last = if latest > earliest { latest } else { current };
+    if at < earliest || at > last {
+        // The rule of DynamoDB's API reference; the message is MiniStack 1.6.1's (not measured).
         return Err(ServiceError::new(
             "InvalidRestoreTimeException",
             format!(

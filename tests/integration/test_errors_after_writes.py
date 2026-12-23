@@ -14,6 +14,7 @@ import pytest
 
 import dynamoxy
 from dynamoxy import ALL_FIELDS, Attr, Model, field, partition_key, testing
+from tests.integration.test_retried_writes import token_of_a_cancelled_transaction
 
 type Call = Callable[[dynamoxy.Repository[Any], Any], Awaitable[Any]]
 
@@ -271,8 +272,10 @@ async def stored_balance(accounts: dynamoxy.Repository[Any]) -> int | None:
 @pytest.mark.parametrize("model", [Versioned, Audited])
 @pytest.mark.parametrize("name", SETTLING)
 async def test_a_hook_that_fails_as_an_earlier_write_is_settled_leaves_it_pending(
-    name: str, model: Any, error: Exception
+    name: str, model: Any, error: Exception, request: pytest.FixtureRequest
 ) -> None:
+    if name == "delete with a token":
+        token_of_a_cancelled_transaction(request)
     earlier, call, after = SETTLING[name]
     async with testing.memory_client(tables=(model,)) as client:
         accounts = client.model(model)
@@ -324,8 +327,10 @@ async def test_a_write_that_settles_another_and_whose_hook_fails_is_done(
 @pytest.mark.parametrize("token", [None, "token"])
 @pytest.mark.parametrize("error", [dynamoxy.TransportError("the hook's"), LookupError("the application's")], ids=type)
 async def test_a_delete_that_settles_an_update_and_whose_hook_fails_is_done(
-    error: Exception, token: str | None
+    error: Exception, token: str | None, request: pytest.FixtureRequest
 ) -> None:
+    if token is not None:
+        token_of_a_cancelled_transaction(request)
     async with testing.memory_client(tables=(Versioned,)) as client:
         accounts = client.model(Versioned)
         account = await accounts.create(Versioned(account_id="a1", balance=100))

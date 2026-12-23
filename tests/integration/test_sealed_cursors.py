@@ -199,7 +199,9 @@ def test_clients_do_not_show_their_cursor_secret() -> None:
 
 
 @pytest.mark.parametrize("secret", [None, SECRET], ids=["unsealed", "sealed"])
-async def test_a_scan_cursor_continues_only_its_segment(client_factory: ClientFactory, secret: str | None) -> None:
+async def test_a_scan_cursor_continues_only_its_segment(
+    client_factory: ClientFactory, backend: str, secret: str | None
+) -> None:
     # DynamoDB's Scan must be given a segment's ExclusiveStartKey with that segment: a cursor of
     # another segment is refused before the request, sealed (bound to the segment) or not
     # (it records its segment).
@@ -223,12 +225,22 @@ async def test_a_scan_cursor_continues_only_its_segment(client_factory: ClientFa
     with pytest.raises(dynamoxy.InvalidCursorError):
         messages.query(Message.mailbox.eq("ada@example.com")).after(cursor)
     # A cursor of a whole scan carries no segment: a segment read cannot tell it apart from one
-    # of its own.
+    # of its own. DynamoDB takes it for the segment that holds its key and refuses it for the other
+    # (measured in eu-north-1 on 2026-12-23, round 5); MiniStack takes it for both.
     whole = await scan.page()
     assert whole.cursor is not None
     if secret is None:
-        await scan.segment(1, 2).after(whole.cursor).page()
-        await scan.after(whole.cursor).segment(1, 2).page()
+        refused = 0
+        for segment in (0, 1):
+            for continued in (
+                scan.segment(segment, 2).after(whole.cursor),
+                scan.after(whole.cursor).segment(segment, 2),
+            ):
+                try:
+                    await continued.page()
+                except dynamoxy.ValidationError as error:
+                    refused += "ExclusiveStartKey with correct Segment" in str(error)
+        assert refused == (2 if backend == "memory" else 0)
     else:
         with pytest.raises(dynamoxy.InvalidCursorError):
             await scan.segment(1, 2).after(whole.cursor).page()
