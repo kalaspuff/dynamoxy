@@ -384,8 +384,14 @@ class Plain(BaseModel):
     sizes: list[int] = Field(default_factory=list, max_length=2)
 
 
+class Sizes(RootModel[Annotated[list[int], Field(max_length=2)]]):
+    pass
+
+
 class Box(Model, table="boxes-416"):
     box_id: Attr[str] = partition_key()
+    listed: Attr[list[Inner]] = field(default_factory=list)
+    root: Attr[Sizes | None] = field(default=None)
     inner: Attr[Inner] = field(default_factory=Inner)
     many: Attr[dict[str, list[Inner]]] = field(default_factory=dict)
     plain: Attr[Plain | None] = field(default=None)
@@ -400,7 +406,7 @@ async def test_values_put_into_nested_documents_in_place_are_refused(client: dyn
     """They were stored, and the item did not decode any more (#416)."""
     await client.create_tables(Box, PydanticBox)
     boxes, pydantic_boxes = client.model(Box), client.model(PydanticBox)
-    box: Any = await boxes.create(Box(box_id="b1", many={"a": [Inner()]}, plain=Plain()))
+    box: Any = await boxes.create(Box(box_id="b1", many={"a": [Inner()]}, plain=Plain(), root=Sizes([])))
     other: Any = await pydantic_boxes.create(PydanticBox(box_id="b1"))
     broken: list[tuple[Any, Any, list[Any], str, Any]] = [
         (boxes, box, box.inner.sizes, "inner", "secret"),
@@ -408,6 +414,7 @@ async def test_values_put_into_nested_documents_in_place_are_refused(client: dyn
         (boxes, box, box.plain.sizes, "plain", "secret"),
         (pydantic_boxes, other, other.inner.sizes, "inner", "secret"),
         (pydantic_boxes, other, other.inner.sizes, "inner", [1, 2, 3]),
+        (boxes, box, box.root.root, "root", [1, 2, 3]),
     ]
     for repository, instance, sizes, name, value in broken:
         sizes += value if isinstance(value, list) else [value]
@@ -429,3 +436,56 @@ async def test_values_put_into_nested_documents_in_place_are_refused(client: dyn
         sizes[:] = [1]
         await repository.save(instance)
     assert (await boxes.get_or_raise(Box.box_id.eq("b1"), consistent=True)).inner.sizes == [1]
+
+
+async def test_errors_of_nested_documents_say_what_is_wrong(client: dynamoxy.Client) -> None:
+    await client.create_tables(Box)
+    box: Any = await client.model(Box).create(
+        Box(box_id="b1", listed=[Inner()], plain=Plain(sizes=[1]), root=Sizes([1]))
+    )
+    box.listed[0].sizes.append("secret")
+    box.plain.sizes += [2, 3]
+    box.root.root += [2, 3]
+    with pytest.raises(dynamoxy.ValidationError) as caught:
+        await box.save()
+    assert {error.path: error.message for error in caught.value.errors} == {
+        "listed": "holds an invalid value: sizes: cannot decode a list as list[int]",
+        "plain": "holds an invalid value: Plain: sizes: List should have at most 2 items after validation, not 3",
+        "root": "holds an invalid value: Sizes: __model__: List should have at most 2 items after validation, not 3",
+    }
+
+
+async def test_updates_refuse_documents_changed_in_place(client: dynamoxy.Client) -> None:
+    await client.create_tables(Box)
+    boxes = client.model(Box)
+    await boxes.create(Box(box_id="b1", listed=[Inner()], many={"a": [Inner()]}))
+    inner: Any = Inner()
+    inner.sizes.append("secret")
+    plain = Plain(sizes=[1])
+    plain.sizes += [2, 3]
+    actions = [
+        Box.inner.set(inner),
+        Box.inner.set_if_not_exists(inner),
+        Box.plain.set(plain),
+        Box.listed.append([inner]),
+        Box.listed.append_or_create([inner]),
+        Box.listed.prepend([inner]),
+        Box.listed[0].set(inner),
+        Box.many["a"].set([inner]),
+        Box.many["a"][0].set(inner),
+    ]
+    before = await boxes.table.get({"box_id": "b1"}, consistent=True)
+    for action in actions:
+
+        async def commit(action: Any = action) -> None:
+            async with client.transaction() as tx:
+                tx.update(Box.box_id.eq("b1"), action)
+
+        for call in (lambda action=action: boxes.update(Box.box_id.eq("b1"), action), commit):
+            with pytest.raises(dynamoxy.ValidationError, match=r"^Box\.\w+: holds an invalid value") as caught:
+                await call()
+            assert "secret" not in str(caught.value)
+            assert [error.path for error in caught.value.errors] == [action.path.elements[0]]
+    assert await boxes.table.get({"box_id": "b1"}, consistent=True) == before
+    updated = await boxes.update(Box.box_id.eq("b1"), Box.listed.append([Inner(sizes=[4])]))
+    assert updated.listed[1].sizes == [4]

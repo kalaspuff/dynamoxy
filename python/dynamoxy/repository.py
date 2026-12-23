@@ -96,6 +96,7 @@ from dynamoxy.expressions import (
     Value,
     and_,
     as_condition,
+    literals_of,
     or_,
 )
 from dynamoxy.query import (
@@ -118,6 +119,7 @@ from dynamoxy.schema import (
     prefix_of,
     registry_generation,
     schema_of,
+    unreadable,
 )
 
 if TYPE_CHECKING:
@@ -2021,6 +2023,12 @@ class Repository[M]:
             if spec.immutable:
                 raise ValueError(f"{self.model_class.__name__}.{spec.name} is immutable")
             touched[spec.name] = spec
+            for value in literals_of(action.operand):
+                codec = spec.codec if len(elements) == 1 else action.path._encoder
+                if (problem := unreadable(codec, value)) is not None:
+                    raise validation_error(
+                        f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)]
+                    )
             if len(elements) == 1:
                 is_literal, value = action.literal()
                 if is_literal and value is not None:

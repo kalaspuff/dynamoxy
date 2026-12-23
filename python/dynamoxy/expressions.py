@@ -309,6 +309,17 @@ class ListAppend(Operand):
         return f"list_append({self.first.compile(builder)}, {self.second.compile(builder)})"
 
 
+def literals_of(operand: Operand | None) -> list[Any]:
+    """The encoded values that an update's operand stores as they are."""
+    if isinstance(operand, Value):
+        return [operand.value]
+    if isinstance(operand, IfNotExists):
+        return literals_of(operand.default)
+    if isinstance(operand, ListAppend):
+        return literals_of(operand.first) + literals_of(operand.second)
+    return []
+
+
 def _operand(value: Any, encoder: ValueEncoder | None) -> Operand:
     if isinstance(value, Operand):
         return value

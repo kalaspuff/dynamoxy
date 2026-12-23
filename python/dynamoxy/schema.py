@@ -41,6 +41,8 @@ from dynamoxy.codecs import (
     DocumentCodec,
     IntCodec,
     OptionalCodec,
+    RefusedByPydanticError,
+    RootModelCodec,
     _check_datetime_format,
     _decoder,
     _decodes_unchanged,
@@ -1572,15 +1574,8 @@ class ModelSchema:
         errors: list[FieldError] = []
         for spec in self._documents:
             encoded = item.get(spec.attribute)
-            if encoded is None:
-                continue
-            try:
-                spec.codec.decode(encoded)
-            except (ValueError, TypeError, ArithmeticError, ValidationError) as error:
-                inside = "; ".join(map(str, error.errors)) if isinstance(error, ValidationError) else ""
-                # Another error's text may quote the value, which may be personal data.
-                problem = inside.replace("a stored ", "a ") or f"it does not read back as {spec.codec.describe()}"
-                errors.append(FieldError(spec.name, f"holds an invalid value: {problem}"))
+            if encoded is not None and (problem := unreadable(spec.codec, encoded)) is not None:
+                errors.append(FieldError(spec.name, problem))
         if errors:
             raise validation_error(
                 f"{self.model.__name__} is invalid: " + "; ".join(str(problem) for problem in errors), errors
@@ -2672,6 +2667,25 @@ def collect_hooks(model: type[Any]) -> tuple[list[Callable[[Any], None]], dict[H
     return validators, hooks
 
 
-def _holds_documents(codec: Codec[Any]) -> bool:
+def _holds_documents(codec: object) -> bool:
     inner = getattr(codec, "inner", None)
-    return isinstance(codec, DocumentCodec) or (isinstance(inner, Codec) and _holds_documents(inner))
+    return isinstance(codec, (DocumentCodec, RootModelCodec)) or (isinstance(inner, Codec) and _holds_documents(inner))
+
+
+def unreadable(codec: Any, encoded: Any) -> str | None:
+    """Why ``codec`` could not read back a value it encoded, if that holds nested documents (``None``: it can).
+
+    The text quotes no value, which may be personal data.
+    """
+    if not _holds_documents(codec):
+        return None
+    try:
+        codec.decode(encoded)
+    except (ValueError, TypeError, ArithmeticError, ValidationError) as error:
+        if isinstance(error, ValidationError) and error.errors:
+            problem = "; ".join(map(str, error.errors)).replace("a stored ", "a ")
+        else:
+            told = next((one for one in (error, error.__cause__) if isinstance(one, RefusedByPydanticError)), None)
+            problem = str(told) if told is not None else f"it does not read back as {codec.describe()}"
+        return f"holds an invalid value: {problem}"
+    return None
