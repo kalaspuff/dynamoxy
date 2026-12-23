@@ -48,6 +48,27 @@ Once that round is merged, ask the maintainer directly to run it against AWS, wi
 command, what it creates and costs, how long it takes and which log to send back; never open a
 GitHub issue for it.
 
+## Hostile network
+
+`tests/integration/test_hostile_network.py` runs dynamoxy against MiniStack through a proxy that
+breaks on purpose (`tests/hostile.py`): it refuses and resets connections at every point of a
+request, delays, trickles and loses answers, damages their bodies, answers with error pages, and
+goes away for seconds. Every fault is tried alone on every kind of call, and
+`tests/hostile_workload.py` runs many concurrent model operations through a seeded mix of them,
+remembers what each caller was told and compares it with what is stored. The regular suite runs
+three short seeds; the Fuzz workflow runs random ones with outages for 20 minutes a week and checks
+that memory, file descriptors, threads and connections do not grow:
+
+```sh
+DYNAMOXY_HOSTILE_SEEDS=979041080 uv run pytest tests/integration/test_hostile_network.py -k told_what_is_stored
+HYPOTHESIS_PROFILE=long DYNAMOXY_HOSTILE_SECONDS=300 uv run pytest \
+  tests/integration/test_hostile_network.py -k leave_nothing_behind -p no:logging --show-capture=no
+```
+
+A failure names its seed and the calls that led to it. The seed decides the operations and the
+faults, not how tasks and threads interleave, so a race may need several runs of it: write what the
+calls show as a step-by-step test with a middleware or `inject_fault()` first, then fix the library.
+
 ## Fuzzing
 
 Input that dynamoxy parses but does not control, such as cursors web clients send back,

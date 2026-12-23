@@ -250,10 +250,13 @@ async def test_a_client_recovers_from_an_outage_by_itself(emulator_endpoint: str
                 failed = await asyncio.gather(*(table.get({"pk": "a"}) for _ in range(calls)), return_exceptions=True)
                 assert all(isinstance(error, dynamoxy.TransportError) and error.retryable for error in failed), failed
                 puts = await asyncio.gather(*(table.put({"pk": "b"}) for _ in range(5)), return_exceptions=True)
-                refused = kind is Outage.REFUSED  # nothing was sent, and the caller is told so
                 for error in puts:
                     assert isinstance(error, dynamoxy.TransportError), error
-                    assert error.retryable is refused, error
+                    # Nothing was sent without a connection (a reset may come before it is made).
+                    connected = "cannot connect" not in str(error)
+                    assert isinstance(error, dynamoxy.WriteOutcomeUnknownError) is connected, error
+                    assert error.retryable is not connected, error
+                    assert kind is Outage.RESET or connected is (kind is Outage.SILENT), error
                 await asyncio.to_thread(proxy.restore)
                 # The next calls work at once, with no token of the budget left.
                 assert await asyncio.gather(*(table.get({"pk": "a"}) for _ in range(calls))) == [{"pk": "a"}] * calls
