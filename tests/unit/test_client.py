@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import traceback
 import typing
 import warnings
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
 from typing import Any, assert_type
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
 
 import dynamoxy
-from dynamoxy import _utils, testing
+from dynamoxy import _core, _utils, testing
 from dynamoxy._utils import deprecated_backport
 from tests.models import Customer, Event, LineItem, Order, User
 
@@ -691,3 +694,38 @@ async def test_async_hooks_are_bounded_by_hook_tasks(caplog: pytest.LogCaptureFi
     await client.events.drain()
     assert len(started) == bound + 1, "below the bound again: delivered"
     await client.close()
+
+
+@pytest.mark.parametrize("traced", [False, True])
+async def test_an_error_keeps_no_core_client(traced: bool) -> None:
+    """An error the application keeps (a logger, ``sys.last_exc``) must not keep the connections of a closed client."""
+    client = testing.memory_client(telemetry=dynamoxy.Telemetry(tracer_provider=TracerProvider()) if traced else None)
+    table = client.table("missing")
+    testing.inject_fault(client, operation="Scan", latency=60)
+
+    async def cancelled() -> None:
+        async with asyncio.timeout(0.01):
+            await table.scan().all()
+
+    async def raised(call: Awaitable[object]) -> BaseException:
+        with pytest.raises((dynamoxy.DynamoxyError, TimeoutError)) as caught:
+            await call
+        return caught.value
+
+    errors: list[BaseException | None] = [
+        await raised(table.get({"pk": "a"})),
+        await raised(table.wait_until_active(timeout=0)),
+        await raised(cancelled()),
+    ]
+    await client.close()
+    seen = 0
+    while errors:
+        error = errors.pop()
+        if error is None:
+            continue
+        errors += [error.__cause__, error.__context__]
+        for frame, _ in traceback.walk_tb(error.__traceback__):
+            seen += 1
+            kept = [name for name, value in frame.f_locals.items() if isinstance(value, _core.CoreClient)]
+            assert not kept, f"{frame.f_code.co_qualname} keeps the core client in {kept}"
+    assert seen > 10
