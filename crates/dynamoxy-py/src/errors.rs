@@ -300,6 +300,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     py.get_type::<ClockSkewError>().setattr("retryable", true)?;
     py.get_type::<InternalServerError>().setattr("retryable", true)?;
     py.get_type::<TransactionConflictError>().setattr("retryable", true)?;
+    py.get_type::<TransactionInProgressError>().setattr("retryable", true)?;
     py.get_type::<TransportError>().setattr("retryable", true)?;
     // Not `.retryable`, as its base says: sending a write again after an unknown outcome may apply it twice.
     py.get_type::<WriteOutcomeUnknownError>().setattr("item", py.None())?;

@@ -252,3 +252,22 @@ def test_errors_that_hold_themselves_pickle() -> None:
         copy = round_trip(error)
         assert type(copy) is dynamoxy.ItemNotFoundError
         assert len(vars(copy)["history"]) == 2
+
+
+async def test_error_classes_say_whether_they_are_retryable_as_the_errors_of_calls_do() -> None:
+    # An application's own fake raises dynamoxy's errors by hand.
+    retried = {
+        "ThrottlingException": dynamoxy.ThrottlingError,
+        "InternalServerError": dynamoxy.InternalServerError,
+        "TransactionConflictException": dynamoxy.TransactionConflictError,
+        "TransactionInProgressException": dynamoxy.TransactionInProgressError,
+        "ReplicatedWriteConflictException": dynamoxy.ReplicatedWriteConflictError,
+        "AccessDeniedException": dynamoxy.AccessDeniedError,
+        "ResourceInUseException": dynamoxy.ResourceInUseError,
+    }
+    async with testing.memory_client(retry=dynamoxy.RetryPolicy.none()) as client:
+        for code, kind in retried.items():
+            testing.inject_fault(client, operation="GetItem", error=code)
+            with pytest.raises(kind) as caught:
+                await client.table("items").get({"pk": "a"})
+            assert kind("by hand").retryable == caught.value.retryable, code

@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, override
 from uuid import UUID
 
 from dynamoxy import _core
-from dynamoxy._utils import MISSING, number_text, stored_identity
+from dynamoxy._utils import MISSING, count, number_text, stored_identity, strings
 from dynamoxy.attributes import FieldPath
 from dynamoxy.codecs import (
     _UNCHANGED,
@@ -296,8 +296,8 @@ class Throughput:
     write: int
 
     def __post_init__(self) -> None:
-        if self.read < 1 or self.write < 1:
-            raise ValueError(f"provisioned throughput must be at least 1 read and 1 write unit, got {self}")
+        count(self.read, "Throughput.read")
+        count(self.write, "Throughput.write")
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +314,9 @@ class Projection:
     # The arguments of include() while one of them is a field not yet bound to its name (a field
     # of the class body that declares the index): the model's schema resolves them.
     _pending: tuple[str | FieldPath[Any], ...] = field(default=(), compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "attributes", strings(self.attributes, "Projection.attributes"))
 
     @classmethod
     def all(cls) -> Projection:

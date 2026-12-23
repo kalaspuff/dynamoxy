@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
+import logging
 import sys
+import traceback
 import typing
 import warnings
 import weakref
 from datetime import timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Self, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, cast, overload
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable
 
 __all__ = [
     "MAX_COUNT",
+    "MAX_SECONDS",
     "MISSING",
     "LoopLocal",
     "Missing",
@@ -26,8 +30,10 @@ __all__ = [
     "deprecated_backport",
     "maybe_await",
     "number_text",
+    "report_failure",
     "seconds",
     "stored_identity",
+    "strings",
 ]
 
 
@@ -102,25 +108,71 @@ class LoopLocal[T]:
             return value
 
 
+#: The longest duration the core waits for anything (about 31 years): longer ones mean no limit.
+MAX_SECONDS = 1e9
+
+
 @overload
 def seconds(value: float | timedelta, name: str, *, allow_zero: bool = False) -> float: ...
 @overload
-def seconds(value: float | timedelta | None, name: str, *, allow_zero: bool = False) -> float | None: ...
-def seconds(value: float | timedelta | None, name: str, *, allow_zero: bool = False) -> float | None:
+def seconds(
+    value: float | timedelta | None, name: str, *, allow_zero: bool = False, optional: Literal[True]
+) -> float | None: ...
+def seconds(
+    value: float | timedelta | None, name: str, *, allow_zero: bool = False, optional: bool = False
+) -> float | None:
     """Validates a duration given as seconds or ``timedelta`` and returns float seconds.
 
+    ``float("inf")`` is :data:`MAX_SECONDS`: no limit.
+
     Raises:
-        ValueError: The duration is negative (or zero when not allowed), or not finite.
+        TypeError: The duration is ``None`` (unless ``optional``), a ``bool`` or a ``str``.
+        ValueError: The duration is negative (or zero when not allowed), or NaN.
     """
-    if value is None:
+    if value is None and optional:
         return None
+    if value is None or isinstance(value, (bool, str, bytes)):
+        given = "None" if value is None else f"{type(value).__name__} {value!r}"
+        raise TypeError(f"{name} must be a number of seconds or a timedelta, got {given} (float('inf') means no limit)")
     result = value.total_seconds() if isinstance(value, timedelta) else float(value)
-    if result != result or result in (float("inf"), float("-inf")):  # NaN or infinite
-        raise ValueError(f"{name} must be a finite number of seconds, got {value!r}")
+    if result != result:
+        raise ValueError(f"{name} must be a number of seconds, got {value!r}")
     if result < 0 or (result == 0 and not allow_zero):
         bound = "non-negative" if allow_zero else "positive"
         raise ValueError(f"{name} must be a {bound} number of seconds, got {value!r}")
-    return result
+    return MAX_SECONDS if result == float("inf") else result
+
+
+def report_failure(what: str, error: Exception) -> None:
+    """Logs that telling of a call failed (an event, a log line, a metric, a span; ``what`` it could not do).
+
+    Telling never replaces the call's own result or error. When logging is what fails (a handler or
+    filter that raises), the traceback goes to ``sys.stderr``, as ``logging`` does it.
+    """
+    try:
+        logging.getLogger("dynamoxy").error("dynamoxy could not %s (the call was not affected)", what, exc_info=error)
+    except Exception:  # noqa: BLE001 - see above
+        if logging.raiseExceptions:
+            with contextlib.suppress(Exception):
+                traceback.print_exception(error)
+
+
+def strings(value: Iterable[str], name: str) -> tuple[str, ...]:
+    """Validates a list of names and returns it as a tuple.
+
+    A ``str`` is itself a sequence of ``str``, which no type checker flags: ``"batch.*"`` would be
+    seven names, one of them ``"*"``.
+
+    Raises:
+        TypeError: The value is one ``str``, or holds something else than ``str``.
+    """
+    if isinstance(value, (str, bytes)):
+        raise TypeError(f"{name} takes a list of names, not one {type(value).__name__}: write [{value!r}]")
+    names = tuple(value)
+    for item in names:
+        if not isinstance(item, str):
+            raise TypeError(f"{name} takes names (str), got {type(item).__name__} {item!r}")
+    return names
 
 
 #: The largest count the core takes (its counts are 32-bit on every platform).

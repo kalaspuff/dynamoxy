@@ -246,7 +246,7 @@ class BatchWriter:
                 except Exception as error:  # noqa: BLE001 - raised once every hook ran
                     errors.append(error)
         if unprocessed:
-            error = unprocessed_items_error("writes", [(kind, item) for _, kind, item in unprocessed], output["error"])
+            error = unprocessed_items_error("writes", [(kind, item) for _, kind, item in unprocessed], output)
             if errors:
                 raise error from errors[0]
             raise error
