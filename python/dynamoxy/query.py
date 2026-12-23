@@ -1359,6 +1359,9 @@ class _Reader[T]:
         claimed = 0  # the items the segments decoded and queued: at most the limit
         segments = iter(range(total))
         stopping = False  # set by the consumer before it cancels the workers
+        # What ended a worker, recorded before it is queued: when the other segments fill the
+        # limit first, it sits behind the last item, or its worker waits to queue it.
+        failures: list[BaseException] = []
 
         async def worker() -> None:
             nonlocal claimed
@@ -1369,12 +1372,21 @@ class _Reader[T]:
                     await read(segment)
             except asyncio.CancelledError as error:
                 if stopping:
-                    raise  # the consumer stopped: nobody reads the queue any more
-                # Anything else that cancelled this task (middleware runs in it), or a request
-                # that raised another task's cancellation: the consumer raises it.
+                    # The consumer stopped: nobody reads the queue any more. A second cancel
+                    # request still outstanding is another's (middleware runs in this task),
+                    # made before the consumer's; one that middleware withdrew (an expired
+                    # asyncio.timeout() it handles) is not counted.
+                    task = asyncio.current_task()
+                    if task is not None and task.cancelling() > 1:
+                        failures.append(error)
+                    raise
+                # Anything else that cancelled this task, or a request that raised another
+                # task's cancellation: the consumer raises it.
+                failures.append(error)
                 await queue.put(("error", error))
                 return
             except BaseException as error:  # noqa: BLE001 - forwarded to the consumer
+                failures.append(error)
                 await queue.put(("error", error))
                 return
             await queue.put(("done", None))
@@ -1418,6 +1430,7 @@ class _Reader[T]:
         tasks = [asyncio.get_running_loop().create_task(worker()) for _ in range(workers)]
         remaining = self._limit
         finished = 0
+        complete = False  # the scan reached its limit
         try:
             while finished < workers:
                 kind, value = await queue.get()
@@ -1430,6 +1443,7 @@ class _Reader[T]:
                     if remaining is not None:
                         remaining -= 1
                         if remaining == 0 and self._on_decode_error is None:
+                            complete = True
                             return
                         # With a handler, the segments end by themselves (the limit is claimed):
                         # returning would cancel a handler another segment is running.
@@ -1438,16 +1452,21 @@ class _Reader[T]:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            # The other segments filled the limit after a segment met an error or a cancellation
+            # that is not this reader's: raise it rather than drop it, as a read without
+            # background tasks would have.
+            if complete and failures:
+                raise failures[0]
 
     async def first(self) -> T | None:
         """The first item, or ``None``."""
         reader = self.limit(1)
         if self._segments is not None:
-            found: T | None = None
-            async with contextlib.aclosing(reader.__aiter__()) as items:
-                async for item in items:  # one item at most: the scan ends itself after it
-                    found = item
-            return found
+            # Read to the limit, as all() does: what ended another segment before the first item
+            # came (middleware that cancels or raises) is raised, not dropped, and a decode error
+            # handler another segment is running is not cancelled.
+            items = await reader.all()
+            return items[0] if items else None
         async with contextlib.aclosing(reader.pages()) as pages:
             async for page in pages:
                 if page.items:
