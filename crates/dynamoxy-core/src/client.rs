@@ -13,7 +13,7 @@
 //! An attempt that timed out, lost its connection, got a 5xx or an answer that cannot be read may
 //! have been applied ([`Error::may_have_been_applied`]). Reads, transactions (whose client request
 //! token makes them idempotent) and writes that apply once even when sent twice are sent again. An
-//! update that would apply twice (`ADD n :one`, `SET l = list_append(l, :v)`) is not: the call
+//! update that would apply twice (`ADD n :one`, `SET l = list_append(l, :v)`, `DELETE l[0] :v`) is not: the call
 //! fails with [`Error::OutcomeUnknown`]. So does a write whose next attempt gives an answer that
 //! the earlier attempt may have caused: a failed condition (`create()` of an item the earlier
 //! attempt created), a `DuplicateItem` of a PartiQL `INSERT`, or old values (the item the earlier
@@ -49,7 +49,10 @@ use crate::backend::{Attempt, Backend};
 use crate::config::ClientConfig;
 use crate::error::{Error, ErrorKind, Result, ServiceError};
 use crate::events::{Event, EventBus, EventKind};
-use crate::expr::{Condition, ExpressionKind, PathElement, Placeholders, is_idempotent, parse_condition, parse_update};
+use crate::expr::{
+    Condition, ExpressionKind, PathElement, Placeholders, UpdateExpression, is_idempotent, parse_condition,
+    parse_update,
+};
 use crate::metrics::{Metrics, Operation};
 use crate::retry::{RETRY_COST, RetryBudget, THROTTLING_RETRY_COST, backoff, backoff_at_least, throttle_backoff};
 use crate::types::{
@@ -495,6 +498,8 @@ enum Unsettled {
     OldValues(Option<Item>),
     /// No old item, which the earlier attempt may have deleted.
     Deleted,
+    /// No old values of an update that only removes, which the earlier attempt may have removed.
+    Removed,
     /// No answer: the call gave up (the last attempt failed with a retryable error, which applies
     /// nothing but says nothing about the earlier attempt), or it got no response.
     NoAnswer(String),
@@ -509,6 +514,18 @@ enum OldValues {
     Present,
     /// A missing old item may have been deleted by the earlier attempt (`DeleteItem`).
     Absent,
+    /// Old values may be the earlier attempt's own write, and missing ones may have been removed
+    /// by it (`UPDATED_OLD` of an update that only removes).
+    PresentOrRemoved,
+}
+
+/// The old values an `UPDATED_OLD` request returns. An update with a `SET` or an `ADD` leaves a
+/// value at the path it writes, so one that an earlier attempt applied has old values to return:
+/// having none says that it was not applied. One that only removes (`REMOVE`, `DELETE`) says
+/// nothing by having none.
+fn updated_old(update: Option<&UpdateExpression>) -> OldValues {
+    let only_removes = update.is_some_and(|update| update.set.is_empty() && update.add.is_empty());
+    if only_removes { OldValues::PresentOrRemoved } else { OldValues::Present }
 }
 
 /// Says whether the answer to a later attempt settles nothing (see [`Unsettled`]).
@@ -608,9 +625,13 @@ fn settle_item_write(result: &Result<WriteItemOutput>, old_values: OldValues) ->
         Err(error) if error.kind() == Some(ErrorKind::ConditionalCheckFailed) => {
             Some(Unsettled::Condition(error.as_service().and_then(|service| service.item.clone())))
         }
-        Ok(output) if old_values == OldValues::Present && output.attributes.is_some() => {
+        Ok(output)
+            if matches!(old_values, OldValues::Present | OldValues::PresentOrRemoved)
+                && output.attributes.is_some() =>
+        {
             Some(Unsettled::OldValues(output.attributes.clone()))
         }
+        Ok(_) if old_values == OldValues::PresentOrRemoved => Some(Unsettled::Removed),
         Ok(output) if old_values == OldValues::Absent && output.attributes.is_none() => Some(Unsettled::Deleted),
         _ => settle_write(result, old_values),
     }
@@ -1316,6 +1337,13 @@ impl Client {
                         ),
                         None,
                     ),
+                    Unsettled::Removed => (
+                        format!(
+                            "the outcome is unknown: an attempt may have been applied ({earlier}), so what the \
+                             attributes it removed held is not known"
+                        ),
+                        None,
+                    ),
                     Unsettled::NoAnswer(_) if attempt == attempts => {
                         (format!("the outcome is unknown: the last attempt may have been applied ({earlier})"), None)
                     }
@@ -1385,16 +1413,15 @@ impl Client {
         if writes_nothing(&input) {
             return call!(self, UpdateItem, Some(&table), update_item(input); Safety::resendable());
         }
-        let resend = match &input.update_expression {
-            None => true,
-            Some(text) => {
-                let mut placeholders =
-                    Placeholders::new(&input.expression_attribute_names, &input.expression_attribute_values);
-                parse_update(text, &mut placeholders).is_ok_and(|update| is_idempotent(&update))
-            }
-        };
+        let update = input.update_expression.as_deref().map(|text| {
+            let mut placeholders =
+                Placeholders::new(&input.expression_attribute_names, &input.expression_attribute_values);
+            parse_update(text, &mut placeholders)
+        });
+        let resend = update.as_ref().is_none_or(|update| update.as_ref().is_ok_and(is_idempotent));
         let old_values = match input.return_values {
-            ReturnValues::AllOld | ReturnValues::UpdatedOld => OldValues::Present,
+            ReturnValues::AllOld => OldValues::Present,
+            ReturnValues::UpdatedOld => updated_old(update.as_ref().and_then(|update| update.as_ref().ok())),
             _ => OldValues::Trusted,
         };
         call!(self, UpdateItem, Some(&table), update_item(input);
@@ -2111,7 +2138,8 @@ impl Client {
     /// round, and one that fails with an error that is not retried, or with a clock skew error, stops it (requests in
     /// flight finish, no other is sent) with [`BatchWriteResult::error`] set. The call itself only
     /// fails when a chunk's task did not finish. Requests must not contain the same key twice
-    /// (DynamoDB rejects such a chunk).
+    /// (DynamoDB rejects such a chunk; two of one key in different chunks are sent in no set order,
+    /// so either may be the one stored).
     pub async fn batch_write(
         &self,
         requests: Vec<(String, WriteRequest)>,

@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload
 from dynamoxy import _core, _utils
 from dynamoxy._core import CoreClient, MemoryStore
 from dynamoxy._tokens import UsedUpTokens
-from dynamoxy._utils import LoopLocal, count, report_failure, seconds
+from dynamoxy._utils import LoopLocal, count, report_failure, request_identity, seconds
 from dynamoxy.errors import (
     AccessDeniedError,
     DynamoxyError,
@@ -69,6 +69,9 @@ _FORK_HOOK_REGISTERED = False
 
 # Events taken from the core at a time; a call's events are all delivered, in such batches.
 _DRAIN_BATCH = 1024
+
+# The writes DynamoDB takes in one BatchWriteItem request.
+BATCH_WRITE_LIMIT = 25
 
 # Native methods that accept `return_consumed_capacity`.
 _CAPACITY_METHODS = frozenset(
@@ -463,6 +466,7 @@ class Client:
         self._connect_lock = LoopLocal(asyncio.Lock)
         self._connect_guard = threading.Lock()
         self._key_attribute_cache: dict[tuple[str, str | None], tuple[str, ...]] = {}
+        self._undescribed: set[str] = set()  # tables whose DescribeTable was denied
         self._models: dict[type[Any], Repository[Any]] = {}
         self._pump_task: asyncio.Task[None] | None = None
         # Warns and stops the pump when an entered client is collected without close().
@@ -1048,6 +1052,45 @@ class Client:
             names += [name for name in (found.partition_key, found.sort_key) if name and name not in names]
         resolved = self._key_attribute_cache[(table, index)] = tuple(names)
         return resolved
+
+    async def _repeated_key(self, requests: Sequence[tuple[str, str, Mapping[str, Any]]]) -> tuple[int, int] | None:
+        """The positions of the first two writes of one key in a managed batch write, if any.
+
+        DynamoDB refuses two writes of one key in a request, so a batch that is one request is
+        left to it (``None``). In different requests it takes both, in no set order. Looks up the
+        key attributes of each table once per client (``DescribeTable``); a table that the
+        application may not describe is not checked.
+        """
+        if len(requests) <= BATCH_WRITE_LIMIT:
+            return None
+        cached: set[str] = set()
+        keys: dict[str, tuple[str, ...]] = {}
+        for table in dict.fromkeys(table for table, _, _ in requests):
+            if table in self._undescribed:
+                continue
+            if (table, None) in self._key_attribute_cache:
+                cached.add(table)
+            try:
+                keys[table] = await self._key_attributes(table, None)
+            except ResourceNotFoundError:
+                continue  # its writes say so, and the other tables' are made or reported as ever
+            except AccessDeniedError as error:
+                if error.code != "AccessDeniedException":  # an expired or invalid token: renewed credentials may ask
+                    raise
+                self._undescribed.add(table)
+        seen: dict[tuple[str, Any], int] = {}
+        for position, (table, _, item) in enumerate(requests):
+            names = keys.get(table)
+            if names is None or any(name not in item for name in names):
+                continue  # DynamoDB refuses an item without its key
+            identity = (table, tuple(request_identity(item[name]) for name in names))
+            first = seen.setdefault(identity, position)
+            if first != position:
+                if table in cached:  # the table may have been made again since, with another key
+                    self._key_attribute_cache.pop((table, None), None)
+                    return await self._repeated_key(requests)
+                return first, position
+        return None
 
     # ---- factories ------------------------------------------------------------------------
 

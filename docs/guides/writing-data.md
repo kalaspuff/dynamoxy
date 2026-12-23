@@ -444,6 +444,9 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
   An `after_*` hook that fails stops the block too: its `AfterHookError` says that the item of `.key` was
   written, and so were the others of its flush, but not what came after them. Batch writes are unconditional,
   so writing the whole block again is safe while nobody else changed the items.
+- Raw items name no key: `Table.batch_write()` refuses two writes of one key with a `ValidationError` that
+  gives their positions, and so does the flush of a batch writer that was given a `put_item()` without `key=`
+  ([low-level access](low-level-access.md#batches-of-raw-items)).
 - Refused for models with unique attributes (use transactions or single writes).
 - `before_save` hooks run for batch puts; conditions and versions do not apply.
 
