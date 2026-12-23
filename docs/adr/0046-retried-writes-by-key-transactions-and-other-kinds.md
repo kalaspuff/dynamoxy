@@ -125,12 +125,14 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   refuses its next write. One without a version is known to be behind (`ModelState.behind`, the
   item it was last known to hold): its next `save()` or `put()` alone first reads the item and puts
   only the fields the application changed since that item on top, also those it changed before the
-  update. Until that write answers the instance stays as it was, as for any settling write. Batch
+  update, and with a version only while the item still holds the instance's. Until that write answers the instance stays as it was, as for any settling write. Batch
   puts and the puts and saves of a transaction, which settle nothing, refuse it. Refusing
   every write until a `refresh()` was the alternative: safe too, but it fails a handler for what one
   read answers. Only a caller that was told that the write was applied leaves an instance behind: a
   write that was cut stays pending, which is enough to settle it. An instance that
-  holds only the fields a projection read stays so until a write answers.
+  holds only the fields a projection read stays so until a write answers. One that was never loaded,
+  or that had a cut put or save pending which was not settled when it fell behind, is refused by its
+  own puts and saves too: nothing tells what the application changed.
 * The call that settles a pending write and writes again on top of it runs its `before_*`
   hooks once, before the write that found the earlier one, as it runs its `after_*` hooks once
   (one call, one run of each hook; the first version ran the `before_*` hooks again for the

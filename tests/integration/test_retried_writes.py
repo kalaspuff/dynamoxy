@@ -1776,3 +1776,143 @@ async def test_a_transaction_with_a_token_refuses_an_instance_whose_cut_update_i
     await counters.refresh(counter)
     await client.transaction(token=t("req-1")).update(counter, Counter.hits.add(1)).commit()
     assert (counter.hits, await _hits(client)) == (2, 2)
+
+
+async def test_a_patch_that_settles_a_cut_save_is_made_when_hooks_fail(client: dynamoxy.Client) -> None:
+    """The save's ``after_save`` hook does not run for the patch, so that its error cannot stop the patch."""
+    late, memos = await _late(client, HookedMemo), client.model(HookedMemo)
+    memo = await memos.create(HookedMemo(memo_id="m1", note="0"))
+    memo.note = "saved"
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await memos.save(memo)
+
+    @client.hook("after_save", HookedMemo)
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        raise RuntimeError("the hook's")
+
+    await memos.patch(memo, {"seen": 1}, fields={"seen"})
+    stored = await memos.get_or_raise(HookedMemo.memo_id.eq("m1"), consistent=True)
+    assert (stored.note, stored.seen) == (memo.note, memo.seen) == ("saved", 1)
+
+
+@pytest.mark.parametrize("retry", ["the same", "another"])
+async def test_an_instance_catches_up_after_two_reads_of_its_item_failed(client: dynamoxy.Client, retry: str) -> None:
+    """The first left it without its stored copy, by which its own changes are known."""
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    counter.log = ["mine"]
+    late.script = ["applied, read cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+    same = retry == "the same"
+    late.next_read, late.reads_before = dynamoxy.ThrottlingError("slow down"), 0 if same else 1
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match="was applied"):
+        await counters.update(counter, Counter.hits.add(1 if same else 10), token=t("req-1" if same else "req-2"))
+    assert (counter.hits, counter.log) == (0, ["mine"])
+    await counters.save(counter)
+    stored = await counters.get_or_raise(Counter.counter_id.eq("c1"), consistent=True)
+    assert (counter.hits, counter.log) == (stored.hits, stored.log) == (1 if same else 11, ["mine"])
+
+
+@pytest.mark.parametrize("kind", ["save", "put"])
+async def test_hooks_run_on_what_an_instance_behind_its_item_saves(client: dynamoxy.Client, kind: str) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1"))
+    late.script = ["applied, read refused"]
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+    seen: list[int] = []
+
+    @client.hook("before_save", Counter)
+    def strip(instance: Counter, _context: dynamoxy.HookContext) -> None:
+        seen.append(instance.hits)
+        if instance.log == ["refused"]:
+            raise RuntimeError("the hook's")
+        instance.log = [entry.strip() for entry in instance.log]
+
+    counter.log = ["refused"]
+    with pytest.raises(RuntimeError, match="the hook's"):
+        await getattr(counters, kind)(counter)
+    counter.log = [" padded "]
+    await getattr(counters, kind)(counter)
+    stored = await counters.get_or_raise(Counter.counter_id.eq("c1"), consistent=True)
+    assert (counter.log, counter.hits) == (stored.log, stored.hits) == (["padded"], 1)
+    assert seen == [1, 1]
+
+
+@pytest.mark.parametrize("then", ["", "another writer's update", "another unread update"])
+async def test_a_field_set_back_after_a_cut_save_of_an_instance_behind_its_item_is_saved(
+    client: dynamoxy.Client, then: str
+) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    counter = await counters.create(Counter(counter_id="c1", log=["new"]))
+    late.script = ["applied, read refused"]
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+    counter.log = ["open"]
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await counters.save(counter)
+    if then == "another writer's update":
+        await counters.update(Counter.counter_id.eq("c1"), Counter.hits.add(10))
+    elif then:
+        late.script = ["applied, read refused"]
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match="was applied"):
+            await counters.update(counter, Counter.hits.add(10), token=t("req-2"))
+        counter.log = ["new"]
+        with pytest.raises(ValueError, match="refresh"):  # nothing tells whether the save was applied
+            await counters.save(counter)
+        await counters.refresh(counter)
+    counter.log = ["new"]
+    await counters.save(counter)
+    stored = await counters.get_or_raise(Counter.counter_id.eq("c1"), consistent=True)
+    assert (stored.log, stored.hits) == (counter.log, counter.hits) == (["new"], 11 if then else 1)
+
+
+class NamedSlip(Model, table="retried-named-slips"):
+    """A version and a unique field."""
+
+    slip_id: Attr[str] = partition_key()
+    name: Attr[str] = field(unique=True)
+    title: Attr[str] = field(default="old")
+    version: Attr[str] = dynamoxy.version()
+
+
+@pytest.mark.parametrize("another", [False, True])
+async def test_an_evaluated_answer_with_a_version_is_saved_only_over_that_version(
+    client: dynamoxy.Client, another: bool
+) -> None:
+    late, slips = await _late(client, NamedSlip), client.model(NamedSlip)
+    key = NamedSlip.slip_id.eq("s1")
+    await slips.create(NamedSlip(slip_id="s1", name="a"))
+    late.script = ["applied, read refused"]
+    slip = await slips.update(key, NamedSlip.name.set("b"))
+    assert late.next_read is None  # it was not read back
+    if another:
+        await slips.update(key, NamedSlip.title.set("another writer's"))
+    slip.title = "mine"
+    if another:
+        with pytest.raises(dynamoxy.VersionConflictError):
+            await slips.save(slip)
+    else:
+        await slips.save(slip)
+    stored = await slips.get_or_raise(key, consistent=True)
+    assert stored.title == ("another writer's" if another else "mine")
+
+
+@pytest.mark.parametrize("by_key", [False, True])
+async def test_an_instance_never_loaded_and_behind_its_item_is_refused_while_the_item_is_stored(
+    client: dynamoxy.Client, by_key: bool
+) -> None:
+    late, counters = await _late(client, Counter), client.model(Counter)
+    await counters.create(Counter(counter_id="c1"))
+    counter = Counter(counter_id="c1")
+    late.script = ["applied, read refused"]
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await counters.update(counter, Counter.hits.add(1), token=t("req-1"))
+    with pytest.raises(ValueError, match="refresh"):
+        await counters.save(counter)
+    await counters.delete(Counter.counter_id.eq("c1") if by_key else counter)
+    await counters.save(counter)
+    assert await _hits(client) == counter.hits == 0

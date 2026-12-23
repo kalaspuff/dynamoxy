@@ -772,7 +772,8 @@ class ModelState:
         behind: The item that an instance was last known to hold, when an update of it is known to
             have been applied and could not be read back (``{}``: it was never loaded). ``put()``
             and ``save()`` read the item first then, and change only what the application changed
-            since this one; other writes of the whole item refuse the instance (ADR 0046).
+            since this one, which nothing tells of an instance that was never loaded: those, like
+            other writes of the whole item, refuse it (ADR 0046).
     """
 
     stored: dict[str, Any] | None = None
