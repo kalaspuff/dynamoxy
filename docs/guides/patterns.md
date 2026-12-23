@@ -275,7 +275,9 @@ summary item in the same transaction as the write keeps them consistent and make
   backfill with a scan job (`scan().segment(i, n)` per worker, `save()` each item).
 - Items the new model cannot decode (a required field missing, a value its enum lacks): hooks
   run only after a successful decode, and a model scan raises `ItemDecodeError` at the first such
-  item. Scan the table's dicts (`repository.table.scan().segment(i, n)`), convert each one,
+  item (`scan().on_decode_error(handler)` reads the others and gives such items to `handler`,
+  [items that do not decode](reading-data.md#items-that-do-not-decode)). To rewrite them, scan the
+  table's dicts (`repository.table.scan().segment(i, n)`), convert each one,
   bind it with `repository.from_item(converted)` keeping its `version` (so `save()` checks the
   version; an item without one is saved only while it still has none), call
   `instance.validate()` (reads check no constraints), and `save(condition=...)` on the old
