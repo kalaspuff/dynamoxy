@@ -173,7 +173,7 @@ class Account(Model, table="accounts"):
     address: Attr[Address | None] = field(default=None)
     labels: Attr[dict[str, str]] = field(default_factory=dict)
     legacy_name: Attr[str | None] = field(default=None, attribute_name="name")  # stored as "name"
-    country: Attr[str] = field(default="SE", immutable=True)  # changes of a stored value are rejected
+    country: Attr[str] = field(default="SE", immutable=True)  # changes of a loaded value are rejected
 
 
 class Entry(Model, table="ledger"):
@@ -198,7 +198,7 @@ Automatic fields are set by dynamoxy and are not constructor arguments:
 
 | Specifier | Value |
 | --- | --- |
-| `dynamoxy.created_at()` | `datetime` of the first write |
+| `dynamoxy.created_at()` | `datetime` of the first write (a `put()` of a new instance over a stored item sets it again) |
 | `dynamoxy.updated_at()` | `datetime` of every write |
 | `dynamoxy.version()` | `str`, a random token, new on every write; enables optimistic locking |
 
@@ -1531,7 +1531,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `connect_timeout` | `3.1` | Connection establishment |
 | `max_connections` | `128` | Requests in flight (and HTTP connections) per client; calls beyond it wait for a slot (`request.queued`) for at most the attempt's `timeout` (then a retryable `TransportError` that sent nothing), never past `total_timeout`. Raise it for very high concurrency per process |
 | `connection_idle_timeout` | `30.0` | Idle connections closed after this, so none that a frozen Lambda environment lost is reused (in Lambda, `await client.wait_for_hooks()` before each invocation's `asyncio.run()` ends, so async event hooks finish) |
-| `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths; more attempts for batch jobs |
+| `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths (with `batch_max_rounds=1` for managed batches); more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | The time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
 | `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left; `request.gave_up` says `reason="deadline"` |
 | `RetryPolicy(budget=..., throttle_base_delay=..., throttle_max_delay=...)` | `500`, `1.0`, `20.0` | The client-wide retry budget (retries stop when an outage spends it; conflicts on a hot item take nothing from it; `None` disables it) and the longer backoff after throttling and between rounds of unprocessed batch items |
@@ -1539,7 +1539,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `table_prefix`, `table_names` | none | Environments sharing an account (section 10) |
 | `consumed_capacity` | `"TOTAL"` | `"INDEXES"` for per-index costs, `"NONE"` to skip reporting |
 | `batch_concurrency`, `batch_max_rounds` | `4`, `8` | Large batch jobs |
-| `slow_operation_threshold` | none | Emit `request.slow` events for slow calls |
+| `slow_operation_threshold` | none | Emit `request.slow` events for slow requests (each one of a managed batch, not the batch) |
 | `telemetry` | `Telemetry()` | `None` to disable OpenTelemetry spans and metrics |
 | `logging` | every event to `dynamoxy.*` loggers | Levels per kind, disabled kinds, structured fields |
 | `event_buffer` | `10000` | Very bursty hooks |
@@ -1638,13 +1638,13 @@ DynamoxyError
 | `ThrottlingError` | Throughput exceeded after every retry; `.reasons` (`ThrottlingReason`: `.reason` such as `TableWriteKeyRangeThroughputExceeded`, `.resource` the table or index ARN) says which limit | Back off; a `KeyRange` reason is a hot partition key (spread the keys), others need more capacity |
 | `ReplicatedWriteConflictError` | A write to a multi-Region strongly consistent global table met a write of the same item in another Region, after every retry; nothing was applied | Retry later; route an item's writes to one Region |
 | `LimitExceededError` | Too many control-plane operations at once (after retries), one online index at a time per table, or a quota (tables, tags) | Wait for other table changes, or raise the quota |
-| `ResourceNotFoundError` | The table or index does not exist; the message names the table (with model, logical name and `table_prefix`) and where it looked, `.table` the physical name | Create it (`ensure_tables`), or fix `region`/`endpoint_url`/`table_prefix` |
+| `ResourceNotFoundError` | The table does not exist (a query of a missing index is a `ValidationError`); the message names the table (with model, logical name and `table_prefix`) and where it looked, `.table` the physical name | Create it (`ensure_tables`), or fix `region`/`endpoint_url`/`table_prefix` |
 | `ResourceInUseError` | The table exists or is being changed | Wait or skip |
 | `UnprocessedItemsError` | A batch left items unprocessed after every round, or a request of it failed (`.error`) | Retry `.unprocessed` later; check `.error` when `.retryable` is false |
 | `ItemDecodeError` | A stored item does not match its model (another type, a fraction in an `int`) | A server error (500), not the caller's input: fix the data, or declare the stored types (`int \| str`) |
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
 | `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (`.item`; not `.retryable`, and no `TransportError`); or an update by key with `token=` was, and reading its item back failed | Answer 504. Repeat the call with the same `token=`, or read the item, then decide; never repeat an increment blindly |
-| `CredentialsError`, `AccessDeniedError` | Missing credentials or IAM permissions | Fix configuration |
+| `CredentialsError`, `AccessDeniedError` | Missing credentials; missing IAM permissions, or expired or invalid credentials | Fix configuration |
 | `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first; `.retryable` is false once that retry was refused too) | Synchronize the clock (NTP) |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |
 
