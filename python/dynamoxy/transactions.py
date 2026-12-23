@@ -26,7 +26,6 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Never, Self, overload
 
-from dynamoxy._rewriting import sending
 from dynamoxy._utils import request_identity
 from dynamoxy.client import renewed_deadline
 from dynamoxy.errors import (
@@ -394,19 +393,16 @@ class Transaction:
             for plan in plans:
                 plan.token = self.token
             try:
-                with sending():
-                    await self.client.call(
-                        "transact_write_items",
-                        "TransactWriteItems",
-                        transact_items=operations,
-                        client_request_token=sent,
-                    )
+                await self.client.call(
+                    "transact_write_items",
+                    "TransactWriteItems",
+                    transact_items=operations,
+                    client_request_token=sent,
+                )
             except TransactionCanceledError as error:
                 if self.token is None or not self._applied_before(error, owners):
-                    if self.token is not None:
-                        error._sent_token = sent  # pyrefly: ignore[missing-attribute]  # ty: ignore[missing-attribute]
-                        if self._outdated(error, owners):
-                            self.client._used_up.used_up(self.token, sent)
+                    if self.token is not None and self._outdated(error, owners):
+                        self.client._used_up.used_up(self.token, sent)
                     self._explain(error, owners)
                     raise
                 # A repeat of a transaction with this idempotency token that DynamoDB no longer
@@ -441,7 +437,7 @@ class Transaction:
                 self._keep_pending(plans)
                 raise
         for planned in plans:
-            planned.note_applied()
+            planned.written = True
         # Every write was made: every instance is final before the first after_* hook runs, also
         # when a read-back (an update that checked no version) fails or is cancelled. A cancelled
         # one leaves the instances after it without a read-back (they forget their stored copy).

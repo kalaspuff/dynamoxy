@@ -5,9 +5,9 @@ Each segment of a parallel scan reads a page and rewrites its items one after th
 of a page was handled, so a run that ends anywhere continues from the last cursor it reported
 without missing an item; the items of the pages in progress are handled again.
 
-An item is written only while it is the item that was read: its attributes are compared (see
-:func:`unchanged`), and its version when it has one. When it is not, it is read again and given to the
-transform again.
+Each item is an :class:`~dynamoxy._editing.Edit`: ``save()`` writes the attributes that the transform changed,
+only while the item is the one that was read. When it is not, it is read again and given to the transform
+again.
 """
 
 from __future__ import annotations
@@ -16,66 +16,41 @@ import asyncio
 import copy
 import json
 import math
-import random
 from collections import deque
-from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from dynamoxy._editing import Edit, conflicts, written_as
 from dynamoxy._utils import maybe_await, stored_identity
 from dynamoxy.errors import (
     AfterHookError,
     ConditionalCheckFailedError,
     DynamoxyError,
-    ItemAlreadyExistsError,
     ItemCollectionSizeLimitExceededError,
     ItemDecodeError,
     ItemNotFoundError,
-    TransactionCanceledError,
-    TransactionConflictError,
-    UniqueConstraintError,
     ValidationError,
-    cancellation_reasons,
 )
 from dynamoxy.events import EventKind
-from dynamoxy.expressions import Condition, F, and_
 from dynamoxy.query import cursor_bytes, cursor_error, cursor_json, cursor_text, emit_decode_error
 from dynamoxy.results import RewriteResult
-from dynamoxy.schema import WRITE_ID_ATTRIBUTE
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     from dynamoxy.query import Scan
     from dynamoxy.repository import Repository
     from dynamoxy.schema import ModelSchema
 
 __all__ = [
-    "APPLIED_UPDATES",
-    "ATTEMPTS",
     "MAX_SEGMENTS",
     "ReadBudget",
     "Rewrite",
-    "conflict_delay",
-    "conflicts",
     "decode_rewrite_cursor",
     "encode_rewrite_cursor",
-    "sending",
-    "unchanged",
 ]
 
 #: The most segments of a rewrite: they run at once, and its cursor holds a place in each.
 MAX_SEGMENTS = 256
-
-#: The most attributes compared to tell that an item is unchanged. DynamoDB takes
-#: 300 operators in an expression: two for each attribute, and those ``save()`` adds itself.
-MAX_COMPARED = 100
-
-#: Times an item that other writers keep changing is written, each time from the item as stored
-#: then, and the bounds of the random delay between them.
-ATTEMPTS = 8
-_BASE_DELAY = 0.005
-_MAX_DELAY = 0.2
 
 #: How often a segment that waits for read capacity looks again at most, in seconds.
 _MIN_WAIT = 0.01
@@ -83,30 +58,6 @@ _MIN_WAIT = 0.01
 #: The most read units that a page of a scan costs (1 MB, eventually consistent), and an item (400 KB).
 _PAGE_UNITS = 128
 _ITEM_UNITS = 50
-
-
-def unchanged(schema: ModelSchema, stored: Mapping[str, Any]) -> Condition:
-    """The condition that an item is still ``stored``.
-
-    It compares the write id (which every model write changes), the attributes of the model's
-    fields, also the missing ones, and the other attributes ``stored`` has: the first
-    :data:`MAX_COMPARED` of them, in this order. What it cannot see is an attribute no field
-    declares that was added since by a write that left the write id: one that is not a model's, or
-    any on a model with ``write_ids=False``. A version is one of the fields, and not enough by itself:
-    applications that are not dynamoxy's do not change it.
-    """
-    assert schema.partition_key is not None
-    names = dict.fromkeys((WRITE_ID_ATTRIBUTE, *(spec.attribute for spec in schema.fields.values()), *stored))
-    keys = schema._key_attribute_set
-    parts: list[Condition] = [F(schema.partition_key.attribute).exists()]
-    for name in [name for name in names if name not in keys][:MAX_COMPARED]:
-        if name not in stored:
-            parts.append(F(name).not_exists())
-        elif stored[name] is None:
-            parts.append(F(name).is_type("NULL"))
-        else:
-            parts.append(F(name) == stored[name])
-    return and_(*parts)
 
 
 # ---- cursors --------------------------------------------------------------------------------
@@ -204,51 +155,6 @@ class ReadBudget:
 
 # ---- the rewrite ----------------------------------------------------------------------------
 
-#: The instances whose puts were applied, added by the repository before their ``after_save`` hooks
-#: run: a rewrite tells by it that an item was written although its ``save()`` raised.
-APPLIED_PUTS: ContextVar[list[Any] | None] = ContextVar("dynamoxy_applied_puts", default=None)
-
-
-#: The items (table and key) that updates changed, added as soon as each was applied: ``patch()`` tells by
-#: it that an error came after its write (an ``after_update`` hook's, an ``update()`` override's).
-APPLIED_UPDATES: ContextVar[list[Any] | None] = ContextVar("dynamoxy_applied_updates", default=None)
-
-
-@contextmanager
-def sending() -> Generator[None]:
-    """While a write is sent, the updates that middleware makes are not the ones ``patch()`` waits for."""
-    token = APPLIED_UPDATES.set(None)
-    try:
-        yield
-    finally:
-        APPLIED_UPDATES.reset(token)
-
-
-class _Loaded[M]:
-    """An item that was read, and a copy of it as stored.
-
-    What a write is compared with is copied before the application's code (validators, ``after_load``
-    hooks, the transform) runs.
-    ``refused`` is what an ``after_load`` hook raised.
-    """
-
-    __slots__ = ("before", "instance", "refused")
-
-    def __init__(self, instance: M, before: dict[str, Any], refused: Exception | None = None) -> None:
-        self.instance = instance
-        self.before = before
-        self.refused = refused
-
-
-class _Undecoded:
-    """A stored item (as it was before a validator saw it) that does not decode, and its error."""
-
-    __slots__ = ("error", "item")
-
-    def __init__(self, error: ItemDecodeError, item: dict[str, Any]) -> None:
-        self.error = error
-        self.item = item
-
 
 def _of_one_item(error: Exception) -> bool:
     """Whether ``error`` is about the item being rewritten, so that the others can still be.
@@ -270,21 +176,6 @@ def _of_one_item(error: Exception) -> bool:
             ItemNotFoundError,
             ItemCollectionSizeLimitExceededError,
         ),
-    )
-
-
-def conflict_delay(attempt: int) -> float:
-    """The seconds to wait before an item that other writers changed is written again, at random."""
-    return random.uniform(0, min(_MAX_DELAY, _BASE_DELAY * 2**attempt))  # noqa: S311
-
-
-def conflicts(error: DynamoxyError) -> bool:
-    """Whether a write failed because of another write of the item: reading the item again helps."""
-    if isinstance(error, TransactionCanceledError):
-        codes = {reason.code for reason in cancellation_reasons(error)}
-        return "TransactionConflict" in codes and codes <= {"TransactionConflict", "ConditionalCheckFailed", "None"}
-    return isinstance(error, (ConditionalCheckFailedError, TransactionConflictError)) and not isinstance(
-        error, (UniqueConstraintError, ItemAlreadyExistsError)
     )
 
 
@@ -324,6 +215,7 @@ class Rewrite[M]:
         max_read_units: float | None,
         page_size: int,
         consistent: bool,
+        keep_updated_at: bool,
         on_decode_error: Callable[[ItemDecodeError, dict[str, Any]], M | Awaitable[M | None] | None] | None,
         on_error: Callable[[Exception, M], object] | None,
         on_progress: Callable[[RewriteResult], object] | None,
@@ -334,8 +226,9 @@ class Rewrite[M]:
         self._on_decode_error = on_decode_error
         self._on_error = on_error
         self._on_progress = on_progress
+        self._keep_updated_at = keep_updated_at
         scan: Scan[Any] = repository.scan(consistent=consistent).page_size(page_size)
-        scan = scan._replace(decode=self._read_item, decode_page=None)
+        scan = scan._replace(decode=lambda item: item, decode_page=None)
         # Built (and the cursor of each checked) before any request.
         self._scans: list[Scan[Any]] = []
         for index, place in enumerate(places):
@@ -408,29 +301,6 @@ class Rewrite[M]:
                 },
             )
 
-    def _read_item(self, item: dict[str, Any]) -> _Loaded[M] | _Undecoded:
-        """A stored item to rewrite.
-
-        Raises:
-            ItemDecodeError: It does not decode, and there is no ``on_decode_error``.
-        """
-        repository = self._repository
-        # Before the model sees it: its validators and hooks may change nested values in place.
-        before = copy.deepcopy(item)
-        try:
-            instance = repository._decode_own(item)
-            try:
-                repository._run_after_load(instance)
-            except ItemDecodeError:
-                raise
-            except Exception as error:  # noqa: BLE001 - the application's code: on_error decides
-                return _Loaded(instance, before, error)
-        except ItemDecodeError as error:
-            if self._on_decode_error is None:
-                raise
-            return _Undecoded(error, before)
-        return _Loaded(instance, before)
-
     async def _segment(self, index: int) -> None:
         """Rewrites a segment from its place to its end, page by page."""
         scan = self._scans[index]
@@ -457,90 +327,91 @@ class Rewrite[M]:
                 return
             scan = scan.after(page.cursor)
 
-    async def _item(self, item: _Loaded[M] | _Undecoded) -> None:
+    async def _item(self, item: dict[str, Any]) -> None:
         """Rewrites one item, and counts what became of it."""
+        changed: Any = None  # what is saved: on_error is given it
+
+        async def change(item: dict[str, Any]) -> tuple[M, dict[str, Any], dict[str, Any]] | None:
+            nonlocal changed
+            made = await self._changed(item)
+            if made is None:
+                return None
+            changed, base = made
+            return changed, base, {}  # what an after_load hook upgraded is written
+
+        edit = Edit(self._repository, keep_updated_at=self._keep_updated_at)
+        failure = await edit.run(item, change)
+        if failure is not None:
+            await self._fail(failure, changed, written=edit.written)
+        elif edit.written:
+            self._written += 1
+        elif edit.gone or edit.state is not None:  # deleted meanwhile, or nothing to write
+            self._skipped += 1
+
+    async def _changed(self, item: dict[str, Any]) -> tuple[M, dict[str, Any]] | None:
+        """What the application's functions make of a stored item, for :meth:`Edit.run`.
+
+        ``None``: there is nothing to save, and the item was counted.
+
+        Raises:
+            ItemDecodeError: It does not decode, and there is no ``on_decode_error``.
+        """
         repository = self._repository
         schema = repository.schema
-        for attempt in range(1, ATTEMPTS + 1):
-            if isinstance(item, _Undecoded):
-                assert self._on_decode_error is not None
-                key = schema.key_values(item.item)
-                condition = unchanged(schema, item.item)
-                changed = await maybe_await(self._on_decode_error(item.error, copy.deepcopy(item.item)))
-                if changed is None:
-                    self._failed += 1
-                    table = repository.table_name
-                    emit_decode_error(repository.client, item.error, table=table, operation="Scan")
-                    return
-                self._check_returned(changed, key, "on_decode_error")
-                if not _same_key(schema, item.item, changed):
-                    # Its save() cannot tell: the instance was made from the converted item.
-                    name = repository.model_class.__name__
-                    refused = ValueError(
-                        f"rewrite(): on_decode_error changed a value that the key of this {name} is made from, and "
-                        "DynamoDB cannot change keys: create the item with its new key and delete the old one"
-                    )
-                    await self._fail(refused, changed)
-                    return
-            else:
-                instance, before = item.instance, item.before
-                if item.refused is not None:
-                    await self._fail(item.refused, instance)
-                    return
-                stored = repository._stored(instance)
-                assert stored is not None
-                key = schema.key_values(stored)
-                try:
-                    changed = await maybe_await(self._transform(instance))
-                except Exception as error:  # noqa: BLE001 - the application's code: on_error decides
-                    await self._fail(error, instance)
-                    return
-                if changed is None:
-                    self._skipped += 1
-                    return
-                self._check_returned(changed, key, "the transform")
-                current = repository._stored(changed)
-                version = schema.version_field
-                tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
-                if current and any(current.get(name) != before.get(name) for name in tells):
-                    condition = unchanged(schema, current)  # the transform wrote or refreshed the instance itself
-                else:
-                    condition = unchanged(schema, before)
-            failure = await self._save(changed, condition)
-            if failure is None:
-                return
-            if attempt > 1:
-                await asyncio.sleep(conflict_delay(attempt))
-            raw = await repository._get_raw(key)
-            if raw is None or repository._not_own(raw):
-                self._skipped += 1  # deleted meanwhile: it stays deleted
-                return
-            if attempt == ATTEMPTS:
-                failure.add_note(
-                    f"rewrite(): the item changed during each of {ATTEMPTS} attempts. If no other writer changes it "
-                    "that often, the function writes it itself: it must only change the instance and return it, or "
-                    "return None after writing the item in another way."
-                )
-                await self._fail(failure, changed)
-                return
-            item = self._read_item(raw)
-
-    async def _save(self, instance: M, condition: Condition) -> DynamoxyError | None:
-        """Writes an item and counts it: ``None``, or the conflict with another write of the item."""
-        applied: list[Any] = []
-        token = APPLIED_PUTS.set(applied)
+        key = schema.key_values(item)
+        # A copy, before the model sees it: its validators and hooks may change nested values in place.
+        before = copy.deepcopy(item)
         try:
-            await self._repository.save(instance, condition=condition)
-        except Exception as error:  # noqa: BLE001 - raised by _fail() where it is not the item's
-            written = any(one is instance for one in applied)  # what failed came after: an after_save hook
-            if not written and isinstance(error, DynamoxyError) and conflicts(error):
-                return error
-            await self._fail(error, instance, written=written)
-        else:
-            self._written += 1
-        finally:
-            APPLIED_PUTS.reset(token)
-        return None
+            instance = repository._decode_own(item)
+            try:
+                repository._run_after_load(instance)
+            except ItemDecodeError:
+                raise
+            except Exception as error:  # noqa: BLE001 - the application's code: on_error decides
+                await self._fail(error, instance)
+                return None
+        except ItemDecodeError as error:
+            if self._on_decode_error is None:
+                raise
+            return await self._converted(error, before, key)
+        try:
+            changed = await maybe_await(self._transform(instance))
+        except Exception as error:  # noqa: BLE001 - the application's code: on_error decides
+            await self._fail(error, instance)
+            return None
+        if changed is None:
+            self._skipped += 1
+            return None
+        self._check_returned(changed, key, "the transform")
+        # Another table's item is not the one that this one holds.
+        current = None if repository._elsewhere(schema.state(changed)) else repository._stored(changed)
+        if current and written_as(schema, current) != written_as(schema, before):
+            # The transform wrote or refreshed the instance itself, or made or kept it from another copy of the item.
+            return changed, copy.deepcopy(current)
+        return changed, before
+
+    async def _converted(
+        self, error: ItemDecodeError, item: dict[str, Any], key: dict[str, Any]
+    ) -> tuple[M, dict[str, Any]] | None:
+        """What ``on_decode_error`` makes of an item that does not decode (as :meth:`_changed`)."""
+        repository = self._repository
+        assert self._on_decode_error is not None
+        changed = await maybe_await(self._on_decode_error(error, copy.deepcopy(item)))
+        if changed is None:
+            self._failed += 1
+            emit_decode_error(repository.client, error, table=repository.table_name, operation="Scan")
+            return None
+        self._check_returned(changed, key, "on_decode_error")
+        if not _same_key(repository.schema, item, changed):
+            # Its save() cannot tell: the instance was made from the converted item.
+            name = repository.model_class.__name__
+            refused = ValueError(
+                f"rewrite(): on_decode_error changed a value that the key of this {name} is made from, and "
+                "DynamoDB cannot change keys: create the item with its new key and delete the old one"
+            )
+            await self._fail(refused, changed)
+            return None
+        return changed, item
 
     def _check_returned(self, changed: Any, key: dict[str, Any], who: str) -> None:
         """Refuses a result that is not the item given: saved, it would write another item, or none."""

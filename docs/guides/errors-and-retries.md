@@ -486,8 +486,7 @@ What a repeat of a *refused* write gets depends on its request:
   made once its condition holds.
 - **Another request** (a new timestamp) is refused until the 10 minutes are over, though nothing was
   written: "not enough money" cannot be asked again with the same token once there is some.
-- **After a `VersionConflictError`** (also a `patch()` that met another writer, and a transaction canceled for
-  a version), the client that was told of it goes on with the same token for a minute: load the item again
+- **After a `VersionConflictError`** (also a transaction canceled for a version), the client that was told of it goes on with the same token for a minute: load the item again
   and make the call again. The refused request cannot be applied any more, so this never applies it twice.
 
 A delete leaves no item to tell. An item that is gone answers the repeat of a delete, and of a transaction

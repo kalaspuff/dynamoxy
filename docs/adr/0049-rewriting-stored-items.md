@@ -1,6 +1,7 @@
 # 0049: Rewriting stored items
 
-Status: Accepted
+Status: Accepted. Amended by [ADR 0057](0057-edits-write-what-changed.md): the `save()` writes only the attributes
+that changed, and nothing for an item that did not.
 
 ## Context
 

@@ -135,7 +135,10 @@ jobs:
         machine:
           - test_model_invariants.py::TestMembers
           - test_model_invariants.py::TestPydanticMembers
+          - test_model_invariants.py::TestRuledMembers
+          - test_model_invariants.py::TestRuledPydanticMembers
           - test_single_table_invariants.py::TestSingleTable
+          - test_single_table_invariants.py::TestRuledSingleTable
           - test_backend_differential.py::test_backends_agree
     env:
       UV_LOCKED: "1"

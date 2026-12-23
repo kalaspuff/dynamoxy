@@ -8,9 +8,10 @@ they are :class:`CheckedSet` actions, whose validators the planner of the update
 time (a validator that normalizes a value need not give the same result for its own).
 
 Rules that need the whole item (model validators) and ``before_save`` hooks, which may change what is
-stored (encrypt a field, normalize it), cannot run on a field's value alone. For models with either, both
-functions go through :func:`_as_saved`: the actions store what a ``save()`` of the changed instance would,
-and an item that the model could not read back is refused.
+stored (encrypt a field, normalize it), cannot run on a field's value alone. For models with either,
+``patch()`` changes the item as loaded and saves it (:mod:`dynamoxy._editing`, ADR 0057), and ``changes()``
+goes through :func:`_as_saved`: its actions store what a ``save()`` of the changed instance would, and an
+item that the model could not read back is refused.
 """
 
 from __future__ import annotations
@@ -40,7 +41,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ALL_FIELDS",
-    "CREATED",
     "EMPTY_PATCH",
     "AllFields",
     "CheckedSet",
@@ -49,7 +49,8 @@ __all__ = [
     "changes",
     "missing_for_upsert",
     "patch_actions",
-    "patched_actions",
+    "patched",
+    "read_back",
     "whole_rules",
 ]
 
@@ -68,11 +69,6 @@ ALL_FIELDS: Final[Literal[AllFields.ALL_FIELDS]] = AllFields.ALL_FIELDS
 #: ``update()`` refuses such a call from anyone else: ``user.name = "Ada"; await user.update()``
 #: would lose the change. Not an argument, which overrides of ``update()`` would have to know.
 EMPTY_PATCH: ContextVar[bool] = ContextVar("dynamoxy_empty_patch", default=False)
-
-#: The item that a patch creates, as an instance that its ``before_save`` hooks ran on, with the first action of
-#: that patch, by which the planner knows its update. What the actions leave alone is as this instance has it:
-#: the caller's instance still holds what a hook removed (a password it hashed), and so do defaults.
-CREATED: ContextVar[tuple[UpdateAction, Any] | None] = ContextVar("dynamoxy_created", default=None)
 
 #: How much of a name that is no field's error messages show: it comes from the request.
 _SHOWN_NAME = 64
@@ -139,6 +135,23 @@ def _shown_name(key: object) -> str:
     text = key if isinstance(key, str) else f"<{type(key).__name__}>"
     short = text if len(text) <= _SHOWN_NAME else f"{text[:_SHOWN_NAME]}..."
     return short if text.isidentifier() or not isinstance(key, str) else repr(short)
+
+
+def read_back(
+    schema: ModelSchema, item: Mapping[str, Any], repository: Repository[Any], named: Mapping[str, str] | None = None
+) -> Any:
+    """What a read of ``item`` gives once it is stored. ``named``: how messages call fields.
+
+    Raises:
+        ValidationError: The model could not read it.
+    """
+    try:
+        return _read(schema, _as_stored(item), repository)
+    except ItemDecodeError as error:
+        problems = [FieldError((named or {}).get(one.path, one.path), one.message) for one in error.errors]
+        raise _refused(
+            schema, problems or [FieldError("__model__", f"the model could not read the item back: {error}")]
+        ) from None
 
 
 def _checked(schema: ModelSchema, spec: FieldSpec, value: Any) -> Any:
@@ -238,9 +251,12 @@ class Given:
 
 
 def patch_actions(
-    schema: ModelSchema, values: Mapping[str, Any], fields: Fields
+    schema: ModelSchema, values: Mapping[str, Any], fields: Fields, *, whole: bool = False
 ) -> tuple[list[UpdateAction], dict[str, Given]]:
     """The update actions of a dict of field values, and what it gives, by field name.
+
+    ``whole``: the item is validated with the values in it. Those that pydantic validates with the help of
+    the other fields (``ValidationInfo``) are left to that.
 
     Raises:
         ValidationError: Every name that is refused and every value that is invalid (``.errors``).
@@ -281,6 +297,9 @@ def patch_actions(
             errors.append(FieldError(shown, problem, value))
             continue
         named[spec.name] = shown
+        if whole and spec.name in getattr(schema.adapter, "informed", ()):
+            given[spec.name] = Given(shown, value, None)
+            continue
         try:
             encoded = _checked(schema, spec, value)
         except (ValueError, TypeError, ArithmeticError) as error:
@@ -474,13 +493,7 @@ def _as_saved(
             item[attribute] = encoded
     if errors:
         raise _refused(schema, errors)
-    try:
-        back = _held(schema, _read(schema, _as_stored(item), repository), item)
-    except ItemDecodeError as error:
-        problems = [FieldError(named.get(problem.path, problem.path), problem.message) for problem in error.errors]
-        raise _refused(
-            schema, problems or [FieldError("__model__", f"the model could not read the item back: {error}")]
-        ) from None
+    back = _held(schema, read_back(schema, item, repository, named), item)
     actions: list[UpdateAction] = []
     for attribute, (spec, encode, encoded, value) in encodings.items():
         if spec.name not in named and (
@@ -502,86 +515,30 @@ def _as_saved(
     return actions
 
 
-async def patched_actions(
-    repository: Repository[Any],
-    target: Any,
-    given: Mapping[str, Given],
-    base: dict[str, Any] | None,
-) -> tuple[list[UpdateAction], Any]:
-    """The actions of a patch for a model with rules or hooks of the whole item, and the changed instance.
-
-    They are made for the item ``base``, as loading it, assigning the values and saving it would store them:
-    ``after_load`` hooks, every validator on the changed instance, ``before_save`` hooks. ``None`` for ``base``:
-    the patch creates the item.
+def patched[M](schema: ModelSchema, instance: M, given: Mapping[str, Given]) -> M:
+    """``instance``, as loaded, with the values of a patch assigned (a pydantic model's: validated as a whole).
 
     Raises:
-        ItemDecodeError: The model cannot read the item as it is stored.
-        ValidationError: The model refuses the changed item (``.errors``, by the names in the data).
+        ValidationError: Pydantic refuses the changed item (``.errors``, by the names in the data).
     """
-    schema = repository.schema
-    instance = repository._own(target)
-    if base is not None:
-        loaded = _read(schema, copy.deepcopy(base), repository)
-    elif instance is not None:
-        loaded = _copied(schema, instance)  # an upsert creates the item with its other values
-    else:
-        loaded = None
-    held = _held(schema, loaded, base) if base is not None else {}
-    named = {name: entry.shown for name, entry in given.items()}
+    adapter: Any = schema.adapter
     # New values for each attempt: validators and hooks may change them in place.
-    problems: list[FieldError]
-    if getattr(schema.adapter, "replaced", None) is not None:
-        adapter: Any = schema.adapter
-        values = {name: copy.deepcopy(entry.value) for name, entry in given.items()}
-        if loaded is not None:
-            candidate, problems = adapter.replaced(loaded, values)
-        else:
-            candidate, problems = adapter.constructed({**_key_values(repository, target), **values})
+    if getattr(adapter, "replaced", None) is not None:
+        changed, problems = adapter.replaced(
+            instance, {name: copy.deepcopy(entry.value) for name, entry in given.items()}
+        )
         if problems:
+            shown = {name: entry.shown for name, entry in given.items()}
             raise _refused(
-                schema, [FieldError(named.get(one.path, one.path), one.message, one.value) for one in problems]
+                schema, [FieldError(shown.get(one.path, one.path), one.message, one.value) for one in problems]
             )
-    else:
-        values = {
-            name: schema.fields[name].codec.decode(None)
-            if entry.encoded is None
-            else schema.decode_values({schema.fields[name].attribute: copy.deepcopy(entry.encoded)})[name]
-            for name, entry in given.items()
-        }
-        if loaded is not None:
-            candidate = loaded
-            for name, value in values.items():
-                schema.adapter.set(candidate, name, value)
-        else:
-            made = {spec.name: _initial(spec) for spec in schema.fields.values() if not spec.default_factory_takes_data}
-            made.update(_key_values(repository, target))
-            made.update(values)
-            schema._fill_value_defaults(made)
-            candidate = schema.adapter.load(made)
-    hooks = repository.client.hooks
-    if hooks.has("before_save", repository.model_class):
-        await hooks.run("before_save", candidate, repository._context("update"))
-    if base is None:
-        # Every field is new: the defaults that the validators and hooks saw are the ones stored.
-        for spec in schema.fields.values():
-            given_by_key = spec.name in schema._key_template_fields
-            if not given_by_key and not spec.set_on_writes and schema.adapter.get(candidate, spec.name) is not None:
-                named.setdefault(spec.name, spec.name)
-    item = base if base is not None else repository._write_key(target)
-    return _as_saved(schema, item, held, candidate, named, repository), candidate
-
-
-def _key_values(repository: Repository[Any], target: Any) -> dict[str, Any]:
-    """The field values that a key gives."""
-    return {**repository._key_field_values(target), **repository._field_values_of(target)}
-
-
-def _initial(spec: FieldSpec) -> Any:
-    """The value of a field that nothing gives, in a new native instance."""
-    if spec.set_on_writes or spec.template is not None:
-        return None
-    value = spec.initial()
-    return None if value is MISSING else value
+        return changed
+    for name, entry in given.items():
+        spec = schema.fields[name]
+        stored = {spec.attribute: copy.deepcopy(entry.encoded)}
+        value = spec.codec.decode(None) if entry.encoded is None else schema.decode_values(stored)[name]
+        adapter.set(instance, name, value)
+    return instance
 
 
 # ---- the changes of an instance -----------------------------------------------------------------

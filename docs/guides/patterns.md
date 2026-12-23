@@ -333,7 +333,7 @@ summary item in the same transaction as the write keeps them consistent and make
 ### Rewriting stored items
 
 `Repository.rewrite()` runs a backfill: it scans the model's items, gives each to a function, and
-saves what the function returns. Deploy code that reads both shapes and writes the new one first,
+saves what the function returns, writing only the attributes that changed. Deploy code that reads both shapes and writes the new one first,
 so that nothing brings the old shape back.
 
 <!-- example: setup
@@ -405,25 +405,53 @@ counter would add it twice. A cursor of `None` means that the whole table was ha
 returns it, and does not write that same item in another way: not with `save()`, an update by key, a
 transaction or a batch. Such a write can look like another writer's; the function is then given the item
 again, up to 8 times, and the rewrite of the item fails with a `ConditionalCheckFailedError` or a
-`VersionConflictError`. A function that has to write the item itself returns `None`. What it does to
+`VersionConflictError`. A function that has to write the item itself returns `None`. One that returns another instance than
+it was given, such as `repository.from_item(copy)`, is refused in the same way when the `_wid` or the version of that copy is not
+the stored item's, or is missing (`to_item()` has no `_wid`): to restore a backup, set the fields of the given instance. What it does to
 other items must bear being repeated: `put()` a copy, rather than add 1 to a total.
 
 **Other writers** keep their changes. An item is written only while it is the item that was read; one
 that changed is read again and given to the function again (up to 8 times), and one that was deleted
 stays deleted. What tells is the write id, which every write of a dynamoxy model changes, the version
-if there is one, the attributes of the fields (missing ones too) and the other attributes the item
-had, 100 attributes at most.
+if there is one, and up to 100 attributes: those that change, those of the other fields (missing ones too), and the
+others that the item had.
 
-A change between the read and the write by a writer that **leaves the write id** (and the version) is
-not seen, and is lost, in two places: an attribute that **no field declares** and the item did not have,
-and any attribute past the 100 compared. If an application that is not dynamoxy's keeps
-writing the table, declare every attribute it writes; if you cannot know them all, make the change in
-the function with an update by key, on condition that what it was computed from is unchanged, and
-return `None`: an update leaves the attributes it does not name alone.
+Only what changed is written, so an attribute that no field declares stays, also when another application added it a moment
+ago. Two limits are left, both for writers that **leave the write id** (other tools and applications,
+`client.table(...)`, PartiQL, models with `write_ids=False`, batch writes of dynamoxy before 0.9):
 
-Writes that leave the write id are those of other tools and applications,
-of `client.table(...)` and PartiQL, of models with `write_ids=False`, and the batch writes
-(`batch_put()`, `batch_writer()`) of processes that still run dynamoxy before 0.9.
+- When they change an attribute that is not among the 100 compared, the function is not called again. The attribute is kept, unless
+  the function changes it too: of more than about 100 changes to one item, those past the 100 replace theirs. If the function reads more than that, compare what it read in an update by key, and return `None`.
+- When the changes of one item do not fit into an update expression (4 KB, about 300 attributes at once), the whole item is
+  put on the same condition. An attribute that no field declares, added since the item was read, is lost then.
+
+**What it writes and costs.** An item that the function returns unchanged is not written and counts as skipped: its version,
+its `updated_at` and its write id stay, and `after_save` hooks do not run. What a read already changes is written, once: a
+default for a field that the item lacks, a time stored in another format, what an `after_load` hook upgraded. (So don't return
+items of a model whose `after_load` hook masks a field: the mask would be stored.) A field that a hook or a codec stores
+differently each time (encryption with a nonce) is always a change. A write costs the write units of a `put()` of the item, twice in the
+transaction of a model with unique fields, and those of the indexes that change. `max_read_units` does not limit writes. Each
+segment writes one item after the other, so `segments` does: start with one and add more while the table's write capacity allows it.
+
+**`updated_at()`** moves for each item written. With `keep_updated_at=True` it stays as stored, for a backfill that
+is no change to the item's readers; the version and the write id still change, for other writers.
+
+**A dry run** is a function that counts and returns `None`, as `on_decode_error` must then. `dynamoxy.changes(item)` says
+which fields it would write:
+
+```python
+wanted: set[str] = set()  # a set: an item may be given twice
+
+
+def note(customer: Customer) -> None:
+    changed = add_plan(customer)
+    if changed is not None and dynamoxy.changes(changed):
+        wanted.add(customer.customer_id)
+
+
+await customers.rewrite(note)
+print(len(wanted))
+```
 
 **Items that fail.** Without a handler, the first item that does not decode, or that the function, a
 hook or the write refuses, ends the rewrite with its error. `on_decode_error` may return the item
@@ -432,7 +460,8 @@ leaves it and counts it as failed. It cannot change a value that the key is made
 function cannot: DynamoDB cannot change keys. What it raises, `from_item()` included, ends the
 rewrite, also with `on_error`: catch it, and return `None` for an item it cannot convert. `on_error` is given the error and the instance of the others
 (`ValidationError`, `UniqueConstraintError`, an item that kept changing, what the function raised),
-and the rewrite goes on; an item whose `after_save` hook raised was written, and counts as such.
+and the rewrite goes on; an item whose `after_save` hook raised was written, and counts as such. The next run finds
+nothing to change in that item and skips it, so its hook does not run again: do what it missed in `on_error`.
 Throttling after the retries, network failures, missing permissions and
 unknown outcomes always end it: continue from the cursor.
 
@@ -441,7 +470,7 @@ given every item that no model *known to the process* claims: also those of an e
 model it did not import. A handler that converts whatever it is given stores them as its own model.
 Check the item (`item.get("_type")`, the form of its key), or import every model of the table.
 
-**Cost.** Every item is read, and each one returned is written with `save()`: version, timestamps,
+**Cost.** Every item is read, and each one that changes is written with `save()`: version, timestamps,
 unique guards and hooks as documented, and attributes no field declares are kept. `max_read_units`
 limits the scan (no second takes more, but for the rest of one page of at most 1 MB; a low limit
 lets fewer segments read at once), not the writes: each segment writes one item at a time, so `segments` bounds

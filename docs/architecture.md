@@ -188,24 +188,32 @@ The transaction was applied, so none of this makes `commit()` raise.
 ### A rewrite (`repository.rewrite(transform)`)
 
 `_rewriting.py` runs one task per segment of a parallel scan: read a page, rewrite its items one
-after the other through `Repository.save()`, then move the segment's place in the cursor, report,
-and read the next ([ADR 0049](adr/0049-rewriting-stored-items.md)). `save()` checks an item's
-version, and `unchanged()` adds a condition that compares the item with what was read, since writers that
-are not dynamoxy's leave the version as it is. A failed condition reads the item again
-(consistently) and starts it over; an item that is gone is skipped. The first error stops the other
-segments after the item they are at. `ReadBudget` spaces the scan's requests: each reserves the most
-a page can cost until its answer says what it did. An item is copied before its validators and hooks
-see it, which may change nested values in place, and `APPLIED_PUTS` tells a write that failed from an
-`after_save` hook that did.
+after the other, each with an `Edit` (below), then move the segment's place in the cursor, report,
+and read the next ([ADR 0049](adr/0049-rewriting-stored-items.md)). An item that is gone is skipped. The first
+error stops the other segments after the item they are at. `ReadBudget` spaces the scan's requests: each
+reserves the most a page can cost until its answer says what it did.
+
+### An edit: read, change, save (`_editing.Edit`)
+
+`rewrite()`, for each item, and `patch()`, for a model with rules or hooks of the whole item, share one loop
+([ADR 0057](adr/0057-edits-write-what-changed.md)). `Edit.run()` gives the item as stored to a function, puts a `Basis`
+(that item) into the state of the instance it returns, and calls the public `Repository.save()`. While the basis is
+open, `Repository._plan_put()`, alone or in a transaction, plans with `_plan_changes()`: the item is prepared as for every `save()`, and
+`render()` makes an `UpdateItem` of the attributes that differ from the basis, on condition that the stored item is
+`unchanged()`, which compares the write id, what is written, the fields and the other attributes (100 at most). Nothing is sent when
+nothing differs; changes that do not fit into an expression become a put on the same condition. A failed condition reads the
+item again (consistently) and starts over; one that finds the item as it was read is the caller's condition, and is raised.
+`Basis.written` tells an error that came after the write from the write's own.
 
 ### A partial update (`repository.patch(target, values)`, `dynamoxy.changes(instance)`)
 
 `_patching.py` turns a dict, or the difference between an instance and its item as a read gives it, into
 update actions; `Repository.update()` plans and writes them ([ADR 0050](adr/0050-partial-updates-from-data-and-from-an-instance.md)).
 Their values are validated there: `_plan_update` does not validate a `CheckedSet` again. For a model with
-`before_save` hooks or rules of the whole item (`ModelSchema.validates_whole`), `_as_saved()` makes the actions from
-the item as a `save()` would store it and refuses one that would not read back; `Repository._patch_whole()`
-writes it on condition that the item is unchanged (`_rewriting.unchanged()`), or starts again. A plan without
+`before_save` hooks or rules of the whole item (`ModelSchema.validates_whole`), `Repository._patch_whole()` assigns the
+values to an instance of its own in an `Edit`, whose item must read back (`read_back()`) before it is written, and
+`changes()` makes its actions from the item as a `save()` would store it (`_as_saved()`). A cut patch of an instance stays pending on it as
+an update does, with the values it was called with (`_WritePlan.patch`). A plan without
 actions (an empty patch) is an `UpdateItem` with a condition and no update expression, which changes nothing.
 What an instance holds shares no list, map or set with `ModelState.stored` (`schema._shares`), so that changes
 in place show.

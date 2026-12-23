@@ -187,6 +187,11 @@ class Step(Protocol):
     upsert: bool
 
     @property
+    def patches(self) -> bool:
+        """Whether an update is made by ``Repository.patch()``."""
+        ...
+
+    @property
     def key(self) -> Hashable: ...
 
     @property
@@ -295,6 +300,8 @@ class InvariantMachine(RuleBasedStateMachine):
     retries: ClassVar[int] = 3
     #: Whether the models have a version, created_at and updated_at to check.
     versioned: ClassVar[bool] = True
+    #: Whether every model has a ``before_save`` hook, so that patches change and save the whole item (ADR 0057).
+    whole: ClassVar[bool] = False
 
     def __init__(self) -> None:
         super().__init__()
@@ -314,6 +321,8 @@ class InvariantMachine(RuleBasedStateMachine):
             ),
             logging=dynamoxy.LoggingConfig(enabled=False),
         )
+        if self.whole:
+            self.client.hook("before_save")(lambda instance, context: None)
         # Timestamps from a clock that never goes back, as check_written() expects: the system's may,
         # when it is set right in between two writes.
         started, ticks = datetime.now(UTC), time.monotonic()
@@ -427,8 +436,13 @@ class InvariantMachine(RuleBasedStateMachine):
         holders = cls.pending_holders(operation)
         return holders[0][1] if holders else None
 
-    @staticmethod
-    def call_of(step: Any) -> Any:
+    def saves(self, step: Any) -> bool:
+        """Whether a step is a ``patch()`` that saves the item, which writes nothing when nothing changes."""
+        return self.whole and step.kind == "update" and step.patches and bool(step.chosen)
+
+    def call_of(self, step: Any) -> Any:
+        if self.saves(step):
+            return ("patch", frozenset(step.chosen))
         return (step.chosen, step.upsert) if step.kind == "update" else None
 
     @staticmethod
@@ -605,6 +619,8 @@ class InvariantMachine(RuleBasedStateMachine):
             nothing = error is None and isinstance(planned, Ok) and planned.after == initial
             if nothing and await self.actual() == self.reference:
                 expected = Ok(self.reference)
+                if self.saves(operation.steps[0]):  # its instance is the item as it was before that write
+                    settling = "before"
             await self.settle(
                 operation,
                 expected,
@@ -709,7 +725,7 @@ class InvariantMachine(RuleBasedStateMachine):
             await self.check_store(self.reference)
             await self.check_cancelled(operation, snapshots)
             if self.cancel_planned:
-                await self.keep_pending(holders, operation, before_items, settled)
+                await self.keep_pending(holders, operation, before_items, settled, before, expected)
             return
         if isinstance(error, dynamoxy.WriteOutcomeUnknownError):
             assert fault is not None, f"{what}: an unknown outcome without a fault: {error!r}"
@@ -722,7 +738,7 @@ class InvariantMachine(RuleBasedStateMachine):
                 assert actual == before, f"{what}: neither applied nor unchanged after {error!r}: {actual}"
             await self.check_store(self.reference)
             self.check_unchanged(operation, snapshots, error)
-            await self.keep_pending(holders, operation, before_items, settled)
+            await self.keep_pending(holders, operation, before_items, settled, before, expected)
             return
         allowed: tuple[type[BaseException], ...] = (expected.errors if isinstance(expected, Fails) else ()) + also
         for step in operation.steps:
@@ -777,6 +793,8 @@ class InvariantMachine(RuleBasedStateMachine):
         operation: Operation,
         before_items: Mapping[Any, dict[str, Any]],
         settled: str | None,
+        before: Reference,
+        expected: Outcome,
     ) -> None:
         """Writes of held instances whose outcome is unknown: their next writes may settle them.
 
@@ -793,6 +811,8 @@ class InvariantMachine(RuleBasedStateMachine):
         for step, held in holders:
             if writes_nothing(step):
                 continue  # there is nothing to settle
+            if self.saves(step) and isinstance(expected, Ok) and expected.after.get(step.key) == before.get(step.key):
+                continue  # nor when the item holds the patch's values already
             after = items.get(step.key)
             applied = after if after != before_items.get(step.key) else None
             token = getattr(step, "token", None)
@@ -845,8 +865,11 @@ class InvariantMachine(RuleBasedStateMachine):
     ) -> None:
         """After a success: instances match their items, versions changed and timestamps moved on.
 
-        An operation that ``settled`` its earlier write with ``"nothing"`` to write left the item as it was.
+        An operation that ``settled`` its earlier write with ``"nothing"`` to write left the item as it was;
+        ``"before"``: it wrote nothing, for the item that another writer changed since.
         """
+        if settled == "before":
+            return
         items, _ = await self.items()
         instances = iter(zip(operation.instances, snapshots or [], strict=True))
         for step in operation.steps:
@@ -859,7 +882,9 @@ class InvariantMachine(RuleBasedStateMachine):
                     assert after["created_at"] <= after["updated_at"], f"{step!r}: created after it was updated"
                 if before is not None and settled == "nothing":
                     assert after == before, f"{step!r} settled its earlier write, and wrote nothing"
-                elif writes_nothing(step):
+                elif writes_nothing(step) or (
+                    self.saves(step) and before is not None and self.value_of(before) == self.value_of(after)
+                ):
                     assert after == before, f"{step!r} has nothing to write, and changed the item"
                 elif before is not None:
                     assert after["version"] != before["version"], f"{step!r} did not change the version"

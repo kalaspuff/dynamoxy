@@ -31,7 +31,8 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
 4. **The write that states the intent** (5): `create` (new only), `save` (version-checked),
    `update` with atomic actions (`User.visits.add(1)`), `put` (overwrite), `delete`. A PATCH body or
    form: `users.patch(key, body.model_dump(exclude_unset=True), fields=[User.name, ...])`, never
-   `setattr()`/`getattr()` over request names. Only what changed on a loaded instance:
+   `setattr()`/`getattr()` over request names (`upsert=`/`token=` raise `TypeError` for models with `before_save` hooks or
+   rules of the whole item, whose patches are a `save()` of the item as read). Only what changed on a loaded instance:
    `user.update(*dynamoxy.changes(user))` (`[]` when nothing did: skip the update).
 5. **Keys** (3, 4): every query needs a partition key value; add a `GlobalIndex` per access pattern,
    never `scan()` on request paths. Give keys as values of fields
@@ -50,7 +51,7 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    items unique, run `verify_unique()` and `repair_unique()`. Backfills and migrations of stored
    items (12): `repository.rewrite(transform, on_decode_error=..., on_progress=...)`, never a scan
    loop that saves (on a model without a version it loses updates and brings deleted items back).
-   Its function can run again: it changes the instance and returns it, and writes that item in no other way.
+   It writes only what changed. Its function can run again: it changes the instance and returns it, and writes that item in no other way.
 8. **Errors** (13, 14): catch `ItemAlreadyExistsError`, `UniqueConstraintError` and
    `VersionConflictError` before `ConditionalCheckFailedError`; `ItemNotFoundError`,
    `ValidationError` (`.errors`), `TransactionCanceledError` (`.cancellation_reasons`). Retries
