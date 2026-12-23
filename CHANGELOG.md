@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Added
+
+- **Tests can start from a store that was seeded once.** `testing.snapshot(client_or_store)` returns an
+  independent copy of an in-memory store (tables with their items, indexes and settings, backups and
+  the clock), and `testing.restore(client_or_store, snapshot)` puts a store back to it for the clients that
+  already use it. 10,000 users with an index and a `unique` field copy in 12 ms, where creating
+  them takes 370 ms. The [testing guide](docs/guides/testing.md) starts with the fixture we recommend, for a
+  repository and for FastAPI (#182).
+
 ## [0.9.0] - Unreleased
 
 This release makes dynamoxy's defaults safe for a production service, after a review of its retries,

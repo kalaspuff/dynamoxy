@@ -337,7 +337,7 @@ These are relied upon across layers; tests cover each of them.
 | Logging | `LoggingConfig`, `dynamoxy.*` loggers, `record.dynamoxy` | `events.py` |
 | Tracing and metrics | `Telemetry(tracer_provider=..., meter_provider=...)` | `telemetry.py` |
 | Domain repositories | subclass `Repository[Model]` | `repository.py` |
-| Test doubles | `MemoryStore`, `testing.inject_fault`, `purge_expired`, `capture_events` | `testing.py` |
+| Test doubles | `MemoryStore`, `testing.inject_fault`, `snapshot`, `restore`, `purge_expired`, `capture_events` | `testing.py` |
 
 ## Where things live
 

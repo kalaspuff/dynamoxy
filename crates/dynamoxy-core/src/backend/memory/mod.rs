@@ -8,8 +8,9 @@
 //! Errors carry DynamoDB's error codes and, where practical, its messages.
 //!
 //! It powers the Rust and Python test suites and `dynamoxy.testing.memory_client()`.
-//! Test helpers: [`MemoryBackend::inject_fault`] (throttling, unprocessed batch items, latency)
-//! and [`MemoryBackend::purge_expired`] (TTL deletion on demand).
+//! Test helpers: [`MemoryBackend::inject_fault`] (throttling, unprocessed batch items, latency),
+//! [`MemoryBackend::purge_expired`] (TTL deletion on demand), and [`MemoryBackend::snapshot`] and
+//! [`MemoryBackend::restore`] (the same seeded state for each test).
 //!
 //! State lives behind one synchronous lock, held only inside each (synchronous) operation and
 //! never across an `.await`: operations are atomic, which also makes transactions trivially
@@ -366,6 +367,21 @@ fn table_not_found() -> Error {
 }
 
 impl State {
+    /// A copy of what the state holds (tables, backups, the clock), without what belongs to the
+    /// calls made of it: pending faults, and the tokens of transactions, whose ten minutes would
+    /// make a restored state depend on how long ago it was copied.
+    fn copy(&self) -> State {
+        State {
+            tables: self.tables.clone(),
+            backups: self.backups.clone(),
+            tokens: Tokens::default(),
+            faults: Vec::new(),
+            clock: self.clock,
+            region: self.region.clone(),
+            account_id: self.account_id.clone(),
+        }
+    }
+
     /// Removes every pending fault (their handles report them no longer pending).
     fn clear_faults(&mut self) {
         for pending in self.faults.drain(..) {
@@ -574,6 +590,33 @@ impl MemoryBackend {
         state.tokens.clear();
         state.clear_faults();
         state.clock = Clock::default();
+    }
+
+    /// A new backend with a copy of this one's tables (their items, indexes, state, Time to Live,
+    /// streams, tags, point-in-time recovery and its history), backups and clock, and its region
+    /// and account. Neither sees what is written to the other afterwards. Pending faults and
+    /// transaction tokens are not copied.
+    #[must_use]
+    pub fn snapshot(&self) -> MemoryBackend {
+        let copy = self.state.lock().copy();
+        MemoryBackend { state: Arc::new(Mutex::new(copy)) }
+    }
+
+    /// Replaces everything this backend holds with a copy of what `snapshot` holds
+    /// ([`Self::snapshot`] says what that is), at once: an operation runs on the state before it or
+    /// on the restored one. Its own pending faults and transaction tokens are forgotten. The
+    /// snapshot is unchanged and can be restored again, into several backends too.
+    pub fn restore(&self, snapshot: &MemoryBackend) {
+        // One lock at a time: two backends restored from each other, or one from itself, would
+        // wait for each other otherwise. The copy and the drop of the old state, the slow parts,
+        // are made without this backend's lock.
+        let copy = snapshot.state.lock().copy();
+        let old = {
+            let mut state = self.state.lock();
+            state.clear_faults();
+            std::mem::replace(&mut *state, copy)
+        };
+        drop(old);
     }
 
     /// Applies a matching fault: fails or sleeps now, or returns what to do once the operation ran.

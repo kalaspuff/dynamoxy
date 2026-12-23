@@ -1788,7 +1788,7 @@ class User(dynamoxy.Model, table="users"):  # as in section 2
 -->
 
 ```python
-from collections.abc import AsyncIterator
+import asyncio
 
 import pytest
 
@@ -1796,25 +1796,39 @@ import dynamoxy
 from dynamoxy import testing
 
 
+async def seed(client: dynamoxy.Client) -> None:  # the data every test starts from
+    await client.model(User).create(User(user_id="u1", email="a@example.com", name="Ada"))
+
+
+@pytest.fixture(scope="session")
+def seeded() -> dynamoxy.MemoryStore:
+    client = testing.memory_client(tables=(User,))
+    asyncio.run(seed(client))
+    return testing.snapshot(client)
+
+
 @pytest.fixture
-async def client() -> AsyncIterator[dynamoxy.Client]:
-    async with testing.memory_client() as client:
-        await client.create_tables(User)
-        yield client
+def client(seeded: dynamoxy.MemoryStore) -> dynamoxy.Client:  # a store of its own for each test
+    return testing.memory_client(store=testing.snapshot(seeded))
 
 
 async def test_signup(client: dynamoxy.Client) -> None:
-    users = client.model(User)
-    await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
     with pytest.raises(dynamoxy.UniqueConstraintError):
-        await users.create(User(user_id="u2", email="a@example.com", name="Bob"))
+        await client.model(User).create(User(user_id="u2", email="a@example.com", name="Bob"))
 ```
 
 <!-- example: setup
-async with testing.memory_client(tables=(User,)) as memory:  # what pytest does with the fixture
-    await test_signup(memory)
+memory = testing.memory_client(tables=(User,))  # what pytest does with the fixtures
+await seed(memory)
+await test_signup(testing.memory_client(store=testing.snapshot(memory)))
 -->
 
+- FastAPI: `app.dependency_overrides[get_users] = lambda: UserRepository(client)` in a fixture, and
+  `TestClient(app)` without a `with` block, so that the lifespan opens no real client.
+- `testing.snapshot(client_or_store)` returns an independent `MemoryStore`: tables with items, indexes, guard items and
+  settings, backups and the clock, without pending faults and transaction tokens.
+  `testing.restore(client_or_store, snapshot)` puts a store back to it, at once, for clients that outlive a test;
+  instances read before it may then raise `VersionConflictError` when saved.
 - Code under test that calls models without a client: wrap each test in
   `with dynamoxy.use(client):` inside the fixture (`with dynamoxy.use(client): yield client`);
   concurrent tests stay apart too. Avoid `set_default_client()` there: the whole process shares it.

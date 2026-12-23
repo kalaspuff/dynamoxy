@@ -582,6 +582,28 @@ impl PyMemoryStore {
         self.backend.clear();
     }
 
+    /// An independent copy of the store: its tables with everything they hold and their
+    /// settings, its backups and its clock, without pending faults and idempotency tokens.
+    fn snapshot(&self, py: Python<'_>) -> Self {
+        Self { backend: py.detach(|| self.backend.snapshot()) }
+    }
+
+    /// Replaces everything the store holds with a copy of what `snapshot` holds, at once; pending
+    /// faults and idempotency tokens are dropped. Clients of the store go on with the restored data.
+    fn restore(&self, py: Python<'_>, snapshot: &Self) {
+        py.detach(|| self.backend.restore(&snapshot.backend));
+    }
+
+    /// `copy.copy(store)`: `snapshot()`.
+    fn __copy__(&self, py: Python<'_>) -> Self {
+        self.snapshot(py)
+    }
+
+    /// `copy.deepcopy(store)`: `snapshot()`.
+    fn __deepcopy__(&self, py: Python<'_>, _memo: &Bound<'_, PyAny>) -> Self {
+        self.snapshot(py)
+    }
+
     /// Creates a table at once, without awaiting: `ACTIVE` with its indexes, and with Time to
     /// Live enabled on `ttl_attribute`. It takes `CreateTable`'s arguments, like
     /// `CoreClient.create_table`, and returns the table's description.
