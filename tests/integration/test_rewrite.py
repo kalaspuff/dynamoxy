@@ -8,13 +8,14 @@ import dataclasses
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from decimal import Decimal
 from typing import Annotated, Any
 
 import pydantic
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, Model, PartitionKey, PydanticModel, field, partition_key, sort_key, testing, version
+from dynamoxy import Attr, F, Model, PartitionKey, PydanticModel, field, partition_key, sort_key, testing, version
 from dynamoxy.repository import Repository
 from tests.conftest import ClientFactory
 from tests.models import Customer, Order
@@ -371,6 +372,23 @@ async def test_a_versioned_item_changed_meanwhile_is_transformed_again(
     assert (await docs.verify_unique()).ok
 
 
+async def test_a_versioned_item_changed_by_another_application_is_transformed_again(
+    docs: Repository[Doc], others: dynamoxy.Client
+) -> None:
+    # An application that is not dynamoxy's (an older one, with boto3) changes neither the version
+    # nor the write id: only the attributes tell.
+    await docs.create(Doc(doc_id="d1", slug="s1"))
+    table = others.table("rewrite-docs")
+    before_each_write(docs.client, lambda item: table.update({"doc_id": "d1"}, dynamoxy.F("level").set(5)))
+
+    def add_one(doc: Doc) -> Doc:
+        doc.level += 1
+        return doc
+
+    assert counts(await docs.rewrite(add_one)) == (1, 1, 0, 0)
+    assert (await stored(docs))["d1"]["level"] == 6
+
+
 async def test_a_versioned_model_protects_items_stored_before_it_had_a_version(
     docs: Repository[Doc], others: dynamoxy.Client
 ) -> None:
@@ -423,6 +441,70 @@ async def test_a_transform_that_writes_the_instance_itself_is_no_conflict(notes:
     assert counts(await notes.rewrite(transform)) == (1, 1, 0, 0)
     assert calls == 1
     assert (await stored(notes))["n0"] == {"note_id": "n0", "level": 1, "text": "after", "labels": [], "extra": {}}
+
+
+class Tally(Model, table="rewrite-notes", write_ids=False):
+    """A version, and no write id."""
+
+    note_id: Attr[str] = partition_key()
+    level: Attr[int] = field(default=0)
+    extra: Attr[dict[str, Any]] = field(default_factory=dict)
+    ratios: Attr[list[float]] = field(default_factory=list)
+    version: Attr[str] = version()
+
+
+async def test_a_versioned_instance_that_a_transform_writes_and_then_changes_in_place_is_no_conflict(
+    notes: Repository[Note],
+) -> None:
+    tallies = notes.client.model(Tally)
+    await tallies.create(Tally(note_id="n0", extra={"a": {"c": 1}}))
+
+    async def transform(tally: Tally) -> Tally:
+        await tally.increment(Tally.level)
+        tally.extra["a"]["c"] = 2  # the instance shares this map with the item it was read from
+        return tally
+
+    assert counts(await tallies.rewrite(transform)) == (1, 1, 0, 0)
+    item = (await stored(tallies))["n0"]
+    assert (item["level"], item["extra"]) == (1, {"a": {"c": 2}})
+
+
+@pytest.mark.parametrize("attribute", ["extra", "ratios"])
+async def test_another_applications_change_after_the_transforms_own_write_is_kept(
+    notes: Repository[Note], attribute: str
+) -> None:
+    tallies = notes.client.model(Tally)
+    await tallies.create(Tally(note_id="n0", extra={"a": 1}, ratios=[1.1]))
+    theirs: Any = {"extra": {"a": 2}, "ratios": [Decimal("2.2")]}[attribute]
+    calls = 0
+
+    async def transform(tally: Tally) -> Tally:
+        nonlocal calls
+        calls += 1
+        tally.level += 1
+        await tally.save()
+        if calls == 1:  # it leaves the version
+            await tallies.table.update({"note_id": "n0"}, F(attribute).set(theirs))
+        return tally
+
+    assert counts(await tallies.rewrite(transform)) == (1, 1, 0, 0)
+    assert (calls, (await stored(tallies))["n0"][attribute]) == (2, theirs)
+
+
+async def test_a_transform_that_writes_an_instance_without_write_ids_is_no_conflict(notes: Repository[Note]) -> None:
+    tallies = notes.client.model(Tally)
+    await store(tallies, 1)
+    calls = 0
+
+    async def transform(tally: Tally) -> Tally:
+        nonlocal calls
+        calls += 1
+        await tally.increment(Tally.level)
+        return tally
+
+    assert counts(await tallies.rewrite(transform)) == (1, 1, 0, 0)
+    assert calls == 1
+    assert (await stored(tallies))["n0"]["level"] == 1
 
 
 class NewerNote(Model, table="rewrite-notes"):

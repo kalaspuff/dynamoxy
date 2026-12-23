@@ -1415,12 +1415,13 @@ print(result.read, result.written, result.skipped, result.failed)
   (what that one returns is written too). Items written get a new `updated_at()`.
 - Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: write functions that can run twice on an item.
-- Other writers keep their changes, also on models without a `version()` (the item's attributes are
-  compared): a changed item is read and given again, a deleted one stays deleted. Not seen without a
-  version: an attribute no field declares, added by a write that leaves the write id (another tool,
-  `client.table()`, a batch write of dynamoxy before 0.9, any writer of a model with
-  `write_ids=False`), and such writes' changes past the item's first 100 attributes. Not seen on a
-  versioned item: any write that leaves the version.
+- Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
+  attributes are compared, up to 100): a changed item is read and given again, a deleted one stays
+  deleted. Not seen, and lost: an attribute no field declares, added meanwhile (or any past the 100
+  compared, changed) by a write that leaves the write id (an older application, another tool,
+  `client.table()`, a batch write of dynamoxy before 0.9, a model with `write_ids=False`). Declare
+  what such writers store, or change the item in the function with a conditional `update()` by key
+  and return `None`.
 - A model without `entity=` in a shared table also gets the items of entity types whose models the
   process did not import: `on_decode_error` must check the item (`_type`, its key) before it
   converts it, or it stores them as its own model. It cannot change values the key is made from.
