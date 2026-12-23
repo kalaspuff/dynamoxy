@@ -134,7 +134,7 @@ values are stored (see `dynamoxy.codecs`):
 | `dict[str, X]` | `M` |
 | a `dynamoxy.Document` or pydantic model | `M` |
 | `X \| None`, `Literal[..., None]` | `X`, or nothing when `None`, which reads back as `None` (also with a `codec=` of its own) |
-| `Any` | as given; numbers read back as `int` when whole, else as `Decimal`, or as `float` with `field(codec=AnyCodec(numbers="float"))` (`DictCodec(AnyCodec(numbers="float"))` for a `dict[str, Any]`; both in `dynamoxy.codecs`) |
+| `Any` | as given (`None` only with `default=None` or as `Any \| None`); numbers read back as `int` when whole, else as `Decimal`, or as `float` with `field(codec=AnyCodec(numbers="float"))` (`DictCodec(AnyCodec(numbers="float"))` for a `dict[str, Any]`; both in `dynamoxy.codecs`) |
 | `dynamoxy.JsonValue`, `pydantic.JsonValue` (`dict[str, JsonValue]`, ...) | `M`, `L`, `N`, `S`, `BOOL` (`NULL` inside); numbers read back as `int` or `float`, as JSON gives them |
 
 Reading is exact: a stored value of another type, or one the field's type cannot hold (`2.5` in an
@@ -1467,12 +1467,13 @@ print(result.read, result.written, result.skipped, result.failed)
 
 - Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: write functions that can run twice on an item.
-- Other writers keep their changes, also on models without a `version()` (the item's attributes are
-  compared): a changed item is read and given again, a deleted one stays deleted. Not seen without a
-  version: an attribute no field declares, added by a write that leaves the write id (another tool,
-  `client.table()`, a batch write of dynamoxy before 0.9, any writer of a model with
-  `write_ids=False`), and such writes' changes past the item's first 100 attributes. Not seen on a
-  versioned item: any write that leaves the version.
+- Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
+  attributes are compared, up to 100): a changed item is read and given again, a deleted one stays
+  deleted. Not seen, and lost: an attribute no field declares, added meanwhile (or any past the 100
+  compared, changed) by a write that leaves the write id (an older application, another tool,
+  `client.table()`, a batch write of dynamoxy before 0.9, a model with `write_ids=False`). Declare
+  what such writers store, or change the item in the function with a conditional `update()` by key
+  and return `None`.
 - A model without `entity=` in a shared table also gets the items of entity types whose models the
   process did not import: `on_decode_error` must check the item (`_type`, its key) before it
   converts it, or it stores them as its own model. It cannot change values the key is made from.

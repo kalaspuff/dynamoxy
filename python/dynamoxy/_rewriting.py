@@ -5,9 +5,9 @@ Each segment of a parallel scan reads a page and rewrites its items one after th
 of a page was handled, so a run that ends anywhere continues from the last cursor it reported
 without missing an item; the items of the pages in progress are handled again.
 
-An item is written only while it is the item that was read: by its version, or, for an item without
-one, by comparing its attributes (see :func:`unchanged`). When it is not, it is read again and given
-to the transform again.
+An item is written only while it is the item that was read: its attributes are compared (see
+:func:`unchanged`), and its version when it has one. When it is not, it is read again and given to the
+transform again.
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ __all__ = [
 #: The most segments of a rewrite: they run at once, and its cursor holds a place in each.
 MAX_SEGMENTS = 256
 
-#: The most attributes compared to tell that an item without a version is unchanged. DynamoDB takes
+#: The most attributes compared to tell that an item is unchanged. DynamoDB takes
 #: 300 operators in an expression: two for each attribute, and those ``save()`` adds itself.
 MAX_COMPARED = 100
 
@@ -82,13 +82,14 @@ _ITEM_UNITS = 50
 
 
 def unchanged(schema: ModelSchema, stored: Mapping[str, Any]) -> Condition:
-    """The condition that an item is still ``stored``, for items without a version.
+    """The condition that an item is still ``stored``.
 
     It compares the write id (which every model write changes), the attributes of the model's
     fields, also the missing ones, and the other attributes ``stored`` has: the first
     :data:`MAX_COMPARED` of them, in this order. What it cannot see is an attribute no field
     declares that was added since by a write that left the write id: one that is not a model's, or
-    any on a model with ``write_ids=False``.
+    any on a model with ``write_ids=False``. A version is one of the fields, and not enough by itself:
+    applications that are not dynamoxy's do not change it.
     """
     assert schema.partition_key is not None
     names = dict.fromkeys((WRITE_ID_ATTRIBUTE, *(spec.attribute for spec in schema.fields.values()), *stored))
@@ -205,16 +206,16 @@ APPLIED_PUTS: ContextVar[list[Any] | None] = ContextVar("dynamoxy_applied_puts",
 
 
 class _Loaded[M]:
-    """An item that was read, and a copy of it as stored (``None``: ``save()`` checks its version).
+    """An item that was read, and a copy of it as stored.
 
-    The instance shares nested values with the item it keeps, and ``after_load`` hooks and the
-    transform may change them in place: what a write is compared with is copied before they run.
+    What a write is compared with is copied before the application's code (validators, ``after_load``
+    hooks, the transform) runs.
     ``refused`` is what an ``after_load`` hook raised.
     """
 
     __slots__ = ("before", "instance", "refused")
 
-    def __init__(self, instance: M, before: dict[str, Any] | None, refused: Exception | None = None) -> None:
+    def __init__(self, instance: M, before: dict[str, Any], refused: Exception | None = None) -> None:
         self.instance = instance
         self.before = before
         self.refused = refused
@@ -387,10 +388,8 @@ class Rewrite[M]:
             ItemDecodeError: It does not decode, and there is no ``on_decode_error``.
         """
         repository = self._repository
-        version = repository.schema.version_field
-        versioned = version is not None and bool(item.get(version.attribute))
         # Before the model sees it: its validators and hooks may change nested values in place.
-        before = None if versioned and self._on_decode_error is None else copy.deepcopy(item)
+        before = copy.deepcopy(item)
         try:
             instance = repository._decode_own(item)
             try:
@@ -398,13 +397,12 @@ class Rewrite[M]:
             except ItemDecodeError:
                 raise
             except Exception as error:  # noqa: BLE001 - the application's code: on_error decides
-                return _Loaded(instance, None, error)
+                return _Loaded(instance, before, error)
         except ItemDecodeError as error:
             if self._on_decode_error is None:
                 raise
-            assert before is not None
             return _Undecoded(error, before)
-        return _Loaded(instance, None if versioned else before)
+        return _Loaded(instance, before)
 
     async def _segment(self, index: int) -> None:
         """Rewrites a segment from its place to its end, page by page."""
@@ -440,7 +438,7 @@ class Rewrite[M]:
             if isinstance(item, _Undecoded):
                 assert self._on_decode_error is not None
                 key = schema.key_values(item.item)
-                condition: Condition | None = unchanged(schema, item.item)
+                condition = unchanged(schema, item.item)
                 changed = await maybe_await(self._on_decode_error(item.error, copy.deepcopy(item.item)))
                 if changed is None:
                     self._failed += 1
@@ -474,11 +472,13 @@ class Rewrite[M]:
                     self._skipped += 1
                     return
                 self._check_returned(changed, key, "the transform")
-                if before is not None:
-                    current = repository._stored(changed)
-                    if current and current.get(WRITE_ID_ATTRIBUTE) != before.get(WRITE_ID_ATTRIBUTE):
-                        before = current  # the transform wrote or refreshed the instance itself
-                condition = unchanged(schema, before) if before is not None else None
+                current = repository._stored(changed)
+                version = schema.version_field
+                tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
+                if current and any(current.get(name) != before.get(name) for name in tells):
+                    condition = unchanged(schema, current)  # the transform wrote or refreshed the instance itself
+                else:
+                    condition = unchanged(schema, before)
             failure = await self._save(changed, condition)
             if failure is None:
                 return
@@ -493,7 +493,7 @@ class Rewrite[M]:
                 return
             item = self._read_item(raw)
 
-    async def _save(self, instance: M, condition: Condition | None) -> DynamoxyError | None:
+    async def _save(self, instance: M, condition: Condition) -> DynamoxyError | None:
         """Writes an item and counts it: ``None``, or the conflict with another write of the item."""
         applied: list[Any] = []
         token = APPLIED_PUTS.set(applied)

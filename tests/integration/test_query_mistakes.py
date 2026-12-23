@@ -8,7 +8,9 @@ DynamoDB would run. A missing table names itself, and a refused connection is on
 
 from __future__ import annotations
 
+import functools
 import socket
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -304,3 +306,30 @@ async def test_deleting_a_missing_table_does_not_suggest_creating_it(client: dyn
     assert message.startswith(f"DeleteTable failed: table {client.table_name('never-created')!r}")
     assert "create it" not in message
     assert "check the table name and the client's" in message
+
+
+async def test_bounds_of_between_are_compared_as_dynamodb_does(client: dynamoxy.Client) -> None:
+    table = client.table("between-bounds")
+    await table.create(partition_key=("pk", "S"), sort_key=("sk", "S"))
+    await table.put({"pk": "p", "sk": "1", "text": "é", "raw": b"\x00\xff", "n": 2})
+    query = table.query(F("pk") == "p")
+    # Equal bounds are a range of one value; text and binary compare by their bytes.
+    for condition in (
+        F("text").between("é", "é"),
+        F("text").between("z", "é"),
+        F("raw").between(b"\x00\xff", b"\x00\xff"),
+        F("raw").between(b"\x00", b"\x01"),
+        F("n").between(2, 2),
+        F("n").between(Decimal("1.5"), 10),
+        F("text").size().between(1, 2),
+    ):
+        assert await query.filter(condition).count() == 1, condition
+    for reversed_bounds in (
+        F("text").between("é", "z"),
+        F("raw").between(b"\x01", b"\x00\xff"),
+        F("n").between(10, Decimal("9.5")),
+    ):
+        # However deep in the condition.
+        for refusing in (reversed_bounds, F("n").exists() & ~(F("sk").exists() | reversed_bounds)):
+            error = refused(functools.partial(table.scan().filter, refusing))
+            assert "lower bound greater than its upper bound" in str(error)

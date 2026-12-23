@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
+from typing import Any
 
 import pytest
 
@@ -238,6 +239,84 @@ def test_lock_names_do_not_depend_on_the_order_of_key_attributes() -> None:
     key = {"org_id": "o1", "member_id": "m1", "seq": 1}  # schema order
     assert _lock_name(owner) == _lock_name(key)
     assert _lock_name(key) != _lock_name({"org_id": "o1", "member_id": "m2", "seq": 1})
+
+
+# ---- the format of guard items, and every shape of table and value ----------------------------
+
+
+class Numbered(Model, table="unique-numbered"):
+    """Guard items in a table whose sort key is a number, of text, binary, boolean and Any values."""
+
+    group: Attr[str] = partition_key()
+    seq: Attr[int] = sort_key()
+    code: Attr[str | None] = field(default=None, unique=True)
+    digest: Attr[bytes | None] = field(default=None, unique=True)
+    primary: Attr[bool | None] = field(default=None, unique=True)
+    extra: Attr[Any] = field(default="", unique=True)
+
+
+class Binary(Model, table="unique-binary"):
+    group: Attr[str] = partition_key()
+    digest: Attr[bytes] = sort_key()
+    code: Attr[str] = field(unique=True)
+
+
+async def test_guard_items_are_stored_in_one_format(client: dynamoxy.Client) -> None:
+    # Guard items are a stored format: another version of dynamoxy must find and delete these.
+    await client.create_tables(Numbered, Binary)
+    numbered, binary = client.model(Numbered), client.model(Binary)
+    item = await numbered.create(
+        Numbered(group="g", seq=5, code="A", digest=b"\x00\xff", primary=True, extra=Decimal("1.50"))
+    )
+    owner = {"group": "g", "seq": 5}
+
+    async def stored_guards(repository: dynamoxy.Repository[Any]) -> dict[str, dict[str, Any]]:
+        items = await repository.table.scan(consistent=True).all()
+        return {item["group"]: item for item in items if item["group"].startswith("_unique#")}
+
+    assert await stored_guards(numbered) == {
+        key: {"group": key, "seq": 0, "_type": "_unique", "_owner": owner, "_attribute": attribute}
+        for key, attribute in (
+            ("_unique#Numbered#code#A", "code"),
+            ("_unique#Numbered#digest#b64:AP8=", "digest"),
+            ("_unique#Numbered#primary#True", "primary"),
+            ("_unique#Numbered#extra#1.5", "extra"),
+        )
+    }
+    with pytest.raises(dynamoxy.UniqueConstraintError) as caught:
+        await numbered.create(Numbered(group="g", seq=6, digest=b"\x00\xff", extra="x"))
+    assert (caught.value.field, caught.value.value) == ("digest", b"\x00\xff")
+    assert (await numbered.verify_unique()).ok
+    await numbered.delete(item)
+    assert await stored_guards(numbered) == {}
+
+    await binary.create(Binary(group="g", digest=b"d", code="A"))
+    key = "_unique#Binary#code#A"
+    assert await stored_guards(binary) == {
+        key: {
+            "group": key,
+            "digest": b"_unique",
+            "_type": "_unique",
+            "_owner": {"group": "g", "digest": b"d"},
+            "_attribute": "code",
+        }
+    }
+
+
+async def test_values_that_cannot_be_unique_are_reported(client: dynamoxy.Client) -> None:
+    await client.create_tables(Numbered)
+    numbered = client.model(Numbered)
+    raw = {"group": "g", "seq": 1, "extra": ["a"], "code": "A"}
+    await numbered.table.put(raw)
+    report = await numbered.verify_unique()
+    assert not report.ok
+    assert [(entry.field, entry.stored, entry.key) for entry in report.invalid] == [
+        ("extra", ["a"], {"group": "g", "seq": 1})
+    ]
+    assert [entry.field for entry in report.missing] == ["code"], "its other values are checked too"
+    repair = await numbered.repair_unique(report)
+    assert [entry.field for entry in repair.created] == ["code"]
+    assert [entry.field for entry in (await numbered.verify_unique()).invalid] == ["extra"], "only the data can fix it"
 
 
 class Seat(Model, table="seats-claimed", entity=dynamoxy.SortKeyPrefix("seat#")):
