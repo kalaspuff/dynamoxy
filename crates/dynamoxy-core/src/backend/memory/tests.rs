@@ -4053,7 +4053,7 @@ async fn transactions_place_validation_errors_as_dynamodb_does() {
     }
 
     // An index key over the key size limits cancels with a reason, as before round 6, which
-    // measured only the empty value (#394's review): not a refusal of the whole request.
+    // measured only the empty value: not a refusal of the whole request (round 7 asks, tx-gk-big-*).
     let oversized = || values(&[(":w", s("")), (":v", s(&"g".repeat(2049)))]);
     let error =
         backend.transact_write_items(tx(vec![update("SET #s = :v", Some("a = :w"), oversized())])).await.unwrap_err();

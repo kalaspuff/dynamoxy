@@ -214,7 +214,7 @@ pub fn transact_write_items(state: &mut State, input: TransactWriteItemsInput) -
             // when its condition fails or another action's does (measured in eu-north-1 on
             // 2026-12-22, round 6, tx-index-key-empty*); a value of the wrong type cancels it with
             // a reason (prepare_update), and so does a value over the key size limits, which
-            // round 6 did not measure.
+            // round 6 did not measure (round 7 asks, tx-gk-big-*, tx-lk-big-*).
             if let TransactWriteItem::Update { key, .. } = operation
                 && let Ok(Some(new)) = updated_item(table, key, update)
             {
