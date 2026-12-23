@@ -1118,6 +1118,125 @@ async def test_what_validators_and_hooks_store(client: dynamoxy.Client, how: str
     assert "secret" not in await raw(pages, {"id": "1"})
 
 
+async def test_an_error_after_the_write_does_not_write_again(client: dynamoxy.Client) -> None:
+    await client.create_tables(Slot, UniqueSlot)
+    cases: list[tuple[Any, dict[str, Any]]] = [(Slot, {}), (UniqueSlot, {"email": "1@x"})]
+    for model, values in cases:
+        slots: Any = client.model(model)
+        slot = await slots.create(model(**{"id": "1", "from": 1, "end": 9, **values}))
+        calls: list[int] = []
+
+        async def fail(
+            instance: Slot,
+            context: dynamoxy.HookContext,
+            slots: Any = slots,
+            calls: list[int] = calls,
+            model: Any = model,
+        ) -> None:
+            if type(instance) is model:
+                calls.append(instance.end)
+                await slots.table.update({"id": "1"}, dynamoxy.F("note").set("x"), condition=dynamoxy.F("no").exists())
+
+        client.hook("after_update", model)(fail)
+        bodies: list[dict[str, Any]] = [{"end": 8}, {"end": 7, "email": "2@x"}][: 1 + len(values)]
+        for body in bodies:
+            for token in (None, uuid.uuid4().hex):
+                calls.clear()
+                with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+                    await slots.patch(slot, body, fields=ALL_FIELDS, token=token)
+                assert calls == [body["end"]]
+                assert (await raw(slots, {"id": "1"}))["end"] == body["end"]
+
+
+class Coded(Model, table="patch-coded"):
+    """A hook that fills an immutable field once."""
+
+    id: Attr[str] = partition_key()
+    title: Attr[str] = field(default="")
+    code: Attr[str | None] = field(default=None, immutable=True)
+    handle: Attr[str | None] = field(default=None, immutable=True, unique=True)
+
+    @dynamoxy.before_save
+    def fill(self) -> None:
+        self.code = self.code or uuid.uuid4().hex
+        self.handle = self.handle or f"@{self.id}"
+
+
+@pytest.mark.parametrize("how", ["key", "instance", "changes"])
+async def test_a_hook_may_fill_an_immutable_field_once(client: dynamoxy.Client, how: str) -> None:
+    await client.create_tables(Coded)
+    coded = client.model(Coded)
+    key = Coded.id.eq("1")
+    await coded.table.put({"id": "1", "title": "old"})  # stored before the field existed
+
+    async def change(title: str) -> Coded:
+        instance = await coded.get_or_raise(key, consistent=True)
+        if how == "changes":
+            instance.title = title
+            return await instance.update(*dynamoxy.changes(instance))
+        return await coded.patch(key if how == "key" else instance, {"title": title}, fields=ALL_FIELDS)
+
+    first = await change("a")
+    assert first.code
+    assert first.handle == "@1"
+    second = await change("b")
+    assert (second.title, second.code, second.handle) == ("b", first.code, "@1")
+    stale = await coded.get_or_raise(key, consistent=True)
+    created = await coded.patch(Coded.id.eq("2"), {"title": "c"}, fields=ALL_FIELDS, upsert=True)
+    assert created.code
+    assert (await coded.patch(Coded.id.eq("2"), {"title": "d"}, fields=ALL_FIELDS)).code == created.code
+    assert (await coded.verify_unique()).ok
+    with pytest.raises(dynamoxy.ValidationError, match="code: is immutable"):
+        await coded.patch(stale, {"code": "mine"}, fields=ALL_FIELDS)
+    with pytest.raises(ValueError, match="immutable"):
+        await stale.update(Coded.code.set("mine"))
+
+
+async def test_changes_gives_an_immutable_field_its_first_value(client: dynamoxy.Client) -> None:
+    class Plain(Model, table="patch-first-value"):
+        id: Attr[str] = partition_key()
+        code: Attr[str | None] = field(default=None, immutable=True)
+
+    await client.create_tables(Plain)
+    plain = client.model(Plain)
+    one = await plain.create(Plain(id="1"))
+    one.code = "a"
+    one = await one.update(*dynamoxy.changes(one))
+    assert (await raw(plain, {"id": "1"}))["code"] == "a"
+    one.code = "b"
+    with pytest.raises(ValueError, match="immutable"):
+        dynamoxy.changes(one)
+
+
+async def test_the_first_value_of_an_immutable_field_is_kept(client: dynamoxy.Client) -> None:
+    await client.create_tables(Coded)
+    coded = client.model(Coded)
+    await coded.table.put({"id": "1"})
+    instance = await coded.get_or_raise(Coded.id.eq("1"), consistent=True)
+    instance.title = "a"
+    actions = dynamoxy.changes(instance)
+    await coded.table.update({"id": "1"}, dynamoxy.F("code").set("theirs"))
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await coded.update(Coded.id.eq("1"), *actions)
+    assert (await raw(coded, {"id": "1"}))["code"] == "theirs"
+
+
+async def test_a_stale_instance_does_not_refuse_what_the_item_accepts(client: dynamoxy.Client) -> None:
+    await client.create_tables(Slot, VersionedSlot)
+    slots, versioned = client.model(Slot), client.model(VersionedSlot)
+    slot = await slots.create(Slot(**{"id": "1", "from": 5, "end": 9}))  # type: ignore[arg-type]
+    held = await versioned.create(VersionedSlot(**{"id": "1", "from": 5, "end": 9}))  # type: ignore[arg-type]
+    for repository, model in ((slots, Slot), (versioned, VersionedSlot)):
+        others: Any = repository
+        await others.update(dynamoxy.attr(model.id).eq("1"), dynamoxy.attr(Slot.start).set(1))
+    assert (await slots.patch(slot, {"end": 3}, fields=ALL_FIELDS)).end == 3
+    with pytest.raises(dynamoxy.VersionConflictError, match="expected version"):
+        await versioned.patch(held, {"end": 3}, fields=ALL_FIELDS)
+    await versioned.delete(dynamoxy.attr(VersionedSlot.id).eq("1"))
+    with pytest.raises(dynamoxy.VersionConflictError, match="was deleted"):
+        await versioned.patch(held, {"end": 3}, fields=ALL_FIELDS)
+
+
 async def test_an_upsert_by_key_stores_what_validators_and_hooks_make(client: dynamoxy.Client) -> None:
     await client.create_tables(Page)
     pages = client.model(Page)

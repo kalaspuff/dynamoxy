@@ -47,6 +47,13 @@ time, and any field of the model open to the client. After changing a loaded ins
   Fields that a hook or a validator derives from the patched ones are written with them. A hook that makes
   another text each time (a nonce) is no change of the fields it was not asked to change: they are compared
   as a read gives them. The hooks may run several times, and for a write that then fails.
+* **An immutable field without a value can get its first one** from a hook or a validator, as in `save()`: the
+  data may not name such a field, but a hook that fills a field added later must not make its items
+  impossible to patch. The update requires that the item still has none, also for the actions of `changes()`.
+* **Only a write that was not applied is made again.** The update tells when it was applied, since an
+  `after_update` hook or an `update()` override may raise the very errors that a lost race raises.
+* **A loaded instance refuses nothing by itself**: it may be stale, so the item is read before its values
+  refuse the patch. That is a `VersionConflictError` when a versioned item changed.
 * **`patch_actions()` refuses models with either** (`TypeError`): it has no item, and the caller's transaction is
   no place for a condition it does not see. Loading, assigning and `tx.save()` does the same there.
 * **`update()` does not check such rules**, and its documentation says so: its values are the code's, many of its

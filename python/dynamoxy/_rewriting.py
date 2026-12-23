@@ -18,6 +18,7 @@ import json
 import math
 import random
 from collections import deque
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -42,13 +43,14 @@ from dynamoxy.results import RewriteResult
 from dynamoxy.schema import WRITE_ID_ATTRIBUTE
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Generator, Mapping
 
     from dynamoxy.query import Scan
     from dynamoxy.repository import Repository
     from dynamoxy.schema import ModelSchema
 
 __all__ = [
+    "APPLIED_UPDATES",
     "ATTEMPTS",
     "MAX_SEGMENTS",
     "ReadBudget",
@@ -57,6 +59,7 @@ __all__ = [
     "conflicts",
     "decode_rewrite_cursor",
     "encode_rewrite_cursor",
+    "sending",
     "unchanged",
 ]
 
@@ -203,6 +206,21 @@ class ReadBudget:
 #: The instances whose puts were applied, added by the repository before their ``after_save`` hooks
 #: run: a rewrite tells by it that an item was written although its ``save()`` raised.
 APPLIED_PUTS: ContextVar[list[Any] | None] = ContextVar("dynamoxy_applied_puts", default=None)
+
+
+#: The items (table and key) that updates changed, added as soon as each was applied: ``patch()`` tells by
+#: it that an error came after its write (an ``after_update`` hook's, an ``update()`` override's).
+APPLIED_UPDATES: ContextVar[list[Any] | None] = ContextVar("dynamoxy_applied_updates", default=None)
+
+
+@contextmanager
+def sending() -> Generator[None]:
+    """While a write is sent, the updates that middleware makes are not the ones ``patch()`` waits for."""
+    token = APPLIED_UPDATES.set(None)
+    try:
+        yield
+    finally:
+        APPLIED_UPDATES.reset(token)
 
 
 class _Loaded[M]:

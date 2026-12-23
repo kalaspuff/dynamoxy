@@ -41,6 +41,7 @@ __all__ = [
     "EMPTY_PATCH",
     "AllFields",
     "CheckedSet",
+    "FirstSet",
     "Given",
     "changes",
     "missing_for_upsert",
@@ -80,6 +81,12 @@ class CheckedSet(UpdateAction[Any]):
 
     def __init__(self, path: Path[Any], encoded: Any) -> None:
         super().__init__("SET", path, Value(encoded))
+
+
+class FirstSet(CheckedSet):
+    """``SET`` of an immutable field that has no value yet: the update requires that it still has none."""
+
+    __slots__ = ()
 
 
 def _refusal(schema: ModelSchema, spec: FieldSpec) -> str | None:
@@ -165,9 +172,11 @@ def _check_readable(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> None:
         raise ValueError(f"holds an invalid value: {inside}".replace("a stored ", "a ")) from None
 
 
-def _set_or_remove(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> UpdateAction:
+def _set_or_remove(schema: ModelSchema, spec: FieldSpec, encoded: Any, *, first: bool = False) -> UpdateAction:
     path = schema._path(spec.attribute)
-    return path.remove() if encoded is None else CheckedSet(path, encoded)
+    if encoded is None:
+        return path.remove()
+    return FirstSet(path, encoded) if first else CheckedSet(path, encoded)
 
 
 def _refused(schema: ModelSchema, errors: list[FieldError]) -> ValidationError:
@@ -373,7 +382,8 @@ def _as_saved(
             or stored_identity(back[attribute]) == stored_identity(held[attribute])
         ):
             continue
-        actions.append(_set_or_remove(schema, spec, encoded))
+        first = spec.immutable and base.get(attribute) is None  # filled once, as save() may
+        actions.append(_set_or_remove(schema, spec, encoded, first=first))
     return actions
 
 
@@ -438,7 +448,8 @@ async def patched_actions(
     if base is None:
         # Every field is new: the defaults that the validators and hooks saw are the ones stored.
         for spec in schema.fields.values():
-            if _refusal(schema, spec) is None and schema.adapter.get(candidate, spec.name) is not None:
+            given_by_key = spec.name in schema._key_template_fields
+            if not given_by_key and not spec.set_on_writes and schema.adapter.get(candidate, spec.name) is not None:
                 named.setdefault(spec.name, spec.name)
     return _as_saved(
         schema, base if base is not None else repository._write_key(target), held, candidate, named, repository
@@ -485,7 +496,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
 
     Raises:
         ValueError: The instance was not loaded (it has no stored item to compare with, or holds
-            only the fields a projection read), or its key or an immutable field changed.
+            only the fields a projection read), or its key or the stored value of an immutable field changed.
         ValidationError: A changed value is invalid (``.errors`` lists every problem), or the model
             could not read the result back.
         TypeError: The model has an asynchronous ``before_save`` hook, which this function cannot
@@ -544,7 +555,8 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
         same = attribute in as_read and identity == stored_identity(as_read[attribute])
         if same or (value is None and spec.set_on_writes):
             continue
-        if spec.immutable:
+        first = spec.immutable and stored.get(attribute) is None
+        if spec.immutable and not first:
             raise ValueError(f"{name}.{spec.name} is immutable: an update cannot change it")
         try:
             spec.validate(held)
@@ -554,7 +566,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             errors.append(FieldError(field, str(error), held))
             continue
         named[field] = field
-        actions.append(_set_or_remove(schema, spec, value))
+        actions.append(_set_or_remove(schema, spec, value, first=first))
     if errors:
         raise _refused(schema, errors)
     repository = state.repository

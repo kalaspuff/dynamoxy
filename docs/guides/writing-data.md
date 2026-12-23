@@ -263,10 +263,13 @@ all at once, in one `ValidationError` before any request (`.errors` lists each b
 For a model with such rules, or with `before_save` hooks (which may encrypt or normalize what is stored),
 `patch()` needs the item: it reads it, unless the target is a loaded instance, applies the values, runs
 the validators and the hooks, and writes the fields that changed (also the ones a validator or a hook
-derived from them) on condition that the item is still the one it validated. When another writer changed
+derived from them, or an `immutable` field without a value that a hook fills) on condition that the item is
+still the one it validated. When another writer changed
 the item in between, it starts again from the item as stored then, a few times; validators and hooks run each
 time. Other models take one write and no read. If the stored item does not decode before the patch,
-that is an `ItemDecodeError`: your data's problem, not the client's.
+that is an `ItemDecodeError`: your data's problem, not the client's. A loaded instance may be stale: before
+its values refuse the patch, the item is read, and a change of a versioned item is a `VersionConflictError`.
+An error raised after the write, such as an `after_update` hook's, is raised as it is: the patch is stored.
 
 A name left out and an explicit `None` (JSON's `null`) are different things:
 
@@ -336,7 +339,8 @@ if changed := dynamoxy.changes(user):                 # [] when nothing changed,
   is written with it. A field encrypted by code outside such hooks is your code's to encrypt here too.
   Asynchronous `before_save` hooks cannot run in a function: it raises `TypeError` (`save()`, or `patch()`).
 - It raises `ValueError` for an instance that was not loaded, or holds only the fields a projection read,
-  and when the key or an immutable field changed.
+  and when the key or the stored value of an immutable field changed. An immutable field that had no value can
+  get its first one, on condition that the item still has none.
 
 ## Conditions
 

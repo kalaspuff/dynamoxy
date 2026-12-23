@@ -60,6 +60,7 @@ from dynamoxy._patching import (
     EMPTY_PATCH,
     AllFields,
     CheckedSet,
+    FirstSet,
     Given,
     missing_for_upsert,
     patch_actions,
@@ -68,12 +69,14 @@ from dynamoxy._patching import (
 )
 from dynamoxy._rewriting import (
     APPLIED_PUTS,
+    APPLIED_UPDATES,
     ATTEMPTS,
     MAX_SEGMENTS,
     Rewrite,
     conflict_delay,
     conflicts,
     decode_rewrite_cursor,
+    sending,
     unchanged,
 )
 from dynamoxy._utils import MISSING, maybe_await, stored_identity
@@ -99,6 +102,7 @@ from dynamoxy.errors import (
     TransactionCanceledError,
     TransactionConflictError,
     UniqueConstraintError,
+    ValidationError,
     VersionConflictError,
     WriteOutcomeUnknownError,
     cancellation_reasons,
@@ -430,6 +434,12 @@ class _WritePlan:
             or any(stored_identity(item.get(name)) != stored_identity(value) for name, value in guarded.items())
         )
 
+    def note_applied(self) -> None:
+        """Records that an update was applied, for :meth:`Repository.patch`."""
+        applied = APPLIED_UPDATES.get()
+        if applied is not None and self.mode == "update":
+            applied.append((self.repository.table_name, stored_identity(self.key)))
+
     async def finalize(self, attributes: dict[str, Any] | None) -> None:
         """Makes the instance the item the write left, then runs the ``after_*`` hooks."""
         await self.apply(attributes)
@@ -456,39 +466,44 @@ class _WritePlan:
             kind = operation.pop("kind")
             method, name, returns = _SINGLE_OPERATIONS[kind]
             try:
-                output = await client.call(
-                    method,
-                    name,
-                    table=repository.table_name,
-                    model=repository.model_class,
-                    return_values=returns,
-                    **operation,
-                )
+                with sending():
+                    output = await client.call(
+                        method,
+                        name,
+                        table=repository.table_name,
+                        model=repository.model_class,
+                        return_values=returns,
+                        **operation,
+                    )
             except ConditionalCheckFailedError as error:
                 raise repository._conflict(self, error, error.item) from error
             except WriteOutcomeUnknownError as error:
                 attributes = await self._settle(error, name)
             else:
                 attributes = output["attributes"]
+            self.note_applied()
             await self.finalize(attributes)
             return attributes
         try:
-            await client.call(
-                "transact_write_items",
-                "TransactWriteItems",
-                table=repository.table_name,
-                model=repository.model_class,
-                transact_items=self.plan.operations,
-            )
+            with sending():
+                await client.call(
+                    "transact_write_items",
+                    "TransactWriteItems",
+                    table=repository.table_name,
+                    model=repository.model_class,
+                    transact_items=self.plan.operations,
+                )
         except TransactionCanceledError as error:
             raise repository._cancellation(self, error) from error
         except WriteOutcomeUnknownError as error:
             # The item and its guards are written together: the item holding this write's id
             # proves that the guard items were written (or deleted) too.
             attributes = await self._settle(error, "TransactWriteItems")
+            self.note_applied()
             if attributes is not None:  # an update: the item as the consistent read found it
                 await self.finalize(attributes)
                 return attributes
+        self.note_applied()
         if self.mode != "update":
             await self.finalize(None)
         return None
@@ -2045,6 +2060,7 @@ class Repository[M]:
         key = self._write_key(target)
         touched: dict[str, FieldSpec] = {}
         literals: dict[str, Any] = {}
+        first: list[Path[Any]] = []  # immutable attributes that get their first value
         removed: set[str] = set()  # fields whose attribute the update removes (their literal reads back)
         attributes = schema.attributes
         for position, action in enumerate(actions_list):
@@ -2062,7 +2078,9 @@ class Repository[M]:
                     "be updated: write the new item from a copy (create(instance.copy())) and delete the old one"
                 )
             if spec.immutable:
-                raise ValueError(f"{self.model_class.__name__}.{spec.name} is immutable")
+                if not isinstance(action, FirstSet):
+                    raise ValueError(f"{self.model_class.__name__}.{spec.name} is immutable")
+                first.append(action.path)
             touched[spec.name] = spec
             if len(elements) == 1:
                 is_literal, value = action.literal()
@@ -2111,6 +2129,7 @@ class Repository[M]:
         parts: list[Condition] = []
         if not upsert:
             parts.append(schema._path(schema.partition_key.attribute).exists())
+        parts.extend(path.not_exists() | path.is_type("NULL") for path in first)
         expected: Any = None
         now = self.client._utcnow() if schema._timestamps else None
         # Automatic fields the update changes: their new value, or MISSING when DynamoDB computes it.
@@ -2744,19 +2763,38 @@ class Repository[M]:
             # first, since the item it left is what the patch must be made for.
             await self._update(own, (), None, False)
         base = self._stored(own) if own is not None else None
+        loaded = base is not None  # with the instance: it may be stale
         if base is None:
             base = await self._get_raw(key)
+        item = (self.table_name, stored_identity(key))
         attempt = 0
         while True:
             attempt += 1
             if (base is None and not upsert) or (base is not None and self._not_own(base)):
                 raise self._not_found(key, base, "does not exist")
-            actions = await patched_actions(self, target, given, base)
+            try:
+                actions = await patched_actions(self, target, given, base)
+            except ValidationError:
+                if not loaded:
+                    raise
+                # What refuses the values may have changed since the instance was loaded.
+                loaded, now = False, await self._get_raw(key)
+                if stored_identity(now) == stored_identity(base):
+                    raise
+                version = schema.version_field
+                expected = schema.adapter.get(own, version.name) if version is not None else None
+                if version is not None and expected and (now or {}).get(version.attribute) != expected:
+                    raise self._version_conflict(key, expected, now) from None
+                base = now
+                continue
+            loaded = False
             same = (
                 unchanged(schema, base)
                 if base is not None
                 else schema._path(schema.partition_key.attribute).not_exists()
             )
+            applied: list[Any] = []
+            reset = APPLIED_UPDATES.set(applied)
             try:
                 return await self.update(
                     target,
@@ -2766,6 +2804,8 @@ class Repository[M]:
                     token=token,
                 )
             except DynamoxyError as error:
+                if item in applied:
+                    raise  # written: what failed came after (an after_update hook)
                 if isinstance(error, VersionConflictError) or not (
                     conflicts(error) or (isinstance(error, ItemNotFoundError) and upsert)
                 ):
@@ -2777,6 +2817,8 @@ class Repository[M]:
                 if attempt == ATTEMPTS or (not transient and stored_identity(now) == stored_identity(base)):
                     raise  # the caller's condition does not hold, or the others are faster
                 base = now
+            finally:
+                APPLIED_UPDATES.reset(reset)
 
     def patch_actions(
         self,
@@ -3216,26 +3258,26 @@ class Repository[M]:
             return ItemNotFoundError(f"{name} does not exist (see .key)", model=self.model_class, key=key)
         if version is not None and (mode in ("save", "update", "delete")) and (expected or mode == "save"):
             if stored is None and (expected or write.loaded):
-                return VersionConflictError(
-                    f"{name} was deleted after it was loaded ({f'version {expected}' if expected else 'no version'}; "
-                    "see .key)",
-                    model=self.model_class,
-                    key=key,
-                    expected_version=expected,
-                    cause=error,
-                )
+                return self._version_conflict(key, expected, None, error)
             if stored is not None and stored_version != (expected or None):
-                wanted = f"version {expected}" if expected else "no version"
-                return VersionConflictError(
-                    f"{name} changed since it was loaded: stored version {stored_version}, expected {wanted} "
-                    "(see .key)",
-                    model=self.model_class,
-                    key=key,
-                    expected_version=expected,
-                    item=stored,
-                    cause=error,
-                )
+                return self._version_conflict(key, expected, stored, error)
         return None
+
+    def _version_conflict(
+        self, key: dict[str, Any], expected: Any, stored: dict[str, Any] | None, cause: DynamoxyError | None = None
+    ) -> VersionConflictError:
+        """The error of a write of an instance whose item (``stored`` now) changed or is gone since it was loaded."""
+        name = self.model_class.__name__
+        wanted = f"version {expected}" if expected else "no version"
+        if stored is None:
+            message = f"{name} was deleted after it was loaded ({wanted}; see .key)"
+        else:
+            version = self.schema.version_field
+            held = stored.get(version.attribute) if version is not None else None
+            message = f"{name} changed since it was loaded: stored version {held}, expected {wanted} (see .key)"
+        return VersionConflictError(
+            message, model=self.model_class, key=key, expected_version=expected, item=stored, cause=cause
+        )
 
     def _cancellation(self, write: _WritePlan, error: TransactionCanceledError) -> DynamoxyError:
         """The specific error for a canceled transaction of one planned write (an item and its guards)."""
@@ -3635,13 +3677,14 @@ class Repository[M]:
                 if owner is not None:
                     operations.append(self._operation("condition_check", owner, key=fix.owner))
         try:
-            await self.client.call(
-                "transact_write_items",
-                "TransactWriteItems",
-                table=self.table_name,
-                model=self.model_class,
-                transact_items=operations,
-            )
+            with sending():
+                await self.client.call(
+                    "transact_write_items",
+                    "TransactWriteItems",
+                    table=self.table_name,
+                    model=self.model_class,
+                    transact_items=operations,
+                )
         except TransactionCanceledError as error:
             codes = {reason.code for reason in cancellation_reasons(error)}
             if "ConditionalCheckFailed" in codes and codes <= {"ConditionalCheckFailed", "None"}:
