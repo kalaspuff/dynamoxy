@@ -796,6 +796,19 @@ async fn point_in_time_recovery_and_restores() {
     let sent = json!({"TableName": "t", "PointInTimeRecoverySpecification": specification});
     assert_sent(&canned, "UpdateContinuousBackups", sent);
 
+    // A table without point-in-time recovery: the two statuses differ.
+    let recovery = json!({"PointInTimeRecoveryStatus": "DISABLED"});
+    let description = json!({"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": recovery});
+    let (backend, _) = answering(json!({"ContinuousBackupsDescription": description})).await;
+    let expected = ContinuousBackupsDescription {
+        continuous_backups_status: ContinuousBackupsStatus::Enabled,
+        point_in_time_recovery_status: ContinuousBackupsStatus::Disabled,
+        recovery_period_in_days: None,
+        earliest_restorable_date_time: None,
+        latest_restorable_date_time: None,
+    };
+    assert_eq!(backend.describe_continuous_backups("t").await.unwrap(), expected);
+
     let overrides = || RestoreOverrides {
         billing_mode: Some(BillingMode::Provisioned),
         provisioned_throughput: Some(throughput(1, 2)),
