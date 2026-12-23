@@ -120,6 +120,34 @@ async def test_an_update_by_key_with_a_token_whose_read_back_fails_says_it_may_b
     assert counter.hits == 1
 
 
+async def test_a_retry_with_a_token_whose_settling_read_fails_can_be_made_again() -> None:
+    """Another request by its timestamp, which DynamoDB refuses for the token; only the item tells it is the same."""
+    client = testing.memory_client(tables=(Player, Counter), retry=dynamoxy.RetryPolicy.none())
+    players, unknown = client.model(Player), []
+    client.on("request.outcome_unknown", unknown.append)
+    await players.create(Player(player_id="p1", name="Ada"))
+
+    async def add() -> Player:
+        return await players.update(Player.player_id.eq("p1"), Player.score.add(5), token="req-1")
+
+    for told in ("was applied", "made before"):
+        # The first read is the plan's: the item its index key is rendered from.
+        testing.inject_fault(client, operation="GetItem", error="ThrottlingException", after=1)
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match=told):
+            await add()
+    assert len(unknown) == 2
+    assert (await add()).score == 5
+
+    # A delete stores no id: its items being gone tell.
+    ada = await players.get_or_raise(Player.player_id.eq("p1"))
+    await cut(client, "TransactWriteItems", players.delete(ada, token="req-2"))
+    ada = Player(player_id="p1", name="Ada")
+    testing.inject_fault(client, operation="GetItem", error="ThrottlingException")
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match="made before"):
+        await players.delete(ada, token="req-2")
+    await players.delete(ada, token="req-2")
+
+
 @pytest.mark.usefixtures("tables")
 async def test_an_update_by_key_with_a_token_that_answered_is_not_applied_again(client: dynamoxy.Client) -> None:
     counters = client.model(Counter)

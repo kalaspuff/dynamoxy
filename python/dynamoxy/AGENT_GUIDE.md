@@ -1342,7 +1342,8 @@ For a write that needs no record, pass the key as `token=` (1 to 36 characters) 
 write units). It is weaker: it holds for 10 minutes, and the same key with another amount returns the
 first result rather than an error. A token names one write (`f"{key}:debit"` for a second one);
 `IdempotentParameterMismatchError` on a retry means the first was applied and another writer wrote
-the item since. `create()` alone needs neither. Bound handlers with `dynamoxy.deadline()` rather than
+the item since; `WriteOutcomeUnknownError`: make the same call again. `create()` alone needs neither.
+Bound handlers with `dynamoxy.deadline()` rather than
 `asyncio.timeout()`, so that a write cut by it is settled.
 
 Tests of such an application build it with a memory client (a factory parameter of the app, or
@@ -1553,7 +1554,7 @@ DynamoxyError
 | `UnprocessedItemsError` | A batch left items unprocessed after every round, or a request of it failed (`.error`) | Retry `.unprocessed` later; check `.error` when `.retryable` is false |
 | `ItemDecodeError` | A stored item does not match its model (another type, a fraction in an `int`) | Fix the data, or declare the stored types (`int \| str`) |
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
-| `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`) | Read the item, then decide; never repeat an increment blindly |
+| `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (a `TransportError`; `.item`); or an update by key with `token=` was, and reading its item back failed | Read the item, then decide; never repeat an increment blindly |
 | `CredentialsError`, `AccessDeniedError` | Missing credentials or IAM permissions | Fix configuration |
 | `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first; `.retryable` is false once that retry was refused too) | Synchronize the clock (NTP) |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |
