@@ -3728,7 +3728,11 @@ async fn point_in_time_restores_read_the_history_up_to_five_minutes_ago() {
     assert_eq!(contents("latest").await, [s("ten-minutes-ago")], "not the write of the last five minutes");
     backend.restore_table_to_point_in_time(restore("earliest", Some(earliest))).await.unwrap();
     assert_eq!(contents("earliest").await, [s("before")]);
-    for at in [earliest - 1.0, now] {
+    // The current time is taken too, five minutes after the latest restorable one (measured in
+    // eu-north-1 on 2026-12-23, round 8, pitr8-now), and nothing later (pitr8-future, pitr8-before).
+    backend.restore_table_to_point_in_time(restore("current", Some(now))).await.unwrap();
+    assert_eq!(contents("current").await, [s("just-now"), s("ten-minutes-ago")]);
+    for at in [earliest - 1.0, now + 3600.0] {
         let error = backend.restore_table_to_point_in_time(restore("outside", Some(at))).await.unwrap_err();
         assert_eq!(code(&error), "InvalidRestoreTimeException");
         assert!(message(&error).contains("must be within EarliestRestorableDateTime"), "{}", message(&error));
@@ -4306,19 +4310,45 @@ async fn transactions_place_validation_errors_as_dynamodb_does() {
         assert_eq!(reasons(&error), [reason("ValidationError", too_large)]);
     }
 
-    // The table key's own size refuses the request, as its other limits do (not measured).
-    let error = backend
-        .transact_write_items(tx(vec![TransactWriteItem::Put {
-            target: tx_target(None, Values::new()),
-            item: item([("pk", s(&"k".repeat(2049))), ("sk", n(1))]),
-        }]))
-        .await
-        .unwrap_err();
-    assert_eq!(code(&error), "ValidationException");
-    assert_eq!(
-        message(&error),
-        "One or more parameter values were invalid: Size of hashkey has exceeded the maximum size limit of2048 bytes"
-    );
+    // Round 8, key-*: a table key over its size limit cancels with that reason, for every action, and
+    // the conditions of the others are not looked at.
+    let write_keys = |key: Item| {
+        let target = |expression: Option<&str>, vals: Values| tx_target(expression, vals);
+        [
+            TransactWriteItem::Put { target: target(None, Values::new()), item: key.clone() },
+            TransactWriteItem::Update {
+                target: target(None, values(&[(":v", n(1))])),
+                key: key.clone(),
+                update_expression: "SET a = :v".into(),
+            },
+            TransactWriteItem::Delete { target: target(None, Values::new()), key: key.clone() },
+            TransactWriteItem::ConditionCheck { target: target(Some("attribute_not_exists(pk)"), Values::new()), key },
+        ]
+    };
+    let hash_too_large =
+        "One or more parameter values were invalid: Size of hashkey has exceeded the maximum size limit of2048 bytes";
+    let large_key = item([("pk", s(&"k".repeat(2049))), ("sk", n(1))]);
+    for operation in write_keys(large_key.clone()) {
+        let error = backend.transact_write_items(tx(vec![operation.clone()])).await.unwrap_err();
+        assert_eq!(reasons(&error), [reason("ValidationError", hash_too_large)]);
+        let error = backend.transact_write_items(tx(vec![failing_put.clone(), operation])).await.unwrap_err();
+        assert_eq!(reasons(&error), [("None".to_owned(), None), reason("ValidationError", hash_too_large)]);
+    }
+    let get = |key: Item| TransactGetItemsInput {
+        transact_items: vec![TransactGet { table_name: "items".into(), key, ..Default::default() }],
+        ..Default::default()
+    };
+    let error = backend.transact_get_items(get(large_key)).await.unwrap_err();
+    assert_eq!(reasons(&error), [reason("ValidationError", hash_too_large)]);
+    // An empty one refuses the request as a whole.
+    let empty_key = item([("pk", s("")), ("sk", n(1))]);
+    let empty_value = "One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk";
+    for operation in write_keys(empty_key.clone()) {
+        let error = backend.transact_write_items(tx(vec![failing_put.clone(), operation])).await.unwrap_err();
+        assert_eq!((code(&error), message(&error)), ("ValidationException", empty_value.into()));
+    }
+    let error = backend.transact_get_items(get(empty_key)).await.unwrap_err();
+    assert_eq!((code(&error), message(&error)), ("ValidationException", empty_value.into()));
 
     // tx-put-key-type, tx-put-key-missing, tx-update-key-type, tx-update-key: what the table's key
     // refuses of an action is its reason.
@@ -4451,14 +4481,19 @@ async fn a_cancelled_transaction_keeps_its_token() {
     backend.transact_write_items(withdraw(5)).await.unwrap();
     assert_eq!(amount().await, n(2));
     mismatch(backend.transact_write_items(withdraw(1)).await.unwrap_err());
-    // The token lasts ten minutes from the first request with it.
-    backend.advance_time(299.0);
+    // The token lasts ten minutes from the last request with it that was evaluated (round 8,
+    // window-again: cancelled at 0 and 301 s, another request refused at 690 s; window-late), not from a
+    // repeat that was answered without one (window-plain).
+    backend.advance_time(400.0);
+    backend.transact_write_items(withdraw(5)).await.unwrap();
+    assert_eq!(amount().await, n(2));
+    backend.advance_time(199.0);
     mismatch(backend.transact_write_items(withdraw(1)).await.unwrap_err());
     backend.advance_time(1.0);
     backend.transact_write_items(withdraw(1)).await.unwrap();
     assert_eq!(amount().await, n(1));
 
-    // ExecuteTransaction is taken to do the same (not measured).
+    // ExecuteTransaction does the same (round 8, tok8-partiql-*), and shares its tokens.
     let statement = |value: i64| ExecuteTransactionInput {
         transact_statements: vec![ParameterizedStatement {
             statement: "UPDATE items SET note = ? WHERE pk = 'x' AND sk = 1 AND amount = 9".into(),
@@ -4470,12 +4505,141 @@ async fn a_cancelled_transaction_keeps_its_token() {
     };
     assert_eq!(reasons(&backend.execute_transaction(statement(1)).await.unwrap_err()), cancelled);
     mismatch(backend.execute_transaction(statement(2)).await.unwrap_err());
+    let write = TransactWriteItemsInput { client_request_token: Some("statement-1".into()), ..withdraw(1) };
+    mismatch(backend.transact_write_items(write).await.unwrap_err());
     put(&backend, account(9)).await;
     backend.execute_transaction(statement(1)).await.unwrap();
     put(&backend, account(9)).await;
     backend.execute_transaction(statement(1)).await.unwrap();
     let output = backend.get_item(GetItemInput { table_name: "items".into(), key, ..Default::default() }).await;
     assert_eq!(output.unwrap().item, Some(account(9)), "the repeat wrote nothing");
+}
+
+#[tokio::test]
+async fn an_injected_conflict_uses_the_token_of_its_transaction() {
+    // Measured in eu-north-1 on 2026-12-23, round 8, tok8-conflict-*: another request with the token of a
+    // transaction cancelled for a conflict is refused, and the identical one evaluated.
+    let backend = backend_with_table().await;
+    let conflict = |operation: &str| Fault {
+        operation: Some(operation.into()),
+        table: None,
+        kind: FaultKind::Error { code: "TransactionConflictException".into(), message: "ongoing".into() },
+        times: Some(1),
+        after: 0,
+    };
+    let key = item([("pk", s("x")), ("sk", n(1))]);
+    let hits = || async {
+        let input = GetItemInput { table_name: "items".into(), key: key.clone(), ..Default::default() };
+        backend.get_item(input).await.unwrap().item.map(|item| item["hits"].clone())
+    };
+    let add = |amount: i64| TransactWriteItemsInput {
+        client_request_token: Some("write".into()),
+        ..tx(vec![TransactWriteItem::Update {
+            target: tx_target(None, values(&[(":a", n(amount))])),
+            key: key.clone(),
+            update_expression: "ADD hits :a".into(),
+        }])
+    };
+    let mismatch = "IdempotentParameterMismatchException";
+    let conflicted = [("TransactionConflict".to_owned(), Some("ongoing".to_owned()))];
+    backend.inject_fault(conflict("TransactWriteItems")).unwrap();
+    assert_eq!(reasons(&backend.transact_write_items(add(1)).await.unwrap_err()), conflicted);
+    assert_eq!(code(&backend.transact_write_items(add(5)).await.unwrap_err()), mismatch);
+    backend.transact_write_items(add(1)).await.unwrap();
+    assert_eq!(hits().await, Some(n(1)));
+    // A conflict after it was applied does not make a repeat apply it again.
+    backend.inject_fault(conflict("TransactWriteItems")).unwrap();
+    backend.transact_write_items(add(1)).await.unwrap_err();
+    backend.transact_write_items(add(1)).await.unwrap();
+    assert_eq!(hits().await, Some(n(1)));
+
+    let statement = |value: i64| ExecuteTransactionInput {
+        transact_statements: vec![ParameterizedStatement {
+            statement: "UPDATE items SET hits = ? WHERE pk = 'x' AND sk = 1".into(),
+            parameters: vec![n(value)],
+            ..Default::default()
+        }],
+        client_request_token: Some("statement".into()),
+        ..Default::default()
+    };
+    backend.inject_fault(conflict("ExecuteTransaction")).unwrap();
+    assert_eq!(reasons(&backend.execute_transaction(statement(7)).await.unwrap_err()), conflicted);
+    assert_eq!(code(&backend.execute_transaction(statement(8)).await.unwrap_err()), mismatch);
+    backend.execute_transaction(statement(7)).await.unwrap();
+    assert_eq!(hits().await, Some(n(7)));
+}
+
+#[tokio::test]
+async fn a_request_refused_for_its_own_content_uses_no_token() {
+    // Measured in eu-north-1 on 2026-12-23, round 8: after a transaction cancelled for a table key of the
+    // wrong type (tok8-reason-*) or refused as a whole (tok8-whole-*), another request with its token is
+    // taken, and the first one is still answered for its key rather than for the token.
+    let backend = backend_with_table().await;
+    let put_item = |token: &str, item: Item| TransactWriteItemsInput {
+        client_request_token: Some(token.into()),
+        ..tx(vec![TransactWriteItem::Put { target: tx_target(None, Values::new()), item }])
+    };
+    let good = item([("pk", s("x")), ("sk", n(1))]);
+    let wrong_type = put_item("reason", item([("pk", n(1)), ("sk", n(1))]));
+    let mismatch = "One or more parameter values were invalid: Type mismatch for key pk expected: S actual: N";
+    let reason = [("ValidationError".to_owned(), Some(mismatch.to_owned()))];
+    assert_eq!(reasons(&backend.transact_write_items(wrong_type.clone()).await.unwrap_err()), reason);
+    backend.transact_write_items(put_item("reason", good.clone())).await.unwrap();
+    assert_eq!(reasons(&backend.transact_write_items(wrong_type).await.unwrap_err()), reason);
+
+    let large = item([("pk", s("x")), ("sk", n(1)), ("z", s(&"z".repeat(410_000)))]);
+    let error = backend.transact_write_items(put_item("whole", large)).await.unwrap_err();
+    assert_eq!(message(&error), "Item size has exceeded the maximum allowed size");
+    backend.transact_write_items(put_item("whole", good)).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_empty_member_name_is_refused_wherever_a_value_is_sent() {
+    // Measured in eu-north-1 on 2026-12-23, round 8, member-*.
+    let backend = backend_with_table().await;
+    let key = item([("pk", s("a")), ("sk", n(1))]);
+    let nested = || AttributeValue::M(item([("", n(1))]));
+    let with = |value: AttributeValue| item([("pk", s("a")), ("sk", n(1)), ("d", value)]);
+    let enveloped = "1 validation error detected: Empty attribute name";
+    let bare = "Empty attribute name";
+    for value in [nested(), AttributeValue::L(vec![nested()])] {
+        let put = PutItemInput { table_name: "items".into(), item: with(value), ..Default::default() };
+        assert_eq!(message(&backend.put_item(put).await.unwrap_err()), enveloped);
+    }
+    let update = UpdateItemInput {
+        table_name: "items".into(),
+        key: key.clone(),
+        update_expression: Some("SET d = :v".into()),
+        expression_attribute_values: values(&[(":v", nested())]),
+        ..Default::default()
+    };
+    assert_eq!(message(&backend.update_item(update).await.unwrap_err()), enveloped);
+    let query = QueryInput {
+        table_name: "items".into(),
+        key_condition_expression: Some("pk = :p".into()),
+        filter_expression: Some("d = :v".into()),
+        expression_attribute_values: values(&[(":p", s("a")), (":v", nested())]),
+        ..Default::default()
+    };
+    assert_eq!(message(&backend.query(query).await.unwrap_err()), bare);
+    let batch = BatchWriteItemInput {
+        request_items: BTreeMap::from([("items".into(), vec![WriteRequest::Put(with(nested()))])]),
+        ..Default::default()
+    };
+    assert_eq!(message(&backend.batch_write_item(batch).await.unwrap_err()), bare);
+    let update = |expression: &str, condition: Option<&str>, vals: Values| TransactWriteItem::Update {
+        target: tx_target(condition, vals),
+        key: key.clone(),
+        update_expression: expression.into(),
+    };
+    for operation in [
+        TransactWriteItem::Put { target: tx_target(None, Values::new()), item: with(nested()) },
+        update("SET d = :v", None, values(&[(":v", nested())])),
+        update("SET d = :one", Some("d = :v"), values(&[(":one", n(1)), (":v", nested())])),
+    ] {
+        let error = backend.transact_write_items(tx(vec![operation])).await.unwrap_err();
+        assert_eq!((code(&error), message(&error)), ("ValidationException", bare.into()));
+    }
 }
 
 #[tokio::test]
@@ -4518,27 +4682,34 @@ async fn a_scan_refuses_the_start_key_of_another_segment() {
 }
 
 #[tokio::test]
-async fn transact_get_items_returns_less_than_four_mebibytes() {
-    // Measured in eu-north-1 on 2026-12-23, round 7, tget-4mib: items of exactly 4,194,304 bytes in all
-    // are refused, where round 2 got 4,000,900.
+async fn transact_get_items_returns_a_little_less_than_four_mebibytes() {
+    // Measured in eu-north-1 on 2026-12-23, round 8, tget-limit: eleven items of 4,194,067 bytes in all are
+    // returned, and of 4,194,115 refused.
     let backend = backend_with_table().await;
-    let mut left = 4 * 1024 * 1024_usize;
-    let mut transact_items = Vec::new();
-    for sk in 0..11 {
-        let key = item([("pk", s("a")), ("sk", n(sk))]);
-        let overhead = crate::value::item_size(&key) + 1;
-        let size = (left / (11 - sk as usize)).max(overhead);
-        left -= size;
-        let mut stored = key.clone();
-        stored.insert("z".into(), s(&"z".repeat(size - overhead)));
-        put(&backend, stored).await;
-        transact_items.push(TransactGet { table_name: "items".into(), key, ..Default::default() });
+    for (total, taken) in [(4_194_067_usize, true), (4_194_115, false), (4 * 1024 * 1024, false)] {
+        let mut left = total;
+        let mut transact_items = Vec::new();
+        for sk in 0..11 {
+            let key = item([("pk", s("a")), ("sk", n(sk))]);
+            let overhead = crate::value::item_size(&key) + 1;
+            let size = left / (11 - sk as usize);
+            left -= size;
+            let mut stored = key.clone();
+            stored.insert("z".into(), s(&"z".repeat(size - overhead)));
+            put(&backend, stored).await;
+            transact_items.push(TransactGet { table_name: "items".into(), key, ..Default::default() });
+        }
+        match backend.transact_get_items(TransactGetItemsInput { transact_items, ..Default::default() }).await {
+            Ok(output) => assert!(taken && output.responses.len() == 11, "{total}"),
+            Err(error) => {
+                assert!(!taken, "{total}");
+                assert_eq!(
+                    (code(&error), message(&error)),
+                    ("ValidationException", "Payload in response is too large.".into())
+                );
+            }
+        }
     }
-    let all = TransactGetItemsInput { transact_items: transact_items.clone(), ..Default::default() };
-    let error = backend.transact_get_items(all).await.unwrap_err();
-    assert_eq!((code(&error), message(&error)), ("ValidationException", "Payload in response is too large.".into()));
-    transact_items.pop();
-    backend.transact_get_items(TransactGetItemsInput { transact_items, ..Default::default() }).await.unwrap();
 }
 
 #[tokio::test]
@@ -4577,43 +4748,71 @@ async fn values_of_the_wrong_type_are_refused_before_the_condition() {
 }
 
 #[tokio::test]
-async fn a_batch_read_stops_at_one_megabyte_of_a_partition() {
-    // As AWS's API reference says ("more than 1MB per partition is requested"); not measured.
+async fn a_batch_read_stops_after_one_megabyte_of_sixteen_keys_of_a_partition() {
+    // Measured in eu-north-1 on 2026-12-23, round 8, bg-*: the numbers of items returned and left, and the
+    // capacity. Which keys are left is arbitrary there; here the last of each sixteen.
     let backend = backend_with_table().await;
-    let large = "x".repeat(300 * 1024);
     let key = |partition: &str, sort: i64| item([("pk", s(partition)), ("sk", n(sort))]);
-    for (partition, sort) in (0..6).map(|sort| ("p", sort)).chain((0..3).map(|sort| ("q", sort))) {
-        let mut row = key(partition, sort);
-        row.insert("data".into(), s(&large));
-        let put = PutItemInput { table_name: "items".into(), item: row, ..Default::default() };
-        backend.put_item(put).await.unwrap();
+    let store = |partition: &'static str, sort: i64, size: usize| {
+        let backend = backend.clone();
+        async move {
+            let mut row = item([("pk", s(partition)), ("sk", n(sort))]);
+            row.insert("z".into(), s(""));
+            let filler = size - crate::value::item_size(&row);
+            row.insert("z".into(), s(&"z".repeat(filler)));
+            put(&backend, row).await;
+        }
+    };
+    for sort in 0..30 {
+        store("whole", sort, 100 * 1024).await;
     }
-    let read = |keys: Vec<Item>, projection: Option<&str>| {
+    for sort in 0..6 {
+        store("large", sort, 300 * 1024).await;
+    }
+    for sort in 0..4 {
+        store("exact", sort, 256 * 1024).await;
+    }
+    store("exact", 4, 100).await;
+    let read = |keys: Vec<Item>, projection: Option<&str>, consistent_read: bool| {
         let request = KeysAndAttributes {
             keys,
-            consistent_read: true,
+            consistent_read,
             projection_expression: projection.map(Into::into),
             ..Default::default()
         };
         backend.batch_get_item(BatchGetItemInput {
             request_items: BTreeMap::from([("items".into(), request)]),
-            ..Default::default()
+            return_consumed_capacity: crate::types::ReturnConsumedCapacity::Total,
         })
     };
-    let of_p = || (0..6).map(|sort| key("p", sort)).collect::<Vec<_>>();
-    for projection in [None, Some("sk")] {
-        // The missing key and the other partition's come after the ones that fill the partition.
-        let mut keys = of_p();
-        keys.extend([key("p", 9), key("q", 0), key("q", 1), key("q", 2)]);
-        let output = read(keys, projection).await.unwrap();
-        let left = &output.unprocessed_keys["items"];
-        assert_eq!(left.keys, [key("p", 4), key("p", 5), key("p", 9)], "{projection:?}");
-        assert!(left.consistent_read);
-        assert_eq!(left.projection_expression.as_deref(), projection);
-        assert_eq!(output.responses["items"].len(), 7);
-        let rest = read(left.keys.clone(), projection).await.unwrap();
-        assert!(rest.unprocessed_keys.is_empty());
+    let keys = |partition: &str, count: i64| (0..count).map(|sort| key(partition, sort)).collect::<Vec<_>>();
+    // (keys, projection, consistent, returned, left, capacity)
+    for (requested, projection, consistent, returned, left, capacity) in [
+        (keys("whole", 30), None, false, 22, 8, 279.0),           // bg-whole
+        (keys("whole", 30), None, true, 22, 8, 558.0),            // bg-whole-consistent
+        (keys("whole", 30), Some("pk, sk"), false, 22, 8, 279.0), // bg-whole-projection
+        (keys("large", 6), None, false, 4, 2, 151.0),             // bg-large
+        (keys("exact", 5), None, false, 5, 0, 128.5),             // bg-exact
+    ] {
+        let output = read(requested, projection, consistent).await.unwrap();
+        let unprocessed = output.unprocessed_keys.get("items");
+        assert_eq!(output.responses["items"].len(), returned);
+        assert_eq!(unprocessed.map_or(0, |request| request.keys.len()), left);
+        assert_eq!(output.consumed_capacity[0].capacity_units, capacity);
+        if let Some(request) = unprocessed {
+            assert_eq!(request.consistent_read, consistent);
+            assert_eq!(request.projection_expression.as_deref(), projection);
+        }
     }
+    // Keys without an item are left too (bg-whole-missing), and other partitions have limits of their own.
+    let mut mixed = keys("large", 6);
+    mixed.push(key("large", 9));
+    mixed.extend(keys("whole", 8));
+    let output = read(mixed, None, false).await.unwrap();
+    assert_eq!(output.unprocessed_keys["items"].keys, [key("large", 4), key("large", 5), key("large", 9)]);
+    assert_eq!(output.responses["items"].len(), 12);
+    let rest = read(output.unprocessed_keys["items"].keys.clone(), None, false).await.unwrap();
+    assert!(rest.unprocessed_keys.is_empty());
 }
 
 #[tokio::test]
@@ -4635,4 +4834,39 @@ async fn a_description_shows_the_on_demand_limits_of_an_index() {
         .unwrap();
     let described = wait_until_active(&backend, "items").await;
     assert_eq!(described.global_secondary_indexes[0].on_demand_throughput, Some(limits));
+}
+
+#[tokio::test]
+async fn an_update_of_one_on_demand_limit_keeps_the_other() {
+    // Measured in eu-north-1 on 2026-12-23, round 8, limits-*: -1 removes a limit, and is what a description
+    // shows for it as long as the other one stays; without either it shows none.
+    use crate::types::OnDemandThroughput;
+    let backend = backend_with_table().await;
+    let limits = |read: Option<i64>, write: Option<i64>| OnDemandThroughput {
+        max_read_request_units: read,
+        max_write_request_units: write,
+    };
+    for (change, shown) in [
+        (limits(Some(100), Some(50)), Some(limits(Some(100), Some(50)))),
+        (limits(Some(100), Some(50)), Some(limits(Some(100), Some(50)))),
+        (limits(None, Some(60)), Some(limits(Some(100), Some(60)))),
+        (limits(Some(-1), None), Some(limits(Some(-1), Some(60)))),
+        (limits(Some(-1), Some(-1)), None),
+    ] {
+        let update = GlobalSecondaryIndexUpdate::Update {
+            index_name: "by_status".into(),
+            provisioned_throughput: None,
+            on_demand_throughput: Some(change),
+        };
+        let input = UpdateTableInput {
+            table_name: "items".into(),
+            on_demand_throughput: Some(change),
+            global_secondary_index_updates: vec![update],
+            ..Default::default()
+        };
+        backend.update_table(input).await.unwrap();
+        let described = wait_until_active(&backend, "items").await;
+        assert_eq!(described.on_demand_throughput, shown);
+        assert_eq!(described.global_secondary_indexes[0].on_demand_throughput, shown);
+    }
 }

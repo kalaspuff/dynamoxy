@@ -194,10 +194,9 @@ where it answered 400. `ValidationError` is not a `ValueError`.
 - With a `retry=` of your own, tests that inject throttling set `throttle_base_delay=0` and
   `throttle_max_delay=0`; `testing.memory_client()` already waits only briefly.
 - The in-memory backend follows DynamoDB's table rules (one TTL change an hour, no `DeleteTable`
-  while an index is being created, point-in-time restores within the window, no reads or writes of a
-  table being created): tests that toggle TTL twice, restore to a time after the latest restorable
-  one, or use a table created with `wait=False` before `wait_until_active()`
-  (`ResourceNotFoundError`) need to change.
+  while an index is being created, no point-in-time restores to a time in the future, no reads or
+  writes of a table being created): tests that toggle TTL twice, restore to such a time, or use a
+  table created with `wait=False` before `wait_until_active()` (`ResourceNotFoundError`) need to change.
 - The in-memory backend keeps the `token=` of a transaction it canceled, as DynamoDB does: a test
   that asks again with the token gets `IdempotentParameterMismatchError` when the request is not the
   same.
@@ -851,9 +850,21 @@ Once no 0.8.1 process is left:
   transaction, a table key that is missing or of the wrong type, an update of a key attribute and a path
   into the table's key cancel it with a `ValidationError` reason instead of refusing the request.
   `REMOVE a.b` beside a `SET` is refused for an item that does not exist, too.
-  `TransactGetItems` refuses items of 4 MiB in all. A restore in the first five minutes of point-in-time
-  recovery takes a time up to the current one, and the index being created can be deleted while
-  it backfills. Several messages are DynamoDB's own.
+  The index being created can be deleted while it backfills. Several messages are DynamoDB's own.
+- The in-memory backend answers as DynamoDB did in round 8 of the probes (eu-north-1, 2026-12-23,
+  docs/parity):
+  - `batch_get()` of more than 1 MB of one partition leaves keys unprocessed: what is over 1 MB in each
+    16 keys, whole items counted whatever the projection. The keys left cost read units too.
+  - The ten minutes of a cancelled transaction's token start anew when the identical request is evaluated
+    again. A request refused for its table key, or as a whole, uses no token. A
+    `TransactionConflictException` that a test injects uses the transaction's token, as a real one does.
+  - A table key over its size limit cancels a transaction with a `ValidationError` reason, also in
+    `TransactGetItems` and in updates, deletes and condition checks. The other actions' conditions
+    are not looked at.
+  - `TransactGetItems` returns at most 4,194,067 bytes of items, a little less than 4 MiB.
+  - A restore takes a time up to the current one, also after the latest restorable time.
+  - `UpdateTable` with one on-demand limit keeps the other, and -1 for both removes them.
+  - A map member with an empty name in an expression's value has the message it has in an item.
 - An error that an application kept (a logger, `sys.last_exc`) kept the client that raised it alive
   in its traceback, and with it the pooled HTTP connections after `client.close()`, until their
   idle timeout.
@@ -940,8 +951,8 @@ Once no 0.8.1 process is left:
 - `batch_get()` of more than 1 MB of one partition failed with `UnprocessedItemsError` after half a minute, on a
   table that was not throttled: DynamoDB returns the rest of the keys unprocessed, which was taken for
   throttling. A request that read some of its keys counts against `batch_max_rounds` no more, and the rest is
-  asked for at once or after a short delay. The in-memory backend returns such partial answers too, as
-  AWS documents them ([ADR 0058](docs/adr/0058-a-batch-read-that-read-something-was-not-throttled.md)).
+  asked for at once or after a short delay. The in-memory backend returns such partial answers too
+  ([ADR 0058](docs/adr/0058-a-batch-read-that-read-something-was-not-throttled.md)).
 - A lost answer to `UpdateTable` with on-demand limits of an index passed for success when the limits had not been
   set, and one to `CreateTable` when a table of that name was being deleted (`create_tables()` then waited until
   its timeout): both raise DynamoDB's refusal.

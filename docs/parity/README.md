@@ -21,7 +21,7 @@ AWS_PROFILE=<test-account-profile> AWS_REGION=eu-north-1 bash scripts/probe_dyna
 questions issues #84 to #106 left open; round 2 asks what round 1 left open; round 3 asks where
 LocalStack and dynamoxy's tests disagree; round 4 what MiniStack 1.6 began to refuse; round 5
 parallel scans' cursors; round 6 what the differential test below found; round 7 what round 6
-left open; round 8 every question that was open after it (below, "Open questions"). Write a new round for new questions, with every open question in it, try it against
+left open; round 8 every question that was open after it. Write a new round for new questions, with every open question in it, try it against
 MiniStack, merge it, and then ask the maintainer directly to run it (the exact command, what it
 creates and costs, how long it takes, which log to send back), never through a GitHub issue. Keep
 the logs here. The emulator logs were taken with AWS CLI 1.46.2 (rounds 1 to 3) and 1.46.3.
@@ -32,7 +32,7 @@ the logs here. The emulator logs were taken with AWS CLI 1.46.2 (rounds 1 to 3) 
 | [ministack-1.5.33-round1.log](ministack-1.5.33-round1.log), [round 2](ministack-1.5.33-round2.log), [round 3](ministack-1.5.33-round3.log) | MiniStack 1.5.33 (the emulator of dynamoxy's e2e tests and CI) |
 | [localstack-2026.3.0-round1.log](localstack-2026.3.0-round1.log), [round 2](localstack-2026.3.0-round2.log), [round 3](localstack-2026.3.0-round3.log) | LocalStack 2026.3.0, whose DynamoDB is DynamoDB Local 3.3.2 |
 | [aws-eu-north-1-2026-12-22-round6.log](aws-eu-north-1-2026-12-22-round6.log) | Round 6 on DynamoDB, eu-north-1, 2026-12-22 (AWS CLI 2.37.6) |
-| [aws-eu-north-1-2026-12-23-round4.log](aws-eu-north-1-2026-12-23-round4.log), [round 5](aws-eu-north-1-2026-12-23-round5.log), [round 7](aws-eu-north-1-2026-12-23-round7.log) | Rounds 4, 5 and 7 on DynamoDB, eu-north-1, 2026-12-23 (AWS CLI 2.37.6) |
+| [aws-eu-north-1-2026-12-23-round4.log](aws-eu-north-1-2026-12-23-round4.log), [round 5](aws-eu-north-1-2026-12-23-round5.log), [round 7](aws-eu-north-1-2026-12-23-round7.log), [round 8](aws-eu-north-1-2026-12-23-round8.log) | Rounds 4, 5, 7 and 8 on DynamoDB, eu-north-1, 2026-12-23 (AWS CLI 2.37.6) |
 | [ministack-1.6.4-round4.log](ministack-1.6.4-round4.log), [round 5](ministack-1.6.4-round5.log), [round 6](ministack-1.6.4-round6.log), [round 7](ministack-1.6.4-round7.log), [round 8](ministack-1.6.4-round8.log) | Rounds 4 to 8 on MiniStack 1.6.4, the emulator of dynamoxy's tests and CI since 2026-12-22 (AWS CLI 1.46.3) |
 | [ministack-1.6.2-round5.log](ministack-1.6.2-round5.log), [round 6](ministack-1.6.2-round6.log), [localstack-2026.3.0-round6.log](localstack-2026.3.0-round6.log) | Rounds 5 and 6 on MiniStack 1.6.2, which answers every probe of rounds 4 to 7 as 1.6.4 does, and round 6 on LocalStack 2026.3.0 |
 
@@ -138,13 +138,13 @@ measured in rounds 1 and 2; an update of a key attribute stays bare), and refuse
 | `TransactGetItems` of ten 390 KB items (3.9 MB) | accepted | accepted | accepted |
 | `TransactGetItems` of eleven (4.3 MB) | `Payload in response is too large.` | accepted | the same message with the size appended (`too large.4393159`) |
 | `TransactGetItems` of eleven 300 KB binary items (4.4 MB as base64), or of 4,000,900 bytes of items | accepted: the limit counts the items | accepted | accepted |
-| `TransactGetItems` of eleven items of 4,194,304 bytes (4 MiB) in all, or one byte more (round 7) | `Payload in response is too large.` for both: the limit lies above 4,000,900 bytes and below 4 MiB | accepted | not asked |
+| `TransactGetItems` of eleven items of 4,194,304 bytes (4 MiB) in all, or one byte more (round 7) | `Payload in response is too large.` for both; the limit lies between 4,194,067 and 4,194,115 bytes (round 8) | accepted | not asked |
 | `TransactWriteItems` of eleven `Put`s whose items come to 4,194,304 bytes (round 7) | accepted; one byte more: `Transaction payload size cannot exceed 4MB. Payload Size: 4194305` | both refused: `Transaction request exceeds the 4MB transaction size limit` | not asked |
 | `TransactWriteItems` of ten `Update`s writing 390 KB each | accepted | accepted | accepted |
 | the same with eleven | `Transaction payload size cannot exceed 4MB. Payload Size: 4393445` | `Transaction request exceeds the 4MB transaction size limit` | `... Payload Size: 4393214` |
 
 The in-memory backend refuses these with DynamoDB's messages and kinds, counts a local index entry
-as the attributes it holds, the 4 MB of a read as the items returned (refused from 4 MiB on), and the payload
+as the attributes it holds, the 4 MB of a read as the items returned (4,194,067 bytes at most), and the payload
 size of a write transaction as DynamoDB does, from the request: a put's item, an update's key,
 request charge and 8 bytes, a delete's and a check's key, and each one's condition, by the rule
 below (measured for every condition form by dynamoxy's probe on AWS). It holds a standalone
@@ -229,10 +229,8 @@ polls until they are active sees them.
 
 The in-memory backend answers like DynamoDB. A table or index is described as being created once
 (an added index twice: allocated, then backfilling), and a read or write refused because its table
-is being created counts like a `DescribeTable`, so that code that tries again gets there. In the
-first five minutes of point-in-time recovery it takes restore times up to the current one; later it
-refuses a time after the latest restorable one, as the API reference says, with MiniStack's
-message (not measured). The table DynamoDB restored to the latest time lacked the item put just
+is being created counts like a `DescribeTable`, so that code that tries again gets there. It
+takes restore times up to the current one, also after the latest restorable time (round 8, below). The table DynamoDB restored to the latest time lacked the item put just
 before recovery was enabled, within the same second or so; the in-memory backend has it.
 
 ### Parallel scans' start keys (round 5, #328)
@@ -328,13 +326,49 @@ The in-memory backend answers each as DynamoDB does, with two exceptions. It giv
 action of a cancelled transaction its own reason, where DynamoDB sometimes leaves the others at
 `None` once one is invalid (the same kind of request got both answers, so tests should not rely
 on the reasons beside a `ValidationError`). And its message for `BETWEEN` bounds in the wrong
-order leaves out the two values DynamoDB prints, which may be personal data. It takes a transaction
-cancelled for another reason than a condition, and an `ExecuteTransaction`, to keep its token alike.
+order leaves out the two values DynamoDB prints, which may be personal data.
 
 The differential test also found that the in-memory backend undercounted numbers in item sizes.
 It now counts them as dynoxide-rs measured against DynamoDB (byte-exact, at the 400 KB limit):
 1 byte, plus 1 per two significant digits before the decimal point and per two after it, plus 1
 for a negative number.
+
+### What DynamoDB answered (round 8)
+
+| Request | DynamoDB | MiniStack 1.6.4 |
+| --- | --- | --- |
+| `BatchGetItem` of 30 items of 100 KB in one partition, also with `ConsistentRead`, the keys reversed, or a projection of the keys only | 22 items and 8 unprocessed keys each time, other ones each time and in no order; the request's `ConsistentRead` and projection come back with them; 279 read units (558 consistent): 12.5 for an item, 0.5 for an unprocessed key | all 30 |
+| the same of 6 items of 300 KB in one partition | 4 items, 2 unprocessed; 151 units | all 6 |
+| 15 of the 100 KB items and 5 keys without an item in that partition | 14 items, 5 unprocessed, 4 of them the missing ones | all 15 |
+| 30 items of 100 KB in 30 partitions; 100 of 4 KB in one; 8 of 100 KB in each of two tables | everything | everything |
+| 14 items of 100 KB in one partition, 14 in 14 others and 6 of 300 KB in another one | 28 items; 1 key of the first partition, 2 of the 14 and 3 of the last unprocessed | everything |
+| 4 items of 1 MiB together, or one byte less, and a small one in one partition | all 5 | all 5 |
+| `DELETE l[0] :s` that empties a set in a list, sent twice, alone and in a transaction; PartiQL `set_delete` | the element is removed, and the second one changes the next element | same |
+| `ADD l[5] :s` past the end, sent twice; PartiQL `set_add` | appends twice | same |
+| `ADD l[0] :s`, `DELETE l[0] :s` that leaves elements, `ADD l[0].tags :s`, `DELETE l[0].tags :s`, sent twice | the second one changes nothing | same |
+| `REMOVE code` or `DELETE tags :s` with `UPDATED_OLD`, sent twice | the old value, then nothing | same |
+| a map member with an empty name, in an item, in a list, in `ExpressionAttributeValues` | `1 validation error detected: Empty attribute name` of `PutItem` and `UpdateItem`; `Empty attribute name` of `Query`, `BatchWriteItem` and `TransactWriteItems` | accepted |
+| a table key over its size limit in a transaction's `Put`, `Update`, `Delete`, `ConditionCheck` or `TransactGetItems` | cancelled, reason `ValidationError`: `One or more parameter values were invalid: Size of hashkey has exceeded the maximum size limit of2048 bytes`, `... Aggregated size of all range keys has exceeded the size limit of 1024 bytes`; `None` for another action whose condition fails | a `Put` refused as a whole, the others taken |
+| an empty table key in the same | refused as a whole: `One or more parameter values are not valid. The AttributeValue for a key attribute cannot contain an empty string value. Key: pk` | same, but `TransactGetItems` takes it |
+| another request with the token of a transaction cancelled for a `TransactionConflict` | `IdempotentParameterMismatchException`; the identical request is evaluated anew | not asked (it has no conflicts) |
+| another request with the token of an `ExecuteTransaction` cancelled for its condition, as `ExecuteTransaction` and as `TransactWriteItems` | `IdempotentParameterMismatchException`; the identical request is evaluated anew | taken by `TransactWriteItems` |
+| another request with the token of a transaction cancelled for a table key of the wrong type, or refused as a whole (an item over 400 KB) | taken. The first request again gets its `ValidationError` reason, not a mismatch | taken; then a mismatch |
+| another request 690 s after a token's first request, which was cancelled | taken | taken |
+| the same when the identical request was cancelled again at 301 s | `IdempotentParameterMismatchException`: the ten minutes started anew | taken |
+| the identical request at 691 s, cancelled at 0 s and applied at 301 s | answered without being applied again | same |
+| the identical request at 692 s, applied at 0 s and repeated at 302 s | applied again: a repeat that was only answered does not start them anew | same |
+| `TransactGetItems` of eleven items | 4,194,067 bytes in all taken, 4,194,115 refused: `Payload in response is too large.` | all taken |
+| `RestoreTableToPointInTime` at the current time, 7 minutes after enabling recovery (the latest restorable time was 5 minutes ago) | taken | taken |
+| the same an hour ahead, or before recovery was enabled | `InvalidRestoreTimeException: RestoreDateTime '<at>' must be within EarliestRestorableDateTime '<earliest>' and LatestRestorableDateTime '<latest>' for table '<table>'` | same |
+| `UpdateTable` with one on-demand limit (100/50, then `MaxWriteRequestUnits=60`), of the table or an index | the other one stays: 100/60 | the other one becomes -1 for the table; nothing changes for the index |
+| `UpdateTable` with `MaxReadRequestUnits=-1`, then with both -1 | described as -1/60, then without `OnDemandThroughput` | -1/60, then -1/-1 |
+
+The in-memory backend answers each as DynamoDB does. `BatchGetItem`'s numbers fit one rule, which it follows:
+each 16 keys of a partition are read together until more than 1 MB was read, counting whole items and
+returning the one that crosses it (22 of 30 are 11 of 16 and 11 of 14). DynamoDB's partition may hold several
+partition key values, and which keys it leaves is arbitrary, so don't rely on either; the in-memory backend takes
+every partition key value for a partition of its own and leaves the last keys of each 16. A token is not
+looked at before the table's keys are found valid.
 
 ### MiniStack's differences
 
@@ -360,37 +394,23 @@ MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out 
 | `contains(b, :v)` of a binary value in a binary attribute that holds it (`b'\x01'` in `b'\x01\x02'`, or `b''`) | true (round 7) | false |
 | a query filter on a key attribute, `<>` in a key condition, a key condition value of another type, an unknown `attribute_type` name, `BETWEEN` bounds in the wrong order | refused (round 7) | accepted |
 | items over 400 KB with their local index entries (each entry the attributes it holds, so 409,552 bytes with a 50-byte `INCLUDE` entry are too many) | refused (round 1) | accepted |
+| a map member with an empty name; a table key over its size limit in a transaction | refused (round 8) | accepted |
+| a `BatchGetItem` of more than 1 MB of one partition | some keys unprocessed (round 8) | returns everything |
 | `ConsumedCapacity` of `TransactWriteItems` and others | returned (API reference) | left out |
 | the capacity of a transaction's update of a missing item that only removes (nothing stored by either) | two write units (round 7) | none |
 
 ### Open questions
 
-Round 8 of `scripts/probe_dynamodb.sh` asks them. It has run on MiniStack 1.6.4, not on DynamoDB yet:
+Round 8 answered the questions that were open after round 7. What it left open, for a next round:
 
-- what `BatchGetItem` returns of more than 1 MB of one partition (AWS's API reference says only that
-  such a request may get a partial result): whether the limit counts what a projection leaves out, whether the item that reaches it
-  is returned, and whether it is one for each partition. The in-memory backend counts whole items for each
-  partition key value and returns the item that reaches it
-  ([ADR 0058](../adr/0058-a-batch-read-that-read-something-was-not-throttled.md)); MiniStack returns everything;
-- what `ADD` and `DELETE` of a set that is a list's element do when they are sent twice. In both the
-  in-memory backend and MiniStack an emptied set leaves the list, so that the second `DELETE` changes the next
-  element, and an `ADD` past the end appends twice; dynamoxy sends neither again;
-- what `UPDATED_OLD` returns when an update that removes is sent twice (nothing the second time);
-- whether a nested map may hold a member with an empty name (`{"data": {"M": {"": {"N": "1"}}}}`) in
-  an item, in `ExpressionAttributeValues` and in a transaction. The in-memory backend refuses it
-  (`Empty attribute name for key :v0`), and MiniStack accepts it everywhere;
-- whether a transaction cancelled with a `ValidationError` reason, for a `TransactionConflict` or for
-  throttling, or a request refused as a whole, keeps its `ClientRequestToken`, whether
-  `ExecuteTransaction` does, and whether the ten minutes start anew when the identical request is
-  evaluated again (MiniStack has neither conflicts nor throttling, so its log lacks those two);
-- whether a table key that is empty or over its size limit refuses a `TransactWriteItems` as a whole
-  (as the in-memory backend does) or cancels it with a reason. MiniStack refuses a `Put` as a whole and
-  takes an oversized key in an `Update`, a `Delete` and a `ConditionCheck`;
-- which on-demand limits `DescribeTable` shows after one of the two is changed, or removed with `-1`.
-  MiniStack then shows the other one as `-1` too, and ignores such changes of an index;
-- where between 4,000,900 bytes and 4 MiB `TransactGetItems` begins to refuse;
-- the answer to a restore after the latest restorable time once recovery has been enabled for more
-  than five minutes. MiniStack takes the current time and refuses one an hour ahead.
+- whether a transaction cancelled for throttling keeps its token (nothing was throttled in round 8), and one
+  cancelled with a `ValidationError` reason for something else than the table's key (an index key, an
+  operand). The in-memory backend keeps both;
+- whether another request that is refused for the token starts its ten minutes anew;
+- which writes a restore to a time after the latest restorable one holds. The in-memory backend restores every
+  write up to that time;
+- whether the keys that `BatchGetItem` leaves for its 16 MB are charged like those it leaves for a partition's
+  1 MB, and whether exactly 1 MiB reaches that limit. The in-memory backend charges them, and reads on.
 
 ### What no probe settles
 

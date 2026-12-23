@@ -1071,12 +1071,14 @@ class Table:
         The table is restored as it was at ``at`` (default: the latest restorable time). Needs
         point-in-time recovery. The latest restorable time is typically five minutes before the
         current time (``continuous_backups().latest_restorable``), so the writes of the last
-        minutes are not restored, and ``at`` must lie between the earliest and the latest
-        restorable time.
+        minutes are not restored. ``at`` must lie between the earliest restorable time and the
+        current one; DynamoDB takes a time after the latest restorable one, but don't rely on the
+        new table to hold the writes since.
 
         Raises:
-            BackupError: Point-in-time recovery is not enabled, ``at`` is outside the restorable
-                window (``InvalidRestoreTimeException``), or the target exists.
+            BackupError: Point-in-time recovery is not enabled, ``at`` is before the
+                earliest restorable time or in the future (``InvalidRestoreTimeException``), or the
+                target exists.
         """
         target_name = self.client.table_name(target)
         output = await self.client.call(

@@ -27,9 +27,10 @@ use crate::error::{Error, Result, ServiceError};
 use crate::types::{
     AttributeDefinition, BackupDescription, BackupDetails, BackupStatus, BackupType, BackupTypeFilter, BillingMode,
     ContinuousBackupsDescription, ContinuousBackupsStatus, CreateTableInput, GlobalSecondaryIndexUpdate, IndexStatus,
-    ListBackupsInput, ListBackupsOutput, ListTablesInput, ListTablesOutput, ListTagsOutput, Projection, ProjectionType,
-    RestoreOverrides, RestoreTableFromBackupInput, RestoreTableToPointInTimeInput, SseDescription, SseSpecification,
-    TableDescription, TableStatus, TimeToLiveDescription, TimeToLiveStatus, UpdateTableInput, UpdateTimeToLiveInput,
+    ListBackupsInput, ListBackupsOutput, ListTablesInput, ListTablesOutput, ListTagsOutput, OnDemandThroughput,
+    Projection, ProjectionType, RestoreOverrides, RestoreTableFromBackupInput, RestoreTableToPointInTimeInput,
+    SseDescription, SseSpecification, TableDescription, TableStatus, TimeToLiveDescription, TimeToLiveStatus,
+    UpdateTableInput, UpdateTimeToLiveInput,
 };
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -318,6 +319,19 @@ pub fn delete_table(state: &mut State, table_name: &str) -> Result<TableDescript
     Ok(description)
 }
 
+/// The on-demand limits after an `UpdateTable`: one that it does not name stays, and -1 removes one.
+/// A removed limit is described as -1 beside the other, and without either there are none
+/// (measured in eu-north-1 on 2026-12-23, round 8, limits-*).
+fn changed_limits(old: Option<OnDemandThroughput>, new: Option<OnDemandThroughput>) -> Option<OnDemandThroughput> {
+    let limit = |of: fn(OnDemandThroughput) -> Option<i64>| new.and_then(of).or_else(|| old.and_then(of));
+    let limits = OnDemandThroughput {
+        max_read_request_units: limit(|limits| limits.max_read_request_units),
+        max_write_request_units: limit(|limits| limits.max_write_request_units),
+    };
+    let set = |limit: Option<i64>| limit.is_some_and(|limit| limit != -1);
+    (set(limits.max_read_request_units) || set(limits.max_write_request_units)).then_some(limits)
+}
+
 /// `UpdateTable`.
 pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableDescription> {
     let table = state.tables.get_mut(&input.table_name).ok_or_else(|| not_found(&input.table_name))?;
@@ -496,8 +510,8 @@ pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableD
     }
     table.billing_mode = billing_mode;
     table.provisioned_throughput = provisioned_throughput;
-    if let Some(on_demand) = input.on_demand_throughput {
-        table.on_demand_throughput = Some(on_demand);
+    if input.on_demand_throughput.is_some() {
+        table.on_demand_throughput = changed_limits(table.on_demand_throughput, input.on_demand_throughput);
     }
     for update in input.global_secondary_index_updates {
         match update {
@@ -520,7 +534,7 @@ pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableD
                         index.provisioned_throughput = provisioned_throughput;
                     }
                     if on_demand_throughput.is_some() {
-                        index.on_demand_throughput = on_demand_throughput;
+                        index.on_demand_throughput = changed_limits(index.on_demand_throughput, on_demand_throughput);
                     }
                 }
             }
@@ -840,11 +854,11 @@ pub fn restore_table_from_backup(state: &mut State, input: RestoreTableFromBacku
 }
 
 /// `RestoreTableToPointInTime`: the items as they were at the requested time, which must lie
-/// between the earliest and the latest restorable time (the latest is five minutes behind the
-/// current time, so writes of the last five minutes are not restored). In the first five minutes of
-/// point-in-time recovery, when both are the time it was enabled, DynamoDB takes any time up to
-/// the current one (measured in eu-north-1 on 2026-12-23, round 4, pitr-now: 20 s after enabling
-/// it); how it answers a time after the latest one later on was not measured.
+/// between the earliest restorable time and the current one. The latest restorable time is five
+/// minutes behind, and without a time the writes since are not restored, but DynamoDB takes any
+/// time up to the current one (measured in eu-north-1 on 2026-12-23: round 4, pitr-now, 20 s after
+/// recovery was enabled; round 8, pitr8-now, seven minutes after). Its message still names the
+/// latest restorable time (pitr8-future).
 pub fn restore_table_to_point_in_time(
     state: &mut State,
     input: RestoreTableToPointInTimeInput,
@@ -871,9 +885,7 @@ pub fn restore_table_to_point_in_time(
         Some(at) if !input.use_latest_restorable_time => at,
         _ => latest,
     };
-    let last = if latest > earliest { latest } else { current };
-    if at < earliest || at > last {
-        // The rule of DynamoDB's API reference; the message is MiniStack 1.6.1's (not measured).
+    if at < earliest || at > current {
         return Err(ServiceError::new(
             "InvalidRestoreTimeException",
             format!(

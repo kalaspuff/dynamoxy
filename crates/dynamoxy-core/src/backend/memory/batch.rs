@@ -13,7 +13,7 @@ use crate::types::{
     BatchGetItemInput, BatchGetItemOutput, BatchWriteItemInput, BatchWriteItemOutput, KeysAndAttributes,
     ReturnValuesOnConditionCheckFailure, WriteRequest,
 };
-use crate::value::{BATCH_GET_PARTITION_LIMIT, BATCH_GET_RESPONSE_LIMIT, item_size};
+use crate::value::{BATCH_GET_GROUP, BATCH_GET_PARTITION_LIMIT, BATCH_GET_RESPONSE_LIMIT, item_size};
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::validation_exception(message)
@@ -22,10 +22,12 @@ fn invalid(message: impl Into<String>) -> Error {
 /// `BatchGetItem`. With `unprocessed` (fault injection), the keys of that table
 /// (`Some(Some(table))`) or every key (`Some(None)`) are returned unprocessed.
 ///
-/// So are the keys past 16 MB of returned items, and those of a partition key value past 1 MB of
-/// its items. The second limit is documented, not measured: that it counts whole items whatever
-/// the projection, and that the item which reaches it is still returned (as in a page of a query),
-/// are this backend's reading of it.
+/// So are the keys past 16 MB of returned items, and those past 1 MB of a partition in each
+/// [`BATCH_GET_GROUP`] of its keys. That limit counts whole items whatever the projection, the item
+/// that crosses it is returned, and each key left is charged as a missing item (measured in
+/// eu-north-1 on 2026-12-23, round 8, bg-*). DynamoDB leaves any of the keys, of whatever partition
+/// key values share a storage partition; this backend leaves the last ones of each partition key
+/// value, so that tests get the same answer every time.
 pub fn batch_get_item(
     state: &State,
     input: &BatchGetItemInput,
@@ -76,13 +78,22 @@ pub fn batch_get_item(
             continue;
         }
         let table = state.table(table_name)?;
-        let mut read: BTreeMap<StoredKey, usize> = BTreeMap::new();
+        // The keys met of each partition key value, and what was read for the current group of them.
+        let mut read: BTreeMap<StoredKey, (usize, usize)> = BTreeMap::new();
         for (key, stored) in request.keys.iter().zip(stored_keys) {
             let partition = stored.as_ref().map(|stored| StoredKey { sort: None, ..stored.clone() });
-            let of_partition = partition.map(|partition| read.entry(partition).or_default());
+            let of_group = partition.map(|partition| {
+                let (keys, read) = read.entry(partition).or_default();
+                if *keys % BATCH_GET_GROUP == 0 {
+                    *read = 0;
+                }
+                *keys += 1;
+                read
+            });
             if returned >= BATCH_GET_RESPONSE_LIMIT
-                || of_partition.as_ref().is_some_and(|read| **read >= BATCH_GET_PARTITION_LIMIT)
+                || of_group.as_ref().is_some_and(|read| **read > BATCH_GET_PARTITION_LIMIT)
             {
+                meter.read(table_name, None, read_units(0, request.consistent_read));
                 output
                     .unprocessed_keys
                     .entry(table_name.clone())
@@ -99,7 +110,7 @@ pub fn batch_get_item(
             let found = stored.as_ref().and_then(|stored| table.items.get(stored));
             meter.read(table_name, None, read_units(found.map_or(0, item_size), request.consistent_read));
             if let Some(item) = found {
-                if let Some(read) = of_partition {
+                if let Some(read) = of_group {
                     *read += item_size(item);
                 }
                 let item = match projection {

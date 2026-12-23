@@ -5,11 +5,12 @@ from __future__ import annotations
 import time
 import uuid
 
-#: DynamoDB remembers a token for ten minutes.
+#: DynamoDB remembers a token for ten minutes, from the last time it evaluated a request with it.
 WINDOW = 600.0
 #: How long after a token was used up the writes of this client go on with the next one. Every other
-#: client still sends the token itself, whose ten minutes run since its first request: a write that
-#: is applied with a later token is protected for what is left of them, nine minutes at least.
+#: client still sends the token itself, whose ten minutes run since its first request at the
+#: earliest: a write that is applied with a later token is protected for what is left of them, nine
+#: minutes at least.
 CARRY_ON = 60.0
 #: Tokens remembered at most, the latest ones. One that is forgotten is refused by DynamoDB.
 REMEMBERED = 10_000

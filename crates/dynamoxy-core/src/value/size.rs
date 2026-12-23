@@ -11,10 +11,14 @@ pub const MAX_ITEM_SIZE: usize = 400 * 1024;
 /// Most data one `BatchGetItem` response returns (16 MB); the keys past it come back unprocessed.
 pub const BATCH_GET_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
-/// Most data of one partition key value that one `BatchGetItem` request reads (1 MB); its other
-/// keys come back unprocessed. As AWS's API reference says ("more than 1MB per partition is
-/// requested"); not measured yet (docs/parity).
+/// Most data of a partition that one `BatchGetItem` request reads for each [`BATCH_GET_GROUP`] of its
+/// keys (1 MB, and the item that crosses it); the others come back unprocessed.
 pub const BATCH_GET_PARTITION_LIMIT: usize = 1024 * 1024;
+
+/// How many keys of a partition share one [`BATCH_GET_PARTITION_LIMIT`]. Not documented: groups of 16
+/// explain every answer measured in eu-north-1 on 2026-12-23 (docs/parity, round 8, bg-*), such as
+/// 22 of 30 items of 100 KB (11 of 16 and 11 of 14).
+pub const BATCH_GET_GROUP: usize = 16;
 
 /// Size of one value in bytes (without its attribute name).
 ///

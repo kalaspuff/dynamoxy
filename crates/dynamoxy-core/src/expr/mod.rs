@@ -133,6 +133,11 @@ pub fn parse_request(input: ExpressionInput<'_>, names: &Names, values: &Values)
             return Err(error);
         }
         if let Err(message) = value.validate() {
+            // A map member without a name is refused as in an item (measured in eu-north-1 on
+            // 2026-12-23, round 8, member-update, member-filter, member-tx-*).
+            if message == EMPTY_NAME {
+                return Err(Error::validation_exception(message));
+            }
             return Err(Error::validation_exception(format!(
                 "ExpressionAttributeValues contains invalid value: {message} for key {key}"
             )));

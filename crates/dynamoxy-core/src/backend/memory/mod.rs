@@ -92,8 +92,10 @@ pub(crate) struct Backup {
 #[derive(Clone, Debug)]
 pub(crate) struct TokenRecord {
     fingerprint: u64,
-    /// When the first request with the token was answered: "a client request token is valid for
-    /// 10 minutes after the first request that uses it is completed" (DynamoDB API reference).
+    /// When the last request with the token that was evaluated was answered. DynamoDB's API reference
+    /// says "10 minutes after the first request that uses it is completed", but the time starts
+    /// anew when a cancelled request is evaluated again, whether it is cancelled again or applied; the
+    /// repeat of an applied one does not (measured in eu-north-1 on 2026-12-23, round 8, window-*).
     at: f64,
     /// What the applied transaction wrote: the table and item size each operation's capacity was
     /// computed from, which a replay with the token is billed for as a transactional read
@@ -134,9 +136,10 @@ impl Tokens {
     /// repeats, or `None` when it is to be evaluated. DynamoDB remembers the token of a
     /// cancelled transaction too: the identical request is evaluated anew (and applied, if its
     /// conditions hold by then), and any other request with the token is refused, as after a
-    /// transaction that was applied (measured in eu-north-1 on 2026-12-23, round 7, tok-*, for
-    /// `TransactWriteItems` cancelled by a condition; the same is assumed of a transaction cancelled
-    /// for another reason and of `ExecuteTransaction`).
+    /// transaction that was applied (measured in eu-north-1 on 2026-12-23: round 7, tok-*, for
+    /// `TransactWriteItems` cancelled by a condition; round 8, tok8-*, for one cancelled by a
+    /// `TransactionConflict`, and for `ExecuteTransaction`). A request refused for its own content
+    /// gets here neither to look for its token nor to record it (tok8-reason-*, tok8-whole-*).
     fn replayed(&mut self, token: &str, fingerprint: u64, now: f64) -> Result<Option<&[(String, usize)]>> {
         self.expire(now);
         // Arrivals are in clock order unless the clock went back: check the age too.
@@ -156,12 +159,17 @@ impl Tokens {
     /// Records the answer to a request with `token` that was evaluated ([`Self::replayed`] gave
     /// `None`): `applied` with the sizes it wrote, or cancelled.
     fn record(&mut self, token: String, fingerprint: u64, now: f64, applied: Option<Vec<(String, usize)>>) {
-        if let Some(record) = self.records.get_mut(&token).filter(|record| now - record.at < TOKEN_LIFETIME) {
-            record.applied = applied;
-            return;
-        }
         self.arrivals.push_back((now, token.clone()));
         self.records.insert(token, TokenRecord { fingerprint, at: now, applied });
+    }
+
+    /// Records that a `TransactionConflict` cancelled a request with `token`, unless DynamoDB would
+    /// have answered it for the token: a transaction that was applied stays so, and the record of
+    /// another request is not this one's to change.
+    fn conflicted(&mut self, token: String, fingerprint: u64, now: f64) {
+        if matches!(self.replayed(&token, fingerprint, now), Ok(None)) {
+            self.record(token, fingerprint, now, None);
+        }
     }
 
     fn clear(&mut self) {
@@ -648,6 +656,21 @@ impl MemoryBackend {
     }
 }
 
+impl MemoryBackend {
+    /// An injected conflict uses the transaction's token as DynamoDB's does (measured in eu-north-1 on
+    /// 2026-12-23, round 8, tok8-conflict-*): the identical request is evaluated, and another refused.
+    fn keep_token_of_conflict(&self, error: &Error, token: Option<&String>, fingerprint: impl FnOnce() -> u64) {
+        let conflict = error
+            .as_service()
+            .is_some_and(|error| error.cancellation_reasons.iter().any(|reason| reason.code == "TransactionConflict"));
+        if let Some(token) = token.filter(|_| conflict) {
+            let mut state = self.state.lock();
+            let now = state.clock.now();
+            state.tokens.conflicted(token.clone(), fingerprint(), now);
+        }
+    }
+}
+
 fn named<T>(operation: &'static str, result: Result<T>) -> Result<T> {
     result.map_err(|error: Error| error.with_operation(operation))
 }
@@ -722,7 +745,9 @@ impl Backend for MemoryBackend {
 
     async fn transact_write_items(&self, input: TransactWriteItemsInput) -> Result<TransactWriteItemsOutput> {
         let tables: Vec<&str> = input.transact_items.iter().map(|item| item.target().table_name.as_str()).collect();
-        let fault = self.fault("TransactWriteItems", &tables).await?;
+        let fault = self.fault("TransactWriteItems", &tables).await.inspect_err(|error| {
+            self.keep_token_of_conflict(error, input.client_request_token.as_ref(), || transact::fingerprint(&input));
+        })?;
         fault.deliver(
             "TransactWriteItems",
             named("TransactWriteItems", transact::transact_write_items(&mut self.state.lock(), input)),
@@ -757,7 +782,10 @@ impl Backend for MemoryBackend {
                 partiql::statement_tables([(&statement.statement, &statement.parameters)]).pop().unwrap_or_default()
             })
             .collect();
-        let fault = self.fault("ExecuteTransaction", &tables.iter().map(String::as_str).collect::<Vec<_>>()).await?;
+        let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
+        let fault = self.fault("ExecuteTransaction", &tables).await.inspect_err(|error| {
+            self.keep_token_of_conflict(error, input.client_request_token.as_ref(), || partiql::fingerprint(&input));
+        })?;
         fault.deliver(
             "ExecuteTransaction",
             named("ExecuteTransaction", partiql::execute_transaction(&mut self.state.lock(), &input)),

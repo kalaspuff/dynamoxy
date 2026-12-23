@@ -902,9 +902,9 @@ async fn keys_left_by_the_limit_of_a_partition_are_requested_again_at_once() {
     let started = Instant::now();
     let call = client.batch_get(request, ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
-    assert_eq!(result.items["items"].len(), 100, "although each response stopped at 1 MB of the partition");
+    assert_eq!(result.items["items"].len(), 100, "although each response stopped at the limit of the partition");
     assert!(result.unprocessed.is_empty());
-    assert_eq!(call.stats.requests, 17);
+    assert_eq!(call.stats.requests, 6, "each returns six items for every 16 keys");
     assert_eq!(started.elapsed(), Duration::ZERO, "no backoff");
     assert!(kinds(&client).iter().all(|kind| *kind != EventKind::BatchUnprocessed));
 }
@@ -947,10 +947,10 @@ async fn a_projection_that_hides_the_size_of_what_was_read_is_no_throttling() {
     let call = client.batch_get(request, ReturnConsumedCapacity::None).await;
     let result = call.result.unwrap();
     assert_eq!((result.items["items"].len(), result.unprocessed.len()), (100, 0));
-    assert_eq!(call.stats.requests, 17);
+    assert_eq!(call.stats.requests, 6);
     let waited = started.elapsed();
-    assert!(waited >= Duration::from_millis(16 * 10), "no hot loop: {waited:?}");
-    assert!(waited <= Duration::from_millis(16 * 11), "nor the backoff after throttling: {waited:?}");
+    assert!(waited >= Duration::from_millis(5 * 10), "no hot loop: {waited:?}");
+    assert!(waited <= Duration::from_millis(5 * 11), "nor the backoff after throttling: {waited:?}");
 }
 
 /// One table is read, and the other stays unprocessed for as long as it is throttled.
