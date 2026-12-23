@@ -374,7 +374,7 @@ async def test_connections_that_died_silently_are_replaced(emulator_endpoint: st
                 proxy.url, table_prefix=prefix, timeout=0.3, connection_idle_timeout=1.0
             ) as client:
                 table = client.table("items")
-                await asyncio.gather(*(table.get({"pk": "a"}) for _ in range(40)))
+                assert await reads_at_once(table, proxy, prefix, 40) == [{"pk": "a"}] * 40
                 await asyncio.to_thread(proxy.outage, Outage.SILENT)
                 await asyncio.to_thread(proxy.restore, dead=True)
                 # Each attempt that times out drops one of them; the others end as idle ones.
