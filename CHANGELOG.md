@@ -8,6 +8,15 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Added
+
+- **A model can adopt a table whose items hold values in their keys only.** `field(from_key=True)` (`dynamoxy.FromKey()`
+  in pydantic models) reads a field of a key template from the stored key (`EVT#<time>#<id>`), and writes do not
+  store it, so the layout stays as it is. `field(from_key="if_missing")` stores it, to move a table to stored fields. Templates
+  whose keys could be read in two ways are refused when the class is defined, a key in another form than the model writes
+  is an `ItemDecodeError` naming the key's attribute, and conditions, filters and projections of such a field raise
+  `ValidationError` instead of matching nothing ([guide](docs/guides/single-table-design.md#values-that-only-the-keys-hold), #281).
+
 ## [0.9.1] - 2026-12-23
 
 This release fixes bugs that could store wrong data without an error: in upserts of models with `unique` fields,
@@ -40,12 +49,6 @@ The [constraints guide](docs/guides/constraints-and-concurrency.md) describes `v
 - **A pytest plugin with the recommended fixtures**, `dynamoxy.pytest_plugin`, active only where you enable it: name your
   models and the instances every test starts with, and take `dynamoxy_client`. It works with pytest-asyncio, anyio and
   pytest-xdist, and a test whose injected faults never fired is an error (#191).
-- **A model can adopt a table whose items hold values in their keys only.** `field(from_key=True)` (`dynamoxy.FromKey()`
-  in pydantic models) reads a field of a key template from the stored key (`EVT#<time>#<id>`), and writes do not
-  store it, so the layout stays as it is. `field(from_key="if_missing")` stores it, to move a table to stored fields. Templates
-  whose keys could be read in two ways are refused when the class is defined, a key in another form than the model writes
-  is an `ItemDecodeError` naming the key's attribute, and conditions, filters and projections of such a field raise
-  `ValidationError` instead of matching nothing ([guide](docs/guides/single-table-design.md#values-that-only-the-keys-hold), #281).
 
 ### Fixed
 
