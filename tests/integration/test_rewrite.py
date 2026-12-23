@@ -14,7 +14,7 @@ import pydantic
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, Model, PartitionKey, PydanticModel, field, partition_key, sort_key, testing, version
+from dynamoxy import Attr, F, Model, PartitionKey, PydanticModel, field, partition_key, sort_key, testing, version
 from dynamoxy.repository import Repository
 from tests.conftest import ClientFactory
 from tests.models import Customer, Order
@@ -465,6 +465,23 @@ async def test_a_versioned_instance_that_a_transform_writes_and_then_changes_in_
     assert counts(await tallies.rewrite(transform)) == (1, 1, 0, 0)
     item = (await stored(tallies))["n0"]
     assert (item["level"], item["extra"]) == (1, {"a": {"c": 2}})
+
+
+async def test_another_applications_change_after_the_transforms_own_write_is_kept(notes: Repository[Note]) -> None:
+    tallies = notes.client.model(Tally)
+    await tallies.create(Tally(note_id="n0", extra={"a": 1}))
+    calls = 0
+
+    async def transform(tally: Tally) -> Tally:
+        nonlocal calls
+        calls += 1
+        await tally.increment(Tally.level)
+        if calls == 1:  # it leaves the version
+            await tallies.table.update({"note_id": "n0"}, F("extra", "a").set(2))
+        return tally
+
+    assert counts(await tallies.rewrite(transform)) == (1, 1, 0, 0)
+    assert (calls, (await stored(tallies))["n0"]["extra"]) == (2, {"a": 2})
 
 
 async def test_a_transform_that_writes_an_instance_without_write_ids_is_no_conflict(notes: Repository[Note]) -> None:

@@ -42,7 +42,7 @@ from dynamoxy.results import RewriteResult
 from dynamoxy.schema import WRITE_ID_ATTRIBUTE
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Collection, Mapping
 
     from dynamoxy.query import Scan
     from dynamoxy.repository import Repository
@@ -71,7 +71,7 @@ _PAGE_UNITS = 128
 _ITEM_UNITS = 50
 
 
-def unchanged(schema: ModelSchema, stored: Mapping[str, Any], *, shared: bool = False) -> Condition:
+def unchanged(schema: ModelSchema, stored: Mapping[str, Any], *, leave: Collection[str] = ()) -> Condition:
     """The condition that an item is still ``stored``.
 
     It compares the write id (which every model write changes), the attributes of the model's
@@ -81,15 +81,14 @@ def unchanged(schema: ModelSchema, stored: Mapping[str, Any], *, shared: bool = 
     any on a model with ``write_ids=False``. A version is one of the fields, and not enough by itself:
     applications that are not dynamoxy's do not change it.
 
-    ``shared`` leaves out lists, maps and sets: ``stored`` shares them with an instance, whose
-    application may have changed them in place since.
+    ``leave`` names attributes to leave out: ones whose value in ``stored`` may not be the stored one.
     """
     assert schema.partition_key is not None
     names = dict.fromkeys((WRITE_ID_ATTRIBUTE, *(spec.attribute for spec in schema.fields.values()), *stored))
     keys = schema._key_attribute_set
     parts: list[Condition] = [F(schema.partition_key.attribute).exists()]
     for name in [name for name in names if name not in keys][:MAX_COMPARED]:
-        if shared and isinstance(stored.get(name), (list, dict, set, frozenset)):
+        if name in leave:
             continue
         if name not in stored:
             parts.append(F(name).not_exists())
@@ -466,9 +465,15 @@ class Rewrite[M]:
                 version = schema.version_field
                 tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
                 if current and any(current.get(name) != before.get(name) for name in tells):
-                    # The transform wrote or refreshed the instance itself. The version, if there is one,
-                    # tells what a comparison of values changed in place since cannot.
-                    condition = unchanged(schema, current, shared=version is not None)
+                    # The transform wrote or refreshed the instance itself. It shares its lists, maps and
+                    # sets with ``current``: one that differs may have been changed in place since, and only
+                    # the version, if there is one, tells whether the item still is the one it wrote.
+                    leave = [
+                        name
+                        for name, value in current.items()
+                        if version is not None and isinstance(value, (list, dict, set)) and value != before.get(name)
+                    ]
+                    condition = unchanged(schema, current, leave=leave)
                 else:
                     condition = unchanged(schema, before)
             failure = await self._save(changed, condition)
