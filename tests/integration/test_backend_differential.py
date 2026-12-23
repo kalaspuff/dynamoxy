@@ -1502,22 +1502,6 @@ def ministack_quirk(quirk: Quirk) -> str | None:
     return None
 
 
-def ministack_store_quirk(quirk: Quirk, table: str, key: Mapping[str, Any], memory: Any, ministack: Any) -> str | None:
-    """The documented reason MiniStack stores the item at ``key`` of ``table`` (its full name)
-    otherwise after the step ``quirk`` holds, or ``None``."""
-    updates = [quirk.request] if quirk.operation.operation == "UpdateItem" else []
-    if quirk.operation.operation == "TransactWriteItems":
-        updates = [action for action in quirk.request["transact_items"] if action["kind"] == "update"]
-    updated = any(
-        update["table_name"] == table and canonical(dict(update["key"])) == canonical(dict(key)) for update in updates
-    )
-    if updated and quirk.stored(table, key) is None and memory == canonical(dict(key)) and ministack is None:
-        # API reference, UpdateItem: "Edits an existing item's attributes, or adds a new item to the
-        # table if it does not already exist": also when the update only removes attributes.
-        return "adds no item for an update of a missing item that leaves only its key"
-    return None
-
-
 # ---- the test --------------------------------------------------------------------------------
 
 
@@ -1652,13 +1636,6 @@ async def run_example(backends: Backends, steps: list[Operation]) -> None:
         for table, key in operation.touches:
             stored_memory = await get(backends.memory, table, key)
             stored_ministack = await get(backends.ministack, table, key)
-            if stored_memory != stored_ministack and (
-                quirk := ministack_store_quirk(
-                    step, backends.memory.table_name(table), key, stored_memory, stored_ministack
-                )
-            ):
-                event(f"MiniStack {quirk}")
-                return
             assert stored_memory == stored_ministack, (
                 f"after step {number} the backends store {key} of {table} differently:\n"
                 f"memory:    {stored_memory!r}\nministack: {stored_ministack!r}"

@@ -2241,7 +2241,12 @@ async def test_epoch_datetimes_hold_what_a_read_returns(client: dynamoxy.Client)
         assert await repository.get(instance.item_id) == instance
 
 
-async def test_updates_that_only_remove_create_no_item(client: dynamoxy.Client) -> None:
+async def test_updates_that_only_remove_create_no_item(client: dynamoxy.Client, target: str) -> None:
+    if target == "localstack":
+        pytest.skip(
+            "DynamoDB Local adds the key-only item and returns an empty item from TransactGetItems "
+            "(docs/parity/localstack-2026.3.0-round6.log)"
+        )
     # DynamoDB answers an update of a missing item that only removes with no item, and returns no
     # ALL_NEW attributes (docs/parity, round 6: remove-creates); MiniStack answers alike. An update
     # that sets something creates the item.
