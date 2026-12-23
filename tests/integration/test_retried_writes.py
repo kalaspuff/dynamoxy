@@ -1119,3 +1119,25 @@ async def test_a_patch_settles_a_cut_write_that_lands_at_any_time(
     assert (stored.note, stored.seen, stored.version) == (memo.note, 5, memo.version)
     if not late.on_their_way:
         assert stored.note == "2"
+
+
+async def test_a_save_after_a_failed_patch_keeps_a_cut_write_that_lands_between_them(client: dynamoxy.Client) -> None:
+    """The patch read the item again: what the instance holds since is no change to make on the late write."""
+    await client.create_tables(HookedMemo)
+    late, repository = Late(), client.model(HookedMemo)
+    client.use(late)
+    memo = await repository.create(HookedMemo(memo_id="m1", note="0"))
+    late.script = ["cut on its way"]
+    memo.note = "late"
+    with pytest.raises(asyncio.CancelledError):
+        await repository.save(memo)
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await repository.patch(memo, {"seen": 5}, fields={"seen"}, condition=HookedMemo.seen == 1)
+    assert memo.note == "0"
+    late.script = ["after the late one"]
+    memo.seen = 7
+    await repository.save(memo)
+    stored = await repository.get({"memo_id": "m1"}, consistent=True)
+    assert stored is not None
+    assert (stored.note, stored.seen, stored.version) == ("late", 7, memo.version)
+    assert memo.note == "late"
