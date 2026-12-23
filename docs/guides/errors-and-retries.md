@@ -443,12 +443,11 @@ model without a version, reads the item back, and
 a delete returns `None` (a transaction returns no item). When that read fails, the update raises
 `WriteOutcomeUnknownError`, whose message says that it was applied: the same call returns the item
 (not of a model with `write_ids=False` and a timestamp or version: read it). An instance then holds
-its old values, and cannot write them over the new ones: its next `save()` or `put()` reads the item
-first and writes it with only the fields you changed on top (with a version, only while no other writer
-changed the item). A batch put, or a put or save in a
-transaction, refuses it with a `ValueError` until you `refresh()` it. So does its own `save()` when
-nothing tells what you changed: the instance was never loaded, saved or created, or a `save()` of it
-was cut before that update and not settled. When the item was deleted before
+its old values, which must not replace the new ones: until you `refresh()` it, or an `update()` of it
+answers with the item, every write of the whole item (`save()`, `put()`, a batch put, a put or save in
+a transaction) raises `ConditionalCheckFailedError`, or `VersionConflictError` for a model with a
+`version()`, without sending anything. Handle it as any conflict: `refresh()`, make the change again
+and save. When the item was deleted before
 it was read back, the update raises `ItemNotFoundError`. Within 10 minutes
 DynamoDB applies a
 token once, whatever other writers do meanwhile; a retry while the first attempt is still running
