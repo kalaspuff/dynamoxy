@@ -1,4 +1,4 @@
-"""Prepares a release: bumps the workspace version, refreshes Cargo.lock, updates CHANGELOG.md.
+"""Prepares a release: bumps the workspace version, refreshes the Cargo.lock files, updates CHANGELOG.md.
 
     uv run --no-project scripts/release.py 0.2.0
     uv run --no-project scripts/release.py minor      # or patch / major
@@ -25,6 +25,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CARGO = ROOT / "Cargo.toml"
+#: Each has a Cargo.lock with the version, which CI reads with --locked (the fuzz crate is a workspace of its own).
+LOCKED_MANIFESTS = (CARGO, ROOT / "fuzz" / "Cargo.toml")
 CHANGELOG = ROOT / "CHANGELOG.md"
 GIT_CLIFF = "git-cliff@2.14.2"
 
@@ -60,7 +62,8 @@ def bump_cargo(old: str, new: str, *, path: Path = CARGO, update_lock: bool = Tr
         raise SystemExit("could not update the versions in Cargo.toml")
     path.write_text(text, encoding="utf-8")
     if update_lock:
-        subprocess.run(["cargo", "update", "--workspace"], cwd=ROOT, check=True)
+        for manifest in LOCKED_MANIFESTS:
+            subprocess.run(["cargo", "update", "--workspace", "--manifest-path", str(manifest)], cwd=ROOT, check=True)
 
 
 def generated_section(version: str) -> str:
