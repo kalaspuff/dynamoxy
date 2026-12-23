@@ -132,7 +132,8 @@ The core retries retryable failures with exponential backoff and full jitter:
   with its items unprocessed, rather than sending them again in new rounds),
 - timeouts and connection failures (unless `RetryPolicy(retry_timeouts=False)`), and answers that
   cannot be read: a `200 OK` that is empty, cut short, damaged or not DynamoDB's (the page of a
-  proxy or load balancer in between) is a lost answer, a `TransportError`, never a success.
+  proxy or load balancer in between), or any answer that does not match the CRC32 DynamoDB sends
+  with it, is a lost answer, a `TransportError`, never a success.
 
 Conditional failures, validation errors and access errors are never retried, nor are the
 `LimitExceededException`s that waiting a few seconds does not fix: a table creates or deletes one

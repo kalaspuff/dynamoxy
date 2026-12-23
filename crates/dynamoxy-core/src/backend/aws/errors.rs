@@ -448,6 +448,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_that_does_not_match_its_checksum_is_a_lost_answer() {
+        let body = r#"{"Attributes":{"pk":{"S":"ada"}}}"#;
+        let checksum = |body: &str| format!("x-amz-crc32: {}\r\n", crc32fast::hash(body.as_bytes()));
+        // Another letter: JSON as valid as the one DynamoDB sent.
+        let error = put_answered("200 OK", &checksum(body), &body.replace("ada", "adb")).await;
+        assert!(matches!(error, Error::Transport { retryable: true, sent: true, .. }), "{error:?}");
+        assert!(error.to_string().contains("could not read the response: it does not match its CRC32"), "{error}");
+        assert!(!error.to_string().contains("adb"), "{error}");
+        // An error whose code cannot be trusted either.
+        let refusal = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","message":"The conditional request failed"}"#;
+        let error = put_answered("400 Bad Request", &checksum(refusal), &refusal.replace("Failed", "Fooled")).await;
+        assert!(matches!(error, Error::Transport { retryable: true, sent: true, .. }), "{error:?}");
+        // The answer DynamoDB sent, and one without a checksum.
+        for headers in [checksum(refusal), String::new()] {
+            let error = put_answered("400 Bad Request", &headers, refusal).await;
+            assert_eq!(error.kind(), Some(ErrorKind::ConditionalCheckFailed), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_empty_answer_is_no_success() {
         let error = put_answered("200 OK", "", "").await;
         assert!(matches!(error, Error::Transport { retryable: true, sent: true, .. }), "{error:?}");
