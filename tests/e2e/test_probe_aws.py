@@ -100,6 +100,7 @@ def test_a_run_with_cut_connections_and_killed_processes(emulator_endpoint: str,
     assert (report["findings"], report["ended_by"]) == ([], "complete")
     parts = report["parts"]
     assert parts["workload"]["outcomes"]["done"] > 100
+    assert {"b0x", "network", "connections"} <= set(report["worked_s_of_meant"])
     assert parts["stream"]["stored_items_whose_last_state_was_read"] == parts["stream"]["stored_items"] > 0
     lines = [line for path in out.glob("*/journals/b*x.jsonl") for line in path.read_text().splitlines()]
     tunnels = [note[2] for note in map(json.loads, lines) if note[:2] == ["note", "network"]]

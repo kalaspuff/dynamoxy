@@ -10,7 +10,10 @@ network, the retries and the library do; the budgets of several processes add up
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import threading
+import time
 from typing import TYPE_CHECKING, Any, Self
 
 import dynamoxy
@@ -26,7 +29,14 @@ WRITE_PRICE, READ_PRICE, TRAFFIC_PRICE = 1.0, 0.2, 0.15
 KB = 1024
 _READS = frozenset({"GetItem", "BatchGetItem", "Query", "Scan", "TransactGetItems"})
 _WRITES = frozenset({"PutItem", "UpdateItem", "DeleteItem", "BatchWriteItem", "TransactWriteItems"})
+_CREATES = frozenset({"CreateTable", "RestoreTableFromBackup", "RestoreTableToPointInTime"})
 _STATEMENTS = frozenset({"ExecuteStatement", "BatchExecuteStatement", "ExecuteTransaction"})
+
+
+#: Seconds without a call after which a client is no longer at work.
+GAP = 5.0
+#: Seconds between two looks at what other calls have given back.
+WAIT = 0.01
 
 
 class BudgetError(Exception):
@@ -118,6 +128,14 @@ class Meter:
         self.spent = Budget()
         self.reserved = Budget()
         self.refused = 0
+        #: The tables that it was asked to create, by their whole names, whatever became of the requests.
+        self.tables: set[str] = set()
+        #: For how many seconds calls were sent or on their way: without the gaps of more than :data:`GAP`.
+        self.worked = 0.0
+        #: For how many seconds calls waited, in all, for what others had set aside.
+        self.waited = 0.0
+        self._seen: float | None = None
+        self._lock = threading.Lock()  # the network workload calls a client from two threads
         self._prefix = client.table_prefix
         self._attempts = client.retry.max_attempts
         self._largest = largest or {}
@@ -198,10 +216,9 @@ class Meter:
         estimate = self.estimate(request)
         # A managed batch sends what was left again, in rounds, but pays only for what was processed.
         reservation = estimate * self._attempts
-        if not (self.spent + self.reserved + reservation).within(self.limit):
-            self.refused += 1
-            raise BudgetError(f"{request.operation} was not sent: the budget of this process is used up")
-        self.reserved += reservation
+        while not self._reserve(request, reservation):
+            await asyncio.sleep(WAIT)
+            self.waited += WAIT
         charge = reservation
         try:
             response = await call_next(request)
@@ -218,5 +235,32 @@ class Meter:
         else:
             return response
         finally:
-            self.reserved += reservation * -1
-            self.spent += charge
+            with self._lock:
+                self.reserved += reservation * -1
+                self.spent += charge
+                self._mark()
+
+    def _reserve(self, request: dynamoxy.Request, reservation: Budget) -> bool:
+        """Sets ``reservation`` aside; False when that has to wait for calls on their way, which cost less in the end.
+
+        Raises:
+            BudgetError: What was spent leaves no room for it.
+        """
+        with self._lock:
+            if not (self.spent + reservation).within(self.limit):
+                self.refused += 1
+                raise BudgetError(f"{request.operation} was not sent: what is left of the budget may not be enough")
+            if not (self.spent + self.reserved + reservation).within(self.limit):
+                return False
+            self.reserved += reservation
+            self._mark()
+            if request.operation in _CREATES:
+                names = (request.params.get(name) for name in ("table_name", "target_table_name"))
+                self.tables.update(name for name in (request.table, *names) if name)
+            return True
+
+    def _mark(self) -> None:
+        now = time.monotonic()
+        if self._seen is not None and now - self._seen <= GAP:
+            self.worked += now - self._seen
+        self._seen = now

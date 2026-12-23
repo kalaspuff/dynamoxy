@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import contextlib
 import importlib
 import json
 import tarfile
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import dynamoxy
 from dynamoxy.testing import memory_client
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
@@ -127,6 +131,71 @@ async def test_a_call_over_the_budget_is_not_sent() -> None:
     assert meter.refused == 1
 
 
+async def test_a_call_waits_for_what_others_have_set_aside() -> None:
+    budget = script("probe_budget")
+    async with memory_client(logging=None) as client:
+        table = client.table("items")
+        await table.create(partition_key=("pk", "S"))
+        # Room for the attempts of two or three writes at once, and for all of them one after the other.
+        limit = budget.Budget(writes=25, reads=10_000, requests=1000, received=1e9)
+        meter = budget.Meter(client, limit, default=1)
+        await asyncio.gather(*(table.put({"pk": str(number)}) for number in range(15)))
+    assert (meter.spent.writes, meter.refused, meter.reserved) == (15, 0, budget.Budget())
+    assert meter.waited > 0
+
+
+async def test_a_budget_is_spread_over_the_time_of_a_job() -> None:
+    budget, workload = script("probe_budget"), script("probe_workload")
+    async with memory_client(logging=None) as client:
+        meter = budget.Meter(client, budget.Budget(writes=100, reads=100, requests=100, received=100))
+        pace = workload.Pace(meter, 0.5)
+        spent = []
+        while await pace.turn():
+            meter.spent += budget.Budget(writes=1)
+            spent.append(time.monotonic() - pace.started)
+    assert len(spent) <= 86, "the last calls find something left"
+    assert len([at for at in spent if at < 0.25]) < 70, "half of the time has half of the budget"
+
+
+def test_a_process_that_worked_too_little_is_a_finding(tmp_path: Path) -> None:
+    probe = script("probe_aws")
+    arguments = argparse.Namespace(target="memory", region=None, endpoint=None, out=tmp_path, seed="1", limit=1.0)
+    session = probe.Session(argparse.Namespace(**vars(arguments), pause=0.1))
+    for name, worked in (("a0x", 85.0), ("a1x", 79.0), ("k0x", 1.0)):
+        ledger = script("probe_ledger").Ledger(session.report.journals / f"{name}.jsonl")
+        ledger.note("stats", {"worked_s": worked, "meant_s": 100.0, "refused_by_budget": 7})
+        ledger.close()
+    (session.report.journals / "network.jsonl").touch()
+    session.check_time("[abs]*x", "network")
+    assert session.report.values["findings"] == [
+        "the process a1x worked for 79.0 of 100.0 seconds only (7 calls over budget)",
+        "the process network did not say what it did",
+    ]
+
+
+async def test_a_table_that_shows_up_late_is_deleted_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    probe = script("probe_aws")
+    arguments = argparse.Namespace(target="memory", region=None, endpoint=None, out=tmp_path, seed="1", limit=1.0)
+    session = probe.Session(argparse.Namespace(**vars(arguments), pause=0.1))
+    looks = 0
+
+    async def list_tables(client: dynamoxy.Client) -> list[str]:
+        nonlocal looks
+        looks += 1
+        if looks == 2:  # a request that was interrupted made this one, after the first look
+            await session.client.table("late").create(partition_key=("pk", "S"))
+        return []  # ListTables shows neither yet
+
+    await session.client.table("asked").create(partition_key=("pk", "S"))
+    session.meter.tables.add(f"{session.prefix}late")
+    with monkeypatch.context() as patched:
+        patched.setattr(dynamoxy.Client, "list_tables", list_tables)
+        assert await session.delete()
+    assert await session.client.list_tables() == []
+    assert looks > 2
+    await session.client.close()
+
+
 def test_the_plan_names_the_most_that_a_run_costs(capsys: pytest.CaptureFixture[str]) -> None:
     probe = script("probe_aws")
     assert probe.ceiling().dollars < 0.8
@@ -147,6 +216,7 @@ def test_a_short_run_on_the_memory_backend(tmp_path: Path, capsys: pytest.Captur
     assert (report["findings"], report["ended_by"], code) == ([], "complete", 0)
     outcomes = report["parts"]["workload"]["outcomes"]
     assert outcomes["done"] > 100
+    assert {"a0x", "sx", "latency"} <= set(report["worked_s_of_meant"])
     assert outcomes["unknown"] > 0, "some of its calls were cut"
     with tarfile.open(next(tmp_path.glob("*.tar.gz"))) as archive:
         names = [Path(name).name for name in archive.getnames()]

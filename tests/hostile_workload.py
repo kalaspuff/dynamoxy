@@ -275,10 +275,14 @@ class Actor:
         if isinstance(error, dynamoxy.ServiceError) and not error.message:
             self.problem(f"{what}: an error without a cause: {type(error).__name__}: {error}")
 
-    async def run(self, operations: int, until: float | None) -> None:
-        """``operations`` steps, or steps until ``until`` (``time.monotonic()``)."""
+    async def run(
+        self, operations: int, until: float | None, pace: Callable[[], Awaitable[bool]] | None = None
+    ) -> None:
+        """``operations`` steps, or steps until ``until`` (``time.monotonic()``) or ``pace`` says that it is over."""
         done = 0
         while done < operations if until is None else time.monotonic() < until:
+            if pace is not None and not await pace():
+                return
             await self.step()
             done += 1
 
@@ -1516,13 +1520,15 @@ def run_round(
     seconds: float | None = None,
     during: Callable[[], None] | None = None,
     landing: float = 0.05,
+    pace: Callable[[], Awaitable[bool]] | None = None,
 ) -> Round:
     """Runs the workload through ``proxy`` and checks the tables, read with ``direct()``.
 
     Every thread runs an event loop with ``groups`` actors of each kind on the shared ``clients``,
     for ``operations`` steps each, or for ``seconds``. ``during`` runs in the calling thread
     meanwhile (outages). ``landing`` is how long a request whose client is gone may still be on its
-    way, in seconds. The tables must be new ones (:func:`prepare`).
+    way, in seconds. ``pace`` is awaited before each step, and ends its actor when it returns False.
+    The tables must be new ones (:func:`prepare`).
     """
     result = Round(Violations(), Tally())
     shared = Shared()
@@ -1535,7 +1541,7 @@ def run_round(
             until = None if seconds is None else time.monotonic() + seconds
             async with asyncio.TaskGroup() as group:
                 for actor in actors:
-                    group.create_task(actor.run(operations, until))
+                    group.create_task(actor.run(operations, until, pace))
             await asyncio.sleep(0.05)
             for task in asyncio.all_tasks() - {asyncio.current_task()}:
                 result.violations.add(f"thread {index} left the task {task!r}")

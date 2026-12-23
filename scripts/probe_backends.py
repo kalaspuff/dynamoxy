@@ -47,7 +47,7 @@ from dynamoxy import Attr, Model, field, partition_key, sort_key, testing
 from dynamoxy.table import IndexDefinition, Projection
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable
 
 PREFIX = "dynamoxy-probe-"
 WAIT = 1500  # seconds: DynamoDB took up to 506 s to backfill a global index of one item
@@ -1224,8 +1224,10 @@ def make_client(target: str, prefix: str, args: argparse.Namespace, **options: A
     )
 
 
-async def delete_tables(client: dynamoxy.Client, prefix: str) -> list[str]:
+async def delete_tables(client: dynamoxy.Client, prefix: str, asked: Iterable[str] = ()) -> list[str]:
     """Deletes the tables named with ``prefix``, eight at once, waiting for each to be active first.
+
+    ``asked`` names tables that may exist though ``ListTables``, which is eventually consistent, leaves them out.
 
     A table that cannot be deleted is reported on stderr and left: ``cleanup`` deletes it later.
     """
@@ -1250,7 +1252,7 @@ async def delete_tables(client: dynamoxy.Client, prefix: str) -> list[str]:
                 return None
         return name
 
-    names = [name for name in await client.list_tables() if name.startswith(prefix)]
+    names = sorted({*asked, *(name for name in await client.list_tables() if name.startswith(prefix))})
     return [name for name in await asyncio.gather(*map(delete, names)) if name is not None]
 
 
@@ -1283,6 +1285,11 @@ class Run:
     @property
     def spent(self) -> Budget:
         return sum((meter.spent for meter in self._meters), Budget())
+
+    @property
+    def tables(self) -> set[str]:
+        """The tables that the scenarios asked for, by their whole names."""
+        return {name for meter in self._meters for name in meter.tables}
 
     async def scenario(self, name: str) -> None:
         probe = self.probe.of(name)

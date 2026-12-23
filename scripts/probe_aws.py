@@ -74,6 +74,10 @@ SHARES: dict[str, tuple[int, Budget]] = {
 }
 #: Seconds kept for deleting the tables, within the time limit.
 DELETING = 150
+#: Seconds after which a table that was asked for shows up, if it ever does.
+LATE = 6.0
+#: The share of its time that a process has to work: with less, the run says little and is not a good one.
+ENOUGH = 0.8
 
 
 def ceiling() -> Budget:
@@ -109,6 +113,7 @@ class Report:
             "commit": _commit(),
             "started": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
             "findings": [],
+            "worked_s_of_meant": {},
             "parts": {},
         }
         self.write()
@@ -169,6 +174,7 @@ class Session:
             indexed=probe_workload.INDEXED,
         )
         self.ends = time.monotonic() + args.limit * 60 - DELETING
+        self.prepared: Meter | None = None
         self.processes: list[asyncio.subprocess.Process] = []
         self.scenarios: probe_backends.Run | None = None
 
@@ -262,7 +268,7 @@ class Session:
 
             job = dataclasses.replace(self.job("checks", "network", 0), prefix=self.prefix + probe_workload.NETWORK)
             async with probe_workload.make_client(job, cursor_secret=None) as client:
-                Meter(client, SHARES["prepare"][1], default=2)
+                self.prepared = Meter(client, SHARES["prepare"][1], default=2)
                 await hostile_workload.prepare(client)
 
     async def workload(self, seconds: float) -> None:
@@ -338,6 +344,7 @@ class Session:
             report = await self.client.model(model).verify_unique()
             if not report.ok:
                 self.report.finding(f"verify_unique() of {model.__name__}: {report}")
+        self.check_time("[abs]*x", "network")
         await self.check_index()
         outcomes = collections.Counter(f"{write.kind}: {write.outcome}" for write in writes.values())
         summary = {
@@ -352,6 +359,23 @@ class Session:
         self.report.part("workload", summary | self.gathered("[abks]*x.jsonl"))
         self.report.part("network", self.gathered("network.jsonl"))
         await self.check_stream(tables["named"])
+
+    def check_time(self, *names: str) -> None:
+        """Every process worked for as long as it was meant to: a finding, if one did not."""
+        worked = self.report.values["worked_s_of_meant"]
+        for path in sorted(path for name in names for path in self.report.journals.glob(f"{name}.jsonl")):
+            with path.open() as lines:
+                stats = probe_ledger.read(lines)[1]["stats"]
+            if not stats:
+                self.report.finding(f"the process {path.stem} did not say what it did")
+                continue
+            did, meant = stats[-1]["worked_s"], stats[-1]["meant_s"]
+            worked[path.stem] = [did, meant]
+            if did < ENOUGH * meant:
+                refused = stats[-1]["refused_by_budget"]
+                self.report.finding(
+                    f"the process {path.stem} worked for {did} of {meant} seconds only ({refused} calls over budget)"
+                )
 
     def largest(self, tables: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
         """The size of each table's largest item, which the budgets count on (``probe_workload.LARGEST``)."""
@@ -464,6 +488,7 @@ class Session:
                 if name == "latency":
                     gathered["connect_ms"] = connecting
                 self.report.part(name, gathered)
+        self.check_time("latency", "connections")
         for problem in probe_ledger.read(self.journals("[lc][ao][tn]*.jsonl"))[1]["problem"]:
             self.report.finding(problem)
 
@@ -500,6 +525,7 @@ class Session:
             refused += last["refused_by_budget"]
             for kind, counted in last["counts"].items():
                 counts[kind].update(counted)
+            result.setdefault("waited_for_budget_s", {})[path.stem] = last["waited_s"]
             for name in ("latency_ms", "failed", "tally"):
                 if name in last:
                     result[name] = last[name]
@@ -567,17 +593,34 @@ class Session:
         await self.client.close()
         return gone
 
+    @property
+    def tables(self) -> set[str]:
+        """The tables that this run asked for, by their whole names."""
+        asked = set(self.meter.tables)
+        asked |= self.prepared.tables if self.prepared is not None else set()
+        return asked | (self.scenarios.tables if self.scenarios is not None else set())
+
     async def delete(self) -> bool:
+        """Deletes the tables; whether none is left.
+
+        A request that was interrupted may make its table after this looked, and ``ListTables`` shows a new table
+        late: it is done when it found nothing twice, by name nor in the list, some seconds apart.
+        """
         print("deleting the tables ...", file=sys.stderr, flush=True)
-        for _ in range(3):
+        apart = 0.0 if self.store is not None else LATE if self.args.target == "aws" else 1.0
+        until, quiet = time.monotonic() + 600, 0
+        while time.monotonic() < until:
+            left: list[str] | None = None
             with contextlib.suppress(TimeoutError, dynamoxy.DynamoxyError):
-                async with asyncio.timeout(600):
+                async with asyncio.timeout(until - time.monotonic()):
                     # Without the meter, which may be used up: these requests cost nothing.
                     async with probe_workload.make_client(self.job("checks", "contend", 0), self.store) as client:
-                        await probe_backends.delete_tables(client, self.prefix)
-                        if not [name for name in await client.list_tables() if name.startswith(self.prefix)]:
-                            return True
-            await asyncio.sleep(0 if self.store is not None else 5)
+                        left = await probe_backends.delete_tables(client, self.prefix, self.tables)
+                        left += [name for name in await client.list_tables() if name.startswith(self.prefix)]
+            quiet = quiet + 1 if left == [] else 0
+            if quiet == 2:
+                return True
+            await asyncio.sleep(apart)
         return False
 
 
@@ -625,6 +668,12 @@ async def run(args: argparse.Namespace) -> int:
         gone = await session.finish()
     path = report.archive()
     findings = len(report.values["findings"])
+    for finding in report.values["findings"][:20]:
+        print(f"  FINDING {finding[:300]}", file=sys.stderr)
+    worked = ", ".join(
+        f"{name} {did:.0f}/{meant:.0f}" for name, (did, meant) in report.values["worked_s_of_meant"].items()
+    )
+    print(f"seconds worked, of those meant: {worked or 'none'}", file=sys.stderr)
     print(f"ended by: {ended}; {findings} findings; spent {json.dumps(report.values['spent'])}", file=sys.stderr)
     if not gone:
         where = f" --region {args.region}" if args.region else ""

@@ -133,7 +133,7 @@ ON_DEMAND: tuple[type[Any], ...] = (Versioned, Unversioned, Owned, Named, Custom
 JOURNALED = ("versioned", "unversioned", "owned", "named", "slow", "shop", "large")
 UNIQUE = {"owned": "handle", "named": "handle", "slow": "handle"}
 #: The size in KB that no item of a table reaches, for what a write can cost.
-LARGEST = {"large": 400, "versioned": 12, "unversioned": 12, "owned": 6, "named": 3, "slow": 4, "shop": 4, "steady": 1}
+LARGEST = {"large": 400, "versioned": 12, "unversioned": 12, "owned": 6, "named": 3, "slow": 4, "shop": 2, "steady": 1}
 #: The size in KB that no page of a table reaches, where that is less than 1 MB.
 PAGES = {"shop": 512, "steady": 64}
 INDEXED = frozenset({"shop"})
@@ -325,7 +325,7 @@ class Writer:
         except TimeoutError as error:
             return self._ended(what, Told("unknown", error=error))
         except BudgetError as error:
-            self.crew.stopped = True  # a call may have sent a request before the one that was refused
+            # A call may have sent a request before the one that was refused.
             return self._ended(what, Told("unknown", error=error))
         except (dynamoxy.WriteOutcomeUnknownError, dynamoxy.IdempotentParameterMismatchError) as error:
             return self._ended(what, Told("unknown", error=error))
@@ -392,8 +392,7 @@ class Writer:
             steps = [(self.versioned, 7), (self.by_key, 5), (self.transfer, 5), (self.order, 6), (self.named, 5)]
             steps += [(self.owned, 5), (self.renamed, 5), (self.listing, 2), (self.many_named, 1)]
         kinds, weights = zip(*steps, strict=True)
-        while time.monotonic() < until and not self.crew.stopped:
-            await self.crew.turn()
+        while time.monotonic() < until and await self.crew.pace.turn():
             await asyncio.sleep(self.random.expovariate(1 / self.crew.job.pause) if self.crew.job.pause else 0)
             step = self.random.choices(kinds, weights)[0]
             self.crew.counts.steps[step.__name__] += 1
@@ -622,7 +621,8 @@ class Writer:
                 return
             self.known.add(customer)
         op = self.op()
-        many = self.crew.bulk_size if self.random.random() < self.crew.bulk else 1
+        roomy = self.crew.meter.spent.share_of(self.crew.meter.limit) < 0.6  # it sets a lot aside
+        many = self.crew.bulk_size if roomy and self.random.random() < self.crew.bulk else 1
         names = [f"{op}-{number}" for number in range(many)]
         orders = [Order(customer=customer, order=name, status=op, n=1, log=[op]) for name in names]
         items: dict[str, dict[str, Any]] = {f"shop/C#{customer}/O#{name}": {"status": op} for name in names}
@@ -647,9 +647,12 @@ class Writer:
         """How long the global index takes to show what was written."""
         started = time.perf_counter()
         orders = self.client.model(Order)
-        while time.perf_counter() - started < 20 and not self.crew.stopped:
+        while time.perf_counter() - started < 20:
             query = orders.query(Order.status.eq(status), index=Order.by_status)
+            refused = self.crew.meter.refused
             found = await self.read("count() of an index", query.count)
+            if self.crew.meter.refused > refused:
+                return  # nothing is left for looking
             if found is not None and found > many:
                 self.problem(f"the index holds {found} orders of {many}")
             if found is not None and found >= many:
@@ -659,8 +662,7 @@ class Writer:
                     self.problem("a hydrated query returned another status")
                 return
             await asyncio.sleep(0.005)
-        if not self.crew.stopped:
-            self.problem("the index did not show a write within 20 seconds")
+        self.problem("the index did not show a write within 20 seconds")
 
     async def advance(self, customer: str, order: str) -> None:
         """Another status (the index's key), and perhaps the end of the order."""
@@ -838,10 +840,10 @@ class Large(Writer):
 
     async def run(self, until: float) -> None:
         rounds = 0
-        while time.monotonic() < until and not self.crew.stopped and rounds < self.crew.large_rounds:
+        while time.monotonic() < until and rounds < self.crew.large_rounds:
             rounds += 1
             for number in range(self.ITEMS):
-                await self.crew.turn()
+                await self.crew.pace.turn()
                 await self.put(number)
             await self.pages()
             await self.grow()
@@ -911,6 +913,39 @@ class Large(Writer):
             self.problem("an update to more than 400 KB was acknowledged")
 
 
+class Pace:
+    """Spreads a budget over the time that a job has."""
+
+    #: How much of the budget the steps may use up: what is left is for the last calls and their attempts.
+    SHARE = 0.85
+
+    def __init__(self, meter: Meter, seconds: float) -> None:
+        self.meter = meter
+        self.seconds = seconds
+        self.started = time.monotonic()
+        # Each slot of the clock has a share, which is used at once: the processes, whose clocks are the same, then
+        # all write in the same moments, and meet each other as often as they can.
+        self.slot = min(2.0, seconds / 10) or 1.0
+
+    async def turn(self) -> bool:
+        """Waits until the budget has something for a step; whether there is time for one."""
+        while (passed := time.monotonic() - self.started) < self.seconds:
+            into = time.time() % self.slot
+            now = min(1.0, (passed - into + self.slot) / self.seconds)
+            if self.meter.spent.share_of(self.meter.limit) < self.SHARE * now:
+                return True
+            await asyncio.sleep(min(self.slot - into, self.seconds - passed) + 0.005)
+        return False
+
+    def stats(self) -> dict[str, Any]:
+        """For how long the job worked, of how long it was meant to."""
+        return {
+            "worked_s": round(min(self.meter.worked, self.seconds), 1),
+            "meant_s": round(self.seconds, 1),
+            "waited_s": round(self.meter.waited, 1),
+        }
+
+
 class Crew:
     """The writers of one process, and what they share."""
 
@@ -922,8 +957,7 @@ class Crew:
         self.counts = Counts()
         self.counts.watch(client)
         self.lags: list[float] = []
-        self.stopped = False
-        self.started = time.monotonic()
+        self.pace = Pace(meter, job.seconds)
         #: Up to how many seconds a call is given that is cut: around the time that one takes.
         self.cut = 0.01 if job.target == "memory" else 0.12
         #: For how long a request whose caller is gone may still be on its way.
@@ -931,20 +965,6 @@ class Crew:
         self.bulk = 0.02
         self.bulk_size = 99 if job.budget.writes >= 30_000 else 14
         self.large_rounds = 2
-
-    async def turn(self) -> None:
-        """Waits until the budget has something for a step: it is spread over the job's time.
-
-        Each :data:`EPOCH` of the clock has a share, which is used at once: the processes, whose clocks are the
-        same, then all write in the same moments, and meet each other as often as they can.
-        """
-        while not self.stopped:
-            into = time.time() % EPOCH
-            passed = time.monotonic() - self.started
-            now = min(1.0, (passed - into + EPOCH) / max(self.job.seconds, EPOCH))
-            if passed >= self.job.seconds or self.meter.spent.share_of(self.meter.limit) < 0.85 * now:
-                return
-            await asyncio.sleep(min(EPOCH - into, self.job.seconds - passed) + 0.01)
 
     async def run(self) -> None:
         until = time.monotonic() + self.job.seconds
@@ -975,6 +995,7 @@ class Crew:
             "refused_by_budget": self.meter.refused,
             "counts": self.counts.summary(),
             "index_lag": percentiles(self.lags),
+            **self.pace.stats(),
         }
 
 
@@ -1009,7 +1030,7 @@ class Steady:
         self.failed: collections.Counter[str] = collections.Counter()
         self.samples = client.model(Sample)
         self.random = random.Random(job.seed)
-        self.stopped = False
+        self.pace = Pace(meter, job.seconds)  # its rate is fixed: only for what it says of the time
         self.scale = 1.0 if job.kind == "latency" else 0.2
 
     def sample(self, pk: str, sk: int) -> Sample:
@@ -1018,7 +1039,7 @@ class Steady:
     async def once(self, kind: str) -> None:
         part, number = f"p{self.random.randrange(self.PARTITIONS)}", self.random.randrange(100)
         mine = f"{self.job.name}-{self.random.randrange(1000)}"
-        started = time.perf_counter()
+        started, waited = time.perf_counter(), self.meter.waited
         try:
             if kind == "get":
                 found = await self.samples.get(Sample.pk.eq(part), Sample.sk.eq(number))
@@ -1034,11 +1055,12 @@ class Steady:
             else:
                 right = len(await self.samples.query(Sample.pk.eq(part)).all()) == 100
         except BudgetError:
-            self.stopped = True
+            self.failed[f"{kind}: over the budget"] += 1
         except dynamoxy.DynamoxyError as error:
             self.failed[f"{kind}: {type(error).__name__}"] += 1
         else:
-            self.took[kind].append(time.perf_counter() - started)
+            if self.meter.waited == waited:  # or it may be the budget that took its time
+                self.took[kind].append(time.perf_counter() - started)
             if not right:
                 self.ledger.note("problem", f"a steady {kind} did not return what is stored")
 
@@ -1046,18 +1068,18 @@ class Steady:
         interval = 1 / (self.RATES[kind] * self.scale)
         due = time.monotonic() + self.random.random() * interval
         async with asyncio.TaskGroup() as group:
-            while due < until and not self.stopped:
+            while due < until:
                 await asyncio.sleep(max(0.0, due - time.monotonic()))
                 group.create_task(self.once(kind))
                 due += interval
 
     async def run(self) -> None:
-        until = time.monotonic() + self.job.seconds
         report = asyncio.create_task(self.report_often())
         try:
             for part in range(self.PARTITIONS):  # also opens the connections, which are not measured
                 await self.samples.batch_put([self.sample(f"p{part}", number) for number in range(100)])
             await asyncio.sleep(1)
+            until = time.monotonic() + self.job.seconds
             async with asyncio.TaskGroup() as group:
                 for kind in self.RATES:
                     group.create_task(self.every(kind, until))
@@ -1080,6 +1102,7 @@ class Steady:
                 "counts": self.counts.summary(),
                 "latency_ms": {kind: percentiles(took) for kind, took in self.took.items()},
                 "failed": dict(self.failed),
+                **self.pace.stats(),
             },
         )
 
@@ -1095,33 +1118,33 @@ def run_network(job: Job, proxy: Any, endpoint: str | None) -> None:
     counts = Counts()
     prefix = job.prefix + NETWORK
     inner = dataclasses.replace(job, prefix=prefix, endpoint=endpoint)
-    share = job.budget * 0.5
     meters: list[Meter] = []
 
     def client(limit: Budget, **options: Any) -> dynamoxy.Client:
         made = make_client(inner, cursor_secret=None, **options)
-        if options:
-            made.use(spread)  # before the meter, so that a client without a budget does not spin
         meters.append(Meter(made, limit, default=4, pages={"": 128}))  # its largest table has 240 small items
         counts.watch(made)
         return made
 
-    async def spread(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        await asyncio.sleep(random.random() * 2 * pause)  # its tasks make no pause themselves
-        return await call_next(request)
+    async def step() -> bool:
+        """Before each step of its tasks, which make no pause themselves."""
+        await asyncio.sleep(random.random() * 2 * job.pause)
+        return await pace.turn()
 
-    pause = 0.35 if job.pause else 0.0
     retry = dynamoxy.RetryPolicy(max_attempts=6, base_delay=0.03)
-    clients = [client(share * 0.4, retry=retry, timeout=2.0) for _ in range(2)]
+    # One client, which every task uses; the other reads the tables in the end.
+    writing = client(job.budget * 0.85, retry=retry, timeout=2.0)
+    pace = Pace(meters[0], job.seconds)
     result = hostile_workload.run_round(
         proxy,
-        lambda: client(share * 0.4),
-        clients,
+        lambda: client(job.budget * 0.15),
+        [writing],
         seed=job.seed,
         threads=2,
         groups=1,
         seconds=job.seconds,
         landing=1.0,
+        pace=step,
     )
     for problem in result.violations:
         ledger.note("budget" if "BudgetError" in problem else "problem", masked(f"network: {problem}"))
@@ -1135,6 +1158,7 @@ def run_network(job: Job, proxy: Any, endpoint: str | None) -> None:
             "refused_by_budget": refused,
             "counts": counts.summary(),
             "tally": tally,
+            **pace.stats(),
         },
     )
     ledger.close()
