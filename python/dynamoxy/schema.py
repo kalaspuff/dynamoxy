@@ -2440,7 +2440,9 @@ def _number_key(value: Any) -> Any:
     try:
         text = number_text(value)
     except ValueError:
-        return value  # likewise
+        # Likewise, but a dict holds it until then: multiples of the modulus collide out of range too.
+        # hex() has no limit of digits, as the text of an int has.
+        return ("N", hex(value) if isinstance(value, int) else str(value))
     if "." not in text and -_HASH_MODULUS < (number := int(text)) < _HASH_MODULUS:
         return number  # equal to the plain int (Decimal("5.0"), 5.0)
     return ("N", text)
