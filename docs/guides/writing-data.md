@@ -272,7 +272,7 @@ still the one it validated. When another writer changed
 the item in between, it starts again from the item as stored then, a few times; validators and hooks run each
 time. (It compares the write id and up to 100 attributes, fields first: with `write_ids=False` a change
 of any attribute past those is not seen.) Sent again with the same `token=`, such a patch is made for the item as
-the first attempt left it: with `write_ids=False` it raises `IdempotentParameterMismatchError` although it was
+the first attempt left it: with `write_ids=False` it raises `IdempotentParameterMismatchError` also when it was
 applied. Other models take one write and no read. If the stored item does not decode before the patch,
 that is an `ItemDecodeError`: your data's problem, not the client's. A loaded instance may be stale: before
 its values refuse the patch, the item is read, and a change of a versioned item is a `VersionConflictError`.

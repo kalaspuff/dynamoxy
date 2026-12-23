@@ -396,6 +396,10 @@ class _WritePlan:
         # are that the item still holds the unique values it read: when its outcome is unknown,
         # an item that is gone settles it (ADR 0036).
         self.settles_when_gone = False
+        # A delete that asks only that the item is gone: no version, nor the caller's condition.
+        self.unconditional = False
+        # The application's idempotency token that its transaction was sent for, if any.
+        self.token: str | None = None
         # Whether the instance was loaded (a save of one without a version expects no version).
         self.loaded = loaded
         # The stored values (attribute -> value, MISSING: no attribute) that the update rendered
@@ -2000,6 +2004,42 @@ class Repository[M]:
                 return found
         return None
 
+    def _may_be_renamed(self, instance: M, pending: list[_WritePlan]) -> bool:
+        """Whether a cut write of ``instance`` may have replaced the unique values that it was loaded with.
+
+        A write guarded on those values is canceled then, and has no version that tells that it can never
+        be applied: its token would be refused to the write planned again (ADR 0056).
+        """
+        return (
+            bool(self.schema.unique_fields)
+            and self.schema.version_field is None
+            and self._stored(instance) is not None
+            and any(write.mode != "delete" for write in pending)
+        )
+
+    async def _look_for_pending(
+        self, operation: Literal["update", "delete"], instance: M, pending: list[_WritePlan], token: str
+    ) -> tuple[_WritePlan, dict[str, Any]] | None:
+        """The write of ``pending`` that is stored, and its item, read before a write with ``token`` is sent.
+
+        The ``before_*`` hooks of the write run first, as they do for every write: it is ``hooked`` after.
+        ``None`` also when a request with ``token`` was sent before that write: DynamoDB answers only the
+        same request again, which is planned from the values that the instance was loaded with.
+        """
+        from dynamoxy.transactions import check_token
+
+        check_token(token)
+        hooks = self.client.hooks
+        point: HookPoint = "before_delete" if operation == "delete" else "before_update"
+        if hooks.has(point, type(instance)):
+            await hooks.run(point, instance, self._context(operation))
+        item = await self._get_raw(self._write_key(instance))
+        found = self._own_pending(pending, item)
+        if found is None or item is None:
+            return None
+        before = itertools.takewhile(lambda write: write is not found, pending)
+        return None if any(write.token == token for write in before) else (found, item)
+
     def _settled_instance(self, write: _WritePlan, item: dict[str, Any] | None) -> None:
         """Makes the instance of ``write``, in a transaction found applied before, its item as stored (ADR 0046).
 
@@ -2921,8 +2961,10 @@ class Repository[M]:
             WriteOutcomeUnknownError: The update may have been applied, and no answer said whether;
                 or, with ``token``, it was, and reading the item back failed (an instance then
                 refuses ``save()``, ``put()`` and batch puts until it is refreshed).
-            IdempotentParameterMismatchError: ``token`` was used for another write within 10
-                minutes, and no item holds the id it derives (see ADR 0046).
+            IdempotentParameterMismatchError: ``token`` was used by another request within 10
+                minutes, and the item does not hold the id it derives: this update was applied and
+                another writer wrote the item since, it was refused, or the token names another write
+                (ADR 0056). Read the item.
         """
         if not actions:
             if not EMPTY_PATCH.get():
@@ -2932,8 +2974,15 @@ class Repository[M]:
             own = target if isinstance(target, self.model_class) else None
             state = self.schema.state(own) if own is not None else None
             pending = list(state.pending or ()) if state is not None else []
+            looked = own is not None and self._may_be_renamed(own, pending)
+            if looked and own is not None and state is not None:
+                found = await self._look_for_pending("update", own, pending, token)
+                if found is not None:
+                    return await self._settle_update(
+                        own, actions, condition, upsert, state, pending, *found, token=token
+                    )
             try:
-                return await self._update_with_token(target, actions, condition, upsert, token)
+                return await self._update_with_token(target, actions, condition, upsert, token, hooked=looked)
             except ConditionalCheckFailedError as error:
                 # The instance's own earlier write, cut after it was sent, was applied (ADR 0046).
                 earlier = self._own_pending(pending, error.item)
@@ -3140,6 +3189,8 @@ class Repository[M]:
                 if attempt > 1:
                     await asyncio.sleep(conflict_delay(attempt))
                 now = await self._get_raw(key)
+                if token is not None and not self._patched_again(token, error, base, now):
+                    raise  # made again, it would be another request with the used token (ADR 0056)
                 transient = isinstance(error, (TransactionConflictError, TransactionCanceledError))
                 if attempt == ATTEMPTS or (not transient and stored_identity(now) == stored_identity(base)):
                     raise  # the caller's condition does not hold, or the others are faster
@@ -3150,6 +3201,25 @@ class Repository[M]:
                 for write in (state.pending or ()) if state is not None else ():
                     if not any(write is one for one in before):
                         write.patch = call  # cut: the same patch sent again recognises it
+
+    def _patched_again(
+        self, token: str, error: DynamoxyError, base: dict[str, Any] | None, now: dict[str, Any] | None
+    ) -> bool:
+        """Whether a patch with ``token``, made for ``base`` and refused, may be made again for ``now`` (ADR 0056).
+
+        Only when DynamoDB canceled it for its condition, and it can never be applied: the condition
+        names the write id of ``base``, which no other write stores.
+        """
+        canceled = error if isinstance(error, TransactionCanceledError) else error.__cause__
+        written = (base or {}).get(WRITE_ID_ATTRIBUTE)
+        if not isinstance(canceled, TransactionCanceledError) or written is None:
+            return False
+        if not any(reason.code == "ConditionalCheckFailed" for reason in cancellation_reasons(canceled)):
+            return False
+        if (now or {}).get(WRITE_ID_ATTRIBUTE) == written:
+            return False
+        sent = getattr(canceled, "_sent_token", None)
+        return sent is not None and self.client._used_up.used_up(token, sent)
 
     def patch_actions(
         self,
@@ -3429,6 +3499,7 @@ class Repository[M]:
         # that is gone settles an unknown outcome. A version or the caller's condition cannot be
         # told from the item that is gone: it stays unknown (ADR 0036).
         write.settles_when_gone = old is not None and only_guards and len(plan.operations) > 1
+        write.unconditional = only_guards
         return write
 
     async def delete(
@@ -3450,7 +3521,11 @@ class Repository[M]:
         ``token`` is an idempotency key of the application's (see :meth:`update`): the delete runs
         as a transaction with that ``ClientRequestToken``, so that the same delete with the same
         token again within 10 minutes succeeds rather than fail its condition on the missing item.
-        A transaction returns no item: the delete returns ``None`` then (ADR 0046).
+        A transaction returns no item: the delete returns ``None`` then (ADR 0046). A repeat that has
+        become another request (a unique model's: its guard items are gone too) succeeds when the item
+        is gone and there is no ``condition`` or version; with one,
+        :class:`IdempotentParameterMismatchError` says that nothing tells whether this delete was
+        applied or refused and another writer deleted the item (ADR 0056).
 
         Raises:
             VersionConflictError: The instance's version is stale.
@@ -3461,8 +3536,15 @@ class Repository[M]:
         if token is not None:
             state = self.schema.state(target) if isinstance(target, self.model_class) else None
             pending = list(state.pending or ()) if state is not None else []
+            own_instance = typing.cast("M", target)  # when it has a state
+            looked = state is not None and self._may_be_renamed(own_instance, pending)
+            if looked and state is not None:
+                found = await self._look_for_pending("delete", own_instance, pending, token)
+                if found is not None:
+                    await self._settle_by_delete(own_instance, condition, state, pending, *found, token=token)
+                    return None
             try:
-                await self._delete_with_token(target, condition, token)
+                await self._delete_with_token(target, condition, token, hooked=looked)
             except ConditionalCheckFailedError as error:
                 # The instance's own earlier put or update, cut after it was sent, was applied
                 # (ADR 0046): the delete is made again on the item it left, with the token.

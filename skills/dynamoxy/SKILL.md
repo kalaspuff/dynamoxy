@@ -60,7 +60,8 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    `after_*` hook of it failed, so never make it again (500). Other errors
    are a 503 when `.retryable`. A request that may be retried (web handlers, queue consumers) creates a record
    keyed by its idempotency key in the transaction of its writes, and answers a repeat from it (12);
-   `token=` does that for 10 minutes only. Bound its calls with `dynamoxy.deadline()`.
+   `token=` does that for 10 minutes only, and its `IdempotentParameterMismatchError` does not say whether the
+   write was made or refused. Bound its calls with `dynamoxy.deadline()`.
    `ItemDecodeError` (stored data that does not fit) is a 500, and no `ValidationError`.
 9. **Untrusted input** (1, docs/guides/security.md): access from the session, never from a key or
    cursor; `Client(cursor_secret=...)` seals a web API's cursors; allowlist attribute names; never

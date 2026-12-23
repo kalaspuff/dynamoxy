@@ -1,6 +1,7 @@
 # 0046: Retried writes by key and transactions settle by an idempotency token; writes of one instance settle each other's
 
-Status: Accepted (amends [0044](0044-call-deadlines.md))
+Status: Accepted (amends [0044](0044-call-deadlines.md); amended by [0056](0056-what-a-used-token-says.md): DynamoDB keeps the
+token of a canceled transaction)
 
 ## Context
 
@@ -64,8 +65,10 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   updates also require that the item does not hold that id yet:
   * `IdempotentParameterMismatchError`: the transaction succeeds when an item it puts or updates
     holds the id the token derives for it (read consistently), or, for a transaction of deletes
-    only, when every item it deletes is gone. Otherwise the error stands: the token was used for
-    another write, or the items were written since, and nothing tells which.
+    only, when every item it deletes is gone (none with a version or a condition of the caller's, unless
+    the instance's own delete was cut: ADR 0056). Otherwise the error stands: the token was used for
+    another write, the items were written since, or the earlier transaction was canceled, and
+    nothing tells which (ADR 0056).
   * A cancellation whose failed condition returned an item that holds the id this transaction
     derived for it (a repeat after the 10 minutes, when nothing wrote the item since): the
     transaction succeeds.
@@ -118,11 +121,10 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
 * An `update(token=)` or `delete(token=)` of an instance settles its pending writes as the
   write without a token does: when its transaction is canceled on the item a pending write left,
   the instance becomes what that write's answer would have made it, and the same update returns,
-  another one or the delete is made again on that item with the same token; a delete that finds
+  another one or the delete is made again on that item with a token derived from it (ADR 0056); a delete that finds
   the item gone after a cut delete returns as deleted. (The first version raised
-  `VersionConflictError` for the instance's own write.) A token of a transaction DynamoDB
-  canceled is used again here; should DynamoDB keep such tokens, which is not documented, the
-  repeat raises `IdempotentParameterMismatchError`, as any retry after a canceled attempt would.
+  `VersionConflictError` for the instance's own write; the second sent the token of its
+  canceled transaction again, which DynamoDB refuses.)
 * An instance never carries a version, or passes for up to date, with values that it neither read nor
   computed from what is stored. When dynamoxy knows that a write of the instance was applied and
   cannot read its item back, the instance is behind it (`ModelState.behind`), and so is one that
@@ -162,15 +164,14 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   `client.transaction()`. Within 10 minutes a retry is never applied twice, whatever other
   writers did meanwhile; after that, only while nothing else wrote the items.
 * A retry within 10 minutes after another writer wrote the item, whose request differs (models
-  with `updated_at()`), raises `IdempotentParameterMismatchError`: the write was applied (DynamoDB
-  keeps the token only of a transaction that succeeded, as the in-memory backend does too), but
-  dynamoxy cannot show it from the item. Applications treat it as "done, read the item".
-  Whether DynamoDB also keeps the token of a transaction it canceled is not documented; if it
-  does, a retry after a canceled attempt raises it too.
+  with `updated_at()`), raises `IdempotentParameterMismatchError`: dynamoxy cannot show from the item
+  that the write was applied. A retry after a canceled attempt raises it too, since DynamoDB keeps that
+  token as well, so that it does not mean "done": the application reads its items, or keeps a
+  record of each request (ADR 0056).
 * A token names one write or one transaction, as DynamoDB's `ClientRequestToken` does: a
   second, different write with it raises `IdempotentParameterMismatchError` and is not applied.
   The guides tell handlers with several writes to put them in one transaction or derive one
-  token per write; that rule is what lets the error on a retry mean "applied already". Deriving
+  token per write. Deriving
   the request token from the key and the item was left out: two writes of one item in a request
   would still collide, and the token the application passes would not be the one DynamoDB sees.
 * A `put()` (or unversioned `save()`) in a transaction of an instance with a pending update

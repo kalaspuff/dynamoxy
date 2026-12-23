@@ -91,7 +91,7 @@ class CheckoutService:
 
     async def checkout(self, cart: Cart, payment_id: str) -> Order:
         order = Order.from_cart(cart, payment_id)
-        async with self.client.transaction(token=payment_id) as tx:  # a UUID: at most 36 characters
+        async with self.client.transaction() as tx:  # the order is the record of the payment: made once
             tx.create(order)
             tx.delete(cart)
             for line in order.lines:
@@ -108,6 +108,10 @@ order = await CheckoutService(client).checkout(cart, "3f1c2b9e-5a7d-4e8f-9b0a-1c
 assert (await OrderRepository(client).mark_paid(order)).status == OrderStatus.PAID
 assert (await Stock.get(client, Stock.sku.eq("sku-1"))) == Stock(sku="sku-1", available=3)
 -->
+
+The order's id is the payment's, so a repeat is canceled with an `ItemAlreadyExistsError` in
+`error.errors`: answer it with that order, as in [retrying a request](errors-and-retries.md#retrying-a-request).
+A checkout that was refused (too little stock) left no order, and can be repeated with the same payment.
 
 Keep transactions small (they are limited to 100 operations and conflict with concurrent writers)
 and free of slow work: compute everything first, then commit.

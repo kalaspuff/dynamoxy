@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 from dynamoxy import _core, _utils
 from dynamoxy._core import CoreClient, MemoryStore
+from dynamoxy._tokens import UsedUpTokens
 from dynamoxy._utils import LoopLocal, count, report_failure, seconds
 from dynamoxy.errors import (
     AccessDeniedError,
@@ -456,6 +457,7 @@ class Client:
         self.events.on_change(self._update_event_filter)
         self.hooks: HookRegistry = HookRegistry()
         self._middleware: list[Middleware] = []
+        self._used_up = UsedUpTokens()
         self._recorder = TelemetryRecorder(telemetry, region=region, endpoint=endpoint_url)
         self._core_client: CoreClient | None = None
         self._connect_lock = LoopLocal(asyncio.Lock)
@@ -1131,7 +1133,10 @@ class Client:
         Args:
             token: Idempotency token (``ClientRequestToken``, 1 to 36 characters, unique per logical
                 operation across the account); generated when omitted. Retrying an identical
-                transaction with the same token within 10 minutes does not apply it twice.
+                transaction with the same token within 10 minutes does not apply it twice. DynamoDB keeps
+                the token of a transaction it canceled as well: another transaction with it raises
+                ``IdempotentParameterMismatchError``, which does not tell whether the first was applied
+                (ADR 0056).
 
         Raises:
             ValueError: The token is empty or longer than 36 characters.
