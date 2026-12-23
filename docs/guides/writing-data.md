@@ -270,9 +270,14 @@ the validators and the hooks, and writes the fields that changed (also the ones 
 derived from them, or an `immutable` field without a value that a hook fills) on condition that the item is
 still the one it validated. When another writer changed
 the item in between, it starts again from the item as stored then, a few times; validators and hooks run each
-time. Other models take one write and no read. If the stored item does not decode before the patch,
+time. (It compares the write id and up to 100 attributes, fields first: with `write_ids=False` a change
+of any attribute past those is not seen.) Sent again with the same `token=`, such a patch is made for the item as
+the first attempt left it: with `write_ids=False` it raises `IdempotentParameterMismatchError` although it was
+applied. Other models take one write and no read. If the stored item does not decode before the patch,
 that is an `ItemDecodeError`: your data's problem, not the client's. A loaded instance may be stale: before
 its values refuse the patch, the item is read, and a change of a versioned item is a `VersionConflictError`.
+Validators and hooks run on a deep copy of the instance, which shares only its client and a lock kept in an attribute of its own.
+An instance that holds anything else that cannot be copied (an open file, an index with a lock inside) raises `TypeError`.
 An error raised after the write, such as an `after_update` hook's, is raised as it is: the patch is stored.
 
 A name left out and an explicit `None` (JSON's `null`) are different things:

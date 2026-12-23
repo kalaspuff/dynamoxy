@@ -89,6 +89,14 @@ def test_python_errors_keep_their_attributes() -> None:
         assert (type(copy), str(copy), vars(copy)) == (type(error), str(error), vars(error))
 
 
+def test_bad_stored_data_is_no_invalid_input() -> None:
+    # A handler that answers a ValidationError with a 400 must not hide an item that does not decode.
+    for error in (dynamoxy.ItemDecodeError("bad"), dynamoxy.StreamRecordError("bad")):
+        assert not isinstance(error, dynamoxy.ValidationError)
+        assert isinstance(error, dynamoxy.DynamoxyError)
+        assert (error.errors, error.key, error.message, error.retryable) == ((), None, "bad", False)
+
+
 def test_validation_errors_leave_out_values_that_do_not_pickle() -> None:
     with pytest.raises(dynamoxy.ValidationError) as caught:
         User(user_id="u1", email=lambda: 1, name="", age=-1)  # type: ignore[arg-type]

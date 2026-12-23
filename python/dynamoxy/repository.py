@@ -125,6 +125,7 @@ from dynamoxy.expressions import (
     and_,
     as_condition,
     or_,
+    stored_literals,
 )
 from dynamoxy.query import (
     ItemCheck,
@@ -144,9 +145,11 @@ from dynamoxy.schema import (
     ModelSchema,
     ModelState,
     _KnownValues,
+    invalid_given,
     prefix_of,
     registry_generation,
     schema_of,
+    unreadable_document,
 )
 
 if TYPE_CHECKING:
@@ -1367,6 +1370,7 @@ class Repository[M]:
             if value is not None and (stored := codec.validate(value)) is not value:
                 changes[name] = stored  # the instance holds what a read returns
         item = schema._encode_rendered(values)
+        schema.check_documents(item)
         schema.check_prefix(item)
         schema.check_claims(item)
         if mode != "create":
@@ -1389,6 +1393,18 @@ class Repository[M]:
         check_item_size(item, f"a {self.model_class.__name__} item")
         return item, changes, expected
 
+    def _check_readable(self, spec: FieldSpec, codec: object, encoded: Any) -> None:
+        """Refuses a value that an update stores in ``spec`` and that cannot be read back (:func:`unreadable_document`).
+
+        Raises:
+            ValidationError: It holds a nested document with an invalid value, changed in place.
+        """
+        problem = unreadable_document(codec, encoded)
+        if problem is not None:
+            raise validation_error(
+                f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)]
+            )
+
     def _check_default(self, spec: FieldSpec, action: UpdateAction) -> None:
         """Checks the value ``set_if_not_exists()`` would store as a value set outright is checked.
 
@@ -1402,7 +1418,7 @@ class Repository[M]:
         value = operand.default.value
         if value is None:
             return
-        decoded = spec.codec.decode(value)
+        decoded = self.schema.decode_given(spec, value)
         try:
             spec.validate(decoded)
         except ValueError as error:
@@ -2218,10 +2234,13 @@ class Repository[M]:
                     raise ValueError(f"{self.model_class.__name__}.{spec.name} is immutable")
                 first.append(action.path)
             touched[spec.name] = spec
+            encoder = spec.codec if len(elements) == 1 else action.path._encoder
+            for codec, value in stored_literals(action.operand, encoder) if action.kind == "SET" else ():
+                self._check_readable(spec, codec, value)
             if len(elements) == 1:
                 is_literal, value = action.literal()
                 if is_literal and value is not None:
-                    literals[spec.name] = spec.codec.decode(value)
+                    literals[spec.name] = schema.decode_given(spec, value)
                 elif is_literal or action.kind == "REMOVE":
                     # No attribute: the item reads back what the field reads a missing attribute as.
                     literals[spec.name] = self._after_removal(spec)
@@ -2352,9 +2371,21 @@ class Repository[M]:
                 # (an increment starts from nothing), also for an instance, whose untouched values
                 # the completion actions write, not the values of the fields the actions change.
                 base = stored_old if stored_old is not None else {}
-                known.update(schema.decode_values(self._evaluate(base, actions_list)))
+                try:
+                    evaluated = self._evaluate(base, actions_list)
+                except ValidationError:
+                    # An action that its field allows, refused for what is stored there (text in a number).
+                    already = [problem for problem in schema.decode_problems(base) if problem.path in computed]
+                    if already:
+                        raise schema.stored_error(base, already) from None
+                    raise
+                try:
+                    known.update(schema.decode_values(evaluated))
+                except Exception:
+                    self._explain_evaluated(base, evaluated)
+                    raise
             elif stored_old is not None:
-                known.update(schema.decode_values(stored_old))
+                known.update(schema.decode_stored(stored_old))
             elif values_from is not None:
                 known.update(schema.values(values_from))
             else:
@@ -2645,6 +2676,7 @@ class Repository[M]:
             encoded = schema.encode_field(spec, value)
             if encoded is None or (isinstance(encoded, (set, frozenset)) and not encoded):
                 continue
+            self._check_readable(spec, spec.codec, encoded)
             actions.append(schema._path(spec.attribute).set_if_not_exists(encoded))
         if missing:
             names = ", ".join(missing)
@@ -2718,6 +2750,24 @@ class Repository[M]:
                 write.keep_snapshot()
                 self._fall_behind(instance, write.snapshot)
         return current
+
+    def _explain_evaluated(self, stored: Mapping[str, Any], evaluated: Mapping[str, Any]) -> None:
+        """Raises the error of an update that makes ``evaluated``, which does not decode, of the ``stored`` item.
+
+        Raises:
+            ItemDecodeError: Fields that do not decode were stored so.
+            ValidationError: The update's actions make them so, with an error for each field.
+        """
+        schema = self.schema
+        problems = schema.decode_problems(evaluated)
+        refused = {problem.path for problem in problems}
+        already = [problem for problem in schema.decode_problems(stored) if problem.path in refused]
+        if already:
+            raise schema.stored_error(stored, already) from None
+        if problems:
+            errors = [FieldError(one.path, invalid_given(one.message), one.value) for one in problems]
+            message = "; ".join(f"{self.model_class.__name__}.{error}" for error in errors)
+            raise validation_error(message, errors) from None
 
     def _evaluate(
         self, item: dict[str, Any], actions: Sequence[UpdateAction], rendered: _RenderedUpdate | None = None
@@ -2970,10 +3020,10 @@ class Repository[M]:
                 raise self._not_found(key, base, "does not exist")
             try:
                 actions, made = await patched_actions(self, target, given, base)
-            except ValidationError:
+            except (ValidationError, ItemDecodeError):
                 if not loaded:
                     raise
-                # What refuses the values may have changed since the instance was loaded.
+                # What refuses the values, or does not decode, may have changed since the instance was loaded.
                 loaded, now = False, await self._get_raw(key)
                 if stored_identity(now) == stored_identity(base):
                     raise
@@ -3660,7 +3710,12 @@ class Repository[M]:
         to have it written with :meth:`save`, or returns ``None`` to leave the item as it is.
         Every item is handled at least once: a run that continues from a cursor, and a write that met
         another writer's, give an item to ``transform`` again, so ``transform`` must recognise an
-        item that needs nothing any more.
+        item that needs nothing any more, and what it does to other items must bear being repeated.
+
+        ``transform`` changes the instance and returns it, and must not write that same item in
+        another way (``save()`` of the instance, an update by key, a transaction, a
+        batch): its own write can look like another writer's, and it is then given the item again.
+        One that has to write the item itself returns ``None``.
 
         Example::
 

@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Annotated, Any, ClassVar
 
 import pytest
-from pydantic import BaseModel, RootModel
+from pydantic import BaseModel, Field, RootModel
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key
@@ -374,3 +374,170 @@ async def test_values_refused_when_encoded_name_their_field(client: dynamoxy.Cli
         with pytest.raises(dynamoxy.ValidationError, match=r"^Gauge\.ratio: DynamoDB cannot store inf") as caught:
             await call()
         assert [error.path for error in caught.value.errors] == ["ratio"]
+
+
+class Inner(dynamoxy.Document):
+    sizes: Attr[list[int]] = field(default_factory=list)
+
+
+class Plain(BaseModel):
+    sizes: list[int] = Field(default_factory=list, max_length=2)
+
+
+class Sizes(RootModel[Annotated[list[int], Field(max_length=2)]]):
+    pass
+
+
+class Box(Model, table="boxes-416"):
+    box_id: Attr[str] = partition_key()
+    listed: Attr[list[Inner]] = field(default_factory=list)
+    root: Attr[Sizes | None] = field(default=None)
+    inner: Attr[Inner] = field(default_factory=Inner)
+    many: Attr[dict[str, list[Inner]]] = field(default_factory=dict)
+    plain: Attr[Plain | None] = field(default=None)
+
+
+class PydanticBox(dynamoxy.PydanticModel, table="pydantic-boxes-416"):
+    box_id: Annotated[str, dynamoxy.PartitionKey()]
+    inner: Plain = Field(default_factory=Plain)
+
+
+async def test_values_put_into_nested_documents_in_place_are_refused(client: dynamoxy.Client) -> None:
+    """They were stored, and the item did not decode any more (#416)."""
+    await client.create_tables(Box, PydanticBox)
+    boxes, pydantic_boxes = client.model(Box), client.model(PydanticBox)
+    box: Any = await boxes.create(Box(box_id="b1", many={"a": [Inner()]}, plain=Plain(), root=Sizes([])))
+    other: Any = await pydantic_boxes.create(PydanticBox(box_id="b1"))
+    broken: list[tuple[Any, Any, list[Any], str, Any]] = [
+        (boxes, box, box.inner.sizes, "inner", "secret"),
+        (boxes, box, box.many["a"][0].sizes, "many", "secret"),
+        (boxes, box, box.plain.sizes, "plain", "secret"),
+        (pydantic_boxes, other, other.inner.sizes, "inner", "secret"),
+        (pydantic_boxes, other, other.inner.sizes, "inner", [1, 2, 3]),
+        (boxes, box, box.root.root, "root", [1, 2, 3]),
+    ]
+    for repository, instance, sizes, name, value in broken:
+        sizes += value if isinstance(value, list) else [value]
+
+        async def commit(repository: Any = repository, instance: Any = instance) -> None:
+            async with client.transaction() as tx:
+                tx.put(instance)
+
+        for call in (
+            lambda repository=repository, instance=instance: repository.save(instance),
+            lambda repository=repository, instance=instance: repository.put(instance),
+            lambda repository=repository, instance=instance: repository.batch_put([instance]),
+            commit,
+        ):
+            with pytest.raises(dynamoxy.ValidationError, match=rf"{name}: holds an invalid value") as caught:
+                await call()
+            assert [error.path for error in caught.value.errors] == [name]
+            assert "secret" not in str(caught.value)
+        sizes[:] = [1]
+        await repository.save(instance)
+    assert (await boxes.get_or_raise(Box.box_id.eq("b1"), consistent=True)).inner.sizes == [1]
+
+
+async def test_errors_of_nested_documents_say_what_is_wrong(client: dynamoxy.Client) -> None:
+    await client.create_tables(Box)
+    box: Any = await client.model(Box).create(
+        Box(box_id="b1", listed=[Inner()], plain=Plain(sizes=[1]), root=Sizes([1]))
+    )
+    box.listed[0].sizes.append("secret")
+    box.plain.sizes += [2, 3]
+    box.root.root += [2, 3]
+    with pytest.raises(dynamoxy.ValidationError) as caught:
+        await box.save()
+    assert {error.path: error.message for error in caught.value.errors} == {
+        "listed": "holds an invalid value: sizes: cannot decode a list as list[int]",
+        "plain": "holds an invalid value: Plain: sizes: List should have at most 2 items after validation, not 3",
+        "root": "holds an invalid value: Sizes: __model__: List should have at most 2 items after validation, not 3",
+    }
+
+
+async def test_updates_refuse_documents_changed_in_place(client: dynamoxy.Client) -> None:
+    await client.create_tables(Box)
+    boxes = client.model(Box)
+    await boxes.create(Box(box_id="b1", listed=[Inner()], many={"a": [Inner()]}))
+    inner: Any = Inner()
+    inner.sizes.append("secret")
+    plain = Plain(sizes=[1])
+    plain.sizes += [2, 3]
+    actions = [
+        Box.inner.set(inner),
+        Box.inner.set_if_not_exists(inner),
+        Box.plain.set(plain),
+        Box.listed.append([inner]),
+        Box.listed.append_or_create([inner]),
+        Box.listed.prepend([inner]),
+        Box.listed[0].set(inner),
+        Box.many["a"].set([inner]),
+        Box.many["a"][0].set(inner),
+    ]
+    before = await boxes.table.get({"box_id": "b1"}, consistent=True)
+    for action in actions:
+
+        async def commit(action: Any = action) -> None:
+            async with client.transaction() as tx:
+                tx.update(Box.box_id.eq("b1"), action)
+
+        for call in (lambda action=action: boxes.update(Box.box_id.eq("b1"), action), commit):
+            with pytest.raises(dynamoxy.ValidationError, match=r"^Box\.\w+: holds an invalid value") as caught:
+                await call()
+            assert "secret" not in str(caught.value)
+            assert [error.path for error in caught.value.errors] == [action.path.elements[0]]
+    assert await boxes.table.get({"box_id": "b1"}, consistent=True) == before
+    updated = await boxes.update(Box.box_id.eq("b1"), Box.listed.append([Inner(sizes=[4])]))
+    assert updated.listed[1].sizes == [4]
+
+    box: Any = Box(box_id="b2")
+    box.inner.sizes.append("secret")
+    with pytest.raises(dynamoxy.ValidationError, match=r"^Box\.inner: holds an invalid value"):
+        await boxes.update(box, Box.listed.set([]), upsert=True)
+    assert await boxes.table.get({"box_id": "b2"}, consistent=True) is None
+
+
+class Count(RootModel[Annotated[int, Field(ge=0)]]):
+    pass
+
+
+class Pair(RootModel[Annotated[list[str], Field(min_length=2)]]):
+    pass
+
+
+class Tally(Model, table="tallies-416"):
+    tally_id: Attr[str] = partition_key()
+    count: Attr[Count] = field(default=Count(0))
+    names: Attr[Pair | None] = field(default=None)
+
+
+async def test_parts_of_a_root_model_are_not_checked_as_whole_values(client: dynamoxy.Client) -> None:
+    await client.create_tables(Tally)
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1", count=Count(5)))
+    typed: Any = Tally
+    await tally.decrement(typed.count)
+    await tally.update(typed.names.append_or_create(["a", "b"]))
+    await tally.update(typed.names.append(["c", "d"]))
+    assert (tally.count.root, tally.names) == (4, Pair(["a", "b", "c", "d"]))
+
+
+class Nums(RootModel[list[Annotated[int, Field(ge=0)]]]):
+    pass
+
+
+class Series(Model, table="series-416"):
+    series_id: Attr[str] = partition_key()
+    nums: Attr[Nums] = field(default_factory=lambda: Nums([]))
+
+
+async def test_a_root_model_changed_in_place_is_not_appended(client: dynamoxy.Client) -> None:
+    await client.create_tables(Series)
+    series = await client.model(Series).create(Series(series_id="s1", nums=Nums([1])))
+    more = Nums([2])
+    more.root.append(-1)
+    for action in (Series.nums.append(more), Series.nums.prepend(more), Series.nums.append_or_create(more)):
+        with pytest.raises(dynamoxy.ValidationError, match=r"^Series\.nums: holds an invalid value"):
+            await series.update(action)
+    await series.update(Series.nums.append(Nums([3])))
+    assert series.nums == Nums([1, 3])

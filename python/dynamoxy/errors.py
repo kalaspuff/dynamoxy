@@ -14,8 +14,9 @@ DynamoDB also carry ``.code`` (e.g. ``"ConditionalCheckFailedException"``), ``.m
     ├── ConfigurationError
     ├── ValidationError                  (.errors: field errors for model validation)
     │   ├── InvalidCursorError           a cursor query.after() cannot continue
-    │   ├── ItemTooLargeError            an item over DynamoDB's 400 KB limit
-    │   └── ItemDecodeError              a stored item does not match its model
+    │   └── ItemTooLargeError            an item over DynamoDB's 400 KB limit
+    ├── ItemDecodeError                  a stored item does not match its model (.errors, .key)
+    │   └── StreamRecordError            a stream record cannot become a change
     ├── ItemNotFoundError                get_or_raise() found nothing
     ├── ServiceError
     │   ├── ConditionalCheckFailedError  (.item)
@@ -229,12 +230,18 @@ def name_missing_table(
     error.args = (f"{prefix}{subject} {location}: {advice} ({service})",)
 
 
-class ItemDecodeError(ValidationError):
+class ItemDecodeError(DynamoxyError):
     """A stored item does not match its model (wrong types, missing required attributes).
+
+    The data in the table is wrong, or the model is, not what the caller passed: it is no
+    :class:`ValidationError`, so that a handler that answers invalid input with a 400 leaves it to
+    become a server error.
 
     Attributes:
         model: The model the item was decoded into.
         key: The primary key of the item, when known.
+        errors: A :class:`FieldError` for each attribute that does not fit, with the stored value in
+            ``.value`` (never in the message).
     """
 
     def __init__(self, message: str, *, model: type[Any] | None = None, key: dict[str, Any] | None = None) -> None:

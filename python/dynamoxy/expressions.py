@@ -309,6 +309,22 @@ class ListAppend(Operand):
         return f"list_append({self.first.compile(builder)}, {self.second.compile(builder)})"
 
 
+def stored_literals(operand: Operand | None, encoder: ValueEncoder | None) -> list[tuple[ValueEncoder | None, Any]]:
+    """The encoded values that a ``SET`` of ``operand`` stores as they are, each with its encoder.
+
+    What is appended to a list is a list of the same type, so it must be readable as one too (a pydantic
+    ``RootModel`` of a list has rules of its own); appending nothing changes nothing.
+    """
+    if isinstance(operand, Value):
+        return [(encoder, operand.value)]
+    if isinstance(operand, IfNotExists):
+        return stored_literals(operand.default, encoder)
+    if isinstance(operand, ListAppend):
+        parts = stored_literals(operand.first, encoder) + stored_literals(operand.second, encoder)
+        return [(codec, value) for codec, value in parts if value != []]
+    return []
+
+
 def _operand(value: Any, encoder: ValueEncoder | None) -> Operand:
     if isinstance(value, Operand):
         return value

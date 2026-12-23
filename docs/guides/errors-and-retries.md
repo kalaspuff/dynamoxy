@@ -51,8 +51,6 @@ async def register(user_id: str, email: str, name: str) -> Response:
         return conflict("email already registered")
     except dynamoxy.ItemAlreadyExistsError:
         return conflict("user exists")
-    except dynamoxy.ItemDecodeError:
-        raise  # a ValidationError of what is stored, not of the request: a 500
     except dynamoxy.ValidationError as error:
         return bad_request({field_error.path: field_error.message for field_error in error.errors})
     return created(user)
@@ -62,7 +60,7 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | --- | --- | --- |
 | `ValidationError` | invalid input (before I/O) or a request DynamoDB rejected | 400 |
 | `ItemTooLargeError` (a `ValidationError`) | an item over DynamoDB's 400 KB limit | 413, or store the value elsewhere |
-| `ItemDecodeError` (a `ValidationError`) | a stored item does not fit its model | 500: catch it before `ValidationError` |
+| `ItemDecodeError` | a stored item does not fit its model: the data in the table is wrong, not the request (no `ValidationError`) | 500, and an alert: let it reach your error monitoring |
 | `ItemNotFoundError` | `get_or_raise`/`one`/`update` found nothing | 404 |
 | `ItemAlreadyExistsError`, `UniqueConstraintError` | conflicts with stored data | 409 |
 | `VersionConflictError` | concurrent modification | reload and retry, or 409 |
