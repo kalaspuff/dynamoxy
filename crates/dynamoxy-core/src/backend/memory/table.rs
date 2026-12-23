@@ -2,6 +2,7 @@
 //! maintained on every write, and the validation DynamoDB applies to items and keys.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -203,6 +204,19 @@ impl KeyInfo {
         std::iter::once(&self.partition).chain(&self.sort)
     }
 
+    /// The key of a transaction's action, as the request is checked: `None` when it does not match
+    /// the schema (an attribute missing or of another type), which cancels the transaction with a
+    /// reason once the action is prepared (measured in eu-north-1 on 2026-12-23, round 7,
+    /// tx-update-key-type). An empty key value refuses the request (measured for
+    /// `TransactGetItems`, empty-key-tget), and so does a key over the size limits (not measured).
+    pub fn transaction_key(&self, key: &Item) -> Result<Option<StoredKey>> {
+        let matches = key.len() == self.names().len()
+            && self.attributes().all(|attribute| {
+                key.get(&attribute.name).is_some_and(|value| value.value_type() == attribute.kind.value_type())
+            });
+        if matches { self.exact_key(key).map(Some) } else { Ok(None) }
+    }
+
     /// Validates the key attributes of a full item (`PutItem`) and returns its key.
     pub fn item_key(&self, item: &Item) -> Result<StoredKey> {
         for attribute in self.attributes() {
@@ -303,12 +317,6 @@ impl Index {
         Some(StoredKey::new(partition.clone(), sort))
     }
 
-    /// Validates the index key attributes an item has. `update`: the item is the result of an
-    /// update expression, whose refusal of an empty key value has its own wording.
-    pub fn check_item(&self, item: &Item, update: bool) -> Result<()> {
-        self.check_values(item, update, true)
-    }
-
     /// Refuses an empty string or binary value of the index key attributes of `item`, with the
     /// message of an update (`update`) or of a put.
     pub fn check_empty_values(&self, item: &Item, update: bool) -> Result<()> {
@@ -343,15 +351,14 @@ impl Index {
         Ok(())
     }
 
-    /// [`Self::check_item`], with `types: false` leaving out an index key value of the wrong
-    /// type, which a transaction cancels with a reason rather than refusing as a whole.
-    pub fn check_values(&self, item: &Item, update: bool, types: bool) -> Result<()> {
+    /// Validates the index key attributes an item has: their type, that they are not empty, and
+    /// the size limits of table keys, with a message of their own (measured in eu-north-1 on
+    /// 2026-12-23, round 7, put-gk-big, put-lk-big). `update`: the item is the result of an update
+    /// expression, whose refusal of an empty key value has its own wording.
+    pub fn check_item(&self, item: &Item, update: bool) -> Result<()> {
         for attribute in self.key.attributes() {
             let Some(value) = item.get(&attribute.name) else { continue };
             if value.value_type() != attribute.kind.value_type() {
-                if !types {
-                    continue;
-                }
                 return Err(invalid(format!(
                     "One or more parameter values were invalid: Type mismatch for Index Key {} Expected: {} Actual: {} IndexName: {}",
                     attribute.name,
@@ -361,13 +368,13 @@ impl Index {
                 )));
             }
             self.check_empty(attribute, value, update)?;
-            // Index keys have the limits of table keys, with the same messages.
-            if attribute.name == self.key.partition.name {
-                if value_size(value) > MAX_PARTITION_KEY_SIZE {
-                    return Err(invalid(HASH_KEY_TOO_LARGE));
-                }
-            } else if value_size(value) > MAX_SORT_KEY_SIZE {
-                return Err(invalid(RANGE_KEY_TOO_LARGE));
+            let partition = attribute.name == self.key.partition.name;
+            let (size, limit) = (value_size(value), if partition { MAX_PARTITION_KEY_SIZE } else { MAX_SORT_KEY_SIZE });
+            if size > limit {
+                return Err(invalid(format!(
+                    "One or more parameter values were invalid: Size limit exceeded for Index Key {} Actual Size: {size} bytes Max Size: {limit} bytes IndexName: {}",
+                    attribute.name, self.name
+                )));
             }
         }
         Ok(())
@@ -506,8 +513,9 @@ pub struct Table {
     /// Point-in-time recovery and the history it restores from, when enabled.
     pub pitr: Option<Pitr>,
     /// `DescribeTable` calls until the table being created is `ACTIVE` (0: it is), like a
-    /// caller that polls until it is (see `admin`).
-    pub describes_until_active: u8,
+    /// caller that polls until it is (see `admin`). A refused read or write counts too, so that
+    /// a caller that tries again until the table takes its call gets there.
+    pub describes_until_active: Cell<u8>,
     /// `DescribeTable` calls until the global index being created is `ACTIVE` (0: none is).
     pub index_describes_until_active: u8,
 }
@@ -635,30 +643,60 @@ impl Table {
 
     /// Validates a full item for a write and returns its key.
     pub fn validate_item(&self, item: &Item) -> Result<StoredKey> {
-        self.validate_written(item, false, true)
+        self.validate_written(item, false)
     }
 
-    /// [`Self::validate_item`] for a transaction's put as a request: an index key of the wrong
-    /// type cancels the transaction with a `ValidationError` reason instead (measured in
-    /// eu-north-1 on 2026-12-22, round 6, tx-index-key-type), so that an item over 400 KB later in
-    /// the request is refused first, as a whole (tx-type-then-size).
-    pub fn validate_transaction_put(&self, item: &Item) -> Result<StoredKey> {
-        self.validate_written(item, false, false)
+    /// [`Self::validate_item`] for a transaction's put as a request, which returns `None` for an
+    /// item without the table's key. DynamoDB refuses the request for the item's size, its
+    /// values and an empty key value, but cancels the transaction with a `ValidationError` reason
+    /// for a table key that is missing or has the wrong type, and for an index key of the wrong
+    /// type or over its size limit ([`Self::validate_item`], once the action is prepared). So an
+    /// item over 400 KB later in the request is refused first, as a whole. Measured in eu-north-1
+    /// on 2026-12-22 and 2026-12-23, rounds 6 (tx-index-key-type, tx-type-then-size) and 7 (tx-put-*,
+    /// tx-gk-big-put-*, tx-lk-big-put-*).
+    pub fn validate_transaction_put(&self, item: &Item) -> Result<Option<StoredKey>> {
+        Self::validate_names(item)?;
+        let key = self.key.transaction_key(&self.key.key_of(item))?;
+        Self::validate_attributes(item, false)?;
+        for index in &self.indexes {
+            index.check_empty_values(item, false)?;
+        }
+        Ok(key)
     }
 
     /// [`Self::validate_item`] for the item an update expression leaves, with DynamoDB's messages
     /// for updates ("Item size to update has exceeded the maximum allowed size", ...).
     pub fn validate_updated(&self, item: &Item) -> Result<StoredKey> {
-        self.validate_written(item, true, true)
+        self.validate_written(item, true)
     }
 
-    fn validate_written(&self, item: &Item, update: bool, index_types: bool) -> Result<StoredKey> {
+    fn validate_names(item: &Item) -> Result<()> {
         if item.keys().any(String::is_empty) {
             return Err(invalid(crate::expr::EMPTY_NAME));
         }
         if item.keys().any(|name| name.len() > crate::expr::MAX_NAME_SIZE) {
             return Err(invalid(crate::expr::NAME_TOO_LARGE));
         }
+        Ok(())
+    }
+
+    /// Refuses attribute values and an item size DynamoDB does not take.
+    fn validate_attributes(item: &Item, update: bool) -> Result<()> {
+        for value in item.values() {
+            value.validate().map_err(invalid)?;
+        }
+        if item_size(item) > MAX_ITEM_SIZE {
+            return Err(invalid(if update {
+                crate::error::UPDATE_SIZE_MESSAGE
+            } else {
+                crate::error::ITEM_SIZE_MESSAGE
+            }));
+        }
+        Ok(())
+    }
+
+    fn validate_written(&self, item: &Item, update: bool) -> Result<StoredKey> {
+        Self::validate_names(item)?;
         let key = self.key.item_key(item)?;
         if let Some(partition) = item.get(&self.key.partition.name)
             && value_size(partition) > MAX_PARTITION_KEY_SIZE
@@ -670,18 +708,9 @@ impl Table {
         {
             return Err(invalid(RANGE_KEY_TOO_LARGE));
         }
-        for value in item.values() {
-            value.validate().map_err(invalid)?;
-        }
-        if item_size(item) > MAX_ITEM_SIZE {
-            return Err(invalid(if update {
-                crate::error::UPDATE_SIZE_MESSAGE
-            } else {
-                crate::error::ITEM_SIZE_MESSAGE
-            }));
-        }
+        Self::validate_attributes(item, update)?;
         for index in &self.indexes {
-            index.check_values(item, update, index_types)?;
+            index.check_item(item, update)?;
         }
         Ok(key)
     }
@@ -738,6 +767,17 @@ impl Table {
 
     /// Describes the table with `status`.
     pub fn describe(&self, status: TableStatus) -> TableDescription {
+        // The global indexes of a table being created are CREATING with it, and an index added to
+        // a table starts to backfill once the table is ACTIVE again (measured in eu-north-1 on
+        // 2026-12-23, round 4).
+        let describe_global = |index: &Index| {
+            let mut description = index.describe(&self.arn);
+            if status == TableStatus::Creating {
+                description.index_status = Some(IndexStatus::Creating);
+            }
+            description.backfilling &= status == TableStatus::Active;
+            description
+        };
         let (global, local): (Vec<&Index>, Vec<&Index>) = self.indexes.iter().partition(|index| index.global);
         TableDescription {
             table_name: self.name.clone(),
@@ -752,7 +792,7 @@ impl Table {
             billing_mode: self.billing_mode,
             provisioned_throughput: self.provisioned_throughput,
             on_demand_throughput: self.on_demand_throughput,
-            global_secondary_indexes: global.into_iter().map(|index| index.describe(&self.arn)).collect(),
+            global_secondary_indexes: global.into_iter().map(describe_global).collect(),
             local_secondary_indexes: local.into_iter().map(|index| index.describe(&self.arn)).collect(),
             stream_specification: self.stream_specification,
             latest_stream_arn: self.stream_label.as_ref().map(|label| format!("{}/stream/{label}", self.arn)),

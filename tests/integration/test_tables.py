@@ -450,9 +450,12 @@ async def test_point_in_time_recovery(client: dynamoxy.Client, backend: str, tar
     await table.restore_to("events-copy")
     restored = await client.table("events-copy").scan().all()
     assert [item["kind"] for item in restored] == ["before"], "not the writes of the last five minutes"
-    if backend == "memory":  # MiniStack restores to any time up to now
+    # In the first minutes both times are when it was enabled, and DynamoDB restores to any time up
+    # to now (measured in eu-north-1 on 2026-12-23, round 4, pitr-now).
+    await table.restore_to("events-now", at=datetime.now(UTC))
+    if backend == "memory":  # MiniStack restores to later times too
         with pytest.raises(dynamoxy.BackupError, match="must be within EarliestRestorableDateTime"):
-            await table.restore_to("events-later", at=datetime.now(UTC))
+            await table.restore_to("events-later", at=datetime.now(UTC) + timedelta(hours=1))
     assert not (await table.disable_point_in_time_recovery()).point_in_time_recovery
 
 

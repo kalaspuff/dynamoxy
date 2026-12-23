@@ -92,10 +92,13 @@ pub(crate) struct Backup {
 #[derive(Clone, Debug)]
 pub(crate) struct TokenRecord {
     fingerprint: u64,
+    /// When the first request with the token was answered: "a client request token is valid for
+    /// 10 minutes after the first request that uses it is completed" (DynamoDB API reference).
     at: f64,
-    /// The table and item size each operation's capacity was computed from, which a replay
-    /// with the token is billed for as a transactional read (`TransactWriteItems`).
-    sizes: Vec<(String, usize)>,
+    /// What the applied transaction wrote: the table and item size each operation's capacity was
+    /// computed from, which a replay with the token is billed for as a transactional read
+    /// (`TransactWriteItems`). `None`: every request with the token so far was cancelled.
+    applied: Option<Vec<(String, usize)>>,
 }
 
 /// How far in the past a TTL may be for DynamoDB to delete the item: five years (of 365 days).
@@ -127,20 +130,38 @@ impl Tokens {
         }
     }
 
-    /// The record of `token` if it has not expired at `now`.
-    fn get(&mut self, token: &str, now: f64) -> Option<&TokenRecord> {
+    /// What a request with `token` meets at `now`: the sizes of the applied transaction it
+    /// repeats, or `None` when it is to be evaluated. DynamoDB remembers the token of a
+    /// cancelled transaction too: the identical request is evaluated anew (and applied, if its
+    /// conditions hold by then), and any other request with the token is refused, as after a
+    /// transaction that was applied (measured in eu-north-1 on 2026-12-23, round 7, tok-*, for
+    /// `TransactWriteItems` cancelled by a condition; the same is assumed of a transaction cancelled
+    /// for another reason and of `ExecuteTransaction`).
+    fn replayed(&mut self, token: &str, fingerprint: u64, now: f64) -> Result<Option<&[(String, usize)]>> {
         self.expire(now);
         // Arrivals are in clock order unless the clock went back: check the age too.
-        self.records.get(token).filter(|record| now - record.at < TOKEN_LIFETIME)
+        let Some(record) = self.records.get(token).filter(|record| now - record.at < TOKEN_LIFETIME) else {
+            return Ok(None);
+        };
+        if record.fingerprint != fingerprint {
+            return Err(ServiceError::new(
+                "IdempotentParameterMismatchException",
+                "Specified idempotent token was used with different request parameters within the idempotency window",
+            )
+            .into());
+        }
+        Ok(record.applied.as_deref())
     }
 
-    fn insert(&mut self, token: String, record: TokenRecord) {
-        self.arrivals.push_back((record.at, token.clone()));
-        self.records.insert(token, record);
-    }
-
-    fn remove(&mut self, token: &str) {
-        self.records.remove(token);
+    /// Records the answer to a request with `token` that was evaluated ([`Self::replayed`] gave
+    /// `None`): `applied` with the sizes it wrote, or cancelled.
+    fn record(&mut self, token: String, fingerprint: u64, now: f64, applied: Option<Vec<(String, usize)>>) {
+        if let Some(record) = self.records.get_mut(&token).filter(|record| now - record.at < TOKEN_LIFETIME) {
+            record.applied = applied;
+            return;
+        }
+        self.arrivals.push_back((now, token.clone()));
+        self.records.insert(token, TokenRecord { fingerprint, at: now, applied });
     }
 
     fn clear(&mut self) {
@@ -339,9 +360,19 @@ impl State {
         }
     }
 
-    /// The table for a data-plane operation.
+    /// The table for a data-plane operation. One still being created is not found, as DynamoDB
+    /// answers `PutItem`, `GetItem`, `Query` and `Scan` of it (measured in eu-north-1 on 2026-12-23,
+    /// round 4, creating-*); the refusal counts towards its becoming active.
     fn table(&self, name: &str) -> Result<&Table> {
-        self.tables.get(name).ok_or_else(|| ServiceError::resource_not_found("Requested resource not found").into())
+        self.active_table(name).ok_or_else(|| ServiceError::resource_not_found("Requested resource not found").into())
+    }
+
+    /// [`Self::table`], `None` for a table that does not exist or is still being created.
+    fn active_table(&self, name: &str) -> Option<&Table> {
+        let table = self.tables.get(name)?;
+        let left = table.describes_until_active.get();
+        table.describes_until_active.set(left.saturating_sub(1));
+        (left == 0).then_some(table)
     }
 }
 
@@ -509,7 +540,7 @@ impl MemoryBackend {
         let mut state = self.state.lock();
         named("CreateTable", admin::create_table(&mut state, input))?;
         let table = state.tables.get_mut(&name).expect("the table was just created");
-        table.describes_until_active = 0;
+        table.describes_until_active.set(0);
         table.ttl_attribute = ttl_attribute;
         Ok(table.describe(TableStatus::Active))
     }

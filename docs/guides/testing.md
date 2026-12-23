@@ -11,7 +11,9 @@ consumed capacity and DynamoDB's error codes and messages. Tests need no network
 Docker or emulator. A table or global index it creates reads `CREATING` in the first
 `DescribeTable` after it and `ACTIVE` from the next on, as when polling DynamoDB until it is
 active (`wait_until_active()`, the default `wait=True`; on the in-memory backend without
-sleeping): changes before that fail as they do while DynamoDB is still creating it. Like
+sleeping): changes before that, and reads and writes of the table's items
+(`ResourceNotFoundError`), fail as they do while DynamoDB is still creating it. The tables of
+`memory_client(tables=...)` are active at once. Like
 DynamoDB, it allows one change of a table's Time to Live an hour, and point-in-time restores
 read the table as it was at least five minutes ago (see [Tables](tables.md)).
 

@@ -49,6 +49,8 @@ async fn create_table(client: &Client, name: &str) {
         .await
         .result
         .unwrap();
+    // DynamoDB refuses the reads and writes of a table it is still creating.
+    client.wait_for_table(name, true, Duration::from_secs(30)).await.unwrap();
 }
 
 fn throttle(operation: &str, times: u32) -> Fault {

@@ -84,7 +84,8 @@ fn overlap(left: &Path, right: &Path) -> bool {
 }
 
 /// Checks an update before applying it: key attributes are not touched, no two actions write
-/// overlapping paths, `ADD` takes numbers or sets and `DELETE` takes sets.
+/// overlapping paths, `ADD` takes numbers or sets, `DELETE` takes sets, and arithmetic and
+/// `list_append` take no value of another type.
 pub fn validate_update(update: &UpdateExpression, key_names: &[&str]) -> Result<()> {
     let paths: Vec<&Path> = update.paths().collect();
     for path in &paths {
@@ -111,7 +112,7 @@ pub fn validate_update(update: &UpdateExpression, key_names: &[&str]) -> Result<
     for (_, value) in &update.add {
         if !matches!(value, AttributeValue::N(_)) && !value.is_set() {
             return Err(invalid(format!(
-                "Incorrect operand type for operator or function; operator: ADD, operand type: {}",
+                "Incorrect operand type for operator or function; operator: ADD, operand type: {}, typeSet: ALLOWED_FOR_ADD_OPERAND",
                 value.value_type().error_name()
             )));
         }
@@ -124,7 +125,54 @@ pub fn validate_update(update: &UpdateExpression, key_names: &[&str]) -> Result<
             )));
         }
     }
+    for (_, value) in &update.set {
+        match value {
+            SetValue::Operand(operand) => check_operand_types(operand)?,
+            SetValue::Plus(left, right) => check_arithmetic_types("+", left, right)?,
+            SetValue::Minus(left, right) => check_arithmetic_types("-", left, right)?,
+        }
+    }
     Ok(())
+}
+
+/// Refuses a value of the request that arithmetic cannot take, before any item is read. An
+/// attribute of the wrong type fails once the item is known ([`incorrect_type`]).
+fn check_arithmetic_types(operator: &str, left: &UpdateOperand, right: &UpdateOperand) -> Result<()> {
+    for operand in [left, right] {
+        check_operand_types(operand)?;
+        if let UpdateOperand::Value(value) = operand
+            && !matches!(value, AttributeValue::N(_))
+        {
+            return Err(invalid(format!(
+                "Incorrect operand type for operator or function; operator: {operator}, operand type: {}",
+                value.value_type().error_name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a value of the request that is not a list as an operand of `list_append`
+/// (`list_append(:s, :s)`: measured in eu-north-1 on 2026-12-23, round 7, append-strings).
+fn check_operand_types(operand: &UpdateOperand) -> Result<()> {
+    match operand {
+        UpdateOperand::Path(_) | UpdateOperand::Value(_) => Ok(()),
+        UpdateOperand::IfNotExists(_, fallback) => check_operand_types(fallback),
+        UpdateOperand::ListAppend(first, second) => {
+            for operand in [first, second] {
+                check_operand_types(operand)?;
+                if let UpdateOperand::Value(value) = &**operand
+                    && !matches!(value, AttributeValue::L(_))
+                {
+                    return Err(invalid(format!(
+                        "Incorrect operand type for operator or function; operator or function: list_append, operand type: {}",
+                        value.value_type().as_str()
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn evaluate_operand(operand: &UpdateOperand, item: &Item) -> Result<AttributeValue> {
@@ -143,35 +191,27 @@ fn evaluate_operand(operand: &UpdateOperand, item: &Item) -> Result<AttributeVal
                     first.extend(second);
                     Ok(AttributeValue::L(first))
                 }
-                (AttributeValue::L(_), other) | (other, _) => Err(invalid(format!(
-                    "Incorrect operand type for operator or function; operator or function: list_append, operand type: {}",
-                    other.value_type().as_str()
-                ))),
+                _ => Err(incorrect_type()),
             }
         }
     }
 }
 
 fn evaluate_set_value(value: &SetValue, item: &Item) -> Result<AttributeValue> {
-    let arithmetic = |left: &UpdateOperand, right: &UpdateOperand, operator: &str| -> Result<(Number, Number)> {
-        let left = evaluate_operand(left, item)?;
-        let right = evaluate_operand(right, item)?;
-        match (left, right) {
+    let arithmetic = |left: &UpdateOperand, right: &UpdateOperand| -> Result<(Number, Number)> {
+        match (evaluate_operand(left, item)?, evaluate_operand(right, item)?) {
             (AttributeValue::N(left), AttributeValue::N(right)) => Ok((left, right)),
-            (AttributeValue::N(_), other) | (other, _) => Err(invalid(format!(
-                "Incorrect operand type for operator or function; operator: {operator}, operand type: {}",
-                other.value_type().error_name()
-            ))),
+            _ => Err(incorrect_type()),
         }
     };
     match value {
         SetValue::Operand(operand) => evaluate_operand(operand, item),
         SetValue::Plus(left, right) => {
-            let (left, right) = arithmetic(left, right, "+")?;
+            let (left, right) = arithmetic(left, right)?;
             Ok(AttributeValue::N(left.checked_add(&right).map_err(arithmetic_error)?))
         }
         SetValue::Minus(left, right) => {
-            let (left, right) = arithmetic(left, right, "-")?;
+            let (left, right) = arithmetic(left, right)?;
             Ok(AttributeValue::N(left.checked_sub(&right).map_err(arithmetic_error)?))
         }
     }
@@ -233,7 +273,7 @@ fn has_parent(item: &mut Item, path: &Path) -> bool {
 /// store. DynamoDB calls a result past 38 significant digits an overflow too: `1 + 1E+125` answers
 /// "Number overflow. ..." (measured in eu-north-1 on 2026-12-22, round 6, tx-precision), where a
 /// written number of 39 digits answers "Attempting to store more than 38 significant digits".
-/// Round 7 asks the same of results inside the range (`1 + 1E+50`, `1 + 1E-100`).
+/// So do results inside the range: `1 + 1E+50`, `1 + 1E-100` (round 7, precision-*).
 fn arithmetic_error(error: crate::value::NumberError) -> Error {
     let error = match error {
         crate::value::NumberError::TooPrecise => crate::value::NumberError::Overflow,
@@ -244,8 +284,8 @@ fn arithmetic_error(error: crate::value::NumberError) -> Error {
 
 /// Removes the value at `path`; a missing value is ignored, but not a missing parent: DynamoDB
 /// refuses `REMOVE a.b` where `a` does not exist (measured in eu-north-1 on 2026-12-22, round 6,
-/// remove-missing-parent). Of an item that does not exist, the in-memory backend applies no
-/// `REMOVE` at all (`backend/memory/items.rs`), as DynamoDB takes `REMOVE a.b` there.
+/// remove-missing-parent). An update that only removes, of an item that does not exist, is taken
+/// without looking at its paths (`backend/memory/items.rs`).
 fn remove(item: &mut Item, path: &Path) -> Result<()> {
     if path.is_top_level() {
         item.remove(path.root());

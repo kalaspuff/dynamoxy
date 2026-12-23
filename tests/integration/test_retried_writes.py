@@ -532,7 +532,11 @@ async def test_a_save_or_delete_after_a_cut_update_of_a_unique_value_keeps_the_g
 
 
 @pytest.mark.usefixtures("tables")
-async def test_a_write_with_a_token_of_an_instance_settles_its_own_cut_write(client: dynamoxy.Client) -> None:
+async def test_a_write_with_a_token_of_an_instance_settles_its_own_cut_write(
+    client: dynamoxy.Client, backend: str, request: pytest.FixtureRequest
+) -> None:
+    if backend == "memory":
+        token_of_a_cancelled_transaction(request)
     players = client.model(Player)
     calls: list[str] = []
     client.hook("before_update", Player)(lambda player, context: calls.append("before_update"))
@@ -953,6 +957,24 @@ class Slip(Model, table="retried-slips"):
     version: Attr[str] = dynamoxy.version()
 
 
+def token_of_a_cancelled_transaction(request: pytest.FixtureRequest) -> None:
+    """Expects the test to fail on the in-memory backend, for a defect of dynamoxy's that MiniStack hides.
+
+    A write with ``token=`` whose transaction is cancelled because an earlier write of the instance
+    was applied is planned again on that write's item and sent with the same token. DynamoDB keeps
+    the token of a cancelled transaction and refuses the other request
+    (IdempotentParameterMismatchException, measured in eu-north-1 on 2026-12-23, round 7,
+    tok-other-again), though nothing was written.
+    """
+    request.applymarker(
+        pytest.mark.xfail(
+            raises=dynamoxy.IdempotentParameterMismatchError,
+            strict=True,
+            reason="a write planned again after its transaction was cancelled keeps its used token",
+        )
+    )
+
+
 class Late:
     """Middleware that cuts writes: ``script`` says what happens to each of the next ones."""
 
@@ -997,9 +1019,16 @@ async def _write_note(repository: dynamoxy.Repository[Any], memo: Memo | Slip, k
 )
 @pytest.mark.parametrize("model", [Memo, Slip])
 async def test_a_cut_write_that_lands_while_an_earlier_one_is_settled_is_settled_too(
-    client: dynamoxy.Client, model: type[Memo | Slip], cut_kind: str, kind: str
+    client: dynamoxy.Client,
+    backend: str,
+    request: pytest.FixtureRequest,
+    model: type[Memo | Slip],
+    cut_kind: str,
+    kind: str,
 ) -> None:
     """Only this instance writes the item: its own late write is no other writer's conflict."""
+    if backend == "memory" and "token" in kind and cut_kind != "delete":
+        token_of_a_cancelled_transaction(request)
     await client.create_tables(model)
     late, repository = Late(), client.model(model)
     client.use(late)

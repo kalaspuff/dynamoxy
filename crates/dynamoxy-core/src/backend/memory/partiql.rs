@@ -26,9 +26,9 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Bound;
 
+use super::State;
 use super::items::{Failure, Prepared, apply, prepare_delete, prepare_put, prepare_update};
 use super::table::{CapacityMeter, Index, KeyInfo, PageRead, StoredKey, Table, read_units};
-use super::{State, TokenRecord};
 use crate::error::{CancellationReason, Error, Result, ServiceError};
 use crate::expr::{
     Comparator, Condition, Operand, Path, PathElement, SetValue, UpdateExpression, UpdateOperand, condition_paths,
@@ -1066,7 +1066,7 @@ fn prepare_write(
             if !table.items.contains_key(&stored) {
                 return Err(Failure::Condition(None));
             }
-            Ok((prepare_update(table, &key, Some(update), Some(condition), on_failure, false)?, *returning))
+            Ok((prepare_update(table, &key, Some(update), Some(condition), on_failure)?, *returning))
         }
         Statement::Delete { condition, returning, .. } => {
             let key = write_key(table, condition)?;
@@ -1524,7 +1524,7 @@ pub fn batch_execute_statement(
             Err(error) => BatchStatementResponse { error: Some(statement_error(&error)), table_name: None, item: None },
             Ok(statement) if statement.is_read() => {
                 let table_name = statement.table().to_owned();
-                match state.tables.get(&table_name) {
+                match state.active_table(&table_name) {
                     None => BatchStatementResponse {
                         error: Some(BatchStatementError {
                             code: "ResourceNotFound".into(),
@@ -1653,27 +1653,17 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
             return Err(invalid("Transaction request cannot include multiple operations on one item"));
         }
     }
-    if let Some(token) = &input.client_request_token {
-        let fingerprint = {
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            format!("{:?}", input.transact_statements).hash(&mut hasher);
-            hasher.finish()
-        };
-        let current = state.clock.now();
-        if let Some(record) = state.tokens.get(token, current) {
-            if record.fingerprint != fingerprint {
-                return Err(ServiceError::new(
-                    "IdempotentParameterMismatchException",
-                    "Specified idempotency token has already been used for a different request",
-                )
-                .into());
-            }
-            return Ok(ExecuteTransactionOutput::default());
-        }
-        if reads == 0 {
-            state.tokens.insert(token.clone(), TokenRecord { fingerprint, at: current, sizes: Vec::new() });
-        }
+    let current = state.clock.now();
+    let token = input.client_request_token.as_ref().map(|token| {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        format!("{:?}", input.transact_statements).hash(&mut hasher);
+        (token.clone(), hasher.finish())
+    });
+    if let Some((token, fingerprint)) = &token
+        && state.tokens.replayed(token, *fingerprint, current)?.is_some()
+    {
+        return Ok(ExecuteTransactionOutput::default());
     }
     let mut output = ExecuteTransactionOutput::default();
     let mut meter = CapacityMeter::default();
@@ -1688,7 +1678,7 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
                     "Validation failed in TransactStatements[{index}]: Select statements within ExecuteTransaction must specify the primary key in the where clause."
                 )));
             };
-            match state.tables.get(table) {
+            match state.active_table(table) {
                 Some(table) => {
                     full_key(table, condition)?;
                     reasons.push(CancellationReason::none());
@@ -1744,8 +1734,8 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
         }
     }
     if canceled {
-        if let Some(token) = &input.client_request_token {
-            state.tokens.remove(token);
+        if let Some((token, fingerprint)) = token {
+            state.tokens.record(token, fingerprint, current, None);
         }
         return Err(ServiceError::transaction_canceled(reasons).into());
     }
@@ -1753,6 +1743,9 @@ pub fn execute_transaction(state: &mut State, input: &ExecuteTransactionInput) -
         if write.writes {
             apply(state, write, &mut meter, 2.0);
         }
+    }
+    if let Some((token, fingerprint)) = token {
+        state.tokens.record(token, fingerprint, current, Some(Vec::new()));
     }
     output.consumed_capacity = meter.reports(input.return_consumed_capacity);
     Ok(output)
