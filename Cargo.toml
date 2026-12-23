@@ -31,6 +31,8 @@ aws-sdk-dynamodb = { version = "1.134", default-features = false, features = [
 # The SDK's own HTTP client (hyper 1.x, rustls with aws-lc), built by dynamoxy to set its pool's
 # idle timeout; the same version and TLS provider as `default-https-client`, which Cargo unifies.
 aws-smithy-http-client = { version = "1.5", default-features = false, features = ["rustls-aws-lc"] }
+# DynamoDB's checksum of its answers (`x-amz-crc32`), which the SDK does not check.
+crc32fast = "1.5"
 # Benchmarks only: the SDK's interceptors, to leave them out, and its traits for an HTTP client that
 # answers from memory (Apache-2.0; the SDK depends on both already, so they add nothing to build).
 aws-runtime = "1.10"
