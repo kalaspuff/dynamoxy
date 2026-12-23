@@ -531,7 +531,8 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An integer above the largest float given to a `float` field, and a `datetime` whose offset puts it
   outside the years 1 to 9999 in UTC (`0001-01-01T00:00:00+02:00`), raise `ValidationError` as other
   invalid input does, in writes, keys, conditions and nested values; they raised `OverflowError`.
-  So do values that a `RootModel` or enum field refuses when it encodes them, which raised `ValueError`.
+  So do values that a `RootModel`, enum, nested document or JSON field refuses only when it encodes
+  them, which raised `ValueError`.
 
 ### Performance
 
