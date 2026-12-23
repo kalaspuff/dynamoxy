@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_config::retry::RetryConfig;
 use aws_config::timeout::TimeoutConfig;
-use aws_sdk_dynamodb::config::SharedHttpClient;
+use aws_sdk_dynamodb::config::{FrameworkMetadata, SharedHttpClient, StalledStreamProtectionConfig};
 use aws_sdk_dynamodb::operation::{
     delete_item::DeleteItemError, execute_statement::ExecuteStatementError,
     execute_transaction::ExecuteTransactionError, put_item::PutItemError, transact_get_items::TransactGetItemsError,
@@ -52,6 +52,22 @@ pub struct AwsBackend {
     endpoint: std::sync::Arc<str>,
 }
 
+/// The defaults of the SDK that dynamoxy was tested with: a newer SDK keeps them. It deprecates
+/// this version once there is a later one; read what that one changes before moving to it (the
+/// documentation of `BehaviorVersion` lists it).
+#[allow(deprecated)]
+pub fn behavior_version() -> BehaviorVersion {
+    BehaviorVersion::v2026_12_14()
+}
+
+/// `lib/dynamoxy/<version>` in the user agent, so that CloudTrail and support cases tell
+/// dynamoxy's calls apart. The application's own name (`AWS_SDK_UA_APP_ID`, or `sdk_ua_app_id` in a
+/// profile) stays its own: it is a separate part, `app/...`.
+fn framework_metadata() -> Result<FrameworkMetadata> {
+    FrameworkMetadata::new("dynamoxy", Some(env!("CARGO_PKG_VERSION")))
+        .map_err(|error| Error::Config(format!("the user agent refuses dynamoxy's version: {error}")))
+}
+
 fn no_extra<E>(_: &E) -> Extra {
     Extra::None
 }
@@ -62,7 +78,7 @@ impl AwsBackend {
     /// Credentials are resolved lazily, on the first request. With an `endpoint_url` and no
     /// region anywhere, `us-east-1` is used (local emulators ignore it).
     pub async fn connect(config: &ClientConfig) -> Result<Self> {
-        let mut loader = aws_config::defaults(BehaviorVersion::latest());
+        let mut loader = aws_config::defaults(behavior_version());
         if let Some(region) = &config.region {
             loader = loader.region(aws_config::Region::new(region.clone()));
         }
@@ -86,7 +102,14 @@ impl AwsBackend {
             .http_client(http_client(config))
             .interceptor(answer::CheckAnswer)
             .retry_config(RetryConfig::disabled())
-            .timeout_config(TimeoutConfig::builder().connect_timeout(config.connect_timeout()).build());
+            // `timeout` bounds the whole attempt, in `Client`: the SDK adds no limit of its own to
+            // it (a read timeout, or stalled-stream protection, which would also cost CPU in every
+            // call to end a response that stalls after 5 seconds).
+            .timeout_config(
+                TimeoutConfig::builder().connect_timeout(config.connect_timeout()).disable_read_timeout().build(),
+            )
+            .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
+            .framework_metadata(framework_metadata()?);
         if shared.region().is_none() {
             if config.endpoint_url.is_some() {
                 builder = builder.region(aws_config::Region::new("us-east-1"));

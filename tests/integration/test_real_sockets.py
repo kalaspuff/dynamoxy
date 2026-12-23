@@ -6,13 +6,14 @@ loop, which has no ``add_reader`` and is woken from a blocking thread with
 elsewhere a selector loop, woken through a socket it watches. These tests run real calls on
 every loop kind the platform has, with a selector loop that refuses ``add_reader`` standing in
 for the proactor loop elsewhere: against the emulator (``e2e``), and against a server that
-accepts connections and never answers, for cancelled calls and timeouts with a request on the
-wire (no emulator needed).
+accepts connections and never answers, or stops in the middle of an answer, for cancelled calls
+and timeouts with a request on the wire (no emulator needed).
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import sys
 import threading
@@ -116,6 +117,34 @@ def silent() -> Iterator[SilentServer]:
     server.close()
 
 
+class AnsweringServer(SilentServer):
+    """Answers each request with a ``GetItem`` response whose second half comes ``pause`` seconds later.
+
+    With ``pause=None`` the second half never comes. ``requests`` has the headers of each request.
+    """
+
+    def __init__(self, pause: float | None = 0.0) -> None:
+        self.pause = pause
+        self.requests: list[dict[str, str]] = []
+        super().__init__()
+
+    def _hold(self, connection: socket.socket) -> None:
+        body = b'{"Item":{"pk":{"S":"a"},"text":{"S":"hello"}}}'
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: %d\r\n\r\n" % len(body)
+        with contextlib.suppress(OSError), connection.makefile("rb") as reader:
+            while reader.readline():
+                lines = iter(reader.readline, b"\r\n")
+                headers = {name.lower(): value.strip() for name, _, value in (x.decode().partition(":") for x in lines)}
+                reader.read(int(headers["content-length"]))
+                self.requests.append(headers)
+                connection.sendall(head + body[:20])
+                if self.pause is None:
+                    break  # and wait for the client to give up, below
+                time.sleep(self.pause)
+                connection.sendall(body[20:])
+        super()._hold(connection)
+
+
 def silent_client(server: SilentServer, **options: Any) -> dynamoxy.Client:
     """A client of the silent server: one attempt per call, so that nothing is retried."""
     return dynamoxy.Client(
@@ -164,6 +193,70 @@ def test_calls_without_an_answer_end_by_their_timeout_or_deadline(new_loop: Loop
             assert client.metrics().in_flight == 0
 
     run(new_loop, main)
+
+
+def test_a_response_that_stalls_in_its_body_ends_by_the_timeout_or_deadline(new_loop: LoopFactory) -> None:
+    server = AnsweringServer(pause=None)
+
+    async def main() -> None:
+        async with silent_client(server, timeout=0.3) as client:
+            started = time.monotonic()
+            with pytest.raises(dynamoxy.TransportError, match=r"no response within 0\.3 seconds") as caught:
+                await client.table("items").get({"pk": "a"})
+            assert caught.value.retryable
+            assert time.monotonic() - started < 30
+            with pytest.raises(dynamoxy.WriteOutcomeUnknownError, match=r"no response within 0\.3 seconds"):
+                await client.table("items").put({"pk": "a"})
+            assert len(server.requests) == 2
+            await wait_until(lambda: server.closed == 2)  # neither connection is used again
+        async with silent_client(server, timeout=120) as client:
+            started = time.monotonic()
+            with dynamoxy.deadline(0.3), pytest.raises(dynamoxy.TransportError, match="deadline"):
+                await client.table("items").get({"pk": "a"})
+            assert time.monotonic() - started < 30
+            assert client.metrics().in_flight == 0
+            task = asyncio.create_task(client.table("items").get({"pk": "a"}))
+            await wait_until(lambda: len(server.requests) == 4)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await wait_until(lambda: server.closed == 4)
+
+    try:
+        run(new_loop, main)
+    finally:
+        server.close()
+
+
+def test_a_stalled_response_has_the_whole_timeout_to_go_on() -> None:
+    # The SDK's stalled-stream protection would end it after 5 to 6 seconds without a byte.
+    server = AnsweringServer(pause=6.5)
+
+    async def main() -> None:
+        async with silent_client(server, timeout=60) as client:
+            assert await client.table("items").get({"pk": "a"}) == {"pk": "a", "text": "hello"}
+
+    try:
+        asyncio.run(main())
+    finally:
+        server.close()
+
+
+def test_the_user_agent_names_dynamoxy_and_keeps_the_applications_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = AnsweringServer()
+    monkeypatch.setenv("AWS_SDK_UA_APP_ID", "billing-api")
+
+    async def main() -> None:
+        async with silent_client(server) as client:
+            await client.table("items").get({"pk": "a"})
+
+    try:
+        asyncio.run(main())
+    finally:
+        server.close()
+    user_agent = server.requests[0]["x-amz-user-agent"].split()
+    assert f"lib/dynamoxy/{dynamoxy.__version__}" in user_agent
+    assert "app/billing-api" in user_agent
 
 
 @pytest.mark.e2e
