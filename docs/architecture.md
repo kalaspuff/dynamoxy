@@ -292,8 +292,9 @@ These are relied upon across layers; tests cover each of them.
   the event buffer is a `parking_lot::Mutex<VecDeque>` held only for push/drain (never across
   `.await`), with a `tokio::sync::Notify` for waiters.
 - **Managed batches** run up to `batch_concurrency` requests at once (`JoinSet`), and send
-  unprocessed items again for up to `batch_max_rounds` rounds with backoff (keys `BatchGetItem`
-  left for its 16 MB response limit at once). A request that fails with a retryable error after
+  unprocessed items again for up to `batch_max_rounds` rounds with backoff. A read that read some of
+  its keys and left others counts as no round: DynamoDB leaves keys for its size limits too
+  ([ADR 0058](adr/0058-a-batch-read-that-read-something-was-not-throttled.md)). A request that fails with a retryable error after
   its attempts leaves its chunk unprocessed for the next round; one that fails with an error that
   is not retried, or with a clock skew error its own retry did not fix, stops the batch: no other chunk is sent, the chunks in flight are awaited (never
   aborted, so their outcome is known), and the result reports what is left with the error

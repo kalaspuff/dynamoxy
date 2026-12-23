@@ -655,6 +655,17 @@ async def test_unprocessed_batch_items_are_sent_again(client: dynamoxy.Client) -
     assert len(found) == 40
 
 
+async def test_a_batch_read_of_a_large_partition_is_no_throttling() -> None:
+    """DynamoDB returns at most 1 MB of a partition, and the rest of the keys unprocessed."""
+    async with testing.memory_client(batch_max_rounds=1) as client:
+        table = client.table("documents")
+        await table.create(partition_key=("pk", "S"), sort_key=("sk", "N"))
+        keys = [{"pk": "p", "sk": number} for number in range(20)]
+        await table.batch_write(puts=[{**key, "data": "x" * 300_000} for key in keys])
+        assert len(await table.batch_get(keys)) == 20
+        assert len(await table.batch_get(keys, projection=["sk"])) == 20
+
+
 async def test_batches_report_what_stays_unprocessed() -> None:
     async with testing.memory_client(batch_max_rounds=2) as client:
         await client.create_tables(Event)

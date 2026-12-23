@@ -329,6 +329,7 @@ pub fn table_description(description: sdk::TableDescription) -> TableDescription
             index_size_bytes: index.index_size_bytes().unwrap_or_default(),
             index_arn: index.index_arn().map(str::to_owned),
             provisioned_throughput: throughput_from_sdk(index.provisioned_throughput()),
+            on_demand_throughput: on_demand_from_sdk(index.on_demand_throughput()),
             backfilling: index.backfilling().unwrap_or(false),
         })
         .collect();
@@ -344,6 +345,7 @@ pub fn table_description(description: sdk::TableDescription) -> TableDescription
             index_size_bytes: index.index_size_bytes().unwrap_or_default(),
             index_arn: index.index_arn().map(str::to_owned),
             provisioned_throughput: None,
+            on_demand_throughput: None,
             backfilling: false,
         })
         .collect();

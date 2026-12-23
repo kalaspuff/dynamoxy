@@ -57,17 +57,17 @@ use crate::metrics::{Metrics, Operation};
 use crate::retry::{RETRY_COST, RetryBudget, THROTTLING_RETRY_COST, backoff, backoff_at_least, throttle_backoff};
 use crate::types::{
     BackupDescription, BackupDetails, BackupStatus, BatchExecuteStatementInput, BatchExecuteStatementOutput,
-    BatchGetItemInput, BatchGetItemOutput, BatchWriteItemInput, BatchWriteItemOutput, BillingMode, ConsumedCapacity,
-    ContinuousBackupsDescription, CreateTableInput, DeleteItemInput, ExecuteStatementInput, ExecuteStatementOutput,
-    ExecuteTransactionInput, ExecuteTransactionOutput, GetItemInput, GetItemOutput, GlobalSecondaryIndexUpdate,
-    IndexDescription, IndexStatus, KeySchema, KeysAndAttributes, ListBackupsInput, ListBackupsOutput, ListTablesInput,
-    ListTablesOutput, ListTagsOutput, Projection, PutItemInput, QueryInput, QueryOutput, RestoreTableFromBackupInput,
-    RestoreTableToPointInTimeInput, ReturnConsumedCapacity, ReturnValues, ScanInput, TableDescription, TableStatus,
-    TimeToLiveDescription, TimeToLiveStatus, TransactGetItemsInput, TransactGetItemsOutput, TransactWriteItem,
-    TransactWriteItemsInput, TransactWriteItemsOutput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput,
-    WriteItemOutput, WriteRequest,
+    BatchGetItemInput, BatchGetItemOutput, BatchWriteItemInput, BatchWriteItemOutput, BillingMode, Capacity,
+    ConsumedCapacity, ContinuousBackupsDescription, CreateTableInput, DeleteItemInput, ExecuteStatementInput,
+    ExecuteStatementOutput, ExecuteTransactionInput, ExecuteTransactionOutput, GetItemInput, GetItemOutput,
+    GlobalSecondaryIndexUpdate, IndexDescription, IndexStatus, KeySchema, KeysAndAttributes, ListBackupsInput,
+    ListBackupsOutput, ListTablesInput, ListTablesOutput, ListTagsOutput, OnDemandThroughput, Projection, PutItemInput,
+    QueryInput, QueryOutput, RestoreTableFromBackupInput, RestoreTableToPointInTimeInput, ReturnConsumedCapacity,
+    ReturnValues, ScanInput, TableDescription, TableStatus, TimeToLiveDescription, TimeToLiveStatus,
+    TransactGetItemsInput, TransactGetItemsOutput, TransactWriteItem, TransactWriteItemsInput,
+    TransactWriteItemsOutput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput, WriteItemOutput, WriteRequest,
 };
-use crate::value::{BATCH_GET_RESPONSE_LIMIT, Item, MAX_ITEM_SIZE, item_size};
+use crate::value::{BATCH_GET_PARTITION_LIMIT, Item, MAX_ITEM_SIZE, item_size};
 
 tokio::task_local! {
     /// The deadline of the managed batch (`total_timeout` from its start, or the deadline of the
@@ -416,6 +416,11 @@ fn merge_keys(all: &mut BTreeMap<String, KeysAndAttributes>, keys: BTreeMap<Stri
     }
 }
 
+/// How many keys a `BatchGetItem` request has.
+fn count_keys(chunk: &BTreeMap<String, KeysAndAttributes>) -> usize {
+    chunk.values().map(|keys| keys.keys.len()).sum()
+}
+
 /// Splits `BatchGetItem` keys into requests of at most `size` keys, in order, each table keeping
 /// its read settings. Keys are moved, and only the settings are cloned for each chunk.
 fn chunk_keys(
@@ -470,7 +475,23 @@ fn merge_capacity(totals: &mut BTreeMap<String, ConsumedCapacity>, capacities: V
         entry.capacity_units += capacity.capacity_units;
         entry.read_capacity_units += capacity.read_capacity_units;
         entry.write_capacity_units += capacity.write_capacity_units;
+        // What `INDEXES` adds: the table's own part and each index's.
+        if let Some(table) = capacity.table {
+            add_capacity(entry.table.get_or_insert_default(), &table);
+        }
+        for (name, index) in capacity.local_secondary_indexes {
+            add_capacity(entry.local_secondary_indexes.entry(name).or_default(), &index);
+        }
+        for (name, index) in capacity.global_secondary_indexes {
+            add_capacity(entry.global_secondary_indexes.entry(name).or_default(), &index);
+        }
     }
+}
+
+fn add_capacity(total: &mut Capacity, capacity: &Capacity) {
+    total.capacity_units += capacity.capacity_units;
+    total.read_capacity_units += capacity.read_capacity_units;
+    total.write_capacity_units += capacity.write_capacity_units;
 }
 
 /// Runs one backend method with the client's retry policy (and the [`Safety`] of a write).
@@ -771,21 +792,33 @@ fn creates(input: &CreateTableInput, description: &TableDescription) -> bool {
         )
 }
 
+/// Whether the on-demand limits a description shows are the requested ones. A request may set one
+/// of the two, and removes one with -1, which a description may leave out.
+fn shows_limits(requested: Option<OnDemandThroughput>, described: Option<OnDemandThroughput>) -> bool {
+    let Some(requested) = requested else { return true };
+    let shows =
+        |requested: Option<i64>, described: Option<i64>| requested.is_none_or(|limit| described.unwrap_or(-1) == limit);
+    shows(requested.max_read_request_units, described.and_then(|limits| limits.max_read_request_units))
+        && shows(requested.max_write_request_units, described.and_then(|limits| limits.max_write_request_units))
+}
+
 /// Whether `description` shows every change of `input` (encryption, which descriptions do not
 /// show as requested, never does).
 fn updated(input: &UpdateTableInput, description: &TableDescription) -> bool {
     let index = |name: &str| description.global_secondary_indexes.iter().find(|index| index.index_name == name);
     input.billing_mode.is_none_or(|mode| description.billing_mode == mode)
         && input.provisioned_throughput.is_none_or(|throughput| description.provisioned_throughput == Some(throughput))
-        && input.on_demand_throughput.is_none_or(|limits| description.on_demand_throughput == Some(limits))
+        && shows_limits(input.on_demand_throughput, description.on_demand_throughput)
         && input.global_secondary_index_updates.iter().all(|update| match update {
             GlobalSecondaryIndexUpdate::Create(global) => index(&global.index_name).is_some_and(|index| {
                 index.key_schema == global.key_schema && same_projection(&global.projection, &index.projection)
             }),
-            GlobalSecondaryIndexUpdate::Update { index_name, provisioned_throughput, .. } => index(index_name)
-                .is_some_and(|index| {
+            GlobalSecondaryIndexUpdate::Update { index_name, provisioned_throughput, on_demand_throughput } => {
+                index(index_name).is_some_and(|index| {
                     provisioned_throughput.is_none_or(|throughput| index.provisioned_throughput == Some(throughput))
-                }),
+                        && shows_limits(*on_demand_throughput, index.on_demand_throughput)
+                })
+            }
             GlobalSecondaryIndexUpdate::Delete { index_name } => {
                 index(index_name).is_none_or(|index| index.index_status == Some(IndexStatus::Deleting))
             }
@@ -1937,8 +1970,10 @@ impl Client {
             return result;
         }
         match self.describe_table_as(&request.table_name, Safety::lookup()).await.result {
-            Ok(description) if creates(request, &description) => Ok(description),
-            // Another table: the earlier attempt did not create it.
+            Ok(description) if creates(request, &description) && description.table_status != TableStatus::Deleting => {
+                Ok(description)
+            }
+            // Another table, or one on its way out: the earlier attempt did not create it.
             Ok(_) => result,
             // No table is no proof either: DescribeTable is eventually consistent, and may not see a
             // table that was just created yet.
@@ -2411,6 +2446,8 @@ impl Client {
                 return (ChunkDone { left: chunk, consumed, error: None }, stats);
             }
             if round == rounds {
+                // The batch's deadline may have ended the request, rather than the last round.
+                reason = self.past_deadline(Duration::ZERO).map_or(reason, Limit::reason);
                 break;
             }
             let delay = throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10));
@@ -2457,8 +2494,13 @@ impl Client {
     }
 
     /// Reads any number of keys with `BatchGetItem`: chunks of 100 keys, `batch_concurrency`
-    /// requests in parallel, unprocessed keys resent with backoff (at once when DynamoDB left
-    /// them for its 16 MB response limit).
+    /// requests in parallel, unprocessed keys resent with backoff.
+    ///
+    /// DynamoDB leaves keys for its size limits too (16 MB in a response, 1 MB of a partition), and
+    /// does not say why it left them. So only a round that read none of its keys counts as a round
+    /// of `batch_max_rounds` and is followed by the backoff after throttling. After one that read
+    /// some, the rest is requested at once if the response was large (it stopped at a limit), else
+    /// after the delay of a first retry. Each such round leaves fewer keys, so they end.
     ///
     /// Every key ends read or in [`BatchGetResult::unprocessed`], with the rules of
     /// [`Self::batch_write`].
@@ -2500,7 +2542,7 @@ impl Client {
         stats.duration = started.elapsed();
         match sent {
             Ok(unsent) => {
-                let count = unsent.iter().flat_map(BTreeMap::values).map(|keys| keys.keys.len()).sum();
+                let count = unsent.iter().map(count_keys).sum();
                 self.batch_stopped(Operation::BatchGetItem, "keys", count, result.error.as_ref());
                 for chunk in unsent {
                     merge_keys(&mut result.unprocessed, chunk);
@@ -2537,6 +2579,7 @@ impl Client {
         // Whether a clock skew error the request's call did not retry was sent again.
         let mut skew_resent = false;
         loop {
+            let requested = count_keys(&chunk);
             let input = BatchGetItemInput { request_items: std::mem::take(&mut chunk), return_consumed_capacity };
             let call = self.send_batch_get(&input, unsent.take()).await;
             add_stats(&mut stats, &call.stats);
@@ -2567,16 +2610,26 @@ impl Client {
             if chunk.is_empty() {
                 return (ChunkDone { left: (items, chunk), consumed, error: None }, stats);
             }
-            // A response that holds more than the limit less one item stopped at DynamoDB's
-            // 16 MB response limit, not because of throttling: the rest is requested at once,
-            // in no new round (each such response returns more than 15 MB, so this ends).
-            if returned.is_some_and(|size| size + MAX_ITEM_SIZE > BATCH_GET_RESPONSE_LIMIT) {
+            let count = count_keys(&chunk);
+            let progress = error.is_none() && count < requested;
+            // A response that holds more than the 1 MB limit of a partition less one item stopped
+            // at that limit, or at the 16 MB of a response, not because of throttling.
+            if progress && returned.is_some_and(|size| size + MAX_ITEM_SIZE > BATCH_GET_PARTITION_LIMIT) {
                 continue;
             }
-            if round == rounds {
+            if !progress && round == rounds {
+                // The batch's deadline may have ended the request, rather than the last round.
+                reason = self.past_deadline(Duration::ZERO).map_or(reason, Limit::reason);
                 break;
             }
-            let delay = throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10));
+            // Few bytes and keys left may be a limit too (it counts what a projection leaves out),
+            // or a table that is throttled beside one that is not: a short delay tells, as a table
+            // that is throttled answers the next request with nothing.
+            let delay = if progress {
+                backoff_at_least(&self.inner.config.retry, 1, Duration::from_millis(10))
+            } else {
+                throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10))
+            };
             if let Some(limit) = self.past_deadline(delay) {
                 reason = limit.reason();
                 break;
@@ -2597,7 +2650,6 @@ impl Client {
                     }
                 }
             }
-            let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();
             let failed = error.is_some();
             self.emit(EventKind::BatchUnprocessed, || {
                 let message = if failed {
@@ -2614,9 +2666,11 @@ impl Client {
             // gives the tokens back.
             unsent = Some(crate::retry::Refund::new(self.inner.budget.as_ref(), taken_now));
             tokio::time::sleep(delay).await;
-            round += 1;
+            if !progress {
+                round += 1;
+            }
         }
-        let count: usize = chunk.values().map(|keys| keys.keys.len()).sum();
+        let count = count_keys(&chunk);
         self.batch_incomplete(Operation::BatchGetItem, "keys", count, round, reason, error.as_ref());
         (ChunkDone { left: (items, chunk), consumed, error }, stats)
     }
