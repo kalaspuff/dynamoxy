@@ -893,22 +893,20 @@ class SheetActor(Actor):
                 return await self.repository.save(item, condition=condition)
 
             state = self.repository.schema.state(item)
-            behind = state.behind if state is not None else None
-            # An instance known to be behind its item: a transaction does not read it first, and
-            # without write ids nothing may tell any more what the instance was loaded with.
-            refused = behind is not None and (kind == "transaction().save()" or (self.model is Unmarked and not behind))
-            expected = (dynamoxy.TransactionCanceledError, *[ValueError] * refused)
+            # An instance known to be behind its item must be read again first.
+            behind = state is not None and state.behind
+            expected = (dynamoxy.TransactionCanceledError, *[dynamoxy.ConditionalCheckFailedError] * behind)
             outcome = await self.call(f"{kind} of a note", write, *expected, write=True)
             if not self.failed(outcome):
                 if item.note != self.note:
                     self.problem(f"{kind} left the instance with {item.note!r}, not {self.note!r}")
                 return True
             await self.settle()
-            if isinstance(outcome.error, ValueError) and kind != "transaction().save()":
+            if isinstance(outcome.error, dynamoxy.ConditionalCheckFailedError):
                 item = self.item = await self.read()
                 if item is None:
                     return False
-            if isinstance(outcome.error, dynamoxy.TransactionCanceledError | ValueError):
+            if isinstance(outcome.error, dynamoxy.TransactionCanceledError):
                 kind = "save()"  # alone, it settles what the canceled one found
         return False
 
@@ -1043,12 +1041,17 @@ class JournalActor(Actor):
         self.cuts.call = entry
         cut = any(self.pending[number] for number in entry.items)
         states = [self.repository.schema.state(self.items[number]) for number in entry.items]
-        behind = any(state is not None and state.behind is not None for state in states)
+        behind = [state is not None and state.behind for state in states]
+        # Refused before it is sent: a write of the whole of an item whose instance is behind it.
+        whole = [saves] + ["a save" not in entry.kind and saves] * (len(behind) - 1)
+        refused = any(one and all_of_it for one, all_of_it in zip(behind, whole, strict=True))
         expected: list[type[Exception]] = [HookError]
+        if refused:
+            expected.append(dynamoxy.ConditionalCheckFailedError)
         if entry.kind == "refused save()":
             expected.append(dynamoxy.ConditionalCheckFailedError)
         if entry.kind.startswith("transaction"):  # which settle nothing
-            expected += [dynamoxy.TransactionCanceledError] * cut + [ValueError] * behind
+            expected += [dynamoxy.TransactionCanceledError] * cut
             expected += [dynamoxy.ConditionalCheckFailedError] * (cut and entry.token is not None)
         outcome = await self.call(
             f"{entry.kind} {entry.name} of {entry.items}", lambda: self.make(entry, notes), *expected, write=True
@@ -1060,12 +1063,14 @@ class JournalActor(Actor):
                 for number in entry.items:
                     self.pending[number] += 1
                     self.unread[number] |= "was applied" in str(failed)
-            elif isinstance(failed, ValueError) and "refresh()" in str(failed):
+            elif refused and isinstance(failed, dynamoxy.ConditionalCheckFailedError):
                 for number in entry.items:
                     await self.refresh(number)
             elif isinstance(failed, dynamoxy.ThrottlingError) and self.random.random() < 0.5:
                 self.repeat = entry
             return
+        if refused:
+            self.problem(f"{entry.kind} {entry.name} of an instance behind its item was answered")
         if entry.kind == "refused save()":
             self.problem("a save() whose condition is false was answered")
         for position, number in enumerate(entry.items):

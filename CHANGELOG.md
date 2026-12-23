@@ -646,10 +646,13 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An instance could take back a change that it never read, or apply its own twice (#434):
   - `update(instance, ..., token=...)` of a model without a version returned the old values when the read
     of the item after it failed, and the next `save()` stored them. It raises `WriteOutcomeUnknownError`
-    as an update by key does, and the next `save()` or `put()` reads the item first. An update settled by its
+    as an update by key does. An instance whose write was applied and could not be read back, also by a
+    transaction, now refuses `save()`, `put()` and batch puts with `ConditionalCheckFailedError`
+    (`VersionConflictError` for a model with a version) until you `refresh()` it. An update settled by its
     token takes the item as stored, not what an older copy of the instance would have become.
   - A cut `update()` made again with `token=` or in a transaction, or cut in its read back or its
-    `after_update` hook, was applied twice.
+    `after_update` hook, was applied twice. An error that the hook itself raises still says that the
+    update was made: the same one made again is another.
   - After a settling write was refused or cut, a partial instance passed for a whole one, whose `save()`
     stored defaults, and other cut writes of the instance were forgotten; a `patch()` that failed dropped
     the instance's unsaved fields.

@@ -296,10 +296,10 @@ async def test_a_client_recovers_from_an_outage_by_itself(emulator_endpoint: str
                 assert all(isinstance(error, dynamoxy.TransportError) and error.retryable for error in failed), failed
                 puts = await asyncio.gather(*(table.put({"pk": "b"}) for _ in range(5)), return_exceptions=True)
                 for error in puts:
-                    assert isinstance(error, dynamoxy.TransportError), error
                     # Nothing was sent without a connection (a reset may come before it is made).
                     connected = "cannot connect" not in str(error)
-                    assert isinstance(error, dynamoxy.WriteOutcomeUnknownError) is connected, error
+                    expected = dynamoxy.WriteOutcomeUnknownError if connected else dynamoxy.TransportError
+                    assert isinstance(error, expected), error
                     assert error.retryable is not connected, error
                     if kind is Outage.SILENT:
                         assert connected, error
