@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 import dynamoxy
-from dynamoxy import Attr, partition_key, testing
+from dynamoxy import Attr, partition_key, sort_key, testing
 from dynamoxy.schema import schema_of
 
 if TYPE_CHECKING:
@@ -36,6 +36,11 @@ class Doc(dynamoxy.Model, table="colliding-docs"):
 
 class Numbered(dynamoxy.Model, table="colliding-numbers"):
     number: Attr[int] = partition_key()
+
+
+class Cell(dynamoxy.Model, table="colliding-cells"):
+    row: Attr[int] = partition_key()
+    column: Attr[int] = sort_key()
 
 
 async def fastest(call: Callable[[], Awaitable[object]]) -> float:
@@ -98,6 +103,38 @@ async def test_number_keys_chosen_to_collide_read_as_fast_as_others() -> None:
         usual = await fastest(lambda: numbers.batch_get([Numbered.number.eq(number) for number in others]))
         chosen = await fastest(lambda: numbers.batch_get([Numbered.number.eq(number) for number in colliding]))
         assert chosen < FACTOR * usual
+
+
+def colliding_pairs(count: int) -> list[tuple[int, int]]:
+    """Pairs of ints below the modulus whose tuples have one hash (CPython's tuple hash is xxHash without a seed)."""
+    size, prime1, prime2, prime5 = 2**64, 11400714785074694791, 14029467366897019727, 2870177450012600261
+    inverse = pow(prime2, -1, size)
+    pairs: list[tuple[int, int]] = []
+    for row in itertools.count(1):
+        state = (prime5 + row * prime2) % size
+        state = ((state << 31 | state >> 33) % size) * prime1 % size
+        column = (12345 - state) * inverse % size  # leads every pair to the same state
+        if column < sys.hash_info.modulus:
+            pairs.append((row, column))
+            if len(pairs) == count:
+                break
+    return pairs
+
+
+async def test_pairs_of_number_keys_chosen_to_collide_read_as_fast_as_others() -> None:
+    colliding = colliding_pairs(6_000)
+    assert len({hash(pair) for pair in colliding}) == 1
+    others = [(row, 10**17 + row) for row, _ in colliding]
+    assert len({hash(pair) for pair in others}) == len(others)
+    async with testing.memory_client(tables=(Cell,)) as client:
+        cells = client.model(Cell)
+        await cells.batch_put([Cell(row=row, column=column) for row, column in (*colliding, *others)])
+
+        async def read(pairs: list[tuple[int, int]]) -> None:
+            assert len(await cells.batch_get([{"row": row, "column": column} for row, column in pairs])) == len(pairs)
+
+        usual = await fastest(functools.partial(read, others))
+        assert await fastest(functools.partial(read, colliding)) < FACTOR * usual
 
 
 async def test_refused_number_keys_chosen_to_collide_are_refused_as_fast_as_others() -> None:
