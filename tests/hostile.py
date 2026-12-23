@@ -15,6 +15,11 @@ same faults on every run of a seed. :attr:`HostileProxy.journal` lists what each
 Outages are the exception: :meth:`HostileProxy.outage` cuts every connection until
 :meth:`HostileProxy.restore`, whenever the test calls them.
 
+:class:`HostileTunnel` breaks connections that are encrypted end to end, such as those to AWS: a
+client that finds it in ``HTTPS_PROXY`` opens a tunnel through it (``CONNECT``). It cannot read what
+passes, so it knows no operations and only breaks as a network does: before, in and after a request
+or its answer, which it tells apart by the sizes of TLS records.
+
 Standard library only: an asyncio server on a thread of its own.
 """
 
@@ -31,6 +36,7 @@ import re
 import socket
 import struct
 import threading
+import time
 import zlib
 from collections.abc import Mapping
 from typing import Any, Self
@@ -529,3 +535,312 @@ class _Upstream:
         if self._streams is not None:
             self._streams[1].close()
             self._streams = None
+
+
+#: The faults of a network, which need not read a request or its answer: what :class:`HostileTunnel` does.
+TUNNEL_FAULTS = (
+    Fault.RESET_BEFORE,
+    Fault.CLOSE_BEFORE,
+    Fault.RESET_IN_REQUEST,
+    Fault.RESET_AFTER_FORWARD,
+    Fault.RESET_IN_ANSWER,
+    Fault.CLOSE_IN_ANSWER,
+    Fault.CLOSE_AFTER_ANSWER,
+    Fault.DELAY,
+    Fault.LATE_ANSWER,
+    Fault.NO_ANSWER,
+)
+
+#: An encrypted record at least this long starts a request: a signed request's headers alone are
+#: longer, and what a client sends to end its handshake is shorter.
+_REQUEST_RECORD = 256
+_APPLICATION_DATA = 23
+
+
+@dataclasses.dataclass
+class Carried:
+    """One connection through a :class:`HostileTunnel`."""
+
+    host: str
+    opened: float
+    closed: float = 0.0
+    last: float = 0.0  # when bytes last passed
+    requests: int = 0
+    ended_by: str = ""  # "client", "server" or "fault"
+
+
+class _Records:
+    """Follows the TLS records of one direction, to tell where one with data begins."""
+
+    def __init__(self) -> None:
+        self._head = b""
+        self._left = 0
+
+    def feed(self, data: bytes) -> list[tuple[int, int]]:
+        """The type and length of each record that begins in ``data``."""
+        begun = []
+        at = 0
+        while at < len(data):
+            if self._left:
+                step = min(self._left, len(data) - at)
+                self._left -= step
+                at += step
+                continue
+            step = 5 - len(self._head)
+            self._head += data[at : at + step]
+            at += step
+            if len(self._head) == 5:
+                self._left = int.from_bytes(self._head[3:5], "big")
+                begun.append((self._head[0], self._left))
+                self._head = b""
+        return begun
+
+
+class HostileTunnel:
+    """An HTTP proxy for ``CONNECT`` that breaks the tunnels to hosts whose name starts with ``host``.
+
+    ``rate`` is the share of requests that meet one of ``faults``, drawn from ``seed`` in the order
+    in which requests pass. ``route`` replaces the address of every host (a test's server).
+    ``rate=0`` breaks nothing and counts connections: :attr:`carried`.
+    """
+
+    def __init__(
+        self,
+        *,
+        host: str = "",
+        seed: int | str = 0,
+        rate: float = 0.0,
+        faults: tuple[Fault, ...] = TUNNEL_FAULTS,
+        late: float = 2.0,
+        delay: float = 0.02,
+        route: tuple[str, int] | None = None,
+    ) -> None:
+        self._host = host
+        self._random = random.Random(f"{seed}/tunnel")
+        self.rate = rate
+        self._faults = faults
+        self.late = late
+        self.delay = delay
+        self._route = route
+        self.met: collections.Counter[Fault] = collections.Counter()
+        self.carried: list[Carried] = []
+        self._down = False
+        self._writers: set[asyncio.StreamWriter] = set()
+        self._handlers: set[asyncio.Task[None]] = set()
+        self._unanswered = 0  # requests on their way whose client is gone
+        self._server: asyncio.Server | None = None
+        self.port = 0
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, name="hostile-tunnel", daemon=True)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def __enter__(self) -> Self:
+        self._thread.start()
+        self._call(self._listen())
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._call(self._shutdown())
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(30)
+        self._loop.close()
+
+    def outage(self) -> None:
+        """Resets every connection, and new ones too, until :meth:`restore`."""
+
+        async def cut() -> None:
+            self._down = True
+            for writer in list(self._writers):
+                HostileProxy._reset(writer)
+
+        self._call(cut())
+
+    def restore(self) -> None:
+        self._down = False
+
+    def settle(self, timeout: float = 15.0) -> None:
+        """Waits until the server answered the requests whose clients are gone (or ``timeout``)."""
+
+        async def wait() -> None:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(timeout):
+                    while self._unanswered:  # noqa: ASYNC110 - a counter, for a test
+                        await asyncio.sleep(0.02)
+
+        self._call(wait())
+
+    def _call(self, coroutine: Any) -> Any:
+        return asyncio.run_coroutine_threadsafe(coroutine, self._loop).result(90)
+
+    async def _listen(self) -> None:
+        self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0, backlog=1024)
+        self.port = self._server.sockets[0].getsockname()[1]
+
+    async def _shutdown(self) -> None:
+        if self._server is not None:
+            self._server.close()
+        for writer in list(self._writers):
+            HostileProxy._reset(writer)
+        for task in list(self._handlers):
+            task.cancel()
+        await asyncio.gather(*self._handlers, return_exceptions=True)
+
+    def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = self._loop.create_task(self._serve(reader, writer))
+        self._handlers.add(task)
+        task.add_done_callback(self._handlers.discard)
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._writers.add(writer)
+        upstream: asyncio.StreamWriter | None = None
+        try:
+            if self._down:
+                HostileProxy._reset(writer)
+                return
+            head = await reader.readuntil(b"\r\n\r\n")
+            method, target, _ = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ", 2)
+            host, _, port = target.rpartition(":")
+            if method != "CONNECT":
+                writer.write(b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\n\r\n")
+                return
+            try:
+                answers, upstream = await asyncio.open_connection(*(self._route or (host, int(port))))
+            except OSError:
+                writer.write(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
+                return
+            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            now = time.monotonic()
+            connection = Carried(host, now, last=now)
+            self.carried.append(connection)
+            try:
+                rate = self.rate if host.startswith(self._host) else 0.0
+                await _Tunnel(self, connection, rate, reader, writer, answers, upstream).run()
+            finally:
+                connection.closed = time.monotonic()
+        except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            pass
+        finally:
+            self._writers.discard(writer)
+            if upstream is not None:
+                upstream.close()
+            writer.close()
+
+    def draw(self, rate: float) -> Fault:
+        fault = Fault.NONE
+        if self._random.random() < rate:
+            weights = [1 if fault in SLOW else 4 for fault in self._faults]
+            fault = self._random.choices(self._faults, weights)[0]
+        self.met[fault] += 1
+        return fault
+
+
+class _Tunnel:
+    """The bytes of one connection, both ways, and the fault of the request that is on it."""
+
+    def __init__(
+        self,
+        owner: HostileTunnel,
+        connection: Carried,
+        rate: float,
+        requests: asyncio.StreamReader,
+        client: asyncio.StreamWriter,
+        answers: asyncio.StreamReader,
+        server: asyncio.StreamWriter,
+    ) -> None:
+        self._owner, self._connection, self._rate = owner, connection, rate
+        self._requests, self._client = requests, client
+        self._answers, self._server = answers, server
+        self._fault = Fault.NONE
+        self._waiting = False  # for the answer of a request
+
+    async def run(self) -> None:
+        up = asyncio.create_task(self._up())
+        down = asyncio.create_task(self._down())
+        try:
+            await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
+            if up.done() and not down.done() and self._waiting and self._fault is not Fault.NO_ANSWER:
+                # The client left while its request was on its way: the server still runs it.
+                self._owner._unanswered += 1
+                try:
+                    await asyncio.wait({down}, timeout=10)
+                finally:
+                    self._owner._unanswered -= 1
+        except asyncio.CancelledError:
+            pass
+        finally:
+            for task in (up, down):
+                task.cancel()
+            await asyncio.gather(up, down, return_exceptions=True)
+
+    def _end(self, by: str, *, reset: bool = False) -> None:
+        self._connection.ended_by = self._connection.ended_by or by
+        if reset:
+            HostileProxy._reset(self._client)
+
+    async def _up(self) -> None:
+        records = _Records()
+        try:
+            while data := await self._requests.read(1 << 16):
+                begins = any(kind == _APPLICATION_DATA and size >= _REQUEST_RECORD for kind, size in records.feed(data))
+                if begins and not self._waiting:
+                    self._waiting = True
+                    self._connection.requests += 1
+                    self._fault = self._owner.draw(self._rate)
+                    if self._fault in (Fault.RESET_BEFORE, Fault.CLOSE_BEFORE):
+                        self._waiting = False
+                        return self._end("fault", reset=self._fault is Fault.RESET_BEFORE)
+                    if self._fault is Fault.RESET_IN_REQUEST:
+                        self._waiting = False
+                        self._server.write(data[: len(data) // 2])
+                        await self._server.drain()
+                        return self._end("fault", reset=True)
+                self._connection.last = time.monotonic()
+                if self._fault is not Fault.NO_ANSWER:
+                    self._server.write(data)
+                    await self._server.drain()
+        except OSError:
+            pass
+        return self._end("client")
+
+    async def _down(self) -> None:
+        records = _Records()
+        try:
+            while data := await self._answers.read(1 << 16):
+                answers = any(kind == _APPLICATION_DATA for kind, _ in records.feed(data))
+                if self._waiting and answers:
+                    self._waiting = False
+                    fault = self._fault
+                    if fault is Fault.RESET_AFTER_FORWARD:
+                        return self._end("fault", reset=True)
+                    if fault in (Fault.RESET_IN_ANSWER, Fault.CLOSE_IN_ANSWER):
+                        self._client.write(data[: len(data) // 2])
+                        await self._client.drain()
+                        await asyncio.sleep(0.005)
+                        return self._end("fault", reset=fault is Fault.RESET_IN_ANSWER)
+                    if fault is Fault.LATE_ANSWER:
+                        await asyncio.sleep(self._owner.late)
+                    elif fault is Fault.DELAY:
+                        await asyncio.sleep(self._owner.delay)
+                    elif fault is Fault.CLOSE_AFTER_ANSWER:
+                        await self._last_answer(data)
+                        return self._end("fault")
+                self._connection.last = time.monotonic()
+                self._client.write(data)
+                await self._client.drain()
+        except OSError:
+            return self._end("client")
+        return self._end("server")
+
+    async def _last_answer(self, data: bytes) -> None:
+        """Passes the answer on, and returns once nothing follows."""
+        while data:
+            self._client.write(data)
+            await self._client.drain()
+            try:
+                async with asyncio.timeout(0.05):
+                    data = await self._answers.read(1 << 16)
+            except TimeoutError:
+                return
