@@ -2199,9 +2199,10 @@ class Repository[M]:
         user_condition = as_condition(condition)
         if user_condition is not None:
             parts.append(user_condition)
-        if standalone and state is not None and state.pending and schema.version_field is None:
-            # Without a version, the condition that fails when an earlier update of the instance
-            # (cut after it was sent) was applied and nothing wrote the item since (ADR 0044).
+        if standalone and state is not None and state.pending and expected is None:
+            # Without a version to check (an instance that was never loaded has none either), the
+            # condition that fails when an earlier update of the instance (cut after it was sent)
+            # was applied and nothing wrote the item since (ADR 0044).
             earlier_ids = [w.write_id for w in state.pending if w.mode == "update" and w.write_id is not None]
             if earlier_ids:
                 parts.append(~F(WRITE_ID_ATTRIBUTE).is_in(earlier_ids))
