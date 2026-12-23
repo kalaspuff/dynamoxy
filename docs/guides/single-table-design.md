@@ -192,7 +192,8 @@ assert [reply.body for reply in replies] == ["Hello"]
 `template="ORDER#{order_id}"` renders the key from other fields with their stored form (enums as
 values, datetimes as ISO text, numbers as text). Numbers are rendered as DynamoDB stores them
 (`Decimal("1.50")` as `1.5`, also in union and `Any` fields) and datetimes formatted with a spec (`{placed_at:%Y-%m}`) are
-formatted in UTC, so an item read back renders the same key. Templated fields:
+formatted in UTC, so an item read back renders the same key. DynamoDB sorts keys as text, where `EVENT#10` comes before
+`EVENT#9`: pad a number that a sort key orders by (`template="EVENT#{seq:08d}"`). Templated fields:
 
 - are never passed to the constructor and are recomputed on every write;
 - are rendered, never parsed: items must store the fields a template uses. A table that another

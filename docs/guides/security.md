@@ -148,5 +148,5 @@ assert await list_articles("a1", ["title"]) == []
   `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` are honoured, as the AWS SDKs do.
 - **Map errors to answers.** `ValidationError` (`InvalidCursorError` included) is invalid input
   (400 or 422), whichever operation the value reached: a single write, a transaction, a batch or
-  a PartiQL statement; `ItemNotFoundError` 404; `ConditionalCheckFailedError` 409. Do not return
+  a PartiQL statement; except its subclass `ItemDecodeError`, a stored item that does not fit (500); `ItemNotFoundError` 404; `ConditionalCheckFailedError` 409. Do not return
   `str(error)` of other errors to clients.

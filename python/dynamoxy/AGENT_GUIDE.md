@@ -363,7 +363,8 @@ writes only if it creates the item: DynamoDB refuses those, also a `ValidationEr
 into `KEYS_ONLY`/`INCLUDE` indexes it creates.
 
 Key templates build keys from other fields (`partition_key(template="CUSTOMER#{customer_id}")`,
-`field(template="STATUS#{status}")`; section 9 shows them in a shared table). Templated fields
+`field(template="STATUS#{status}")`; section 9 shows them in a shared table). Keys sort
+as text, `EVENT#10` before `EVENT#9`: pad numbers (`template="EVENT#{seq:08d}"`). Templated fields
 are derived, never passed to the constructor, and are recomputed on every write, including
 `update()` of the fields they use. A template whose field is `None`, or a value its codec stores
 as no attribute, stores no attribute at all (the item stays out of sparse indexes keyed on it).
@@ -944,16 +945,13 @@ values too.
 
 dynamoxy's own retries of a commit reuse its idempotency token, so a retried commit is applied
 once, and a commit that puts or updates a model item settles an unknown outcome (section 13).
-To make *your* retries idempotent (a client repeating a request, a retry after a timeout), pass
-the operation's id as `client.transaction(token=transfer_id)` (1 to 36 characters, unique across
-the account): the transaction made again with that token, also from a new request that read its
-instances again, is applied once. A repeat that is not the same request (automatic `updated_at()`
-timestamps, a version loaded since) is settled by the write ids the token derives; when another
-writer wrote the items in between, it raises `IdempotentParameterMismatchError`, which means
-"applied already" (read the items) as long as the token names only this transaction: another
-transaction or write with a used token raises it too, and is not applied. After 10 minutes DynamoDB forgets the token: a record
-created in the transaction (`tx.create(Transfer(transfer_id=...))`, whose `ItemAlreadyExistsError`
-says "applied already") protects repeats for good.
+To make *your* retries idempotent (a client repeating a request), create a record keyed by the
+request's id in the transaction (section 12, Web applications). `client.transaction(token=request_id)`
+does it for 10 minutes without a record: a repeat that is no longer the same request (a new
+`updated_at()`) is settled by the write ids the token derives, or raises
+`IdempotentParameterMismatchError` when another writer wrote the items since. That means "applied
+already" only while the token names this one transaction: another transaction or write with a used
+token raises it too, and nothing of it is applied.
 
 Updates and deletes by key take the model from the key values:
 `tx.update(Account.account_id.eq("a1"), Account.balance.add(5))`,
@@ -1152,6 +1150,8 @@ async def project(order: Order | None) -> None: ...
 -->
 
 ```python
+import logging
+
 from dynamoxy import streams
 
 client = dynamoxy.Client()  # module level, reused across invocations
@@ -1167,8 +1167,10 @@ async def handle(event: streams.StreamEvent) -> dict[str, list[dict[str, str | N
             elif change.expired:  # a REMOVE by Time to Live
                 ...
     except dynamoxy.StreamRecordError as error:  # an image that does not fit, a malformed record
+        logging.exception("record %s does not decode", error.sequence_number)
         return {"batchItemFailures": [{"itemIdentifier": error.sequence_number}]}
     except dynamoxy.DynamoxyError:
+        logging.exception("record %s failed", current)  # Lambda retries it, and logs nothing itself
         return {"batchItemFailures": [{"itemIdentifier": current}]}
     return {"batchItemFailures": []}
 
@@ -1189,8 +1191,13 @@ def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[
   (`ItemDecodeError`).
 - Lambda delivers records at least once: make effects idempotent (section 12). A counter
   `add(1)` per record counts a redelivered record twice: write it in a transaction with a
-  marker on the record's item (`tx.update(order, Order.counted_at.set(now),
-  condition=Order.counted_at.not_exists())`), and skip the change when that condition fails.
+  marker on the record's item, by key (`tx.update({"customer_id": ..., "order_id": ...},
+  Order.counted_at.set(now), condition=Order.counted_at.not_exists(), model=Order)`; the image as an
+  instance would fail its version check once the item was written again), and skip the change only when the marker's own
+  `reason.code` is `"ConditionalCheckFailed"` (a `"TransactionConflict"` was not counted). A
+  projection of values that change needs a number that every write of the source adds 1 to: write
+  the projected item with `condition=Row.revision.not_exists() | (Row.revision < revision)`
+  (`version()` is random, not an order), and take its `ConditionalCheckFailedError` as done.
 
 ## 12. Application patterns
 
@@ -1287,8 +1294,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 ```
 
 An API follows docs/guides/security.md (rule 9: access from the session, bounded input,
-allowlisted attribute names, sealed cursors, least-privilege IAM). Map `ValidationError`
-(`InvalidCursorError` included) to 400 (or 422, whichever your API answers invalid input with),
+allowlisted attribute names, sealed cursors, least-privilege IAM). Map `ItemDecodeError`
+(stored data that does not fit) to 500 before its base `ValidationError` (`InvalidCursorError`
+included) to 400 (or 422, whichever your API answers invalid input with),
 `ItemNotFoundError` to 404, `ConditionalCheckFailedError` (its subclasses included) to 409,
 `TransactionCanceledError` by its first specific error when it has one (`error.errors[0]`: an
 `ItemAlreadyExistsError` of a `tx.create()` is a 409 too; it is not a
@@ -1298,55 +1306,77 @@ allowlisted attribute names, sealed cursors, least-privilege IAM). Map `Validati
 `dynamoxy.collect()` (section 15) and expose it in logs.
 
 A request the client sends again (a timeout, a dropped connection, a queue's redelivery) must
-not apply its writes twice. Pass a token made from the request's idempotency key (an
-`Idempotency-Key` header, a message id; 1 to 36 characters) as `token=` to `update()` and
-`delete()` (by key or of an instance) and to `client.transaction()`, and bound the handler with
-`dynamoxy.deadline()` rather than `asyncio.timeout()`. The retry, within 10 minutes, returns
-what the first attempt wrote instead of applying it again (ADR 0046; a write with a token is a
-one-operation transaction: twice the write units). A token names exactly one write or
-transaction (it is DynamoDB's `ClientRequestToken`): another write with the same token raises
-`IdempotentParameterMismatchError` and is not applied, so a handler with several writes puts
-them in one `client.transaction(token=key)` or gives each its own token (`f"{key}:debit"`). With
-that rule, `IdempotentParameterMismatchError` on a retry means the first attempt was applied and
-another writer wrote the item since: answer from a fresh read. The same key with another amount to
-the same item is not refused while the item still holds the first write's id: it returns the first
-result and applies nothing, so compare a hash of the body with the key's first use if that matters.
-`create()` needs no token (`ItemAlreadyExistsError` on the retry), nor does a `save()`/`put()`
-of the same values.
+not apply its writes twice. Create a record of the request in the transaction that does its work,
+keyed by its idempotency key (an `Idempotency-Key` header, a message id), and when the transaction
+is canceled, look for the record: it answers a repeat however late, a copy that ran at the same
+time, and a key used again for something else.
 
 <!-- example: new-namespace: a handler of its own -->
 
 <!-- example: setup
-from datetime import datetime
 from decimal import Decimal
 
 import dynamoxy
-from dynamoxy import Attr, Model, partition_key, updated_at
+from dynamoxy import Attr, Model, partition_key
 
 
 class Account(Model, table="accounts"):
     account_id: Attr[str] = partition_key()
     balance: Attr[Decimal]
-    updated: Attr[datetime] = updated_at()
+
+
+class KeyReusedError(Exception): ...
 
 
 client = dynamoxy.testing.memory_client(tables=(Account,))
-accounts = client.model(Account)
-await accounts.create(Account(account_id="a1", balance=Decimal(100)))
+await Account.create(client, account_id="a1", balance=Decimal(100))
 -->
 
 ```python
-async def withdraw(account_id: str, amount: Decimal, idempotency_key: str) -> Account:
-    with dynamoxy.deadline(2.5):  # the request's budget; a write cut at it is settled
-        return await accounts.update(
-            Account.account_id.eq(account_id), Account.balance.add(-amount), token=idempotency_key
-        )
+class Withdrawal(Model, table="withdrawals"):
+    request_id: Attr[str] = partition_key()
+    account_id: Attr[str]
+    amount: Attr[Decimal]
 
 
-first = await withdraw("a1", Decimal(10), "req-7f3a")
-again = await withdraw("a1", Decimal(10), "req-7f3a")  # the client's retry
-assert first.balance == again.balance == 90
+async def withdraw(request_id: str, account_id: str, amount: Decimal) -> Withdrawal:
+    wanted = Withdrawal(request_id=request_id, account_id=account_id, amount=amount)
+    try:
+        async with client.transaction() as tx:
+            tx.create(wanted)
+            tx.update(
+                Account.account_id.eq(account_id), Account.balance.add(-amount), condition=Account.balance >= amount
+            )
+    except dynamoxy.TransactionCanceledError:
+        made = await Withdrawal.get(client, Withdrawal.request_id.eq(request_id), consistent=True)
+        if made is None:
+            raise  # not made: too little money, or a conflict
+        if (made.account_id, made.amount) != (account_id, amount):
+            raise KeyReusedError(request_id) from None  # another request with this key: 409 or 422
+        return made
+    return wanted
 ```
+
+<!-- example: setup
+await client.create_tables(Withdrawal)
+first = await withdraw("req-7f3a", "a1", Decimal(10))
+assert await withdraw("req-7f3a", "a1", Decimal(10)) == first
+try:
+    await withdraw("req-7f3a", "a1", Decimal(20))
+except KeyReusedError:
+    pass
+else:
+    raise AssertionError
+assert (await Account.get_or_raise(client, Account.account_id.eq("a1"))).balance == 90
+-->
+
+For a write that needs no record, pass the key as `token=` (1 to 36 characters) to `update()`,
+`delete()` or `client.transaction()`: the retry returns what the first attempt wrote (twice the
+write units). It is weaker: it holds for 10 minutes, and the same key with another amount returns the
+first result rather than an error. A token names one write (`f"{key}:debit"` for a second one);
+`IdempotentParameterMismatchError` on a retry means the first was applied and another writer wrote
+the item since. `create()` alone needs neither. Bound handlers with `dynamoxy.deadline()` rather than
+`asyncio.timeout()`, so that a write cut by it is settled.
 
 A PATCH handler declares the body as a class of optional fields, and passes on what was sent:
 
@@ -1406,9 +1436,9 @@ run lifespans, so wrap it in `async with app.router.lifespan_context(app):`, or 
 
 ### Idempotent consumers
 
-For queue consumers that may see a message twice, make the write conditional on the message id:
-`create()` of an item keyed by the message id, or
-`update(..., condition=Entry.last_message_id != message_id)`.
+A queue consumer may see a message twice: create the record of the message id in the transaction of
+its writes, as above, and acknowledge the message when the record is there. On a single item, a
+condition does: `update(..., condition=Entry.last_message_id != message_id)`.
 
 ### Migrations of stored data
 
@@ -1465,6 +1495,8 @@ result = await members.rewrite(
 print(result.read, result.written, result.skipped, result.failed)
 ```
 
+- For a dry run, count in functions that return `None`, both the transform and `on_decode_error`
+  (what that one returns is written too). Items written get a new `updated_at()`.
 - Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: write functions that can run twice on an item.
 - Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
@@ -1494,7 +1526,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `timeout` | `10.0` | Time limit of one attempt (seconds) |
 | `connect_timeout` | `3.1` | Connection establishment |
 | `max_connections` | `128` | Requests in flight (and HTTP connections) per client; calls beyond it wait for a slot (`request.queued`) for at most the attempt's `timeout` (then a retryable `TransportError` that sent nothing), never past `total_timeout`. Raise it for very high concurrency per process |
-| `connection_idle_timeout` | `30.0` | Idle connections closed after this; lower it for Lambda, where a frozen environment's connections may be gone (and `await client.wait_for_hooks()` before each invocation's `asyncio.run()` ends, so async event hooks finish) |
+| `connection_idle_timeout` | `30.0` | Idle connections closed after this, so none that a frozen Lambda environment lost is reused (in Lambda, `await client.wait_for_hooks()` before each invocation's `asyncio.run()` ends, so async event hooks finish) |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths; more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | The time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
 | `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left; `request.gave_up` says `reason="deadline"` |
@@ -1536,15 +1568,11 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   `ThrottlingError`/`InternalServerError`: read the item (`.item`), then decide.
 - A cancelled call (`asyncio.timeout()`, a disconnected client, a failed `TaskGroup` sibling)
   raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
-  wrote nothing and can run again; cut after, it may have been applied (guards stay consistent
-  with their items), and the instance keeps its old version. The instance's next write settles
-  it, whatever its kind and also after a `client.transaction()` commit (its write id stays on
-  the instance): the same `create()` or `update()` returns without applying it twice, another
-  write is made on the item it left (a `save()` after a cut `update()` keeps the update and the
-  fields changed since). A write by key, or of an instance read again (a retried request), has
-  nothing pending: give it `token=` (section 12, Web applications). Bound request handlers with `with dynamoxy.deadline(seconds):`
-  instead of `asyncio.timeout()`: a write cut at the deadline is settled by its write id. A transaction applied before the cancellation updates every
-  instance first; its remaining `after_*` hooks do not run.
+  wrote nothing; cut after, it may have been applied (guards stay consistent with their items). The
+  instance's next write settles it, whatever its kind: the same `create()` or `update()` returns
+  without applying it twice, another write is made on the item it left. A write by key, or of an
+  instance read again (a retried request), has nothing pending: see section 12, Web applications.
+  Bound request handlers with `with dynamoxy.deadline(seconds):` instead, which settles a write it cuts.
 
 ### Credentials and region
 
@@ -1599,7 +1627,7 @@ DynamoxyError
 | `VersionConflictError` | `save()`/`update()`/`delete()` of a stale instance | Reload, re-apply, retry |
 | `UniqueConstraintError` | A unique value is taken (`.field`, `.value`) | Conflict; ask for another value |
 | `ConditionalCheckFailedError` | Your `condition=` failed (`.item` is the stored item) | Business rule violated |
-| `TransactionCanceledError` | A transaction was canceled; see `.cancellation_reasons`, `.errors` | Inspect reasons |
+| `TransactionCanceledError` | A transaction was canceled; see `.cancellation_reasons`, `.errors` | Inspect reasons. When those that `.failed` have the code `ConditionalCheckFailed` (of a condition on what you read) or `TransactionConflict`, another writer was first: read again and decide again. `.retryable` is true only without failed conditions |
 | `TransactionConflictError` | A single write met a transaction on its item (retried first). A transaction that meets another one raises `TransactionCanceledError` with the reason `TransactionConflict` | Retry later |
 | `ThrottlingError` | Throughput exceeded after every retry; `.reasons` (`ThrottlingReason`: `.reason` such as `TableWriteKeyRangeThroughputExceeded`, `.resource` the table or index ARN) says which limit | Back off; a `KeyRange` reason is a hot partition key (spread the keys), others need more capacity |
 | `ReplicatedWriteConflictError` | A write to a multi-Region strongly consistent global table met a write of the same item in another Region, after every retry; nothing was applied | Retry later; route an item's writes to one Region |

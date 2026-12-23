@@ -51,6 +51,8 @@ async def register(user_id: str, email: str, name: str) -> Response:
         return conflict("email already registered")
     except dynamoxy.ItemAlreadyExistsError:
         return conflict("user exists")
+    except dynamoxy.ItemDecodeError:
+        raise  # a ValidationError of what is stored, not of the request: a 500
     except dynamoxy.ValidationError as error:
         return bad_request({field_error.path: field_error.message for field_error in error.errors})
     return created(user)
@@ -60,6 +62,7 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | --- | --- | --- |
 | `ValidationError` | invalid input (before I/O) or a request DynamoDB rejected | 400 |
 | `ItemTooLargeError` (a `ValidationError`) | an item over DynamoDB's 400 KB limit | 413, or store the value elsewhere |
+| `ItemDecodeError` (a `ValidationError`) | a stored item does not fit its model | 500: catch it before `ValidationError` |
 | `ItemNotFoundError` | `get_or_raise`/`one`/`update` found nothing | 404 |
 | `ItemAlreadyExistsError`, `UniqueConstraintError` | conflicts with stored data | 409 |
 | `VersionConflictError` | concurrent modification | reload and retry, or 409 |
@@ -321,15 +324,17 @@ query or scan, a parallel scan or a prefetching read stops its requests.
 
 A web request whose write timed out (`dynamoxy.deadline()`, a gateway's timeout) or whose client
 went away is often sent again, by the client or a queue: the retry is a new request, which reads
-its instances again, so nothing of the first attempt is pending on them. Give a write that must
-not be applied twice a token made from the request's idempotency key (an `Idempotency-Key`
-header, a message id; 1 to 36 characters) as `token=`: `update()` and `delete()` (by key or of
-an instance) and `client.transaction()` take it. A token names one write (or one transaction),
-like DynamoDB's `ClientRequestToken` it becomes, unique across the account: a second, different
-write with a token already used is refused with `IdempotentParameterMismatchError` and not
-applied. A request that makes several writes puts them in one `client.transaction(token=key)`
-when they belong together, or gives each its own token (`f"{key}:debit"`, `f"{key}:credit"`;
-36 characters at most, so hash a longer key).
+its instances again, so nothing of the first attempt is pending on them. Two things keep it from
+being applied twice, both by the request's idempotency key (an `Idempotency-Key` header, a message id):
+
+- **A record of the request**, created in the transaction that does its work, as in the `transfer`
+  below. It lasts, tells a repeat from another request with the same key, and is what a repeat is
+  answered from. Prefer it for money, orders and queues.
+- **A token**: `token=key` of `update()`, `delete()` and `client.transaction()` (1 to 36 characters;
+  hash a longer key). It needs no item, but holds for 10 minutes and cannot tell another payload. It
+  is DynamoDB's `ClientRequestToken`, unique across the account, and names one write or one
+  transaction: another write with it is refused with `IdempotentParameterMismatchError`, so give the
+  writes of a request that are not in one transaction tokens of their own (`f"{key}:debit"`).
 
 <!-- example: setup
 from datetime import datetime
@@ -345,6 +350,7 @@ class Account(dynamoxy.Model, table="accounts"):
 
 class Transfer(dynamoxy.Model, table="transfers"):
     transfer_id: Attr[str] = partition_key()
+    account_id: Attr[str]
     amount: Attr[Decimal]
 
 
@@ -380,32 +386,33 @@ nothing else wrote the item: don't retry with a token that old.
 
 A token cannot tell a changed payload from a retry when the write id settles it: the same key sent
 with another amount to the same item returns the item the first request wrote, and applies nothing.
-`IdempotentParameterMismatchError` comes when the item shows no such write (another writer wrote it
-since, or the key names another item or a transaction). A handler can treat both alike: answer from
-a fresh read (`await accounts.get_or_raise(Account.account_id.eq(id), consistent=True)`), and refuse
-a request whose key was used with another body (409) by storing a hash of the body with the key
-where that matters.
-
-Several writes that must happen together, or a write with a record of it, go in a transaction
-with the token:
+A record can:
 
 ```python
-async def transfer(request_id: str, source: Account, amount: Decimal) -> None:
-    async with client.transaction(token=request_id) as tx:
-        tx.create(Transfer(transfer_id=request_id, amount=amount))
-        tx.update(source, Account.balance.add(-amount))
+async def transfer(request_id: str, account_id: str, amount: Decimal) -> Transfer:
+    wanted = Transfer(transfer_id=request_id, account_id=account_id, amount=amount)
+    try:
+        async with client.transaction() as tx:
+            tx.create(wanted)
+            tx.update(Account.account_id.eq(account_id), Account.balance.add(-amount), condition=Account.balance >= amount)
+    except dynamoxy.TransactionCanceledError:
+        # Whatever canceled it, also a conflict with a copy that ran at the same time:
+        made = await Transfer.get(client, Transfer.transfer_id.eq(request_id), consistent=True)
+        if made is None:
+            raise  # it was not made: too little money, or a conflict to try again
+        if (made.account_id, made.amount) != (account_id, amount):
+            raise ValueError("this key was used for another transfer") from None  # 409 or 422
+        return made
+    return wanted
 
 
-source = await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True)
-await transfer(request_id[:30] + "-t", source, amount)
-retried = await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True)  # the retry reads it again
-await transfer(request_id[:30] + "-t", retried, amount)
-assert retried.balance == 80
+first = await transfer(request_id, "a1", amount)
+assert await transfer(request_id, "a1", amount) == first
+assert (await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True)).balance == 80
 ```
 
 `create()` needs no token: its condition refuses a second item (`ItemAlreadyExistsError`), and
-a `save()` or `put()` writes the same values again. A `create()` that must tell "I created it
-before" from "someone else did" goes in a transaction with the token, as above.
+a `save()` or `put()` writes the same values again.
 
 ## Writes with unknown outcome
 

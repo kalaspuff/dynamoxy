@@ -180,7 +180,7 @@ the write raises a `ConditionalCheckFailedError` that says so and to retry.
 **Case-insensitive uniqueness.** Normalize the value before it is stored, with a validator:
 `email: Attr[str] = field(unique=True, validators=(str.lower,))`. Lookups by the value run the
 validator too: with `by_email = GlobalIndex(partition_key=email)`,
-`query(index=User.by_email, email="Ada@Example.com")` finds `ada@example.com`.
+`query(User.email.eq("Ada@Example.com"), index=User.by_email)` finds `ada@example.com`.
 
 ## Optimistic locking
 
@@ -244,8 +244,8 @@ Every write gives the item a new version and `updated_at`, an update by key of a
 included: a comment counter on an article makes the version every editor holds stale, and moves
 the article in an index sorted by `updated_at`. Keep hot counters in an item of their own.
 
-`save()` of a *new* instance (never loaded) behaves like `create()` for versioned models: it fails
-if the key exists. Use `put()` to overwrite unconditionally.
+`save()` of a *new* instance (never loaded) of a versioned model fails with `VersionConflictError` if
+the key exists (`create()` says `ItemAlreadyExistsError`). Use `put()` to overwrite unconditionally.
 
 Items stored before the model had a `version()` field load with `version` `None`. `save()` of
 such an instance requires that the item still exists without a version, and stores its first
