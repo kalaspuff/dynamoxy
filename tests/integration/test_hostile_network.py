@@ -317,14 +317,14 @@ async def test_a_client_recovers_from_an_outage_by_itself(emulator_endpoint: str
                 puts = await asyncio.gather(*(table.put({"pk": "b"}) for _ in range(5)), return_exceptions=True)
                 for error in puts:
                     # Nothing was sent without a connection (a reset may come before it is made).
-                    connected = "cannot connect" not in str(error)
+                    connected = "cannot connect" not in str(error) and "not sent" not in str(error)
                     expected = dynamoxy.WriteOutcomeUnknownError if connected else dynamoxy.TransportError
                     assert isinstance(error, expected), error
                     assert error.retryable is not connected, error
                     if kind is Outage.SILENT:
                         assert connected, error
-                    elif kind is Outage.REFUSED and sys.platform != "win32":
-                        # Windows tries a refused connection again for 2 s: the attempt times out first.
+                    elif kind is Outage.REFUSED:
+                        # Windows tries a refused connection again for 2 s: "not sent: no connection within 0.5 s".
                         assert not connected, error
                 await asyncio.to_thread(proxy.restore)
                 # The next calls work at once, with no token of the budget left.
