@@ -245,6 +245,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   (see [Upgrading](#upgrading-to-090)). Error messages about keys name the new form, values are
   validated as before, and an override of `Repository.update()` that types its target must accept
   `KeyValue` ([ADR 0047](docs/adr/0047-typed-key-values.md), #335).
+- Key values name the model of a transaction's `update()` and `delete()` and of the batch writer's
+  `delete()`: `tx.delete(Cart.cart_id.eq("c1"))` needs no `model=`. Key values of two models, and an
+  update action of another model than the key's, raise `ValueError`.
+- A stored key may be any `Mapping` wherever it is typed as one: `batch_get()` and writes by key
+  took a `dict` only.
 
 ### Deprecated
 

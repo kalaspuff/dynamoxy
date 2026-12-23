@@ -41,7 +41,7 @@ from dynamoxy.errors import (
 )
 from dynamoxy.events import EventKind
 from dynamoxy.expressions import Condition, ExpressionBuilder, UpdateAction, as_condition
-from dynamoxy.schema import WRITE_ID_ATTRIBUTE, bound_repository, schema_of
+from dynamoxy.schema import WRITE_ID_ATTRIBUTE, bound_repository, key_model, schema_of
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -239,7 +239,9 @@ class Transaction:
     ) -> Self:
         """Updates an item: an instance, or a stored key.
 
-        For a key, give ``model=`` or use model attributes in the actions. Instances are refreshed
+        A key made of key values (``User.user_id.eq("u1")``) names its model (actions of another
+        model raise ``ValueError``), and so do model attributes in the actions; else give
+        ``model=``. Instances are refreshed
         after the commit: an instance whose version the update checked applies the update to the
         item as it was loaded, like DynamoDB does; others (models without a version, instances that
         were never loaded) read their item after the commit (one consistent ``GetItem``), since
@@ -268,8 +270,12 @@ class Transaction:
     def delete[M: Model | PydanticModel](
         self, target: object, *, condition: Condition[M] | None = None, model: type[M]
     ) -> Self: ...
+    @overload
+    def delete[M](
+        self, target: KeyValue[M] | tuple[KeyValue[M], ...], *, condition: Condition[M] | None = None
+    ) -> Self: ...
     def delete(self, target: Any, *, condition: Condition | None = None, model: type[Any] | None = None) -> Self:
-        """Deletes an item (an instance, or a stored key with ``model=``).
+        """Deletes an item: an instance, key values (``User.user_id.eq("u1")``), or another key with ``model=``.
 
         As in DynamoDB, ``condition`` also applies when nothing is stored: a condition that does
         not hold for the missing item cancels the transaction.
@@ -716,7 +722,20 @@ def _model_of(target: Any, actions: Sequence[UpdateAction]) -> type[Any]:
 
     if hasattr(type(target), "__dynamoxy_build_schema__") and not isinstance(target, type):
         return type(target)
+    model = key_model(target)
     for action in actions:
-        if isinstance(action.path, FieldPath):
-            return action.path.model
-    raise TypeError("cannot tell the model of this operation; pass model=User")
+        path = action.path
+        if not isinstance(path, FieldPath):
+            continue
+        if model is None:
+            return path.model
+        if issubclass(path.model, model):
+            model = path.model  # a subclass's action says more than a key value of its base class
+        elif not issubclass(model, path.model):
+            raise ValueError(
+                f"the key is of {model.__name__}, and an action changes {path.model.__name__}.{path.field_name}, "
+                "a field of another model"
+            )
+    if model is None:
+        raise TypeError("cannot tell the model of this operation; pass model=User")
+    return model

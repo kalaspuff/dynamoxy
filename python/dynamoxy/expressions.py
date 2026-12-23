@@ -747,6 +747,13 @@ class Condition(Generic[_O]):  # noqa: UP046 - _O has a default (see there)
 def _as_condition(value: object) -> Condition:
     if isinstance(value, Condition):
         return value
+    if isinstance(value, KeyValue):
+        path = value.path
+        field = repr(path).removeprefix("<attribute ").removesuffix(">")
+        raise TypeError(
+            f"a key value ({field}.eq(...)) is not a condition: use == here ({field} == value); "
+            "eq() gives the key of reads and writes by key"
+        )
     raise TypeError(
         f"expected a dynamoxy condition, got {type(value).__name__}; "
         "did you compare two plain values instead of an attribute?"

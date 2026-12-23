@@ -51,7 +51,7 @@ import typing
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
 from dynamoxy._utils import MISSING, stored_identity
@@ -653,18 +653,19 @@ class Repository[M]:
             key = self.schema.key_of(target)
             stored = self._stored(target)
             return self._check_key_unchanged(stored, key) if stored is not None else key
-        if isinstance(target, dict):
+        if isinstance(target, tuple):
+            return self.schema.key_from(target, {})
+        if type(target) is not KeyValue and isinstance(target, Mapping):
+            target = dict(target)
             schema = self.schema
             if target.keys() == schema._key_attribute_set and all(
                 _is_stored_key_value(spec, target[spec.attribute]) for spec in schema._key_specs
             ):
                 schema.check_templates(target)
                 schema.check_prefix(target)
-                return dict(target)
+                return target
             # Field values (a UUID, a datetime, ... where the attribute has the field's name).
             return schema.key_from((), target)
-        if isinstance(target, tuple):
-            return self.schema.key_from(target, {})
         return self.schema.key_from((target,), {})
 
     def _write_key(self, target: Any) -> dict[str, Any]:
@@ -719,12 +720,14 @@ class Repository[M]:
         validator that normalizes values; a dict of field values is checked like keyword values.
         """
         if len(key) == 1 and not key_values and isinstance(key[0], Mapping):
-            return self._target_key(dict(key[0]))
+            return self._target_key(key[0])
         return self.schema.read_key(key, key_values, method)
 
-    async def get(
-        self, *key: KeyValue[M] | Mapping[str, Any], consistent: bool = False, **key_values: Never
-    ) -> M | None:
+    @overload
+    async def get(self, key: Mapping[str, Any], /, *, consistent: bool = False) -> M | None: ...
+    @overload
+    async def get(self, *key: KeyValue[M], consistent: bool = False) -> M | None: ...
+    async def get(self, *key: Any, consistent: bool = False, **key_values: Any) -> M | None:
         """The item with this key, or ``None``: also when the item with this key is another model's.
 
         The key is given as a value for each key field, or for each field their templates use
@@ -751,9 +754,11 @@ class Repository[M]:
         """
         return self._found(await self._get_raw(self._read_key(key, key_values, "get"), consistent=consistent))
 
-    async def get_or_raise(
-        self, *key: KeyValue[M] | Mapping[str, Any], consistent: bool = False, **key_values: Never
-    ) -> M:
+    @overload
+    async def get_or_raise(self, key: Mapping[str, Any], /, *, consistent: bool = False) -> M: ...
+    @overload
+    async def get_or_raise(self, *key: KeyValue[M], consistent: bool = False) -> M: ...
+    async def get_or_raise(self, *key: Any, consistent: bool = False, **key_values: Any) -> M:
         """The item with this key (given as for :meth:`get`).
 
         Raises:
@@ -766,9 +771,11 @@ class Repository[M]:
             raise self._not_found(stored, item, "does not exist")
         return self._load(item)
 
-    async def exists(
-        self, *key: KeyValue[M] | Mapping[str, Any], consistent: bool = False, **key_values: Never
-    ) -> bool:
+    @overload
+    async def exists(self, key: Mapping[str, Any], /, *, consistent: bool = False) -> bool: ...
+    @overload
+    async def exists(self, *key: KeyValue[M], consistent: bool = False) -> bool: ...
+    async def exists(self, *key: Any, consistent: bool = False, **key_values: Any) -> bool:
         """Whether an item of this model has this key (given as for :meth:`get`): not another model's or a guard."""
         item = await self._get_raw(self._read_key(key, key_values, "exists"), consistent=consistent)
         return item is not None and not self._not_own(item)
@@ -897,9 +904,9 @@ class Repository[M]:
         if values:
             if named:
                 raise TypeError(f"{self.model_class.__name__}.query(): give the key as values of fields only")
-            named = self.schema.named_values(values)
+            named = self.schema.named_values(values, "query")
         elif named:
-            self.schema.warn_untyped_key((), "query")
+            self.schema.warn_untyped_key((), "query", spec)
         if key is not None:
             if named:
                 raise ValueError(
@@ -1023,7 +1030,7 @@ class Repository[M]:
             if not _is_stored_key_value(field, value):
                 raise ValueError(
                     f"{model}.query(key=...): {name!r} must hold its stored value ({field.codec.key_type()}), not "
-                    f"{type(value).__name__}: give field values as keyword arguments instead"
+                    f"{type(value).__name__}: give field values as {self.schema.key_argument(field.name)} instead"
                 )
             self.schema._check_template(field, value)
         table_sort = self.schema.sort_key
@@ -1140,7 +1147,7 @@ class Repository[M]:
         keys = list(keys)
         for key in keys:
             first = key[0] if isinstance(key, tuple) and key else key
-            if type(first) is not KeyValue and not isinstance(first, (dict, Mapping, self.model_class)):
+            if type(first) is not KeyValue and not isinstance(first, (Mapping, self.model_class)):
                 self.schema.warn_untyped_key((first,), "batch_get")
                 break  # one warning for the call
         stored = [self._target_key(key) for key in keys]
@@ -2278,7 +2285,7 @@ class Repository[M]:
             named = self.schema.named_values(values)
             # A key field's own value is the stored key: its template's fields are unknown.
             return {name: value for name, value in named.items() if name in fields and fields[name].role is None}
-        if not isinstance(target, dict):
+        if not isinstance(target, Mapping):
             return {}
         key_names = {spec.attribute for spec in self.schema.key_fields()}
         if set(target) == key_names:  # a stored key: the values its templates used are unknown
@@ -2289,7 +2296,7 @@ class Repository[M]:
         """The values of the key fields without a template in a key (``{"pk": "a"}``, ``Item.pk.eq("a")``)."""
         if _key_values_of(target) is not None:
             target = self._target_key(target)
-        if not isinstance(target, dict):
+        if not isinstance(target, Mapping):
             return {}
         values: dict[str, Any] = {}
         for spec in self.schema.key_fields():

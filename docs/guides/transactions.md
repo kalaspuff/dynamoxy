@@ -61,7 +61,7 @@ async with client.transaction() as tx:
     tx.create(order)                                   # fails the transaction if the key exists
     tx.save(customer)                                  # optimistic locking
     tx.update(account, Account.balance.add(-order.total), condition=Account.balance >= order.total)
-    tx.update(Inventory.sku.eq("sku-1"), Inventory.stock.add(-1), model=Inventory)
+    tx.update(Inventory.sku.eq("sku-1"), Inventory.stock.add(-1))
     tx.delete(cart)
     tx.check(Coupon, Coupon.code.eq(code), Coupon.redeemed == False)  # noqa: E712 - an expression
 ```
@@ -77,8 +77,8 @@ validation, hooks and planning run at commit, in order.
 | `create(item, condition=)` | put that fails if the key exists |
 | `put(item, condition=)` | put |
 | `save(item, condition=)` | put with the version check |
-| `update(instance_or_key, *actions, condition=, model=, upsert=)` | update (`model=` for keys, unless the actions name model attributes) |
-| `delete(instance_or_key, condition=, model=)` | delete |
+| `update(instance_or_key, *actions, condition=, model=, upsert=)` | update (`model=` for a key without key values, unless the actions name model attributes) |
+| `delete(instance_or_key, condition=, model=)` | delete (`model=` for a key without key values) |
 | `check(Model, key, condition)` | condition check without a write |
 | `put_item(table, item)`, `update_item(table, key, *actions)`, `delete_item(table, key)`, `check_item(table, key, condition)` | dict-level operations on logical table names |
 

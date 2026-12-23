@@ -34,8 +34,11 @@ ty 1.4.0. "All" means that all four refuse the mistake, "none" that none does:
 * `get()`, `get_or_raise()`, `exists()`, `key()`, `query()`, `count()`, `batch_get()` (tuples for
   keys of several fields), `dynamoxy.Get` and a collection's `query()` take them. `get()`,
   `get_or_raise()`, `exists()` and `batch_get()` still take a stored key (a mapping), and `query()`
-  one as `key=`. Writes and checks by key take key values too, and their targets stay typed as
-  before.
+  one as `key=`. Overloads keep a stored key and key values apart: a call takes one or the other.
+* Writes and checks by key take key values too, and their other targets stay typed as before. Key
+  values name their model, so a transaction's `update()` and `delete()` and the batch writer's
+  `delete()` need no `model=` with them; values of two models, and an update action of another model
+  than the key's, raise `ValueError`.
 * `eq()`, not `==`. `==` makes a condition, whose value is encoded already, while a read by key
   validates the raw value (validators that normalize it included). With `==`, a value of the wrong
   type makes a `bool`, so the checker's message is about `bool` and not about the value, and
@@ -62,4 +65,8 @@ ty 1.4.0. "All" means that all four refuse the mistake, "none" that none does:
 * Two gaps remain for "another model's field", found at runtime with a `ValueError`: pydantic models'
   fields, whose type (`attr(Wallet.wallet_id)`) holds no model, and a collection's `query()`, which
   takes any model's fields.
+* `tx.update(User.user_id.eq("u1"), Order.order_id.set("o1"))` is refused by pyright only. The key value
+  and the action are both contravariant in their model, and mypy, pyrefly and ty solve the shared type
+  variable to `Never`, also when it has a bound or the method has overloads. The action raises
+  `ValueError` at runtime; another model's `condition=` on a `delete()` is not detected.
 * An override of `Repository.update()` that names the types of its target must accept key values too.

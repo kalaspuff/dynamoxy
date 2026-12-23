@@ -564,8 +564,19 @@ async def key_values(client: dynamoxy.Client, ada: User) -> None:
     assert_type(await readings.count(Reading.site.eq("s1"), index=Reading.by_site), int)
     assert_type(await readings.count(key={"device": "d1"}), int)  # a stored key
     await readings.count(key=None)  # type: ignore[arg-type]
-    await readings.get("d1", 1)  # type: ignore[arg-type]
-    await readings.get_or_raise(device, bogus=True)  # type: ignore[arg-type]
+    # One stored key, or key values: not both, nor two stored keys.
+    stored = {"device": "d1", "seq": 1}
+    assert_type(await readings.get(stored), Reading | None)
+    assert_type(await Reading.get_or_raise(stored), Reading)
+    await Reading.get(client, device, stored)  # type: ignore[call-overload]
+    await Reading.get(stored, device)  # type: ignore[call-overload]
+    await Reading.get_or_raise(client, stored, stored)  # type: ignore[call-overload]
+    await Reading.exists(device, stored)  # type: ignore[call-overload]
+    await readings.get(device, stored)  # type: ignore[call-overload]
+    await readings.get_or_raise(stored, stored)  # type: ignore[call-overload]
+    await readings.exists(stored, device)  # type: ignore[call-overload]
+    await readings.get("d1", 1)  # type: ignore[call-overload]
+    await readings.get_or_raise(device, bogus=True)  # type: ignore[call-overload]
     await readings.exists(User.user_id.eq("d1"))  # type: ignore[arg-type]
     await readings.batch_get(["d1"])  # type: ignore[list-item]
     readings.query(User.user_id.eq("d1"))  # type: ignore[arg-type]
@@ -582,6 +593,15 @@ async def key_values(client: dynamoxy.Client, ada: User) -> None:
     async with client.transaction() as tx:
         tx.update(User.user_id.eq("u1"), User.visits.increment())
         tx.check(User, User.user_id.eq("u1"), User.visits > 1)
+        # Key values name the model of a delete, without model=.
+        tx.delete(User.user_id.eq("u1"), condition=User.visits > 1).delete((device, seq))
+        tx.delete({"user_id": "u1"})  # type: ignore[call-overload]
+        # Only pyright refuses another model's action or condition here: mypy, pyrefly and ty solve the
+        # two contravariant owners to Never, also with a bound or overloads (an action raises ValueError).
+        tx.update(User.user_id.eq("u1"), Order.order_id.set("o1"))  # pyright: ignore[reportCallIssue, reportArgumentType]
+        tx.delete(User.user_id.eq("u1"), condition=Order.order_id.exists())  # pyright: ignore[reportCallIssue, reportArgumentType]
+    async with client.batch_writer() as batch:
+        await batch.delete((device, seq))
 
     # Not refused, in any checker: a field that is no key, a missing sort key, and an index read
     # with the table's key. They raise ValueError before any request (ADR 0047).

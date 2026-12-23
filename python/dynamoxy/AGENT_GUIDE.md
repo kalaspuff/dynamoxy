@@ -512,7 +512,7 @@ client passed explicitly always wins.
 
 ```python
 with dynamoxy.use(client):  # this block and the tasks created in it; blocks nest
-    user = await User.get(User.user_id.eq("u1"))  # User | None, as User.get(client, "u1")
+    user = await User.get(User.user_id.eq("u1"))  # User | None, as User.get(client, User.user_id.eq("u1"))
     orders = await Order.query(Order.customer_id.eq("c1")).limit(10).all()
     await User.create(user_id="u3", email="bo@example.com", name="Bo")
     await User(user_id="u4", email="cy@example.com", name="Cy").save()  # unbound: current client
@@ -755,7 +755,7 @@ await entries.batch_delete([("a1", 1), ("a1", 2)])  # keys (partition, sort), in
 async with client.batch_writer() as batch:  # buffers and flushes every 100 operations
     for event in events_to_store:
         await batch.put(event)
-    await batch.delete(Event.key(Event.stream.eq("s"), Event.seq.eq(1)), model=Event)
+    await batch.delete((Event.stream.eq("s"), Event.seq.eq(1)))
 ```
 
 Batch writes are unconditional and not atomic, and DynamoDB allows no two writes to the same key
@@ -914,9 +914,10 @@ transaction or write with a used token raises it too, and is not applied. After 
 created in the transaction (`tx.create(Transfer(transfer_id=...))`, whose `ItemAlreadyExistsError`
 says "applied already") protects repeats for good.
 
-Updates and deletes by key take the model: `tx.update(Account.account_id.eq("a1"),
-Account.balance.add(5), model=Account)` (`model=` can be left out when the actions name the
-model's attributes), `tx.delete(Cart.cart_id.eq("cart-1"), model=Cart)`.
+Updates and deletes by key take the model from the key values:
+`tx.update(Account.account_id.eq("a1"), Account.balance.add(5))`,
+`tx.delete(Cart.cart_id.eq("cart-1"))`. A key without them (`{"cart_id": "cart-1"}`) needs `model=Cart`
+unless the actions name the model's attributes.
 
 Consistent multi-item reads:
 

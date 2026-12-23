@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -67,7 +68,9 @@ def test_conditions_and_mixed_forms_are_refused() -> None:
     for arguments in ((Event.stream == "s", Event.seq == 1), ("s", Event.seq == 1)):
         with pytest.raises(TypeError, match=r"key\(\) takes key values, not conditions: write Event\.<field>\.eq"):
             any_event.key(*arguments)
-    for arguments in ((Event.stream.eq("s"), 1), ("s", Event.seq.eq(1)), (Event.stream.eq("s"), Event.seq == 1)):
+    with pytest.raises(TypeError, match=r"key\(\) takes key values, not conditions"):
+        any_event.key(Event.stream.eq("s"), Event.seq == 1)
+    for arguments in ((Event.stream.eq("s"), 1), ("s", Event.seq.eq(1))):
         with pytest.raises(TypeError, match="the key is given as values of its fields"):
             any_event.key(*arguments)
     with pytest.raises(TypeError, match="the key is given as values of its fields"):
@@ -88,6 +91,16 @@ def test_plain_values_and_keyword_arguments_are_deprecated() -> None:
     any_get: Any = Get
     with pytest.warns(DeprecationWarning, match=r"User: Get\(\) takes its key"):
         assert any_get(User, "u1").key == {"user_id": "u1"}
+
+
+def test_the_deprecation_warning_blames_a_sibling_package() -> None:
+    # A package next to dynamoxy whose name starts with its name is a caller, not this package.
+    sibling = f"{Path(dynamoxy.__file__).parent}_fastapi/keys.py"
+    namespace: dict[str, Any] = {"User": User}
+    exec(compile("def key(): return User.key('u1')", sibling, "exec"), namespace)
+    with pytest.warns(DeprecationWarning, match="User: key") as warned:
+        assert namespace["key"]() == {"user_id": "u1"}
+    assert [warning.filename for warning in warned] == [sibling]
 
 
 def test_key_values_do_not_show_their_value() -> None:

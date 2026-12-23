@@ -75,7 +75,7 @@ from dynamoxy.attributes import (
 from dynamoxy.client import Client
 from dynamoxy.client import _current as _current_client
 from dynamoxy.errors import FieldError, ValidationError, validation_error
-from dynamoxy.expressions import Arithmetic, IfNotExists, KeyValue, ListAppend, Path, UpdateAction, Value
+from dynamoxy.expressions import Arithmetic, Condition, IfNotExists, KeyValue, ListAppend, Path, UpdateAction, Value
 from dynamoxy.schema import (
     _SHARED_DEFAULTS,
     LIBRARY_BASES,
@@ -98,7 +98,6 @@ if TYPE_CHECKING:
     from datetime import timedelta
 
     from dynamoxy.codecs import Codec, DateTimeFormat
-    from dynamoxy.expressions import Condition
     from dynamoxy.query import Query, Scan
     from dynamoxy.repository import Repository
     from dynamoxy.schema import GlobalIndex, LocalIndex
@@ -790,12 +789,16 @@ class _Persistence:
 
     @overload
     @classmethod
-    async def get(
-        cls, client: Client, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False
-    ) -> Self | None: ...
+    async def get(cls, client: Client, key: Mapping[str, Any], /, *, consistent: bool = False) -> Self | None: ...
     @overload
     @classmethod
-    async def get(cls, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False) -> Self | None: ...
+    async def get(cls, client: Client, /, *key: KeyValue[Self], consistent: bool = False) -> Self | None: ...
+    @overload
+    @classmethod
+    async def get(cls, key: Mapping[str, Any], /, *, consistent: bool = False) -> Self | None: ...
+    @overload
+    @classmethod
+    async def get(cls, /, *key: KeyValue[Self], consistent: bool = False) -> Self | None: ...
     @classmethod
     async def get(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self | None:
         """The item with this key, or ``None`` (``client.model(Model).get``).
@@ -830,12 +833,16 @@ class _Persistence:
 
     @overload
     @classmethod
-    async def get_or_raise(
-        cls, client: Client, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False
-    ) -> Self: ...
+    async def get_or_raise(cls, client: Client, key: Mapping[str, Any], /, *, consistent: bool = False) -> Self: ...
     @overload
     @classmethod
-    async def get_or_raise(cls, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False) -> Self: ...
+    async def get_or_raise(cls, client: Client, /, *key: KeyValue[Self], consistent: bool = False) -> Self: ...
+    @overload
+    @classmethod
+    async def get_or_raise(cls, key: Mapping[str, Any], /, *, consistent: bool = False) -> Self: ...
+    @overload
+    @classmethod
+    async def get_or_raise(cls, /, *key: KeyValue[Self], consistent: bool = False) -> Self: ...
     @classmethod
     async def get_or_raise(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> Self:
         """The item with this key (``client.model(Model).get_or_raise``), given and read as for :meth:`get`.
@@ -859,12 +866,16 @@ class _Persistence:
 
     @overload
     @classmethod
-    async def exists(
-        cls, client: Client, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False
-    ) -> bool: ...
+    async def exists(cls, client: Client, key: Mapping[str, Any], /, *, consistent: bool = False) -> bool: ...
     @overload
     @classmethod
-    async def exists(cls, /, *key: KeyValue[Self] | Mapping[str, Any], consistent: bool = False) -> bool: ...
+    async def exists(cls, client: Client, /, *key: KeyValue[Self], consistent: bool = False) -> bool: ...
+    @overload
+    @classmethod
+    async def exists(cls, key: Mapping[str, Any], /, *, consistent: bool = False) -> bool: ...
+    @overload
+    @classmethod
+    async def exists(cls, /, *key: KeyValue[Self], consistent: bool = False) -> bool: ...
     @classmethod
     async def exists(cls, /, *key: Any, consistent: bool = False, **key_values: Any) -> bool:
         """Whether an item of this model has this key (``client.model(Model).exists``), given as for :meth:`get`.
@@ -991,7 +1002,7 @@ class _Persistence:
             RuntimeError: Before any I/O: no client is passed, and no ``dynamoxy.use()`` scope or default client is set.
         """
         client: Any = MISSING
-        if values and type(values[0]) is not KeyValue:
+        if values and not isinstance(values[0], (KeyValue, Condition)):  # query() refuses a condition
             client, values = values[0], values[1:]
         repository = _model_on(cls, client, "query")
         return repository.query(*values, index=index, consistent=consistent, key=key, **key_values)

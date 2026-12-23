@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Annotated, Any
 
 import pydantic
@@ -11,7 +12,7 @@ import pytest
 
 import dynamoxy
 from dynamoxy import Attr, F, Get, Model, attr, field, partition_key, sort_key
-from tests.models import Account, Customer, Event, Order, OrderStatus, User
+from tests.models import Account, Article, Customer, Event, Order, OrderStatus, Timestamped, User
 
 
 @pytest.fixture
@@ -100,14 +101,56 @@ async def test_writes_by_key(app: dynamoxy.Client) -> None:
     updated = await events.update((Event.stream.eq("s"), Event.seq.eq(1)), Event.kind.set("first"))
     assert updated.kind == "first"
     async with app.transaction() as tx:
-        tx.update(attr(Account.account_id).eq("a1"), attr(Account.balance).add(5), model=Account)
+        tx.update(attr(Account.account_id).eq("a1"), attr(Account.balance).add(5))
         tx.check(Event, (Event.stream.eq("s"), Event.seq.eq(1)), Event.kind == "first")
-        tx.delete((Event.stream.eq("s"), Event.seq.eq(2)), model=Event)
+        tx.delete((Event.stream.eq("s"), Event.seq.eq(2)))
     async with app.batch_writer() as batch:
-        await batch.delete((Event.stream.eq("s"), Event.seq.eq(3)), model=Event)
+        await batch.delete((Event.stream.eq("s"), Event.seq.eq(3)))
     assert [event.seq for event in await events.query(Event.stream.eq("s")).all()] == [1]
     assert (await Account.get_or_raise(app, attr(Account.account_id).eq("a1"))).balance == 5
     assert await events.delete((Event.stream.eq("s"), Event.seq.eq(1))) is not None
+
+
+async def test_key_values_name_the_model_of_a_write(app: dynamoxy.Client) -> None:
+    tx: Any = app.transaction()
+    with pytest.raises(ValueError, match="the key has values of two models, Event and User"):
+        tx.delete((Event.stream.eq("s"), User.user_id.eq("u1")))
+    with pytest.raises(TypeError, match="pass model=User"):
+        tx.delete(F("stream").eq("s"))
+    async with app.batch_writer() as batch:
+        with pytest.raises(ValueError, match="values of two models"):
+            await batch.delete((Event.stream.eq("s"), User.user_id.eq("u1")))
+    assert len(tx) == 0
+    with pytest.raises(ValueError, match=r"the key is of Event, and an action changes User\.name, a field of another"):
+        tx.update((Event.stream.eq("s"), Event.seq.eq(1)), Event.kind.set("x"), User.name.set("x"))
+    assert len(tx) == 0
+    # A base class's field and the subclass's name the subclass, whichever comes first.
+    moment = datetime(2026, 1, 2, tzinfo=UTC)
+    for key in (
+        (Article.article_id.eq("a1"), Timestamped.published_at.eq(moment)),
+        (Timestamped.published_at.eq(moment), Article.article_id.eq("a1")),
+    ):
+        assert repr(app.transaction().delete(key)._steps[0]).startswith("_Step(description='delete Article'")
+
+
+async def test_any_mapping_is_a_stored_key(app: dynamoxy.Client) -> None:
+    await app.create_tables(User)
+    events, users = app.model(Event), app.model(User)
+    keys = [MappingProxyType({"stream": "s", "seq": seq}) for seq in (1, 2, 3)]
+    assert (await events.get_or_raise(keys[0])).seq == 1
+    assert await Event.exists(app, keys[0])
+    assert [event.seq for event in await events.batch_get(keys)] == [1, 2, 3]
+    assert [event.seq for event in await events.query(key=MappingProxyType({"stream": "s"})).all()] == [1, 2, 3]
+    assert (await events.update(keys[0], Event.kind.set("changed"))).kind == "changed"
+    await events.batch_delete([keys[1]])
+    async with app.transaction() as tx:
+        tx.check(Event, keys[0], Event.kind == "changed")
+        tx.delete(keys[2], model=Event)
+    assert await events.delete(keys[0]) is not None
+    assert await events.batch_get(keys) == []
+    by_field = MappingProxyType({"user_id": "u9"})  # also read by an upsert, for the item it creates
+    created = await users.update(by_field, User.email.set("u9@example.com"), User.name.set("Bo"), upsert=True)
+    assert created.user_id == "u9"
 
 
 async def test_the_deprecated_forms_read_the_same_items(app: dynamoxy.Client) -> None:
@@ -130,9 +173,9 @@ async def test_the_deprecated_forms_read_the_same_items(app: dynamoxy.Client) ->
     assert len(warned) == 1, "one warning for the call"
     with pytest.warns(DeprecationWarning, match=r"query\(\)"):
         assert await seqs(model.query(app, stream="s")) == [1, 2, 3]
-    with pytest.warns(DeprecationWarning, match=r"query\(\)"):
+    with pytest.warns(DeprecationWarning, match=r"\(the key of index 'by_kind': Event\.kind\.eq\(\.\.\.\)"):
         assert await events.count(index="by_kind", kind="odd") == 2
-    with pytest.warns(DeprecationWarning, match=r"collection query\(\)"):
+    with pytest.warns(DeprecationWarning, match=r"collection query\(\) .*\(the table's key: Customer\.customer_id"):
         assert len(await view.query(customer_id="c1").all()) == 2
     with pytest.raises(TypeError, match="as values of fields only"):
         events.query(Event.stream.eq("s"), seq=1)
@@ -140,6 +183,22 @@ async def test_the_deprecated_forms_read_the_same_items(app: dynamoxy.Client) ->
         view.query(Order.customer_id.eq("c1"), order_id="o1")
     with pytest.raises(TypeError, match="not conditions"):
         await model.batch_get(app, [Event.stream == "s"])
+    for arguments in ((app, Event.stream == "s"), (app, Event.stream.eq("s"), Event.seq == 1)):
+        with pytest.raises(TypeError, match=r"query\(\) takes key values, not conditions: write Event\.<field>\.eq"):
+            model.query(*arguments)
+    with dynamoxy.use(app), pytest.raises(TypeError, match=r"query\(\) takes key values, not conditions"):
+        model.query(Event.stream == "s")
+    with pytest.raises(TypeError, match="not mixed with plain values"):
+        await events.delete(("s", Event.seq.eq(1)))
+    with pytest.raises(TypeError, match="a key takes key values, not conditions"):
+        await events.delete((Event.stream == "s", Event.seq == 1))
+    is_key_value = r"a key value \(Event\.kind\.eq\(\.\.\.\)\) is not a condition: use == here \(Event\.kind == value\)"
+    query, kind = events.query(Event.stream.eq("s")), Event.kind.eq("odd")
+    for refused in (lambda: query.filter(kind), lambda: query.where(kind), lambda: (Event.seq == 1) & kind):  # type: ignore[operator]
+        with pytest.raises(TypeError, match=is_key_value):
+            refused()
+    with pytest.raises(TypeError, match=is_key_value):
+        await events.delete((Event.stream.eq("s"), Event.seq.eq(1)), condition=kind)
 
 
 class Regional(Model, table="regional", entity="Regional"):
@@ -167,7 +226,7 @@ async def test_upserts_store_the_field_values_of_the_key(client: dynamoxy.Client
     assert (created.region, created.site, created.label, created.visits) == ("ap", "s1", "ap/s1", 1)
     async with client.transaction() as tx:
         tx.update((Regional.region.eq("us"), Regional.site.eq("s2")), Regional.visits.add(1), upsert=True)
-        tx.update(attr(Device.device_id).eq("D2"), attr(Device.visits).add(1), model=Device, upsert=True)
+        tx.update(attr(Device.device_id).eq("D2"), attr(Device.visits).add(1), upsert=True)
     in_transaction = await sites.get_or_raise(Regional.region.eq("us"), Regional.site.eq("s2"))
     assert (in_transaction.region, in_transaction.label) == ("us", "us/s2")
     assert (await devices.get_or_raise(attr(Device.device_id).eq("D2"))).slug == "d2"

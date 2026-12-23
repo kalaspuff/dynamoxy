@@ -96,7 +96,7 @@ class CheckoutService:
             tx.delete(cart)
             for line in order.lines:
                 tx.update(Stock.sku.eq(line.sku), Stock.available.add(-line.quantity),
-                          condition=Stock.available >= line.quantity, model=Stock)
+                          condition=Stock.available >= line.quantity)
         return order
 ```
 
@@ -240,7 +240,7 @@ await Balance.create(client, account="a1", amount=Decimal(0))
 async def handle(message: Message) -> None:
     async with client.transaction() as tx:
         tx.create(Processed(message_id=message.id))   # a second delivery cancels the transaction
-        tx.update(Balance.account.eq(message.account), Balance.amount.add(message.amount), model=Balance)
+        tx.update(Balance.account.eq(message.account), Balance.amount.add(message.amount))
 ```
 
 <!-- example: setup

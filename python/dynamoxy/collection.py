@@ -176,7 +176,7 @@ class Collection[M]:
         (``Order.customer_id.eq("c1")``), as fields of any of the models. ``consistent=True`` reads
         with strong consistency (not on global secondary indexes).
         """
-        named: Mapping[str, Any] = self._named_values(values, key_values)
+        named: Mapping[str, Any] = self._named_values(values, key_values, index)
         last_error: Exception | None = None
         refused: ValidationError | None = None
         for repository in (*self._repositories.values(), *self._prefixes.values()):
@@ -217,11 +217,14 @@ class Collection[M]:
             raise refused  # invalid input, as the models' own queries raise it, whatever their order
         raise ValueError(f"collection query: cannot build the partition key from {sorted(named)}: {last_error}")
 
-    def _named_values(self, values: tuple[Any, ...], key_values: Mapping[str, Any]) -> Mapping[str, Any]:
+    def _named_values(
+        self, values: tuple[Any, ...], key_values: Mapping[str, Any], index: str | None
+    ) -> Mapping[str, Any]:
         """The arguments of :meth:`query` by field name: values of any of the models' fields."""
         if not values:
             if key_values:
-                self._first.schema.warn_untyped_key((), "collection query")
+                schema, spec = self._index_spec(index)
+                schema.warn_untyped_key((), "collection query", spec)
             return key_values
         if key_values:
             raise TypeError("collection query: give the key as values of fields or as keyword arguments, not both")

@@ -67,7 +67,7 @@ class TaskService:
                 Task.done_at.set(datetime.now(UTC)),
                 condition=Task.done_at.not_exists(),  # completing twice fails the transaction
             )
-            tx.update(Project.project_id.eq(project_id), Project.open_tasks.add(-1), model=Project)
+            tx.update(Project.project_id.eq(project_id), Project.open_tasks.add(-1))
 
 
 async def main(client: dynamoxy.Client | None = None) -> int:
