@@ -764,7 +764,7 @@ class ModelState:
         stored: The item as last read or written (stored form), or ``None`` for a new instance.
         repository: The repository that last read or wrote the instance (``None`` until one
             did). The instance's own ``save()``, ``delete()``, ``update()``, ... use it.
-        pending: The planned writes (the last few) of ``create()``, ``put()`` or ``save()`` of
+        pending: The planned writes (the last 20) of ``create()``, ``put()`` or ``save()`` of
             the instance whose outcome is not known (cancelled, or failed, after they may have
             been sent), which its next such write settles (ADR 0044).
         partial: For an instance that holds only the fields a projection read

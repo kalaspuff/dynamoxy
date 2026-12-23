@@ -182,6 +182,16 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
 * Token writes cost twice the write units, and an update by key one strongly consistent read.
 * Retrying an instance's writes in any order no longer fails on its own earlier write; only a
   write that another writer's write followed still raises its conflict.
-* An instance keeps its last four pending writes. The next write does not know a fifth: with a
-  version it raises `VersionConflictError`; without one nothing tells, and an update made again is
-  applied twice. The guides say to `refresh()` an instance after four cut writes in a row.
+* An instance keeps its last 20 pending writes (four before 0.9.1). One that forgets a cut `update()` would apply it
+  twice when it is made again, or take it back with a put, and without a version nothing tells (#441). So an instance whose list is
+  full, with an update as its oldest entry, refuses the next `create()`, `put()`, `save()`, `update()` or `patch()`
+  before it is sent, until a consistent `refresh()`: a `ConditionalCheckFailedError`, with a version a `VersionConflictError`.
+  Not another attempt of a pending write with its token, which is that write, nor a `delete()`: these do not
+  push the update out when they are cut. A forgotten put or save stored what the instance held, and does no harm without
+  a version. *Alternatives*: refusing after four, which fails a loop that tries again through a short outage; and an unlimited list,
+  which holds two copies of the item for each attempt for as long as an outage lasts.
+* Left as they are, since no client can close them (#441); the guide on errors and retries says what prevents them. A cut
+  request that arrives after later writes of a model without a version is not refused, and DynamoDB has no way to call it
+  back. A cut update that lands between the read and the commit of a transaction with a token is applied beside it: a condition that
+  names it would make the repeat another request. And `delete(token=)` made again, when the first was never applied,
+  deletes the item as it is now, as every delete does; refusing it would break the retry that the token is for.
