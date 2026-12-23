@@ -62,7 +62,7 @@ from dynamoxy.codecs import (
 )
 from dynamoxy.constraints import GUARD_PREFIX
 from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, validation_error
-from dynamoxy.expressions import Condition, KeyValue, Path, as_condition, named_attributes
+from dynamoxy.expressions import Condition, ExpressionBuilder, KeyValue, Path, as_condition, named_attributes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -2104,15 +2104,16 @@ class ModelSchema:
     def check_expression(self, condition: Condition | None) -> Condition | None:
         """``condition``, checked by :func:`as_condition`, that names no field which items do not store.
 
-        Fields are refused as the expression is compiled (``FieldPath.check_stored``), also where no model is
-        known. This finds the untyped names too (``F("device_id")``, ``dynamoxy.condition()``), which would match
-        nothing, and does so before anything is read.
+        Fields are refused wherever the expression is compiled, also where no model is known. This does so before
+        anything is read, and finds the untyped names too (``F("device_id")``, ``dynamoxy.condition()``) of the
+        fields declared with ``from_key=True``, which would match nothing.
 
         Raises:
-            ValidationError: It names a field declared with ``from_key=True``.
+            ValidationError: It names a field that is read from the key.
         """
         condition = as_condition(condition)
         if condition is not None and self.key_parsers:
+            condition.compile(ExpressionBuilder())  # refuses the fields themselves (FieldPath.check_stored)
             named = named_attributes(condition)
             for spec in self.fields.values():
                 if not spec.stored and spec.attribute in named:
@@ -2126,7 +2127,8 @@ class ModelSchema:
         names = " and ".join(f"{model}.{key.name}" for key in keys)
         some = "not every item has" if spec.stored else "items do not have"
         problem = (
-            f"is read from the key (from_key), and {some} it as an attribute: DynamoDB cannot compare, filter, project or change it. "
+            f"is read from the key (from_key), and {some} it as an attribute: DynamoDB cannot compare, filter, "
+            "project or change it. "
             f"Name the stored key instead ({names}: .where({model}.{keys[-1].name}.begins_with(...)) or between()), "
             f"give the value to a read by key or query() ({self.key_argument(spec.name)}), or compare it in Python "
             "once the items are read"

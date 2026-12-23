@@ -99,6 +99,8 @@ def _stored(codec: Codec[Any], text: str) -> Any:
         return text
     if type(codec) is IntCodec:
         return int(text)
+    if type(codec) is FloatCodec:
+        return float(text)  # as rendered: ``-0.0`` too
     number = Decimal(text)
     return int(number) if number == number.to_integral_value() and abs(number.adjusted()) < 40 else number
 

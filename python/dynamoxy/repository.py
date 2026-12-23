@@ -2645,6 +2645,8 @@ class Repository[M]:
                 # (an increment starts from nothing), also for an instance, whose untouched values
                 # the completion actions write, not the values of the fields the actions change.
                 base = stored_old if stored_old is not None else {}
+                if stored_old is None:
+                    known.update(completion)  # a template may read other fields too
                 try:
                     evaluated = self._evaluate(base, actions_list)
                 except ValidationError:

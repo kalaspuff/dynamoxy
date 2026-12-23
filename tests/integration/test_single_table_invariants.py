@@ -2,7 +2,8 @@
 
 One table holds shoppers (an entity, versioned, with a key template), their baskets (an entity
 without a version, whose index keys are derived from its fields, one of them from a counter) and
-memos (a model without an entity, ADR 0028), in the same partitions. The machine creates, puts,
+memos (a model without an entity, ADR 0028), in the same partitions, and visits, whose items hold
+the fields of their key templates in their keys only (ADR 0061). The machine creates, puts,
 saves, updates, upserts and deletes them (by key and through instances), batch-writes baskets,
 commits transactions across the models, and makes the next write meet a race or a fault. After
 every step a raw scan of the table must hold what the reference model holds, with keys and derived
@@ -11,21 +12,22 @@ attributes rendered from the values stored, and the models' reads must see their
 * queries and scans of baskets and memos return exactly the reference's baskets and memos of the
   partition (memos leave out the items that the entities claim), and counts agree;
 * the index of baskets by status, ordered by their total, holds every basket under its status;
-* reads by key find each model's own items, and nothing at another model's key.
+* reads by key find each model's own items, and nothing at another model's key;
+* no write of a visit stores the fields read from its key.
 """
 
 from __future__ import annotations
 
 import dataclasses
 from collections.abc import Awaitable
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, override
 
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, invariant, rule
 
 import dynamoxy
-from dynamoxy import Attr, GlobalIndex, Model, field, partition_key, sort_key
+from dynamoxy import Attr, GlobalIndex, Model, SortKeyPrefix, field, partition_key, sort_key
 from tests.invariants import (
     FAULTS,
     GONE,
@@ -79,7 +81,20 @@ class Memo(Model, table=TABLE):
     text: Attr[str] = field(default="")
 
 
+class Visit(Model, table=TABLE, entity=SortKeyPrefix("VISIT#")):
+    """Read from the keys of a layout that stores neither the fields nor an entity type."""
+
+    pk: Attr[str] = partition_key(template="SHOPPER#{shopper_id}")
+    sk: Attr[str] = sort_key(template="VISIT#{day}#{n:03d}")
+    shopper_id: Attr[str] = field(from_key=True)
+    day: Attr[date] = field(from_key=True)
+    n: Attr[int] = field(from_key=True)
+    pages: Attr[int] = field(default=0)
+    summary: Attr[str] = field(template="{shopper_id}#{n}#{pages}")
+
+
 SHOPPERS = ("s1", "s2")
+VISITS = ((date(2026, 5, 1), 7), (date(2026, 5, 2), 12))
 BASKETS = ("b1", "b2")
 MEMO_PARTITIONS = ("SHOPPER#s1", "SHOPPER#s2", "MEMOS")
 MEMO_SORTS = ("m1", "m2")
@@ -92,7 +107,7 @@ TEXTS = ("", "hi")
 class Stored:
     """An item as the reference model knows it."""
 
-    kind: str  # Shopper, Basket, Memo
+    kind: str  # Shopper, Basket, Memo, Visit
     fields: tuple[tuple[str, Any], ...]
 
     def get(self, name: str) -> Any:
@@ -104,15 +119,17 @@ class Stored:
 
 type Key = tuple[str, str]
 
-FIELDS = {"Shopper": ("name", "credit"), "Basket": ("status", "total"), "Memo": ("text",)}
+FIELDS = {"Shopper": ("name", "credit"), "Basket": ("status", "total"), "Memo": ("text",), "Visit": ("pages",)}
 
 
-def key_of(kind: str, ids: tuple[str, ...]) -> Key:
+def key_of(kind: str, ids: tuple[Any, ...]) -> Key:
     match kind:
         case "Shopper":
             return (f"SHOPPER#{ids[0]}", "PROFILE")
         case "Basket":
             return (f"SHOPPER#{ids[0]}", f"BASKET#{ids[1]}")
+        case "Visit":
+            return (f"SHOPPER#{ids[0]}", f"VISIT#{ids[1].isoformat()}#{ids[2]:03d}")
     return (ids[0], ids[1])
 
 
@@ -121,8 +138,8 @@ def stored(kind: str, **values: Any) -> Stored:
 
 
 def value_of_item(item: dict[str, Any]) -> Stored:
-    kind = item.get("_type", "Memo")
-    defaults = {"name": "", "credit": 0, "status": "open", "total": 0, "text": ""}
+    kind = item.get("_type", "Visit" if item["sk"].startswith("VISIT#") else "Memo")
+    defaults = {"name": "", "credit": 0, "status": "open", "total": 0, "text": "", "pages": 0}
     return Stored(kind, tuple((name, item.get(name, defaults[name])) for name in FIELDS[kind]))
 
 
@@ -167,8 +184,16 @@ ACTIONS = {
         unique_by=lambda action: action.name,
     ),
     "Memo": st.lists(st.builds(Action, st.just("text"), st.sampled_from(TEXTS)), min_size=1, max_size=1),
+    "Visit": st.lists(
+        st.one_of(
+            st.builds(Action, st.just("pages"), st.integers(1, 3), st.just(True)),
+            st.builds(Action, st.just("pages"), st.integers(0, 5)),
+        ),
+        min_size=1,
+        max_size=1,
+    ),
 }
-MODELS: dict[str, Any] = {"Shopper": Shopper, "Basket": Basket, "Memo": Memo}
+MODELS: dict[str, Any] = {"Shopper": Shopper, "Basket": Basket, "Memo": Memo, "Visit": Visit}
 
 
 @dataclasses.dataclass
@@ -177,7 +202,7 @@ class Step:
 
     kind: str  # create, put, save, update, delete
     model: str
-    ids: tuple[str, ...]
+    ids: tuple[Any, ...]
     held: Held | None = None
     values: Stored | None = None  # what create/put/save write
     version: str | None = None
@@ -238,7 +263,7 @@ class Step:
                         return Fails((dynamoxy.ItemNotFoundError,), "the item does not exist")
                     # What an upsert creates: an instance's values (but for the fields the actions
                     # change, which they change from nothing), or the defaults by key.
-                    defaults = stored(self.model, name="", credit=0, status="open", total=0, text="")
+                    defaults = stored(self.model, name="", credit=0, status="open", total=0, text="", pages=0)
                     current = self.values or defaults
                     current = current.replace(**{action.name: defaults.get(action.name) for action in self.chosen})
                 after = current
@@ -260,19 +285,25 @@ class Step:
 
     def stale_guards(self, reference: Any) -> bool:
         """Whether a transaction must cancel: derived attributes rendered from the item as loaded, changed since."""
-        if self.loaded is None or self.kind != "update" or self.model != "Basket":
+        counter = {"Basket": "total", "Visit": "pages"}.get(self.model)
+        if self.loaded is None or self.kind != "update" or counter is None:
             return False
         if not any(action.increment for action in self.chosen):
             return False
         current = reference.get(self.key)
-        return current is None or current.get("total") != self.loaded.get("total")
+        return current is None or current.get(counter) != self.loaded.get(counter)
 
     def intended_guards(self, reference: Any) -> set[str]:
         return set()
 
-    def field_values(self) -> dict[str, str]:
+    def field_values(self) -> dict[str, Any]:
         """The key as field values (what an upsert creates the item from)."""
-        names = {"Shopper": ("shopper_id",), "Basket": ("shopper_id", "basket_id"), "Memo": ("pk", "sk")}[self.model]
+        names = {
+            "Shopper": ("shopper_id",),
+            "Basket": ("shopper_id", "basket_id"),
+            "Memo": ("pk", "sk"),
+            "Visit": ("shopper_id", "day", "n"),
+        }[self.model]
         return dict(zip(names, self.ids, strict=True))
 
     def key_values(self) -> list[dynamoxy.KeyValue]:
@@ -324,13 +355,15 @@ class Step:
                 transaction.delete(self.target(), model=model)
 
 
-def new_instance(model: str, ids: tuple[str, ...], values: Stored) -> Any:
+def new_instance(model: str, ids: tuple[Any, ...], values: Stored) -> Any:
     fields = dict(values.fields)
     match model:
         case "Shopper":
             return Shopper(shopper_id=ids[0], **fields)
         case "Basket":
             return Basket(shopper_id=ids[0], basket_id=ids[1], **fields)
+        case "Visit":
+            return Visit(shopper_id=ids[0], day=ids[1], n=ids[2], **fields)
     return Memo(pk=ids[0], sk=ids[1], **fields)
 
 
@@ -348,15 +381,21 @@ def values_strategy(model: str) -> st.SearchStrategy[Stored]:
                 st.sampled_from(STATUSES),
                 st.integers(0, 5),
             )
+        case "Visit":
+            return st.builds(lambda pages: stored("Visit", pages=pages), st.integers(0, 5))
     return st.builds(lambda text: stored("Memo", text=text), st.sampled_from(TEXTS))
 
 
-def ids_strategy(model: str) -> st.SearchStrategy[tuple[str, ...]]:
+def ids_strategy(model: str) -> st.SearchStrategy[tuple[Any, ...]]:
     match model:
         case "Shopper":
             return st.tuples(st.sampled_from(SHOPPERS))
         case "Basket":
             return st.tuples(st.sampled_from(SHOPPERS), st.sampled_from(BASKETS))
+        case "Visit":
+            return st.builds(
+                lambda shopper, visit: (shopper, *visit), st.sampled_from(SHOPPERS), st.sampled_from(VISITS)
+            )
     return st.tuples(st.sampled_from(MEMO_PARTITIONS), st.sampled_from(MEMO_SORTS))
 
 
@@ -377,9 +416,9 @@ def by_key_steps(draw: st.DrawFn) -> Step:
 
 
 class SingleTableMachine(InvariantMachine):
-    """Shoppers, baskets and memos in one table."""
+    """Shoppers, baskets, memos and visits in one table."""
 
-    tables = (Shopper, Basket, Memo)
+    tables = (Shopper, Basket, Memo, Visit)
     versioned = False  # only shoppers are: their versions are checked by the reference
     held = Bundle("held")
 
@@ -404,6 +443,10 @@ class SingleTableMachine(InvariantMachine):
                     status, total = item.get("status", "open"), item.get("total", 0)
                     assert item["gsi1pk"] == f"STATUS#{status}", f"derived gsi1pk of {item}"
                     assert item["rank"] == f"TOTAL#{total:04d}", f"derived rank of {item}"
+                case None if sk.startswith("VISIT#"):
+                    assert set(item) <= {"pk", "sk", "pages", "summary", "_wid"}, f"a visit {item}"
+                    shopper, n = pk.removeprefix("SHOPPER#"), int(sk.split("#")[2])
+                    assert item["summary"] == f"{shopper}#{n}#{item.get('pages', 0)}", f"derived summary of {item}"
                 case None:
                     assert set(item) <= {"pk", "sk", "text", "_wid"}, f"a memo {item}"
                 case other:
@@ -427,6 +470,7 @@ class SingleTableMachine(InvariantMachine):
         partial = is_partial(instance)
         state = dynamoxy.schema_of(type(instance)).state(instance)
         if partial and state is not None and state.partial is not None:  # the key as read
+            assert model != "Visit", "nothing projects visits"
             pk, sk = state.partial["pk"], state.partial["sk"]
             ids = (pk.removeprefix("SHOPPER#"), sk.removeprefix("BASKET#")) if model == "Basket" else (pk, sk)
         else:
@@ -434,6 +478,7 @@ class SingleTableMachine(InvariantMachine):
                 "Shopper": lambda: (instance.shopper_id,),
                 "Basket": lambda: (instance.shopper_id, instance.basket_id),
                 "Memo": lambda: (instance.pk, instance.sk),
+                "Visit": lambda: (instance.shopper_id, instance.day, instance.n),
             }[model]()
         item = loaded_item(instance) if instance.is_loaded else None
         values = None if partial else stored(model, **{name: getattr(instance, name) for name in FIELDS[model]})
@@ -570,7 +615,7 @@ class SingleTableMachine(InvariantMachine):
         changes = data.draw(st.dictionaries(ids, st.none() | ACTIONS[model], max_size=2))
         races = {key_of(model, key): (key, change) for key, change in changes.items()}
         chosen = {key_of(model, key) for key in data.draw(st.sets(ids))}
-        field_name = {"Shopper": "credit", "Basket": "total", "Memo": "text"}[model]
+        field_name = {"Shopper": "credit", "Basket": "total", "Memo": "text", "Visit": "pages"}[model]
         reference: Any = dict(self.reference)
 
         def changed(value: Any) -> Any:
@@ -627,12 +672,17 @@ class SingleTableMachine(InvariantMachine):
     async def check_reads(self) -> None:
         reference = self.reference
         baskets, memos = self.client.model(Basket), self.client.model(Memo)
+        visits = self.client.model(Visit)
         for shopper_id in SHOPPERS:
             partition = f"SHOPPER#{shopper_id}"
             expected = {key: value for key, value in reference.items() if key[0] == partition}
             found = await baskets.query(Basket.shopper_id.eq(shopper_id)).all()
             assert {(basket.pk, basket.sk) for basket in found} == {
                 key for key, value in expected.items() if value.kind == "Basket"
+            }
+            seen = await visits.query(Visit.shopper_id.eq(shopper_id)).all()
+            assert {key_of("Visit", (visit.shopper_id, visit.day, visit.n)): visit.pages for visit in seen} == {
+                key: value.get("pages") for key, value in expected.items() if value.kind == "Visit"
             }
             notes = await memos.query(Memo.pk.eq(partition), consistent=True).all()
             assert {(memo.pk, memo.sk) for memo in notes} == {

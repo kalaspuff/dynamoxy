@@ -89,7 +89,7 @@ async def readings(client: dynamoxy.Client) -> dynamoxy.Repository[Reading]:
 
 async def stored(repository: dynamoxy.Repository[Any]) -> list[dict[str, Any]]:
     items = await repository.table.scan(consistent=True).all()
-    return sorted(items, key=lambda item: (item["pk"], item["sk"]))
+    return sorted(items, key=lambda item: (item["pk"], item.get("sk", "")))
 
 
 async def test_items_load_and_are_found_by_the_values_in_their_keys(readings: dynamoxy.Repository[Reading]) -> None:
@@ -248,14 +248,17 @@ REFUSED: dict[str, Callable[[dynamoxy.Repository[Reading]], Any]] = {
 }
 
 
+async def outcome_of(call: Any) -> Any:
+    return await (call if isinstance(call, Awaitable) else call.all())
+
+
 @pytest.mark.parametrize("call", REFUSED.values(), ids=REFUSED)
 async def test_expressions_that_name_the_fields_are_refused(
     readings: dynamoxy.Repository[Reading], call: Callable[[dynamoxy.Repository[Reading]], Any]
 ) -> None:
     before = await stored(readings)
     with pytest.raises(dynamoxy.ValidationError, match=r"is read from the key \(from_key\)") as failure:
-        result = call(readings)
-        await (result if isinstance(result, Awaitable) else result.all())
+        await outcome_of(call(readings))
     assert "Reading.sk.begins_with" in str(failure.value) or "Reading.pk" in str(failure.value)
     assert failure.value.errors[0].path in {"at", "device_id"}
     assert await stored(readings) == before
@@ -270,6 +273,21 @@ async def test_transaction_conditions_that_name_the_fields_are_refused(
     with pytest.raises(dynamoxy.ValidationError, match="is read from the key"):
         async with readings.client.transaction() as tx:
             tx.check(Reading, raw_key(), F("at").exists())
+
+
+async def test_an_upsert_renders_derived_attributes_from_the_key(client: dynamoxy.Client) -> None:
+    class Tally(Model, table="tallies-281", write_ids=False):
+        pk: Attr[str] = partition_key(template="SHOP#{shop}")
+        shop: Attr[str] = field(from_key=True)
+        count: Attr[int] = field(default=0)
+        rank: Attr[str] = field(template="{shop}#{count:04d}")
+
+    await client.ensure_tables(Tally)
+    tallies = client.model(Tally)
+    for key in ({"shop": "a"}, {"pk": "SHOP#b"}, Tally(shop="c")):
+        assert (await tallies.update(key, Tally.count.increment(2), upsert=True)).count == 2
+    expected = [{"pk": f"SHOP#{shop}", "count": 2, "rank": f"{shop}#0002"} for shop in "abc"]
+    assert await stored(tallies) == expected
 
 
 async def test_updates_of_the_fields_are_refused(readings: dynamoxy.Repository[Reading]) -> None:
@@ -302,9 +320,12 @@ async def test_a_key_of_another_form_names_the_key_and_not_its_value(
     assert problem.path == "sk"
     text = str(failure.value)
     assert "sk: the stored key" in text
-    assert sk not in text and "soonest" not in text and str(ONE) not in text and "2026" not in text
+    for part in (sk, "soonest", str(ONE), "2026"):
+        assert part not in text
     kept: list[dynamoxy.ItemDecodeError] = []
-    found = await readings.query(Reading.device_id.eq("d1")).on_decode_error(lambda error, item: kept.append(error)).all()
+    found = (
+        await readings.query(Reading.device_id.eq("d1")).on_decode_error(lambda error, item: kept.append(error)).all()
+    )
     assert (len(found), len(kept)) == (2, 1)
     with pytest.raises(dynamoxy.ItemDecodeError, match="sk: the stored key"):
         await readings.query(Reading.device_id.eq("d1")).project(Reading.status, as_model=True).all()
