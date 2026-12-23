@@ -50,6 +50,10 @@ Option 4, and the guides lead with the record of option 3.
 - Any other failed condition (`balance >= amount`, an item that has to exist or not) may hold later. Its
   token stays the application's: the identical request is evaluated again, and another one is refused. A
   `patch()` raises the refusal in this case rather than send another request.
+- Deletes store no write id. That every item is gone still answers a repeat that deletes them and asks
+  for nothing else, whoever deleted them. It does not when the transaction has another operation, a condition or a
+  version: the earlier one may have been refused, and another writer have deleted the items since. The instance whose
+  own delete was cut is the exception it is without a token.
 - A mismatch that no item's write id explains stays `IdempotentParameterMismatchError`, not
   `.retryable`. Its message says that the write may have been applied and its items written since, that it
   may have been canceled, or that the token names another write, and to read the items.

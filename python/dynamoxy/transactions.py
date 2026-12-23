@@ -416,7 +416,7 @@ class Transaction:
                 # A repeat with this token that is not the same request (timestamps, a version
                 # loaded since): the earlier one was applied when an item holds its id (ADR 0046).
                 try:
-                    settled = await self._settled_items(error, plans)
+                    settled = await self._settled_items(error, plans, deletes=self._only_deletes(owners, plans))
                 except WriteOutcomeUnknownError:
                     self._keep_pending(plans)
                     raise
@@ -427,7 +427,7 @@ class Transaction:
                     if self.token is None:
                         await self._settle(error, plans)
                     else:  # an earlier commit with this token may have applied it, made on other items
-                        settled = await self._settled_items(error, plans)
+                        settled = await self._settled_items(error, plans, deletes=self._only_deletes(owners, plans))
                 except BaseException:
                     self._keep_pending(plans)
                     raise
@@ -599,11 +599,12 @@ class Transaction:
         return False
 
     async def _settled_items(
-        self, error: DynamoxyError, plans: list[_WritePlan], *, read: bool = True
+        self, error: DynamoxyError, plans: list[_WritePlan], *, read: bool = True, deletes: bool = False
     ) -> dict[int, dict[str, Any] | None]:
         """The items of an applied repeat of this transaction, by plan, for its instances (ADR 0046).
 
-        With ``read`` it must first find one item that holds its id (else ``error`` is raised).
+        With ``read`` it must first find one item that holds its id (else ``error`` is raised), or
+        with ``deletes`` (:meth:`_only_deletes`) that every item is gone.
         The instances then become their items as stored now; an instance whose item no longer
         holds its id (another writer wrote it since, or deleted it) forgets its stored copy, but
         for an ``update(token=)``, which answers with the item as stored now whoever wrote it.
@@ -615,8 +616,8 @@ class Transaction:
                 raise
             except DynamoxyError:
                 # A transaction of deletes stores no write id: planned again once its items are
-                # gone (no guard items to delete), it is another request, applied when they are.
-                if not plans or any(plan.mode != "delete" for plan in plans) or not await self._all_gone(plans):
+                # gone (no guard items to delete), it is another request, done when they are.
+                if not deletes or not await self._all_gone(plans):
                     raise
                 self._emit_settled(plans[0])
         else:
@@ -634,6 +635,25 @@ class Transaction:
             answers = self._alone and plan.mode == "update" and not plan.repository._not_own(item or {})
             items[position] = item if own or answers else None
         return items
+
+    @staticmethod
+    def _only_deletes(owners: list[tuple[int, _WritePlan | None, Any]], plans: list[_WritePlan]) -> bool:
+        """Whether items that are gone are all that this transaction asks for, whoever deleted them.
+
+        Not with another operation, a condition or a version: the earlier request with its token may have
+        been canceled, and another writer have deleted the items since (ADR 0056). An instance whose
+        earlier delete was cut is deleted once its item is gone, as without a token (ADR 0044).
+        """
+
+        def cut(plan: _WritePlan) -> bool:
+            state = plan.repository.schema.state(plan.owner) if plan.owner is not None else None
+            return state is not None and any(write.mode == "delete" for write in state.pending or ())
+
+        return (
+            bool(plans)
+            and all(plan is not None for _, plan, _ in owners)
+            and all(plan.mode == "delete" and (plan.unconditional or cut(plan)) for plan in plans)
+        )
 
     async def _all_gone(self, plans: list[_WritePlan]) -> bool:
         """Whether a consistent read finds none of the items ``plans`` delete."""

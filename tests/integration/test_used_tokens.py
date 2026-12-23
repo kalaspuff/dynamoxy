@@ -55,7 +55,14 @@ class Ruled(dynamoxy.Model, table="ruled"):
             raise ValueError("low is over high")
 
 
-MODELS = (Account, Timed, Sheet, Ruled)
+class Named(dynamoxy.Model, table="named"):
+    """Its unique name makes the delete of an item another request once the item is gone."""
+
+    named_id: Attr[str] = partition_key()
+    name: Attr[str] = field(unique=True)
+
+
+MODELS = (Account, Timed, Sheet, Ruled, Named)
 
 
 @pytest.fixture
@@ -120,6 +127,7 @@ async def test_a_mismatch_says_that_the_write_may_have_been_applied_or_canceled(
         with pytest.raises(dynamoxy.ConditionalCheckFailedError):
             await withdraw(store, Timed, 10, used)
     await store.model(Timed).update(Timed.account_id.eq("a1"), Timed.balance.add(20))
+    testing.advance_time(store, 1)  # a later updated_at(), however coarse the clock is
     with pytest.raises(dynamoxy.IdempotentParameterMismatchError) as caught:
         await withdraw(store, Timed, 10, used)
     error = caught.value
@@ -217,6 +225,54 @@ async def test_a_patch_that_creates_is_not_made_again_with_its_token(store: dyna
         await ruled.patch(Ruled.ruled_id.eq("r1"), {"low": 1}, fields={"low"}, upsert=True, token=token())
     assert len(before.tokens) == 1
     assert (await ruled.get_or_raise(Ruled.ruled_id.eq("r1"))).low == 0
+
+
+@pytest.mark.parametrize("beside", ["update", "raw update", "check", "condition"])
+async def test_a_refused_transaction_of_deletes_is_not_done_because_another_writer_deleted_its_items(
+    store: dynamoxy.Client, beside: str
+) -> None:
+    await Named.create(store, named_id="n1", name="a")
+    await Account.create(store, account_id="a1")
+    used = token()
+
+    async def commit() -> None:
+        condition = Named.name == "b" if beside == "condition" else None
+        async with store.transaction(token=used) as tx:
+            tx.delete(Named.named_id.eq("n1"), condition=condition)
+            if beside == "update":
+                tx.update(Account.account_id.eq("a1"), Account.balance.add(1), condition=Account.balance > 0)
+            elif beside == "raw update":
+                balance = dynamoxy.F("balance")
+                tx.update_item("accounts", {"account_id": "a1"}, balance.add(1), condition=balance > 0)
+            elif beside == "check":
+                tx.check(Account, Account.account_id.eq("a1"), Account.balance > 0)
+
+    with pytest.raises(dynamoxy.TransactionCanceledError):
+        await commit()
+    await store.model(Named).delete(Named.named_id.eq("n1"))
+    with pytest.raises(dynamoxy.IdempotentParameterMismatchError):
+        await commit()
+    assert (await Account.get_or_raise(store, Account.account_id.eq("a1"))).balance == 0
+
+
+async def test_a_refused_delete_with_a_condition_is_not_done_because_another_writer_deleted_the_item(
+    store: dynamoxy.Client,
+) -> None:
+    await Named.create(store, named_id="n1", name="a")
+    named, used = store.model(Named), token()
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await named.delete(Named.named_id.eq("n1"), condition=Named.name == "b", token=used)
+    await named.delete(Named.named_id.eq("n1"))
+    with pytest.raises(dynamoxy.IdempotentParameterMismatchError):
+        await named.delete(Named.named_id.eq("n1"), condition=Named.name == "b", token=used)
+
+
+async def test_a_delete_without_a_condition_is_done_once_its_item_is_gone(store: dynamoxy.Client) -> None:
+    await Named.create(store, named_id="n1", name="a")
+    named, used = store.model(Named), token()
+    for _ in range(2):
+        await named.delete(Named.named_id.eq("n1"), token=used)
+    assert not await named.exists(Named.named_id.eq("n1"))
 
 
 async def test_two_calls_with_one_token_apply_it_once(store: dynamoxy.Client) -> None:

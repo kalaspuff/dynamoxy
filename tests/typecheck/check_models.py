@@ -255,6 +255,10 @@ async def errors(client: dynamoxy.Client) -> None:
     except dynamoxy.WriteOutcomeUnknownError as error:
         assert_type(error.item, dict[str, Any] | None)
         try_again(error)  # type: ignore[arg-type]
+    except dynamoxy.AfterHookError as error:
+        assert_type(error.error, dynamoxy.DynamoxyError | None)
+        assert_type(error.key, dict[str, Any] | None)
+        try_again(error)  # type: ignore[arg-type]
     except dynamoxy.DynamoxyError as error:
         assert_type(error, dynamoxy.DynamoxyError)
 

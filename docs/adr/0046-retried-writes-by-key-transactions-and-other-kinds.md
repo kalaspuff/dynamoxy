@@ -65,7 +65,8 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   updates also require that the item does not hold that id yet:
   * `IdempotentParameterMismatchError`: the transaction succeeds when an item it puts or updates
     holds the id the token derives for it (read consistently), or, for a transaction of deletes
-    only, when every item it deletes is gone. Otherwise the error stands: the token was used for
+    only, when every item it deletes is gone (none with a version or a condition of the caller's, unless
+    the instance's own delete was cut: ADR 0056). Otherwise the error stands: the token was used for
     another write, the items were written since, or the earlier transaction was canceled, and
     nothing tells which (ADR 0056).
   * A cancellation whose failed condition returned an item that holds the id this transaction

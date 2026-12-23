@@ -107,6 +107,19 @@ def test_a_write_that_may_have_been_applied_is_no_connection_trouble() -> None:
     assert (type(copy), str(copy), copy.retryable) == (type(error), "lost", False)
 
 
+def test_an_after_hooks_error_is_not_the_writes() -> None:
+    cause = dynamoxy.TransportError("unreachable")
+    error = dynamoxy.AfterHookError(
+        "applied", hook="after_save", function="User.audit", model=User, key={"user_id": "u1"}, error=cause
+    )
+    assert type(error).__mro__[1] is dynamoxy.DynamoxyError
+    assert (error.retryable, error.__cause__, str(error)) == (False, cause, "applied")
+    copy = round_trip(error)
+    assert (type(copy), str(copy), copy.retryable) == (dynamoxy.AfterHookError, "applied", False)
+    assert (copy.hook, copy.function, copy.model, copy.key) == ("after_save", "User.audit", User, {"user_id": "u1"})
+    assert (type(copy.error), str(copy.error)) == (dynamoxy.TransportError, "unreachable")
+
+
 def test_validation_errors_leave_out_values_that_do_not_pickle() -> None:
     with pytest.raises(dynamoxy.ValidationError) as caught:
         User(user_id="u1", email=lambda: 1, name="", age=-1)  # type: ignore[arg-type]

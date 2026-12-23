@@ -103,7 +103,8 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
    connection, a 5xx, an answer that cannot be read; not a failure to connect, which sent nothing:
    `Error::Transport { sent: false }`), only writes that apply once even when sent twice are sent
    again, and an answer that attempt may have caused (a failed condition, old values), or no answer
-   when the attempts run out, is `OutcomeUnknown` (`WriteOutcomeUnknownError`). Table operations
+   when the attempts run out, or a refusal that says nothing about that attempt (credentials, a missing
+   table, a limit: `answers_nothing`, [ADR 0055](adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)), is `OutcomeUnknown` (`WriteOutcomeUnknownError`). Table operations
    settle a refusal of the next attempt, or no answer, by describing the table (`run_settled`: their
    own table exists, is gone, shows the change), and `CreateBackup` and restores are never sent
    again. `close()` refuses new calls; calls in progress finish their retries, and their lookups.
@@ -111,7 +112,8 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
 8. **Python**: map failures to specific errors (`explain_failure`: `ItemAlreadyExistsError`,
    `VersionConflictError`, `UniqueConstraintError`, `ItemNotFoundError`), finalize the
    instance (assign the returned item, record it and the repository in its `ModelState`), run
-   `after_*` hooks, deliver buffered events, record the `OperationRecord` (collectors,
+   `after_*` hooks (a dynamoxy error of one is an `AfterHookError`: the write was applied,
+   [ADR 0054](adr/0054-an-after-hooks-error-is-not-the-writes.md)), deliver buffered events, record the `OperationRecord` (collectors,
    OpenTelemetry metrics).
 
 ### Bound instances

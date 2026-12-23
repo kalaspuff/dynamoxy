@@ -940,6 +940,14 @@ class LoadError(Exception):
     """An ``after_load`` hook failed: the write that returned the item was made, if the call sent one."""
 
 
+class DynamoxyHookError(HookError, dynamoxy.TransportError):
+    """The same of a call that the hook made with dynamoxy: ``AfterHookError`` says that the write was made."""
+
+
+class DynamoxyLoadError(LoadError, dynamoxy.TransportError):
+    """As :class:`DynamoxyHookError`; as it is when the call sent nothing that was applied."""
+
+
 @dataclasses.dataclass(eq=False)
 class Entry:
     """A call of a :class:`JournalActor`: ``name`` is what its updates append to the log of each item."""
@@ -983,6 +991,7 @@ class JournalActor(Actor):
         self.repeat: Entry | None = None
         self.tokens: list[Entry] = []  # calls with a token that were cut: made again after others, too
         self.serial = 0
+        self.told = False  # an AfterHookError said that the write of the last call was applied
 
     async def raw(self, number: int) -> dict[str, Any]:
         item = await self.direct.model(self.model).table.get({"pk": self.key(number)}, consistent=True)
@@ -1022,6 +1031,15 @@ class JournalActor(Actor):
         return Entry(f"e{self.serial}", kind, items, token)
 
     async def make(self, entry: Entry, notes: list[str]) -> Any:
+        """Makes the call; the error of a hook is raised as the hook raised it, and :attr:`told` is noted."""
+        self.told = False
+        try:
+            return await self.write(entry, notes)
+        except dynamoxy.AfterHookError as error:
+            self.told = True
+            raise (error.error or error) from None
+
+    async def write(self, entry: Entry, notes: list[str]) -> Any:
         model, repository, items = self.model, self.repository, [self.items[number] for number in entry.items]
         item, append = items[0], model.log.append([entry.name])
         if entry.kind.startswith("update"):
@@ -1044,7 +1062,7 @@ class JournalActor(Actor):
         for number in range(2):
             if self.pending[number] >= SheetActor.ATTEMPTS or (self.unread[number] and self.model in VERSIONED):
                 await self.refresh(number)
-        entry, later = self.repeat, self.repeat
+        entry, later, serial = self.repeat, self.repeat, self.serial
         if entry is None or not self.repeatable(entry) or self.random.random() < 0.4:
             entry = self.next()
         # The first of two cut calls again, by its token: the later one stays pending.
@@ -1080,12 +1098,19 @@ class JournalActor(Actor):
         expected += [dynamoxy.IdempotentParameterMismatchError] * (entry.token is not None)
         before = [self.stored[number] for number in entry.items]
         self.cuts.requests = 0
+        first = self.serial > serial and not again
         outcome = await self.call(
             f"{entry.kind} {entry.name} of {entry.items}", lambda: self.make(entry, notes), *expected, write=True
         )
         if self.cuts.requests > 20:
             self.problem(f"{entry.kind} {entry.name} took {self.cuts.requests} requests")
         failed = outcome.error if isinstance(outcome, Refused | Unknown) else None
+        if isinstance(failed, DynamoxyHookError | DynamoxyLoadError):
+            # Not a call made again, whose first attempt may have arrived only now.
+            if entry.stored and first and not self.told:
+                self.problem(f"{entry.kind} {entry.name} was made, and its caller told of a {type(failed).__name__}")
+            if self.told and not entry.stored:
+                self.problem(f"{entry.kind} {entry.name} was not made, and its caller told that it was")
         mismatch = isinstance(failed, dynamoxy.IdempotentParameterMismatchError)
         if mismatch and not again and not self.cuts.unheard_of(entry.token):
             self.problem(f"{entry.kind} {entry.name} raised {failed!r}, though its caller was told how it ended")
@@ -1231,6 +1256,8 @@ class Cuts:
         self.requests = 0
         self.hook_errors = 0.0  # the share of after_* hooks that fail by themselves
         self.load_errors = 0.0  # and of after_load hooks
+        #: What such hooks raise: errors of the application's, or of calls they made with dynamoxy.
+        self.raised: tuple[type[Exception], type[Exception]] = (HookError, LoadError)
         self.late: list[Callable[[], Awaitable[Any]]] = []
         #: Tokens of transactions that were cancelled when nobody waited for them any more. DynamoDB
         #: keeps them (docs/parity, round 7), and refuses another request with one: nothing tells its
@@ -1246,11 +1273,11 @@ class Cuts:
         if self.random.random() < self.rate / 4:
             raise asyncio.CancelledError
         if self.hook_errors and self.random.random() < self.hook_errors:
-            raise HookError
+            raise self.raised[0]("the hook's own")
 
     def load(self, _instance: Any, _context: Any) -> None:
         if self.random.random() < self.load_errors:
-            raise LoadError
+            raise self.raised[1]("the hook's own")
 
     async def land(self) -> None:
         """The requests that are on their way arrive."""
@@ -1323,6 +1350,8 @@ async def run_journals(
     actor.direct = direct
     actor.cuts = Cuts(client, seed, rate, wrote=actor.wrote)
     actor.cuts.hook_errors = 0.05
+    if random.Random(f"{seed}/raised").random() < 0.5:
+        actor.cuts.raised = (DynamoxyHookError, DynamoxyLoadError)
     if actor.random.random() < 0.5:  # without such hooks, items are decoded into the instance itself
         actor.cuts.load_errors = 0.05
         for model in SHEETS:

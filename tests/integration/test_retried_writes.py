@@ -202,7 +202,8 @@ async def test_a_conditional_delete_by_key_with_a_token_succeeds_when_retried(cl
     assert await players.delete(Player.key(Player.player_id.eq("p1")), condition=condition, token=t("req-1")) is None
     assert await players.get(Player.player_id.eq("p1"), consistent=True) is None
     # A unique model's delete deletes guard items too: the retry, planned on the missing item,
-    # is another request, settled by the item being gone.
+    # is another request. Deletes store no write id, and with a condition the first attempt may
+    # as well have been refused and another writer have deleted the user: nothing tells (ADR 0056).
     users = client.model(User)
     await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
     user_condition = User.name == "Ada"
@@ -212,8 +213,15 @@ async def test_a_conditional_delete_by_key_with_a_token_succeeds_when_retried(cl
         "TransactWriteItems",
         users.delete(User.key(User.user_id.eq("u1")), condition=user_condition, token=token),
     )
-    assert await users.delete(User.key(User.user_id.eq("u1")), condition=user_condition, token=token) is None
+    with pytest.raises(dynamoxy.IdempotentParameterMismatchError):
+        await users.delete(User.key(User.user_id.eq("u1")), condition=user_condition, token=token)
     assert await users.get(User.user_id.eq("u1"), consistent=True) is None
+    # Without a condition, a user that is gone is all that the delete asks for.
+    await users.create(User(user_id="u2", email="b@example.com", name="Bo"))
+    token = t("req-u2")
+    await cut(client, "TransactWriteItems", users.delete(User.key(User.user_id.eq("u2")), token=token))
+    assert await users.delete(User.key(User.user_id.eq("u2")), token=token) is None
+    assert await users.get(User.user_id.eq("u2"), consistent=True) is None
     # Without the token, the retry fails on the item its first attempt deleted.
     await players.create(Player(player_id="p2", name="Ada"))
     await cut(client, "DeleteItem", players.delete(Player.key(Player.player_id.eq("p2")), condition=condition))
@@ -708,27 +716,23 @@ async def test_a_transactions_instance_never_overwrites_an_item_written_since(
 
 
 async def test_a_token_of_deletes_settles_only_when_every_item_is_gone(client: dynamoxy.Client) -> None:
-    # Two deletes that are another request when made again (a condition changed): applied if both items are gone.
-    await client.create_tables(Counter)
-    counters = client.model(Counter)
-    for counter_id in ("c1", "c2"):
-        await counters.create(Counter(counter_id=counter_id))
+    # Two deletes that are another request when made again (no guard items are left to delete).
+    await client.create_tables(User)
+    users = client.model(User)
+    for user_id in ("u1", "u2"):
+        await users.create(User(user_id=user_id, email=f"{user_id}@example.com", name="Ada"))
 
-    async def request(hits: int) -> None:
+    async def request() -> None:
         async with client.transaction(token=t("tx-1")) as tx:
-            for counter_id in ("c1", "c2"):
-                tx.delete(
-                    Counter.key(Counter.counter_id.eq(counter_id)),
-                    condition=Counter.hits.not_exists() | (Counter.hits < hits),
-                    model=Counter,
-                )
+            for user_id in ("u1", "u2"):
+                tx.delete(User.key(User.user_id.eq(user_id)), model=User)
 
-    await request(5)
-    await request(6)
-    await counters.create(Counter(counter_id="c2"))  # stored again: the token's transaction did not leave this
+    await request()
+    await request()
+    await users.create(User(user_id="u2", email="new@example.com", name="Bo"))  # not what the token's transaction left
     with pytest.raises(dynamoxy.IdempotentParameterMismatchError):
-        await request(7)
-    assert await counters.exists(Counter.counter_id.eq("c2"), consistent=True)
+        await request()
+    assert await users.exists(User.user_id.eq("u2"), consistent=True)
 
 
 async def test_a_write_of_another_kind_with_a_used_token_does_not_settle_by_missing_items(
@@ -809,9 +813,9 @@ async def test_reads_that_plan_or_settle_a_write_are_strongly_consistent() -> No
             async with client.transaction(token="tx-1") as tx:
                 tx.put(Counter(counter_id="c2", hits=hits))
 
-        async def repeated_delete(hits: int) -> None:
+        async def repeated_delete() -> None:
             async with client.transaction(token="tx-2") as tx:
-                tx.delete(Counter.key(Counter.counter_id.eq("c2")), condition=Counter.hits < hits, model=Counter)
+                tx.delete(User.key(User.user_id.eq("u0")), model=User)
 
         async def settled_put() -> None:
             testing.inject_fault(client, operation="PutItem", lose_response=True)
@@ -822,8 +826,9 @@ async def test_reads_that_plan_or_settle_a_write_are_strongly_consistent() -> No
         await repeated_transaction(1)
         assert await read_by(settled_transaction()) == [True]
         assert await read_by(repeated_transaction(2)) == [True, True]
-        await repeated_delete(5)
-        assert await read_by(repeated_delete(6)) == [True]
+        await users.create(User(user_id="u0", email="zero@example.com", name="Zoe"))
+        await repeated_delete()
+        assert await read_by(repeated_delete()) == [True, True]  # to plan its guards, and to settle it
         assert await read_by(settled_put()) == [True]
         assert await read_by(users.put(User(user_id="u1", email="a@example.com", name="Ada"))) == [True]
         assert await read_by(users.update(by_key, User.email.set("b@example.com"))) == [True, True]
@@ -1509,7 +1514,7 @@ async def test_a_hook_that_fails_after_a_settling_write_leaves_the_instance_as_s
         if fails and fails.pop():
             raise dynamoxy.ValidationError("the hook's")
 
-    with pytest.raises(dynamoxy.ValidationError, match="the hook's"):
+    with pytest.raises(dynamoxy.AfterHookError, match="the hook's"):
         await memos.update(memo, Memo.note.set("2"))
     assert memo.note == "2"
     memo.seen = 1

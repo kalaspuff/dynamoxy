@@ -315,7 +315,10 @@ class Booking(dynamoxy.Model, table="bookings"):
 
 The other hook points are `before_update`, `before_delete` and `after_delete`. Hooks run in
 repositories and transactions alike; writes by key run none. `before_update` hooks can abort, but
-the update only writes its actions, so changes they make to the instance are not stored. Client
+the update only writes its actions, so changes they make to the instance are not stored. `after_*`
+hooks run when the write is done: a dynamoxy error of one reaches the caller as `AfterHookError`
+(never `.retryable`; `.error` is the hook's), so don't make the write again; your own exceptions
+pass through. Around a failed `before_*` hook you get the hook's error, and the write was not made. Client
 hooks apply to any model and receive a `HookContext` (operation, model, client):
 
 <!-- example: setup
@@ -811,7 +814,9 @@ key), and `.error` holds the request's error; only the writes that were made upd
 instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
 validation raised) keeps the other writes queued; what its `UnprocessedItemsError` reports is no
 longer queued. A block that raises writes nothing more (also no automatic flush of what other tasks
-queue afterwards); `await batch.flush()` writes what is still queued. Tasks can share a writer: a
+queue afterwards); `await batch.flush()` writes what is still queued. That includes a block stopped by the
+`AfterHookError` of an `after_*` hook: its flush was written, the rest was not, and writing the whole
+block again is safe while nobody else changed the items. Tasks can share a writer: a
 flush waits for an earlier one still sending the same key, so the last write queued wins.
 
 A put (`put()`, batch puts) replaces the whole item, attributes that other writers set by
@@ -1304,7 +1309,8 @@ invalid input with), `ItemDecodeError` (stored data that does not fit its model)
 `ItemAlreadyExistsError` of a `tx.create()` is a 409 too; it is not a
 `ConditionalCheckFailedError` itself; `.errors` is empty for conflicts and throttling, a 503 when
 `.retryable`), `WriteOutcomeUnknownError` to 504 (the write may have been applied: the caller
-repeats it with the same `token=` or idempotency key, or reads) and other errors to 503 when
+repeats it with the same `token=` or idempotency key, or reads), `AfterHookError` to 500 (the write
+was applied, a hook of it failed) and other errors to 503 when
 `.retryable`, else 500 (section 14; docs/guides/patterns.md has the handler). Measure what a request costs with
 `dynamoxy.collect()` (section 15) and expose it in logs.
 
@@ -1568,10 +1574,11 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   `client.transaction()` commits that put or update a model item, and `repair_unique()` fixes.
   Table operations check the table: a `create_tables()`, `delete_table()`, index or TTL change
   that its own lost attempt applied succeeds.
-- Otherwise (another writer wrote in between, other deletes, transactions that only delete or
-  check, the dict-level API, models declared with `write_ids=False`, `create_backup()` and
-  restores) the call raises `WriteOutcomeUnknownError`, never a conflict error or a retryable
-  `ThrottlingError`/`InternalServerError`: read the item (`.item`), then decide.
+- Otherwise (another writer wrote in between, other deletes, transactions that delete and
+  put or update nothing, the dict-level API, models declared with `write_ids=False`, `create_backup()` and
+  restores) the call raises `WriteOutcomeUnknownError`, never a conflict error, a retryable
+  `ThrottlingError`/`InternalServerError`, or the `AccessDeniedError` of a token that expired before a
+  later attempt: read the item (`.item`), then decide.
 - A cancelled call (`asyncio.timeout()`, a disconnected client, a failed `TaskGroup` sibling)
   raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
   wrote nothing; cut after, it may have been applied (guards stay consistent with their items). The
@@ -1625,7 +1632,7 @@ DynamoxyError
 │   ├── ConditionalCheckFailedError (ItemAlreadyExistsError, VersionConflictError, UniqueConstraintError)
 │   ├── TransactionCanceledError, ThrottlingError (.reasons), ResourceNotFoundError, ClockSkewError, ...
 ├── UnprocessedItemsError
-├── TransportError, WriteOutcomeUnknownError
+├── TransportError, WriteOutcomeUnknownError, AfterHookError (.hook, .error)
 └── ConfigurationError, CredentialsError, ShutdownError
 ```
 
@@ -1649,6 +1656,7 @@ DynamoxyError
 | `ItemDecodeError` | A stored item does not match its model (another type, a fraction in an `int`) | A server error (500), not the caller's input: fix the data, or declare the stored types (`int \| str`) |
 | `TransportError` | Network failure or timeout (retried first); a failure to connect names the endpoint and the cause (`cannot connect to http://localhost:8000: Connection refused`) | Retry later, or fix `endpoint_url` |
 | `WriteOutcomeUnknownError` | A write may have been applied, and no answer said whether (`.item`; not `.retryable`, and no `TransportError`); or an update with `token=` was, and reading its item back failed (`refresh()` the instance: until then its `save()`, `put()` and batch puts raise `ConditionalCheckFailedError`) | Answer 504. Repeat the call with the same `token=`, or read the item, then decide; never repeat an increment blindly |
+| `AfterHookError` | The write was applied, then an `after_*` hook of it failed with a dynamoxy error (`.error`, `.hook`, `.function`, `.key`) | Never make the write again, also when `.error.retryable`: do the hook's work. Answer 500 |
 | `CredentialsError`, `AccessDeniedError` | Missing credentials; missing IAM permissions, or expired or invalid credentials | Fix configuration |
 | `ClockSkewError` | DynamoDB refused the signature because the host's clock is more than 5 minutes off (retried once first; `.retryable` is false once that retry was refused too) | Synchronize the clock (NTP) |
 | `ShutdownError` | The client was closed, or the interpreter is exiting | Create a new client |

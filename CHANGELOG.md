@@ -104,6 +104,12 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   item, and answer a 504 rather than a 503. Where the two shared a handler on purpose, write
   `except (dynamoxy.TransportError, dynamoxy.WriteOutcomeUnknownError)`. `.item`, `.retryable` (`False`) and the
   message are unchanged ([ADR 0053](docs/adr/0053-an-unknown-outcome-is-no-transport-error.md)).
+- **A dynamoxy error of an `after_*` hook is raised as `AfterHookError`**: `except dynamoxy.TransportError`,
+  `except dynamoxy.ConditionalCheckFailedError` or `except dynamoxy.ValidationError` around a write does not catch what its
+  `after_save`, `after_update` or `after_delete` hooks raise any more (nor an `after_load` hook on the item the
+  write returned), because the write was applied. Where you handled a hook's error there, catch
+  `dynamoxy.AfterHookError` and look at `.error`; never make the write again for it. Exceptions that are not
+  dynamoxy's are raised as before ([ADR 0054](docs/adr/0054-an-after-hooks-error-is-not-the-writes.md)).
 - **An instance behind its item refuses `save()`, `put()` and batch puts**, before anything is sent, with
   `ConditionalCheckFailedError` (`VersionConflictError` for a model with a version): an earlier write of it
   was applied, and its item could not be read back or loaded. That call may have returned normally (an
@@ -609,6 +615,20 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An `after_save` hook that raised a plain `ConditionalCheckFailedError` (of a write of its own) on
   a model with unique attributes was taken for a conflict of the write it followed, which was made
   again with its hooks, several times. The hook's error is raised after the one write.
+- A dynamoxy error raised in an `after_save`, `after_update` or `after_delete` hook, or in an `after_load`
+  hook on the item a write returned, looked like the write's own: code that tried again after the
+  `TransportError` of a hook's own call applied the write twice. The caller gets an `AfterHookError`, which is not
+  `.retryable`, says that the write was applied and which hook failed, and holds the hook's error in
+  `.error` (see [Upgrading](#upgrading-to-090))
+  ([ADR 0054](docs/adr/0054-an-after-hooks-error-is-not-the-writes.md)).
+- A write whose answer was lost and whose next attempt was refused (a token that expired in between,
+  permissions, a missing table, a limit) was reported as refused although it may have been applied. It settles
+  by its write id as after a timeout, or raises `WriteOutcomeUnknownError` with the refusal in its message
+  ([ADR 0055](docs/adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)).
+- `patch(key, {})` and a transaction that only checks conditions write nothing, and no longer raise
+  `WriteOutcomeUnknownError` after a lost answer.
+- A `delete()` that settled an earlier write of the instance, and whose `after_delete` hook failed, left the
+  instance as if it were still stored.
 - A model of a `SortKeyPrefix` that another model's longer one starts with (`"order#"` next to
   `"order#line#"`) read that model's items as its own, in queries, scans, counts, reads by key,
   `from_item()`, collections and `streams.changes()` without the other model, and could overwrite
@@ -723,7 +743,8 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `IdempotentParameterMismatchError` no longer passes for proof that a write was made. DynamoDB keeps the token of a
   transaction it canceled, too, so a repeat of a refused write gets it although nothing was written. Its message now
   names what it may mean, and the guide's handler, which answered 200 for a withdrawal that had been refused, answers a
-  409. Check your handlers: a write that may be refused and sent again needs a record of the request instead of a `token=`
+  409. A repeated delete with a condition or a version, planned anew, gets the error too when its item is gone: another
+  writer may have deleted it. Check your handlers: a write that may be refused and sent again needs a record of the request instead of a `token=`
   ([ADR 0056](docs/adr/0056-what-a-used-token-says.md)).
 - A write with a `token=` that dynamoxy or its caller made again after a version conflict was refused with
   `IdempotentParameterMismatchError` for ten minutes, though it had not been applied: an `update()` or `delete()` of an

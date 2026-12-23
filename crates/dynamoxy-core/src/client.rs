@@ -49,7 +49,7 @@ use crate::backend::{Attempt, Backend};
 use crate::config::ClientConfig;
 use crate::error::{Error, ErrorKind, Result, ServiceError};
 use crate::events::{Event, EventBus, EventKind};
-use crate::expr::{Placeholders, is_idempotent, parse_update};
+use crate::expr::{Condition, ExpressionKind, PathElement, Placeholders, is_idempotent, parse_condition, parse_update};
 use crate::metrics::{Metrics, Operation};
 use crate::retry::{RETRY_COST, RetryBudget, THROTTLING_RETRY_COST, backoff, backoff_at_least, throttle_backoff};
 use crate::types::{
@@ -60,8 +60,9 @@ use crate::types::{
     IndexDescription, IndexStatus, KeySchema, KeysAndAttributes, ListBackupsInput, ListBackupsOutput, ListTablesInput,
     ListTablesOutput, ListTagsOutput, Projection, PutItemInput, QueryInput, QueryOutput, RestoreTableFromBackupInput,
     RestoreTableToPointInTimeInput, ReturnConsumedCapacity, ReturnValues, ScanInput, TableDescription, TableStatus,
-    TimeToLiveDescription, TimeToLiveStatus, TransactGetItemsInput, TransactGetItemsOutput, TransactWriteItemsInput,
-    TransactWriteItemsOutput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput, WriteItemOutput, WriteRequest,
+    TimeToLiveDescription, TimeToLiveStatus, TransactGetItemsInput, TransactGetItemsOutput, TransactWriteItem,
+    TransactWriteItemsInput, TransactWriteItemsOutput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput,
+    WriteItemOutput, WriteRequest,
 };
 use crate::value::{BATCH_GET_RESPONSE_LIMIT, Item, MAX_ITEM_SIZE, item_size};
 
@@ -566,11 +567,27 @@ impl<T> Safety<T> {
 }
 
 /// Whether a failure says nothing about an earlier attempt: no answer came (a timeout, a lost
-/// connection, a 5xx, an answer that cannot be read), or DynamoDB refused this attempt only
-/// (throttling, conflicts, a signature refused for the clock, also when retrying it cannot help).
+/// connection, a 5xx, an answer that cannot be read), or DynamoDB refused this attempt only, for
+/// what may have changed since the earlier one: throttling, conflicts, credentials (an expired
+/// token), permissions, the clock, a table that is gone, a limit, a code dynamoxy does not know.
+///
+/// The refusals that do tell are those the earlier attempt would have met too, or that DynamoDB
+/// gives only once it has looked for the earlier one: a request that is invalid as it is, a used
+/// token with other parameters and a canceled transaction (its token would have returned the
+/// earlier one's result), and a failed condition, which [`settle_item_write`] judges by itself.
 fn answers_nothing(error: &Error) -> bool {
     match error {
-        Error::Service(service) => service.is_retryable() || service.kind == ErrorKind::ClockSkew,
+        Error::Service(service) => {
+            service.is_retryable()
+                || !matches!(
+                    service.kind,
+                    ErrorKind::Validation
+                        | ErrorKind::ConditionalCheckFailed
+                        | ErrorKind::DuplicateItem
+                        | ErrorKind::TransactionCanceled
+                        | ErrorKind::IdempotentParameterMismatch
+                )
+        }
         Error::OutcomeUnknown { .. } | Error::Config(_) => false,
         Error::Validation(_) | Error::Transport { .. } | Error::Credentials(_) | Error::Shutdown => true,
     }
@@ -599,12 +616,24 @@ fn settle_item_write(result: &Result<WriteItemOutput>, old_values: OldValues) ->
     }
 }
 
+/// Whether the answer to an update settles nothing: also a `ValidationException`, which may be
+/// about the item (a path that another writer removed, an operand of another type) and not the
+/// request, so the earlier attempt may have been applied.
+fn settle_item_update(result: &Result<WriteItemOutput>, old_values: OldValues) -> Option<Unsettled> {
+    match result {
+        Err(error) if error.kind() == Some(ErrorKind::Validation) => Some(Unsettled::NoAnswer(reason(error))),
+        _ => settle_item_write(result, old_values),
+    }
+}
+
 /// Whether the answer to a PartiQL write settles nothing.
 fn settle_statement(result: &Result<ExecuteStatementOutput>, old_values: OldValues) -> Option<Unsettled> {
     match result {
         Err(error) if matches!(error.kind(), Some(ErrorKind::ConditionalCheckFailed | ErrorKind::DuplicateItem)) => {
             Some(Unsettled::Condition(error.as_service().and_then(|service| service.item.clone())))
         }
+        // As for an update (`settle_item_update`).
+        Err(error) if error.kind() == Some(ErrorKind::Validation) => Some(Unsettled::NoAnswer(reason(error))),
         Ok(output) if old_values == OldValues::Present && !output.items.is_empty() => {
             Some(Unsettled::OldValues(output.items.first().cloned()))
         }
@@ -618,6 +647,24 @@ fn item_write(resend: bool, old_values: OldValues) -> Safety<WriteItemOutput> {
     Safety { resend, settle: Some(settle_item_write), old_values, writes: None, twice: None, lookup: false }
 }
 
+/// Whether an update changes nothing: it has no actions, and its condition requires the item (an
+/// `UpdateItem` without actions creates a missing one). Its outcome is never unknown, like a read's.
+fn writes_nothing(input: &UpdateItemInput) -> bool {
+    fn requires_item(condition: &Condition, key: &Item) -> bool {
+        match condition {
+            Condition::AttributeExists(path) => {
+                matches!(path.0.as_slice(), [PathElement::Name(name)] if key.contains_key(name))
+            }
+            Condition::And(left, right) => requires_item(left, key) || requires_item(right, key),
+            _ => false,
+        }
+    }
+    let (None, Some(text)) = (&input.update_expression, &input.condition_expression) else { return false };
+    let mut placeholders = Placeholders::new(&input.expression_attribute_names, &input.expression_attribute_values);
+    parse_condition(ExpressionKind::Condition, text, &mut placeholders)
+        .is_ok_and(|condition| requires_item(&condition, &input.key))
+}
+
 /// What a failed attempt says, for messages.
 fn reason(error: &Error) -> String {
     match error {
@@ -628,17 +675,17 @@ fn reason(error: &Error) -> String {
 }
 
 /// DynamoDB's refusal of a control-plane request after an attempt that may have been applied:
-/// an answer the earlier attempt may have caused (retryable failures answer nothing).
+/// an answer the earlier attempt may have caused (retryable failures and clock skew are none).
 fn refusal<T>(result: &Result<T>) -> Option<&ServiceError> {
     match result {
-        Err(error) if !answers_nothing(error) => error.as_service(),
+        Err(error) if !error.is_retryable() && error.kind() != Some(ErrorKind::ClockSkew) => error.as_service(),
         _ => None,
     }
 }
 
-/// Whether a control-plane call ended without an answer after an attempt that may have been
-/// applied: the last attempt may have been applied itself, or later ones failed with retryable
-/// errors that say nothing about it.
+/// Whether a control-plane call ended without an answer about an attempt that may have been
+/// applied: the last attempt may have been applied itself, or later ones failed with errors that
+/// say nothing about it.
 fn no_answer<T>(result: &Result<T>) -> bool {
     matches!(result, Err(error) if answers_nothing(error))
 }
@@ -646,8 +693,8 @@ fn no_answer<T>(result: &Result<T>) -> bool {
 /// The outcome of a control-plane request that could not be settled by looking at the resource.
 fn unsettled<T>(operation: Operation, earlier: &str, result: &Result<T>, lookup: &str, failed: &Error) -> Error {
     let ended = match result {
-        Err(error) if no_answer(result) => format!("no later attempt answered whether it was ({})", reason(error)),
-        Err(error) => format!("the next attempt was refused ({})", reason(error)),
+        Err(error) if refusal(result).is_some() => format!("a later attempt was refused ({})", reason(error)),
+        Err(error) => format!("no later attempt answered whether it was ({})", reason(error)),
         Ok(_) => "the next attempt succeeded".to_owned(),
     };
     Error::OutcomeUnknown {
@@ -1335,6 +1382,9 @@ impl Client {
     /// is idempotent ([`is_idempotent`]).
     pub async fn update_item(&self, input: UpdateItemInput) -> Call<WriteItemOutput> {
         let table = input.table_name.clone();
+        if writes_nothing(&input) {
+            return call!(self, UpdateItem, Some(&table), update_item(input); Safety::resendable());
+        }
         let resend = match &input.update_expression {
             None => true,
             Some(text) => {
@@ -1347,7 +1397,8 @@ impl Client {
             ReturnValues::AllOld | ReturnValues::UpdatedOld => OldValues::Present,
             _ => OldValues::Trusted,
         };
-        call!(self, UpdateItem, Some(&table), update_item(input); item_write(resend, old_values))
+        call!(self, UpdateItem, Some(&table), update_item(input);
+            Safety { settle: Some(settle_item_update), ..item_write(resend, old_values) })
     }
 
     /// `DeleteItem`.
@@ -1431,13 +1482,15 @@ impl Client {
     }
 
     /// `TransactWriteItems`. Without a client request token one is generated, so that retries
-    /// are idempotent.
+    /// are idempotent. The outcome of one that only checks conditions is never unknown, like a read's.
     pub async fn transact_write_items(&self, mut input: TransactWriteItemsInput) -> Call<TransactWriteItemsOutput> {
         if input.client_request_token.is_none() {
             input.client_request_token = Some(request_token());
         }
         let table = input.transact_items.first().map(|item| item.target().table_name.clone());
-        call!(self, TransactWriteItems, table.as_deref(), transact_write_items(input); Safety::transaction())
+        let checks = input.transact_items.iter().all(|item| matches!(item, TransactWriteItem::ConditionCheck { .. }));
+        let safety = if checks { Safety::resendable() } else { Safety::transaction() };
+        call!(self, TransactWriteItems, table.as_deref(), transact_write_items(input); safety)
     }
 
     /// `ExecuteStatement` (PartiQL). Writes are classified like item writes, by the statement's effect.
@@ -1498,7 +1551,15 @@ impl Client {
         if input.client_request_token.is_none() && writes {
             input.client_request_token = Some(request_token());
         }
-        let safety = if writes { Safety { writes: Some(true), ..Safety::transaction() } } else { Safety::resendable() };
+        // `EXISTS(SELECT ...)` checks a condition, as a transaction's `ConditionCheck` does.
+        let checks = input.transact_statements.iter().all(|statement| {
+            statement.statement.trim_start().get(..6).is_some_and(|word| word.eq_ignore_ascii_case("EXISTS"))
+        });
+        let safety = match (writes, checks) {
+            (false, _) => Safety::resendable(),
+            (true, true) => Safety { writes: Some(true), ..Safety::resendable() },
+            (true, false) => Safety { writes: Some(true), ..Safety::transaction() },
+        };
         call!(self, ExecuteTransaction, None, execute_transaction(input); safety)
     }
 
@@ -1845,8 +1906,7 @@ impl Client {
         result: Result<TableDescription>,
         earlier: String,
     ) -> Result<TableDescription> {
-        let refused = refusal(&result).is_some_and(|refused| refused.kind == ErrorKind::ResourceInUse);
-        if !refused && !no_answer(&result) {
+        if !no_answer(&result) {
             return result;
         }
         match self.describe_table_as(&request.table_name, Safety::lookup()).await.result {
