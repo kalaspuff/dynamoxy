@@ -1512,7 +1512,7 @@ result = await members.rewrite(
 print(result.read, result.written, result.skipped, result.failed)
 ```
 
-- For a dry run, return `None` in the transform and in `on_decode_error`, and count there. Items written get a new `updated_at()`, unless `keep_updated_at=True`.
+- For a dry run, return `None` in the transform and in `on_decode_error`, and count there. Written items get a new `updated_at()`, unless `keep_updated_at=True`.
 - Store the `cursor` of the `RewriteResult` that `on_progress` (sync or async) is given after each page, which may hold
   no item of the model (guard items); after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: functions must bear running twice on one.
@@ -1815,11 +1815,11 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
 - `testing.inject_fault(client, operation="PutItem", error="throttling", times=2)`: throttling,
   server errors (`"internal"`), `latency=0.5`, unprocessed batch items (`unprocessed=True`),
   lost responses of applied writes (`lose_response=True`) and connections refused before anything is
-  sent (`refuse_connection=True`), one kind in a call; `error="conflict"` on `TransactWriteItems` cancels a
+  sent (`refuse_connection=True`), one per call; `error="conflict"` on `TransactWriteItems` cancels a
   transaction as another writer's does. Faults belong to the store (`client.store`), are used in the order injected, and
   `testing.clear_faults(client)` drops the rest. `inject_fault()` returns the fault
-  (`fault.triggered` calls affected, `fault.pending`, `fault.cancel()`), and
-  `testing.pending_faults(client)` those still waiting: assert that a fault fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
+  (`fault.triggered` calls affected, `fault.pending`, `fault.cancel()`),
+  `testing.pending_faults(client)` those waiting: assert that one fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
   `table=User` names a model's table. A lost response followed by throttling
   of every retry (`times=3`) makes an unknown outcome, which a model write settles by a `GetItem`:
   throttle that too (`times=None`) for a `WriteOutcomeUnknownError` (section 13). `create()`, `save()` and `put()` send a `PutItem`,
