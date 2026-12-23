@@ -93,7 +93,6 @@ fn backoff(first: Duration, failures: u32) -> Duration {
 }
 
 /// Credentials in hand.
-#[derive(Debug)]
 struct Held {
     identity: Identity,
     /// Counts the credentials of a client: a refusal tells which ones it is about.
@@ -108,6 +107,13 @@ struct Held {
     outlast: bool,
     /// DynamoDB refused them, and they were not loaded again yet.
     refused: bool,
+}
+
+impl fmt::Debug for Held {
+    // Not the key, which holds the session token.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Held").field("number", &self.number).field("until", &self.until).finish_non_exhaustive()
+    }
 }
 
 /// One load, which any number of calls wait for.

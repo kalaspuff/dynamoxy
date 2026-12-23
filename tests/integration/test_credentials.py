@@ -182,6 +182,7 @@ SAYS_A_SECRET = f"import sys; sys.stderr.write('{SECRET}'); print('{SECRET}'); s
         ("instance", "down", True, r"the EC2 instance metadata service at 127\.0\.0\.1:\d+ answered 500"),
         ("sso", "denied", False, "run `aws sso login`"),
         ("sso-expired", "ok", False, "run `aws sso login`"),
+        ("sso-legacy-signed-out", "ok", False, "run `aws sso login`"),
         ("unreachable", "ok", True, f"the container credentials endpoint at .* {UNREACHABLE}"),
         ("forbidden-url", "ok", False, "AWS_CONTAINER_CREDENTIALS_FULL_URI .* cannot be used"),
         ("no-token-file", "ok", False, "a file with a token .* cannot be read"),
@@ -216,6 +217,12 @@ async def test_failures_say_what_to_do_and_no_secret(
             environment.use_sso()
             for path in (environment.home / ".aws" / "sso" / "cache").iterdir():
                 path.unlink()
+        case "sso-legacy-signed-out":  # a profile without an sso-session section
+            environment.config(
+                "[profile app]\nsso_region = eu-west-1\nsso_start_url = https://corp.awsapps.com/start\n"
+                "sso_account_id = 123456789012\nsso_role_name = app\n"
+            )
+            environment.setenv("AWS_PROFILE", "app")
         case "process-fails":
             environment.use_process(SAYS_A_SECRET + "3)")
         case "process-babbles":

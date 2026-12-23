@@ -449,3 +449,12 @@ async fn a_failure_is_told_to_calls_that_time_out_waiting_for_the_next_load() {
     attempt.run(async { assert!(cache.awaited().await.is_ok()) }).await;
     assert_eq!(attempt.awaited_credentials(), None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn debug_output_holds_no_secret() {
+    let (cache, _) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    let shown = format!("{cache:?}");
+    assert!(shown.contains("Held"), "{shown}");
+    assert!(!shown.contains("token-1") && !shown.contains("\"secret\""), "{shown}");
+}
