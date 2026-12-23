@@ -209,7 +209,7 @@ def a(n, **k): return (All, dict(pk="a", sk=n, **k))
 SAMPLES={
  "all_min": a(1),
  "scalars": a(2,s="héllo ☃ \x00\U0001F600",i=-5,f=1.5,dec=Decimal("1.50"),b=True,by=b"\x00\xff"),
- "datetimes": a(3,dt=T,dtz=T,dte=T,dtm=T,day=date(2026,2,28),td=timedelta(days=-1,microseconds=1),ldt=[T,T.astimezone(timezone(timedelta(hours=5,minutes=30)))],exp=T),
+ "datetimes": a(3,dt=T,dtz=T,dte=T,dtm=T,day=date(2026,2,28),td=timedelta(days=-1,microseconds=1),ldt=[T,T.astimezone(timezone(timedelta(hours=5,minutes=30)))],exp=T.replace(year=2032)),
  "dates_low": a(4,dt=datetime(1,1,1,tzinfo=UTC),dtz=datetime(1,1,1,tzinfo=UTC),dte=datetime(1,1,1,tzinfo=UTC),dtm=datetime(1,1,1,tzinfo=UTC),day=date.min,td=timedelta.min),
  "dates_high": a(5,dt=datetime.max.replace(tzinfo=UTC),dtz=datetime.max.replace(tzinfo=UTC),dte=datetime.max.replace(tzinfo=UTC),dtm=datetime.max.replace(tzinfo=UTC),day=date.max,td=timedelta.max),
  "date_before_1970": a(6,dte=datetime(1969,12,31,23,59,59,500000,tzinfo=UTC),dtm=datetime(1969,12,31,23,59,59,999999,tzinfo=UTC)),
@@ -233,7 +233,7 @@ SAMPLES={
  "e": (E,dict(at=T,sk=Decimal("1.50"))),
  "e2": (E,dict(at=T,sk=Decimal("-1E-10"))),
  "k": (K,dict(u=UU,d=date(2026,1,1))),
- "k2": (K,dict(u=UU,d=date(2026,1,2),exp=T)),
+ "k2": (K,dict(u=UU,d=date(2026,1,2),exp=T.replace(year=2032))),
  "u_min": (U,dict(uid="1",email="a@x")),
  "u_full": (U,dict(uid="2",email="B@x é",num=5,dec=Decimal("5.0"),raw=b"\x00\xff",day=T)),
  "u_sep": (U,dict(uid="9",email="s#@x")),
@@ -251,7 +251,7 @@ SAMPLES={
  "plan": (Plan,dict(pid="p1",sk="plan")),
  "rest": (Rest,dict(pid="p1",sk="zzz")),
  "p_min": (P,dict(pid="p1",handle="h1")),
- "p_full": (P,lambda: dict(pid="p2",num=12,handle="h2",ALI="alias",stored=9,addr=Addr(street="s",at=T,zips=[1],tags={"t"}),addrs={"home":Addr(street="")},free=Free(a=1,extra1={"x":[1,2.5]},extra2="y"),tags=Tags(["a","b"]),credit=Decimal("10.10"),fs=frozenset({2,1}),color=Color.BLUE,js={"b":1,"a":None},anyv=[1,"a"],exp=T)),
+ "p_full": (P,lambda: dict(pid="p2",num=12,handle="h2",ALI="alias",stored=9,addr=Addr(street="s",at=T,zips=[1],tags={"t"}),addrs={"home":Addr(street="")},free=Free(a=1,extra1={"x":[1,2.5]},extra2="y"),tags=Tags(["a","b"]),credit=Decimal("10.10"),fs=frozenset({2,1}),color=Color.BLUE,js={"b":1,"a":None},anyv=[1,"a"],exp=T.replace(year=2032))),
  "px": (PX,lambda: dict(pid="1",color=Color.BLUE,free=Free(a=2,more=1),bonus=5,bmap={"a":[1]})),
 }
 UNDECLARED={"legacy_attr":{"M":{"a":{"NS":["1","2"]},"b":{"NULL":True},"c":{"L":[{"B":"AAE="}]}}},"legacy_n":{"N":"1.50"}}
