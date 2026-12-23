@@ -549,7 +549,8 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   them, which raised `ValueError` (or `TypeError`, from a JSON field).
 - A naive `datetime` in an instance of a nested pydantic model, or given to a path into a list or map
   (`Model.times[0] == value`, `Model.marks["start"].set(value)`), was taken for a time in the time zone of
-  the process and stored so. It raises `ValidationError`, as naive datetimes of fields do.
+  the process and stored so. It raises `ValidationError`, as naive datetimes of fields do. The error of a
+  value refused as it is encoded names its field in every write.
 
 ### Performance
 

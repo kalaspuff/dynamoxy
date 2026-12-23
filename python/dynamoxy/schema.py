@@ -48,7 +48,7 @@ from dynamoxy.codecs import (
     resolve_codec,
 )
 from dynamoxy.constraints import GUARD_PREFIX
-from dynamoxy.errors import FieldError, ItemDecodeError, validation_error
+from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, validation_error
 from dynamoxy.expressions import Condition, KeyValue, Path
 
 if TYPE_CHECKING:
@@ -1525,12 +1525,33 @@ class ModelSchema:
                 if spec.role is not None:
                     self._missing_key(spec, values)
                 continue
-            encoded = encode(value)
+            try:
+                encoded = encode(value)
+            except ValidationError as error:
+                raise self._refused(spec, value, error) from None
             if encoded is not None:
                 item[attribute] = encoded
         if include_type and self.type_attribute is not None and self.entity is not None:
             item[self.type_attribute] = self.entity
         return item
+
+    def encode_field(self, spec: FieldSpec, value: Any) -> Any:
+        """``value`` of a field in its stored form.
+
+        Raises:
+            ValidationError: The codec refuses the value as it encodes it (a naive datetime in an
+                instance of a nested pydantic model); the message and ``.errors`` name the field.
+        """
+        try:
+            return spec.codec.encode(value)
+        except ValidationError as error:
+            raise self._refused(spec, value, error) from None
+
+    def _refused(self, spec: FieldSpec, value: Any, error: ValidationError) -> ValidationError:
+        """``error`` of encoding ``value``, with the name of its field."""
+        return validation_error(
+            f"{self.model.__name__}.{spec.name}: {error}", [FieldError(spec.name, str(error), value)]
+        )
 
     def _missing_key(self, spec: FieldSpec, values: Mapping[str, Any]) -> typing.NoReturn:
         missing = spec.template.missing(values, self.codecs) if spec.template is not None else []

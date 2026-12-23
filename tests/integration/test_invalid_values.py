@@ -276,6 +276,33 @@ async def test_nested_datetimes_that_cannot_be_stored_raise_validation_error(
     assert await shifts.scan().all() == [stored]
 
 
+class Rota(Model, table="shifts-overflow"):
+    shift_id: Attr[str] = partition_key()
+    span: Attr[Span] = field(default_factory=lambda: Span(begins=datetime(2026, 1, 1)))
+    notes: Attr[str] = field(default="")
+
+
+async def test_writes_name_the_field_whose_nested_datetime_is_refused(client: dynamoxy.Client) -> None:
+    await client.create_tables(Shift)
+    shifts, rotas = client.model(Shift), client.model(Rota)
+    naive = Span(begins=datetime(2026, 1, 1))
+    changed = await shifts.create(Shift(shift_id="s1"))
+    changed.span = naive
+    for model, call in (
+        ("Shift", lambda: shifts.create(Shift(shift_id="s2", span=naive))),
+        ("Shift", lambda: shifts.put(Shift(shift_id="s2", span=naive))),
+        ("Shift", lambda: shifts.save(changed)),
+        ("Shift", lambda: shifts.batch_put([Shift(shift_id="s2", span=naive)])),
+        ("Shift", lambda: shifts.update(changed, Shift.span.set(naive))),
+        ("Shift", lambda: shifts.scan().filter(Shift.span == naive).all()),
+        ("Rota", lambda: rotas.create(Rota(shift_id="s2"))),
+        ("Rota", lambda: rotas.update(Rota.key(Rota.shift_id.eq("s2")), Rota.notes.set("x"), upsert=True)),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=rf"^{model}\.span: Span\.begins: naive datetimes") as caught:
+            await call()
+        assert [error.path for error in caught.value.errors] == ["span"]
+
+
 class Ratio(RootModel[float]):
     pass
 

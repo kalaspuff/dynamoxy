@@ -2050,7 +2050,7 @@ class Repository[M]:
                 if spec.name in removed:
                     continue  # the action stores nothing, whatever the field reads back
                 if checked is not None and checked != literals[spec.name]:  # a validator normalized it
-                    encoded = spec.codec.encode(checked)
+                    encoded = schema.encode_field(spec, checked)
                     if encoded is None:  # to a value stored as no attribute (an empty set)
                         literals[spec.name] = self._after_removal(spec)
                         removed.add(spec.name)
@@ -2434,7 +2434,7 @@ class Repository[M]:
                     f"{model}.{spec.name} is unique: an upsert that may create the item must set it in the "
                     f"actions ({model}.{spec.name}.set(...)) so dynamoxy can write its guard item"
                 )
-            encoded = spec.codec.encode(value)
+            encoded = schema.encode_field(spec, value)
             if encoded is None or (isinstance(encoded, (set, frozenset)) and not encoded):
                 continue
             actions.append(schema._path(spec.attribute).set_if_not_exists(encoded))

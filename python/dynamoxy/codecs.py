@@ -55,7 +55,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, override
 
 from dynamoxy._utils import number_out_of_range
-from dynamoxy.errors import validation_error
+from dynamoxy.errors import ValidationError, validation_error
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1281,7 +1281,10 @@ class DocumentCodec(Codec[Any]):
     def encode(self, value: Any) -> dict[str, Any]:
         if self._exact and type(value) is not self.model and isinstance(value, self.model):
             raise validation_error(str(self._subclass_error(value)))
-        encoded = self._schema().encode(value, include_type=False)
+        try:
+            encoded = self._schema().encode(value, include_type=False)
+        except ValidationError as error:  # without its .errors, whose paths are the nested model's
+            raise validation_error(str(error)) from None  # the field that holds it adds its own name
         undeclared = getattr(value, "__dict__", {}).get(_UNDECLARED)
         return {**undeclared, **encoded} if undeclared else encoded
 
