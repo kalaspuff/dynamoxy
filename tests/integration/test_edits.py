@@ -1,0 +1,518 @@
+"""What ``rewrite()`` and a ``patch()`` with rules share: they write what changed, on the item as read (ADR 0057)."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import warnings
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from typing import Annotated, Any
+
+import pydantic
+import pytest
+
+import dynamoxy
+from dynamoxy import (
+    ALL_FIELDS,
+    Attr,
+    F,
+    GlobalIndex,
+    Model,
+    PartitionKey,
+    PydanticModel,
+    Repository,
+    field,
+    partition_key,
+    sort_key,
+)
+
+
+class Ticket(Model, table="edit-tickets", entity="Ticket"):
+    """Every kind of field that a write maintains by itself."""
+
+    pk: Attr[str] = partition_key(template="TICKET#{ticket_id}")
+    sk: Attr[str] = sort_key(template="TICKET")
+    ticket_id: Attr[str]
+    title: Attr[str] = field(default="")
+    status: Attr[str] = field(default="open")
+    note: Attr[str | None] = field(default=None)
+    todo: Attr[str | None] = field(default=None)  # keys a sparse index
+    tags: Attr[set[str]] = field(default_factory=set)
+    code: Attr[str | None] = field(default=None, immutable=True)
+    by: Attr[str] = field(template="STATUS#{status}")
+    created_at: Attr[datetime] = dynamoxy.created_at()
+    updated_at: Attr[datetime] = dynamoxy.updated_at()
+
+    by_status = GlobalIndex("gsi1", partition_key=by)
+    by_todo = GlobalIndex("gsi2", partition_key=todo)
+
+    @dynamoxy.before_save
+    def tidy(self) -> None:
+        self.title = self.title.strip()
+        self.code = self.code or f"C-{self.ticket_id}"
+
+
+class Versioned(Ticket, table="edit-versioned", entity="Ticket"):
+    version: Attr[str] = dynamoxy.version()
+
+
+class Unique(Ticket, table="edit-unique", entity="Ticket"):
+    email: Attr[str | None] = field(default=None, unique=True)
+    version: Attr[str] = dynamoxy.version()
+
+
+class Unmarked(Ticket, table="edit-unmarked", entity="Ticket", write_ids=False):
+    """Nothing but its attributes tells that it was written."""
+
+
+MODELS: tuple[type[Ticket], ...] = (Ticket, Versioned, Unique, Unmarked)
+AUTOMATIC = {"_wid", "version", "updated_at"}
+KEY = {"pk": "TICKET#1", "sk": "TICKET"}
+
+type Change = Callable[[Repository[Any], dict[str, Any]], Awaitable[Any]]
+
+
+async def patch_by_key(tickets: Repository[Any], values: dict[str, Any]) -> Any:
+    return await tickets.patch(Ticket.ticket_id.eq("1"), values, fields=ALL_FIELDS)
+
+
+async def patch_instance(tickets: Repository[Any], values: dict[str, Any]) -> Any:
+    ticket = await tickets.get_or_raise(Ticket.ticket_id.eq("1"), consistent=True)
+    return await tickets.patch(ticket, values, fields=ALL_FIELDS)
+
+
+async def rewrite(tickets: Repository[Any], values: dict[str, Any]) -> Any:
+    def change(ticket: Any) -> Any:
+        for name, value in values.items():
+            setattr(ticket, name, value)
+        return ticket
+
+    return await tickets.rewrite(change, consistent=True)
+
+
+CHANGES: tuple[Change, ...] = (patch_by_key, patch_instance, rewrite)
+changing = pytest.mark.parametrize("change", CHANGES, ids=lambda change: change.__name__)
+modelled = pytest.mark.parametrize("model", MODELS, ids=lambda model: model.__name__)
+
+
+async def make(client: dynamoxy.Client, model: type[Any], **values: Any) -> Repository[Any]:
+    await client.create_tables(model)
+    tickets: Repository[Any] = client.model(model)
+    await tickets.create(model(ticket_id="1", **values))
+    return tickets
+
+
+async def raw(tickets: Repository[Any]) -> dict[str, Any] | None:
+    return await tickets.table.get(KEY, consistent=True)
+
+
+class Watch:
+    """The writes of a client, and what another writer does right before the first of them."""
+
+    def __init__(self, client: dynamoxy.Client, meanwhile: Callable[[], Awaitable[Any]] | None = None) -> None:
+        self.meanwhile = meanwhile
+        self.requests: list[dynamoxy.Request] = []
+        self.stop = client.use(self)
+
+    async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation in ("PutItem", "UpdateItem", "TransactWriteItems") and self.meanwhile is not None:
+            meanwhile, self.meanwhile = self.meanwhile, None
+            await meanwhile()
+            self.requests.clear()
+        self.requests.append(request)
+        return await call_next(request)
+
+    @property
+    def operations(self) -> list[str]:
+        return [request.operation for request in self.requests]
+
+    @property
+    def changed(self) -> set[str]:
+        """The attributes that the last request sets or removes."""
+        params = self.requests[-1].params
+        if "transact_items" in params:
+            (params,) = [item for item in params["transact_items"] if item.get("key") == KEY]
+        names = params["expression_attribute_names"]
+        return {name for placeholder, name in names.items() if placeholder in _words(params["update_expression"])}
+
+
+def _words(expression: str) -> set[str]:
+    return set(expression.replace(",", " ").split())
+
+
+@changing
+@modelled
+async def test_only_what_changed_is_written(client: dynamoxy.Client, model: type[Any], change: Change) -> None:
+    tickets = await make(client, model, title="a", note="n", todo="later", tags={"x"})
+    before = await raw(tickets)
+    assert before is not None
+    watch = Watch(client)
+    await change(tickets, {"title": " b ", "status": "done", "note": None, "todo": None})
+    watch.stop()
+    after = await raw(tickets)
+    assert after is not None
+    assert watch.changed - AUTOMATIC == {"title", "status", "by", "note", "todo"}
+    assert "PutItem" not in watch.operations
+    assert (after["title"], after["status"], after["by"]) == ("b", "done", "STATUS#done")
+    assert not {"note", "todo"} & after.keys(), "a sparse index does not hold the item any more"
+    assert after["updated_at"] > before["updated_at"]
+    for name in {"version", "_wid"} & after.keys():
+        assert after[name] != before[name]
+    same = {"ticket_id", "tags", "code", "created_at", "_type", "pk", "sk"}
+    assert {name: after[name] for name in same} == {name: before[name] for name in same}
+    assert await tickets.query(model.status.eq("done"), index=model.by_status).count() == 1
+
+
+@changing
+@modelled
+@pytest.mark.parametrize(
+    "values",
+    [{"title": " new "}, {"status": "done"}, {"note": None}, {"todo": "now"}, {"tags": set()}, {"tags": {"y"}}],
+    ids=lambda values: next(iter(values)),
+)
+async def test_the_item_is_as_save_leaves_it(
+    client: dynamoxy.Client, model: type[Any], change: Change, values: dict[str, Any]
+) -> None:
+    start: dict[str, Any] = {"title": "a", "note": "n", "todo": "later", "tags": {"x"}}
+    tickets = await make(client, model, **start)
+    saved = await tickets.get_or_raise(Ticket.ticket_id.eq("1"), consistent=True)
+    for name, value in values.items():
+        setattr(saved, name, value)
+    await saved.save()
+    expected = await raw(tickets)
+    await tickets.delete(Ticket.ticket_id.eq("1"))
+    await tickets.create(model(ticket_id="1", **start))
+    await change(tickets, values)
+    found = await raw(tickets)
+    assert expected is not None
+    assert found is not None
+    varying = {*AUTOMATIC, "created_at"}
+    assert expected.keys() == found.keys()
+    assert {n: v for n, v in found.items() if n not in varying} == {
+        n: v for n, v in expected.items() if n not in varying
+    }
+
+
+@changing
+async def test_a_unique_value_moves_its_guard(client: dynamoxy.Client, change: Change) -> None:
+    tickets = await make(client, Unique, email="a@x")
+    await change(tickets, {"email": "b@x"})
+    await tickets.create(Unique(ticket_id="2", email="a@x"))
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await change(tickets, {"email": "a@x"})
+    assert (await tickets.verify_unique()).ok
+    await tickets.delete(Ticket.ticket_id.eq("2"))
+    await change(tickets, {"email": None})
+    assert (await tickets.verify_unique()).ok
+    await tickets.create(Unique(ticket_id="2", email="b@x"))
+
+
+@changing
+@modelled
+async def test_an_attribute_that_no_field_declares_survives(
+    client: dynamoxy.Client, model: type[Any], change: Change
+) -> None:
+    """Another application adds it, between the read and the write, and leaves the write id and the version."""
+    tickets = await make(client, model, title="a")
+    watch = Watch(client, lambda: tickets.table.update(KEY, F("theirs").set({"n": 1})))
+    changed = await change(tickets, {"title": "b"})
+    watch.stop()
+    item = await raw(tickets)
+    assert item is not None
+    assert (item["title"], item["theirs"]) == ("b", {"n": 1})
+    assert len(watch.operations) == 1, "nothing that was read had changed"
+    if change is not rewrite and model is not Unique:  # (a transaction returns no item)
+        changed.title = "c"
+        await changed.save()
+        assert (await raw(tickets) or {})["theirs"] == {"n": 1}
+
+
+@changing
+@modelled
+@pytest.mark.parametrize("by", ["the model", "another application"])
+async def test_a_change_of_what_was_read_is_never_overwritten(
+    client: dynamoxy.Client, model: type[Any], change: Change, by: str
+) -> None:
+    tickets = await make(client, model, title="a", tags={"x"})
+    if by == "the model":
+        theirs = lambda: tickets.update(Ticket.ticket_id.eq("1"), model.tags.set({"y"}))  # noqa: E731
+    else:
+        theirs = lambda: tickets.table.update(KEY, F("tags").set({"y"}))  # noqa: E731
+    watch = Watch(client, theirs)
+    if by == "the model" and change is patch_instance and model in (Versioned, Unique):
+        with pytest.raises(dynamoxy.VersionConflictError):
+            await change(tickets, {"title": "b"})
+        assert (await raw(tickets) or {})["title"] == "a"
+        return
+    await change(tickets, {"title": "b"})
+    watch.stop()
+    item = await raw(tickets)
+    assert item is not None
+    assert (item["title"], item["tags"]) == ("b", {"y"})
+    write = "TransactWriteItems" if watch.operations[-1] == "TransactWriteItems" else "UpdateItem"
+    assert watch.operations == [write, "GetItem", write], "the item was read and changed again"
+
+
+@changing
+@modelled
+async def test_a_deleted_item_does_not_come_back(client: dynamoxy.Client, model: type[Any], change: Change) -> None:
+    tickets = await make(client, model, title="a")
+    Watch(client, lambda: tickets.delete(Ticket.ticket_id.eq("1")))
+    if change is rewrite:
+        result = await change(tickets, {"title": "b"})
+        assert (result.written, result.skipped) == (0, 1)
+    else:
+        gone = change is patch_instance and model in (Versioned, Unique)
+        with pytest.raises(dynamoxy.VersionConflictError if gone else dynamoxy.ItemNotFoundError):
+            await change(tickets, {"title": "b"})
+    assert await raw(tickets) is None
+
+
+@changing
+@modelled
+async def test_an_unchanged_item_costs_no_write(client: dynamoxy.Client, model: type[Any], change: Change) -> None:
+    tickets = await make(client, model, title="a", tags={"x", "y"})
+    before, ran = await raw(tickets), []
+    client.hook("after_save", model)(lambda ticket, context: ran.append(ticket))
+    watch = Watch(client)
+    result = await change(tickets, {"title": " a", "tags": {"y", "x"}, "note": None})
+    assert not {"PutItem", "UpdateItem", "TransactWriteItems"} & set(watch.operations)
+    assert (await raw(tickets), ran) == (before, [])
+    if change is rewrite:
+        assert (result.written, result.skipped) == (0, 1)
+    else:
+        assert result.title == "a"
+
+
+async def test_a_condition_is_checked_when_nothing_changes(client: dynamoxy.Client) -> None:
+    tickets = await make(client, Ticket, title="a")
+    before = await raw(tickets)
+    key = Ticket.ticket_id.eq("1")
+    await tickets.patch(key, {"title": "a"}, fields=ALL_FIELDS, condition=Ticket.status == "open")
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await tickets.patch(key, {"title": "a"}, fields=ALL_FIELDS, condition=Ticket.status == "done")
+    assert await raw(tickets) == before
+
+
+async def test_an_item_without_a_version_gets_one(client: dynamoxy.Client) -> None:
+    """Stored before the model had one: that is worth a write."""
+    await client.create_tables(Versioned)
+    tickets = client.model(Versioned)
+    await tickets.table.put({**KEY, "ticket_id": "1", "code": "C-1", "by": "STATUS#open", "_type": "Ticket"})
+    result = await tickets.rewrite(lambda ticket: ticket)
+    assert result.written == 1
+    assert (await raw(tickets) or {})["version"]
+    assert (await tickets.rewrite(lambda ticket: ticket)).written == 0
+
+
+# ---- more than a request takes ----------------------------------------------------------------
+
+
+def _wide(count: int) -> type[Any]:
+    names = [f"field_{number:03d}" for number in range(count)]
+    return type(
+        "Wide",
+        (Model,),
+        {
+            "__annotations__": {"wide_id": Attr[str], **dict.fromkeys(names, Attr[int])},
+            "wide_id": partition_key(),
+            **{name: field(default=0) for name in names},
+            "tidy": dynamoxy.before_save(lambda self: None),
+            "__module__": __name__,
+        },
+        table="edit-wide",
+    )
+
+
+@pytest.mark.parametrize("change", ["patch", "rewrite"])
+@pytest.mark.parametrize(("count", "operation"), [(150, "UpdateItem"), (420, "PutItem")])
+async def test_more_changes_than_an_expression_takes(
+    client: dynamoxy.Client, change: str, count: int, operation: str
+) -> None:
+    """An expression has at most 4 KB: a put of the whole item takes its place, on the same condition."""
+    model = _wide(count)
+    await client.create_tables(model)
+    items = client.model(model)
+    key = {"wide_id": "w1"}
+    await items.create(model(**key))
+    names = [name for name in model.__annotations__ if name != "wide_id"]
+    read: list[int] = []
+
+    def add(item: Any) -> Any:
+        read.append(item.field_000)
+        for name in names:
+            setattr(item, name, getattr(item, name) + 1)
+        return item
+
+    watch = Watch(client, lambda: items.update(model.wide_id.eq("w1"), model.field_000.set(5), F("theirs").set("x")))
+    if change == "rewrite":
+        await items.rewrite(add)
+        assert read == [0, 5]
+    else:
+        await items.patch(model.wide_id.eq("w1"), dict.fromkeys(names, 1), fields=ALL_FIELDS)
+    assert watch.operations == [operation, "GetItem", operation]
+    item = await items.table.get(key, consistent=True)
+    assert item is not None
+    assert (item["field_000"], item[names[-1]], item["theirs"]) == (6 if read else 1, 1, "x")
+
+
+# ---- cut writes -------------------------------------------------------------------------------
+
+
+class Counted(Model, table="edit-counted"):
+    """Each write that is made counts, so that one applied twice shows."""
+
+    counted_id: Attr[str] = partition_key()
+    title: Attr[str] = field(default="")
+    saves: Attr[int] = field(default=0)
+
+    @dynamoxy.before_save
+    def count(self) -> None:
+        self.saves += 1
+
+
+class CountedUnique(Counted, table="edit-counted-unique"):
+    email: Attr[str | None] = field(default=None, unique=True)
+    version: Attr[str] = dynamoxy.version()
+
+
+@pytest.mark.parametrize("applied", [True, False])
+@pytest.mark.parametrize("model", [Counted, CountedUnique])
+async def test_a_cut_patch_that_is_sent_again_is_applied_once(
+    client: dynamoxy.Client, model: type[Any], *, applied: bool
+) -> None:
+    await client.create_tables(model)
+    items = client.model(model)
+    item = await items.create(model(counted_id="1"))
+    values = {"title": "b", **({"email": "b@x"} if model is CountedUnique else {})}
+    cut = True
+
+    async def lose(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal cut
+        if not cut or request.operation not in ("UpdateItem", "TransactWriteItems"):
+            return await call_next(request)
+        cut = False
+        if applied:
+            await call_next(request)
+        raise asyncio.CancelledError
+
+    client.use(lose)
+    with pytest.raises(asyncio.CancelledError):
+        await items.patch(item, values, fields=ALL_FIELDS)
+    assert (item.title, item.saves) == ("", 1), "the instance is as it was"
+    assert await items.patch(item, values, fields=ALL_FIELDS) is item
+    stored = await items.get_or_raise(model.counted_id.eq("1"), consistent=True)
+    assert (stored.title, stored.saves) == (item.title, item.saves) == ("b", 2)
+    item.title = "c"
+    await item.save()  # nothing is pending any more
+    assert (await items.verify_unique()).ok if model is CountedUnique else True
+
+
+@pytest.mark.parametrize("model", [Counted, CountedUnique])
+async def test_a_rewrite_whose_answer_is_lost_writes_once(model: type[Any]) -> None:
+    async with dynamoxy.testing.memory_client(tables=(model,)) as client:
+        items = client.model(model)
+        for number in range(4):
+            await items.create(model(counted_id=str(number)))
+        operation = "TransactWriteItems" if model is CountedUnique else "UpdateItem"
+        dynamoxy.testing.inject_fault(client, operation=operation, lose_response=True, times=2)
+
+        def change(item: Any) -> Any:
+            item.title += "x"
+            if model is CountedUnique:
+                item.email = f"{item.counted_id}@x"
+            return item
+
+        assert (await items.rewrite(change)).written == 4
+        assert {(item.title, item.saves) for item in await items.scan().all()} == {("x", 2)}
+
+
+# ---- what the application sees ------------------------------------------------------------------
+
+
+class Overridden(Repository[Any]):
+    """An application's repository that keeps a journal, as many do."""
+
+    journal: list[tuple[str, Any]]
+
+    async def save(self, item: Any, /, *, condition: Any = None) -> Any:
+        self.journal.append(("save", condition))
+        return await super().save(item, condition=condition)
+
+    async def update(self, target: Any, /, *actions: Any, **options: Any) -> Any:
+        self.journal.append(("update", len(actions)))
+        return await super().update(target, *actions, **options)
+
+
+@changing
+async def test_an_overridden_save_sees_each_write(client: dynamoxy.Client, change: Change) -> None:
+    await make(client, Ticket)
+    tickets = Overridden(client, Ticket)
+    tickets.journal = []
+    ran: list[tuple[str, str]] = []
+    for point in ("before_save", "after_save", "after_update"):
+        client.hook(point, Ticket)(lambda _, context, point=point: ran.append((point, context.operation)))
+    await change(tickets, {"title": "b"})
+    assert (tickets.journal, ran) == ([("save", None)], [("before_save", "save"), ("after_save", "save")])
+
+
+async def test_an_overridden_save_sees_the_condition_of_the_caller(client: dynamoxy.Client) -> None:
+    await make(client, Ticket)
+    tickets = Overridden(client, Ticket)
+    tickets.journal = []
+    condition = Ticket.status == "open"
+    await tickets.patch(Ticket.ticket_id.eq("1"), {"title": "b"}, fields=ALL_FIELDS, condition=condition)
+    assert tickets.journal == [("save", condition)]
+
+
+@modelled
+async def test_a_rewrite_may_keep_updated_at(client: dynamoxy.Client, model: type[Any]) -> None:
+    tickets = await make(client, model, title="a")
+    before = await raw(tickets)
+
+    def rename(ticket: Any) -> Any:
+        ticket.title += "b"
+        return ticket
+
+    assert (await tickets.rewrite(rename, keep_updated_at=True)).written == 1
+    after = await raw(tickets)
+    assert before is not None
+    assert after is not None
+    assert (after["title"], after["updated_at"]) == ("ab", before["updated_at"])
+    for name in {"version", "_wid"} & after.keys():
+        assert after[name] != before[name], "other writers still see the write"
+    await tickets.rewrite(rename)
+    assert (await raw(tickets) or {})["updated_at"] > before["updated_at"]
+
+
+class Price(PydanticModel, table="edit-prices"):
+    price_id: Annotated[str, PartitionKey()]
+    currency: str = "EUR"
+    amount: int = 0
+
+    @pydantic.field_validator("amount", mode="before")
+    @classmethod
+    def parse(cls, value: Any, info: pydantic.ValidationInfo) -> Any:
+        """Reads "12 EUR", with the help of another field."""
+        return value.removesuffix(f" {info.data['currency']}") if isinstance(value, str) else value
+
+
+async def test_a_patch_validates_with_the_other_fields_of_the_item(client: dynamoxy.Client) -> None:
+    """Its validator converts the value only with the help of ``info.data`` (#422)."""
+    await client.create_tables(Price)
+    prices = client.model(Price)
+    await prices.create(Price(price_id="1", currency="SEK"))
+    key = dynamoxy.attr(Price.price_id).eq("1")
+    assert (await prices.patch(key, {"amount": "12 SEK"}, fields=ALL_FIELDS)).amount == 12
+    with pytest.raises(dynamoxy.ValidationError, match="amount"):
+        await prices.patch(key, {"amount": "12 EUR"}, fields=ALL_FIELDS)
+
+
+def test_the_deprecated_copy_warns_where_it_is_called() -> None:
+    price = Price(price_id="1")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]
+        assert price.copy(update={"amount": 3}).amount == 3
+    assert (__file__, line) in [(warning.filename, warning.lineno) for warning in caught]
