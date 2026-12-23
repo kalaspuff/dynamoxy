@@ -10,9 +10,9 @@
 //! it (the client's waiter polls the in-memory backend without sleeping). Until then DynamoDB
 //! refuses to change the table (`UpdateTable`, `UpdateTimeToLive`) or to add another index, with
 //! its messages (measured in eu-north-1 on 2026-10-31, docs/parity), and the in-memory backend a
-//! deletion of an index too (as DynamoDB's message says, not measured). `DeleteTable` is refused
-//! while the table or one of its global indexes is being created (MiniStack 1.6's message). Reads
-//! and writes of its items are not refused.
+//! deletion of an index too (as DynamoDB's message says, not measured; round 4 asks). `DeleteTable`
+//! is refused while the table or one of its global indexes is being created (MiniStack 1.6's
+//! message; round 4 asks). Reads and writes of its items are not refused (round 4 asks).
 //!
 //! Time to Live changes once an hour, and point-in-time recovery keeps the history of the
 //! recovery period (`table::Pitr`), as DynamoDB documents them.
@@ -287,7 +287,8 @@ pub fn delete_table(state: &mut State, table_name: &str) -> Result<TableDescript
         return Err(being_created(table));
     }
     if table.index_describes_until_active > 0 {
-        // MiniStack 1.6.1's answer, as DynamoDB's documentation describes it (not measured).
+        // MiniStack 1.6.1's answer, as DynamoDB's documentation describes it (not measured;
+        // round 4 asks, del-index-creating).
         return Err(ServiceError::new(
             "ResourceInUseException",
             "Attempt to change a resource which is still in use: Cannot delete table while indexes are being created, updated, or deleted.",
@@ -329,7 +330,8 @@ pub fn update_table(state: &mut State, input: UpdateTableInput) -> Result<TableD
     if index_operations > 1 || (index_operations == 1 && index_being_created) {
         // Measured for an index added while another is being created, also once the table is
         // ACTIVE again during the other's backfill (docs/parity). A deletion then is refused too,
-        // as the message says, but was not measured.
+        // as the message says, but was not measured (round 4 asks, del-other-index-creating,
+        // del-index-itself-creating and del-index-itself-backfilling).
         return Err(ServiceError::new(
             "LimitExceededException",
             "Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table",
@@ -829,7 +831,8 @@ pub fn restore_table_to_point_in_time(
         _ => latest,
     };
     if at < earliest || at > latest {
-        // The rule of DynamoDB's API reference; the message is MiniStack 1.6.1's (not measured).
+        // The rule of DynamoDB's API reference; the message is MiniStack 1.6.1's (not measured;
+        // round 4 asks, pitr-now).
         return Err(ServiceError::new(
             "InvalidRestoreTimeException",
             format!(
