@@ -2,8 +2,8 @@
 import collections, json, os, random, signal, subprocess, sys, time, uuid, boto3
 port,secs,seed=sys.argv[1],float(sys.argv[2]),int(sys.argv[3]); excl=sys.argv[4] if len(sys.argv)>4 else "-"
 pre=f"r{uuid.uuid4().hex[:5]}-"; log=f"/tmp/up/roll-{seed}.log"; [os.path.exists(f) and os.remove(f) for f in(log,log+".tok")]
-rnd=random.Random(seed); pport=str(int(port)+100+seed%50)
-px=subprocess.Popen(["/tmp/up/old/bin/python","/tmp/up/h/proxy.py",pport,port,"0.03"])
+rnd=random.Random(seed); pport=str(4700+(int(port)-4591)*60+seed%50)
+px=subprocess.Popen(["/tmp/up/old/bin/python","/tmp/up/h/proxy.py",pport,port,os.environ.get("LOSS","0.03")])
 def py(v,code):
     p=subprocess.run([f"/tmp/up/{__import__('os').environ.get('NEWENV','new') if v=='new' else v}/bin/python","/tmp/up/h/w2.py",port,pre],input=code,capture_output=True,text=True,timeout=30)
     if p.returncode: raise SystemExit(v+p.stderr[-2500:])
@@ -16,6 +16,8 @@ for i in range(8): await c.model(V).create(V(vid=f"v{i}",email=f"i{i}"))
 for i in range(6): await c.model(V).create(V(vid=f"d{i}",email=f"d{i}"))
 for i in range(6): await c.model(C).create(C(cid=f"c{i}"))
 ''')
+    if "stream" in sys.argv:
+        boto3.client("dynamodb",endpoint_url=f"http://127.0.0.1:{port}",region_name="us-east-1",aws_access_key_id="test",aws_secret_access_key="test").update_table(TableName=pre+"v",StreamSpecification=dict(StreamEnabled=True,StreamViewType="NEW_IMAGE"))
     def start(v,s):
         v="new" if "newonly" in sys.argv else v
         return subprocess.Popen([f"/tmp/up/{__import__('os').environ.get('NEWENV','new') if v=='new' else v}/bin/python","/tmp/up/h/rollw.py",pport,pre,log,str(secs),str(s),excl],stderr=subprocess.PIPE,text=True)
@@ -25,6 +27,11 @@ for i in range(6): await c.model(C).create(C(cid=f"c{i}"))
     for q in ps:
         _,e=q.communicate(timeout=secs+30)
         if q.returncode: print("WORKER",q.returncode,e[-1500:])
+    if "rollback" in sys.argv:  # every new process is gone, 0.8.1 alone goes on with what they left
+        ps=[start("old",s) for s in(7,8,9)]
+        for q in ps:
+            _,e=q.communicate(timeout=secs+30)
+            if q.returncode: print("WORKER",q.returncode,e[-1500:])
 finally: px.kill()
 S=[json.loads(x) for x in open(log)]; start={}; res=collections.defaultdict(set); errs=collections.Counter(); bs=collections.defaultdict(int); ba=collections.defaultdict(int); mm=set(); kinds=collections.Counter()
 for x in S:
@@ -68,3 +75,19 @@ print(f"seed {seed} excl {excl}: ops {len(start)} acked {sum('ack' in r for r in
 for x in bad[:12]: print("   ",x)
 if "-v" in sys.argv or any(k[2].startswith("err") for k in kinds):
     for k,n in sorted(kinds.items()): print("   ",n,k) if "-v" in sys.argv or k[2].startswith("err") else None
+
+if "stream" in sys.argv and any(b[0] in("LOST","COUNT","TWICE") for b in bad):
+    kw=dict(endpoint_url=f"http://127.0.0.1:{port}",region_name="us-east-1",aws_access_key_id="test",aws_secret_access_key="test"); st=boto3.client("dynamodbstreams",**kw)
+    arn=boto3.client("dynamodb",**kw).describe_table(TableName=pre+"v")["Table"]["LatestStreamArn"]; H=collections.defaultdict(list)
+    for sh in st.describe_stream(StreamArn=arn)["StreamDescription"]["Shards"]:
+        it=st.get_shard_iterator(StreamArn=arn,ShardId=sh["ShardId"],ShardIteratorType="TRIM_HORIZON")["ShardIterator"]
+        while it:
+            r=st.get_records(ShardIterator=it,Limit=1000); it=r.get("NextShardIterator") if r["Records"] else None
+            for x in r["Records"]:
+                im=x["dynamodb"].get("NewImage",{}); H[im.get("vid",{}).get("S")].append(im)
+    for b in bad:
+        if b[0]!="LOST": continue
+        for k in b[3]:
+            seq=H[k]; idx=[n for n,im in enumerate(seq) if b[1] in have(im)]; print("history of",k,"around",b[1],"records",len(seq),"holding it",idx[:1],idx[-1:])
+            for n in range(max(0,(idx or [0])[0]-4),min(len(seq),(idx or [0])[-1]+4)):
+                p=have(seq[n-1]) if n else set(); im=seq[n]; print("   ",n,"+",sorted(have(im)-p),"-",sorted(p-have(im)),"n",im["n"]["N"],"ver",im["ver"]["S"][-8:],"wid",im.get("_wid"),"note",im.get("note"),im["email"]["S"],im["ua"]["S"][-16:])

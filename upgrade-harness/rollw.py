@@ -9,7 +9,7 @@ FAIL=(dx.VersionConflictError,dx.UniqueConstraintError,dx.TransactionCanceledErr
 vk=lambda: f"v{rnd.randrange(8)}"; ck=lambda: f"c{rnd.randrange(6)}"; mail=lambda: f"m{rnd.randrange(14)}"; tokf=log+".tok"
 async def main():
     c=dx.Client(endpoint_url=f"http://127.0.0.1:{port}",region="us-east-1",credentials=dx.Credentials("test","test"),table_prefix=pre)
-    v,co,b=c.model(V),c.model(C),c.model(B); ctr=0; end=time.time()+float(secs)
+    v,co,b=c.model(V),c.model(C),c.model(B); ctr=0; blk=asyncio.Lock(); end=time.time()+float(secs)
     async def load(m,k): r=await m.batch_get([m.key(k)],consistent=True); return r[0] if r else None
     async def vsave(i):
         k=vk(); x=await load(v,k); 
@@ -51,7 +51,8 @@ async def main():
         except dx.IdempotentParameterMismatchError: L("mismatch",i,me); return
         L("ack",i); return
     async def batch(i):
-        nonlocal ctr; ctr+=1; ks=[f"{me}-{j}" for j in range(3)]; L("bstart",me,ctr); await b.batch_put([B(bid=k,seq=ctr) for k in ks]); L("back",me,ctr)
+        nonlocal ctr
+        async with blk: ctr+=1; ks=[f"{me}-{j}" for j in range(3)]; L("bstart",me,ctr); await b.batch_put([B(bid=k,seq=ctr) for k in ks]); L("back",me,ctr)
     async def rewr(i):
         def f(x): x.touched+=1; return x
         for m in(co,b): await m.rewrite(f)
@@ -62,7 +63,7 @@ async def main():
     async def chg(i):
         k=ck(); x=await load(co,k); x.note=i; await x.update(*dx.changes(x))
     async def cut(i):  # cut after it may have been sent, then the same call again on the instance
-        if True: k=vk(); m=v
+        if not os.environ.get("CUTC") or rnd.random()<.5: k=vk(); m=v
         else: k=ck(); m=co
         x=await load(m,k)
         if x is None: return
@@ -76,7 +77,9 @@ async def main():
             except FAIL as e:
                 if was: raise dx.WriteOutcomeUnknownError(str(e)) from None
                 raise
-    ops=[vsave,vsave,vupd,vupdkey,vdel,vtx,vswap,cupd,ctok,ctok,batch]+([rewr,patch,patch,chg] +[cut,cut] if NEW else [])
+    async def read(i):  # everything the other version wrote so far decodes
+        for m in(v,co,b): [x async for x in m.scan()]
+    ops=[read,vsave,vsave,vupd,vupdkey,vdel,vtx,vswap,cupd,ctok,ctok,batch]+([rewr,patch,patch,chg] +[cut,cut] if NEW else [])
     ops=[o for o in ops if o.__name__ not in excl]; j=0
     async def loop(w):
         nonlocal j
@@ -84,9 +87,9 @@ async def main():
             j+=1; i=f"{me}-{j}"; o=rnd.choice(ops)
             try: await o(i)
             except dx.WriteOutcomeUnknownError as e: L('unk',i,o.__name__)
-            except FAIL as e: L("fail",i,o.__name__,type(e).__name__)
+            except FAIL as e: o is read or L("fail",i,o.__name__,type(e).__name__)
             except dx.WriteOutcomeUnknownError as e: L("unk",i,o.__name__)
             except Exception as e: L("err",i,o.__name__,f"{type(e).__name__}: {str(e)[:300]}")
-            else: L("ack",i,o.__name__) if o not in(ctok,) else None
+            else: L("ack",i,o.__name__) if o not in(ctok,read) else None
     await asyncio.gather(*(loop(w) for w in range(4))); await c.close()
 asyncio.run(main())
