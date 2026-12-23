@@ -216,6 +216,27 @@ def test_models_are_asked_for(pytester: pytest.Pytester) -> None:
     result.stdout.fnmatch_lines(["*override the fixture dynamoxy_models in conftest.py*"])
 
 
+@pytest.mark.parametrize("fixture", ["dynamoxy_models", "dynamoxy_seed"])
+def test_a_generator_is_refused_from_the_first_test_on(pytester: pytest.Pytester, fixture: str) -> None:
+    pytester.makeconftest(CONFTEST)
+    pytester.makepyfile(f"""
+import pytest
+from conftest import User
+
+
+@pytest.fixture(scope="session")
+def {fixture}():
+    return (value for value in [User])
+
+
+@pytest.mark.parametrize("turn", [1, 2])
+def test_any(dynamoxy_client, turn): ...
+""")
+    result = pytester.runpytest_subprocess(*BASE, "-p", "no:asyncio")
+    result.assert_outcomes(errors=2)
+    result.stdout.fnmatch_lines([f"*the fixture {fixture} must return a list or tuple, not generator*"])
+
+
 def test_the_plugin_is_opt_in(pytester: pytest.Pytester) -> None:
     pytester.makepyfile("def test_any(dynamoxy_client): ...")
     result = pytester.runpytest_subprocess(*BASE, "-p", "no:asyncio")

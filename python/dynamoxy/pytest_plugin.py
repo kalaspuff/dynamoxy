@@ -34,6 +34,7 @@ Nothing else of dynamoxy imports this module, which is the only one that needs p
 from __future__ import annotations
 
 import copy
+from collections.abc import Collection
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -41,7 +42,7 @@ import pytest
 from dynamoxy import testing
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable
+    from collections.abc import Generator
 
     from dynamoxy._core import MemoryStore
     from dynamoxy.client import Client
@@ -61,11 +62,13 @@ class _Seeded:
 
     def __init__(self) -> None:
         self._store: MemoryStore | None = None
-        self._made_of: tuple[tuple[type[Any], ...], Iterable[object], testing.ClientOptions] | None = None
+        self._made_of: tuple[tuple[type[Any], ...], Collection[object], testing.ClientOptions] | None = None
 
     def snapshot(
-        self, models: Iterable[type[Any]], seed: Iterable[object], options: testing.ClientOptions
+        self, models: Collection[type[Any]], seed: Collection[object], options: testing.ClientOptions
     ) -> MemoryStore:
+        _check_collection("dynamoxy_models", models)
+        _check_collection("dynamoxy_seed", seed)
         tables = tuple(models)
         made_of = self._made_of
         if (
@@ -81,6 +84,12 @@ class _Seeded:
             self._store = testing.snapshot(client)
             self._made_of = (tables, seed, options)
         return self._store.snapshot()
+
+
+def _check_collection(fixture: str, value: object) -> None:
+    """Refuses a generator, which every test after the first would find empty, and a single class or instance."""
+    if not isinstance(value, Collection):
+        raise pytest.UsageError(f"the fixture {fixture} must return a list or tuple, not {type(value).__name__}")
 
 
 @pytest.hookimpl(wrapper=True)
@@ -100,7 +109,7 @@ def _dynamoxy_seeded() -> _Seeded:
 
 
 @pytest.fixture(scope="session")
-def dynamoxy_models() -> Iterable[type[Any]]:
+def dynamoxy_models() -> Collection[type[Any]]:
     """The model classes whose tables the store has: override it."""
     raise pytest.UsageError(
         "dynamoxy.pytest_plugin needs your models: override the fixture dynamoxy_models in conftest.py "
@@ -109,7 +118,7 @@ def dynamoxy_models() -> Iterable[type[Any]]:
 
 
 @pytest.fixture(scope="session")
-def dynamoxy_seed() -> Iterable[object]:
+def dynamoxy_seed() -> Collection[object]:
     """The model instances that every test starts with, none by default: override it.
 
     They are created in this order (:func:`dynamoxy.testing.load`), once for the tests that share
@@ -131,8 +140,8 @@ def dynamoxy_client_options() -> testing.ClientOptions:
 def dynamoxy_store(
     request: pytest.FixtureRequest,
     _dynamoxy_seeded: _Seeded,
-    dynamoxy_models: Iterable[type[Any]],
-    dynamoxy_seed: Iterable[object],
+    dynamoxy_models: Collection[type[Any]],
+    dynamoxy_seed: Collection[object],
     dynamoxy_client_options: testing.ClientOptions,
 ) -> Generator[MemoryStore]:
     """The test's own in-memory store: the tables of ``dynamoxy_models`` with ``dynamoxy_seed`` in them.
