@@ -93,6 +93,35 @@ and `key_type` (see `dynamoxy.codecs.Codec`). It stores the values of `T`: a fie
 `T | None` stays optional (`Attr[dict[str, Any] | None] = field(default=None, codec=JsonCodec())`),
 and its codec never sees `None`.
 
+To change how a type is read, subclass its codec and override `dynamoxy.codecs.Codec.decode()`, which raises `ValueError`
+for a stored value it does not understand. This one reads points that an older version stored as text
+(`"120 p"`), and writes numbers:
+
+```python
+class PointsCodec(dynamoxy.codecs.IntCodec):
+    def decode(self, value: object) -> int:
+        if isinstance(value, str) and value.endswith(" p"):
+            value = int(value.removesuffix(" p"))
+        return super().decode(value)
+
+
+class Card(dynamoxy.Model, table="cards"):
+    card_id: Attr[str] = partition_key()
+    points: Attr[int] = field(default=0, codec=PointsCodec())
+```
+
+Conditions compare what is stored, so `Card.points >= 10` does not hold for `"120 p"`: [rewrite the
+items](patterns.md#rewriting-stored-items) with a function that returns each as it is
+(`cards.rewrite(lambda card: card)`), which writes those that are stored differently.
+
+<!-- example: setup
+cards = dynamoxy.testing.memory_client(tables=(Card,)).model(Card)
+await cards.table.put({"card_id": "c1", "points": "120 p"})
+assert (await cards.rewrite(lambda card: card)).written == 1
+assert (await cards.table.get({"card_id": "c1"}) or {})["points"] == 120
+assert (await cards.rewrite(lambda card: card)).written == 0
+-->
+
 ## Constraints and validators
 
 ```python
