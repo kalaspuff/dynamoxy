@@ -1017,7 +1017,9 @@ class OptionalCodec[T](Codec[T | None]):
 
     @override
     def members_are_fields(self) -> bool:
-        return self.inner.members_are_fields()
+        # A duck-typed codec written for dynamoxy 0.8 does not have the method.
+        check = getattr(self.inner, "members_are_fields", None)
+        return bool(check()) if callable(check) else False
 
     @override
     def member(self, key: str) -> Codec[Any] | None:

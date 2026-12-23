@@ -587,3 +587,47 @@ def test_values_that_validation_has_not_seen_are_refused_by_encode_as_invalid_in
     ):
         with pytest.raises(dynamoxy.ValidationError, match=message):
             codec.encode(value)
+
+
+class PlainText:
+    """A codec that has the interface of dynamoxy 0.8, without subclassing ``Codec``."""
+
+    dynamo_type: str = "S"
+
+    def validate(self, value: Any) -> Any:
+        return value
+
+    def encode(self, value: Any) -> Any:
+        return value
+
+    def decode(self, value: Any) -> Any:
+        return value
+
+    def element(self) -> Any:
+        return None
+
+    def member(self, key: str) -> Any:
+        return None
+
+    def describe(self) -> str:
+        return "text"
+
+    def key_type(self) -> str | None:
+        return None
+
+
+class PlainMap(PlainText):
+    dynamo_type = "M"
+
+    def member(self, key: str) -> Any:
+        return PlainText()
+
+
+def test_a_duck_typed_codec_of_an_earlier_version_encodes_paths_into_optional_maps() -> None:
+    class Labelled(dynamoxy.Model, table="duck-typed-codecs"):
+        item_id: dynamoxy.Attr[str] = dynamoxy.partition_key()
+        labels: dynamoxy.Attr[Any] = dynamoxy.field(default_factory=dict, codec=PlainMap())  # type: ignore[arg-type]
+        notes: dynamoxy.Attr[dict[str, str] | None] = dynamoxy.field(default=None, codec=PlainMap())  # type: ignore[arg-type]
+
+    assert Labelled.labels["x"].shown() == "labels.<key>"
+    assert Labelled.notes["x"].shown() == "notes.<key>"  # type: ignore[index]
