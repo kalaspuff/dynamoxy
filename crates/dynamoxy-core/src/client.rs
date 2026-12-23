@@ -2199,7 +2199,7 @@ impl Client {
         let mut error = None;
         let rounds = self.inner.config.batch_max_rounds;
         let mut reason = "batch_max_rounds";
-        // Tokens the resend of a failed request in this round took from the budget.
+        // Tokens the last resend of a failed request that took any took from the budget.
         let mut resent = 0;
         // The tokens of a resend not sent yet, given back if the batch ends (or is dropped) first.
         let mut unsent: Option<crate::retry::Refund<'_>> = None;
@@ -2250,7 +2250,9 @@ impl Client {
             if let Some(failed) = &error {
                 match self.take_retry_tokens(failed) {
                     Some(taken) => {
-                        resent = taken;
+                        if taken > 0 {
+                            resent = taken;
+                        }
                         taken_now = taken;
                     }
                     None => {
@@ -2359,7 +2361,7 @@ impl Client {
         let rounds = self.inner.config.batch_max_rounds;
         let mut round = 1;
         let mut reason = "batch_max_rounds";
-        // Tokens the resend of a failed request in this round took from the budget.
+        // Tokens the last resend of a failed request that took any took from the budget.
         let mut resent = 0;
         // The tokens of a resend not sent yet, given back if the batch ends (or is dropped) first.
         let mut unsent: Option<crate::retry::Refund<'_>> = None;
@@ -2414,7 +2416,9 @@ impl Client {
             if let Some(failed) = &error {
                 match self.take_retry_tokens(failed) {
                     Some(taken) => {
-                        resent = taken;
+                        if taken > 0 {
+                            resent = taken;
+                        }
                         taken_now = taken;
                     }
                     None => {

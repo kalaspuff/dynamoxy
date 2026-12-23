@@ -2159,6 +2159,29 @@ async fn conflicts_are_retried_with_a_spent_budget_and_an_outage_is_not() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_batch_resend_after_a_conflict_keeps_the_tokens_of_the_one_before_it() {
+    let client = client_with_table(ClientConfig {
+        batch_max_rounds: 5,
+        ..retry(RetryConfig { max_attempts: 1, budget: Some(100), ..config().retry })
+    })
+    .await;
+    let backend = client.memory_backend().unwrap();
+    // Round 1 is throttled (its resend takes 5 tokens), round 2 meets a conflict (none), round 3
+    // succeeds and gives the 5 back.
+    for operation in ["BatchWriteItem", "BatchGetItem"] {
+        backend.inject_fault(fail_with(operation, "ThrottlingException", "slow down", 1)).unwrap();
+        backend.inject_fault(fail_with(operation, "ReplicatedWriteConflictException", "conflict", 1)).unwrap();
+    }
+    let call = client.batch_write(puts("items", "k", 3), ReturnConsumedCapacity::None).await;
+    assert!(call.result.unwrap().unprocessed.is_empty());
+    assert_eq!(call.stats.requests, 3);
+    assert_eq!(client.retry_budget().unwrap().available(), 100);
+    let call = client.batch_get(keys("items", "k", 3), ReturnConsumedCapacity::None).await;
+    assert_eq!(call.stats.requests, 3);
+    assert_eq!(client.retry_budget().unwrap().available(), 100);
+}
+
+#[tokio::test(start_paused = true)]
 async fn throttling_reasons_reach_the_error_and_the_events() {
     let client = client_with_table(retry(RetryConfig { max_attempts: 2, ..config().retry })).await;
     kinds(&client);
