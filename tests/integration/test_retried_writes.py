@@ -2281,3 +2281,39 @@ async def test_a_write_after_a_token_that_was_cut_twice_settles_it_once(
     assert len(sent) < 8
     await repository.refresh(item)
     assert (item.hits if model is Counter else item.seen) == (11 if write in ("update", "token", "patch") else 1)
+
+
+@pytest.mark.parametrize("second", ["applied and cut", "applied, read cut", "cut on its way"])
+@pytest.mark.parametrize("by", ["token", "transaction"])
+@pytest.mark.parametrize("model", [Memo, Slip, Counter])
+async def test_a_change_made_between_two_cut_attempts_of_a_token_is_saved(
+    client: dynamoxy.Client, model: Any, by: str, second: str
+) -> None:
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(Counter(counter_id="c1") if model is Counter else model(memo_id="m1", note="0"))
+    number = model.hits if model is Counter else model.seen
+    token = t("cut")
+
+    async def add() -> None:
+        if by == "token":
+            await repository.update(item, number.add(1), token=token)
+        else:
+            await client.transaction(token=token).update(item, number.add(1)).commit()
+
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await add()
+    if model is Counter:
+        item.log.append("mine")
+    else:
+        item.note = "mine"
+    late.script = [second]
+    if second == "applied, read cut" and model is not Counter:
+        pytest.skip("the version was checked: nothing is read back")
+    with pytest.raises(asyncio.CancelledError):
+        await add()
+    late.script = []
+    await repository.save(item)
+    await repository.refresh(item)
+    assert (item.hits if model is Counter else item.seen) == 1
+    assert item.log == ["mine"] if model is Counter else item.note == "mine"

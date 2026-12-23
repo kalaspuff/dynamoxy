@@ -260,6 +260,17 @@ def _copied(value: Any) -> Any:
         return value
 
 
+def _first_snapshot(
+    state: ModelState | None, write_id: str | None, snapshot: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """The values that a write with a token was first called with, when an attempt of it is pending: else ``snapshot``.
+
+    The first attempt may be the one that was applied: what changed between the two is a change since.
+    """
+    pending = state.pending if state is not None and write_id is not None else None
+    return next((write.snapshot for write in pending or () if write.write_id == write_id), snapshot)
+
+
 def _held_values(schema: ModelSchema, instance: Any) -> dict[str, Any]:
     """The field values that an instance holds, by name: without those a projection left unset."""
     held = instance.__dict__
@@ -1724,7 +1735,7 @@ class Repository[M]:
         )
         write.owner = instance
         write.call = ((), condition, False)
-        write.snapshot = snapshot
+        write.snapshot = _first_snapshot(state, write_id, snapshot)
         write.called = called
         return write
 
@@ -2580,7 +2591,7 @@ class Repository[M]:
             write.call = (tuple(actions), condition, upsert)
             write.new_version = stored_version
             write.owner = instance
-            write.snapshot = snapshot
+            write.snapshot = _first_snapshot(state, write_id, snapshot)
             write.called = called
         return write
 
