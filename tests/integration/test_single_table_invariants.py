@@ -38,7 +38,6 @@ from tests.invariants import (
     Operation,
     Outcome,
     Versions,
-    apart,
     is_partial,
     loaded_item,
     machine_settings,
@@ -581,7 +580,7 @@ class SingleTableMachine(InvariantMachine):
                 step = Step("delete" if actions is None else "update", model, target, chosen=tuple(actions or ()))
                 outcome = step.predict(reference, {})
                 assert isinstance(outcome, Ok)
-                await apart(step.run(self))
+                await step.run(self)
                 reference = outcome.after
             if key not in chosen:
                 return None

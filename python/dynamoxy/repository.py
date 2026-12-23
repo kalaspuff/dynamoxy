@@ -70,7 +70,7 @@ from dynamoxy._patching import (
 )
 from dynamoxy._rewriting import (
     APPLIED_PUTS,
-    APPLIED_WRITES,
+    APPLIED_UPDATES,
     ATTEMPTS,
     MAX_SEGMENTS,
     Rewrite,
@@ -438,9 +438,9 @@ class _WritePlan:
         )
 
     def note_applied(self) -> None:
-        """Records that the item was written, for :meth:`Repository.patch` and :meth:`Repository.rewrite`."""
-        applied = APPLIED_WRITES.get()
-        if applied is not None and self.mode != "delete":
+        """Records that an update was applied, for :meth:`Repository.patch`."""
+        applied = APPLIED_UPDATES.get()
+        if applied is not None and self.mode == "update":
             applied.append((self.repository.table_name, stored_identity(self.key)))
 
     async def finalize(self, attributes: dict[str, Any] | None) -> None:
@@ -2834,8 +2834,7 @@ class Repository[M]:
                 else schema._path(schema.partition_key.attribute).not_exists()
             )
             applied: list[Any] = []
-            outer = APPLIED_WRITES.get()  # of a rewrite whose function patches the item
-            reset = APPLIED_WRITES.set(applied)
+            reset = APPLIED_UPDATES.set(applied)
             before = list(state.pending or ()) if state is not None else []
             created = CREATED.set((actions[0], made) if base is None and actions else None)
             try:
@@ -2861,9 +2860,7 @@ class Repository[M]:
                     raise  # the caller's condition does not hold, or the others are faster
                 base = now
             finally:
-                APPLIED_WRITES.reset(reset)
-                if outer is not None:
-                    outer.extend(applied)
+                APPLIED_UPDATES.reset(reset)
                 CREATED.reset(created)
                 for write in (state.pending or ()) if state is not None else ():
                     if not any(write is one for one in before):
@@ -3472,7 +3469,12 @@ class Repository[M]:
         to have it written with :meth:`save`, or returns ``None`` to leave the item as it is.
         Every item is handled at least once: a run that continues from a cursor, and a write that met
         another writer's, give an item to ``transform`` again, so ``transform`` must recognise an
-        item that needs nothing any more.
+        item that needs nothing any more, and what it does to other items must bear being repeated.
+
+        ``transform`` changes the instance and returns it, and must not write that same item in
+        another way (``save()`` of the instance, an update by key, a transaction, a
+        batch): its own write can look like another writer's, and it is then given the item again.
+        One that has to write the item itself returns ``None``.
 
         Example::
 

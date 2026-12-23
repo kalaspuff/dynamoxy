@@ -1501,6 +1501,9 @@ print(result.read, result.written, result.skipped, result.failed)
   (what that one returns is written too). Items written get a new `updated_at()`.
 - Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: write functions that can run twice on an item.
+- The function changes the instance and returns it, and must not write that same item in another way
+  (`save()`, an update by key, a transaction, a batch): it could be given the item again, up to 8 times.
+  One that writes the item itself returns `None`. What it does to other items must bear being repeated.
 - Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
   attributes are compared, up to 100): a changed item is read and given again, a deleted one stays
   deleted. Not seen, and lost: an attribute no field declares, added meanwhile (or any past the 100

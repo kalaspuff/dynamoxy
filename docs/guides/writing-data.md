@@ -276,6 +276,7 @@ the first attempt left it: with `write_ids=False` it raises `IdempotentParameter
 applied. Other models take one write and no read. If the stored item does not decode before the patch,
 that is an `ItemDecodeError`: your data's problem, not the client's. A loaded instance may be stale: before
 its values refuse the patch, the item is read, and a change of a versioned item is a `VersionConflictError`.
+Validators and hooks run on a copy: a lock or a client that the instance holds is shared with it, everything else is copied.
 An error raised after the write, such as an `after_update` hook's, is raised as it is: the patch is stored.
 
 A name left out and an explicit `None` (JSON's `null`) are different things:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import copy
+import functools
 import pickle
 import threading
 import uuid
@@ -1641,6 +1642,135 @@ async def test_changes_of_an_instance_that_holds_a_lock(client: dynamoxy.Client)
         actions = dynamoxy.changes(held)
         assert held.tags == ["b", "a"], "the hook ran on a copy"
         assert (await held.update(*actions)).tags == ["a", "b"]
+
+
+class Line(Model):
+    sku: Attr[str]
+    price: Attr[int]
+    quantity: Attr[int]
+    total: Attr[int] = field(default=0)
+
+
+class Basket(Model, table="patch-basket"):
+    """Hooks that reach the fields through a cached index, and that empty a list which is no field."""
+
+    id: Attr[str] = partition_key()
+    title: Attr[str] = field(default="")
+    lines: Attr[list[Line]] = field(default_factory=list)
+    history: Attr[list[str]] = field(default_factory=list)
+
+    @functools.cached_property
+    def by_sku(self) -> dict[str, Line]:
+        return {line.sku: line for line in self.lines}
+
+    @functools.cached_property
+    def notes(self) -> list[str]:
+        return []
+
+    @dynamoxy.before_save
+    def finish(self) -> None:
+        for line in self.by_sku.values():
+            line.total = line.price * line.quantity
+        self.history = [*self.history, *self.notes]
+        self.notes.clear()
+
+
+class PydanticLine(pydantic.BaseModel):
+    sku: str
+    price: int
+    quantity: int
+    total: int = 0
+
+
+class PydanticBasket(PydanticModel, table="patch-basket-pydantic"):
+    id: Annotated[str, dynamoxy.PartitionKey()]
+    title: str = ""
+    lines: list[PydanticLine] = pydantic.Field(default_factory=list)
+    history: list[str] = pydantic.Field(default_factory=list)
+    _notes: list[str] = pydantic.PrivateAttr(default_factory=list)
+    _lock: Any = pydantic.PrivateAttr(default=None)
+
+    @functools.cached_property
+    def by_sku(self) -> dict[str, PydanticLine]:
+        return {line.sku: line for line in self.lines}
+
+    @property
+    def notes(self) -> list[str]:
+        return self._notes
+
+    @dynamoxy.before_save
+    def finish(self) -> None:
+        for line in self.by_sku.values():
+            line.total = line.price * line.quantity
+        self.history = [*self.history, *self._notes]
+        self._notes.clear()
+
+
+def give_lock(basket: Any) -> None:
+    basket._lock = threading.Lock()
+
+
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize(("model", "line"), [(Basket, Line), (PydanticBasket, PydanticLine)])
+async def test_hooks_of_changes_leave_everything_the_instance_holds_alone(
+    client: dynamoxy.Client, model: type[Any], line: type[Any], locked: bool
+) -> None:
+    await client.create_tables(model)
+    items: Any = client.model(model)
+    key = dynamoxy.attr(model.id).eq("1")
+    await items.create(model(id="1", lines=[line(sku="a", price=5, quantity=1)]))
+    held = await items.get_or_raise(key, consistent=True)
+    if locked:
+        give_lock(held)
+    held.by_sku["a"].quantity = 3
+    held.notes.append("changed")
+    actions = dynamoxy.changes(held)
+    assert (held.lines[0].total, held.notes, held.history) == (5, ["changed"], [])
+    assert held.by_sku["a"] is held.lines[0]
+    await items.update(key, *actions)
+    now = await items.get_or_raise(key, consistent=True)
+    assert (now.lines[0].total, now.history) == (15, ["changed"])
+
+    now.title = "x"
+    now.notes.append("saved")
+    if locked:
+        give_lock(now)
+    dynamoxy.changes(now)
+    await now.save()
+    assert (await items.get_or_raise(key, consistent=True)).history == ["changed", "saved"]
+
+
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize("model", [Basket, PydanticBasket])
+async def test_an_upserting_patch_that_starts_again_keeps_what_its_hooks_consume(
+    model: type[Any], locked: bool
+) -> None:
+    async with dynamoxy.testing.memory_client(tables=(model,)) as memory:
+        items: Any = memory.model(model)
+        new = model(id="1")
+        new.notes.append("made")
+        if locked:
+            give_lock(new)
+        dynamoxy.testing.inject_fault(memory, operation="UpdateItem", error="conflict", times=4)
+        await items.patch(new, {"title": "t"}, fields=ALL_FIELDS, upsert=True)
+        now = await items.get_or_raise(dynamoxy.attr(model.id).eq("1"), consistent=True)
+        assert (now.title, now.history) == ("t", ["made"])
+
+
+async def test_changes_refuses_to_share_a_container_that_cannot_be_copied(client: dynamoxy.Client) -> None:
+    await client.create_tables(Basket)
+    items = client.model(Basket)
+    await items.create(Basket(id="1"))
+    held: Any = await items.get_or_raise(Basket.id.eq("1"), consistent=True)
+    held.title = "x"
+    held.state = {"lock": threading.Lock(), "notes": ["a"]}
+    with pytest.raises(TypeError, match=r"Basket.state cannot be copied .* in an attribute of its own"):
+        dynamoxy.changes(held)
+    lock = threading.Lock()
+    held.state = {"notes": ["a"], "basket": held}
+    held.lock = lock
+    assert len(dynamoxy.changes(held)) == 1, "what refers back to the instance is copied with it"
+    assert held.lock is lock
 
 
 async def test_an_update_of_an_item_that_does_not_decode_says_so(client: dynamoxy.Client) -> None:

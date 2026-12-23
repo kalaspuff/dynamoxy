@@ -420,8 +420,9 @@ async def test_an_item_that_keeps_changing_fails_after_some_attempts(
             await theirs.update(Note.note_id.eq(hot), Note.extra.set({"now": time.time_ns()}))
 
     before_each_write(notes.client, update, times=1000)
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError) as caught:
         await notes.rewrite(raise_level)
+    assert "the function writes it itself" in caught.value.__notes__[0]
     failures: list[tuple[type, str]] = []
     result = await notes.rewrite(raise_level, on_error=lambda error, note: failures.append((type(error), note.note_id)))
     assert (result.failed, result.read) == (1, 2)
@@ -443,6 +444,26 @@ async def test_a_transform_that_writes_the_instance_itself_is_no_conflict(notes:
     assert counts(await notes.rewrite(transform)) == (1, 1, 0, 0)
     assert calls == 1
     assert (await stored(notes))["n0"] == {"note_id": "n0", "level": 1, "text": "after", "labels": [], "extra": {}}
+
+
+async def test_a_transform_may_copy_the_item_elsewhere_or_write_nothing() -> None:
+    class Bare(Model, table="rewrite-bare", write_ids=False):
+        note_id: Attr[str] = partition_key()
+        level: Attr[int] = field(default=0)
+
+    async with testing.memory_client(tables=(Bare,)) as here, testing.memory_client(tables=(Bare,)) as there:
+        items = here.model(Bare)
+        await items.create(Bare(note_id="1"))
+
+        async def transform(item: Bare) -> Bare:
+            await there.model(Bare).put(item.copy())  # the table of the same name in another region
+            await items.patch(Bare.note_id.eq("1"), {}, fields=[Bare.level])
+            item.level += 1
+            return item
+
+        assert counts(await items.rewrite(transform)) == (1, 1, 0, 0)
+        assert (await stored(items))["1"]["level"] == 1
+        assert (await stored(there.model(Bare)))["1"]["level"] == 0
 
 
 class Tally(Model, table="rewrite-notes", write_ids=False):
@@ -1147,83 +1168,3 @@ async def test_a_high_limit_lets_segments_read_at_once() -> None:
         await entries.rewrite(lambda entry: None, segments=8, max_read_units=2000)
         assert most == 8
         assert (await entries.rewrite(lambda entry: None, segments=8, max_read_units=float("inf"))).read == 40
-
-
-class Bare(Model, table="rewrite-bare", write_ids=False):
-    """Neither a version nor a write id: nothing but its values tells who wrote an item."""
-
-    note_id: Attr[str] = partition_key()
-    level: Attr[int] = field(default=0)
-    text: Attr[str] = field(default="")
-
-
-@pytest.mark.parametrize("model", [Bare, Note, Doc])
-@pytest.mark.parametrize("how", ["update", "save", "patch", "transaction"])
-async def test_a_transform_that_writes_its_instance_and_returns_it(
-    notes: Repository[Note], model: type[Any], how: str
-) -> None:
-    client = notes.client
-    await client.create_tables(Bare)
-    items: Any = client.model(model)
-    await items.create(Doc(doc_id="1", slug="s") if model is Doc else model(note_id="1"))
-    calls = 0
-
-    async def add(item: Any) -> Any:
-        nonlocal calls
-        calls += 1
-        if how == "update":
-            await item.update(model.level.add(1))
-        elif how == "patch":
-            await items.patch(item, {"level": item.level + 1}, fields=[model.level])
-        else:
-            item.level += 1
-            if how == "save":
-                await item.save()
-            else:
-                async with client.transaction() as tx:
-                    tx.save(item)
-        return item
-
-    result = await items.rewrite(add)
-    assert (calls, result.written) == (1, 1)
-    assert [item.level for item in await items.scan(consistent=True).all()] == [1]
-
-
-@pytest.mark.parametrize("model", [Bare, Note])
-async def test_a_transform_that_writes_the_item_by_its_key_is_not_repeated(
-    notes: Repository[Note], model: type[Any]
-) -> None:
-    client = notes.client
-    await client.create_tables(Bare)
-    items: Any = client.model(model)
-    await items.create(model(note_id="1"))
-    returned: list[Any] = [None]
-
-    async def add(item: Any) -> Any:
-        await items.update(model.note_id.eq(item.note_id), model.level.add(1))
-        return item if returned[0] else None
-
-    assert (await items.rewrite(add)).skipped == 1
-    returned[0] = True
-    with pytest.raises(ValueError, match=r"the transform wrote the item .* return None"):
-        await items.rewrite(add)
-    failures: list[Exception] = []
-    assert (await items.rewrite(add, on_error=lambda error, item: failures.append(error))).failed == 1
-    assert len(failures) == 1
-    assert [item.level for item in await items.scan(consistent=True).all()] == [3], "once each time"
-
-
-@pytest.mark.parametrize("model", [Bare, Note])
-@pytest.mark.parametrize("how", ["update", "save"])
-async def test_a_transform_whose_own_write_changes_nothing(notes: Repository[Note], model: type[Any], how: str) -> None:
-    client = notes.client
-    await client.create_tables(Bare)
-    items: Any = client.model(model)
-    await items.create(model(note_id="1", level=1))
-
-    async def again(item: Any) -> Any:
-        await (item.save() if how == "save" else item.update(model.level.set(1)))
-        return item
-
-    result = await items.rewrite(again)
-    assert (result.written, result.failed) == (1, 0)

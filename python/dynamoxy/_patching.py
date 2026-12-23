@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import copy
 import enum
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
@@ -26,7 +26,7 @@ from dynamoxy._core import from_wire, to_wire
 from dynamoxy._utils import MISSING, stored_identity
 from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, validation_error
 from dynamoxy.expressions import Path, UpdateAction, Value
-from dynamoxy.models import _current_client
+from dynamoxy.models import _current_client, _Persistence
 from dynamoxy.schema import schema_of
 
 if TYPE_CHECKING:
@@ -359,13 +359,39 @@ def _same(encode: Callable[[Any], Any], one: _Held, other: _Held) -> bool:
 
 
 def _copied(schema: ModelSchema, instance: Any) -> Any:
-    """A copy with field values of its own. What else the instance holds (a lock, a client) is shared."""
-    clone = copy.copy(instance)
-    memo: dict[int, Any] = {}
-    values = vars(clone)
-    for name in schema.fields:
-        if name in values:
-            values[name] = copy.deepcopy(values[name], memo)
+    """A deep copy for validators and hooks, which may change it in place without changing the instance.
+
+    Of an instance that holds an object that cannot be copied (a lock, a client), everything else is copied,
+    and that object is shared.
+
+    Raises:
+        TypeError: A field, or a list, map or model in another attribute, cannot be copied: a hook that changed
+            the shared one would change the caller's.
+    """
+    try:
+        return copy.deepcopy(instance)
+    except Exception:  # noqa: BLE001 - whatever an object raises that refuses to be copied
+        clone = copy.copy(instance)
+    memo: dict[int, Any] = {id(instance): clone}
+    # Cached properties and private attributes may refer to objects in the fields: one memo keeps that so.
+    others = (getattr(clone, f"__pydantic_{name}__", None) or {} for name in ("extra", "private"))
+    for place in (vars(clone), *others):
+        for name in sorted(place, key=lambda name: name not in schema.fields):
+            value = place[name]
+            before = dict(memo)
+            try:
+                place[name] = copy.deepcopy(value, memo)
+            except Exception as error:
+                memo.clear()  # it holds halves of the copy that failed
+                memo.update(before)
+                holds = isinstance(value, (Collection, _Persistence)) or hasattr(type(value), "__pydantic_fields__")
+                if name in schema.fields or holds:
+                    raise TypeError(
+                        f"{schema.model.__name__}.{name} cannot be copied ({type(error).__name__}: {error}), and "
+                        "before_save hooks and validators run on a copy of the instance: keep the object that cannot "
+                        "be copied in an attribute of its own on the instance, give its class a __deepcopy__() that "
+                        "returns it as it is, or change the instance and save() it"
+                    ) from error
     return clone
 
 

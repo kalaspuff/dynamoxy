@@ -52,9 +52,13 @@ capacity limit, conflict retries and resumption by hand, and two mistakes were e
   there is no instance to give to `on_error`, and it can return `None`. `on_error` gets what the transform, a hook or the write of one item
   raised; when that was an `after_save` hook, the item was written, and counts as written. Failures of the service, the network, credentials and unknown outcomes always end the run:
   the next item would meet them too, and going on would move the cursor past every item.
-* **A transform's own write is recognised as it is applied**, not by the write id it leaves, which a model may turn off:
-  taken for another writer's, it was made again up to 8 times. An item it wrote by its key, and an instance
-  returned that does not hold that write, contradict each other: that is refused.
+* **The function changes the instance and returns it, and writes the same item in no other way.** That is a
+  rule for it, not something `rewrite()` checks. Write ids tell most writes that the function makes through its instance
+  from another writer's, but not updates by key, table writes, or any write of a model without write ids. Recording the writes made while the
+  function runs was tried: known by table name and key, a copy to the table of the same name in another region counted as
+  a write of the item, and an update by key after a `refresh()`, or through `client.table()`, was still missed. A function
+  that breaks the rule is given the item again, up to 8 times, and the last error carries a note that
+  names this as a possible cause.
 * **`max_read_units`** is per second over all segments, measured from the capacity DynamoDB reports.
   What a page costs is known only once it was read, and one small page says nothing of the next:
   each request reserves the most that a page can cost, and below that the segments read one at a
