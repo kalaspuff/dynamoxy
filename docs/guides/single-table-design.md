@@ -72,8 +72,10 @@ class Plan(dynamoxy.Model, table="plans", entity=dynamoxy.FieldValue("record_typ
   condition (a check on the client once `where()` replaces it), scans and other indexes filter on
   it, and writes, keys (also of `get()`) and sort key values of queries that do not start with the
   prefix raise `ValidationError` before any request, since they would address another entity's
-  item. The sort key
-  must be text.
+  item. The sort key must be text. Where one prefix starts another (`order#` and `order#line#`),
+  the longest one that fits an item has it: reads of the `order#` model leave the lines out
+  (queries of the table check that on the client, so `count()` reads the keys of the items), and
+  its writes refuse their keys.
 - `FieldValue(attribute, value)` works like `type_attribute=attribute, entity=value`: reads filter
   on it and every write stores it. Unlike a type attribute, it may be a field, so that an index can
   be declared on it; the field then holds the value as a constant template,

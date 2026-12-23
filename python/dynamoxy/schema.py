@@ -1006,6 +1006,9 @@ def prefix_of(prefixes: Iterable[str], value: Any) -> str | None:
 class EntityClaims:
     """The entities of the other models of a table, which a model without an entity leaves to them.
 
+    So does a model of ``entity=SortKeyPrefix(...)`` with longer prefixes that start with its own
+    (see :meth:`nested`).
+
     A model without an entity (no ``entity=``) reads as its own the items that no other model of
     its table claims (ADR 0028): an item is another model's when its type attribute holds that
     model's entity name (``entity="Admin"``, or ``entity=FieldValue(...)``), or when its sort key
@@ -1021,6 +1024,13 @@ class EntityClaims:
     def __init__(self, typed: dict[str, dict[str, type[Any]]], prefixes: dict[str, type[Any]]) -> None:
         self.typed: dict[str, dict[str, type[Any]]] = typed
         self.prefixes: dict[str, type[Any]] = prefixes
+
+    def nested(self, prefix: str) -> EntityClaims | None:
+        """What the models of longer sort key prefixes that start with ``prefix`` claim (``None``: nothing)."""
+        longer = {
+            other: model for other, model in self.prefixes.items() if other != prefix and other.startswith(prefix)
+        }
+        return EntityClaims({}, longer) if longer else None
 
     def owner(self, item: Mapping[str, Any], sort_attribute: str | None) -> tuple[type[Any], str] | None:
         """The model that claims ``item`` (or a key), and how, for messages; ``None`` where none does.
@@ -1087,7 +1097,7 @@ class ModelSchema:
         self.entity: str | None = options.entity
         self.type_attribute: str | None = options.type_attribute
         self.sort_key_prefix: str | None = options.sort_key_prefix
-        # What the other models of the table claim, for a model without an entity, and the
+        # What the other models of the table claim, for a model without a type attribute, and the
         # registry generation it was computed for (see rest_claims()).
         self._claims: tuple[int, EntityClaims | None] = (-1, None)
         if self.type_attribute is not None and self.type_attribute in self.attributes:
@@ -1318,22 +1328,26 @@ class ModelSchema:
             raise validation_error(f"{self.model.__name__}.{name}: {problem}", [FieldError(name, problem, value)])
 
     def rest_claims(self) -> EntityClaims | None:
-        """What the other models of the table claim of the items of a model without an entity.
+        """What the other models of the table claim of the items this model would read as its own.
 
-        Such a model reads as its own the items that no other model of its table claims, by an
-        entity name, a ``FieldValue`` or a ``SortKeyPrefix`` (ADR 0028). Computed again once
-        another model registers.
+        A model without an entity reads the items that no other model of its table claims, by an
+        entity name, a ``FieldValue`` or a ``SortKeyPrefix`` (ADR 0028). A model of a sort key
+        prefix (``"order#"``) leaves the items of a longer one that starts with it
+        (``"order#line#"``) to that model (ADR 0025). Computed again once another model registers.
 
         Returns:
-            ``None`` when the other models claim nothing, and for a model with an entity or not
-            stored in a table.
+            ``None`` when the other models claim nothing, and for a model with a type attribute or
+            not stored in a table.
         """
         cached = self._claims
         generation = _registrations  # before computing: a model registered meanwhile computes again
         if cached[0] != generation:
             table = self.table
-            entityless = self.type_attribute is None and self.sort_key_prefix is None and self.is_table
-            claims = table_claims(table, self.model) if entityless and table is not None else None
+            claims = None
+            if table is not None and self.is_table and self.type_attribute is None:
+                claims = table_claims(table, self.model)
+                if claims is not None and self.sort_key_prefix is not None:
+                    claims = claims.nested(self.sort_key_prefix)
             cached = self._claims = (generation, claims)
         return cached[1]
 
@@ -1382,7 +1396,8 @@ class ModelSchema:
         A partition key value that starts with the guard items' prefix (``_unique#``) addresses
         the guard item of a unique value, which dynamoxy keeps in the same table: no model's write
         may replace, update or delete one (key values come from requests). A key of a model
-        without an entity that another model's entity claims, stored, would be the other model's
+        without an entity that another model's entity claims (or of a sort key prefix, that a
+        longer one starting with it claims), stored, would be the other model's
         item, which reads of this model leave out. A key tells the claims of sort key prefixes
         (and of a type attribute that is a key attribute); an item, those of the type attributes
         it holds too.
@@ -1604,7 +1619,8 @@ class ModelSchema:
         """The model of the table that stores ``item`` when it is not this model's, and how the item tells.
 
         An item is another model's when its sort key does not start with this model's
-        ``entity=SortKeyPrefix(...)``, when its type attribute names another model of the table,
+        ``entity=SortKeyPrefix(...)`` or starts with a longer prefix of another model that starts
+        with it, when its type attribute names another model of the table,
         or when it has no type attribute and another model's sort key prefix claims it. Entity
         names that no model of the table declares (an entity renamed since) are this model's.
         A model without an entity reads the items no other model of its table claims (see
