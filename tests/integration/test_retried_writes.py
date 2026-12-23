@@ -104,7 +104,6 @@ async def test_an_update_by_key_with_a_token_is_applied_once_when_retried(client
     assert again.score == 10
 
 
-@pytest.mark.usefixtures("tables")
 async def test_an_update_by_key_with_a_token_whose_read_back_fails_says_it_may_be_applied() -> None:
     """The update was applied: the error of the read after it, which says to try again, would hide that."""
     client = testing.memory_client(tables=(Counter,), retry=dynamoxy.RetryPolicy.none())
@@ -121,6 +120,7 @@ async def test_an_update_by_key_with_a_token_whose_read_back_fails_says_it_may_b
     assert counter.hits == 1
 
 
+@pytest.mark.usefixtures("tables")
 async def test_an_update_by_key_with_a_token_that_answered_is_not_applied_again(client: dynamoxy.Client) -> None:
     counters = client.model(Counter)
     await counters.create(Counter(counter_id="c1"))
