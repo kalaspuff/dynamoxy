@@ -258,7 +258,9 @@ def inject_fault(
             transaction of several tables, a PartiQL statement on it); ``unprocessed=True`` then
             returns only that table's requests unprocessed. The table need not exist yet.
         error: A shortcut (``"throttling"``, ``"internal"``, ``"conflict"``, ...) or any
-            DynamoDB error code.
+            DynamoDB error code. A ``"conflict"`` cancels a transaction, as in DynamoDB
+            (``TransactionCanceledError``, with the reason ``TransactionConflict`` for its first
+            operation on ``table``), and is a ``TransactionConflictError`` elsewhere.
         message: Error message.
         unprocessed: Batch operations return requests unprocessed: those of ``table`` when it is
             given (the others are processed), else every request.
