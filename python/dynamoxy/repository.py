@@ -444,6 +444,10 @@ class _WritePlan:
             snapshot[name] = _copied(value)
         self.snapshot = snapshot
 
+    def is_same(self, write: _WritePlan | None) -> bool:
+        """Whether ``write`` is this write, or another attempt of it with its token (they store one write id)."""
+        return write is self or (write is not None and self.write_id is not None and self.write_id == write.write_id)
+
     def outdated(self, item: dict[str, Any] | None) -> bool:
         """Whether a failed condition of the item, which returned ``item``, means the plan is outdated.
 
@@ -1827,7 +1831,7 @@ class Repository[M]:
         ``written`` what the write that found ``earlier`` stores.
         """
         self._emit_settled(mode)
-        others = [write for write in pending if write is not earlier]
+        others = [write for write in pending if not write.is_same(earlier)]
         if earlier.mode != "update":
             assert earlier.prepared is not None
             item, changed, _ = earlier.prepared
@@ -1953,7 +1957,7 @@ class Repository[M]:
         if not isinstance(error, ConditionalCheckFailedError | TransactionCanceledError):
             return None
         item = getattr(error, "item", None)
-        found = self._own_pending([write for write in pending if write is not earlier], item)
+        found = self._own_pending([write for write in pending if not write.is_same(earlier)], item)
         return None if found is None or item is None else (found, item)
 
     def _own_pending(self, pending: list[_WritePlan], item: Any) -> _WritePlan | None:
@@ -2078,7 +2082,7 @@ class Repository[M]:
         applied on that item, as a new one; until it answers, the instance stays as it was.
         """
         self._emit_settled("update")
-        others = [write for write in pending if write is not earlier]
+        others = [write for write in pending if not write.is_same(earlier)]
         before = _Before(self.schema, instance, state)
         self._assign_written(instance, item, "update")
         settled = state.stored
@@ -3017,7 +3021,7 @@ class Repository[M]:
                 assert stored is not None
                 self._emit_settled("update")
                 self._assign_written(own, stored, "update")
-                others = [write for write in state.pending if write is not earlier]
+                others = [write for write in state.pending if not write.is_same(earlier)]
                 await self._end_settled(own, state, others, earlier)
                 return own
             pending, before, found = list(state.pending), _Before(schema, own, state), None
@@ -3032,7 +3036,7 @@ class Repository[M]:
                     # The others may still be on their way, and that update left the version they check:
                     # one that lands before the patch is written is settled by it.
                     found = self._own_pending(pending, self._stored(own))
-                    state.pending = [write for write in pending if write is not found] or None
+                    state.pending = [write for write in pending if found is None or not write.is_same(found)] or None
                     self._stand_on(own, state.pending or ())
                     settled = state.stored
                 return await self._patch_stored(target, given, condition, upsert, token, call)
@@ -3524,7 +3528,7 @@ class Repository[M]:
         self._emit_settled("delete")
         before = _Before(self.schema, target, state)
         self._assign_written(target, item, "delete")
-        state.pending = [write for write in pending if write is not earlier] or None
+        state.pending = [write for write in pending if not write.is_same(earlier)] or None
         settled = state.stored
         try:
             if token is not None:

@@ -2200,3 +2200,41 @@ async def test_a_cut_delete_that_was_not_applied_does_not_claim_another_writers(
     with pytest.raises(dynamoxy.VersionConflictError):
         await memos.delete(memo)
     assert not deleted
+
+
+@pytest.mark.parametrize("write", ["save", "put", "update", "token", "patch", "refused delete"])
+@pytest.mark.parametrize("model", [Memo, Slip, Counter])
+async def test_a_write_after_a_token_that_was_cut_twice_settles_it_once(
+    client: dynamoxy.Client, model: Any, write: str
+) -> None:
+    """The instance keeps both attempts, which store one write id."""
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(Counter(counter_id="c1") if model is Counter else model(memo_id="m1", note="0"))
+    number = model.hits if model is Counter else model.seen
+    token = t("cut")
+    for _ in range(2):
+        late.script = ["applied and cut"]
+        with pytest.raises(asyncio.CancelledError):
+            await repository.update(item, number.add(1), token=token)
+    calls: dict[str, Callable[[], Awaitable[Any]]] = {
+        "save": lambda: repository.save(item),
+        "put": lambda: repository.put(item),
+        "update": lambda: repository.update(item, number.add(10)),
+        "token": lambda: repository.update(item, number.add(10), token=t("another")),
+        "patch": lambda: repository.patch(
+            item, {"hits" if model is Counter else "seen": 11}, fields=dynamoxy.ALL_FIELDS
+        ),
+        "refused delete": lambda: repository.delete(item, condition=number > 100),
+    }
+    sent: list[str] = []
+
+    async def count(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        sent.append(request.operation)
+        return await call_next(request)
+
+    client.use(count)
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError) if "refused" in write else contextlib.nullcontext():
+        await calls[write]()
+    assert len(sent) < 8
+    await repository.refresh(item)
+    assert (item.hits if model is Counter else item.seen) == (11 if write in ("update", "token", "patch") else 1)
