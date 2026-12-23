@@ -417,7 +417,9 @@ Models with templated keys need the values the templates use: pass the key as fi
 (`orders.update((Order.customer_id.eq("c1"), Order.order_id.eq("o1")), ..., upsert=True)`, or a
 dict of them) instead of a stored key.
 Unique attributes must be set by the actions of an upsert that may create the item (so the guard
-item is written), unless the target is a loaded instance.
+item is written), unless the target is a loaded instance: the item has their guards then, so an upsert
+that does not set them requires the item, and raises `ConditionalCheckFailedError` when another writer
+deleted it (`create()` the instance instead).
 
 ## Batches
 

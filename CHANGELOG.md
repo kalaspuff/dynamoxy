@@ -24,6 +24,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   models and the instances every test starts with, and take `dynamoxy_client`. It works with pytest-asyncio, anyio and
   pytest-xdist, and a test whose injected faults never fired is an error (#191).
 
+### Fixed
+
+- **An upsert of a loaded instance no longer stores an item without its unique values.** When another writer had
+  deleted the item, `update(person, Person.visits.add(1), upsert=True)` of a model with `unique` fields and no
+  `version()` created an item without those that the actions did not set: one without a required field raised
+  `ItemDecodeError` and could not be loaded, one without an optional field lost it silently. **It now
+  raises `ConditionalCheckFailedError`** with `.item` `None`, and stores nothing: `create()` the instance instead (#441).
+- **An upsert that creates an item writes the guards of its unique derived attributes** (`field(template=...,
+  unique=True)`) also when it touches none of the template's fields. Two items could hold one value. Such an upsert
+  now reads the item first. `repair_unique()` finds and adds guards that are missing (#441).
+
 ## [0.9.0] - 2026-12-23
 
 This release makes dynamoxy's defaults safe for a production service, after a review of its retries,
