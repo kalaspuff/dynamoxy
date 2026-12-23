@@ -2186,6 +2186,49 @@ async def test_an_upsert_does_not_create_a_deleted_item_without_its_other_unique
     await pairs.create(pair)
 
 
+class Rendered(Model, table="retried-rendered"):
+    """No unique field, and an attribute rendered from two others."""
+
+    pair_id: Attr[str] = partition_key()
+    first: Attr[str] = field(default="a")
+    second: Attr[str] = field(default="b")
+    both: Attr[str] = field(template="{first}/{second}")
+
+
+@pytest.mark.parametrize("model", [Paired, Rendered])
+async def test_an_upsert_through_an_instance_behind_its_deleted_item_creates_a_whole_one(
+    client: dynamoxy.Client, model: Any
+) -> None:
+    """The actions set every unique value, or there is none."""
+    late, repository, key = await _late(client, model), client.model(model), model.pair_id.eq("p1")
+    values = {"email": "a", "handle": "h"} if model is Paired else {}
+    item = await repository.create(model(pair_id="p1", **values))
+    if model is Paired:
+        late.script = ["applied, read refused"]
+        item = await repository.update(key, Paired.email.set("b"))
+        actions = [Paired.email.set("c"), Paired.handle.set("i")]
+    else:
+        client.hooks.add("after_load", _raise_once(), Rendered)
+        with pytest.raises(RuntimeError):
+            await repository.update(item, Rendered.first.set("x"))
+        actions = [Rendered.first.set("c")]
+    await repository.delete(key)
+    await repository.update(item, *actions, upsert=True)
+    stored = await repository.get_or_raise(key, consistent=True)
+    assert stored == item
+    assert (stored.email, stored.handle) == ("c", "i") if model is Paired else stored.both == "c/b"
+
+
+def _raise_once() -> Callable[[Any, dynamoxy.HookContext], None]:
+    fails = [True]
+
+    def fail(_instance: Any, _context: dynamoxy.HookContext) -> None:
+        if fails and fails.pop():
+            raise RuntimeError("no key")
+
+    return fail
+
+
 async def test_a_cut_delete_that_was_not_applied_does_not_claim_another_writers(client: dynamoxy.Client) -> None:
     """An update with a token in between keeps cut updates and puts pending, not deletes."""
     late, memos = await _late(client, Memo), client.model(Memo)
