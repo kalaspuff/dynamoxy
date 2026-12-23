@@ -162,7 +162,8 @@ With `client=`:
   checks the image's version, so writing back an image that later writes superseded raises
   `VersionConflictError`.
 - records are routed by table: only the records of the tables of the models given (by
-  `eventSourceARN`, with the client's `table_prefix` and `table_names`) are read, so models of
+  `eventSourceARN`, with the client's `table_prefix` and `table_names`) are read, and other tables
+  are logged as `stream.table_skipped`, a warning: a handler with a wrong prefix handles nothing. So models of
   several tables without an entity type can be given together. Without a client, every record
   is read as one of the models.
 
