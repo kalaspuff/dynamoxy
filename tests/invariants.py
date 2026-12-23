@@ -40,7 +40,8 @@ import os
 from collections.abc import Awaitable, Callable, Hashable, Mapping
 from typing import Any, ClassVar, Protocol
 
-from hypothesis import HealthCheck, event, settings
+import hypothesis
+from hypothesis import HealthCheck, settings
 from hypothesis.stateful import RuleBasedStateMachine
 
 import dynamoxy
@@ -57,6 +58,12 @@ WRITES = frozenset({"PutItem", "UpdateItem", "DeleteItem", "TransactWriteItems",
 PENDING_WRITES = 4
 CANCELS = tuple(f"cancel_{when}_call_{nth}" for when in ("before", "after") for nth in (1, 2, 3))
 FAULTS = ("lose_response", "lose_then_throttle", "throttling", "refuse_connection", "timeout", "conflict", *CANCELS)
+
+
+def event(value: str) -> None:
+    """``hypothesis.event()``, also for a regression test that runs a machine's steps by itself."""
+    if hypothesis.currently_in_test_context():
+        hypothesis.event(value)
 
 
 def machine_settings(examples: int) -> settings:
@@ -374,7 +381,7 @@ class InvariantMachine(RuleBasedStateMachine):
         if settling == "canceled":
             predicted = operation.predict(reference, versions, self.valid)
             errors = predicted.errors if isinstance(predicted, Fails) else ()
-            return Fails((dynamoxy.TransactionCanceledError, *errors), "a put replaces a pending update")
+            return Fails((dynamoxy.TransactionCanceledError, *errors), "a pending update of the instance was applied")
         if settling == "write":
             # The instance's own earlier write is stored (ADR 0044): a put()/save(), or a create()
             # of values changed since, writes the instance's values again on the stored version;
@@ -424,11 +431,11 @@ class InvariantMachine(RuleBasedStateMachine):
         """
         self.merged.pop(id(operation), None)
         if operation.transaction:
-            # A put or save of an instance whose pending update was applied (its item holds the
-            # update's write id) requires that it does not: the transaction is canceled.
+            # A put, save or update of an instance whose pending update was applied (its item holds
+            # the update's write id) requires that it does not: the transaction is canceled.
             for step, held in self.pending_holders(operation):
                 current = items.get(step.key)
-                if step.kind in ("put", "save") and any(
+                if step.kind in ("put", "save", "update") and any(
                     p.kind == "update" and p.item is not None and p.item == current for p in held.pending
                 ):
                     return "canceled"

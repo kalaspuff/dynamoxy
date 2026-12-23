@@ -81,34 +81,52 @@ class SilentServer:
         self._lock = threading.Lock()
         self.accepted = 0
         self.closed = 0
-        self._open: list[socket.socket] = []
-        threading.Thread(target=self._serve, daemon=True).start()
+        self._closing = False
+        self._open: list[tuple[socket.socket, threading.Thread]] = []
+        self._server = threading.Thread(target=self._serve, daemon=True)
+        self._server.start()
 
     def _serve(self) -> None:
         while True:
-            try:
-                connection, _ = self._socket.accept()
-            except OSError:  # closed
+            connection, _ = self._socket.accept()
+            if self._closing:  # the connection of close()
+                connection.close()
                 return
+            holder = threading.Thread(target=self._hold, args=(connection,), daemon=True)
             with self._lock:
                 self.accepted += 1
-                self._open.append(connection)
-            threading.Thread(target=self._hold, args=(connection,), daemon=True).start()
+                self._open.append((connection, holder))
+            holder.start()
 
     def _hold(self, connection: socket.socket) -> None:
         try:
             while connection.recv(65536):
                 pass
-        except OSError:  # reset by the client, or closed by close()
+        except OSError:  # reset by the client, or shut down by close()
             pass
         with self._lock:
             self.closed += 1
 
     def close(self) -> None:
+        """Ends the threads, and only then closes their sockets.
+
+        A thread left in accept() or recv() on a closed socket goes on with its file descriptor's
+        number when a signal restarts the call: it took the connections of the next test's server,
+        which had got the number.
+        """
+        if self._closing:
+            return
+        self._closing = True
+        with socket.create_connection(self._socket.getsockname(), timeout=30):  # wakes accept() on every system
+            self._server.join(30)
+        assert not self._server.is_alive()
         self._socket.close()
-        with self._lock:
-            for connection in self._open:
-                connection.close()
+        for connection, holder in self._open:
+            with contextlib.suppress(OSError):  # the client closed it already
+                connection.shutdown(socket.SHUT_RDWR)
+            holder.join(30)
+            assert not holder.is_alive()
+            connection.close()
 
 
 @pytest.fixture

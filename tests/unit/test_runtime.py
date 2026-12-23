@@ -194,7 +194,11 @@ async def test_a_call_cancelled_while_its_result_is_converted_drops_it() -> None
 
         call = asyncio.get_running_loop().create_task(query())
         await wait_until(lambda: client.metrics().in_flight == 1)
-        await wait_until(lambda: client.metrics().in_flight == 0)  # finished: converting
+        # Finished: converting, in at least three turns of the loop. Counted in turns, since a timer may
+        # take longer than the whole conversion (Windows' clock ticks about every 15 ms).
+        while client.metrics().in_flight:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)  # the first step
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await call
