@@ -2446,6 +2446,8 @@ impl Client {
                 return (ChunkDone { left: chunk, consumed, error: None }, stats);
             }
             if round == rounds {
+                // The batch's deadline may have ended the request, rather than the last round.
+                reason = self.past_deadline(Duration::ZERO).map_or(reason, Limit::reason);
                 break;
             }
             let delay = throttle_backoff(&self.inner.config.retry, round).max(Duration::from_millis(10));
@@ -2616,6 +2618,8 @@ impl Client {
                 continue;
             }
             if !progress && round == rounds {
+                // The batch's deadline may have ended the request, rather than the last round.
+                reason = self.past_deadline(Duration::ZERO).map_or(reason, Limit::reason);
                 break;
             }
             // Few bytes and keys left may be a limit too (it counts what a projection leaves out),
