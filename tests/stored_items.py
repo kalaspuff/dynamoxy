@@ -9,7 +9,8 @@ A file is written by the release itself, from PyPI, on its in-memory backend, an
         python tests/stored_items.py > tests/stored/0.8.1.json
 
 So this module uses only what every release since 0.8.1 has, and the models and samples it holds keep
-their meaning. A file names the samples it holds: a release that stores something new adds samples and a file of its own.
+their meaning. A file names the samples it holds: a release that stores something new adds samples and a
+file of its own.
 """
 
 from __future__ import annotations
