@@ -436,11 +436,11 @@ class Overridden(Repository[Any]):
 
     journal: list[tuple[str, Any]]
 
-    async def save(self, item: Any, /, *, condition: Any = None) -> Any:
+    async def save(self, item: Any, *, condition: Any = None) -> Any:
         self.journal.append(("save", condition))
         return await super().save(item, condition=condition)
 
-    async def update(self, target: Any, /, *actions: Any, **options: Any) -> Any:
+    async def update(self, target: Any, *actions: Any, **options: Any) -> Any:
         self.journal.append(("update", len(actions)))
         return await super().update(target, *actions, **options)
 

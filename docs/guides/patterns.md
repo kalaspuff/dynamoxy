@@ -436,18 +436,17 @@ is no change to the item's readers; the version and the write id still change, f
 which fields it would write:
 
 ```python
-wanted = 0
+wanted: set[str] = set()  # a set: an item may be given twice
 
 
-def count(customer: Customer) -> None:
-    global wanted
+def note(customer: Customer) -> None:
     changed = add_plan(customer)
     if changed is not None and dynamoxy.changes(changed):
-        wanted += 1
+        wanted.add(customer.customer_id)
 
 
-await customers.rewrite(count)
-print(wanted)
+await customers.rewrite(note)
+print(len(wanted))
 ```
 
 **Items that fail.** Without a handler, the first item that does not decode, or that the function, a
