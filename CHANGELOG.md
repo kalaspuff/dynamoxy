@@ -268,6 +268,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `batch_put()` and `batch_writer()` store a new write id (`_wid`) in each item, as every other model
   write does. They kept the one of the loaded item, by which `rewrite()` could not tell that the item
   had been written ([ADR 0016](docs/adr/0016-writes-store-a-write-id.md), #194).
+- `testing.inject_fault(client, error="conflict")` cancels a transaction, as DynamoDB does: the
+  commit raises `TransactionCanceledError` (`.retryable`, with the reason `TransactionConflict` for
+  the first operation on the fault's table) where it raised `TransactionConflictError`, which no
+  transaction meets in production. Other calls raise `TransactionConflictError` as before.
 
 ### Deprecated
 
@@ -535,6 +539,11 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   model's writes of such keys raise `ValidationError`.
 - `repair_unique()` of a model without an entity skipped, on every run, the guard item of a value
   whose owner is an item that another model of the table claims: it deletes the guard.
+- An integer above the largest float given to a `float` field, and a `datetime` whose offset puts it
+  outside the years 1 to 9999 in UTC (`0001-01-01T00:00:00+02:00`), raise `ValidationError` as other
+  invalid input does, in writes, keys, conditions and nested values; they raised `OverflowError`.
+  So do values that a `RootModel`, enum, nested document or JSON field refuses only when it encodes
+  them, which raised `ValueError` (or `TypeError`, from a JSON field).
 
 ### Performance
 

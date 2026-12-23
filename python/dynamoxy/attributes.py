@@ -26,7 +26,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, overload, override
 
 from dynamoxy._utils import MISSING
-from dynamoxy.errors import FieldError, validation_error
+from dynamoxy.errors import FieldError, ValidationError, validation_error
 from dynamoxy.expressions import _O, _T, Function, Operand, Path, Value, is_field_step
 
 if TYPE_CHECKING:
@@ -118,12 +118,13 @@ class FieldPath(Path[_T, _O]):
             return Value(None)
         codec = codec or self.spec.codec
         try:
-            checked = codec.validate(value)
-        except ValueError as error:
+            return Value(codec.encode(codec.validate(value)))
+        except (ValueError, ValidationError) as error:
+            if isinstance(error, ValidationError) and error.errors:
+                raise  # it names the field of a nested document
             raise validation_error(
                 f"{self.model.__name__}.{self._name}: {error}", [FieldError(self._name, str(error), value)]
             ) from None
-        return Value(codec.encode(checked))
 
     @override
     def _none_is_missing(self) -> bool:

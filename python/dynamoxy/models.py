@@ -1426,7 +1426,9 @@ def _checked(where: str, codec: Codec[Any] | None, value: Any, hint: str = "") -
         return value
     try:
         return codec.encode(codec.validate(value))
-    except ValueError as error:
+    except (ValueError, ValidationError) as error:
+        if isinstance(error, ValidationError) and error.errors:
+            raise  # it names the field of a nested document
         raise _invalid(where, f"{hint}{error}", value) from None
 
 
