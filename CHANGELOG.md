@@ -18,106 +18,258 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 
 ### Upgrading to 0.9.0
 
-- **`ValueError` became `ValidationError`** for invalid input: key values a field refuses, a
-  `None` key value, keys outside a `SortKeyPrefix` or claimed by another model, template values
-  stored as no attribute, invalid cursors, two sort key conditions, query mistakes DynamoDB would
-  refuse (`consistent=True` on a global index, a query filter or a global index projection of
-  an attribute the index does not hold). Catch `dynamoxy.ValidationError` (answer it
-  with a 400) where you caught `ValueError`; `ValueError` stays for mistakes in the call, such as
-  a missing key argument or an unknown index ([ADR 0030](docs/adr/0030-refused-key-values-raise-validation-error.md),
+Items that 0.8.1 stored read, and are written back, byte for byte as before: every codec, key
+template, guard item, version and timestamp format was compared, in both directions. No migration is
+needed, and 0.8.1 and 0.9.0 can work on one table while you deploy, or roll back, except as said
+under [During the deploy](#during-the-deploy). Follow the notes from top to bottom; the first list
+is what no error, warning or type checker will tell you.
+
+#### What changes without an error
+
+- **A model of a `SortKeyPrefix` no longer reads items under another model's longer prefix.** With
+  `"plan#"` and `"plan#step#"` in one table, `Plan` queries, scans, counts and reads by key returned
+  the steps too, and now leave them out. An item that was stored as a `Plan` under such a key reads
+  as a step only, and writing one raises `ValidationError`.
+- **A transaction made again with its `token=` succeeds when the first one was applied, also when
+  the two differ** (another amount, a new `updated_at()`, even another order next to the same
+  counter), as long as an item both write still holds the write id of the first. The second is not
+  written. It raised `IdempotentParameterMismatchError`, which still comes when no item tells, and
+  is no proof that the write was made: DynamoDB keeps the token of a transaction it refused, too.
+  Where a client could reuse a key for another request, or ask again for one that was refused,
+  create a record of the request in the transaction instead. A record does not know what a
+  transaction with a token did: before you replace tokens by records, drain the queue as under
+  [During the deploy](#during-the-deploy)
+  ([retrying a request](docs/guides/errors-and-retries.md#retrying-a-request),
+  [ADR 0056](docs/adr/0056-what-a-used-token-says.md)).
+- **A batch writer whose `async with` block raised sends nothing more by itself.** Writes queued on
+  it afterwards stay queued, also past `flush_size`, until `flush()` or the next `async with` block.
+- **Failing calls take longer**: up to 7 s of backoff after throttling with four attempts (was 0.35
+  s) and up to 71 s between a managed batch's rounds. Calls also stop retrying early once the
+  client's retry budget is spent. Set `RetryPolicy(total_timeout=...)` where a caller waits, and
+  `budget=None` in batch jobs that must retry every call
+  ([ADR 0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)).
+- **A client has at most `max_connections=128` requests in flight.** Further calls wait for a slot,
+  for at most the attempt's `timeout`; raise it (or pass `None`) for more concurrency per client
+  ([ADR 0035](docs/adr/0035-bounded-connections.md),
+  [0040](docs/adr/0040-how-long-a-call-takes-with-the-defaults.md)). `scan().segments(n)` reads 16
+  segments at once, not all `n` (`concurrency=`).
+- **A write repeated on the same instance after a timeout or cancellation finds its first attempt**:
+  a second `create()` returns where it raised `ItemAlreadyExistsError`, and a `save()` or `update()`
+  where it raised `VersionConflictError`. Transactions settle an unknown outcome the same way
+  ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)).
+- **`except dynamoxy.TransportError` around a write lets a `WriteOutcomeUnknownError` pass, and
+  `except dynamoxy.ValidationError` an `ItemDecodeError`**: handlers that caught them so no longer
+  run (step 2).
+- **Transactions and batch writes store the write id `_wid` too**, about 20 bytes an item, which
+  streams, exports and `client.table(...)` reads show. Single writes already did.
+- **`ttl()` fields and epoch datetimes hold whole seconds (or milliseconds) once set or written**,
+  as they are stored and read. The instance you wrote kept the fraction until it was read again.
+- **After a transaction's `update()` of an instance without a version, dynamoxy reads the item**
+  (one more consistent `GetItem`), so the instance shows other writers' changes.
+- **Hooks of the core's events (`request.*`, `batch.*`) no longer see the `dynamoxy.use()` client of
+  a request.** Model calls in them use the default client, or raise `RuntimeError`, which is
+  reported as `hook.failed`: give them a client.
+
+#### Before the deploy
+
+**1. Check the values you have stored.** Text values of fields that a template reads must not
+contain the template's separators (`#` in `"ORDER#{order_id}"`), in key templates and in any
+`field(template=...)` ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)). Stored
+items with such values still come out of queries and scans, and `update()` and `delete()` of those
+instances work, but `save()` and `put()` raise `ValidationError`, and so does every read or write
+that names the item by the value (`Order.get(client, Order.order_id.eq("2019#17"))`, or a query of a
+partition `"a#b"`). This lists them, with 0.9.0 installed, reading only:
+
+```python
+async def refused_values(client: dynamoxy.Client, *models: type[Any]) -> None:
+    for model in models:
+        async for item in client.model(model).scan():
+            try:
+                dynamoxy.schema_of(model).validate(item)
+            except dynamoxy.ValidationError as error:
+                print(model.__name__, item.primary_key(), [problem.path for problem in error.errors])
+```
+
+For each field it names, allow the values with
+`KeyTemplate("ORDER#{order_id}", allow_separators=["order_id"])` as the `template=`, or write the
+items anew under other values. 0.8.1 does not know `allow_separators`: the change ships with 0.9.0.
+Allow them only where two sets of values can't render one key: with `"{a}#{b}"`, `a="x#y", b="z"`
+and `a="x", b="y#z"` do, so allow them in one of the two fields at most. Email addresses may contain
+`#`: check fields that hold them even if no stored value does yet. Also look for
+
+- items of a `SortKeyPrefix` model under another model's longer prefix (above). Only you can tell a
+  plan stored as `plan#step#1` from a step, by its attributes; read them as dicts
+  (`client.table("plans").scan().filter(F("sk").begins_with("plan#step#"))`), and store them under
+  another key with `client.table("plans").put(...)` and `.delete(...)`;
+- partition keys that start with `_unique#`, the guard items' key space, which every model write
+  refuses ([ADR 0032](docs/adr/0032-writes-refuse-keys-of-guard-items.md)).
+
+**2. Change what you catch.** Type checkers do not see these, and a handler nobody tests answers 500
+where it answered 400. `ValidationError` is not a `ValueError`.
+
+- **`ValueError` became `ValidationError`** for invalid input: key values a field refuses, a `None`
+  key value, keys outside a `SortKeyPrefix` or claimed by another model, template values stored as
+  no attribute, invalid cursors (`InvalidCursorError`), two sort key conditions, and query mistakes
+  that DynamoDB would refuse (`consistent=True` on a global index, a query filter or a global index
+  projection of an attribute the index does not hold). Catch `dynamoxy.ValidationError` where you
+  caught `ValueError`, which stays for mistakes in the call: a missing key argument, an unknown
+  index, or a `limit()` or `page_size()` below 1. Check a page size from a request yourself
+  ([ADR 0030](docs/adr/0030-refused-key-values-raise-validation-error.md),
   [0034](docs/adr/0034-query-mistakes-raise-dynamodbs-error-before-the-request.md),
-  [0041](docs/adr/0041-the-last-refused-keys-raise-validation-error.md)).
-- **Text values of fields that key templates read must not contain the template's separators**
-  (`#` in `"ORDER#{order_id}"`), and keys given as stored values must fit their template. Items
-  already stored read, update and delete as before, but a `save()` or `put()` of one whose value
-  holds a separator raises `ValidationError`: name the field in
-  `KeyTemplate("...", allow_separators=["field"])` if the layout needs such values, or migrate
-  them ([ADR 0037](docs/adr/0037-key-template-values-hold-no-separator.md)).
-- **Partition key values starting with `_unique#`** (the guard items' key space) are refused by
-  every model write ([ADR 0032](docs/adr/0032-writes-refuse-keys-of-guard-items.md)).
-- **Naive datetimes in nested pydantic models** (`default_factory=datetime.now`) are refused as a
+  [0041](docs/adr/0041-the-last-refused-keys-raise-validation-error.md)). Values that DynamoDB
+  cannot store raise it too, in transactions, batches and cursors, where they raised `TypeError` or
+  `ValueError`.
+- **`WriteOutcomeUnknownError` is no longer a `TransportError`**, so that code which tries again
+  after connection trouble does not apply a write twice. Handle it by itself: repeat the call with
+  the same `token=`, or read the item, and answer a 504 rather than a 503. Where the two shared a
+  handler on purpose, write `except (dynamoxy.TransportError, dynamoxy.WriteOutcomeUnknownError)`
+  ([ADR 0053](docs/adr/0053-an-unknown-outcome-is-no-transport-error.md)).
+- **A dynamoxy error of an `after_*` hook is raised as `AfterHookError`**:
+  `except dynamoxy.TransportError`, `except dynamoxy.ConditionalCheckFailedError` or
+  `except dynamoxy.ValidationError` around a write does not catch what its `after_save`,
+  `after_update` or `after_delete` hooks raise (nor an `after_load` hook on the item the write
+  returned), because the write was applied. Where you handled a hook's error there, catch
+  `dynamoxy.AfterHookError`, look at its `.error`, and never make the write again for it. Exceptions
+  that are not dynamoxy's are raised as before
+  ([ADR 0054](docs/adr/0054-an-after-hooks-error-is-not-the-writes.md)).
+- **`ItemDecodeError`, and with it `StreamRecordError`, is no longer a `ValidationError`.** A
+  handler that answers a `ValidationError` with a 400 or 422 now leaves an undecodable stored item
+  to be the server error it is, and an `except ItemDecodeError: raise` before it can go. Where you
+  relied on catching both (an export that skips bad items), write
+  `except (dynamoxy.ValidationError, dynamoxy.ItemDecodeError)`
+  ([ADR 0052](docs/adr/0052-a-stored-item-that-does-not-decode-is-no-validation-error.md)).
+- **An instance behind its item refuses `save()`, `put()` and batch puts**, before anything is sent,
+  with `ConditionalCheckFailedError` (`VersionConflictError` for a model with a version): an earlier
+  write of it was applied, and its item could not be read back or loaded. That call may have
+  returned normally (an update of a unique field, a transaction). Handle it as any conflict:
+  `refresh()` the instance, change it again and save
+  ([an instance behind its item](docs/guides/errors-and-retries.md#an-instance-behind-its-item)).
+- **`Table.batch_write()` with two writes of one key**, and a batch writer of a table that got no
+  `key=`, raise `ValidationError` before anything is sent; more than 25 writes apart, either one
+  could win.
+- **Cursors of another query raise `InvalidCursorError` before the request**: of another partition
+  or sort key range, and of another segment, number of segments or a whole scan given to
+  `scan().segment(i, n)`
+  ([ADR 0043](docs/adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
+- **Model calls without a client raise `RuntimeError`**, where the classmethods raised `TypeError`.
+- **A conflict cancels a transaction**, as it always did on DynamoDB: `TransactionCanceledError`
+  with `.retryable` set is one to try again, not a failed condition (`"full"`,
+  `"not enough money"`). `testing.inject_fault()` now raises it so (step 4).
+- **New classes**: `ClockSkewError` for a refused signature of a host whose clock is off (was
+  `AccessDeniedError`; `.retryable` is `False` once dynamoxy's own retry was refused too), and
+  `ReplicatedWriteConflictError` (was `ServiceError`)
+  ([ADR 0038](docs/adr/0038-classify-clock-skew-limits-and-replicated-write-conflicts.md)).
+
+**3. Change your models, clients and roles.**
+
+- **Naive datetimes in nested pydantic models** (`default_factory=datetime.now`) are refused, as a
   model's own fields refuse them: use `datetime.now(UTC)`. They were stored as times in the time
-  zone of the process.
+  zone of the process; what is stored reads as before.
 - **`get_or_raise`, `exists` and `batch_get` are model API names**: a field of that name raises
   `TypeError` at class creation; rename it and keep the stored name with `attribute_name=`
   ([ADR 0039](docs/adr/0039-model-classmethods-for-every-read-by-key.md)).
-- **Retries take longer after throttling and are budgeted**: up to 7 s of backoff with four
-  attempts (was 0.35 s), up to 71 s between a managed batch's rounds, and calls stop retrying
-  once the client's retry budget is spent. Latency-bound paths set
-  `RetryPolicy(total_timeout=...)`; batch jobs that must retry every call set `budget=None`.
-  Tests that inject throttling set `throttle_base_delay=0` and `throttle_max_delay=0`
-  ([ADR 0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)).
-- **A client has at most `max_connections=128` requests in flight**, and an attempt waits for a
-  slot for at most its `timeout`; raise it (or pass `None`) for very high concurrency per client
-  ([ADR 0035](docs/adr/0035-bounded-connections.md), [0040](docs/adr/0040-how-long-a-call-takes-with-the-defaults.md)).
-- **New error classes**: a refused signature of a host whose clock is off raises `ClockSkewError`
-  (was `AccessDeniedError`), and a replicated write conflict `ReplicatedWriteConflictError` (was
-  `ServiceError`) ([ADR 0038](docs/adr/0038-classify-clock-skew-limits-and-replicated-write-conflicts.md)).
-- **`query.after(cursor)` refuses cursors of another partition** with `InvalidCursorError`
-  before the request ([reading data](docs/guides/reading-data.md#sealed-cursors)).
-- **A scan cursor of one segment continues only that segment**: `scan().segment(i, n).after(cursor)`
-  of another segment, another number of segments, a whole scan or a query raises
-  `InvalidCursorError` before the request. Unsealed cursors of a segment record it (they read as
-  before with `dynamoxy.query.decode_cursor()`), and sealed cursors of a segment are bound to it
-  ([ADR 0043](docs/adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
-- **Model calls without a client raise `RuntimeError`** where the classmethods (`Model.get()`,
-  `create()`, `query()`, `scan()`, `get_or_raise()`, `exists()`, `batch_get()`, `instance.create()`)
-  raised `TypeError`: instance methods and `dynamoxy.current_client()` already did, and the
-  message says to pass a client or set one with `dynamoxy.use(client)` or
-  `dynamoxy.set_default_client(client)`. Catch `RuntimeError` where you caught `TypeError` for
-  it ([ADR 0043](docs/adr/0043-review-follow-ups-retryable-clock-skew-segment-cursors-no-client.md)).
-- **`ClockSkewError.retryable` is `False`** once the client's clock skew retry (or a managed
-  batch's resend) was refused too, and so is the `UnprocessedItemsError` of such a batch:
-  retrying cannot help until the host's clock is fixed.
-- **`testing.inject_fault()` checks its arguments** and returns a `testing.Fault` handle instead
-  of `None`: a misspelt operation or error, `times` below 1 or a table name without the client's
-  `table_prefix` raise `ValueError` (#190).
-- **The in-memory backend follows DynamoDB's table rules** (one TTL change an hour, no
-  `DeleteTable` while an index is being created, point-in-time restores within the window, no
-  reads or writes of a table being created): tests that toggle TTL twice, restore to a time
-  after the latest restorable one, or use a table created with `wait=False` before
-  `wait_until_active()` (`ResourceNotFoundError`) need to change.
-- **Stricter annotations** (nothing changes at runtime): conditions are typed `Condition`, not
-  `Condition | bool`, so a comparison with a value of another type than the field's
-  (`User.visits == "3"`, an enum field compared with a plain string) and a `bool` passed as a
-  condition fail type checking; compare enum fields with their members
-  (`Order.status == OrderStatus.PAID`) and annotate forwarded parameters `Condition | None`. A
-  `default=` or `default_factory=` of `field()`, `partition_key()`, `sort_key()` or `ttl()` must
-  fit the field's type, and a factory of the other fields' values gets them as `object`: narrow
-  them with `cast()`; a model's writes and filters refuse conditions and update actions of
-  another model ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
-- **Reads by key take values of fields**: write `User.get(client, User.user_id.eq("u1"))` for
-  `User.get(client, "u1")`, `Order.query(client, Order.customer_id.eq("c1"))` for
-  `Order.query(client, customer_id="c1")`, and `[User.user_id.eq(i) for i in ids]` for the keys of
-  `batch_get()` (pydantic models: `dynamoxy.attr(Account.account_id).eq("a1")`). The old forms work
-  until 0.10 with a `DeprecationWarning`; type checkers refuse them now
-  ([ADR 0047](docs/adr/0047-typed-key-values.md)).
-- **`ItemDecodeError` is no longer a `ValidationError`**: `except dynamoxy.ValidationError` does not catch
-  a stored item that does not fit its model any more, nor a `StreamRecordError`. Web handlers that answer
-  a `ValidationError` with a 400 or 422 need no change, and now leave such an item to be the server error
-  it is; an `except ItemDecodeError: raise` before them can go. Where you relied on catching both, write
-  `except (dynamoxy.ValidationError, dynamoxy.ItemDecodeError)`. `.errors`, `.key`, `.model` and the message
-  are unchanged ([ADR 0052](docs/adr/0052-a-stored-item-that-does-not-decode-is-no-validation-error.md)).
-- **`WriteOutcomeUnknownError` is no longer a `TransportError`**: `except dynamoxy.TransportError` does not
-  catch a write that may have been applied any more, so that code which tries again after connection
-  trouble does not apply it twice. Handle it by itself: repeat the call with the same `token=`, or read the
-  item, and answer a 504 rather than a 503. Where the two shared a handler on purpose, write
-  `except (dynamoxy.TransportError, dynamoxy.WriteOutcomeUnknownError)`. `.item`, `.retryable` (`False`) and the
-  message are unchanged ([ADR 0053](docs/adr/0053-an-unknown-outcome-is-no-transport-error.md)).
-- **A dynamoxy error of an `after_*` hook is raised as `AfterHookError`**: `except dynamoxy.TransportError`,
-  `except dynamoxy.ConditionalCheckFailedError` or `except dynamoxy.ValidationError` around a write does not catch what its
-  `after_save`, `after_update` or `after_delete` hooks raise any more (nor an `after_load` hook on the item the
-  write returned), because the write was applied. Where you handled a hook's error there, catch
-  `dynamoxy.AfterHookError` and look at `.error`; never make the write again for it. Exceptions that are not
-  dynamoxy's are raised as before ([ADR 0054](docs/adr/0054-an-after-hooks-error-is-not-the-writes.md)).
-- **An instance behind its item refuses `save()`, `put()` and batch puts**, before anything is sent, with
-  `ConditionalCheckFailedError` (`VersionConflictError` for a model with a version): an earlier write of it
-  was applied, and its item could not be read back or loaded. That call may have returned normally (an
-  update of a unique field, a transaction). Handle it as any conflict: `refresh()` the instance (with a
-  consistent read, the default), change it again and save. `update(instance, token=...)` raises
-  `WriteOutcomeUnknownError` there rather than return old values. A role that updates unique fields or
-  passes tokens needs `dynamodb:GetItem`
-  ([an instance behind its item](docs/guides/errors-and-retries.md#an-instance-behind-its-item)).
+- **An `endpoint_url=` that no request can be sent to** (`"http://"`), `None` as a `timeout=`, and
+  one string where a list of names belongs (`LoggingConfig(disabled="batch.*")`, which turned off
+  every event) raise a `ValueError` or `TypeError` when the client or its settings are built, not at
+  the first call.
+- **A role that updates instances without a version in transactions now needs `dynamodb:GetItem`**
+  (updates of unique fields did already): without it the transaction is applied, and the instance
+  refuses its next `save()` (step 2). `Table.batch_write()` of more than 25 writes uses
+  `dynamodb:DescribeTable` to compare keys, and goes on without it.
+
+**4. Change your tests.**
+
+- `testing.inject_fault(client, error="conflict")` cancels a transaction: the commit raises
+  `TransactionCanceledError`, not `TransactionConflictError`.
+- `testing.inject_fault()` checks its arguments and returns a `testing.Fault` instead of `None`: a
+  misspelt operation or error, `times` below 1, or a table name without the client's `table_prefix`
+  raise `ValueError` (#190).
+- With a `retry=` of your own, tests that inject throttling set `throttle_base_delay=0` and
+  `throttle_max_delay=0`; `testing.memory_client()` already waits only briefly.
+- The in-memory backend follows DynamoDB's table rules (one TTL change an hour, no `DeleteTable`
+  while an index is being created, point-in-time restores within the window, no reads or writes of a
+  table being created): tests that toggle TTL twice, restore to a time after the latest restorable
+  one, or use a table created with `wait=False` before `wait_until_active()`
+  (`ResourceNotFoundError`) need to change.
+- The in-memory backend keeps the `token=` of a transaction it canceled, as DynamoDB does: a test
+  that asks again with the token gets `IdempotentParameterMismatchError` when the request is not the
+  same.
+
+**5. Give reads by key values of fields.** This is most of the edits, and the least urgent: the old
+forms work until 0.10, with a `DeprecationWarning`, and type checkers refuse them now. If your tests
+turn warnings into errors, run them with `-W ignore::DeprecationWarning` until the steps above pass
+([ADR 0047](docs/adr/0047-typed-key-values.md)).
+
+| 0.8.1 | 0.9.0 |
+| --- | --- |
+| `User.get(client, "u1")`, also `get_or_raise()`, `exists()` | `User.get(client, User.user_id.eq("u1"))` |
+| `Order.query(client, customer_id="c1")`, also `count()` and collections | `Order.query(client, Order.customer_id.eq("c1"))` |
+| `Order.query(client, index=Order.by_status, status=PAID)` | `Order.query(client, Order.status.eq(PAID), index=Order.by_status)` |
+| `users.batch_get(["u1", "u2"])` | `users.batch_get([User.user_id.eq(i) for i in ("u1", "u2")])` |
+| `User.key("u1")`, `dynamoxy.Get(User, "u1")` | `User.key(User.user_id.eq("u1"))`, `dynamoxy.Get(User, User.user_id.eq("u1"))` |
+| pydantic: `accounts.get("a1")` | `accounts.get(dynamoxy.attr(Account.account_id).eq("a1"))` |
+
+Keys given as a `dict` (`users.get({"user_id": "u1"})`) stay as they are, and so do keys given to
+writes themselves (`users.update("u1", ...)`, `users.delete("u1")`), though not a `User.key("u1")`
+in them. A key of two fields takes two values:
+`Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`, in the list of a `batch_get()` as
+a tuple.
+
+**6. Run your type checkers.** Annotations are stricter, and nothing here changes at runtime
+([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
+
+- Conditions are typed `Condition`, not `Condition | bool`: compare enum fields with their members
+  (`Order.status == OrderStatus.PAID`), and annotate forwarded parameters `Condition | None`.
+- Conditions and update actions belong to their model: another model's are refused.
+- A `default=` or `default_factory=` must fit the field's type, and a factory of the other fields'
+  values gets them as `object`: narrow them with `cast()`.
+
+#### During the deploy
+
+Processes of both versions may read and write the same items, in any order: versioned saves and
+updates, unique values, transactions, counters and batch writes lose nothing, and each version reads
+what the other wrote. Query cursors, and cursors of whole scans, work in both. These do not:
+
+- **Tokens.** A model transaction repeated by the other version with the same `token=` is never
+  applied twice within DynamoDB's 10 minutes, but raises `IdempotentParameterMismatchError`,
+  whichever version came first. A queue that then keeps retrying applies it again once the 10
+  minutes are over. For consumers that use tokens: stop taking new messages, let the old consumers
+  finish and acknowledge every message they took, also those to be delivered again, and start the
+  new ones. A message that comes back later than 10 minutes after its first attempt can be applied
+  again, by either version. If that is not possible, have both versions set a message with this
+  error aside, and read the items before you make the write again. Rolling back needs the same.
+- **Cursors of scan segments** (`scan().segment(i, n)`): 0.9.0 continues those of 0.8.1, but 0.8.1
+  raises `ValueError` for those of 0.9.0. Upgrade all workers of an export at once; to roll back,
+  start it over.
+- **Pickled instances** (a cache, a task queue): 0.9.0 loads those of 0.8.1, but 0.8.1 raises
+  `TypeError` for those of 0.9.0. Use another cache key, or store `to_item()`.
+- **Do not set `cursor_secret` yet**: 0.8.1 cannot read sealed cursors, and clients' plain ones stop
+  working.
+- **Do not run `rewrite()` yet**: transactions and batch writes of 0.8.1 leave the write id as it
+  was, so a rewrite can miss an attribute they add that no field of the model declares, and a
+  `save()` by 0.8.1 of an item without a version writes back what it read before.
+
+Two bugs of 0.8.1 stay until its last process is gone, whatever 0.9.0 does. An update by key that
+only sets values, sent again after a lost answer, can put an old `version()` back, and a stale
+instance then replaces another writer's change. And its `update()` leaves the guards of unique
+templates wrong (step 1 below). Don't leave the two versions running side by side for longer than
+the deploy takes.
+
+#### After the deploy
+
+Once no 0.8.1 process is left:
+
+1. **Run `repair_unique()` for each model with unique fields.** An `update()` by 0.8.1 of a field
+   that a unique *template* reads (`email_key = field(template="{tenant}#{email}", unique=True)`)
+   left the old value reserved and the new one free. 0.9.0 writes such items without an error, but
+   leaves the old guards: `verify_unique()` shows what is wrong, and `repair_unique()` fixes it
+   ([constraints](docs/guides/constraints-and-concurrency.md)).
+2. List the refused values again (step 1): 0.8.1 may have stored more of them meanwhile.
+3. Turn on `cursor_secret`, if you want sealed cursors: clients that hold a plain cursor get
+   `InvalidCursorError` and start from the first page
+   ([sealed cursors](docs/guides/reading-data.md#sealed-cursors)).
+4. Run backfills with `rewrite()`.
+5. Watch `request.gave_up` and `request.queued` events, and the share of 400s.
 
 ### Added
 
