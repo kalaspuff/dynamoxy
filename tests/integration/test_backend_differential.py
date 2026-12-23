@@ -1077,9 +1077,13 @@ class Quirk:
             names = part.get("expression_attribute_names") or {}
             table = str(part.get("table_name"))
             if part.get("filter_expression"):
+                index = part.get("index_name")
                 items: list[dict[str, Any] | None] = [
-                    index_entry(part.get("index_name"), table, item) for item in self.before.get(table, [])
+                    index_entry(index, table, item) for item in self.before.get(table, [])
                 ]
+                if index is not None and index.startswith("lsi"):
+                    # A local index's read sees its entries, or the items it fetches from the table.
+                    items += self.before.get(table, [])
                 found.append((part["filter_expression"], names, items))
             if part.get("condition_expression"):
                 key = part.get("key")
@@ -1090,9 +1094,8 @@ class Quirk:
 
 
 def index_entry(index: str | None, table: str, item: dict[str, Any]) -> dict[str, Any]:
-    """What a filter of a read of ``index`` sees of ``item``: a global index's entry holds only its
-    projection (a local index fetches the rest from the table)."""
-    if index is None or not index.startswith("gsi"):
+    """The entry of ``item`` in ``index``: the attributes its projection holds."""
+    if index is None:
         return item
     partition, sort, projection = INDEXES[index]
     if projection == "ALL":
@@ -1992,6 +1995,18 @@ EXAMPLES_FOUND = [
             MAIN,
             [],
             index_name="gsi_keys",
+            filter_expression="#n0 = #n1",
+            expression_attribute_names={"#n0": "a", "#n1": "b"},
+        ),
+    ],
+    # The same in a scan of a local index that reads only its entries (found by a long run).
+    [
+        fixed("PutItem", MAIN, [(MAIN, {"pk": "p0", "sk": 0})], item={"pk": "p0", "sk": 0, "ln": 0, "a": ""}),
+        fixed(
+            "Scan",
+            MAIN,
+            [],
+            index_name="lsi_inc",
             filter_expression="#n0 = #n1",
             expression_attribute_names={"#n0": "a", "#n1": "b"},
         ),
