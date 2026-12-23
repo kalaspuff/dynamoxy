@@ -1662,6 +1662,10 @@ class Repository[M]:
             return write
         item, changes, expected = prepared
         key = schema.key_values(item)
+        if state is not None and state.basis is not None:
+            identity = schema._key_identity
+            if identity(key) != identity(schema.key_values(state.basis.item)):
+                state.basis = None  # a create() of a copy, another item than the one that the edit saves
         loaded = state.stored if state is not None and state.loaded else None
         assert schema.partition_key is not None
         partition = schema._path(schema.partition_key.attribute)

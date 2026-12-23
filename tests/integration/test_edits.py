@@ -548,6 +548,81 @@ async def test_an_overridden_save_that_writes_the_item_twice(
         assert (await raw(tickets) or {})["title"] == "c"
 
 
+class Copying(Repository[Any]):
+    """Its ``save()`` keeps a copy of the instance as another item, and writes that one again."""
+
+    before = transaction = False
+
+    async def keep(self, item: Any) -> None:
+        kept = item.copy(ticket_id="kept", **({"email": None} if hasattr(item, "email") else {}))
+        if self.transaction:
+            async with self.client.transaction() as tx:
+                tx.create(kept)
+        else:
+            await self.create(kept)
+        await self.update(kept, F("note").set("kept"))
+
+    async def save(self, item: Any, *, condition: Any = None) -> Any:
+        if self.before:
+            await self.keep(item)
+        await super().save(item, condition=condition)
+        if not self.before:
+            await self.keep(item)
+        return item
+
+
+@pytest.mark.parametrize("transaction", [False, True], ids=["create", "transaction"])
+@pytest.mark.parametrize("before", [False, True], ids=["after", "before"])
+@changing
+@modelled
+async def test_a_copy_that_an_overridden_save_creates_is_another_item(
+    client: dynamoxy.Client, model: type[Any], change: Change, before: bool, transaction: bool
+) -> None:
+    await make(client, model, title="a")
+    tickets = Copying(client, model)
+    tickets.before, tickets.transaction = before, transaction
+    if change is rewrite:
+
+        def rename(ticket: Any) -> Any:
+            if ticket.ticket_id != "1":  # the scan may come to the copy
+                return None
+            ticket.title = "b"
+            return ticket
+
+        result: Any = await tickets.rewrite(rename, consistent=True)
+        assert result.written == 1
+    else:
+        result = await change(tickets, {"title": "b"})
+        assert (result.ticket_id, result.title, result.note) == ("1", "b", None)
+        result.status = "done"
+        await client.model(model).save(result)
+        assert (await raw(tickets) or {})["status"] == "done"
+    assert (await raw(tickets) or {})["title"] == "b"
+    kept = await tickets.get_or_raise(Ticket.ticket_id.eq("kept"), consistent=True)
+    assert (kept.title, kept.note, kept.status) == ("b", "kept", "open")
+
+
+async def test_a_copy_whose_create_is_cut_is_not_pending_on_the_patched_instance() -> None:
+    async with dynamoxy.testing.memory_client(tables=(Ticket,)) as client:
+        tickets = Copying(client, Ticket)
+        ticket = await tickets.create(Ticket(ticket_id="1", title="a"))
+
+        async def cut(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            response = await call_next(request)
+            if request.operation == "PutItem":
+                raise asyncio.CancelledError
+            return response
+
+        remove = client.use(cut)
+        with pytest.raises(asyncio.CancelledError):
+            await tickets.patch(ticket, {"title": "b"}, fields=ALL_FIELDS)
+        remove()
+        assert (ticket.ticket_id, ticket.title) == ("1", "b")
+        ticket.title = "c"
+        await client.model(Ticket).save(ticket)
+        assert (await raw(tickets) or {})["title"] == "c"
+
+
 async def test_a_patch_whose_overridden_save_cannot_be_read_back_leaves_the_instance_behind() -> None:
     async with dynamoxy.testing.memory_client(tables=(Ticket,)) as client:
         tickets = UpdatingByKey(client, Ticket)
