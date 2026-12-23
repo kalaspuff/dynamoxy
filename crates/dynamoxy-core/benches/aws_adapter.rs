@@ -187,9 +187,10 @@ fn serve() {
                         "HTTP/1.1 {status} {}\r\nServer: Server\r\nDate: Wed, 23 Dec 2026 10:11:12 GMT\r\n\
                          Content-Type: application/x-amz-json-1.0\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\
                          x-amzn-RequestId: 4KBNVRGD25RG1KEO9UT4V3FQDJVV4KQNSO5AEMVJF66Q9ASUAAJG\r\n\
-                         x-amz-crc32: 2745614147\r\n\r\n",
+                         x-amz-crc32: {}\r\n\r\n",
                         if status == 200 { "OK" } else { "Bad Request" },
-                        body.len()
+                        body.len(),
+                        crc32fast::hash(body.as_bytes()),
                     );
                     (head + &body).into_bytes()
                 })
