@@ -309,14 +309,19 @@ class ListAppend(Operand):
         return f"list_append({self.first.compile(builder)}, {self.second.compile(builder)})"
 
 
-def literals_of(operand: Operand | None) -> list[Any]:
-    """The encoded values that an update's operand stores as they are."""
+def stored_literals(operand: Operand | None, encoder: ValueEncoder | None) -> list[tuple[ValueEncoder | None, Any]]:
+    """The encoded values that a ``SET`` of ``operand`` stores as they are, each with its encoder.
+
+    What is appended to a list is part of a value: its elements are values of their own.
+    """
     if isinstance(operand, Value):
-        return [operand.value]
+        return [(encoder, operand.value)]
     if isinstance(operand, IfNotExists):
-        return literals_of(operand.default)
+        return stored_literals(operand.default, encoder)
     if isinstance(operand, ListAppend):
-        return literals_of(operand.first) + literals_of(operand.second)
+        element = encoder.element() if encoder is not None else None
+        parts = stored_literals(operand.first, None) + stored_literals(operand.second, None)
+        return [(element, value) for _, part in parts if isinstance(part, list) for value in part]
     return []
 
 

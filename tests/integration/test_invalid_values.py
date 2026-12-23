@@ -489,3 +489,34 @@ async def test_updates_refuse_documents_changed_in_place(client: dynamoxy.Client
     assert await boxes.table.get({"box_id": "b1"}, consistent=True) == before
     updated = await boxes.update(Box.box_id.eq("b1"), Box.listed.append([Inner(sizes=[4])]))
     assert updated.listed[1].sizes == [4]
+
+    box: Any = Box(box_id="b2")
+    box.inner.sizes.append("secret")
+    with pytest.raises(dynamoxy.ValidationError, match=r"^Box\.inner: holds an invalid value"):
+        await boxes.update(box, Box.listed.set([]), upsert=True)
+    assert await boxes.table.get({"box_id": "b2"}, consistent=True) is None
+
+
+class Count(RootModel[Annotated[int, Field(ge=0)]]):
+    pass
+
+
+class Pair(RootModel[Annotated[list[str], Field(min_length=2)]]):
+    pass
+
+
+class Tally(Model, table="tallies-416"):
+    tally_id: Attr[str] = partition_key()
+    count: Attr[Count] = field(default=Count(0))
+    names: Attr[Pair | None] = field(default=None)
+
+
+async def test_parts_of_a_root_model_are_not_checked_as_whole_values(client: dynamoxy.Client) -> None:
+    await client.create_tables(Tally)
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1", count=Count(5)))
+    typed: Any = Tally
+    await tally.decrement(typed.count)
+    await tally.update(typed.names.append_or_create(["a", "b"]))
+    await tally.update(typed.names.append(["c", "d"]), typed.count.add(-1))
+    assert (tally.count.root, tally.names) == (3, Pair(["a", "b", "c", "d"]))
