@@ -34,10 +34,10 @@
   (API Gateway gives up after 29 s; the function's own timeout), and a `dynamoxy.deadline()` of
   `context.get_remaining_time_in_millis() / 1000` minus a margin around the handler's work. The
   margin holds the time to answer and a call's `total_timeout`, since a write cut at the deadline is
-  settled by a read after it. Its calls end by then as `total_timeout` ends them, so a write cut by it raises
-  `WriteOutcomeUnknownError` after dynamoxy settled what it could, rather than a cancellation
-  that leaves the outcome open (errors and retries, Timeouts): answer an unknown outcome as
-  504, not as a failure the client can retry blindly.
+  settled by a read after it. Its calls end by then as `total_timeout` ends them, so a write cut
+  by it raises `WriteOutcomeUnknownError` after dynamoxy settled what it could, rather than a
+  cancellation that leaves the outcome open (errors and retries, Timeouts): answer an unknown
+  outcome as 504, not as a failure the client can retry blindly.
 - Python 3.12 and later warn (`DeprecationWarning: ... is multi-threaded, use of fork() may lead
   to deadlocks`) when a process forks after its first dynamoxy call, which starts the runtime's
   threads. Fork before the first call, or use the `spawn` or `forkserver` start method of

@@ -1574,9 +1574,12 @@ def deadline(seconds: float | timedelta) -> Deadline:
 
     Example::
 
-        with dynamoxy.deadline(context.get_remaining_time_in_millis() / 1000 - 0.5):
+        # The client has RetryPolicy(total_timeout=2.5); 0.5 s are left to answer.
+        with dynamoxy.deadline(context.get_remaining_time_in_millis() / 1000 - 3):
             await Order.create(order_id="o1", total=10)
 
+    Leave a margin of a ``total_timeout`` and the time to answer: the read that settles a write
+    cut at the deadline runs after it, for at most the block's length or ``total_timeout``.
     Below 0, as the time left less a margin can be, the deadline has passed: no call is sent.
 
     Raises:

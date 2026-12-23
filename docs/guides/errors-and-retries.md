@@ -256,7 +256,8 @@ up to twice it.
 
 ```python
 async def rename(user: User, name: str, remaining: float) -> None:
-    with dynamoxy.deadline(remaining - 0.5):  # what the request has left, less time to answer
+    # What the request has left, less a total_timeout (2.5 s, to settle a cut write) and 0.5 s to answer.
+    with dynamoxy.deadline(remaining - 3):
         user.name = name
         await user.save()
 ```
