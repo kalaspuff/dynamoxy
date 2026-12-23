@@ -309,6 +309,40 @@ impl Index {
         self.check_values(item, update, true)
     }
 
+    /// Refuses an empty string or binary value of the index key attributes of `item`, with the
+    /// message of an update (`update`) or of a put.
+    pub fn check_empty_values(&self, item: &Item, update: bool) -> Result<()> {
+        for attribute in self.key.attributes() {
+            if let Some(value) = item.get(&attribute.name)
+                && value.value_type() == attribute.kind.value_type()
+            {
+                self.check_empty(attribute, value, update)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_empty(&self, attribute: &KeyAttribute, value: &AttributeValue, update: bool) -> Result<()> {
+        let empty = match value {
+            AttributeValue::S(text) if text.is_empty() => Some("string"),
+            AttributeValue::B(bytes) if bytes.is_empty() => Some("binary"),
+            _ => None,
+        };
+        if let Some(kind) = empty {
+            return Err(invalid(if update {
+                format!(
+                    "One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty {kind} value."
+                )
+            } else {
+                format!(
+                    "One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty {kind} value. IndexName: {}, IndexKey: {}",
+                    self.name, attribute.name
+                )
+            }));
+        }
+        Ok(())
+    }
+
     /// [`Self::check_item`], with `types: false` leaving out an index key value of the wrong
     /// type, which a transaction cancels with a reason rather than refusing as a whole.
     pub fn check_values(&self, item: &Item, update: bool, types: bool) -> Result<()> {
@@ -326,23 +360,7 @@ impl Index {
                     self.name
                 )));
             }
-            let empty = match value {
-                AttributeValue::S(text) if text.is_empty() => Some("string"),
-                AttributeValue::B(bytes) if bytes.is_empty() => Some("binary"),
-                _ => None,
-            };
-            if let Some(kind) = empty {
-                return Err(invalid(if update {
-                    format!(
-                        "One or more parameter values are not valid. The update expression attempted to update a secondary index key to a value that is not supported. The AttributeValue for a key attribute cannot contain an empty {kind} value."
-                    )
-                } else {
-                    format!(
-                        "One or more parameter values are not valid. A value specified for a secondary index key is not supported. The AttributeValue for a key attribute cannot contain an empty {kind} value. IndexName: {}, IndexKey: {}",
-                        self.name, attribute.name
-                    )
-                }));
-            }
+            self.check_empty(attribute, value, update)?;
             // Index keys have the limits of table keys, with the same messages.
             if attribute.name == self.key.partition.name {
                 if value_size(value) > MAX_PARTITION_KEY_SIZE {

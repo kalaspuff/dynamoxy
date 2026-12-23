@@ -4052,6 +4052,14 @@ async fn transactions_place_validation_errors_as_dynamodb_does() {
         assert_eq!(message(&error), STATUS_EMPTY_UPDATE);
     }
 
+    // An index key over the key size limits cancels with a reason, as before round 6, which
+    // measured only the empty value (#394's review): not a refusal of the whole request.
+    let oversized = || values(&[(":w", s("")), (":v", s(&"g".repeat(2049)))]);
+    let error =
+        backend.transact_write_items(tx(vec![update("SET #s = :v", Some("a = :w"), oversized())])).await.unwrap_err();
+    let [(reason_code, _)] = &reasons(&error)[..] else { panic!("{error}") };
+    assert_eq!(reason_code, "ValidationError");
+
     // tx-remove-missing-parent and tx-precision: reasons.
     let error = backend.transact_write_items(tx(vec![update("REMOVE q.x", None, Values::new())])).await.unwrap_err();
     assert_eq!(
