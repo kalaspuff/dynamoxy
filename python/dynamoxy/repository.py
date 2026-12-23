@@ -145,6 +145,7 @@ from dynamoxy.schema import (
     ModelSchema,
     ModelState,
     _KnownValues,
+    invalid_given,
     prefix_of,
     registry_generation,
     schema_of,
@@ -1377,7 +1378,7 @@ class Repository[M]:
         value = operand.default.value
         if value is None:
             return
-        decoded = spec.codec.decode(value)
+        decoded = self.schema.decode_given(spec, value)
         try:
             spec.validate(decoded)
         except ValueError as error:
@@ -2106,7 +2107,7 @@ class Repository[M]:
             if len(elements) == 1:
                 is_literal, value = action.literal()
                 if is_literal and value is not None:
-                    literals[spec.name] = spec.codec.decode(value)
+                    literals[spec.name] = schema.decode_given(spec, value)
                 elif is_literal or action.kind == "REMOVE":
                     # No attribute: the item reads back what the field reads a missing attribute as.
                     literals[spec.name] = self._after_removal(spec)
@@ -2237,9 +2238,21 @@ class Repository[M]:
                 # (an increment starts from nothing), also for an instance, whose untouched values
                 # the completion actions write, not the values of the fields the actions change.
                 base = stored_old if stored_old is not None else {}
-                known.update(schema.decode_values(self._evaluate(base, actions_list)))
+                try:
+                    evaluated = self._evaluate(base, actions_list)
+                except ValidationError:
+                    # An action that its field allows, refused for what is stored there (text in a number).
+                    already = [problem for problem in schema.decode_problems(base) if problem.path in computed]
+                    if already:
+                        raise schema.stored_error(base, already) from None
+                    raise
+                try:
+                    known.update(schema.decode_values(evaluated))
+                except Exception:
+                    self._explain_evaluated(base, evaluated)
+                    raise
             elif stored_old is not None:
-                known.update(schema.decode_values(stored_old))
+                known.update(schema.decode_stored(stored_old))
             elif values_from is not None:
                 known.update(schema.values(values_from))
             else:
@@ -2600,6 +2613,24 @@ class Repository[M]:
                 state.stored = None
         return current
 
+    def _explain_evaluated(self, stored: Mapping[str, Any], evaluated: Mapping[str, Any]) -> None:
+        """Raises the error of an update that makes ``evaluated``, which does not decode, of the ``stored`` item.
+
+        Raises:
+            ItemDecodeError: Fields that do not decode were stored so.
+            ValidationError: The update's actions make them so, with an error for each field.
+        """
+        schema = self.schema
+        problems = schema.decode_problems(evaluated)
+        refused = {problem.path for problem in problems}
+        already = [problem for problem in schema.decode_problems(stored) if problem.path in refused]
+        if already:
+            raise schema.stored_error(stored, already) from None
+        if problems:
+            errors = [FieldError(one.path, invalid_given(one.message), one.value) for one in problems]
+            message = "; ".join(f"{self.model_class.__name__}.{error}" for error in errors)
+            raise validation_error(message, errors) from None
+
     def _evaluate(
         self, item: dict[str, Any], actions: Sequence[UpdateAction], rendered: _RenderedUpdate | None = None
     ) -> dict[str, Any]:
@@ -2828,10 +2859,10 @@ class Repository[M]:
                 raise self._not_found(key, base, "does not exist")
             try:
                 actions, made = await patched_actions(self, target, given, base)
-            except ValidationError:
+            except (ValidationError, ItemDecodeError):
                 if not loaded:
                     raise
-                # What refuses the values may have changed since the instance was loaded.
+                # What refuses the values, or does not decode, may have changed since the instance was loaded.
                 loaded, now = False, await self._get_raw(key)
                 if stored_identity(now) == stored_identity(base):
                     raise
