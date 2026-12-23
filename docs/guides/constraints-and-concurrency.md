@@ -205,7 +205,7 @@ except dynamoxy.ItemsNotDeletedError as error:
 ```
 
 <!-- example: setup
-assert deleted == 2
+assert await users.scan(consistent=True).all() == []
 -->
 
 - Each delete has the conditions of `delete()`: the version of an instance, the unique values, the owner of each guard. It
