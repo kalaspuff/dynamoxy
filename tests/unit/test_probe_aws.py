@@ -160,6 +160,14 @@ def test_ids_and_names_of_the_account_are_masked() -> None:
     assert masked == "User: <identity> may not; arn:aws:dynamodb:eu-north-1:<account>:table/t ~/x (request id: <id>)"
 
 
+def test_the_tunnel_breaks_the_connections_to_an_account_s_own_endpoint_too() -> None:
+    workload, budget = script("probe_workload"), script("probe_budget")
+    job = workload.Job("b", "tunnel", "aws", "p-", 1.0, budget.Budget(), "b.jsonl", region="eu-north-1")
+    names = {"dynamodb.eu-north-1.amazonaws.com", "123456789012.ddb.eu-north-1.amazonaws.com"}
+    others = {"sts.eu-north-1.amazonaws.com", "portal.sso.eu-north-1.amazonaws.com"}
+    assert {name for name in names | others if any(part in name for part in workload.hosts_of(job))} == names
+
+
 def test_the_error_of_a_retry_has_a_short_reason() -> None:
     reason_of = script("probe_workload").reason_of
     assert reason_of("attempt 1 failed: ServiceUnavailable: try again") == "ServiceUnavailable"

@@ -1166,6 +1166,17 @@ def endpoint_of(job: Job) -> str:
     return job.endpoint or f"https://dynamodb.{job.region}.amazonaws.com"
 
 
+def hosts_of(job: Job) -> tuple[str, ...]:
+    """What the names of DynamoDB's hosts have in them.
+
+    Credentials that say which account they are for (of a role, of IAM Identity Center) make the AWS SDK
+    call ``<account>.ddb.<region>.amazonaws.com`` instead of the region's name.
+    """
+    if job.endpoint is not None:
+        return (urlsplit(job.endpoint).hostname or "",)
+    return (f"dynamodb.{job.region}.", f".ddb.{job.region}.")
+
+
 def main(job: Job) -> int:
     """Runs a job in this process; SIGTERM ends it as its time does."""
     from tests.hostile import TUNNEL_FAULTS, HostileProxy, HostileTunnel, Script
@@ -1179,7 +1190,7 @@ def main(job: Job) -> int:
         if endpoint.scheme == "https":
             route = os.environ.get("DYNAMOXY_PROBE_ROUTE")  # a test's server
             address = (route.split(":")[0], int(route.split(":")[1])) if route else None
-            proxy = HostileTunnel(host=endpoint.hostname or "", seed=job.seed, rate=rate, late=3.0, route=address)
+            proxy = HostileTunnel(hosts=hosts_of(job), seed=job.seed, rate=rate, late=3.0, route=address)
         else:
             script = Script(seed=random.Random(job.seed).getrandbits(32), rate=rate, faults=TUNNEL_FAULTS)
             proxy = HostileProxy(endpoint_of(job), script, late=3.0)

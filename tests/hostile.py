@@ -597,7 +597,7 @@ class _Records:
 
 
 class HostileTunnel:
-    """An HTTP proxy for ``CONNECT`` that breaks the tunnels to hosts whose name starts with ``host``.
+    """An HTTP proxy for ``CONNECT`` that breaks the tunnels to hosts whose name has one of ``hosts`` in it.
 
     ``rate`` is the share of requests that meet one of ``faults``, drawn from ``seed`` in the order
     in which requests pass. ``route`` replaces the address of every host (a test's server).
@@ -607,7 +607,7 @@ class HostileTunnel:
     def __init__(
         self,
         *,
-        host: str = "",
+        hosts: tuple[str, ...] = ("",),
         seed: int | str = 0,
         rate: float = 0.0,
         faults: tuple[Fault, ...] = TUNNEL_FAULTS,
@@ -615,7 +615,7 @@ class HostileTunnel:
         delay: float = 0.02,
         route: tuple[str, int] | None = None,
     ) -> None:
-        self._host = host
+        self._hosts = hosts
         self._random = random.Random(f"{seed}/tunnel")
         self.rate = rate
         self._faults = faults
@@ -716,7 +716,7 @@ class HostileTunnel:
             connection = Carried(host, now, last=now)
             self.carried.append(connection)
             try:
-                rate = self.rate if host.startswith(self._host) else 0.0
+                rate = self.rate if any(part in host for part in self._hosts) else 0.0
                 await _Tunnel(self, connection, rate, reader, writer, answers, upstream).run()
             finally:
                 connection.closed = time.monotonic()

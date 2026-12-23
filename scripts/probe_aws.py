@@ -325,6 +325,8 @@ class Session:
         writes, notes = probe_ledger.read(self.journals("*.jsonl"))
         for problem in notes["problem"]:
             self.report.finding(problem)
+        if self.store is None and not sum(sum(seen["faults"].values()) for seen in notes["network"]):
+            self.report.finding("no connection was cut: the requests did not go through the tunnels")
         await asyncio.sleep(0 if self.store is not None else 5)  # for requests whose sender was killed
         tables = {}
         for name in probe_workload.JOURNALED:
