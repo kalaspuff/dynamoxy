@@ -700,7 +700,7 @@ class Repository[M]:
         refused once the write returns it (:meth:`_load_written`), as for models with an entity.
 
         Raises:
-            ValidationError: The model has no entity, and another model's sort key prefix claims the
+            ValidationError: The model has no type attribute, and another model's sort key prefix claims the
                 key: an item written there would be that model's (see
                 :meth:`ModelSchema.check_claims`).
         """
@@ -901,8 +901,9 @@ class Repository[M]:
         A query of a guard item's partition (a unique value's) reads nothing, without a request,
         and so does a query of an index keyed on the type attribute (``entity=FieldValue``) with
         another entity's value: that partition holds no item of the model. A query of a model
-        without an entity leaves out the items another model of the table claims, checking sort
-        key prefixes on the client where the key condition reads the sort key.
+        without an entity leaves out the items another model of the table claims, and a model of a
+        sort key prefix those of a longer prefix that starts with it, checking the prefixes on
+        the client where the key condition reads the sort key.
 
         Example::
 
@@ -3336,6 +3337,27 @@ class Repository[M]:
             duplicates=report.duplicates,
         )
 
+    def _holds_no_item(self, key: Mapping[str, Any]) -> Condition | None:
+        """The condition that ``key`` holds no item of this model: none is stored, or another model's.
+
+        ``None`` where no item with the key can be this model's (another model's sort key prefix
+        claims it).
+        """
+        schema = self.schema
+        assert schema.partition_key is not None
+        condition: Condition = F(schema.partition_key.attribute).not_exists()
+        if schema.type_attribute is not None and schema.entity is not None:
+            return condition | ~(F(schema.type_attribute) == schema.entity)
+        other = schema.other_entity(key)
+        if other is not None and other[0] is not None:
+            return None  # a key that only lacks this model's prefix may be of an item not migrated to it
+        claims = schema.rest_claims()
+        for attribute, entities in claims.typed.items() if claims is not None else ():
+            names = sorted(entities)
+            for start in range(0, len(names), 100):  # IN takes at most 100 values
+                condition = condition | F(attribute).is_in(names[start : start + 100])
+        return condition
+
     def _holds(self, attribute: str, value: Any) -> Condition:
         """The condition that an item of this model holds ``value`` (as stored) in ``attribute``."""
         schema = self.schema
@@ -3387,13 +3409,11 @@ class Repository[M]:
                     self._operation("condition_check", self._holds(spec.attribute, fix.stored), key=fix.holder),
                 ]
             if fix.owner is not None and fix.reason != "not unique":
-                if fix.owner_found:
-                    owner = self._holds(fix.attribute, fix.owner_value)
-                else:
-                    owner = F(partition).not_exists()
-                    if schema.type_attribute is not None and schema.entity is not None:
-                        owner = owner | ~(F(schema.type_attribute) == schema.entity)
-                operations.append(self._operation("condition_check", owner, key=fix.owner))
+                owner = (
+                    self._holds(fix.attribute, fix.owner_value) if fix.owner_found else self._holds_no_item(fix.owner)
+                )
+                if owner is not None:
+                    operations.append(self._operation("condition_check", owner, key=fix.owner))
         try:
             await self.client.call(
                 "transact_write_items",
@@ -3698,7 +3718,8 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
       prefix. Queries of the table, of local indexes and of global indexes keyed on the table's
       partition key need no filter: they select one partition key value (and DynamoDB refuses
       filters on the key attributes of what a query reads).
-    * Models without an entity leave out the items that another model's entity claims (see
+    * Models without an entity leave out the items that another model's entity claims, and
+      models of a sort key prefix those of a longer one that starts with it (see
       :func:`_rest_selection`).
     * Queries of templated sort keys check the prefix on the client when ``where()`` replaces
       the ``begins_with`` condition and no entity type tells the models apart.
@@ -3768,7 +3789,7 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
         if parts:
             options["auto_filter"] = parts[0] if len(parts) == 1 else and_(*parts)
         if checks:
-            options["checks"] = checks
+            options["checks"] = (*options.get("checks", ()), *checks)
     sort = (spec.sort_key if spec is not None else schema.sort_key) if query else None
     template = sort.template if sort is not None else None
     typed = type_attribute is not None and entity is not None
@@ -3794,9 +3815,10 @@ def _reader_options(schema: ModelSchema, spec: IndexSpec | None, *, query: bool)
 def _rest_selection(
     schema: ModelSchema, spec: IndexSpec | None, claims: EntityClaims, query_keys: set[str]
 ) -> tuple[list[Condition], tuple[ItemCheck, ...]]:
-    """The filters and checks that keep a read of a model without an entity to its own items.
+    """The filters and checks that leave out the items that other models of the table claim.
 
-    Such a model's items are those that no other model of the table claims (ADR 0028): the read
+    A model without an entity reads the items that no other model claims (ADR 0028), and a model
+    of a sort key prefix those that no longer prefix starting with it claims (ADR 0025): the read
     leaves out each item whose type attribute holds another model's entity name, or whose sort
     key starts with another model's prefix. A filter says so where DynamoDB takes one, and a
     check on the client where it does not: on a key attribute of what a query reads

@@ -107,8 +107,19 @@ class Collection[M]:
                 item.get(self.sort_attribute),
             )
             if model is not None:
+                # A model that is not of the collection may claim the item with a longer prefix.
+                if schema_of(model).other_entity(item) is not None:
+                    return None
                 return next(repository for repository in self._prefixes.values() if repository.model_class is model)
         return None
+
+    def _claimed_elsewhere(self) -> bool:
+        """Whether models that are not of the collection claim items by longer prefixes that start with its own."""
+        return any(
+            not self._prefixes.keys() >= claims.prefixes.keys()
+            for repository in self._prefixes.values()
+            if (claims := repository.schema.rest_claims()) is not None
+        )
 
     def _matches(self, item: dict[str, Any]) -> bool:
         return self._repository_of(item) is not None
@@ -131,7 +142,8 @@ class Collection[M]:
 
         A filter may not name a key attribute that a query's key condition reads (DynamoDB refuses
         it): the sort key of the table for prefixes, an index key for a type attribute; such reads,
-        and those that mix entity names with prefixes, check each item on the client.
+        and those that mix entity names with prefixes, or whose prefixes start a longer one of a
+        model that is not of the collection, check each item on the client.
         """
         keys = (
             {spec.partition_key.attribute, *([spec.sort_key.attribute] if spec.sort_key else ())}
@@ -156,9 +168,10 @@ class Collection[M]:
                 filterable = False
             else:
                 parts.extend(F(self.sort_attribute).begins_with(prefix) for prefix in self._prefixes)
-        if filterable and len(parts) == 1:
+        claimed = self._claimed_elsewhere()
+        if filterable and len(parts) == 1 and not claimed:
             return {"auto_filter": parts[0]}
-        if filterable and not (self.type_attribute is not None and self._prefixes):
+        if filterable and not (self.type_attribute is not None and self._prefixes) and not claimed:
             return {"auto_filter": or_(*parts)}
         attributes = tuple(name for name in (self.type_attribute, self.sort_attribute) if name is not None)
         check = ItemCheck(attributes, self._matches)
