@@ -198,7 +198,7 @@ reserves the most a page can cost until its answer says what it did.
 `rewrite()`, for each item, and `patch()`, for a model with rules or hooks of the whole item, share one loop
 ([ADR 0057](adr/0057-edits-write-what-changed.md)). `Edit.run()` gives the item as stored to a function, puts a `Basis`
 (that item) into the state of the instance it returns, and calls the public `Repository.save()`. While the basis is
-open, `Repository._write()` hands over to `_write_changes()`: the item is prepared as for every `save()`, and
+open, `Repository._plan_put()`, alone or in a transaction, plans with `_plan_changes()`: the item is prepared as for every `save()`, and
 `render()` makes an `UpdateItem` of the attributes that differ from the basis, on condition that the stored item is
 `unchanged()`, which compares the write id, what is written, the fields and the other attributes (100 at most). Nothing is sent when
 nothing differs; changes that do not fit into an expression become a put on the same condition. A failed condition reads the

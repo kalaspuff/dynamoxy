@@ -1247,7 +1247,11 @@ class JournalActor(Actor):
             self.problem(f"{entry.kind} {entry.name} did not reach item {number}: {stored['log']}")
         # A note set since the first attempt of a call that was cut is a change on top of what it left.
         same = list(item.log) == stored["log"] and item.note in (stored["note"], note)
-        if not same and not entry.kind.startswith("transaction"):  # which tells nobody that a read back failed
+        # A patch of a model with hooks was told of its after_save hook's error; an after_load hook that failed
+        # after it left the instance behind its item, which its next save() refuses.
+        state = self.repository.schema.state(item)
+        behind = entry.kind == "patch()" and state is not None and state.behind
+        if not same and not behind and not entry.kind.startswith("transaction"):  # which tells nobody of a failed read
             self.problem(f"{entry.kind} {entry.name} left the instance with {item.log}, {item.note!r}, not {stored}")
         self.unread[number] = not same
         self.pending[number] = 0
