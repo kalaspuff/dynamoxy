@@ -213,7 +213,9 @@ def test_an_empty_text_that_keys_an_index_is_listed_with_the_rest() -> None:
 async def test_a_patch_writes_as_an_update_does(
     client: dynamoxy.Client, profiles: dynamoxy.Repository[Profile]
 ) -> None:
-    before = await raw(profiles, Profile.key(KEY))
+    # Written long ago: a coarse clock (Windows) gives two writes in a row the same time.
+    before = await raw(profiles, Profile.key(KEY)) | {"updated_at": "2026-01-01T00:00:00.000000+00:00"}
+    await profiles.table.put(before)
     patched = await profiles.patch(
         KEY, {"name": "Bo", "plan": "gold", "email": "bo@x", "tags": {"a"}}, fields=ALL_FIELDS
     )
