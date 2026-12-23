@@ -237,6 +237,33 @@ async def test_updates_that_render_a_template_from_bad_stored_values_say_the_ite
         assert await tints.table.get({"tint_id": "t1"}) == item, name
 
 
+@pytest.mark.parametrize("stored", ["secret-value", None], ids=["text", "null"])
+async def test_computed_updates_of_a_bad_stored_value_say_the_item_is_wrong(
+    client: dynamoxy.Client, stored: str | None
+) -> None:
+    # The actions cannot even be evaluated on what is stored.
+    await client.create_tables(Parcel)
+    parcels = client.model(Parcel)
+    key = Parcel.parcel_id.eq("p1")
+    updates: dict[str, list[dynamoxy.UpdateAction[Parcel]]] = {
+        "count": [Parcel.count.add(1)],
+        "zip": [Parcel.count.add(1), Parcel.zip["code"].set("2")],
+    }
+    for name, actions in updates.items():
+        item = {"parcel_id": "p1", "count": 1, "numbers": {"items": []}, "zip": {"code": "1"}, name: stored}
+        await parcels.table.put(item)
+        with pytest.raises(dynamoxy.ItemDecodeError) as caught:
+            await parcels.update(key, *actions)
+        assert caught.value.key == {"parcel_id": "p1"}, name
+        assert [(problem.path, problem.value) for problem in caught.value.errors] == [(name, stored)], name
+        assert "secret-value" not in str(caught.value), name
+        assert await parcels.table.get({"parcel_id": "p1"}) == item, name
+    # An action that does not fit an item whose values are fine is the caller's mistake.
+    await parcels.table.put({"parcel_id": "p1", "count": 1, "numbers": {"items": []}, "zip": {"code": "1"}})
+    with pytest.raises(dynamoxy.ValidationError):
+        await parcels.update(key, Parcel.count.add(1), Parcel.zip["missing"]["code"].set("2"))
+
+
 async def test_a_stale_instance_that_no_longer_decodes_is_read_again_before_a_patch(
     cards: dynamoxy.Repository[Card],
 ) -> None:

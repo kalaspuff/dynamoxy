@@ -2220,7 +2220,14 @@ class Repository[M]:
                 # (an increment starts from nothing), also for an instance, whose untouched values
                 # the completion actions write, not the values of the fields the actions change.
                 base = stored_old if stored_old is not None else {}
-                evaluated = self._evaluate(base, actions_list)
+                try:
+                    evaluated = self._evaluate(base, actions_list)
+                except ValidationError:
+                    # An action that its field allows, refused for what is stored there (text in a number).
+                    already = [problem for problem in schema.decode_problems(base) if problem.path in computed]
+                    if already:
+                        raise schema.stored_error(base, already) from None
+                    raise
                 try:
                     known.update(schema.decode_values(evaluated))
                 except Exception:
