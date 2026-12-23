@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ALL_FIELDS",
+    "CREATED",
     "EMPTY_PATCH",
     "AllFields",
     "CheckedSet",
@@ -65,6 +66,11 @@ ALL_FIELDS: Final[Literal[AllFields.ALL_FIELDS]] = AllFields.ALL_FIELDS
 #: ``update()`` refuses such a call from anyone else: ``user.name = "Ada"; await user.update()``
 #: would lose the change. Not an argument, which overrides of ``update()`` would have to know.
 EMPTY_PATCH: ContextVar[bool] = ContextVar("dynamoxy_empty_patch", default=False)
+
+#: The item that a patch creates, as an instance that its ``before_save`` hooks ran on, with the first action of
+#: that patch, by which the planner knows its update. What the actions leave alone is as this instance has it:
+#: the caller's instance still holds what a hook removed (a password it hashed), and so do defaults.
+CREATED: ContextVar[tuple[UpdateAction, Any] | None] = ContextVar("dynamoxy_created", default=None)
 
 #: How much of a name that is no field's error messages show: it comes from the request.
 _SHOWN_NAME = 64
@@ -455,11 +461,12 @@ async def patched_actions(
     target: Any,
     given: Mapping[str, Given],
     base: dict[str, Any] | None,
-) -> list[UpdateAction]:
-    """The actions of a patch for a model with rules or hooks of the whole item, made for the item ``base``.
+) -> tuple[list[UpdateAction], Any]:
+    """The actions of a patch for a model with rules or hooks of the whole item, and the changed instance.
 
-    As loading the item, assigning the values and saving it would store them: ``after_load`` hooks, every
-    validator on the changed instance, ``before_save`` hooks. ``None`` for ``base``: the patch creates the item.
+    They are made for the item ``base``, as loading it, assigning the values and saving it would store them:
+    ``after_load`` hooks, every validator on the changed instance, ``before_save`` hooks. ``None`` for ``base``:
+    the patch creates the item.
 
     Raises:
         ItemDecodeError: The model cannot read the item as it is stored.
@@ -514,9 +521,8 @@ async def patched_actions(
             given_by_key = spec.name in schema._key_template_fields
             if not given_by_key and not spec.set_on_writes and schema.adapter.get(candidate, spec.name) is not None:
                 named.setdefault(spec.name, spec.name)
-    return _as_saved(
-        schema, base if base is not None else repository._write_key(target), held, candidate, named, repository
-    )
+    item = base if base is not None else repository._write_key(target)
+    return _as_saved(schema, item, held, candidate, named, repository), candidate
 
 
 def _key_values(repository: Repository[Any], target: Any) -> dict[str, Any]:

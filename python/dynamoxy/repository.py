@@ -57,6 +57,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
 from dynamoxy._patching import (
+    CREATED,
     EMPTY_PATCH,
     AllFields,
     CheckedSet,
@@ -2154,13 +2155,17 @@ class Repository[M]:
             field = schema.created_at_field
             actions_list.append(schema._path(field.attribute).set_if_not_exists(field.codec.encode(now)))
             automatic[field.name] = MISSING
+        values_from = instance  # what the fields that no action changes hold, if anything tells
         completion: dict[str, Any] = {}  # what an upsert writes when it creates the item
         rendered_from: dict[str, Any] | None = None
         if upsert:
-            provided = self._field_values_of(target) if instance is None else {}
+            created_by_patch = CREATED.get()
+            if created_by_patch is not None and any(action is created_by_patch[0] for action in actions):
+                values_from = created_by_patch[1]
+            provided = self._field_values_of(target) if values_from is None else {}
             # What default factories that take data (pydantic) get: the key and the set values.
-            known = {**self._key_field_values(target), **literals} if instance is None else {}
-            completion_actions, completion = self._upsert_completion(instance, touched, provided, known)
+            known = {**self._key_field_values(target), **literals} if values_from is None else {}
+            completion_actions, completion = self._upsert_completion(values_from, touched, provided, known)
             actions_list.extend(completion_actions)
         loaded = state.stored if state is not None and state.loaded and not fresh else None
         stored_old = loaded
@@ -2215,8 +2220,8 @@ class Repository[M]:
                 known.update(schema.decode_values(self._evaluate(base, actions_list)))
             elif stored_old is not None:
                 known.update(schema.decode_values(stored_old))
-            elif instance is not None:
-                known.update(schema.values(instance))
+            elif values_from is not None:
+                known.update(schema.values(values_from))
             else:
                 known.update(completion)  # an upsert that creates the item writes these values
             known.update(assigned)
@@ -2772,7 +2777,7 @@ class Repository[M]:
             if (base is None and not upsert) or (base is not None and self._not_own(base)):
                 raise self._not_found(key, base, "does not exist")
             try:
-                actions = await patched_actions(self, target, given, base)
+                actions, made = await patched_actions(self, target, given, base)
             except ValidationError:
                 if not loaded:
                     raise
@@ -2794,12 +2799,13 @@ class Repository[M]:
             )
             applied: list[Any] = []
             reset = APPLIED_UPDATES.set(applied)
+            created = CREATED.set((actions[0], made) if base is None and actions else None)
             try:
                 return await self.update(
                     target,
                     *actions,
                     condition=same if condition is None else and_(condition, same),
-                    upsert=upsert,
+                    upsert=base is None,  # an item that is there keeps what the patch does not change
                     token=token,
                 )
             except DynamoxyError as error:
@@ -2818,6 +2824,7 @@ class Repository[M]:
                 base = now
             finally:
                 APPLIED_UPDATES.reset(reset)
+                CREATED.reset(created)
 
     def patch_actions(
         self,

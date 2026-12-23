@@ -51,6 +51,9 @@ time, and any field of the model open to the client. After changing a loaded ins
   Fields that a hook or a validator derives from the patched ones are written with them. A hook that makes
   another text each time (a nonce) is no change of the fields it was not asked to change: they are compared
   as a read gives them. The hooks may run several times, and for a write that then fails.
+* **An upsert creates the item as the hooks left it**: the update's completion takes the fields that the patch does
+  not name from the hooked copy, not from the caller's instance, which still holds what a hook removed (a password
+  it hashed). For such a model, an item that exists gets the patch alone, no other value of the instance.
 * **An immutable field without a value can get its first one** from a hook or a validator, as in `save()`: the
   data may not name such a field, but a hook that fills a field added later must not make its items
   impossible to patch. The update requires that the item still has none, also for the actions of `changes()`.

@@ -1579,3 +1579,43 @@ async def test_an_upsert_leaves_an_empty_immutable_set_out(client: dynamoxy.Clie
     assert "labels" not in await raw(items, {"id": "1"})
     assert (await items.patch(key, {"name": "labeled"}, fields=ALL_FIELDS)).labels == {"a"}
     assert (await items.patch(key, {"name": "y"}, fields=ALL_FIELDS, upsert=True)).labels == {"a"}
+
+
+class Login(Model, table="patch-login"):
+    """A hook that replaces a field with another one, and one that empties a field with a default."""
+
+    tenant: Attr[str]
+    id: Attr[str] = partition_key(template="LOGIN#{tenant}")
+    name: Attr[str] = field(default="")
+    password: Attr[str | None] = field(default=None)
+    hashed: Attr[str | None] = field(default=None)
+    hint: Attr[str | None] = field(default="first pet")
+    by_hint: Attr[str | None] = field(template="{tenant}#{hint}")
+
+    @dynamoxy.before_save
+    def seal(self) -> None:
+        if self.password is not None:
+            self.hashed, self.password, self.hint = f"hash:{self.password}", None, None
+
+
+@pytest.mark.parametrize("by", ["instance", "key"])
+@pytest.mark.parametrize("there", [False, True])
+async def test_an_upsert_stores_nothing_that_a_hook_removed(client: dynamoxy.Client, by: str, *, there: bool) -> None:
+    await client.create_tables(Login)
+    logins = client.model(Login)
+    if there:
+        await logins.table.put({"id": "LOGIN#t", "tenant": "t", "note": "theirs"})
+    instance = Login(tenant="t", password="pw" if by == "instance" else None)
+    body = {"name": "Ada"} if by == "instance" else {"name": "Ada", "password": "pw"}
+    target: Any = instance if by == "instance" else Login.tenant.eq("t")
+    patched = await logins.patch(target, body, fields=ALL_FIELDS, upsert=True)
+    item = await raw(logins, {"id": "LOGIN#t"})
+    assert "password" not in item
+    assert "pw" not in {value for name, value in item.items() if name != "hashed"}
+    assert (patched.name, patched.password) == ("Ada", None)
+    if not there:
+        assert (item["hashed"], patched.hint) == ("hash:pw", None)
+        assert "by_hint" not in item
+    else:
+        assert item["note"] == "theirs"
+    assert patched == await logins.get(Login.tenant.eq("t"), consistent=True)
