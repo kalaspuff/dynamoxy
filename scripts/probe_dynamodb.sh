@@ -1246,6 +1246,30 @@ r8_read() {
         --query "{count: length(Responses.*[]), returned: Responses.*[].join('/', [pk.S, sk.S]), unprocessed: UnprocessedKeys.*.Keys[].join('/', [pk.S, sk.S]) | [], settings: UnprocessedKeys.*.[ConsistentRead, ProjectionExpression], capacity: ConsumedCapacity}"
 }
 
+# r8_load FILE: a BatchWriteItem of FILE, sent again until nothing of it is left unprocessed (a new
+# partition takes about 1 MB of writes a second, and DynamoDB returns what it throttled).
+r8_load() {
+    local try
+    cp "$1" "$TMP/load-left"
+    for try in $(seq 30); do
+        if ddb batch-write-item --request-items "file://$TMP/load-left" >"$TMP/load-out" 2>"$TMP/err"; then
+            if ! python3 -c 'import json, sys
+left = json.load(open(sys.argv[1])).get("UnprocessedItems") or {}
+json.dump(left, open(sys.argv[2], "w"))
+sys.exit(bool(left))' "$TMP/load-out" "$TMP/load-left"; then
+                sleep 2
+                continue
+            fi
+            log "loaded $(basename "$1" .json) in $try requests"
+            return 0
+        fi
+        log "loading $(basename "$1" .json), try $try: $(grep -v '^[[:space:]]*$' "$TMP/err" | head -c 300)"
+        sleep 2
+    done
+    log "!!! $(basename "$1" .json) is not fully loaded: what is asked of its items says nothing"
+    return 1
+}
+
 r8_token() { echo "p8-$1-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"; }
 
 round8() {
@@ -1408,7 +1432,7 @@ probe pitr8-enable "UpdateContinuousBackups: enable" update-continuous-backups -
 
 log "## BatchGetItem of more than 1 MB of a partition (ADR 0058)"
 for file in "$TMP"/load*.json; do
-    BODY='' probe setup "$(basename "$file" .json)" batch-write-item --request-items "file://$file" >/dev/null
+    r8_load "$file"
 done
 for name in whole large exact under small; do
     BODY='' probe "load-$name" "Query counting the items of partition $name" query --table-name "$B" --select COUNT --consistent-read \
@@ -1562,20 +1586,24 @@ done
 
 log "## The largest TransactGetItems (taken at 4,000,900 bytes, refused at 4,194,304)"
 for number in 00 01 02 03 04 05 06 07 08 09; do
-    BODY='' probe setup "item tget/$number" batch-write-item --request-items "file://$TMP/tg$number.json" >/dev/null
+    r8_load "$TMP/tg$number.json"
 done
-local low=4000900 high=4194304 middle
-for _ in $(seq 12); do
+local low=4000900 high=4194304 middle failures=0
+while ((high - low > 48 && failures < 8)); do
     middle=$(((low + high) / 2))
     python3 -c 'import json, sys; print(json.dumps({"pk": {"S": "tget"}, "sk": {"S": "10"}, "z": {"S": "z" * (int(sys.argv[1]) - 3813000 - 11)}}))' "$middle" >"$TMP/tget-last.json"
-    BODY='' probe setup "item tget/10" put-item --table-name "$B" --item "file://$TMP/tget-last.json" >/dev/null
-    if ddb transact-get-items --transact-items "file://$TMP/tget8.json" --query 'length(Responses)' >/dev/null 2>"$TMP/tget-err"; then
+    if ddb put-item --table-name "$B" --item "file://$TMP/tget-last.json" >/dev/null 2>"$TMP/tget-err" &&
+        ddb transact-get-items --transact-items "file://$TMP/tget8.json" --query 'length(Responses)' >/dev/null 2>"$TMP/tget-err"; then
         low=$middle
         log "TransactGetItems of eleven items of $middle bytes: taken"
     else
-        high=$middle
         log "TransactGetItems of eleven items of $middle bytes: $(grep -v '^[[:space:]]*$' "$TMP/tget-err" | head -c 300)"
-        if ! grep -q "too large" "$TMP/tget-err"; then break; fi # another error: no measure of the limit
+        if grep -q "Payload in response is too large" "$TMP/tget-err"; then
+            high=$middle
+        else # throttled, or another error: it says nothing of the limit, so the same size is asked again
+            failures=$((failures + 1))
+            sleep 5
+        fi
     fi
 done
 log "tget-limit: the largest taken $low, the smallest refused $high"
