@@ -513,6 +513,11 @@ class Rewrite[M]:
                 self._skipped += 1  # deleted meanwhile: it stays deleted
                 return
             if attempt == ATTEMPTS:
+                failure.add_note(
+                    f"rewrite(): the item changed during each of {ATTEMPTS} attempts. If no other writer changes it "
+                    "that often, the function writes it itself: it must only change the instance and return it, or "
+                    "return None after writing the item in another way."
+                )
                 await self._fail(failure, changed)
                 return
             item = self._read_item(raw)

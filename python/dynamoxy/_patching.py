@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import enum
+import threading
 from collections.abc import Awaitable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -357,6 +358,47 @@ def _same(encode: Callable[[Any], Any], one: _Held, other: _Held) -> bool:
     return bool(one.value == other.value)
 
 
+#: What a copy of an instance shares with it, as neither can be copied nor holds anything a hook could change.
+_LOCKS: Final = (type(threading.Lock()), type(threading.RLock()))
+
+
+def _copied(schema: ModelSchema, instance: Any) -> Any:
+    """A deep copy for validators and hooks, which may change it in place without changing the instance.
+
+    A lock that is an attribute of the instance is shared with it.
+
+    Raises:
+        TypeError: Something else cannot be copied. Shared, it could lead a hook to the caller's values: an
+            index of the rows with a lock of its own, a generator, a queue.
+    """
+    try:
+        return copy.deepcopy(instance)
+    except Exception:  # noqa: BLE001 - whatever an object raises that refuses to be copied
+        clone = copy.copy(instance)
+    if clone is instance:
+        raise TypeError(
+            f"{schema.model.__name__}.__copy__() returned the instance itself, and before_save hooks and validators "
+            "run on a copy of it: return a new instance, or change the instance and save() it"
+        )
+    memo: dict[int, Any] = {id(instance): clone}
+    # Cached properties and private attributes may refer to objects in the fields: one memo keeps that so.
+    others = (getattr(clone, f"__pydantic_{name}__", None) or {} for name in ("extra", "private"))
+    for place in (vars(clone), *others):
+        for name, value in place.items():
+            if isinstance(value, _LOCKS):
+                continue
+            try:
+                place[name] = copy.deepcopy(value, memo)
+            except Exception as error:
+                raise TypeError(
+                    f"{schema.model.__name__}.{name} cannot be copied ({type(error).__name__}: {error}), and "
+                    "before_save hooks and validators run on a copy of the instance: keep a lock in an attribute of "
+                    "its own on the instance, give the class of the object a __deepcopy__(), or change the instance "
+                    "and save() it"
+                ) from error
+    return clone
+
+
 def _as_made(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> _Held:
     """A default that the instance's read made (``ModelState.made``), with its value."""
     if encoded is None:
@@ -412,7 +454,7 @@ def _as_saved(
     if errors:
         raise _refused(schema, errors)
     item = dict(base)
-    encodings: dict[str, tuple[FieldSpec, Callable[[Any], Any], Any]] = {}
+    encodings: dict[str, tuple[FieldSpec, Callable[[Any], Any], Any, Any]] = {}
     for name, attribute, encode, spec in schema._encoders:
         if spec.role is not None or spec.template is not None or spec.auto in ("updated_at", "version"):
             continue
@@ -425,7 +467,7 @@ def _as_saved(
             if name in named or attribute in held:
                 errors.append(FieldError(named.get(name, name), str(error), value))
             continue
-        encodings[attribute] = spec, encode, encoded
+        encodings[attribute] = spec, encode, encoded, value
         if encoded is None:
             item.pop(attribute, None)
         else:
@@ -440,7 +482,7 @@ def _as_saved(
             schema, problems or [FieldError("__model__", f"the model could not read the item back: {error}")]
         ) from None
     actions: list[UpdateAction] = []
-    for attribute, (spec, encode, encoded) in encodings.items():
+    for attribute, (spec, encode, encoded, value) in encodings.items():
         if spec.name not in named and (
             attribute not in back or attribute not in held or _same(encode, back[attribute], held[attribute])
         ):
@@ -448,7 +490,15 @@ def _as_saved(
         first = spec.immutable and base.get(attribute) is None  # filled once, as save() may
         if first and encoded is None:
             continue  # an empty set: there is nothing to store, and nothing stored
+        if spec.name not in named and value is not None:
+            try:
+                spec.check(value)  # what a hook or a validator changed, as save() checks it
+            except Exception as error:  # noqa: BLE001 - a hook set anything
+                errors.append(FieldError(spec.name, str(error), value))
+                continue
         actions.append(_set_or_remove(schema, spec, encoded, first=first))
+    if errors:
+        raise _refused(schema, errors)
     return actions
 
 
@@ -473,7 +523,7 @@ async def patched_actions(
     if base is not None:
         loaded = _read(schema, copy.deepcopy(base), repository)
     elif instance is not None:
-        loaded = copy.deepcopy(instance)  # an upsert creates the item with its other values
+        loaded = _copied(schema, instance)  # an upsert creates the item with its other values
     else:
         loaded = None
     held = _held(schema, loaded, base) if base is not None else {}
@@ -648,7 +698,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
     hooked = repository.client.hooks.has("before_save", type(instance))
     if not actions or not (hooked or schema.validates_whole):
         return actions
-    candidate = copy.deepcopy(instance)
+    candidate = _copied(schema, instance)
     if hooked:
         _run_before_save(schema, candidate, repository)
     return _as_saved(schema, stored, held_values, candidate, named, repository)

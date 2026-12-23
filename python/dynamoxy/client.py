@@ -461,6 +461,9 @@ class Client:
         self._closed = False
         self._closing = False
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        return self  # connections, not data: a deep copy of an instance that holds a client uses the same one
+
     def __repr__(self) -> str:
         target = "memory" if self.store is not None else (self.endpoint_url or self.region or "aws")
         return f"<dynamoxy.Client {target}>"

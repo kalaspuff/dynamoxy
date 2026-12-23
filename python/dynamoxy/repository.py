@@ -3530,7 +3530,12 @@ class Repository[M]:
         to have it written with :meth:`save`, or returns ``None`` to leave the item as it is.
         Every item is handled at least once: a run that continues from a cursor, and a write that met
         another writer's, give an item to ``transform`` again, so ``transform`` must recognise an
-        item that needs nothing any more.
+        item that needs nothing any more, and what it does to other items must bear being repeated.
+
+        ``transform`` changes the instance and returns it, and must not write that same item in
+        another way (``save()`` of the instance, an update by key, a transaction, a
+        batch): its own write can look like another writer's, and it is then given the item again.
+        One that has to write the item itself returns ``None``.
 
         Example::
 

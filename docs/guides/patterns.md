@@ -355,7 +355,12 @@ to the function again, and so is an item that another writer changed meanwhile. 
 therefore recognise an item that needs nothing any more, as `add_plan` does; one that adds 1 to a
 counter would add it twice. A cursor of `None` means that the whole table was handled.
 
-Change the instance and return it, rather than write it in the function, which costs a second write.
+**What the function may do.** It can run more than once for an item, so it changes the instance and
+returns it, and does not write that same item in another way: not with `save()`, an update by key, a
+transaction or a batch. Such a write can look like another writer's; the function is then given the item
+again, up to 8 times, and the rewrite of the item fails with a `ConditionalCheckFailedError` or a
+`VersionConflictError`. A function that has to write the item itself returns `None`. What it does to
+other items must bear being repeated: `put()` a copy, rather than add 1 to a total.
 
 **Other writers** keep their changes. An item is written only while it is the item that was read; one
 that changed is read again and given to the function again (up to 8 times), and one that was deleted
