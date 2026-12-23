@@ -129,6 +129,9 @@ dataclass's `__init__`) that reads an item's field values in one pass, starting 
 the defaults instances can share, so that a sparse item (a projection) costs little per missing
 attribute; an item it cannot decode goes through `_decoded_values`, which reports every problem,
 so both give the same values and errors.
+Fields declared with `from_key` are read from the key attributes by the schema's `KeyParser`s
+(`_keyparsing.py`, [ADR 0061](adr/0061-fields-read-from-stored-keys.md)), which only the decoders of such models call; those with
+`from_key=True` are in `ModelSchema.fields` but not in `.attributes`, as items do not hold them.
 A projection read with `as_model=True` decodes partial instances (`decode_partial`): bound, not
 loaded, with the key of their item as read in `ModelState.partial`, so that writes of the whole
 item, upserts and `copy()` refuse them and updates and deletes plan by that key; a write that
