@@ -1553,9 +1553,8 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   builds at a time) and timeouts. A signature refused because the host's clock is off is retried
   once, at once (the AWS SDK corrects its clock from the response). Conditional and validation
   failures are never retried.
-- A failure to connect (refused, DNS, TLS, no file descriptors, and a connect timeout when
-  `connect_timeout` is shorter than `timeout`) sent nothing: every write is sent again after it,
-  increments too.
+- A failure to connect (refused, DNS, TLS, no file descriptors, a timeout while connecting) sent
+  nothing: every write is sent again after it, increments too.
 - A write whose attempt timed out, lost its connection, got a 5xx or an answer that cannot be read
   (empty, cut short, a proxy's page) may have been applied: it is sent again only when it applies
   once even when sent twice (transactions, puts, deletes, `SET` updates).

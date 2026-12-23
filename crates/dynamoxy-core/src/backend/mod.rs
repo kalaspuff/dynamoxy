@@ -13,8 +13,11 @@ pub mod aws;
 pub mod memory;
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 
 use crate::error::Result;
 use crate::types::{
@@ -27,6 +30,39 @@ use crate::types::{
     TransactWriteItemsInput, TransactWriteItemsOutput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput,
     WriteItemOutput,
 };
+
+tokio::task_local! {
+    /// The attempt this task runs ([`Attempt::run`]).
+    static ATTEMPT: Attempt;
+}
+
+/// Whether the request of an attempt was sent.
+type Probe = Box<dyn Fn() -> bool + Send>;
+
+/// One attempt of a request, as far as its backend tells what became of it: when the
+/// [`crate::Client`] ends an attempt at its time limit, a backend that said the request was not
+/// sent yet (it was still connecting, or loading credentials) spares the write an unknown outcome.
+#[derive(Clone, Default)]
+pub(crate) struct Attempt(Arc<Mutex<Option<Probe>>>);
+
+impl Attempt {
+    /// Runs `attempt`, whose backend calls [`Self::sending`].
+    pub(crate) async fn run<F: Future>(&self, attempt: F) -> F::Output {
+        ATTEMPT.scope(self.clone(), attempt).await
+    }
+
+    /// For backends: `sent` answers, from now on and also after the attempt was dropped, whether
+    /// any of its request may have been sent.
+    pub(crate) fn sending(sent: impl Fn() -> bool + Send + 'static) {
+        // Without an attempt (a backend used on its own), nobody asks.
+        let _ = ATTEMPT.try_with(|attempt| *attempt.0.lock() = Some(Box::new(sent)));
+    }
+
+    /// Whether the request may have been sent: yes, unless the backend knows better.
+    pub(crate) fn may_have_sent(&self) -> bool {
+        self.0.lock().as_ref().is_none_or(|sent| sent())
+    }
+}
 
 /// Every DynamoDB operation dynamoxy uses.
 ///

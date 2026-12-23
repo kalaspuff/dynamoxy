@@ -19,6 +19,8 @@ aws-config.workspace = true
 aws-credential-types.workspace = true
 aws-sdk-dynamodb.workspace = true
 aws-smithy-http-client.workspace = true
+aws-smithy-runtime-api.workspace = true
+aws-types.workspace = true
 crc32fast.workspace = true
 fastrand.workspace = true
 hyper-util.workspace = true
@@ -30,7 +32,6 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 aws-runtime.workspace = true
-aws-smithy-runtime-api.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]

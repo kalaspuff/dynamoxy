@@ -505,7 +505,7 @@ class Table:
         unprocessed = output["unprocessed_keys"].get(self.physical_name)
         if unprocessed and unprocessed["keys"]:
             raise unprocessed_items_error(
-                f"keys of {self.physical_name}", [("get", key) for key in unprocessed["keys"]], output["error"]
+                f"keys of {self.physical_name}", [("get", key) for key in unprocessed["keys"]], output
             )
         return list(output["items"].get(self.physical_name, []))
 
@@ -528,9 +528,7 @@ class Table:
             return
         output = await self.client.call("batch_write", "BatchWriteItem", table=self.physical_name, requests=requests)
         if output["unprocessed"]:
-            raise unprocessed_items_error(
-                "writes", [(kind, item) for _, kind, item in output["unprocessed"]], output["error"]
-            )
+            raise unprocessed_items_error("writes", [(kind, item) for _, kind, item in output["unprocessed"]], output)
 
     # ---- management -----------------------------------------------------------------------
 

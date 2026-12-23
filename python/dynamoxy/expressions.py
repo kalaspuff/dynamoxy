@@ -169,6 +169,8 @@ class ExpressionBuilder:
 
     def projection(self, paths: Iterable[Path[Any] | str]) -> str | None:
         """Compiles a projection expression (``None`` when empty)."""
+        if isinstance(paths, str):
+            raise TypeError(f"projection takes a list of attribute names, not one str: write [{paths!r}]")
         compiled = [self.path(path if isinstance(path, Path) else F(path)) for path in paths]
         return ", ".join(compiled) if compiled else None
 
