@@ -5,7 +5,7 @@
     async with client.transaction() as tx:
         tx.create(order)
         tx.update(account, Account.balance.add(-order.total), condition=Account.balance >= order.total)
-        tx.check(Inventory, Inventory.key(sku="A1"), Inventory.stock > 0)
+        tx.check(Inventory, Inventory.sku.eq("A1"), Inventory.stock > 0)
         tx.delete(cart)
 
 The transaction commits when the block ends without an exception. Model writes behave exactly
@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Self, overload
+from typing import TYPE_CHECKING, Any, Never, Self, overload
 
 from dynamoxy._utils import request_identity
 from dynamoxy.client import renewed_deadline
@@ -41,7 +41,7 @@ from dynamoxy.errors import (
 )
 from dynamoxy.events import EventKind
 from dynamoxy.expressions import Condition, ExpressionBuilder, UpdateAction, as_condition
-from dynamoxy.schema import WRITE_ID_ATTRIBUTE, bound_repository, schema_of
+from dynamoxy.schema import WRITE_ID_ATTRIBUTE, bound_repository, key_model, schema_of
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
     from dynamoxy._pydantic import PydanticModel
     from dynamoxy.client import Client
+    from dynamoxy.expressions import KeyValue
     from dynamoxy.models import Model
     from dynamoxy.repository import Repository, _WritePlan
 
@@ -73,17 +74,17 @@ def check_token(token: str | None) -> str | None:
 
 
 class Get[M]:
-    """One read of :meth:`dynamoxy.Client.transact_get`: ``Get(User, "u1")``.
+    """One read of :meth:`dynamoxy.Client.transact_get`: ``Get(User, User.user_id.eq("u1"))``.
 
     Args:
         model: The model class.
-        key: Positional key values (partition, then sort).
-        key_values: Key fields or the fields their templates use.
+        key: A value for each key field, or for each field their templates use.
+        key_values: Deprecated, as plain values in ``key`` are: the key by field name.
     """
 
-    def __init__(self, model: type[M], *key: Any, **key_values: Any) -> None:
+    def __init__(self, model: type[M], *key: KeyValue[M], **key_values: Never) -> None:
         self.model = model
-        self.key: dict[str, Any] = schema_of(model).key_from(key, key_values)
+        self.key: dict[str, Any] = schema_of(model).read_key(key, key_values, "Get")
 
     def __repr__(self) -> str:
         return f"Get({self.model.__name__}, {self.key})"
@@ -223,7 +224,7 @@ class Transaction:
     @overload
     def update[M](
         self,
-        target: Mapping[str, Any] | tuple[Any, ...] | str | int | Decimal | bytes,
+        target: KeyValue[M] | Mapping[str, Any] | tuple[Any, ...] | str | int | Decimal | bytes,
         *actions: UpdateAction[M],
         condition: Condition[M] | None = None,
         upsert: bool = False,
@@ -238,7 +239,9 @@ class Transaction:
     ) -> Self:
         """Updates an item: an instance, or a stored key.
 
-        For a key, give ``model=`` or use model attributes in the actions. Instances are refreshed
+        A key made of key values (``User.user_id.eq("u1")``) names its model (actions of another
+        model raise ``ValueError``), and so do model attributes in the actions; else give
+        ``model=``. Instances are refreshed
         after the commit: an instance whose version the update checked applies the update to the
         item as it was loaded, like DynamoDB does; others (models without a version, instances that
         were never loaded) read their item after the commit (one consistent ``GetItem``), since
@@ -267,8 +270,12 @@ class Transaction:
     def delete[M: Model | PydanticModel](
         self, target: object, *, condition: Condition[M] | None = None, model: type[M]
     ) -> Self: ...
+    @overload
+    def delete[M](
+        self, target: KeyValue[M] | tuple[KeyValue[M], ...], *, condition: Condition[M] | None = None
+    ) -> Self: ...
     def delete(self, target: Any, *, condition: Condition | None = None, model: type[Any] | None = None) -> Self:
-        """Deletes an item (an instance, or a stored key with ``model=``).
+        """Deletes an item: an instance, key values (``User.user_id.eq("u1")``), or another key with ``model=``.
 
         As in DynamoDB, ``condition`` also applies when nothing is stored: a condition that does
         not hold for the missing item cancels the transaction.
@@ -284,7 +291,7 @@ class Transaction:
 
         Example::
 
-            tx.check(Account, Account.key("a1"), Account.status == "open")
+            tx.check(Account, Account.account_id.eq("a1"), Account.status == "open")
         """
         repository = self._repository(model)
         checked = as_condition(condition)
@@ -715,7 +722,20 @@ def _model_of(target: Any, actions: Sequence[UpdateAction]) -> type[Any]:
 
     if hasattr(type(target), "__dynamoxy_build_schema__") and not isinstance(target, type):
         return type(target)
+    model = key_model(target)
     for action in actions:
-        if isinstance(action.path, FieldPath):
-            return action.path.model
-    raise TypeError("cannot tell the model of this operation; pass model=User")
+        path = action.path
+        if not isinstance(path, FieldPath):
+            continue
+        if model is None:
+            return path.model
+        if issubclass(path.model, model):
+            model = path.model  # a subclass's action says more than a key value of its base class
+        elif not issubclass(model, path.model):
+            raise ValueError(
+                f"the key is of {model.__name__}, and an action changes {path.model.__name__}.{path.field_name}, "
+                "a field of another model"
+            )
+    if model is None:
+        raise TypeError("cannot tell the model of this operation; pass model=User")
+    return model

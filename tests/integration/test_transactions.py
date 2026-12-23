@@ -58,12 +58,14 @@ async def test_a_transaction_planned_again_with_its_token_is_the_same_request(
     token = uuid.uuid4().hex  # tokens are account-wide for 10 minutes: unique on a shared emulator
     for _ in range(2):
         async with client.transaction(token=token) as tx:
-            tx.update(Wallet.key("w1"), Wallet.balance.add(10))
-    stored = await wallets.get_or_raise("w1")
+            tx.update(Wallet.key(Wallet.wallet_id.eq("w1")), Wallet.balance.add(10))
+    stored = await wallets.get_or_raise(Wallet.wallet_id.eq("w1"))
     assert stored.balance == 10, "applied once"
     async with client.transaction(token=uuid.uuid4().hex) as tx:
-        tx.update(Wallet.key("w1"), Wallet.balance.add(10))
-    assert (await wallets.get_or_raise("w1")).version != stored.version, "another token, another version"
+        tx.update(Wallet.key(Wallet.wallet_id.eq("w1")), Wallet.balance.add(10))
+    assert (await wallets.get_or_raise(Wallet.wallet_id.eq("w1"))).version != stored.version, (
+        "another token, another version"
+    )
     # Models with timestamps differ between plans anyway (see the transactions guide).
 
 
@@ -76,11 +78,11 @@ async def test_commit_applies_everything(client_with_tables: dynamoxy.Client) ->
         tx.update(user, User.visits.add(5), User.tags.add({"vip"}))
         tx.put_item("events", {"stream": "s", "seq": 1, "kind": "raw"})
     assert len(tx) == 4
-    assert await client.model(Customer).get(customer_id="c1") is not None
+    assert await client.model(Customer).get(Customer.customer_id.eq("c1")) is not None
     assert (user.visits, user.tags) == (5, {"vip"}), "instances are refreshed"
-    assert user.version == (await client.model(User).get_or_raise("u1")).version
+    assert user.version == (await client.model(User).get_or_raise(User.user_id.eq("u1"))).version
     assert user.is_loaded
-    assert (await client.model(User).get_or_raise("u1")).visits == 5
+    assert (await client.model(User).get_or_raise(User.user_id.eq("u1"))).visits == 5
     assert await client.table("events").get({"stream": "s", "seq": 1}) == {"stream": "s", "seq": 1, "kind": "raw"}
 
 
@@ -96,7 +98,7 @@ async def test_instances_are_refreshed_with_list_elements_set_in_index_order(
         tx.update(player, Player.history[4].set("b"), Player.history[3].set("a"))
     assert player.history == ["x", "y", "z", "a", "b"]
     if backend == "memory":  # MiniStack sets them in the order of the actions and stores ["x", "y", "z", "a"]
-        assert (await players.get_or_raise("p1")).history == player.history
+        assert (await players.get_or_raise(Player.player_id.eq("p1"))).history == player.history
 
 
 async def test_canceled_transactions_explain_every_operation(client_with_tables: dynamoxy.Client) -> None:
@@ -107,7 +109,7 @@ async def test_canceled_transactions_explain_every_operation(client_with_tables:
         async with client.transaction() as tx:
             tx.create(order("o2"))
             tx.create(order("o1"))
-            tx.check(Order, Order.key(customer_id="c1", order_id="o3"), Order.total > 100)
+            tx.check(Order, Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o3")), Order.total > 100)
     error = caught.value
     reasons = dynamoxy.cancellation_reasons(error)
     assert error.cancellation_reasons == reasons
@@ -121,7 +123,9 @@ async def test_canceled_transactions_explain_every_operation(client_with_tables:
         dynamoxy.ItemAlreadyExistsError,
         dynamoxy.ConditionalCheckFailedError,
     ]
-    assert await client.model(Order).get(customer_id="c1", order_id="o2") is None, "nothing was written"
+    assert await client.model(Order).get(Order.customer_id.eq("c1"), Order.order_id.eq("o2")) is None, (
+        "nothing was written"
+    )
 
 
 async def test_failed_checks_and_dict_level_conditions_have_specific_errors(
@@ -132,8 +136,8 @@ async def test_failed_checks_and_dict_level_conditions_have_specific_errors(
     await client.model(Event).put(Event(stream="s", seq=1, kind="a"))
     with pytest.raises(dynamoxy.TransactionCanceledError) as caught:  # noqa: PT012 - the block commits
         async with client.transaction() as tx:
-            tx.check(Order, Order.key(customer_id="c1", order_id="o3"), Order.total > 100)
-            tx.check(Order, Order.key(customer_id="c1", order_id="missing"), Order.total > 100)
+            tx.check(Order, Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o3")), Order.total > 100)
+            tx.check(Order, Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("missing")), Order.total > 100)
             tx.check_item("events", {"stream": "s", "seq": 1}, dynamoxy.F("kind") == "b")
             tx.put_item("events", {"stream": "s", "seq": 2, "kind": "b"}, condition=dynamoxy.F("stream").exists())
     error = caught.value
@@ -144,7 +148,7 @@ async def test_failed_checks_and_dict_level_conditions_have_specific_errors(
     assert isinstance(stored, dynamoxy.ConditionalCheckFailedError)
     assert stored.item is not None
     assert stored.item["order_id"] == "o3"
-    assert stored.key == Order.key(customer_id="c1", order_id="o3")
+    assert stored.key == Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o3"))
     assert "check Order" in str(stored)
     assert isinstance(missing, dynamoxy.ConditionalCheckFailedError)
     assert missing.item is None
@@ -163,7 +167,7 @@ async def test_cancellation_reasons_name_the_step_that_planned_them(client_with_
     with pytest.raises(dynamoxy.TransactionCanceledError) as caught:  # noqa: PT012 - the block commits
         async with client.transaction() as tx:
             tx.create(User(user_id="u2", email="bob@example.com", name="Bob"))  # the item and its guard
-            tx.check(Order, Order.key(customer_id="c1", order_id="o3"), Order.total > 100)
+            tx.check(Order, Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o3")), Order.total > 100)
     reasons = caught.value.cancellation_reasons
     assert [(reason.index, reason.step, reason.operation) for reason in reasons] == [
         (0, 0, "create User"),
@@ -177,7 +181,7 @@ async def test_unique_and_version_failures_in_transactions(client_with_tables: d
     client = client_with_tables
     users = client.model(User)
     ada = await users.create(User(user_id="u1", email="ada@example.com", name="Ada"))
-    stale = await users.get_or_raise("u1")
+    stale = await users.get_or_raise(User.user_id.eq("u1"))
     await users.update(ada, User.visits.add(1))
     with pytest.raises(dynamoxy.TransactionCanceledError) as caught:  # noqa: PT012 - the block commits
         async with client.transaction() as tx:
@@ -193,19 +197,19 @@ async def test_delete_and_dict_level_operations(client_with_tables: dynamoxy.Cli
     for seq, kind in enumerate("abc", start=1):
         await events.put(Event(stream="s", seq=seq, kind=kind))
     async with client.transaction() as tx:
-        tx.delete(Event.key("s", 1), model=Event)
+        tx.delete(Event.key(Event.stream.eq("s"), Event.seq.eq(1)), model=Event)
         tx.update_item("events", {"stream": "s", "seq": 2}, dynamoxy.F("kind").set("c"))
         tx.check_item("events", {"stream": "s", "seq": 3}, dynamoxy.F("kind") == "c")
         tx.delete_item("events", {"stream": "s", "seq": 4})
-    assert await events.get("s", 1) is None
-    assert (await events.get_or_raise("s", 2)).kind == "c"
+    assert await events.get(Event.stream.eq("s"), Event.seq.eq(1)) is None
+    assert (await events.get_or_raise(Event.stream.eq("s"), Event.seq.eq(2))).kind == "c"
 
 
 async def test_updates_by_key_of_inherited_fields(client: dynamoxy.Client) -> None:
     # Article.seen_at is declared by the abstract Timestamped; the update is one of an Article.
     await client.create_tables(Article)
     moment = datetime(2026, 1, 1, tzinfo=UTC)
-    key = Article.key("a1", moment)
+    key = Article.key(Article.article_id.eq("a1"), Article.published_at.eq(moment))
     await client.model(Article).create(Article(article_id="a1", published_at=moment))
     async with client.transaction() as tx:
         tx.update(key, Article.seen_at.set(moment))
@@ -221,7 +225,9 @@ async def test_tokens_make_retries_idempotent(client_with_tables: dynamoxy.Clien
     token = uuid.uuid4().hex  # tokens are account-wide: unique per logical operation, at most 36 characters
     for _ in range(2):
         transaction = client.transaction(token=token)
-        transaction.update(Event.key("t", 1), Event.payload["n"].set_if_not_exists(0), model=Event)
+        transaction.update(
+            Event.key(Event.stream.eq("t"), Event.seq.eq(1)), Event.payload["n"].set_if_not_exists(0), model=Event
+        )
         await transaction.commit()
     with pytest.raises(dynamoxy.IdempotentParameterMismatchError):  # noqa: PT012 - the block commits
         transaction = client.transaction(token=token)
@@ -260,9 +266,9 @@ async def test_transact_get_reads_a_snapshot(client_with_tables: dynamoxy.Client
     await client.model(Customer).create(Customer(customer_id="c1", name="Ada"))
     await client.model(Order).create(order("o1", "42"))
     customer, found, missing = await client.transact_get(
-        dynamoxy.Get(Customer, customer_id="c1"),
-        dynamoxy.Get(Order, customer_id="c1", order_id="o1"),
-        dynamoxy.Get(Order, customer_id="c1", order_id="nope"),
+        dynamoxy.Get(Customer, Customer.customer_id.eq("c1")),
+        dynamoxy.Get(Order, Order.customer_id.eq("c1"), Order.order_id.eq("o1")),
+        dynamoxy.Get(Order, Order.customer_id.eq("c1"), Order.order_id.eq("nope")),
     )
     assert isinstance(customer, Customer)
     assert customer.name == "Ada"
@@ -298,23 +304,23 @@ async def test_commits_refresh_instances_whose_item_changed_since_the_read(clien
     await client.create_tables(Cart)
     carts = client.model(Cart)
     await carts.create(Cart(cart_id="c1"))
-    loaded = await carts.get_or_raise("c1")
-    await carts.update(Cart.key("c1"), Cart.items.set([1]))  # another writer
+    loaded = await carts.get_or_raise(Cart.cart_id.eq("c1"))
+    await carts.update(Cart.key(Cart.cart_id.eq("c1")), Cart.items.set([1]))  # another writer
     # The append applies to the stored item, not to the one read (which has no list): the
     # commit succeeded, and the instance is refreshed from the item as stored now.
     async with client.transaction() as tx:
         tx.update(loaded, Cart.items.append([2]))
     assert loaded.items == [1, 2]
     assert loaded.is_loaded
-    assert (await carts.get_or_raise("c1")).items == [1, 2]
+    assert (await carts.get_or_raise(Cart.cart_id.eq("c1"))).items == [1, 2]
 
 
 async def test_commits_that_cannot_refresh_an_instance_do_not_fail(client: dynamoxy.Client) -> None:
     await client.create_tables(Cart)
     carts = client.model(Cart)
     await carts.create(Cart(cart_id="c1"))
-    loaded = await carts.get_or_raise("c1")
-    await carts.update(Cart.key("c1"), Cart.items.set([1]))
+    loaded = await carts.get_or_raise(Cart.cart_id.eq("c1"))
+    await carts.update(Cart.key(Cart.cart_id.eq("c1")), Cart.items.set([1]))
 
     async def delete_after_the_commit(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         response = await call_next(request)
@@ -332,8 +338,8 @@ async def test_commits_whose_refresh_read_fails_do_not_fail(client: dynamoxy.Cli
     await client.create_tables(Cart)
     carts = client.model(Cart)
     await carts.create(Cart(cart_id="c1"))
-    loaded = await carts.get_or_raise("c1")
-    await carts.update(Cart.key("c1"), Cart.items.set([1]))
+    loaded = await carts.get_or_raise(Cart.cart_id.eq("c1"))
+    await carts.update(Cart.key(Cart.cart_id.eq("c1")), Cart.items.set([1]))
     committed = False
 
     async def fail_reads_after_the_commit(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
@@ -348,29 +354,29 @@ async def test_commits_whose_refresh_read_fails_do_not_fail(client: dynamoxy.Cli
     await client.transaction().update(loaded, Cart.items.append([2])).commit()  # applied: no error
     remove()
     assert not loaded.is_loaded, "the item could not be read: the instance forgets the stored copy"
-    assert (await carts.get_or_raise("c1")).items == [1, 2]
+    assert (await carts.get_or_raise(Cart.cart_id.eq("c1"))).items == [1, 2]
 
 
 async def test_commits_refresh_instances_whose_version_was_not_checked(client_with_tables: dynamoxy.Client) -> None:
     users = client_with_tables.model(User)
     await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
-    await users.update(User.key("u1"), User.visits.increment(5))  # another writer
+    await users.update(User.key(User.user_id.eq("u1")), User.visits.increment(5))  # another writer
     # Never loaded: the update applies to the item as stored, so the instance is read after the
     # commit rather than evaluated from its own values, and has the stored version.
     instance = User(user_id="u1", email="a@example.com", name="Ada")
     async with client_with_tables.transaction() as tx:
         tx.update(instance, User.name.set("Bo"))
-    stored = await users.get_or_raise("u1")
+    stored = await users.get_or_raise(User.user_id.eq("u1"))
     assert instance == stored
     assert (instance.name, instance.visits) == ("Bo", 5)
     instance.age = 36
     await users.save(instance)  # the version checked is the one stored: nothing is lost
-    assert (await users.get_or_raise("u1")).visits == 5
+    assert (await users.get_or_raise(User.user_id.eq("u1"))).visits == 5
     # Unversioned and loaded: the commit does not check that the item is unchanged either.
     events = client_with_tables.model(Event)
     loaded = await events.create(Event(stream="s1", seq=1, kind="created"))
-    await events.update(Event.key("s1", 1), Event.payload.set({"by": "other"}))
+    await events.update(Event.key(Event.stream.eq("s1"), Event.seq.eq(1)), Event.payload.set({"by": "other"}))
     async with client_with_tables.transaction() as tx:
         tx.update(loaded, Event.kind.set("changed"))
-    assert loaded == await events.get_or_raise("s1", 1)
+    assert loaded == await events.get_or_raise(Event.stream.eq("s1"), Event.seq.eq(1))
     assert loaded.payload == {"by": "other"}

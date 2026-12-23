@@ -48,7 +48,7 @@ async def test_each_write_stores_a_new_id(users: dynamoxy.Repository[User]) -> N
     updated = await stored_id(users.table, key)
     assert len({created, saved, updated}) == 3
     assert "_wid" not in user.to_item(), "not part of the instance"
-    assert (await users.get_or_raise("u1")).name == "Ada L."
+    assert (await users.get_or_raise(User.user_id.eq("u1"))).name == "Ada L."
 
 
 async def test_transactions_store_ids_and_batches_none(

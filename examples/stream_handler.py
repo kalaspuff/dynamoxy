@@ -106,7 +106,7 @@ async def main(client: dynamoxy.Client | None = None) -> tuple[int, Decimal]:
 
         result = await handle({"Records": records}, db)
         print("batch item failures:", result["batchItemFailures"])
-        customer = await db.model(Customer).get_or_raise(customer_id="c1", consistent=True)
+        customer = await db.model(Customer).get_or_raise(Customer.customer_id.eq("c1"), consistent=True)
         print(f"{customer.customer_id}: {customer.orders} order(s), {customer.spent} spent")
         return customer.orders, customer.spent
 

@@ -51,8 +51,9 @@ handler, a WSGI view) runs its calls in one:
 
 - `asyncio.run(main())` per invocation, with one module-level client: the client works across
   event loops in one process, so each invocation may run in a new loop.
-- For many small calls, keep one loop with `asyncio.Runner` (`runner.run(users.get("u1"))`) and
-  close it, and the client (`runner.run(client.close())`), at exit.
+- For many small calls, keep one loop with `asyncio.Runner`
+  (`runner.run(users.get(User.user_id.eq("u1")))`) and close it, and the client
+  (`runner.run(client.close())`), at exit.
 - `asyncio.run()` raises inside a running loop (async code, Jupyter): there, `await` the call,
   or run the sync code in a thread (`await asyncio.to_thread(...)`), which then has no loop.
 

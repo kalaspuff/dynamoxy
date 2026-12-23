@@ -14,7 +14,7 @@ OpenTelemetry SDK sends them. Without the ``opentelemetry-api`` package nothing 
 cost accounting or tests::
 
     with dynamoxy.collect() as usage:
-        await users.get("u1")
+        await users.get(User.user_id.eq("u1"))
     usage.read_capacity_units, usage.calls, usage.records
 
 ``client.metrics()`` returns counters kept by the Rust core since the client started.
@@ -144,7 +144,7 @@ def collect() -> Generator[Collector]:
     Example::
 
         with dynamoxy.collect() as usage:
-            await orders.query(customer_id="c1").all()
+            await orders.query(Order.customer_id.eq("c1")).all()
         logger.info("dynamodb usage", extra=usage.summary())
     """
     collector = Collector()

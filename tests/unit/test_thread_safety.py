@@ -108,10 +108,10 @@ async def test_a_model_without_an_entity_reads_beside_more_than_100_entity_model
     await client.model(Plain).put(Plain(pk="p", sk="plain"))
     for index in (0, 120, 149):
         await client.model(models[index]).put(models[index](pk="p", sk=f"many{index}"))
-    assert [plain.sk for plain in await client.model(Plain).query(pk="p").all()] == ["plain"]
+    assert [plain.sk for plain in await client.model(Plain).query(Plain.pk.eq("p")).all()] == ["plain"]
     assert [plain.sk for plain in await client.model(Plain).scan().all()] == ["plain"]
     collection = client.collection(*models)
-    assert sorted(type(item).__name__ for item in await collection.query(pk="p").all()) == [
+    assert sorted(type(item).__name__ for item in await collection.query(dynamoxy.F("pk").eq("p")).all()) == [
         "Many0",
         "Many120",
         "Many149",

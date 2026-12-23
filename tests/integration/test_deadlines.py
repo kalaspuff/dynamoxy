@@ -29,21 +29,21 @@ async def test_calls_after_the_deadline_are_not_sent(
             await events.put(Event(stream="s", seq=1, kind="a"))
         assert caught.value.retryable
         with pytest.raises(dynamoxy.TransportError, match="deadline"):
-            await events.get(stream="s", seq=1)
+            await events.get(Event.stream.eq("s"), Event.seq.eq(1))
 
         async def in_a_task() -> None:
-            await events.get(stream="s", seq=1)
+            await events.get(Event.stream.eq("s"), Event.seq.eq(1))
 
         with pytest.raises(dynamoxy.TransportError, match="deadline"):
             await asyncio.create_task(in_a_task())  # tasks created in the block inherit it
-    assert await events.get(stream="s", seq=1, consistent=True) is None, "nothing was written"
+    assert await events.get(Event.stream.eq("s"), Event.seq.eq(1), consistent=True) is None, "nothing was written"
     await events.put(Event(stream="s", seq=1, kind="a"))  # after the block: no deadline
     with dynamoxy.deadline(timedelta(seconds=30)) as block:
         assert not block.expired
         remaining = block.remaining
         assert remaining is not None
         assert 29 < remaining <= 30
-        assert await events.get(stream="s", seq=1, consistent=True) is not None
+        assert await events.get(Event.stream.eq("s"), Event.seq.eq(1), consistent=True) is not None
 
 
 async def test_every_call_of_a_table_ends_by_the_deadline(
@@ -93,7 +93,7 @@ async def test_a_write_cut_by_its_deadline_has_an_unknown_outcome() -> None:
         # Retries stop at the deadline, as at total_timeout, with the last attempt's error.
         testing.inject_fault(client, operation="GetItem", error="internal", times=1000)
         with dynamoxy.deadline(0.3), pytest.raises(dynamoxy.InternalServerError):
-            await events.get(stream="s", seq=1)
+            await events.get(Event.stream.eq("s"), Event.seq.eq(1))
         assert gave_up[-1].fields["reason"] in ("deadline", "max_attempts")
 
 
@@ -108,4 +108,4 @@ async def test_a_write_cut_by_its_deadline_is_settled_by_a_read_of_its_own() -> 
             await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
         assert client.metrics().operations["GetItem"].attempts == 1, "the settling read was sent"
         assert caught.value.item is None, "it found no item: the write was not applied"
-        assert await users.get("u1", consistent=True) is None
+        assert await users.get(User.user_id.eq("u1"), consistent=True) is None

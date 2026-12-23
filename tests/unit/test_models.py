@@ -196,33 +196,31 @@ def test_derived_fields_cannot_be_assigned() -> None:
 
 
 def test_keys_from_values_and_instances() -> None:
-    assert User.key("u1") == {"user_id": "u1"}
-    assert User.key(user_id="u1") == {"user_id": "u1"}
-    assert Order.key(customer_id="c1", order_id="o1") == {"pk": "CUSTOMER#c1", "sk": "ORDER#o1"}
-    assert Order.key(pk="CUSTOMER#c1", sk="ORDER#o1") == {"pk": "CUSTOMER#c1", "sk": "ORDER#o1"}
-    assert Customer.key(customer_id="c1") == {"pk": "CUSTOMER#c1", "sk": "PROFILE"}
-    assert Event.key("s", 3) == {"stream": "s", "seq": 3}
-    with pytest.raises(ValueError, match=r"the key needs sk=\.\.\."):
-        Order.key(customer_id="c1")
+    assert User.key(User.user_id.eq("u1")) == {"user_id": "u1"}
+    assert User.key(User.user_id.eq("u1")) == {"user_id": "u1"}
+    assert Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o1")) == {"pk": "CUSTOMER#c1", "sk": "ORDER#o1"}
+    assert Order.key(Order.pk.eq("CUSTOMER#c1"), Order.sk.eq("ORDER#o1")) == {"pk": "CUSTOMER#c1", "sk": "ORDER#o1"}
+    assert Customer.key(Customer.customer_id.eq("c1")) == {"pk": "CUSTOMER#c1", "sk": "PROFILE"}
+    assert Event.key(Event.stream.eq("s"), Event.seq.eq(3)) == {"stream": "s", "seq": 3}
+    with pytest.raises(ValueError, match=r"the key needs Order\.sk\.eq\(\.\.\.\)"):
+        Order.key(Order.customer_id.eq("c1"))
     with pytest.raises(ValueError, match="unexpected key arguments"):
-        User.key("u1", extra=1)
+        User.key(User.user_id.eq("u1"), User.name.eq("Ada"))
     with pytest.raises(dynamoxy.ValidationError, match="expected int"):
-        Event.key("s", "three")
+        Event.key(Event.stream.eq("s"), Event.seq.eq("three"))  # type: ignore[arg-type]
     with pytest.raises(dynamoxy.ValidationError, match=r"Order\.customer_id: expected str, got int"):
-        Order.key(customer_id=1, order_id="o1")
+        Order.key(Order.customer_id.eq(1), Order.order_id.eq("o1"))  # type: ignore[arg-type]
     assert make_user().primary_key() == {"user_id": "u1"}
 
 
 def test_keys_from_values_refuse_none() -> None:
     # Templated keys accept None as their stored value (`pk` is derived), which a key never is.
     with pytest.raises(dynamoxy.ValidationError, match=r"Order\.pk: must not be None"):
-        Order.key(None, "ORDER#o1")
-    with pytest.raises(dynamoxy.ValidationError, match=r"Order\.pk: must not be None"):
-        Order.key(pk=None, sk="ORDER#o1")
+        Order.key(Order.pk.eq(None), Order.sk.eq("ORDER#o1"))  # type: ignore[arg-type]
     with pytest.raises(dynamoxy.ValidationError, match=r"Order\.customer_id: must not be None"):
-        Order.key(customer_id=None, order_id="o1")
+        Order.key(Order.customer_id.eq(None), Order.order_id.eq("o1"))  # type: ignore[arg-type]
     with pytest.raises(dynamoxy.ValidationError, match=r"User\.user_id: must not be None"):
-        User.key(None)
+        User.key(User.user_id.eq(None))  # type: ignore[arg-type]
 
 
 def _one_word(value: str) -> str:
@@ -241,13 +239,13 @@ class Handle(Model, table="handles"):
 def test_keys_from_values_are_validated_like_stored_values() -> None:
     stored = Handle(handle="Ada", slug=" Intro ").primary_key()
     assert stored == {"handle": "ada", "sk": "intro"}
-    assert Handle.key("ADA", "intro ") == stored, "positional values"
-    assert Handle.key(handle="Ada", slug=" INTRO") == stored, "field names"
-    assert Handle.key(handle="aDA", sk="Intro") == stored, "attribute names"
+    assert Handle.key(Handle.handle.eq("ADA"), Handle.slug.eq("intro ")) == stored, "positional values"
+    assert Handle.key(Handle.handle.eq("Ada"), Handle.slug.eq(" INTRO")) == stored, "field names"
+    assert Handle.key(Handle.handle.eq("aDA"), Handle.slug.eq("Intro")) == stored, "attribute names"
     with pytest.raises(dynamoxy.ValidationError, match=r"Handle\.handle: must have at least 2"):
-        Handle.key("a", "intro")
+        Handle.key(Handle.handle.eq("a"), Handle.slug.eq("intro"))
     with pytest.raises(dynamoxy.ValidationError, match=r"Handle\.slug: must be one word") as caught:
-        Handle.key(handle="ada", slug="two words")
+        Handle.key(Handle.handle.eq("ada"), Handle.slug.eq("two words"))
     assert [(error.path, error.message, error.value) for error in caught.value.errors] == [
         ("slug", "must be one word", "two words")
     ]
@@ -420,7 +418,7 @@ def test_attribute_names_and_custom_codecs() -> None:
     assert item == {"PK": "k", "d": '{"x":[1,2]}'}
     assert Stored.from_item(item).data == {"x": [1, 2]}
     assert str(Stored.name) == "PK"
-    assert Stored.key("k") == {"PK": "k"}
+    assert Stored.key(Stored.name.eq("k")) == {"PK": "k"}
 
 
 class Setting(Model, table="settings"):
@@ -536,8 +534,8 @@ def test_messages_leave_values_and_keys_out() -> None:
     assert decode.value.key == {"user_id": "ada@example.com"}
     assert decode.value.errors[0].value == "on-leave"
 
-    with pytest.raises(ValueError, match="unexpected key arguments 1 more positional value") as extra:
-        User.key("u1", "ada@example.com")
+    with pytest.raises(ValueError, match=r"unexpected key arguments User\.email\.eq") as extra:
+        User.key(User.user_id.eq("u1"), User.email.eq("ada@example.com"))
     assert "ada@example.com" not in str(extra.value)
 
 
@@ -856,8 +854,8 @@ def test_key_templates_render_nothing_from_inputs_stored_as_no_attribute() -> No
         match=r"Shelving\.sk: no item has this key \(cat stored as no attribute\): a key attribute needs a value, so "
         "no item can be written",
     ):
-        Shelving.key("a", cat="")
-    assert Shelving.key("a", cat="c") == {"pk": "a", "sk": "c#x"}
+        Shelving.key(Shelving.pk.eq("a"), Shelving.cat.eq(""))
+    assert Shelving.key(Shelving.pk.eq("a"), Shelving.cat.eq("c")) == {"pk": "a", "sk": "c#x"}
 
 
 class Shelving(Model, table="shelving"):
@@ -1015,7 +1013,7 @@ def test_datetime_format_of_a_model() -> None:
     assert schema.options.datetime_format == "iso_z"
     assert schema.fields["created_at"].codec.encode(moment) == zulu
     assert schema.fields["updated_at"].codec.encode(moment) == zulu
-    assert Visit.key("v1", moment) == {"visitor_id": "v1", "at": zulu}
+    assert Visit.key(Visit.visitor_id.eq("v1"), Visit.at.eq(moment)) == {"visitor_id": "v1", "at": zulu}
     builder = ExpressionBuilder()
     builder.condition(Visit.at.between(moment, moment))
     assert builder.values == {":v0": zulu, ":v1": zulu}

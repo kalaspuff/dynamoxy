@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Self, overload
 
 from dynamoxy._utils import request_identity, stored_identity
 from dynamoxy.errors import check_item_size, unprocessed_items_error
-from dynamoxy.schema import bound_repository
+from dynamoxy.schema import bound_repository, key_model
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
     from dynamoxy._pydantic import PydanticModel
     from dynamoxy.client import Client
+    from dynamoxy.expressions import KeyValue
     from dynamoxy.models import Model
     from dynamoxy.repository import Repository
     from dynamoxy.schema import HookPoint
@@ -125,9 +126,14 @@ class BatchWriter:
     async def delete(self, target: Model | PydanticModel) -> None: ...
     @overload
     async def delete(self, target: object, *, model: type[Model | PydanticModel]) -> None: ...
+    @overload
+    async def delete(self, target: KeyValue[Any] | tuple[KeyValue[Any], ...]) -> None: ...
     async def delete(self, target: Any, *, model: type[Any] | None = None) -> None:
-        """Queues a delete by instance, or by key with ``model=`` (as ``Repository.delete()`` takes it)."""
-        resolved = model or type(target)
+        """Queues a delete by instance, by key values (``User.user_id.eq("u1")``), or by another key with ``model=``.
+
+        Keys are given as ``Repository.delete()`` takes them.
+        """
+        resolved = model or key_model(target) or type(target)
         repository = self._repository(resolved, target)
         key = repository._write_key(target)
         instance = target if isinstance(target, resolved) else None

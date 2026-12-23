@@ -56,10 +56,10 @@ async def main() -> None:
         assert account.balance == Decimal(10), account
         assert account.version not in (None, created_version), account
         await entries.batch_put(Entry(account_id="a1", seq=seq, amount=Decimal(seq)) for seq in range(2, 60))
-        page = await entries.query(account_id="a1").where(Entry.seq > 10).page_size(20).page()
+        page = await entries.query(Entry.account_id.eq("a1")).where(Entry.seq > 10).page_size(20).page()
         assert len(page.items) == 20, page
         assert page.cursor is not None
-        assert await entries.query(account_id="a1").after(page.cursor).count() == 29
+        assert await entries.query(Entry.account_id.eq("a1")).after(page.cursor).count() == 29
     assert [event.kind for event in seen] == [dynamoxy.EventKind.TABLE_CREATED] * 2, seen
     python = sys.version.split()[0]
     print(f"dynamoxy {dynamoxy.__version__} OK on {platform.system()} {platform.machine()} Python {python}")

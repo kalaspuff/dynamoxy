@@ -48,7 +48,7 @@ async def users(client: dynamoxy.Client) -> dynamoxy.Repository[User]:
 
 
 async def stored_version(users: dynamoxy.Repository[User], user_id: str) -> str:
-    stored = await users.get(user_id, consistent=True)
+    stored = await users.get(User.user_id.eq(user_id), consistent=True)
     assert stored is not None
     return stored.version
 
@@ -74,7 +74,7 @@ async def test_a_transaction_cancelled_in_an_after_save_hook_finalizes_every_ins
     assert (a.version, b.version) == (await stored_version(users, "u1"), await stored_version(users, "u2"))
     b.name = "B3"
     await users.save(b)
-    assert (await users.get_or_raise("u2", consistent=True)).name == "B3"
+    assert (await users.get_or_raise(User.user_id.eq("u2"), consistent=True)).name == "B3"
 
 
 async def test_a_transaction_cancelled_in_a_read_back_finalizes_the_instances_after_it(
@@ -89,7 +89,7 @@ async def test_a_transaction_cancelled_in_a_read_back_finalizes_the_instances_af
     with pytest.raises(asyncio.CancelledError):
         await tx.commit()
     remove()
-    assert (await handles.get_or_raise("h1", consistent=True)).note == "noted"
+    assert (await handles.get_or_raise(Handle.handle_id.eq("h1"), consistent=True)).note == "noted"
     assert b.version == await stored_version(users, "u2")
     b.name = "B3"
     await users.save(b)
@@ -128,14 +128,16 @@ async def test_a_commit_cancelled_while_it_plans_can_be_committed_again(
 ) -> None:
     await users.create(User(user_id="u1", email="a@example.com", name="A"))
     tx = client.transaction()
-    tx.update(User.key("u1"), User.email.set("new@example.com"))  # planned with a read of the item
+    tx.update(User.key(User.user_id.eq("u1")), User.email.set("new@example.com"))  # planned with a read of the item
     remove = client.use(cancel_at("GetItem"))
     with pytest.raises(asyncio.CancelledError):
         await tx.commit()
     remove()
-    assert (await users.get_or_raise("u1", consistent=True)).email == "a@example.com", "nothing was sent"
+    assert (await users.get_or_raise(User.user_id.eq("u1"), consistent=True)).email == "a@example.com", (
+        "nothing was sent"
+    )
     await tx.commit()
-    assert (await users.get_or_raise("u1", consistent=True)).email == "new@example.com"
+    assert (await users.get_or_raise(User.user_id.eq("u1"), consistent=True)).email == "new@example.com"
     with pytest.raises(RuntimeError, match="committed already"):
         await tx.commit()
 
@@ -168,9 +170,9 @@ async def test_a_cancelled_read_back_of_a_unique_update_leaves_the_instance_upda
     assert (h.handle, h.note) == ("second", "n"), "the update was applied: the instance holds it"
     remove = client.use(cancel_at("GetItem", nth=2))  # the plan's read, then the read-back
     with pytest.raises(asyncio.CancelledError):
-        await handles.update(Handle.key("h1"), Handle.handle.set("third"))
+        await handles.update(Handle.key(Handle.handle_id.eq("h1")), Handle.handle.set("third"))
     remove()
-    stored = await handles.get_or_raise("h1", consistent=True)
+    stored = await handles.get_or_raise(Handle.handle_id.eq("h1"), consistent=True)
     assert (stored.handle, stored.note) == ("third", "n")
     h.note = "again"
     await handles.save(h)
@@ -191,12 +193,12 @@ async def test_a_failed_read_back_does_not_fail_an_applied_update_of_a_unique_va
     # A key target returns the update evaluated on the item its plan read.
     testing.clear_faults(client)
     testing.inject_fault(client, operation="GetItem", error="throttling", times=None, after=1)
-    updated = await handles.update(Handle.key("h1"), Handle.handle.set("second"))
+    updated = await handles.update(Handle.key(Handle.handle_id.eq("h1")), Handle.handle.set("second"))
     assert (updated.handle, updated.note) == ("second", "n")
     testing.clear_faults(client)
-    stored = await users.get_or_raise("u1", consistent=True)
+    stored = await users.get_or_raise(User.user_id.eq("u1"), consistent=True)
     assert (stored.email, stored.version) == ("new@example.com", user.version)
-    assert (await handles.get_or_raise("h1", consistent=True)).handle == "second"
+    assert (await handles.get_or_raise(Handle.handle_id.eq("h1"), consistent=True)).handle == "second"
 
 
 async def test_a_repair_whose_fix_was_cancelled_does_not_report_it(client: dynamoxy.Client) -> None:
@@ -240,9 +242,9 @@ async def test_a_save_cancelled_after_it_was_applied_is_settled_by_the_next_save
     await instance.save()  # no VersionConflictError on its own write
     assert [event.fields["operation"] for event in settled] == ["save"]
     if isinstance(instance, Player):
-        stored: Player | User | None = await client.model(Player).get("p1", consistent=True)
+        stored: Player | User | None = await client.model(Player).get(Player.player_id.eq("p1"), consistent=True)
     else:
-        stored = await client.model(User).get("u1", consistent=True)
+        stored = await client.model(User).get(User.user_id.eq("u1"), consistent=True)
     assert stored is not None
     assert (stored.name, stored.version) == ("Cy", instance.version)
     instance.name = "Di"
@@ -261,7 +263,7 @@ async def test_a_create_cancelled_after_it_was_applied_is_settled_by_the_next_cr
     assert not player.is_loaded
     await players.create(player)  # the earlier attempt created it: no ItemAlreadyExistsError
     assert player.is_loaded
-    stored = await players.get("p1", consistent=True)
+    stored = await players.get(Player.player_id.eq("p1"), consistent=True)
     assert stored is not None
     assert stored.version == player.version
     other = Player(player_id="p1", name="Bo")
@@ -273,7 +275,7 @@ async def test_a_save_cancelled_before_it_was_sent_is_an_ordinary_conflict_later
     await client.create_tables(Player)
     players = client.model(Player)
     player = await players.create(Player(player_id="p1", name="Ada"))
-    other = await players.get("p1", consistent=True)
+    other = await players.get(Player.player_id.eq("p1"), consistent=True)
     assert other is not None
     remove = client.use(cancel_at("PutItem"))
     player.name = "Bo"
@@ -297,7 +299,7 @@ async def test_a_settled_create_runs_its_after_save_hooks_and_keeps_its_timestam
         await users.save(user)  # a new instance: stamps created_at
     remove()
     assert saved == [], "cancelled before its answer"
-    first = await users.get("u1", consistent=True)
+    first = await users.get(User.user_id.eq("u1"), consistent=True)
     assert first is not None
     # A retry cut again before its request is sent (the item it read holds the same unique
     # values, so it is a PutItem): the applied first attempt still settles the third.
@@ -309,7 +311,7 @@ async def test_a_settled_create_runs_its_after_save_hooks_and_keeps_its_timestam
     await users.save(user)
     assert saved == ["Bo"], "one save(), one after_save: the rewrite's, with the values it wrote"
     assert user.created_at == first.created_at, "created_at is the one the first attempt stored"
-    stored = await users.get("u1", consistent=True)
+    stored = await users.get(User.user_id.eq("u1"), consistent=True)
     assert stored is not None
     assert (stored.name, stored.created_at, stored.version) == ("Bo", first.created_at, user.version)
 
@@ -334,14 +336,14 @@ async def test_another_writers_batch_put_that_keeps_the_write_id_is_still_a_conf
     with pytest.raises(asyncio.CancelledError):
         await player.save()
     remove()
-    other = await players.get("p1", consistent=True)
+    other = await players.get(Player.player_id.eq("p1"), consistent=True)
     assert other is not None
     other.name = "Cy"
     await players.batch_put([other])
     player.name = "Di"
     with pytest.raises(dynamoxy.VersionConflictError):
         await player.save()
-    stored = await players.get("p1", consistent=True)
+    stored = await players.get(Player.player_id.eq("p1"), consistent=True)
     assert stored is not None
     assert stored.name == "Cy"
 
@@ -372,12 +374,12 @@ async def test_a_settling_save_whose_rewrite_is_cut_leaves_the_instance_as_it_wa
     remove()
     assert len(settled) == 1, "the earlier write settled"
     assert (player.to_dict(), player.is_loaded) == before, "the instance is as it was before the save()"
-    stored = await players.get("p1", consistent=True)
+    stored = await players.get(Player.player_id.eq("p1"), consistent=True)
     assert stored is not None
     assert stored.name == ("Cy" if cut == "after" else "Bo")
     await players.save(player)  # settles again: the rewrite (applied) or the earlier write
     assert len(settled) == 2
-    stored = await players.get("p1", consistent=True)
+    stored = await players.get(Player.player_id.eq("p1"), consistent=True)
     assert stored is not None
     assert (stored.name, stored.version, stored.updated_at) == ("Cy", player.version, player.updated_at)
 
@@ -397,7 +399,7 @@ async def test_a_settled_create_of_values_changed_since_writes_them(client: dyna
     player.name = "Bo"
     await players.create(player)
     assert saved == ["Bo"]
-    stored = await players.get("p1", consistent=True)
+    stored = await players.get(Player.player_id.eq("p1"), consistent=True)
     assert stored is not None
     assert (stored.name, stored.version) == ("Bo", player.version)
 
@@ -432,7 +434,10 @@ async def test_an_update_cut_after_it_was_sent_is_settled_by_the_same_update(cli
     await cut_then_again(tallies, tally, Tally.hits.add(1))
     assert len(settled) == 2
     assert (player.score, tally.hits) == (1, 1)
-    stored_player, stored_tally = await players.get("p1", consistent=True), await tallies.get("t1", consistent=True)
+    stored_player, stored_tally = (
+        await players.get(Player.player_id.eq("p1"), consistent=True),
+        await tallies.get(Tally.tally_id.eq("t1"), consistent=True),
+    )
     assert stored_player is not None
     assert stored_tally is not None
     assert (stored_player.score, stored_player.version, stored_tally.hits) == (1, player.version, 1)
@@ -442,7 +447,7 @@ async def test_an_update_cut_after_it_was_sent_is_settled_by_the_same_update(cli
     remove()
     await players.update(player, Player.score.add(5))  # another update: on top of the applied one
     assert player.score == 7
-    stored_player = await players.get("p1", consistent=True)
+    stored_player = await players.get(Player.player_id.eq("p1"), consistent=True)
     assert stored_player is not None
     assert (stored_player.score, stored_player.version) == (7, player.version)
 
@@ -464,7 +469,7 @@ async def test_a_settling_update_whose_own_update_is_cut_leaves_the_instance_as_
     remove()
     assert player.to_dict() == before, "the instance is as it was before the update()"
     await players.update(player, Player.score.add(5))  # the same update, applied: settled
-    stored = await players.get("p1", consistent=True)
+    stored = await players.get(Player.player_id.eq("p1"), consistent=True)
     assert stored is not None
     assert (stored.score, player.score, stored.version) == (6, 6, player.version)
 
@@ -486,8 +491,8 @@ async def test_a_delete_cut_after_it_was_sent_is_settled_by_the_next_delete(clie
         assert again is not None
         assert not instance.is_loaded
     assert deleted == ["Player", "User"]
-    assert await players.get("p1", consistent=True) is None
-    assert await users.get("u1", consistent=True) is None
+    assert await players.get(Player.player_id.eq("p1"), consistent=True) is None
+    assert await users.get(User.user_id.eq("u1"), consistent=True) is None
 
 
 class Note(Model, table="cancellation-notes"):
@@ -522,7 +527,7 @@ async def test_a_settled_create_of_changed_values_keeps_another_writers_item(cli
     with pytest.raises(dynamoxy.ConditionalCheckFailedError):
         await notes.create(note)
     remove()
-    stored = await notes.get("n1", consistent=True)
+    stored = await notes.get(Note.note_id.eq("n1"), consistent=True)
     assert stored is not None
     assert stored.text == "theirs"
     assert not note.is_loaded, "the instance is as it was before the create()"
@@ -542,9 +547,9 @@ async def test_a_delete_cancelled_for_another_reason_is_not_settled() -> None:
     with pytest.raises(dynamoxy.TransactionConflictError):
         await users.delete(user)
     assert user.is_loaded
-    assert await users.get("u1", consistent=True) is not None
+    assert await users.get(User.user_id.eq("u1"), consistent=True) is not None
     await users.delete(user)
-    assert await users.get("u1", consistent=True) is None
+    assert await users.get(User.user_id.eq("u1"), consistent=True) is None
 
 
 class Ranked(Model, table="cancellation-ranked"):
@@ -559,13 +564,15 @@ async def test_a_replanned_update_that_is_cut_is_the_one_settled(client: dynamox
     await client.create_tables(Ranked)
     ranked = client.model(Ranked)
     instance = await ranked.create(Ranked(ranked_id="r1"))
-    await ranked.update(Ranked.key("r1"), Ranked.score.add(10))  # another writer: the plan is outdated
+    await ranked.update(
+        Ranked.key(Ranked.ranked_id.eq("r1")), Ranked.score.add(10)
+    )  # another writer: the plan is outdated
     # The first UpdateItem fails on the score it rendered rank from; the second (planned again) is cut.
     remove = client.use(cancel_at("UpdateItem", nth=2, after=True))
     with pytest.raises(asyncio.CancelledError):
         await ranked.update(instance, Ranked.score.add(1))
     remove()
     await ranked.update(instance, Ranked.score.add(1))  # the same update: applied once
-    stored = await ranked.get("r1", consistent=True)
+    stored = await ranked.get(Ranked.ranked_id.eq("r1"), consistent=True)
     assert stored is not None
     assert (stored.score, stored.rank, instance.score) == (11, "S#0011", 11)

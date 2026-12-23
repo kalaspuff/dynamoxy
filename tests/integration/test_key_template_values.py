@@ -94,13 +94,13 @@ async def test_a_value_holding_the_separator_cannot_address_another_entitys_item
         basket.basket_id = "5#SLOT#1"
     # Keys built from field values, of reads and writes alike.
     for call in (
-        lambda: Basket.key(customer_id="c1", basket_id="5#SLOT#1"),
-        lambda: client.model(Basket).get(customer_id="c1", basket_id="5#SLOT#1"),
-        lambda: client.model(Basket).delete(Basket.key(customer_id="c1#x", basket_id="5")),
+        lambda: Basket.key(Basket.customer_id.eq("c1"), Basket.basket_id.eq("5#SLOT#1")),
+        lambda: client.model(Basket).get(Basket.customer_id.eq("c1"), Basket.basket_id.eq("5#SLOT#1")),
+        lambda: client.model(Basket).delete(Basket.key(Basket.customer_id.eq("c1#x"), Basket.basket_id.eq("5"))),
     ):
         with pytest.raises(dynamoxy.ValidationError, match=SEPARATOR):
             await _run(call)
-    stored = await Slot.get(client, customer_id="c1", basket_id="5", n=1)
+    stored = await Slot.get(client, Slot.customer_id.eq("c1"), Slot.basket_id.eq("5"), Slot.n.eq(1))
     assert stored is not None
     assert stored.product == "tea"
     # Two fields of one partition template: (a, b#USER#c) and (a#USER#b, c) would be one key.
@@ -112,14 +112,17 @@ async def test_a_value_holding_the_separator_cannot_address_another_entitys_item
     member = await Member.create(client, org="a", user="b")
     with pytest.raises(dynamoxy.ValidationError, match=r"team: must not contain '#'.*'TEAM#\{team\}'"):
         await client.model(Member).update(member, Member.team.set("x#y"))
-    assert (await client.model(Member).get_or_raise(org="a", user="b")).team == "none"
+    assert (await client.model(Member).get_or_raise(Member.org.eq("a"), Member.user.eq("b"))).team == "none"
 
 
 async def test_allowed_separators_enums_and_other_characters(client: dynamoxy.Client) -> None:
     await client.create_tables(File, Basket)
     file = await File.create(client, drive="d#1", path="docs#2026#plan.md")
     assert (file.pk, file.sk) == ("DRIVE#d#1", "FILE#docs#2026#plan.md#red")
-    assert await File.get(client, drive="d#1", path="docs#2026#plan.md", color=Color.RED) == file
+    assert (
+        await File.get(client, File.drive.eq("d#1"), File.path.eq("docs#2026#plan.md"), File.color.eq(Color.RED))
+        == file
+    )
     # Characters the template does not use are values like any other.
     basket = await Basket.create(client, customer_id="ada@example.com", basket_id="2026-12-16/a b")
     assert basket.sk == "BASKET#2026-12-16/a b"
@@ -149,8 +152,11 @@ async def test_pydantic_models_refuse_separators_on_writes_and_keys(client: dyna
     with pytest.raises(dynamoxy.ValidationError, match=r"item_id: must not contain '#'"):
         await client.model(Store).put(store)
     with pytest.raises(dynamoxy.ValidationError, match=r"item_id: must not contain '#'"):
-        Store.key(store_id="s1", item_id="i#2")
-    assert await client.model(Store).get(store_id="s1", item_id="i2") is None
+        Store.key(dynamoxy.attr(Store.store_id).eq("s1"), dynamoxy.attr(Store.item_id).eq("i#2"))
+    assert (
+        await client.model(Store).get(dynamoxy.attr(Store.store_id).eq("s1"), dynamoxy.attr(Store.item_id).eq("i2"))
+        is None
+    )
 
 
 async def test_items_stored_with_a_separator_in_a_value_still_read(client: dynamoxy.Client) -> None:
@@ -159,9 +165,9 @@ async def test_items_stored_with_a_separator_in_a_value_still_read(client: dynam
     raw = client.model(Basket).table
     item = {"pk": "CUSTOMER#c1", "sk": "BASKET#a#b", "_type": "Basket", "customer_id": "c1", "basket_id": "a#b"}
     await raw.put(item)
-    found = await Basket.query(client, customer_id="c1").all()
+    found = await Basket.query(client, Basket.customer_id.eq("c1")).all()
     assert [basket.basket_id for basket in found] == ["a#b"]
-    assert await Basket.get(client, "CUSTOMER#c1", "BASKET#a#b") == found[0]
+    assert await Basket.get(client, Basket.pk.eq("CUSTOMER#c1"), Basket.sk.eq("BASKET#a#b")) == found[0]
     with pytest.raises(dynamoxy.ValidationError, match=SEPARATOR):
         await client.model(Basket).save(found[0])  # writing the value again is refused
 
@@ -171,29 +177,33 @@ async def test_stored_keys_given_directly_must_fit_their_templates(client: dynam
     shops = client.model(Shop)
     shop = await shops.create(Shop(shop_id="s1", name="Tea"))
     # The stored key, or the fields of its template.
-    assert Shop.key("SHOP#s1", "PROFILE") == Shop.key(shop_id="s1") == {"pk": "SHOP#s1", "sk": "PROFILE"}
-    assert await shops.get("SHOP#s1", "PROFILE") == shop
-    assert await shops.get(shop_id="s1") == shop
+    assert (
+        Shop.key(Shop.pk.eq("SHOP#s1"), Shop.sk.eq("PROFILE"))
+        == Shop.key(Shop.shop_id.eq("s1"))
+        == {"pk": "SHOP#s1", "sk": "PROFILE"}
+    )
+    assert await shops.get(Shop.pk.eq("SHOP#s1"), Shop.sk.eq("PROFILE")) == shop
+    assert await shops.get(Shop.shop_id.eq("s1")) == shop
     # A field value where the stored key belongs addresses no item the model writes: refused.
-    template = r"Shop\.pk: does not have the form of its template 'SHOP#\{shop_id\}'.*pass shop_id=\.\.\."
+    template = r"Shop\.pk: does not have the form of its template 'SHOP#\{shop_id\}'.*pass Shop\.shop_id\.eq\(\.\.\.\)"
     for call in (
-        lambda: Shop.key("s1"),
-        lambda: Shop.key(pk="s1"),
-        lambda: shops.get("s1", "PROFILE"),
-        lambda: shops.exists("s1"),
+        lambda: Shop.key(Shop.pk.eq("s1")),
+        lambda: Shop.key(Shop.sk.eq("PROFILE"), Shop.pk.eq("s1")),
+        lambda: shops.get(Shop.pk.eq("s1"), Shop.sk.eq("PROFILE")),
+        lambda: shops.exists(Shop.pk.eq("s1")),
         lambda: shops.delete({"pk": "s1", "sk": "PROFILE"}),
         lambda: shops.update({"pk": "s1", "sk": "PROFILE"}, Shop.name.set("x")),
-        lambda: Shop.query(client, pk="s1"),
+        lambda: Shop.query(client, Shop.pk.eq("s1")),
         lambda: Shop.query(client, key={"pk": "s1"}),
     ):
         with pytest.raises(dynamoxy.ValidationError, match=template) as caught:
             await _run(call)
         assert caught.value.errors[0].path == "pk"
     with pytest.raises(dynamoxy.ValidationError, match=r"Shop\.sk: must be 'PROFILE', the template's value"):
-        Shop.key("SHOP#s1", "X")
+        Shop.key(Shop.pk.eq("SHOP#s1"), Shop.sk.eq("X"))
     with pytest.raises(dynamoxy.ValidationError, match=r"Shop\.sk: must be 'PROFILE'"):
-        Shop.key(shop_id="s1", sk="X")
-    assert (await shops.get_or_raise(shop_id="s1")).name == "Tea"
+        Shop.key(Shop.shop_id.eq("s1"), Shop.sk.eq("X"))
+    assert (await shops.get_or_raise(Shop.shop_id.eq("s1"))).name == "Tea"
 
 
 class Account(Model, table="accounts-301", entity="Account"):
@@ -209,7 +219,7 @@ async def test_set_if_not_exists_is_checked_as_set_is(client: dynamoxy.Client) -
     await client.model(Member).update(member, Member.team.remove())
     with pytest.raises(dynamoxy.ValidationError, match=r"team: must not contain '#'"):
         await client.model(Member).update(member, Member.team.set_if_not_exists("x#y"))
-    assert (await client.model(Member).get_or_raise(org="a", user="b")).team == "none"
+    assert (await client.model(Member).get_or_raise(Member.org.eq("a"), Member.user.eq("b"))).team == "none"
 
 
 async def test_a_plain_key_that_a_template_reads_still_addresses_stored_items(client: dynamoxy.Client) -> None:
@@ -218,11 +228,11 @@ async def test_a_plain_key_that_a_template_reads_still_addresses_stored_items(cl
     await client.create_tables(Account)
     accounts = client.model(Account)
     await accounts.table.put({"account_id": "a#b", "gsi1pk": "ACCOUNT#a#b", "_type": "Account"})
-    assert (await accounts.get("a#b")) is not None
-    assert (await accounts.get(account_id="a#b")) is not None
-    assert Account.key("a#b") == {"account_id": "a#b"}
+    assert (await accounts.get(Account.account_id.eq("a#b"))) is not None
+    assert (await accounts.get(Account.account_id.eq("a#b"))) is not None
+    assert Account.key(Account.account_id.eq("a#b")) == {"account_id": "a#b"}
     await accounts.delete("a#b")
-    assert await accounts.get("a#b") is None
+    assert await accounts.get(Account.account_id.eq("a#b")) is None
     with pytest.raises(dynamoxy.ValidationError, match=r"account_id: must not contain '#'"):
         await Account.create(client, account_id="c#d")
 

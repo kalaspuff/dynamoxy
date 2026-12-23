@@ -34,12 +34,14 @@ class Task(Model, table="pm-tasks"):
 
 class ProjectRepository(dynamoxy.Repository[Project]):
     async def require(self, project_id: str) -> Project:
-        return await self.get_or_raise(project_id)
+        return await self.get_or_raise(Project.project_id.eq(project_id))
 
 
 class TaskRepository(dynamoxy.Repository[Task]):
     async def open_tasks_of(self, assignee: str) -> list[Task]:
-        return await self.query(index=Task.by_assignee, assignee=assignee).filter(Task.done_at.not_exists()).all()
+        return (
+            await self.query(Task.assignee.eq(assignee), index=Task.by_assignee).filter(Task.done_at.not_exists()).all()
+        )
 
 
 class TaskService:
@@ -61,11 +63,11 @@ class TaskService:
     async def complete(self, project_id: str, task_id: str) -> None:
         async with self.client.transaction() as tx:
             tx.update(
-                Task.key(project_id, task_id),
+                Task.key(Task.project_id.eq(project_id), Task.task_id.eq(task_id)),
                 Task.done_at.set(datetime.now(UTC)),
                 condition=Task.done_at.not_exists(),  # completing twice fails the transaction
             )
-            tx.update(Project.key(project_id), Project.open_tasks.add(-1), model=Project)
+            tx.update(Project.project_id.eq(project_id), Project.open_tasks.add(-1))
 
 
 async def main(client: dynamoxy.Client | None = None) -> int:

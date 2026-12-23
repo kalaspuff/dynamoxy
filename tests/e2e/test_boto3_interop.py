@@ -99,7 +99,7 @@ async def test_dynamoxy_reads_what_boto3_writes(client: dynamoxy.Client, boto: A
     boto.put_item(
         TableName=client.table_name("users"), Item={key: serializer.serialize(value) for key, value in item.items()}
     )
-    user = await client.model(User).get_or_raise("u1")
+    user = await client.model(User).get_or_raise(User.user_id.eq("u1"))
     assert (user.age, user.visits, user.tags, user.version) == (36, 3, {"admin", "ops"}, "a1b2c3d4e5f60718")
     assert user.status.value == "suspended"
     assert user.created_at == datetime(2026, 1, 1, tzinfo=UTC)

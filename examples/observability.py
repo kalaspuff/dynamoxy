@@ -44,8 +44,8 @@ async def main(client: dynamoxy.Client | None = None) -> dict[str, object]:
         with dynamoxy.collect() as usage:
             await sessions.put(Session(session_id="s1", user_id="u1"))
             for _ in range(3):
-                await sessions.update(Session.key("s1"), Session.hits.add(1))
-            await sessions.get("s1")
+                await sessions.update(Session.session_id.eq("s1"), Session.hits.add(1))
+            await sessions.get(Session.session_id.eq("s1"))
         summary = usage.summary()
         print(f"request cost: {summary['calls']} calls, {summary['write_capacity_units']} WCU, ", end="")
         print(f"{summary['read_capacity_units']} RCU, operations {summary['operations']}")

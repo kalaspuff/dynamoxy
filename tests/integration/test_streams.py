@@ -97,13 +97,13 @@ async def test_changes_of_stored_items(client: dynamoxy.Client, tables: tuple[ty
     assert modified.new is not None
     assert modified.old is not None
     assert (modified.old.email, modified.new.email) == ("ada@example.com", "ada@example.org")
-    assert modified.new == await User.get(client, "u1")
+    assert modified.new == await User.get(client, User.user_id.eq("u1"))
 
     # The instances are bound to the client's repositories: the new image writes back, and the old
     # one, a version behind, is refused.
     modified.new.visits += 1
     await modified.new.save()
-    assert (await client.model(User).get_or_raise("u1", consistent=True)).visits == 1
+    assert (await client.model(User).get_or_raise(User.user_id.eq("u1"), consistent=True)).visits == 1
     modified.old.visits += 1
     with pytest.raises(dynamoxy.VersionConflictError):
         await modified.old.save()

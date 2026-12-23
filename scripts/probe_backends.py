@@ -138,11 +138,11 @@ async def versions(probe: Probe) -> None:
     await probe.client.ensure_tables(Player)
     players = probe.client.model(Player)
     await players.create(Player(player_id="p1", name="Ada"))
-    stale = await players.get_or_raise("p1")
+    stale = await players.get_or_raise(Player.player_id.eq("p1"))
     await players.put(Player(player_id="p1", name="Replaced"))
     stale.name = "Stale"
     await probe.fact("save_after_put", players.save(stale))
-    await players.delete(Player.key("p1"))
+    await players.delete(Player.player_id.eq("p1"))
     await players.create(Player(player_id="p1", name="Again"))
     await probe.fact("save_after_delete_and_create", players.save(stale))
 
@@ -166,19 +166,19 @@ async def transactions(probe: Probe) -> None:
     async def canceled() -> None:
         async with probe.client.transaction() as tx:
             tx.create(Account(account_id="t1", email="t2@example.com"))
-            tx.update(Wallet.key("w1"), Wallet.balance.add(1), condition=Wallet.balance > 5)
+            tx.update(Wallet.wallet_id.eq("w1"), Wallet.balance.add(1), condition=Wallet.balance > 5)
 
     await probe.fact("reasons", canceled())
     token = uuid.uuid4().hex
     for _ in range(2):
         async with probe.client.transaction(token=token) as tx:
-            tx.update(Wallet.key("w1"), Wallet.balance.add(10))
-    probe.note("planned_again_with_token", (await wallets.get_or_raise("w1")).balance)
+            tx.update(Wallet.wallet_id.eq("w1"), Wallet.balance.add(10))
+    probe.note("planned_again_with_token", (await wallets.get_or_raise(Wallet.wallet_id.eq("w1"))).balance)
 
     async def twice() -> None:
         async with probe.client.transaction() as tx:
-            tx.update(Wallet.key("w1"), Wallet.balance.add(1))
-            tx.check(Wallet, Wallet.key("w1"), Wallet.balance >= 0)
+            tx.update(Wallet.wallet_id.eq("w1"), Wallet.balance.add(1))
+            tx.check(Wallet, Wallet.wallet_id.eq("w1"), Wallet.balance >= 0)
 
     await probe.fact("one_item_twice", twice())
 

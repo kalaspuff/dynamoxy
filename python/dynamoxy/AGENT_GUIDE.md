@@ -84,7 +84,7 @@ async def main() -> None:
         ada = await User.create(client, user_id="u1", email="ada@example.com", name="Ada")
         await ada.update(User.visits.add(1), User.tags.add({"admin"}))
 
-        found = await User.query(client, index=User.by_email, email="ada@example.com").first()
+        found = await User.query(client, User.email.eq("ada@example.com"), index=User.by_email).first()
         assert found is not None and found.visits == 1
 
 
@@ -96,22 +96,23 @@ point it at an emulator with `dynamoxy.Client(endpoint_url="http://localhost:456
 
 ## 3. Modeling
 
-dynamoxy is tested with pyright (Pylance), mypy, pyrefly and ty (from 1.4): all four infer the
-same types for models, repositories, queries, transactions and streams, and refuse the same
-mistakes, so run the application's checker over code that uses dynamoxy, in strict mode too
-(pyright's `strict`, `mypy --strict`): no `Any` or unknown type of dynamoxy's reaches it. A
-comparison with a value of another type than the field's (`User.visits == "3"`) is a `bool` for
-checkers, which `filter()`, `where()`, `condition=` and `&`/`|` refuse; compare enum fields with
-members (`Order.status == OrderStatus.PAID`). `field(default=...)` and `default_factory=` must fit
-the field's type. Paths, conditions and update actions belong to the model they are read from
-(`User.visits` is an `Attr[int, User]`, `User.visits > 3` a `Condition[User]`): a model's writes,
-filters and transaction steps refuse another model's (`await user.update(Order.total.set(1))`), and
-accept those of its base classes and untyped `F("x")` paths; a collection's reads take any of its
-models' conditions, also combined (`(Order.status == "paid") | Customer.name.exists()`). Annotate a condition you pass around
+dynamoxy is tested with pyright (Pylance), mypy, pyrefly and ty (from 1.4): all four infer the same
+types for models, repositories, queries, transactions and streams, and refuse the same mistakes, so
+run the application's checker over code that uses dynamoxy, in strict mode too (pyright's `strict`,
+`mypy --strict`): no `Any` or unknown type of dynamoxy's reaches it. A comparison with a value of
+another type than the field's (`User.visits == "3"`) is a `bool` for checkers, which `filter()`,
+`where()`, `condition=` and `&`/`|` refuse; compare enum fields with members (`Order.status ==
+OrderStatus.PAID`). `field(default=...)` and `default_factory=` must fit the field's type. Paths,
+conditions and update actions belong to the model they are read from (`User.visits` is an `Attr[int,
+User]`, `User.visits > 3` a `Condition[User]`): a model's writes, filters and transaction steps
+refuse another model's (`await user.update(Order.total.set(1))`), and accept those of its base
+classes and untyped `F("x")` paths; a collection's reads take any of its models' conditions, also
+combined (`(Order.status == "paid") | Customer.name.exists()`). Annotate a condition you pass around
 `dynamoxy.Condition[User]` (a bare `dynamoxy.Condition` is any model's). Paths of pydantic models
-(`dynamoxy.attr(Wallet.balance)`) have no owner and are taken anywhere. `== None` asks whether an
-item has the attribute, on any field. ty ignores `# type: ignore[code]` with other checkers' codes (mypy's `arg-type`):
-use a bare `# type: ignore` or `# ty: ignore[<rule>]` where ty must be silenced too.
+(`dynamoxy.attr(Wallet.balance)`) have no owner and are taken anywhere: their key values are
+`dynamoxy.attr(Wallet.wallet_id).eq("w1")`. `== None` asks whether an item has the attribute, on any
+field. ty ignores `# type: ignore[code]` with other checkers' codes (mypy's `arg-type`): use a bare
+`# type: ignore` or `# ty: ignore[<rule>]` where ty must be silenced too.
 
 ### Fields
 
@@ -449,19 +450,23 @@ order = Order(customer_id="c1", order_id="o2", total=Decimal(30))
 -->
 
 ```python
-user = await User.get(client, "u1")  # None when missing; User | None for type checkers
-user = await User.get_or_raise(client, "u1")  # ItemNotFoundError when missing
-present = await User.exists(client, "u1")
-many = await User.batch_get(client, ["u1", "u2", "u3"])  # any number of keys; missing ones are skipped
-orders = await Order.query(client, customer_id="c1").descending().limit(10).all()
+user = await User.get(client, User.user_id.eq("u1"))  # None when missing; User | None for type checkers
+user = await User.get_or_raise(client, User.user_id.eq("u1"))  # ItemNotFoundError when missing
+present = await User.exists(client, User.user_id.eq("u1"))
+many = await User.batch_get(
+    client, [User.user_id.eq("u1"), User.user_id.eq("u2"), User.user_id.eq("u3")]
+)  # any number of keys; missing ones are skipped
+orders = await Order.query(client, Order.customer_id.eq("c1")).descending().limit(10).all()
 
 users = client.model(User)  # the same repository on every call: every read of the model
-user = await users.get("u1")  # what User.get(client, "u1") calls
-user = await users.get("u1", consistent=True)  # strongly consistent read
-user = await users.get_or_raise("u1")  # ItemNotFoundError when missing
-present = await users.exists("u1")
+user = await users.get(User.user_id.eq("u1"))  # what User.get(client, ...) calls
+user = await users.get(User.user_id.eq("u1"), consistent=True)  # strongly consistent read
+user = await users.get_or_raise(User.user_id.eq("u1"))  # ItemNotFoundError when missing
+present = await users.exists(User.user_id.eq("u1"))
 await users.refresh(user)  # reload in place
-many = await users.batch_get(["u1", "u2", "u3"])  # any number of keys; missing ones are skipped
+many = await users.batch_get(
+    [User.user_id.eq("u1"), User.user_id.eq("u2"), User.user_id.eq("u3")]
+)  # any number of keys; missing ones are skipped
 ```
 
 The model's classmethods `create`, `get`, `get_or_raise`, `exists`, `batch_get`, `query` and
@@ -471,24 +476,30 @@ that relies on a repository subclass's overrides calls the subclass). `User.key(
 `User.from_item(item)` take no client.
 Every other operation (`count`, `batch_put`, `batch_delete`, `verify_unique`, ...) is only the
 repository's (`dynamoxy.current_client().model(User)` with a default client); count a partition
-with `await Order.query(client, customer_id="c1").count()`.
+with `await Order.query(client, Order.customer_id.eq("c1")).count()`.
 
-Keys are given positionally (partition, then sort), by key field name, or by the fields a key
-template uses: `orders.get(customer_id="c1", order_id="o1")`. Positional values are the stored
-key: for a templated key they must have the template's form (`orders.get("CUSTOMER#c1",
-"ORDER#o1")`), else `ValidationError`, so pass the template's fields instead. Key values (of
-reads, queries, `User.key(...)` and writes by key) are validated like stored values: a
-normalizing validator applies (`field(validators=(str.lower,))` makes `email="Ada@Example.com"`
-find `ada@example.com`), and a value the field refuses raises `ValidationError` before any
-request; conditions (`where()`, `filter()`) compare the value as given. Pydantic models run the
-field's pydantic validators on key values and on values `update()` sets, except validators that
-take a `ValidationInfo` and model validators.
+Keys are given as values of fields, `User.user_id.eq("u1")`, in any order: of the key fields, or of
+the fields a key template uses (`orders.get(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`).
+Checkers refuse a misspelled field, a value of another type and another model's field; a missing
+sort key, a field that is no key and an index read with the table's key raise `ValueError` before
+any request. `eq()` makes a key value, `==` a condition (`where()`, `filter()`, `condition=`):
+neither takes the place of the other. Tuples of key values name items with several key fields in
+`batch_get`. Plain values and keyword arguments (`users.get("u1")`,
+`orders.query(customer_id="c1")`) are deprecated and refused by checkers. A value of a templated key
+field is the stored key (`Order.pk.eq("CUSTOMER#c1")`): it must have the template's form, else
+`ValidationError`, so pass the template's fields instead. Key values (of reads, queries,
+`User.key(...)` and writes by key) are validated like stored values: a normalizing validator applies
+(`field(validators=(str.lower,))` makes `User.email.eq("Ada@Example.com")` find `ada@example.com`),
+and a value the field refuses raises `ValidationError` before any request; conditions (`where()`,
+`filter()`) compare the value as given. Pydantic models run the field's pydantic validators on key
+values and on values `update()` sets, except validators that take a `ValidationInfo` and model
+validators.
 
-Stored keys (`{"user_id": "u1"}`, `User.key("u1")`) are used as they are by the calls that take
-one: `get`, `get_or_raise` and `exists` (in place of the key values), `query(key={...})` (the
-partition and sort key of the table or an index, by attribute name), `batch_get`, `update`,
-`delete`, `batch_delete` and transaction operations. Read an item whose key predates a
-constraint or validator with `users.get({"user_id": "Ada"})`, and index entries with
+Stored keys (`{"user_id": "u1"}`, `User.key(User.user_id.eq("u1"))`) are used as they are by the
+calls that take one: `get`, `get_or_raise` and `exists` (in place of the key values),
+`query(key={...})` (the partition and sort key of the table or an index, by attribute name),
+`batch_get`, `update`, `delete`, `batch_delete` and transaction operations. Read an item whose key
+predates a constraint or validator with `users.get({"user_id": "Ada"})`, and index entries with
 `users.query(index=User.by_email, key={"email": "Ada@Example.com"})`.
 
 ### A default client
@@ -501,8 +512,8 @@ client passed explicitly always wins.
 
 ```python
 with dynamoxy.use(client):  # this block and the tasks created in it; blocks nest
-    user = await User.get("u1")  # User | None, as User.get(client, "u1")
-    orders = await Order.query(customer_id="c1").limit(10).all()
+    user = await User.get(User.user_id.eq("u1"))  # User | None, as User.get(client, User.user_id.eq("u1"))
+    orders = await Order.query(Order.customer_id.eq("c1")).limit(10).all()
     await User.create(user_id="u3", email="bo@example.com", name="Bo")
     await User(user_id="u4", email="cy@example.com", name="Cy").save()  # unbound: current client
     async with dynamoxy.current_client().transaction() as tx:  # for what is not a model call
@@ -536,7 +547,7 @@ await client.model(Entry).batch_put(Entry(account_id="a1", seq=seq, amount=Decim
 entries = client.model(Entry)
 
 recent = (
-    entries.query(account_id="a1")
+    entries.query(Entry.account_id.eq("a1"))
     .where(Entry.seq >= 100)  # sort key condition
     .filter(Entry.amount > 0)  # filter: applied after reading (still costs the read)
     .descending()
@@ -546,8 +557,8 @@ async for entry in recent:
     ...
 
 first = await recent.first()  # or .one(), .all(), .count(), .exists()
-by_kind = await client.model(Event).query(index=Event.by_kind, kind="signup").hydrate().all()  # KEYS_ONLY
-latest = await entries.query(account_id="a1", consistent=True).all()  # strongly consistent read
+by_kind = await client.model(Event).query(Event.kind.eq("signup"), index=Event.by_kind).hydrate().all()  # KEYS_ONLY
+latest = await entries.query(Entry.account_id.eq("a1"), consistent=True).all()  # strongly consistent read
 ```
 
 Query builders are immutable: every method returns a new query, so queries can be shared and
@@ -560,8 +571,8 @@ to write instead:
   there raise `ValidationError` (naming the `index=` whose sort key the attribute is, if any).
 - Conditions on other attributes go in `filter()`, which takes no key attribute of what the query
   reads (`ValidationError`). A filter only reduces what is returned, not what is read and paid.
-- A query by an index's partition key needs `index=` (`users.query(index=User.by_email,
-  email=...)`); without it the partition key is missing (`ValueError`, naming the index).
+- A query by an index's partition key needs `index=` (`users.query(User.email.eq(...),
+  index=User.by_email)`); without it the partition key is missing (`ValueError`, naming the index).
 - Entries of a `KEYS_ONLY` or `INCLUDE` global index hold only some attributes: model reads of
   one need `.hydrate()` (the full items) or `.project(...)` (dicts of the attributes it holds),
   and raise `ValueError` otherwise;
@@ -583,11 +594,11 @@ request) and show a write shortly after it succeeds; the table and local indexes
 ### Pagination
 
 ```python
-page = await entries.query(account_id="a1").page_size(50).page()
+page = await entries.query(Entry.account_id.eq("a1")).page_size(50).page()
 page.items  # up to 50 items
 page.cursor  # opaque string, None on the last page
 
-next_page = await entries.query(account_id="a1").page_size(50).after(page.cursor).page()
+next_page = await entries.query(Entry.account_id.eq("a1")).page_size(50).after(page.cursor).page()
 ```
 
 Cursors come back from clients: `after()` raises `InvalidCursorError`, a `ValidationError` (a
@@ -669,9 +680,9 @@ user.name = "Robert"
 await users.save(user)  # replace, but only if nobody changed it since it was loaded
 
 await users.update(user, User.visits.add(1), User.tags.add({"vip"}))  # atomic, no read
-await users.update(User.key("u1"), User.name.set("Ada"))  # by key, without an instance
+await users.update(User.user_id.eq("u1"), User.name.set("Ada"))  # by key, without an instance
 await users.update(user, User.visits.set(User.visits + 10), condition=User.visits < 100)
-await stats.update(PageStats.key("home"), PageStats.views.add(1), upsert=True)  # creates it when missing
+await stats.update(PageStats.page.eq("home"), PageStats.views.add(1), upsert=True)  # creates it when missing
 
 deleted = await users.delete(user)  # returns the deleted item, or None
 await users.delete("u3", condition=User.visits == 0)  # missing: ConditionalCheckFailedError, .item None
@@ -701,7 +712,8 @@ actions, typically with `set_if_not_exists(...)`. Otherwise dynamoxy raises `Val
 any I/O. `X | None` and set fields of key targets get no default, since `if_not_exists` would
 replace an existing item's `None` or empty set: a created item reads those unless the actions set
 them. For templated keys, pass the key as field values
-(`orders.update({"customer_id": "c1", "order_id": "o1"}, ..., upsert=True)`).
+(`orders.update((Order.customer_id.eq("c1"), Order.order_id.eq("o1")), ..., upsert=True)`, or a
+dict of them).
 
 ### Writing through an instance
 
@@ -710,7 +722,7 @@ transactions, ...) remembers that repository and writes itself through it, with 
 semantics (validation, hooks, versions, unique guards, overrides of repository subclasses):
 
 ```python
-user = await users.get_or_raise("u1")
+user = await users.get_or_raise(User.user_id.eq("u1"))
 user.name = "Robert"
 await user.save()  # users.save(user): create or replace, version-checked
 await user.increment(User.visits)  # users.update(user, User.visits.increment()); a missing number counts as 0
@@ -743,7 +755,7 @@ await entries.batch_delete([("a1", 1), ("a1", 2)])  # keys (partition, sort), in
 async with client.batch_writer() as batch:  # buffers and flushes every 100 operations
     for event in events_to_store:
         await batch.put(event)
-    await batch.delete(Event.key("s", 1), model=Event)
+    await batch.delete((Event.stream.eq("s"), Event.seq.eq(1)))
 ```
 
 Batch writes are unconditional and not atomic, and DynamoDB allows no two writes to the same key
@@ -815,7 +827,7 @@ one it was loaded with:
 
 ```python
 async def rename(user_id: str, name: str) -> User:
-    user = await users.get_or_raise(user_id)
+    user = await users.get_or_raise(User.user_id.eq(user_id))
     for _ in range(3):
         user.name = name
         try:
@@ -828,7 +840,7 @@ async def rename(user_id: str, name: str) -> User:
 `update()`, `delete()` and the `add()`/`increment()` of an instance check the version too;
 `update()` of a key does not (the atomic actions are safe without it). A version a client sent
 (an HTTP `If-Match`) needs no read:
-`users.update(User.key(user_id), User.name.set(name), condition=User.version == expected)`
+`users.update(User.user_id.eq(user_id), User.name.set(name), condition=User.version == expected)`
 raises `ConditionalCheckFailedError` (`.item` is the stored item; `ItemNotFoundError` when it is
 missing). Every write, `update()` by key included, gives the item a new version and
 `updated_at`: a counter on a versioned item (comments, views) makes every editor's version
@@ -860,7 +872,7 @@ order = Order(customer_id="c1", order_id="o3", total=Decimal(30))
 async with client.transaction() as tx:  # commits when the block ends without an exception
     tx.create(order)
     tx.update(account, Account.balance.add(-order.total), condition=Account.balance >= order.total)
-    tx.check(Inventory, Inventory.key("sku-1"), Inventory.stock > 0)
+    tx.check(Inventory, Inventory.sku.eq("sku-1"), Inventory.stock > 0)
     tx.delete(cart)
     tx.put_item("audit", {"pk": "order#o1", "sk": "created"})  # dict-level operations work too
 ```
@@ -902,16 +914,17 @@ transaction or write with a used token raises it too, and is not applied. After 
 created in the transaction (`tx.create(Transfer(transfer_id=...))`, whose `ItemAlreadyExistsError`
 says "applied already") protects repeats for good.
 
-Updates and deletes by key take the model: `tx.update(Account.key("a1"),
-Account.balance.add(5), model=Account)` (`model=` can be left out when the actions name the
-model's attributes), `tx.delete(Cart.key("cart-1"), model=Cart)`.
+Updates and deletes by key take the model from the key values:
+`tx.update(Account.account_id.eq("a1"), Account.balance.add(5))`,
+`tx.delete(Cart.cart_id.eq("cart-1"))`. A key without them (`{"cart_id": "cart-1"}`) needs `model=Cart`
+unless the actions name the model's attributes.
 
 Consistent multi-item reads:
 
 ```python
 customer, placed = await client.transact_get(  # a tuple: Customer | None, Order | None
-    dynamoxy.Get(Customer, customer_id="c1"),
-    dynamoxy.Get(Order, customer_id="c1", order_id="o1"),
+    dynamoxy.Get(Customer, Customer.customer_id.eq("c1")),
+    dynamoxy.Get(Order, Order.customer_id.eq("c1"), Order.order_id.eq("o1")),
 )
 ```
 
@@ -974,19 +987,19 @@ class Order(Model, table="app", entity="Order"):
     by_status = GlobalIndex("gsi1", partition_key=gsi1pk, sort_key=gsi1sk)
 ```
 
-- `orders.query(customer_id="c1")` queries `pk = "CUSTOMER#c1"` and adds
+- `orders.query(Order.customer_id.eq("c1"))` queries `pk = "CUSTOMER#c1"` and adds
   `begins_with(sk, "ORDER#")` automatically, so only orders come back. A `where()` condition
   replaces it (`.where(Order.sk.begins_with("ORDER#2026"))`); the entity type keeps other models
   out.
 - Templates render numbers as stored (`Decimal("1.50")` → `1.5`) and format datetimes with a spec
   (`{placed_at:%Y-%m}`) in UTC, so items read back render the same keys.
-- `orders.query(index=Order.by_status, status="paid")` renders the index key from the template;
+- `orders.query(Order.status.eq("paid"), index=Order.by_status)` renders the index key from the template;
   `None`, or a value its codec stores as no attribute (an empty set), raises `ValidationError`,
   since no index entry can have it.
 - Updating `status` recomputes `gsi1pk` (dynamoxy reads the item first when the template needs
   fields the update does not set, and requires them unchanged when it writes: it reads again if
   another writer changed them).
-- `client.collection(Customer, Order).query(customer_id="c1").all()` returns both entity types,
+- `client.collection(Customer, Order).query(Order.customer_id.eq("c1")).all()` returns both entity types,
   decoded by `_type`. Two models of one entity type (an older shape kept for a migration) each
   read the entity's items on their own, but a collection or `streams.changes()` given both raises
   `TypeError`: it could not tell which decodes an item.
@@ -1151,10 +1164,10 @@ class EmailTakenError(Exception):
 ```python
 class UserRepository(dynamoxy.Repository[User]):
     async def by_email(self, email: str) -> User | None:
-        return await self.query(index=User.by_email, email=email).first()
+        return await self.query(User.email.eq(email), index=User.by_email).first()
 
     async def record_visit(self, user_id: str) -> User:
-        return await self.update(User.key(user_id), User.visits.add(1))
+        return await self.update(User.user_id.eq(user_id), User.visits.add(1))
 
 
 class SignupService:
@@ -1282,7 +1295,9 @@ await accounts.create(Account(account_id="a1", balance=Decimal(100)))
 ```python
 async def withdraw(account_id: str, amount: Decimal, idempotency_key: str) -> Account:
     with dynamoxy.deadline(2.5):  # the request's budget; a write cut at it is settled
-        return await accounts.update(Account.key(account_id), Account.balance.add(-amount), token=idempotency_key)
+        return await accounts.update(
+            Account.account_id.eq(account_id), Account.balance.add(-amount), token=idempotency_key
+        )
 
 
 first = await withdraw("a1", Decimal(10), "req-7f3a")

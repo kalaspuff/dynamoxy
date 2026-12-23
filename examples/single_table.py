@@ -70,16 +70,18 @@ async def main(client: dynamoxy.Client | None = None) -> list[str]:
             )
 
         # Keys come from the templates; the query only returns orders (sk begins with "ORDER#").
-        placed = await orders.query(customer_id="c1").all()
+        placed = await orders.query(Order.customer_id.eq("c1")).all()
         print("orders of c1:", [(order.order_id, str(order.total)) for order in placed])
 
         # Updating the status recomputes the index key, so the order moves to another partition.
-        await orders.update(Order.key(customer_id="c1", order_id="o2"), Order.status.set(OrderStatus.PAID))
-        paid = await orders.query(index=Order.by_status, status=OrderStatus.PAID).all()
+        await orders.update(
+            Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o2")), Order.status.set(OrderStatus.PAID)
+        )
+        paid = await orders.query(Order.status.eq(OrderStatus.PAID), index=Order.by_status).all()
         print("paid orders:", [order.order_id for order in paid])
 
         # A collection decodes every entity type of a partition.
-        everything = await db.collection(Customer, Order).query(customer_id="c1").all()
+        everything = await db.collection(Customer, Order).query(Customer.customer_id.eq("c1")).all()
         kinds = [type(item).__name__ for item in everything]
         print("partition CUSTOMER#c1 holds:", kinds)
         return kinds

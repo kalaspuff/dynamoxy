@@ -1,6 +1,6 @@
 # 0045: A type-complete API for strict applications
 
-Status: Accepted
+Status: Accepted, amended by [0047](0047-typed-key-values.md) (typed key values, `attr()` paths)
 
 ## Context
 
@@ -67,7 +67,9 @@ infer, but in their default modes, and nothing checked the API as a whole:
   `typing_extensions.TypeVar(default=Any)` for type checkers (PEP 696 is Python 3.13 syntax; the
   checkers ship typing_extensions' stubs, the runtime needs none), so these three classes use
   `Generic[...]` instead of PEP 695 parameters, and `Path.__class_getitem__` fills the owner with
-  `Any` at runtime (`Attr[int]` in a model's annotations). Two gaps remain: mypy reads a subclass's
+  `Any` at runtime (`Attr[int]` in a model's annotations). Reads by key took any key values
+  (`User.get(client, "u1", bogus=True)` type-checked) until
+  [ADR 0047](0047-typed-key-values.md), which types them. Two gaps remain: mypy reads a subclass's
   field as its base's where the context asks for it (`user.increment(Admin.level)`, since
   `type[Admin]` fits `owner: type[M]` with `M = User`), and pyrefly combines conditions of two
   models with `&` or `and_()` as `Condition[Order | User]`, which a read of `User` takes; the

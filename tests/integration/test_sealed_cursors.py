@@ -48,7 +48,7 @@ async def _messages(client: dynamoxy.Client) -> dynamoxy.Repository[Message]:
 async def test_sealed_cursors_hide_keys_and_continue_their_query(client_factory: ClientFactory) -> None:
     client = client_factory(cursor_secret=SECRET)
     messages = await _messages(client)
-    query = messages.query(mailbox="ada@example.com").page_size(2)
+    query = messages.query(Message.mailbox.eq("ada@example.com")).page_size(2)
     page = await query.page()
     assert page.cursor is not None
     assert page.last_evaluated_key == {"mailbox": "ada@example.com", "seq": 1}
@@ -74,18 +74,21 @@ async def test_sealed_cursors_hide_keys_and_continue_their_query(client_factory:
 async def test_sealed_cursors_are_bound_to_table_index_and_partition(client_factory: ClientFactory) -> None:
     client = client_factory(cursor_secret=SECRET)
     messages = await _messages(client)
-    page = await messages.query(mailbox="ada@example.com").page_size(1).page()
-    by_sender = await messages.query(index=Message.by_sender, sender="ada@example.com").page_size(1).page()
+    page = await messages.query(Message.mailbox.eq("ada@example.com")).page_size(1).page()
+    by_sender = await messages.query(Message.sender.eq("ada@example.com"), index=Message.by_sender).page_size(1).page()
     scanned = await messages.scan().page_size(1).page()
     assert page.cursor is not None
     assert by_sender.cursor is not None
     assert scanned.cursor is not None
     with dynamoxy.collect() as collected:
         for query, cursor in [
-            (messages.query(mailbox="bo@example.com"), page.cursor),  # another partition
-            (messages.query(index=Message.by_sender, sender="ada@example.com"), page.cursor),  # another index
-            (messages.query(mailbox="ada@example.com"), by_sender.cursor),
-            (messages.query(mailbox="ada@example.com"), scanned.cursor),  # a scan's
+            (messages.query(Message.mailbox.eq("bo@example.com")), page.cursor),  # another partition
+            (
+                messages.query(Message.sender.eq("ada@example.com"), index=Message.by_sender),
+                page.cursor,
+            ),  # another index
+            (messages.query(Message.mailbox.eq("ada@example.com")), by_sender.cursor),
+            (messages.query(Message.mailbox.eq("ada@example.com")), scanned.cursor),  # a scan's
             (messages.scan(), page.cursor),
             (messages.table.query(dynamoxy.F("mailbox") == "bo@example.com"), page.cursor),
         ]:
@@ -102,11 +105,11 @@ async def test_sealed_cursors_are_bound_to_table_index_and_partition(client_fact
 async def test_sealed_cursors_refuse_unsealed_changed_and_foreign_cursors(client_factory: ClientFactory) -> None:
     client = client_factory(cursor_secret=SECRET)
     messages = await _messages(client)
-    query = messages.query(mailbox="ada@example.com")
+    query = messages.query(Message.mailbox.eq("ada@example.com"))
     page = await query.page_size(1).page()
     assert page.cursor is not None
     other = _sibling(client_factory, client, cursor_secret=OTHER_SECRET)
-    foreign = await other.model(Message).query(mailbox="ada@example.com").page_size(1).page()
+    foreign = await other.model(Message).query(Message.mailbox.eq("ada@example.com")).page_size(1).page()
     assert foreign.cursor is not None
     unsealed = encode_cursor({"mailbox": "ada@example.com", "seq": 3})
     assert unsealed is not None
@@ -122,21 +125,21 @@ async def test_sealed_cursors_refuse_unsealed_changed_and_foreign_cursors(client
 
 async def test_rotated_secrets_open_cursors_of_the_old_one(client_factory: ClientFactory) -> None:
     old = client_factory(cursor_secret=OTHER_SECRET)
-    page = await (await _messages(old)).query(mailbox="ada@example.com").page_size(1).page()
+    page = await (await _messages(old)).query(Message.mailbox.eq("ada@example.com")).page_size(1).page()
     assert page.cursor is not None
     rotated = _sibling(client_factory, old, cursor_secret=[SECRET, OTHER_SECRET.encode()])
-    query = rotated.model(Message).query(mailbox="ada@example.com").page_size(1)
+    query = rotated.model(Message).query(Message.mailbox.eq("ada@example.com")).page_size(1)
     assert [message.seq for message in await query.after(page.cursor).page()] == [1]
     fresh = await query.page()
     assert fresh.cursor is not None
     # New cursors are sealed with the first secret: the old one alone does not open them.
     with pytest.raises(dynamoxy.InvalidCursorError):
-        old.model(Message).query(mailbox="ada@example.com").after(fresh.cursor)
+        old.model(Message).query(Message.mailbox.eq("ada@example.com")).after(fresh.cursor)
     current = _sibling(client_factory, old, cursor_secret=SECRET)
     assert [
         message.seq
         for message in await current.model(Message)
-        .query(mailbox="ada@example.com")
+        .query(Message.mailbox.eq("ada@example.com"))
         .after(fresh.cursor)
         .page_size(1)
         .page()
@@ -153,7 +156,7 @@ async def test_unsealed_cursors_must_hold_the_key_attributes_of_the_read(client_
     ):
         cursor = encode_cursor(key)
         assert cursor is not None
-        query = messages.query(mailbox="ada@example.com").after(cursor)
+        query = messages.query(Message.mailbox.eq("ada@example.com")).after(cursor)
         with dynamoxy.collect() as collected:
             for read in (query.page(), query.all(), query.count()):
                 with pytest.raises(dynamoxy.InvalidCursorError, match="key attributes"):
@@ -161,7 +164,7 @@ async def test_unsealed_cursors_must_hold_the_key_attributes_of_the_read(client_
         assert collected.calls == 0
     index_cursor = encode_cursor({"mailbox": "ada@example.com", "seq": 1, "sender": "ada@example.com"})
     assert index_cursor is not None
-    by_sender = messages.query(index=Message.by_sender, sender="ada@example.com")
+    by_sender = messages.query(Message.sender.eq("ada@example.com"), index=Message.by_sender)
     assert [message.seq for message in await by_sender.after(index_cursor).all()][-1] == 4
     # Dict-level reads leave it to DynamoDB: their key names would take a DescribeTable request,
     # which a role allowed to read the table may not be allowed.
@@ -216,7 +219,7 @@ async def test_a_scan_cursor_continues_only_its_segment(client_factory: ClientFa
     with pytest.raises(dynamoxy.InvalidCursorError, match="segment"):
         scan.segment(0, 2).after(cursor).segment(1, 2)
     with pytest.raises(dynamoxy.InvalidCursorError):
-        messages.query(mailbox="ada@example.com").after(cursor)
+        messages.query(Message.mailbox.eq("ada@example.com")).after(cursor)
     # A cursor of a whole scan carries no segment: a segment read cannot tell it apart from one
     # of its own.
     whole = await scan.page()
@@ -268,14 +271,14 @@ async def test_a_cursor_of_another_query_of_the_partition_is_refused(
     members, projects = client.model(Member), client.model(Project)
     await members.batch_put([Member(tenant_id="t1", member_id=f"m{n}") for n in range(3)])
     await projects.batch_put([Project(tenant_id="t1", project_id=f"p{n}") for n in range(3)])
-    page = await members.query(tenant_id="t1").page_size(1).page()
+    page = await members.query(Member.tenant_id.eq("t1")).page_size(1).page()
     assert page.cursor is not None
     with dynamoxy.collect() as collected:
         with pytest.raises(dynamoxy.InvalidCursorError, match="another query returned it"):
-            await projects.query(tenant_id="t1").after(page.cursor).page()
+            await projects.query(Project.tenant_id.eq("t1")).after(page.cursor).page()
         with pytest.raises(dynamoxy.InvalidCursorError, match="another query returned it"):
-            await members.query(tenant_id="t1").where(Member.sk > "MEMBER#m1").after(page.cursor).all()
+            await members.query(Member.tenant_id.eq("t1")).where(Member.sk > "MEMBER#m1").after(page.cursor).all()
     assert collected.calls == 0
     # The query that returned it continues.
-    rest = await members.query(tenant_id="t1").after(page.cursor).all()
+    rest = await members.query(Member.tenant_id.eq("t1")).after(page.cursor).all()
     assert [member.member_id for member in rest] == ["m1", "m2"]

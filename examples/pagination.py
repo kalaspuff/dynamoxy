@@ -23,7 +23,7 @@ async def list_messages(
     messages: dynamoxy.Repository[Message], room_id: str, cursor: str | None = None, page_size: int = 10
 ) -> tuple[list[Message], str | None]:
     """One page of an API endpoint: the room comes from the caller's own authorization."""
-    page = await messages.query(room_id=room_id).descending().page_size(page_size).after(cursor).page()
+    page = await messages.query(Message.room_id.eq(room_id)).descending().page_size(page_size).after(cursor).page()
     return page.items, page.cursor
 
 

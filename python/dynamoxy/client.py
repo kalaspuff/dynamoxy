@@ -1009,8 +1009,8 @@ class Client:
         Example::
 
             users = client.model(User)
-            user = await users.get("u1")
-            orders = await client.model(Order).query(customer_id="c1").all()
+            user = await users.get(User.user_id.eq("u1"))
+            orders = await client.model(Order).query(Order.customer_id.eq("c1")).all()
 
         Raises:
             TypeError: ``model`` is not a dynamoxy model class, or not one stored in a table
@@ -1116,7 +1116,8 @@ class Client:
         Example::
 
             customer, order = await client.transact_get(
-                dynamoxy.Get(Customer, "c1"), dynamoxy.Get(Order, customer_id="c1", order_id="o1")
+                dynamoxy.Get(Customer, Customer.customer_id.eq("c1")),
+                dynamoxy.Get(Order, Order.customer_id.eq("c1"), Order.order_id.eq("o1")),
             )
 
         Returns:
@@ -1370,7 +1371,7 @@ async def _enable_missing_ttl(table: Table, definition: TableDefinition, *, wait
 
 # ---- the default client ----------------------------------------------------------------------
 #
-# Model calls without a client (``User.get("u1")``) take the innermost ``use()`` scope of the
+# Model calls without a client (``User.get(User.user_id.eq("u1"))``) take the innermost ``use()`` scope of the
 # current context, else the process-wide default. The process-wide default is the one piece of
 # global mutable state dynamoxy keeps on purpose (ADR 0029): one module-level reference, which
 # assignments replace atomically, also on free-threaded Python.
@@ -1449,7 +1450,7 @@ def use(client: Client) -> ClientScope:
     """A scope in which model calls without a client use ``client``.
 
     ``with dynamoxy.use(client):`` sets the client of model calls that pass none
-    (``User.get("u1")``, ``User.query(...)``, ``User.create(...)``, the methods of instances no
+    (``User.get(User.user_id.eq("u1"))``, ``User.query(...)``, ``User.create(...)``, the methods of instances no
     repository read or wrote), in the block and in the tasks created inside it: asyncio copies
     the context when it creates a task. Scopes nest (the innermost wins), concurrent tasks do
     not see each other's, and a client passed explicitly always wins. A thread started in the
@@ -1466,7 +1467,7 @@ def use(client: Client) -> ClientScope:
 
         async with dynamoxy.Client(region="eu-west-1") as client:
             with dynamoxy.use(client):
-                user = await User.get("u1")
+                user = await User.get(User.user_id.eq("u1"))
                 await User.create(user_id="u2", email="bo@example.com", name="Bo")
 
     Raises:
@@ -1590,7 +1591,7 @@ def set_default_client(client: Client | None) -> None:
 
         client = dynamoxy.Client(region="eu-west-1")
         dynamoxy.set_default_client(client)
-        user = await User.get("u1")
+        user = await User.get(User.user_id.eq("u1"))
         ...
         dynamoxy.set_default_client(None)
         await client.close()
