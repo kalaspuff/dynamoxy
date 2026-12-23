@@ -100,6 +100,7 @@ subclasses take `datetime_format` too.
 | `default` | none (required) | Value used when none is given |
 | `default_factory` | `None` | Creates the value when none is given (`list`, `set`, `uuid4`, ...); a function of one parameter gets the values of the fields declared before it, typed `dict[str, object]` (`lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)`) |
 | `template` | `None` | Derive the value from other fields (`"STATUS#{status}"`, or a `KeyTemplate`); not a constructor argument: an instance has it from its first write, and each write renders it again. Text values of the fields it reads must not contain its separators (`#`) unless `KeyTemplate(..., allow_separators=[...])` names them |
+| `from_key` | `False` | Read the field from the table's stored key, whose template has it ([guide](../guides/single-table-design.md#values-that-only-the-keys-hold)). `True`: writes do not store it, and conditions, filters, projections and updates of it raise `ValidationError`. `"if_missing"`: read from the key where an item lacks the attribute, and stored by writes of the whole item. Keys that could be taken apart in two ways raise `TypeError` when the class is defined |
 | `init` | `True` | For type checkers only: templated fields pass `init=False` implicitly |
 | `attribute_name` | the field name | DynamoDB attribute name |
 | `codec` | from the annotation | How the value is stored (`dynamoxy.codecs`) |

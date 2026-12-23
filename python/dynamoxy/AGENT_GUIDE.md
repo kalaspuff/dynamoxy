@@ -376,8 +376,8 @@ are derived, never passed to the constructor, and are recomputed on every write,
 as no attribute, stores no attribute at all (the item stays out of sparse indexes keyed on it).
 Text values of the fields a key template reads must not contain the template's separators (the
 non-alphanumeric characters around its fields, such as `#`): `order_id="5#LINE#1"` would address
-another item, so it raises `ValidationError` before any request. Templates are rendered, never
-parsed: an item must store the fields a template uses (section 9, existing layouts).
+another item, so it raises `ValidationError` before any request. An item must store the fields a
+template uses, unless they are declared `field(from_key=True)` (section 9, existing layouts).
 
 ### Pydantic models
 
@@ -399,7 +399,7 @@ class Wallet(dynamoxy.PydanticModel, table="wallets"):
 
 Pydantic validates; dynamoxy maps. Declare indexes of pydantic models `ClassVar` as above (the
 unannotated form works at runtime, but pydantic's mypy plugin refuses it). Markers: `PartitionKey`, `SortKey`, `Unique`,
-`AttributeName`, `Template`, `CreatedAt`, `UpdatedAt`, `Version`, `TTL`, `UseCodec`. Give automatic fields
+`AttributeName`, `Template`, `FromKey`, `CreatedAt`, `UpdatedAt`, `Version`, `TTL`, `UseCodec`. Give automatic fields
 the default `None`: `created_at` keeps any other. Class
 attributes are expression paths at runtime; wrap them in `dynamoxy.attr()` for static typing:
 `dynamoxy.attr(Wallet.balance) >= 10`. Install with `pip install 'dynamoxy[pydantic]'`.
@@ -1073,10 +1073,17 @@ class Order(Model, table="app", entity="Order"):
   `order#line#`, the longest has an item, and the other model neither reads nor writes it) or
   `entity=dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
   index key, declared `field(template="plan")`). Collections, `from_item()` and
-  `streams.changes()` tell items apart the same way. When the old items do not store the values
-  their keys hold (`sk = "EVT#<time>#<id>"` and no `time` attribute), declare the keys as plain
-  fields (`sk: Attr[str] = sort_key()`) and build them in your code: templates need the fields
-  stored. Keep the old service's timestamp format (`datetime_format="iso_z"` for `...Z`).
+  `streams.changes()` tell items apart the same way. Keep the old service's timestamp format
+  (`datetime_format="iso_z"` for `2026-05-01T12:00:00.000000Z`).
+- Old items whose keys hold values that no attribute does (`sk = "EVT#<time>#<id>"`, no `time` attribute): declare
+  the fields `at: Attr[datetime] = field(from_key=True)` with the usual key templates. They are read from the stored key
+  and never stored; with `write_ids=False` and `SortKeyPrefix` writes keep the old layout exactly. Give them to reads by key
+  and `query()` as usual. Conditions, filters, projections and updates of them raise `ValidationError` (DynamoDB cannot
+  see them): use the key, `.where(Event.sk.begins_with("EVT#2026-05"))`. A key in another form than the
+  field writes (`12:00:00Z` for `12:00:00.000000+00:00`, `7` for `{n:03d}`) raises `ItemDecodeError`: give the
+  field a `codec=` that writes the stored form. Keys that could be read in two ways raise `TypeError` when the class is defined
+  (`"{a}{b}"`; two values that may hold a separator). `field(from_key="if_missing")` stores the
+  fields with every write of a whole item: `rewrite(lambda item: item)` moves a table to stored fields.
 - A model without an entity takes the table's other items: those no other model claims by its
   entity name, `FieldValue` or `SortKeyPrefix` (a thread's replies, keyed by ids, next to a
   `SortKeyPrefix("header")` row). Its reads by key find no item where another model claims the

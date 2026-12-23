@@ -54,6 +54,7 @@ from dynamoxy.attributes import (
     AttributeName,
     CreatedAt,
     FieldPath,
+    FromKey,
     PartitionKey,
     SortKey,
     Template,
@@ -72,6 +73,7 @@ from dynamoxy.schema import (
     ModelState,
     SortKeyPrefix,
     _IndexDeclaration,
+    check_keys,
     collect_hooks,
     make_field,
     register_model,
@@ -458,6 +460,10 @@ class _CopyMethod(property):
         return function if instance is None else function.__get__(instance, owner)
 
 
+#: The options of a field that its path needs before the schema is built.
+_PATH_OPTIONS = frozenset({"attribute_name", "from_key"})
+
+
 def _field_options(info: FieldInfo) -> dict[str, Any]:
     options: dict[str, Any] = {}
     if info.default is not PydanticUndefined:
@@ -486,6 +492,8 @@ def _field_options(info: FieldInfo) -> dict[str, Any]:
             options["attribute_name"] = marker.name
         elif isinstance(marker, Template):
             options["template"] = marker.template
+        elif isinstance(marker, FromKey):
+            options["from_key"] = marker.mode
         elif isinstance(marker, CreatedAt):
             options["auto"] = "created_at"
             if marker.format is not None:  # otherwise the model's datetime_format
@@ -796,10 +804,12 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
             )
         for name, info in cls.model_fields.items():
             path = _PydanticFieldPath(
-                **{key: value for key, value in _field_options(info).items() if key == "attribute_name"}
+                **{key: value for key, value in _field_options(info).items() if key in _PATH_OPTIONS}
             )
             type.__setattr__(cls, name, path)
             path.__set_name__(cls, name)
+        if cls.__pydantic_complete__:  # otherwise with the schema, once the annotations resolve
+            check_keys(cls, cls.__dynamoxy_options__, (vars(cls)[name] for name in cls.model_fields))
         register_model(cls.__dynamoxy_options__, cls)
 
     @classmethod

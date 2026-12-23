@@ -51,9 +51,28 @@ class Order(Model, table="typing-shop", entity="order"):
     order_id: Attr[str]
 
 
+class Reported(Model, table="typing-shop", entity=dynamoxy.SortKeyPrefix("report#"), write_ids=False):
+    pk: Attr[str] = partition_key(template="customer#{customer_id}")
+    sk: Attr[str] = sort_key(template="report#{at}#{number:04d}")
+    customer_id: Attr[str] = field(from_key=True)
+    at: Attr[datetime] = field(from_key="if_missing")
+    number: Attr[int] = field(from_key=True, ge=1, default=1)
+
+
 class UserRepository(Repository[User]):
     async def by_email(self, email: str) -> User | None:
         return await self.query(User.email.eq(email), index="by_email").first()
+
+
+async def fields_from_keys(client: dynamoxy.Client) -> None:
+    report = Reported(customer_id="c1", at=datetime.now(), number=2)
+    assert_type(report.at, datetime)
+    Reported(customer_id="c1")  # type: ignore[call-arg]
+    found = await Reported.query(client, Reported.customer_id.eq("c1")).all()
+    assert_type(found[0].number, int)
+    field(default=1, from_key="always")  # type: ignore[call-overload]
+    field(template="{customer_id}", from_key=True)  # type: ignore[call-overload]
+    dynamoxy.FromKey("always")  # type: ignore[arg-type]
 
 
 def constructors() -> None:

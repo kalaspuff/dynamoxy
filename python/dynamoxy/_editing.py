@@ -153,7 +153,7 @@ class Edit[M]:
             kept = None if updated_at is None else schema.adapter.get(instance, updated_at.name)
             if updated_at is not None and repository._elsewhere(self.state):
                 with contextlib.suppress(Exception):  # the function wrote it to another table, which set a time
-                    kept = schema.decode_values({updated_at.attribute: self.item[updated_at.attribute]})[
+                    kept = schema.decode_attributes({updated_at.attribute: self.item[updated_at.attribute]})[
                         updated_at.name
                     ]
             unread = written_as(schema, self.item) != written_as(schema, item)
@@ -311,7 +311,7 @@ def unchanged(schema: ModelSchema, stored: Mapping[str, Any], first: Iterable[st
     """
     assert schema.partition_key is not None
     unique = (spec.attribute for spec in schema.unique_fields)
-    fields = (spec.attribute for spec in schema.fields.values())
+    fields = schema.attributes
     told = (spec.attribute for spec in (schema.version_field, schema.updated_at_field) if spec is not None)
     names = dict.fromkeys((WRITE_ID_ATTRIBUTE, *told, *unique, *first, *fields, *stored))
     keys = schema._key_attribute_set

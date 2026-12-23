@@ -317,7 +317,9 @@ date as `20260102`); so do the values of immutable fields.
 
 Keys can be generated (`partition_key(default_factory=lambda: uuid4().hex)`) or built from other
 fields with templates (`partition_key(template="USER#{user_id}")`, see
-[single-table design](single-table-design.md)).
+[single-table design](single-table-design.md)). Where existing items hold the values in their keys
+only, `field(from_key=True)` reads them from there
+([values that only the keys hold](single-table-design.md#values-that-only-the-keys-hold)).
 
 ## Secondary indexes
 

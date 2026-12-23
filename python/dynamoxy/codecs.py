@@ -1407,6 +1407,17 @@ class RootModelCodec(Codec[Any]):
         return self.inner.key_type()
 
 
+def _read_from_key(model: Any) -> list[str]:
+    """The fields of a model that are declared with ``from_key``."""
+    from dynamoxy.attributes import FromKey
+
+    paths = getattr(model, "__dynamoxy_fields__", None)
+    if paths is not None:
+        return [name for name, path in paths.items() if path._options.get("from_key")]
+    fields = model.model_fields.items()
+    return [name for name, info in fields if any(isinstance(marker, FromKey) for marker in info.metadata)]
+
+
 def _is_root_model(annotation: type[Any]) -> bool:
     return bool(getattr(annotation, "__pydantic_root_model__", False)) and _is_model(annotation)
 
@@ -1577,6 +1588,12 @@ def resolve_codec(annotation: Any, *, where: str = "attribute", datetime_format:
             root = annotation.model_fields["root"].annotation  # pyrefly: ignore[missing-attribute]
             return RootModelCodec(annotation, resolve_codec(root, where=where, datetime_format=datetime_format))
         if _is_model(annotation):
+            unread = _read_from_key(annotation)
+            if unread:
+                raise TypeError(
+                    f"{where}: {annotation.__name__}.{unread[0]} is read from the key of an item (from_key), and a "
+                    "nested object has no key: use a class without from_key"
+                )
             return DocumentCodec(annotation)
         if typing.is_typeddict(annotation):
             return DictCodec(AnyCodec())

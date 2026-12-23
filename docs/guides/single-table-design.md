@@ -50,7 +50,8 @@ renaming one needs a data migration.
 Tables designed without dynamoxy usually tell their rows apart without a `_type`: by a prefix of
 the sort key (`round#0001`, `message#...`), or by an attribute of their own that is often an
 index key (`record_type = "plan"`). Declare such entities as they are stored, and their items
-need no migration:
+need no migration (where their keys hold values that no attribute does, see
+[Values that only the keys hold](#values-that-only-the-keys-hold)):
 
 ```python
 class Round(dynamoxy.Model, table="plans", entity=dynamoxy.SortKeyPrefix("round#")):
@@ -197,9 +198,8 @@ formatted in UTC, so an item read back renders the same key. DynamoDB sorts keys
 
 - are never passed to the constructor and are recomputed on every write: on the instance they are
   `None` before the first one, and keep the old text after a change of a field they use until the next;
-- are rendered, never parsed: items must store the fields a template uses. A table that another
-  tool wrote, whose keys hold values no attribute does (`EVT#<time>#<id>`), needs plain key
-  fields that your code builds (see [Entities of an existing layout](#entities-of-an-existing-layout));
+- are rendered, not parsed: items must store the fields a template uses, unless those are declared
+  with `from_key` (see [Values that only the keys hold](#values-that-only-the-keys-hold));
 - are recomputed by `update()` when a field they use changes, including `updated_at` and
   `version` (dynamoxy reads the item first if the update does not set every field the template
   needs; an instance that was not loaded counts as a key, since its values need not be the
@@ -258,6 +258,96 @@ place of each field, and a constant template must be given as itself: a field va
 key belongs, as in `orders.get(Order.pk.eq("c1"), Order.sk.eq("o1"))`, raises `ValidationError`
 before any request, naming the fields to pass instead (`Order.customer_id.eq(...)`). It would
 address an item that no write of the model stores.
+
+### Values that only the keys hold
+
+Another service may have written items whose keys hold values that no attribute does:
+`DEVICE#<id>` and `EVT#<time>#<number>`. Declare those fields with `from_key=True`, and they are read
+from the stored key ([ADR 0061](../adr/0061-fields-read-from-stored-keys.md)):
+
+<!-- example: setup
+from datetime import UTC, datetime
+from decimal import Decimal
+
+devices = client.table("devices")
+await devices.create(partition_key=("pk", "S"), sort_key=("sk", "S"))
+await devices.put({"pk": "DEVICE#d1", "sk": "EVT#2026-05-01T12:00:00.000000+00:00#000007", "celsius": Decimal("21.5")})
+await devices.put({"pk": "DEVICE#d1", "sk": "EVT#2026-05-02T12:00:00.000000+00:00#000008", "celsius": Decimal("19")})
+-->
+
+```python
+class Reading(dynamoxy.Model, table="devices", entity=dynamoxy.SortKeyPrefix("EVT#"), write_ids=False):
+    pk: Attr[str] = partition_key(template="DEVICE#{device_id}")
+    sk: Attr[str] = sort_key(template="EVT#{at}#{seq:06d}")
+    device_id: Attr[str] = field(from_key=True)
+    at: Attr[datetime] = field(from_key=True)
+    seq: Attr[int] = field(from_key=True)
+    celsius: Attr[Decimal]
+
+
+readings = client.model(Reading)
+latest = await readings.query(Reading.device_id.eq("d1")).descending().first()  # latest.at, latest.seq
+may = readings.query(Reading.device_id.eq("d1")).where(Reading.sk.begins_with("EVT#2026-05"))
+```
+
+<!-- example: setup
+assert latest is not None and (latest.at, latest.seq) == (datetime(2026, 5, 2, 12, tzinfo=UTC), 8)
+assert await may.count() == 2
+await latest.save()
+assert set((await devices.scan().all())[1]) == {"pk", "sk", "celsius"}
+-->
+
+- **Writes keep the layout.** The fields are not stored. For items without any attribute the old
+  service does not know, also turn off write ids (`write_ids=False`) and tell the entity by
+  `SortKeyPrefix` or `FieldValue`, since an entity name adds `_type`. An attribute that happens to have the
+  field's name is kept, and not read.
+- **Reads take the fields** as they take any field of a template, in `get()`, `query()`, `batch_get()`
+  and writes by key. Partial instances and entries of a `KEYS_ONLY` index have them too.
+- **DynamoDB cannot see them.** A condition, filter, projection or update of such a field raises
+  `ValidationError` before any request, rather than match nothing. Compare the stored key instead
+  (`Reading.sk.begins_with(...)`, `between()`), or the instances in Python. A `unique` field, an index key and
+  `Projection.include()` need an attribute, and are refused when the class is defined. For an index on such a value,
+  add an attribute that is stored: `device: Attr[str] = field(template="{device_id}")`.
+- **Templates that leave doubt are refused** when the class is defined, with a `TypeError` that says why: a separator must stand
+  between any two values, at most one of a key's values may hold a separator (`allow_separators`, or the `:` of a
+  datetime in `"{at}:{seq}"`), and a format must not lose a part of the value (`{at:%Y-%m}`).
+- **Keys must have the form that the model writes.** A key that does not match the template, or that holds a
+  value in another form (`12:00:00Z` where the field writes `12:00:00.000000+00:00`, `7` where it writes
+  `000007`), raises `ItemDecodeError`. Its message names the key's attribute and never the
+  key. If it loaded, `get()` with the values it shows would not find it. Declare the field with a codec that writes the stored form
+  (or as `str`):
+
+```python
+class Seconds(dynamoxy.codecs.Codec[datetime]):
+    """Times as ``2026-05-01T12:00:00Z``."""
+
+    def encode(self, value: datetime) -> str:
+        return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def decode(self, value: object) -> datetime:
+        return datetime.fromisoformat(str(value))
+
+    def key_type(self) -> str:
+        return "S"
+
+
+class Alarm(dynamoxy.Model, table="devices", entity=dynamoxy.SortKeyPrefix("ALARM#"), write_ids=False):
+    pk: Attr[str] = partition_key(template="DEVICE#{device_id}")
+    sk: Attr[str] = sort_key(template="ALARM#{at}")
+    device_id: Attr[str] = field(from_key=True)
+    at: Attr[datetime] = field(from_key=True, codec=Seconds())
+```
+
+<!-- example: setup
+await devices.put({"pk": "DEVICE#d1", "sk": "ALARM#2026-05-01T12:00:00Z"})
+(alarm,) = await client.model(Alarm).query(Alarm.device_id.eq("d1")).all()
+assert alarm.at == datetime(2026, 5, 1, 12, tzinfo=UTC)
+-->
+
+To move such a table to stored fields, declare them `field(from_key="if_missing")`. Items that have the
+attribute read it, and others read the key. Every write of a whole item stores the fields (an `update()` writes
+only what it is given), and `await readings.rewrite(lambda item: item)` adds them to the items that lack them. While
+some do, conditions on the fields stay refused, and an index that leaves the attributes out needs `hydrate()`; remove `from_key` when the rewrite is done.
 
 ## Generic indexes
 

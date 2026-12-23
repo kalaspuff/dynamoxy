@@ -107,7 +107,9 @@ class ExpressionBuilder:
         builder.values  # {":v0": 18}
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, shows: bool = False) -> None:
+        #: Compiles for a message or ``repr()``, not for a request.
+        self._shows = shows
         self.names: dict[str, str] = {}
         self.values: dict[str, Any] = {}
         self._name_ids: dict[str, str] = {}
@@ -122,7 +124,13 @@ class ExpressionBuilder:
         return placeholder
 
     def path(self, path: Path[Any]) -> str:
-        """A document path with placeholders (``#a0.#a1[2]``)."""
+        """A document path with placeholders (``#a0.#a1[2]``).
+
+        Raises:
+            ValidationError: It is of a model's field that items do not store (``from_key``).
+        """
+        if path._field is not None and not self._shows:
+            path._field.check_stored()
         elements = path._elements
         if len(elements) == 1:  # a top-level attribute (always a name)
             return self.name(elements[0])  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
@@ -391,6 +399,9 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
     def encoder(self) -> ValueEncoder | None:
         """The codec that encodes values compared with or assigned to this path."""
         return self._encoder
+
+    def check_stored(self) -> None:
+        """Refuses a model's field that items need not hold as an attribute (overridden for them)."""
 
     def overlaps(self, other: Path[Any]) -> bool:
         """Whether one path is the other or contains it."""
@@ -774,7 +785,7 @@ class Condition(Generic[_O]):  # noqa: UP046 - _O has a default (see there)
         )
 
     def __repr__(self) -> str:
-        builder = ExpressionBuilder()
+        builder = ExpressionBuilder(shows=True)
         return f"Condition({self.compile(builder)!r}, names={builder.names!r}, values={builder.values!r})"
 
 
@@ -1021,7 +1032,7 @@ class UpdateAction(Generic[_O]):  # noqa: UP046 - _O has a default (see there)
         return False, None
 
     def __repr__(self) -> str:
-        builder = ExpressionBuilder()
+        builder = ExpressionBuilder(shows=True)
         return (
             f"UpdateAction({self.kind} {self.compile(builder)!r}, names={builder.names!r}, values={builder.values!r})"
         )
@@ -1048,14 +1059,38 @@ def _operand_roots(operand: Operand | None, roots: set[str]) -> None:
         _operand_roots(operand.second, roots)
 
 
+#: The attribute names and placeholders of a hand-written expression: no members of a map (``a.b``) or functions.
+_RAW_NAMES = re.compile(r"(?<![.\w#:])#?[A-Za-z_]\w*+(?!\s*\()")
+
+
+def named_attributes(condition: Condition) -> set[str]:
+    """The top-level attributes that ``condition`` names, those of its hand-written parts included.
+
+    The words of a hand-written part that can be no attribute (``AND``) are among them.
+    """
+    raw: list[RawCondition] = []
+    roots = _roots(condition, raw)
+    for part in raw:
+        if not isinstance(part, RawCondition):
+            continue  # one of the library's own, or the application's
+        for word in _RAW_NAMES.findall(part.text):
+            roots.add(part.names.get(word, word))
+    return roots
+
+
 def attribute_roots(condition: Condition) -> set[str] | None:
     """The top-level attributes ``condition`` reads, or ``None`` when a hand-written part hides them."""
+    hidden: list[Condition] = []
+    roots = _roots(condition, hidden)
+    return None if hidden else roots
+
+
+def _roots(condition: Condition, hidden: list[Any]) -> set[str]:
+    """The top-level attributes ``condition`` reads. Parts that do not tell theirs are added to ``hidden``."""
     roots: set[str] = set()
     pending: list[Condition] = [condition]
     while pending:
         current = pending.pop()
-        if isinstance(current, RawCondition):
-            return None
         if isinstance(current, Compare):
             _operand_roots(current.left, roots)
             _operand_roots(current.right, roots)
@@ -1074,7 +1109,7 @@ def attribute_roots(condition: Condition) -> set[str] | None:
         elif isinstance(current, Not):
             pending.append(current.inner)
         else:
-            return None
+            hidden.append(current)
     return roots
 
 
@@ -1097,7 +1132,7 @@ def attr[T](value: T) -> Path[T, object]:
 
 def describe(value: Condition | UpdateAction) -> str:
     """A readable rendering with attribute names substituted (for debugging)."""
-    builder = ExpressionBuilder()
+    builder = ExpressionBuilder(shows=True)
     text = value.compile(builder)
     for placeholder, name in builder.names.items():
         text = text.replace(placeholder, name)

@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, override
 from uuid import UUID
 
 from dynamoxy import _core
+from dynamoxy._keyparsing import KeyFormError, KeyParser, reader, refusal
 from dynamoxy._utils import MISSING, count, number_text, stored_identity, strings
 from dynamoxy.attributes import FieldPath
 from dynamoxy.codecs import (
@@ -61,10 +62,10 @@ from dynamoxy.codecs import (
 )
 from dynamoxy.constraints import GUARD_PREFIX
 from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, validation_error
-from dynamoxy.expressions import Condition, KeyValue, Path
+from dynamoxy.expressions import Condition, ExpressionBuilder, KeyValue, Path, as_condition, named_attributes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Collection, Iterable, Sequence
 
     from dynamoxy.client import Client
     from dynamoxy.codecs import DateTimeFormat
@@ -87,6 +88,8 @@ __all__ = [
 ]
 
 type KeyRole = Literal["partition", "sort"]
+#: Whether a field is read from the key: never, always, or where the item lacks the attribute.
+type FromKeyMode = Literal[False, True, "if_missing"]
 type AutoField = Literal["created_at", "updated_at", "version", "ttl"]
 #: The automatic fields whose values dynamoxy sets on writes: they are not constructor arguments,
 #: and can be ``None`` until the first write. ``ttl`` fields hold the application's values, and
@@ -122,6 +125,9 @@ class KeyTemplate:
     checked (native models' constructors, writes, updates and keys), before any request. A layout whose values must
     hold a separator names their fields in ``allow_separators``
     (``KeyTemplate("FILE#{path}", allow_separators=["path"])``) and takes on telling the values apart.
+
+    A template is rendered. The fields declared with ``field(from_key=True)`` are also read back from the stored
+    key, for items that hold the values in their keys only.
 
     Args:
         template: The template, with placeholders naming fields (``{user_id}``) and an optional
@@ -173,6 +179,16 @@ class KeyTemplate:
     def fields(self) -> list[str]:
         """The fields the template reads, in order."""
         return [name for _, name, _ in self._parts if name is not None]
+
+    @property
+    def placeholders(self) -> list[tuple[str, str]]:
+        """The field and the format spec (``""``: none) of each placeholder, in order."""
+        return [(name, spec) for _, name, spec in self._parts if name is not None]
+
+    @property
+    def literals(self) -> tuple[str, ...]:
+        """The texts around the placeholders: before the first one, between them, and after the last one."""
+        return self._literals
 
     @property
     def prefix(self) -> str:
@@ -237,30 +253,38 @@ class KeyTemplate:
             value = values.get(name)
             if value is None:
                 return None
-            codec = codecs.get(name)
-            try:
-                stored = codec.encode(value) if codec is not None else value
-            except ValidationError as error:
-                raise validation_error(f"{name}: {error}", [FieldError(name, str(error), value)]) from None
-            if stored is None:  # stored as no attribute
+            rendered = self.text(name, value, codecs.get(name), spec)
+            if rendered is None:  # stored as no attribute
                 return None
-            if spec:
-                if isinstance(value, datetime) and value.tzinfo is not None:
-                    value = value.astimezone(UTC)
-                text += format(value, spec)
-                continue
-            if isinstance(stored, bytes):
-                raise ValueError(f"key template {self.template!r}: {name} is binary and cannot be part of a text key")
-            inner = _inner_codec(codec) if codec is not None else None
-            if isinstance(stored, (float, Decimal)) and isinstance(inner, (DecimalCodec, AnyCodec)):
-                # The number as the field reads it back: DynamoDB stores `Decimal("1.50")` as
-                # `1.5`, and a union or `Any` field decodes the stored number by its own rules.
-                stored = inner.decode(_core.value_from_wire({"N": number_text(stored)}))
-                if isinstance(stored, Decimal):
-                    text += number_text(stored)
-                    continue
-            text += str(stored)
+            text += rendered
         return text
+
+    def text(self, name: str, value: Any, codec: Codec[Any] | None, spec: str) -> str | None:
+        """The text of ``value``, of the field ``name``, in a key (``None``: it is stored as no attribute).
+
+        Raises:
+            ValidationError: The codec refuses the value (see :meth:`render`).
+        """
+        try:
+            stored = codec.encode(value) if codec is not None else value
+        except ValidationError as error:
+            raise validation_error(f"{name}: {error}", [FieldError(name, str(error), value)]) from None
+        if stored is None:
+            return None
+        if spec:
+            if isinstance(value, datetime) and value.tzinfo is not None:
+                value = value.astimezone(UTC)
+            return format(value, spec)
+        if isinstance(stored, bytes):
+            raise ValueError(f"key template {self.template!r}: {name} is binary and cannot be part of a text key")
+        inner = _inner_codec(codec) if codec is not None else None
+        if isinstance(stored, (float, Decimal)) and isinstance(inner, (DecimalCodec, AnyCodec)):
+            # The number as the field reads it back: DynamoDB stores `Decimal("1.50")` as
+            # `1.5`, and a union or `Any` field decodes the stored number by its own rules.
+            stored = inner.decode(_core.value_from_wire({"N": number_text(stored)}))
+            if isinstance(stored, Decimal):
+                return number_text(stored)
+        return str(stored)
 
     def missing(self, values: Mapping[str, Any], codecs: Mapping[str, Codec[Any]]) -> list[str]:
         """Why :meth:`render` returns ``None`` for ``values``: a description of each missing field.
@@ -606,6 +630,9 @@ class FieldSpec:
         separators: For a field that key templates read: ``(characters, template)`` of each
             template whose separators its text values must not contain (see :class:`KeyTemplate`).
             The model's schema sets it.
+        from_key: The value is read from the key, whose template has the field (ADR 0061): always
+            (``True``: the field is not an attribute of the item, and writes do not store it) or
+            for items without the attribute (``"if_missing"``: writes store it).
     """
 
     name: str
@@ -627,6 +654,12 @@ class FieldSpec:
     description: str | None = None
     path: FieldPath[Any] | None = None
     separators: tuple[tuple[str, str], ...] = ()
+    from_key: FromKeyMode = False
+
+    @property
+    def stored(self) -> bool:
+        """Whether writes store the value as an attribute (not with ``from_key=True``)."""
+        return self.from_key is not True
 
     @property
     def has_default(self) -> bool:
@@ -1162,6 +1195,16 @@ class ModelSchema:
                 raise TypeError(f"{model.__name__} has {len(sorts)} sort key fields; at most one is allowed")
         self.partition_key: FieldSpec | None = partitions[0] if partitions else None
         self.sort_key: FieldSpec | None = sorts[0] if sorts else None
+        #: The fields that items do not hold (``from_key=True``), by the attribute they would be. They are not in
+        #: :attr:`attributes`: an attribute of that name is as any other that no field declares (ADR 0014).
+        self.unstored: dict[str, FieldSpec] = {}
+        for spec in fields:
+            if spec.from_key is not False:
+                problem = refusal(f"{model.__name__}.{spec.name}", spec, self.key_fields())
+                if problem is not None:
+                    raise TypeError(problem)
+            if not spec.stored:
+                self.unstored[spec.attribute] = self.attributes.pop(spec.attribute)
         for spec in (self.partition_key, self.sort_key):
             if spec is not None and spec.codec.key_type() is None:
                 raise TypeError(
@@ -1202,6 +1245,19 @@ class ModelSchema:
         self.created_at_field: FieldSpec | None = self._single(fields, "created_at")
         self.updated_at_field: FieldSpec | None = self._single(fields, "updated_at")
         self.ttl_field: FieldSpec | None = self._single(fields, "ttl")
+        #: What reads the ``from_key`` fields from each key attribute (none for most models).
+        self.key_parsers: tuple[KeyParser, ...] = (
+            tuple(
+                KeyParser(f"{model.__name__}.{spec.name}", spec, self.fields)
+                for spec in self.key_fields()
+                if spec.template is not None and any(self.fields[name].from_key for name in spec.template.fields)
+            )
+            if self.is_table
+            else ()
+        )
+        self._parse_key: Callable[[Mapping[str, Any]], dict[str, Any]] | None = (
+            reader(self.key_parsers) if self.key_parsers else None
+        )
         self.indexes: dict[str, IndexSpec] = {}
         for declaration in index_declarations:
             self._add_index(declaration)
@@ -1280,17 +1336,17 @@ class ModelSchema:
                 )
         # (name, attribute, encode, spec) in field order.
         self._encoders: tuple[tuple[str, str, Callable[[Any], Any], FieldSpec], ...] = tuple(
-            (spec.name, spec.attribute, _encoding(spec.codec), spec) for spec in fields
+            (spec.name, spec.attribute, _encoding(spec.codec), spec) for spec in fields if spec.stored
         )
         # attribute -> (name, decode (None: values are stored as they are), type the decoder
         # returns unchanged, so values of exactly that type skip it)
         self._decoders: dict[str, tuple[str, Callable[[Any], Any] | None, type | None]] = {
-            spec.attribute: (spec.name, *_decoding(spec.codec)) for spec in fields
+            spec.attribute: (spec.name, *_decoding(spec.codec)) for spec in fields if spec.stored
         }
         # The values of a stored item's fields in one pass, or None when the item needs the slow path of
         # `_decode` (an attribute that does not decode, a required attribute missing), which reports why.
         self._values_of: Callable[[Mapping[str, Any]], dict[str, Any] | None] = _compile_decoder(
-            self.model.__name__, fields
+            self.model.__name__, fields, parse_key=self._parse_key
         )
         # Decoders of partial instances, by the attributes a projection read (see decode_partial).
         self._partial_decoders: dict[frozenset[str], Callable[[Mapping[str, Any]], dict[str, Any] | None]] = {}
@@ -1494,6 +1550,12 @@ class ModelSchema:
         spec = self.fields.get(name) or self.attributes.get(name)
         if spec is None:
             raise TypeError(f"{self.model.__name__}: {what} {name!r} is not a field")
+        if spec.from_key:
+            raise TypeError(
+                f"{self.model.__name__}: {what} {name!r} is read from the table's key (from_key), so items need not "
+                f"hold the attribute, and those without it are not in the index: declare the index on an attribute "
+                f"that every item stores, such as field(template={'{' + name + '}'!r})"
+            )
         if spec.codec.key_type() is None:
             kind = spec.codec.describe()
             raise TypeError(
@@ -1503,9 +1565,16 @@ class ModelSchema:
 
     def _resolve_projection(self, projection: Projection, index: str) -> Projection:
         try:
-            return projection.resolved()
+            resolved = projection.resolved()
         except TypeError as error:
             raise TypeError(f"{self.model.__name__}: index {index!r}: {error}") from None
+        for name in resolved.attributes:
+            if name in self.fields and not self.fields[name].stored:
+                raise TypeError(
+                    f"{self.model.__name__}: index {index!r}: Projection.include() names {name}, which items do not "
+                    "store: it is read from the table's key (from_key), which every index holds; leave it out"
+                )
+        return resolved
 
     def _add_index(self, declaration: _IndexDeclaration) -> None:
         name = declaration.name
@@ -1559,9 +1628,27 @@ class ModelSchema:
         """
         assert spec.template is not None
         try:
-            return spec.template.render(values, self.codecs)
+            rendered = spec.template.render(values, self.codecs)
         except ValidationError as error:
             raise validation_error(f"{self.model.__name__}.{error}", error.errors) from None
+        if self.key_parsers and rendered is not None and spec.role is not None:
+            self._check_readable_key({spec.attribute: rendered})
+        return rendered
+
+    def _check_readable_key(self, key: Mapping[str, Any]) -> None:
+        """Refuses a key to write from which the ``from_key`` fields could not be read.
+
+        Raises:
+            ValidationError: The message names the key field, never the value.
+        """
+        for parser in self.key_parsers:
+            if parser.attribute in key:
+                try:
+                    parser.check(key[parser.attribute])
+                except KeyFormError as error:
+                    raise validation_error(
+                        f"{self.model.__name__}.{error.name}: {error}", [FieldError(error.name, str(error))]
+                    ) from None
 
     def encode(self, instance: Any, *, include_type: bool = True) -> dict[str, Any]:
         """The stored form of an instance (``None`` values and empty sets are left out).
@@ -1661,18 +1748,19 @@ class ModelSchema:
             raise self._refused(spec, value, ValidationError(unreadable(error))) from None
 
     def decode_problems(self, item: Mapping[str, Any]) -> list[FieldError]:
-        """What is wrong with the attributes present in ``item`` that do not decode, one error per field."""
+        """What is wrong with the attributes of ``item`` (and the key it lacks fields for), one error per field."""
         problems: list[FieldError] = []
         for attribute, raw in item.items():
             spec = self.attributes.get(attribute)
             if spec is None:
                 continue
             try:
-                self.decode_values({attribute: raw})
+                self.decode_attributes({attribute: raw})
             except ItemDecodeError as error:  # a nested object, which says what is wrong inside it
                 problems.append(FieldError(spec.name, _inside(error), raw))
             except _DECODE_ERRORS:
                 problems.append(_undecodable(spec, raw))
+        self._key_part(item, problems)
         return problems
 
     def decode_stored(self, item: Mapping[str, Any]) -> dict[str, Any]:
@@ -1701,18 +1789,28 @@ class ModelSchema:
         error.errors = tuple(problems)
         return error
 
-    def decode_values(self, item: Mapping[str, Any]) -> dict[str, Any]:
-        """Python values by field name of the attributes present in a stored item.
+    def decode_attributes(self, attributes: Mapping[str, Any]) -> dict[str, Any]:
+        """Python values by field name of some attributes of a stored item. No key is parsed.
 
         Errors are the codecs' own: :meth:`decode_stored` says that the item is wrong.
         """
         values: dict[str, Any] = {}
         decoders = self._decoders
-        for attribute, raw in item.items():
+        for attribute, raw in attributes.items():
             entry = decoders.get(attribute)
             if entry is not None:
                 name, decode, unchanged = entry
                 values[name] = raw if decode is None or raw.__class__ is unchanged else decode(raw)
+        return values
+
+    def decode_values(self, item: Mapping[str, Any]) -> dict[str, Any]:
+        """:meth:`decode_attributes` of a whole stored item, with the fields that only its key holds."""
+        values = self.decode_attributes(item)
+        for parser in self.key_parsers:
+            if parser.attribute in item and parser.needed(item):
+                for name, value in parser.values(item[parser.attribute]).items():
+                    if name not in values:
+                        values[name] = value
         return values
 
     def decode(self, item: Mapping[str, Any]) -> Any:
@@ -1859,7 +1957,7 @@ class ModelSchema:
         """The fields that may hold a default each read makes anew, and whether it is inside a document."""
         found = []
         for spec in self.fields.values():
-            if spec.role is not None or spec.template is not None or spec.set_on_writes:
+            if spec.role is not None or spec.template is not None or spec.set_on_writes or spec.from_key:
                 continue
             inside = _makes_values(spec.codec, set())
             if inside or _makes_value(spec):
@@ -1905,7 +2003,9 @@ class ModelSchema:
         if decoder is None:
             if len(decoders) >= _PARTIAL_DECODERS:  # projections built on the fly: keep a few
                 decoders.clear()
-            decoder = decoders[read] = _compile_decoder(self.model.__name__, self.fields.values(), read)
+            decoder = decoders[read] = _compile_decoder(
+                self.model.__name__, self.fields.values(), read, self._parse_key
+            )
         values = decoder(item)
         if values is None:
             values = self._partial_values(item, read)
@@ -1954,8 +2054,13 @@ class ModelSchema:
         """
         values: dict[str, Any] = {}
         errors: list[FieldError] = []
+        from_key = self._key_part(item, errors, read)
         for spec in self.fields.values():
             attribute = spec.attribute
+            if spec.from_key and (attribute not in item or not spec.stored):
+                if spec.name in from_key:
+                    values[spec.name] = from_key[spec.name]
+                continue
             if attribute in item:
                 raw = item[attribute]
                 try:
@@ -1970,7 +2075,7 @@ class ModelSchema:
                 value = spec.initial()
                 if value is MISSING:
                     if attribute in read:
-                        errors.append(FieldError(spec.name, f"the stored item has no {spec.attribute!r} attribute"))
+                        errors.append(self._lacks(spec))
                     continue  # not read: unset
             values[spec.name] = value
         if errors:
@@ -1984,6 +2089,58 @@ class ModelSchema:
             error.errors = tuple(errors)
             raise error
         return values
+
+    def _lacks(self, spec: FieldSpec) -> FieldError:
+        """The error of a stored item without the attribute of a required field."""
+        problem = f"the stored item has no {spec.attribute!r} attribute"
+        if self.is_table and any(key.template and spec.name in key.template.fields for key in self.key_fields()):
+            problem += " (if the item's key alone holds it, declare the field with from_key=True)"
+        return FieldError(spec.name, problem)
+
+    def _key_part(
+        self, item: Mapping[str, Any], errors: list[FieldError], read: frozenset[str] | None = None
+    ) -> dict[str, Any]:
+        """The values of the ``from_key`` fields in the key of ``item``; what is wrong with it goes to ``errors``.
+
+        With ``read``, the attributes a projection read, a key that does not parse is wrong only for the fields
+        that the item is known to lack.
+        """
+        values: dict[str, Any] = {}
+        for parser in self.key_parsers:
+            if not parser.needed(item):
+                continue
+            try:
+                found = parser.values(item.get(parser.attribute))
+                for name in values.keys() & found.keys():
+                    if values[name] != found[name]:
+                        raise parser.disagrees(name)
+            except KeyFormError as error:
+                if read is None or parser.required(item, read):
+                    errors.append(FieldError(error.name, str(error), item.get(parser.attribute)))
+                continue
+            values.update(found)
+        return values
+
+    def check_expression(self, condition: Condition | None) -> Condition | None:
+        """:func:`checked_condition` for this model."""
+        return checked_condition(condition, (self,))
+
+    def not_stored(self, spec: FieldSpec) -> ValidationError:
+        """The error of an expression that names a ``from_key`` field, which items need not store."""
+        model = self.model.__name__
+        keys = [key for key in self._key_specs if key.template is not None and spec.name in key.template.fields]
+        some = "not every item has" if spec.stored else "items do not have"
+        stored_key = f"{model}.{keys[-1].name}"
+        if keys[-1].role == "sort":
+            instead = f"compare the stored sort key (.where({stored_key}.begins_with(...)) or between())"
+        else:
+            instead = f"name the stored key ({stored_key})"
+        problem = (
+            f"is read from the key (from_key), and {some} it as an attribute: DynamoDB cannot compare, filter, "
+            f"project or change it. Give its value to query() or a read by key ({self.key_argument(spec.name)}), "
+            f"{instead}, or compare it in Python once the items are read"
+        )
+        return validation_error(f"{model}.{spec.name} {problem}", [FieldError(spec.name, problem)])
 
     def _fill_value_defaults(self, values: dict[str, Any]) -> None:
         """Sets the fields that a stored item lacks and whose default factory takes the other values.
@@ -2019,10 +2176,16 @@ class ModelSchema:
                 values[name] = decode(raw)
             except _DECODE_ERRORS:
                 errors.append(_undecodable(self.fields[name], raw))
-        if len(values) < len(self._encoders):
+        if len(values) < len(self.fields):
             undecoded = {problem.path for problem in errors}
-            for name, _, _, spec in self._encoders:
+            missing_from_key = any(spec.from_key and name not in values for name, spec in self.fields.items())
+            from_key = self._key_part(item, errors) if missing_from_key else {}
+            for name, spec in self.fields.items():
                 if name in values or name in undecoded:  # present, but not decodable: reported above
+                    continue
+                if spec.from_key:
+                    if name in from_key:  # otherwise the key's error says it
+                        values[name] = from_key[name]
                     continue
                 # None and empty sets are stored as no attribute, and read back as written; other
                 # fields read their default (items written before the field existed).
@@ -2032,7 +2195,7 @@ class ModelSchema:
                         continue  # pydantic calls it with the validated data, in declaration order
                     value = spec.initial()
                     if value is MISSING:
-                        errors.append(FieldError(name, f"the stored item has no {spec.attribute!r} attribute"))
+                        errors.append(self._lacks(spec))
                         continue
                 values[name] = value
         if errors:
@@ -2618,7 +2781,10 @@ def _undecodable(spec: FieldSpec, raw: Any) -> FieldError:
 
 
 def _compile_decoder(
-    model: str, fields: Iterable[FieldSpec], read: frozenset[str] | None = None
+    model: str,
+    fields: Iterable[FieldSpec],
+    read: frozenset[str] | None = None,
+    parse_key: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
 ) -> Callable[[Mapping[str, Any]], dict[str, Any] | None]:
     """A function that decodes the field values of a stored item in one pass, generated for ``fields``.
 
@@ -2640,14 +2806,26 @@ def _compile_decoder(
     With ``read``, the attribute names a projection read, it decodes partial instances (see
     :meth:`ModelSchema.decode_partial`): a required field that the projection did not read is
     left out instead of failing the item.
+
+    ``parse_key`` reads the ``from_key`` fields from the item's key: once, and only for a model that has
+    such fields, whose code alone calls it.
     """
     namespace: dict[str, Any] = {"MISSING": MISSING, "_Errors": _DECODE_ERRORS}
     template: dict[str, Any] = {}
     lines = ["def values_of(item):", "    values = template.copy()", "    try:"]
+    fields = tuple(fields)
+    if parse_key is not None:
+        namespace["parse_key"] = parse_key
+        always = any(not spec.stored for spec in fields)
+        lines.append(f"        parsed = {'parse_key(item)' if always else 'None'}")
     for position, spec in enumerate(fields):
         decode, unchanged = _decoding(spec.codec)
         # str's own repr: a str subclass's __repr__ never reaches the source.
         name, attribute = str.__repr__(spec.name), str.__repr__(spec.attribute)
+        if parse_key is not None and not spec.stored:
+            template[spec.name] = MISSING
+            lines.append(f"        values[{name}] = parsed[{name}]")
+            continue
         lines.append(f"        if {attribute} in item:")
         if decode is None:
             lines.append(f"            values[{name}] = item[{attribute}]")
@@ -2661,6 +2839,15 @@ def _compile_decoder(
                 f"            raw = item[{attribute}]",
                 f"            values[{name}] = raw if raw.__class__ is u{position} else d{position}(raw)",
             ]
+        if parse_key is not None and spec.from_key:
+            template[spec.name] = MISSING
+            lines += [
+                "        else:",
+                "            if parsed is None:",
+                "                parsed = parse_key(item)",
+                f"            values[{name}] = parsed[{name}]",
+            ]
+            continue
         # Missing attributes, as `_decoded_values` reads them (None and empty sets are stored as no
         # attribute; other fields read their default).
         missing = _missing_value(spec)
@@ -2772,6 +2959,61 @@ def bound_repository(target: Any, model: type[Any], client: Client) -> Repositor
     return repository
 
 
+def checked_condition(condition: Condition | None, schemas: Sequence[ModelSchema]) -> Condition | None:
+    """``condition``, checked by :func:`as_condition`, that names no field which items of the models do not store.
+
+    Fields are refused wherever the expression is compiled, also where no model is known. This does so before
+    anything is read, and finds the untyped names too (``F("device_id")``, ``dynamoxy.condition()``) of the
+    fields declared with ``from_key=True``, which would match nothing.
+
+    Raises:
+        ValidationError: It names a field that is read from the key.
+    """
+    condition = as_condition(condition)
+    if condition is not None and any(schema.key_parsers for schema in schemas):
+        condition.compile(ExpressionBuilder())  # refuses the fields themselves (FieldPath.check_stored)
+        refuse_unstored(named_attributes(condition), schemas)
+    return condition
+
+
+def refuse_unstored(names: Collection[str], schemas: Sequence[ModelSchema], *, missing: bool = False) -> None:
+    """Refuses the names of ``from_key=True`` fields that no other of the models stores under that name.
+
+    With ``missing``, also those of ``"if_missing"`` fields, which some items lack.
+
+    Raises:
+        ValidationError: See :meth:`ModelSchema.not_stored`.
+    """
+    for schema in schemas:
+        if not schema.key_parsers:
+            continue
+        for spec in schema.fields.values():
+            if not spec.from_key or spec.attribute not in names or (spec.stored and not missing):
+                continue
+            held = (other.attributes.get(spec.attribute) for other in schemas if other is not schema)
+            if not any(other is not None and not other.from_key for other in held):
+                raise schema.not_stored(spec)
+
+
+def check_keys(model: type[Any], options: ModelOptions, paths: Iterable[FieldPath[Any]]) -> None:
+    """Builds the schema of a model with ``from_key`` fields as its class is defined.
+
+    Its keys must be readable without doubt, which the class definition is the place to say. A model whose annotations
+    name classes declared later is checked on its first use, as the declarations of other models are.
+
+    Raises:
+        TypeError: The declaration is invalid.
+    """
+    if options.abstract or not any(path._options.get("from_key") for path in paths):
+        return
+    if hasattr(model, "__dynamoxy_fields__"):  # (pydantic resolved the annotations of its models)
+        try:
+            typing.get_type_hints(model, include_extras=True)
+        except NameError:
+            return
+    schema_of(model)
+
+
 def resolve_annotations(model: type[Any]) -> dict[str, Any]:
     """Type hints of a class with ``Annotated`` metadata (resolving string annotations).
 
@@ -2850,7 +3092,14 @@ def make_field(
         repr=bool(options.get("repr", True)),
         description=options.get("description"),
         path=path,
+        from_key=_from_key(options.get("from_key", False), where),
     )
+
+
+def _from_key(value: Any, where: str) -> FromKeyMode:
+    if value is not True and value is not False and value != "if_missing":
+        raise TypeError(f"{where}: from_key must be True, False or 'if_missing', got {value!r}")
+    return value
 
 
 def _check_version_codec(codec: Codec[Any], where: str) -> None:
