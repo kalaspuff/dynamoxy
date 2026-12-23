@@ -357,6 +357,21 @@ class _PydanticFieldPath[T](FieldPath[T]):
         return super().__get__(instance, owner)
 
 
+class _CopyMethod(property):
+    """``PydanticModel.copy``, hidden while pydantic builds a class.
+
+    Pydantic knows its own ``copy()`` and does not take it for the default of a field ``copy: str``: this one it
+    would. A property, since it refuses other attributes without an annotation.
+    """
+
+    @override
+    def __get__(self, instance: Any, owner: type[Any] | None = None) -> Any:
+        if instance is None and _BUILDING.get():
+            raise AttributeError("copy")
+        function: Any = self.fget
+        return function if instance is None else function.__get__(instance, owner)
+
+
 def _field_options(info: FieldInfo) -> dict[str, Any]:
     options: dict[str, Any] = {}
     if info.default is not PydanticUndefined:
@@ -643,6 +658,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
         # with extra="allow", revalidate_instances="always").
         __slots__ = (_STATE,)
 
+        @_CopyMethod
         def copy(self, *, include: Any = None, **options: Any) -> Self:
             # Pydantic's deprecated copy(), which does not go through __copy__(). As long as pydantic has it, its
             # copies are loaded and partial as the instance is; one of some fields only (include=) is a new instance.

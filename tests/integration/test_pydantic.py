@@ -508,7 +508,7 @@ async def test_every_kind_of_copy_keeps_a_state_of_its_own(client: dynamoxy.Clie
         assert not one.is_loaded
 
 
-@pytest.mark.filterwarnings("ignore:The `copy` method is deprecated", "ignore:Field name .copy. in")
+@pytest.mark.filterwarnings("ignore:The `copy` method is deprecated")
 async def test_pydantics_deprecated_copy_keeps_the_state(client: dynamoxy.Client) -> None:
     await client.create_tables(Forbidding)
     items = client.model(Forbidding)
@@ -527,11 +527,29 @@ async def test_pydantics_deprecated_copy_keeps_the_state(client: dynamoxy.Client
     with pytest.raises(ValueError, match="only the fields a projection read"):
         await items.save(partial.copy())  # ty: ignore[deprecated]
 
+
+async def test_a_field_may_be_named_copy(client: dynamoxy.Client) -> None:
     class Named(dynamoxy.PydanticModel, table="pydantic-named-copy"):
         id: Annotated[str, dynamoxy.PartitionKey()]
-        copy: str = "a field may have the name"  # type: ignore[assignment]  # pyrefly: ignore
+        copy: str  # type: ignore[assignment]  # pyrefly: ignore
 
-    assert Named(id="1").copy == "a field may have the name"
+    class Inherits(Named, table="pydantic-named-copy-inherits"):
+        size: int = 0
+
+    class Defaults(dynamoxy.PydanticModel, table="pydantic-named-copy-default"):
+        id: Annotated[str, dynamoxy.PartitionKey()]
+        copy: str = "yes"  # type: ignore[assignment]  # pyrefly: ignore
+
+    await client.create_tables(Named, Inherits)
+    for model in (Named, Inherits):
+        with pytest.raises(pydantic.ValidationError, match=r"copy\n  Field required"):
+            model.model_validate({"id": "1"})
+        created: Any = await client.model(model).create(model(id="1", copy="text"))
+        assert created.copy == "text"
+        created.copy = "other"
+        assert copy.copy(created).copy == "other"
+        assert created.is_loaded
+    assert Defaults(id="1").copy == "yes"
 
 
 async def test_pickles_of_earlier_versions_are_read(client: dynamoxy.Client) -> None:
