@@ -96,17 +96,17 @@ mutable state dynamoxy keeps on purpose), and raise `TypeError` before any I/O w
    event loop's thread (see the concurrency model).
 6. **Core, `client.rs`**: validate, send through the backend with a per-attempt timeout; wait for a
    `max_connections` slot; retry retryable errors (throttling, 5xx, transaction and replicated
-   write conflicts, concurrent-operation limits, timeouts; a clock skew error once, at once) with
-   exponential backoff and full jitter (longer after throttling), while `total_timeout` and, except
-   after a conflict, the client's retry budget allow; emit events; record metrics; return the output with `OperationStats`. After
-   an attempt that may have been applied (a timeout, a lost connection, a 5xx; not a failure to
-   connect, which sent nothing: `Error::Transport { sent: false }`), only writes that
-   apply once even when sent twice are sent again, and an answer that attempt may have caused
-   (a failed condition, old values), or no answer when the attempts run out, is `OutcomeUnknown`
-   (`WriteOutcomeUnknownError`). Table operations settle a refusal of the next attempt, or no
-   answer, by describing the table (`run_settled`: their own table exists, is gone, shows the
-   change), and `CreateBackup` and restores are never sent again. `close()` refuses new calls;
-   calls in progress finish their retries, and their lookups.
+   write conflicts, concurrent-operation limits, timeouts, answers that cannot be read; a clock skew
+   error once, at once) with exponential backoff and full jitter (longer after throttling), while
+   `total_timeout` and, except after a conflict, the client's retry budget allow; emit events; record
+   metrics; return the output with `OperationStats`. After an attempt that may have been applied (a timeout, a lost
+   connection, a 5xx, an answer that cannot be read; not a failure to connect, which sent nothing:
+   `Error::Transport { sent: false }`), only writes that apply once even when sent twice are sent
+   again, and an answer that attempt may have caused (a failed condition, old values), or no answer
+   when the attempts run out, is `OutcomeUnknown` (`WriteOutcomeUnknownError`). Table operations
+   settle a refusal of the next attempt, or no answer, by describing the table (`run_settled`: their
+   own table exists, is gone, shows the change), and `CreateBackup` and restores are never sent
+   again. `close()` refuses new calls; calls in progress finish their retries, and their lookups.
 7. **Backend**: AWS SDK call (errors classified in `aws/errors.rs`) or the in-memory backend.
 8. **Python**: map failures to specific errors (`explain_failure`: `ItemAlreadyExistsError`,
    `VersionConflictError`, `UniqueConstraintError`, `ItemNotFoundError`), finalize the

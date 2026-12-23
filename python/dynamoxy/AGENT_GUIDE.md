@@ -1468,9 +1468,9 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 - A failure to connect (refused, DNS, TLS, no file descriptors, and a connect timeout when
   `connect_timeout` is shorter than `timeout`) sent nothing: every write is sent again after it,
   increments too.
-- A write whose attempt timed out, lost its connection or got a 5xx may have been applied: it is
-  sent again only when it applies once even when sent twice (transactions, puts, deletes, `SET`
-  updates).
+- A write whose attempt timed out, lost its connection, got a 5xx or an answer that cannot be read
+  (empty, cut short, a proxy's page) may have been applied: it is sent again only when it applies
+  once even when sent twice (transactions, puts, deletes, `SET` updates).
 - Model writes store a random write id (`_wid`) and settle such an outcome by reading the item:
   a `create()`, `put()`, `save()`, `update()` or `increment()` that was applied succeeds, applied
   once, also when it writes the guard items of `unique` fields. So do deletes of models with
