@@ -176,12 +176,6 @@ fn throttled_operations_field(error: &Error) -> String {
     codes.into_iter().collect::<Vec<_>>().join(", ")
 }
 
-/// Why a managed batch sends a chunk whose request failed with `error` no more (the `reason` of
-/// `batch.incomplete`).
-fn stop_reason(error: &Error) -> &'static str {
-    if ends_batch(error) { "not_retried" } else { "retry_timeouts" }
-}
-
 /// The message of `batch.incomplete`.
 fn incomplete(count: usize, what: &str, rounds: u32, reason: &str) -> String {
     match reason {
@@ -2240,6 +2234,19 @@ impl Client {
             .map(|(_, limit)| limit)
     }
 
+    /// Why a managed batch sends a chunk whose request failed with `error` no more (the `reason` of
+    /// `batch.incomplete`).
+    fn stop_reason(&self, error: &Error) -> &'static str {
+        match error {
+            error if ends_batch(error) => "not_retried",
+            // The batch's time was over before the request began.
+            Error::Transport { sent: false, .. } => {
+                self.past_deadline(Duration::ZERO).map_or("retry_timeouts", Limit::reason)
+            }
+            _ => "retry_timeouts",
+        }
+    }
+
     /// Whether a managed batch sends a chunk again in its next round after its request failed
     /// with `error` after `attempts` attempts: a retryable error, but no timeout or lost
     /// connection with `retry_timeouts` off (nothing is sent again after one; the chunk is
@@ -2307,7 +2314,7 @@ impl Client {
                     let (resend, failed) = self.resends_chunk(failed, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
-                        reason = error.as_ref().map_or(reason, stop_reason);
+                        reason = error.as_ref().map_or(reason, |error| self.stop_reason(error));
                         break;
                     }
                 }
@@ -2464,7 +2471,7 @@ impl Client {
                     let (resend, failed) = self.resends_chunk(failed, &mut skew_resent);
                     error = Some(failed);
                     if !resend {
-                        reason = error.as_ref().map_or(reason, stop_reason);
+                        reason = error.as_ref().map_or(reason, |error| self.stop_reason(error));
                         break;
                     }
                 }
