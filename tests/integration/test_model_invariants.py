@@ -881,8 +881,9 @@ def test_a_delete_with_a_token_ends_what_was_pending(members: MemberMachine) -> 
     members.fault_next("cancel_before_call_1")
     members.attempt(Operation([members.instance_step("update", held, chosen=(Action("increment", 1),))]))
     members.attempt(Operation([members.instance_step("delete", held, token="token")]))
-    members.fault_next("cancel_after_call_1")
+    members.fault_next("cancel_after_call_2")  # the first reads the unique values
     members.attempt(Operation([members.instance_step("put", held)]))
+    assert "m1" in members.reference, "the cut put was applied"
     members.attempt(Operation([members.instance_step("put", held)]))  # another write: no update is pending
 
 
