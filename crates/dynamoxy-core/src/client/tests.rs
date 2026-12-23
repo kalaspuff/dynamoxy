@@ -910,6 +910,35 @@ async fn keys_left_by_the_limit_of_a_partition_are_requested_again_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_batch_cut_in_its_last_round_names_the_limit_that_cut_it() {
+    let slow = |operation: &str| Fault {
+        operation: Some(operation.into()),
+        table: None,
+        kind: FaultKind::Latency(Duration::from_millis(300)),
+        times: None,
+        after: 0,
+    };
+    let retry = RetryConfig { total_timeout: Some(1.0), ..config().retry };
+    let config = ClientConfig { batch_max_rounds: 1, retry, ..config() };
+    let (client, request) = client_with_large_partition(config, 100).await;
+    let backend = client.memory_backend().unwrap();
+    client.events().drain(1000);
+
+    // Three requests get a part of the keys each, and the fourth is cut off.
+    backend.inject_fault(slow("BatchGetItem")).unwrap();
+    let result = client.batch_get(request, ReturnConsumedCapacity::None).await.result.unwrap();
+    assert!(!result.unprocessed.is_empty() && !result.items["items"].is_empty());
+    let events = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["total_timeout"]);
+
+    backend.inject_fault(Fault { kind: FaultKind::Latency(Duration::from_secs(5)), ..slow("BatchWriteItem") }).unwrap();
+    let result = client.batch_write(puts("items", "w", 1), ReturnConsumedCapacity::None).await.result.unwrap();
+    assert_eq!(result.unprocessed.len(), 1);
+    let events = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["total_timeout"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_projection_that_hides_the_size_of_what_was_read_is_no_throttling() {
     let (client, mut request) =
         client_with_large_partition(ClientConfig { batch_max_rounds: 1, ..config() }, 100).await;
