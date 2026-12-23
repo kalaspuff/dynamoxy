@@ -1428,6 +1428,15 @@ def _allows_none(annotation: Any) -> bool:
     return False
 
 
+def _is_any(annotation: Any) -> bool:
+    """Whether a type annotation is ``Any`` or ``object``, also through ``Annotated`` and type aliases."""
+    if isinstance(annotation, typing.TypeAliasType):
+        return _is_any(annotation.__value__)
+    if typing.get_origin(annotation) is typing.Annotated:
+        return _is_any(typing.get_args(annotation)[0])
+    return annotation is Any or annotation is object
+
+
 def _optional(codec: Codec[Any]) -> Codec[Any]:
     """``codec``, allowing ``None`` too (an :class:`OptionalCodec`, never one inside another)."""
     return codec if isinstance(codec, OptionalCodec) else OptionalCodec(codec)
