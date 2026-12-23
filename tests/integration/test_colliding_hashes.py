@@ -1,0 +1,111 @@
+"""Names and numbers that a client chose to collide cost what any others cost.
+
+Map keys and numbers of stored items are often written by an application's users. Converting items
+puts them into hash maps on the event loop's thread, so a hash that an attacker can compute would
+turn one read into seconds of a blocked process.
+"""
+
+from __future__ import annotations
+
+import itertools
+import random
+import string
+import sys
+import time
+from decimal import Decimal
+from typing import TYPE_CHECKING
+
+import dynamoxy
+from dynamoxy import Attr, partition_key, testing
+from dynamoxy.schema import schema_of
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+#: How much longer colliding input may take: loaded CI machines are noisy, quadratic time is far beyond it.
+FACTOR = 10
+
+
+class Doc(dynamoxy.Model, table="colliding-docs"):
+    doc_id: Attr[str] = partition_key()
+
+
+class Numbered(dynamoxy.Model, table="colliding-numbers"):
+    number: Attr[int] = partition_key()
+
+
+async def fastest(call: Callable[[], Awaitable[object]]) -> float:
+    durations = []
+    for _ in range(3):
+        started = time.perf_counter()
+        await call()
+        durations.append(time.perf_counter() - started)
+    return min(durations)
+
+
+def fnv_colliding_names(steps: int, bits: int = 22) -> list[str]:
+    """``2**steps`` names whose unkeyed FNV-1a hashes agree in their low ``bits``.
+
+    Pairs of blocks that lead to the same state are chained, so that every combination collides.
+    """
+    blocks = ["".join(block) for block in itertools.product(string.ascii_letters[:40], repeat=3)]
+    state = 0xCBF29CE484222325
+    pairs: list[tuple[str, str]] = []
+    for _ in range(steps):
+        seen: dict[int, str] = {}
+        for block in blocks:
+            following = state
+            for byte in block.encode():
+                following = ((following ^ byte) * 0x100000001B3) % 2**64
+            if (other := seen.setdefault(following % 2**bits, block)) != block:
+                pairs.append((other, block))
+                state = following
+                break
+        else:
+            raise AssertionError("no pair of blocks collides")
+    return ["".join(name) for name in itertools.product(*pairs)]
+
+
+async def test_map_keys_chosen_to_collide_convert_as_fast_as_others() -> None:
+    colliding = fnv_colliding_names(16)
+    letters = random.Random(1)
+    others = ["".join(letters.choices(string.ascii_letters, k=len(colliding[0]))) for _ in colliding]
+    async with testing.memory_client(tables=(Doc,)) as client:
+        table = client.table("colliding-docs")
+        keys: dict[str, list[dict[str, str]]] = {"others": [], "colliding": []}
+        for label, names in (("others", others), ("colliding", colliding)):
+            for start in range(0, len(names), 6_000):
+                key = {"doc_id": f"{label}-{start}"}
+                await table.put({**key, "scores": dict.fromkeys(names[start : start + 6_000], True)})
+                keys[label].append(key)
+        found = await table.batch_get(keys["colliding"])
+        assert {name for item in found for name in item["scores"]} == set(colliding)
+        usual = await fastest(lambda: table.batch_get(keys["others"]))
+        assert await fastest(lambda: table.batch_get(keys["colliding"])) < FACTOR * usual
+
+
+async def test_number_keys_chosen_to_collide_read_as_fast_as_others() -> None:
+    # Python hashes a number modulo 2**61 - 1, without a random key: these all hash to 0.
+    colliding = [number * sys.hash_info.modulus for number in range(1, 10_001)]
+    others = [10**20 + number for number in range(10_000)]
+    assert {hash(number) for number in colliding} == {0}
+    async with testing.memory_client(tables=(Numbered,)) as client:
+        numbers = client.model(Numbered)
+        usual = await fastest(lambda: numbers.batch_get([Numbered.number.eq(number) for number in others]))
+        chosen = await fastest(lambda: numbers.batch_get([Numbered.number.eq(number) for number in colliding]))
+        assert chosen < FACTOR * usual
+
+
+async def test_large_number_keys_are_the_same_key_however_they_are_written(client: dynamoxy.Client) -> None:
+    large = 7 * sys.hash_info.modulus
+    identity = schema_of(Numbered)._key_identity
+    for number in (0, 5, -5, sys.hash_info.modulus - 1, sys.hash_info.modulus, large, -large, 10**30):
+        assert identity({"number": number}) == identity({"number": Decimal(number)})
+        assert identity({"number": number}) == identity({"number": Decimal(f"{number}.0")})
+        assert identity({"number": number}) != identity({"number": number + 1})
+    assert identity({"number": 0.1}) == identity({"number": Decimal("0.10")})
+    await client.create_tables(Numbered)
+    numbers = client.model(Numbered)
+    await numbers.batch_put([Numbered(number=large), Numbered(number=2 * large)])
+    keys = [Numbered.number.eq(number) for number in (large, 2 * large, large, 3 * large)]
+    assert [item.number for item in await numbers.batch_get(keys)] == [large, 2 * large, large]
