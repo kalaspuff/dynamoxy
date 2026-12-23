@@ -115,7 +115,7 @@ class Report:
 
     def finding(self, text: str) -> None:
         text = probe_workload.masked(text)
-        print(f"  FINDING {text[:400]}", file=sys.stderr)
+        print(f"  FINDING {text if len(text) < 1000 else f'{text[:300]} ... {text[-600:]}'}", file=sys.stderr)
         self.values["findings"].append(text)
         self.write()
 
@@ -582,6 +582,13 @@ class Session:
 
 async def run(args: argparse.Namespace) -> int:
     print(plan(args), file=sys.stderr, flush=True)
+    if args.target != "memory":
+        try:  # credentials that are missing or may not do this, or no server: before anything is made
+            async with probe_backends.make_client(args.target, "", args) as client:
+                await client.list_tables()
+        except dynamoxy.DynamoxyError as error:
+            print(f"nothing was created: {probe_workload.masked(str(error))}", file=sys.stderr)
+            return 2
     session = Session(args)
     report = session.report
     main = asyncio.create_task(session.run())
