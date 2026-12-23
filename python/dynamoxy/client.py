@@ -27,6 +27,7 @@ from dynamoxy.errors import (
     ResourceNotFoundError,
     UnprocessedItemsError,
     ValidationError,
+    WriteOutcomeUnknownError,
     name_missing_table,
     unprocessed_items_error,
 )
@@ -146,10 +147,11 @@ class RetryPolicy:
         throttle_max_delay: Longest delay after throttling and between rounds of unprocessed
             items, in seconds (or a ``timedelta``).
         budget: Tokens of the client's retry budget, shared by all its calls (``None`` disables
-            it; at least 14). A retry after throttling takes 5 tokens, any other retry 14 (a
-            managed batch sending a failed request again in a new round too); a call that
-            succeeds at once gives one back, one that succeeds after retries the tokens of its
-            last retry. When too few are left, calls stop retrying and raise their error
+            it; at least 14). A retry after throttling takes 5 tokens, one after a conflict with
+            other writes of the same item none, any other retry 14 (a managed batch sending a
+            failed request again in a new round too); a call that succeeds at once gives one
+            back, one that succeeds after retries the tokens of its last retry that took any.
+            When too few are left, calls stop retrying and raise their error
             (``request.gave_up`` with ``reason="retry_budget"``), so that an outage or heavy
             throttling is not multiplied by ``max_attempts``.
     """
@@ -858,6 +860,15 @@ class Client:
             return output, stats
         finally:
             del core, native  # as in _perform()
+
+    def _outcome_unknown(self, message: str, *, table: str | None, operation: str = "TransactWriteItems") -> Exception:
+        """The error of a write whose item could not be read to tell its outcome, reported as the core does."""
+        self.events.emit(
+            EventKind.REQUEST_OUTCOME_UNKNOWN,
+            f"{operation}: {message}",
+            {"operation": operation, "table": table or ""},
+        )
+        return WriteOutcomeUnknownError(message)
 
     def _name_batch_error(
         self, output: Any, operation: str, table: str | None, model: type[Any] | None, params: Any

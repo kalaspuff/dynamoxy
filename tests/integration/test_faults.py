@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import pickle
 from collections.abc import AsyncIterator
 
@@ -954,6 +955,92 @@ async def test_a_spent_retry_budget_stops_retries_across_calls() -> None:
             await events.put(event(9))
         assert [record.attempts for record in collected.records] == [2]
         testing.clear_faults(client)
+
+
+async def test_conflicts_on_a_hot_item_leave_the_retry_budget_to_other_calls() -> None:
+    # Two popular items' conflicts emptied the budget of the whole client (#411). A budget of one
+    # retry is enough here: the conflicts, of transactions and of single writes, take none of it.
+    policy = dynamoxy.RetryPolicy(base_delay=0, max_delay=0, budget=14)
+    async with testing.memory_client(retry=policy) as client:
+        await client.create_tables(Event)
+        events = client.model(Event)
+        testing.inject_fault(client, operation="TransactWriteItems", error="conflict", times=None)
+        testing.inject_fault(client, operation="UpdateItem", error="conflict", times=None)
+
+        async def book(seq: int) -> None:
+            async with client.transaction() as tx:
+                tx.put(event(seq))
+
+        async def rename(seq: int) -> None:
+            await events.update((Event.stream.eq("s"), Event.seq.eq(seq)), Event.payload.set({"seq": seq}))
+
+        with testing.capture_events(client, "request.gave_up") as gave_up:
+            results = await asyncio.gather(
+                *(book(seq) for seq in range(50)), *(rename(seq) for seq in range(50)), return_exceptions=True
+            )
+        assert {type(result) for result in results} == {
+            dynamoxy.TransactionCanceledError,
+            dynamoxy.TransactionConflictError,
+        }
+        assert {(entry.fields["reason"], entry.fields["attempts"]) for entry in gave_up} == {("max_attempts", "4")}
+
+        testing.inject_fault(client, operation="PutItem", error="internal")
+        with dynamoxy.collect() as collected:
+            await events.put(event(1))
+        assert [record.attempts for record in collected.records] == [2]
+
+
+async def test_conflicts_answered_over_http_take_nothing_from_the_retry_budget() -> None:
+    # The AWS adapter's side of the test above. MiniStack runs one request at a time and never
+    # answers with a conflict, so a server of the test's own does, in DynamoDB's words.
+    canceled = {
+        "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+        "Message": "Transaction cancelled, please refer cancellation reasons [TransactionConflict]",
+        "CancellationReasons": [
+            {"Code": "TransactionConflict", "Message": "Transaction is ongoing for the item"},
+        ],
+    }
+    internal = {"__type": "com.amazonaws.dynamodb.v20120810#InternalServerError", "message": "internal"}
+    puts = 0
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal puts
+        head = (await reader.readuntil(b"\r\n\r\n")).decode().lower()
+        length = next(line for line in head.split("\r\n") if line.startswith("content-length:"))
+        await reader.readexactly(int(length.partition(":")[2]))
+        if "transactwriteitems" in head:
+            status, body = "400 Bad Request", canceled
+        else:
+            puts += 1
+            status, body = ("500 Internal Server Error", internal) if puts == 1 else ("200 OK", {})
+        data = json.dumps(body).encode()
+        fields = f"content-type: application/x-amz-json-1.0\r\ncontent-length: {len(data)}\r\nconnection: close"
+        writer.write(f"HTTP/1.1 {status}\r\n{fields}\r\n\r\n".encode() + data)
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    async with (
+        server,
+        dynamoxy.Client(
+            endpoint_url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}",
+            region="us-east-1",
+            credentials=dynamoxy.Credentials("test", "test"),
+            retry=dynamoxy.RetryPolicy(base_delay=0, max_delay=0, budget=14),
+        ) as client,
+    ):
+
+        async def book(seq: int) -> None:
+            async with client.transaction() as tx:
+                tx.put(event(seq))
+
+        with dynamoxy.collect() as collected:
+            results = await asyncio.gather(*(book(seq) for seq in range(10)), return_exceptions=True)
+        assert {type(result) for result in results} == {dynamoxy.TransactionCanceledError}
+        assert [record.attempts for record in collected.records] == [4] * 10
+        with dynamoxy.collect() as collected:
+            await client.model(Event).put(event(1))
+        assert [record.attempts for record in collected.records] == [2], "the budget still pays for a 500"
 
 
 def test_retry_policies_take_throttle_delays_and_a_budget() -> None:

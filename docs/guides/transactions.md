@@ -146,7 +146,10 @@ except dynamoxy.TransactionCanceledError as error:
 
 Transactions canceled only because of conflicts with other transactions, or because an
 operation was throttled, are retried automatically (with the same token); after throttling with
-the throttling backoff.
+the throttling backoff. When the attempts run out, the commit raises `TransactionCanceledError` with
+`.retryable` true. Conflict retries take nothing from the client's retry budget, so many transactions
+on one item do not stop the retries of other calls, but the item still takes one transaction at a
+time: [a hot item](errors-and-retries.md#a-hot-item) says what an application does about it.
 
 When a commit's attempts run out after one whose answer was lost, the outcome is unknown. If the
 transaction puts or updates a model item, `commit()` reads those items (consistently) and succeeds
@@ -200,7 +203,9 @@ than replace what the update did; write the instance alone, or `refresh()` it, f
   global index: 2 units on the table and 1 on the index).
 - Items may be in different tables of the same account and region.
 - A transaction conflicts with other transactions and writes on the same items; DynamoDB cancels
-  one of them (`TransactionConflict`).
+  one of them (`TransactionConflict`). Keep an item that every request writes (a counter, the
+  number of places left) out of transactions where you can, or split it
+  ([a hot item](errors-and-retries.md#a-hot-item)).
 
 ## Transactional reads
 
