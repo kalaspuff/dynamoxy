@@ -355,6 +355,16 @@ def _same(encode: Callable[[Any], Any], one: _Held, other: _Held) -> bool:
     return bool(one.value == other.value)
 
 
+def _as_made(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> _Held:
+    """A default that the instance's read made (``ModelState.made``), with its value."""
+    if encoded is None:
+        return _Held(None)
+    try:
+        return _Held(encoded, schema.decode_values({spec.attribute: encoded})[spec.name])
+    except Exception:  # noqa: BLE001 - codecs raise anything for an invalid default
+        return _Held(encoded)
+
+
 def _held(schema: ModelSchema, instance: Any, item: Mapping[str, Any]) -> dict[str, _Held]:
     """The values by attribute of an instance that a read of ``item`` gave.
 
@@ -434,6 +444,8 @@ def _as_saved(
         ):
             continue
         first = spec.immutable and base.get(attribute) is None  # filled once, as save() may
+        if first and encoded is None:
+            continue  # an empty set: there is nothing to store, and nothing stored
         actions.append(_set_or_remove(schema, spec, encoded, first=first))
     return actions
 
@@ -595,7 +607,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
         identity = stored_identity(value)
         if identity == stored_identity(stored.get(attribute)):
             continue
-        if attribute in made and identity == stored_identity(made[attribute]):
+        if attribute in made and _same(encode, now, _as_made(schema, spec, made[attribute])):
             continue
         if as_read is None:
             try:

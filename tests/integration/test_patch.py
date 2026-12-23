@@ -1540,3 +1540,42 @@ async def test_a_codec_with_a_nonce_makes_no_changes(client: dynamoxy.Client, mo
     now.ssn = "3"
     await items.update(key, *dynamoxy.changes(now))
     assert (await items.get_or_raise(key, consistent=True)).ssn == "3"
+
+
+async def test_an_untouched_default_with_a_nonce_is_no_change(client: dynamoxy.Client) -> None:
+    class Made(Model, table="patch-sealed-default"):
+        id: Attr[str] = partition_key()
+        secret: Attr[str] = field(default_factory=lambda: uuid.uuid4().hex, codec=NonceCodec())
+        tokens: Attr[list[str]] = field(default_factory=lambda: [uuid.uuid4().hex])
+
+    await client.create_tables(Made)
+    items = client.model(Made)
+    await items.table.put({"id": "1"})
+    held = await items.get_or_raise(Made.id.eq("1"), consistent=True)
+    assert dynamoxy.changes(held) == []
+    held.secret = "mine"
+    await items.update(Made.id.eq("1"), *dynamoxy.changes(held))
+    stored = await raw(items, {"id": "1"})
+    assert stored["secret"].endswith(":mine")
+    assert "tokens" not in stored
+
+
+async def test_an_upsert_leaves_an_empty_immutable_set_out(client: dynamoxy.Client) -> None:
+    class Labeled(Model, table="patch-immutable-set"):
+        id: Attr[str] = partition_key()
+        name: Attr[str] = field(default="")
+        labels: Attr[set[str]] = field(default_factory=set, immutable=True)
+
+        @dynamoxy.before_save
+        def label(self) -> None:
+            if self.name == "labeled":
+                self.labels = self.labels or {"a"}
+
+    await client.create_tables(Labeled)
+    items = client.model(Labeled)
+    key = Labeled.id.eq("1")
+    created = await items.patch(key, {"name": "x"}, fields=ALL_FIELDS, upsert=True)
+    assert (created.name, created.labels) == ("x", set())
+    assert "labels" not in await raw(items, {"id": "1"})
+    assert (await items.patch(key, {"name": "labeled"}, fields=ALL_FIELDS)).labels == {"a"}
+    assert (await items.patch(key, {"name": "y"}, fields=ALL_FIELDS, upsert=True)).labels == {"a"}
