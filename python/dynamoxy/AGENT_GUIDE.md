@@ -1346,9 +1346,9 @@ run lifespans, so wrap it in `async with app.router.lifespan_context(app):`, or 
 
 ### Idempotent consumers
 
-For queue consumers that may see a message twice, make the write conditional on the message id:
-`create()` of an item keyed by the message id, or
-`update(..., condition=Entry.last_message_id != message_id)`.
+A queue consumer may see a message twice: create the record of the message id in the transaction of
+its writes, as above, and acknowledge the message when the record is there. On a single item, a
+condition does: `update(..., condition=Entry.last_message_id != message_id)`.
 
 ### Migrations of stored data
 
@@ -1476,15 +1476,11 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   `ThrottlingError`/`InternalServerError`: read the item (`.item`), then decide.
 - A cancelled call (`asyncio.timeout()`, a disconnected client, a failed `TaskGroup` sibling)
   raises `asyncio.CancelledError`/`TimeoutError` and is not settled: cut before its write was sent, it
-  wrote nothing and can run again; cut after, it may have been applied (guards stay consistent
-  with their items), and the instance keeps its old version. The instance's next write settles
-  it, whatever its kind and also after a `client.transaction()` commit (its write id stays on
-  the instance): the same `create()` or `update()` returns without applying it twice, another
-  write is made on the item it left (a `save()` after a cut `update()` keeps the update and the
-  fields changed since). A write by key, or of an instance read again (a retried request), has
-  nothing pending: give it `token=` (section 12, Web applications). Bound request handlers with `with dynamoxy.deadline(seconds):`
-  instead of `asyncio.timeout()`: a write cut at the deadline is settled by its write id. A transaction applied before the cancellation updates every
-  instance first; its remaining `after_*` hooks do not run.
+  wrote nothing; cut after, it may have been applied (guards stay consistent with their items). The
+  instance's next write settles it, whatever its kind: the same `create()` or `update()` returns
+  without applying it twice, another write is made on the item it left. A write by key, or of an
+  instance read again (a retried request), has nothing pending: see section 12, Web applications.
+  Bound request handlers with `with dynamoxy.deadline(seconds):` instead, which settles a write it cuts.
 
 ### Credentials and region
 
