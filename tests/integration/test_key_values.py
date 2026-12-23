@@ -69,6 +69,9 @@ async def test_queries(app: dynamoxy.Client) -> None:
     assert [event.seq for event in await odd.all()] == [1, 3]
     assert await events.count(stream) == await events.count(key={"stream": "s"}) == 3
     assert await events.count(Event.kind.eq("even"), index="by_kind") == 1
+    absent: Any = None
+    with pytest.raises(ValueError, match=r"the key needs Event\.stream\.eq"):
+        await events.count(key=absent)  # not a count of the whole model
     new = await Order.query(app, Order.status.eq(OrderStatus.NEW), index=Order.by_status).all()
     assert [order.order_id for order in new] == ["o1"]
     with pytest.raises(ValueError, match=r"Event\.kind\.eq\(\.\.\.\) gives the partition key of index 'by_kind'"):

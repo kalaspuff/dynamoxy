@@ -1118,12 +1118,14 @@ class Repository[M]:
         *values: KeyValue[M],
         index: str | GlobalIndex | LocalIndex | None = None,
         consistent: bool = False,
-        key: Mapping[str, Any] | None = None,
+        key: Mapping[str, Any] = MISSING,
         **key_values: Never,
     ) -> int:
         """Items in a partition (``query`` arguments), or of the whole model without arguments."""
-        if values or key is not None or key_values:
-            return await self.query(*values, index=index, consistent=consistent, key=key, **key_values).count()
+        if values or key is not MISSING or key_values:
+            # A key of None is one the caller lacks: query() refuses it, rather than count everything.
+            stored = None if key is MISSING else key
+            return await self.query(*values, index=index, consistent=consistent, key=stored, **key_values).count()
         return await self.scan(index=index, consistent=consistent).count()
 
     async def batch_get(

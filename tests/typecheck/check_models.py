@@ -563,6 +563,7 @@ async def key_values(client: dynamoxy.Client, ada: User) -> None:
     assert_type(await readings.get(device, seq), Reading | None)
     assert_type(await readings.count(Reading.site.eq("s1"), index=Reading.by_site), int)
     assert_type(await readings.count(key={"device": "d1"}), int)  # a stored key
+    await readings.count(key=None)  # type: ignore[arg-type]
     await readings.get("d1", 1)  # type: ignore[arg-type]
     await readings.get_or_raise(device, bogus=True)  # type: ignore[arg-type]
     await readings.exists(User.user_id.eq("d1"))  # type: ignore[arg-type]
