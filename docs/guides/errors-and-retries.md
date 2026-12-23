@@ -130,7 +130,10 @@ The core retries retryable failures with exponential backoff and full jitter:
   so the attempt is retried once, at once; a second refusal raises `ClockSkewError`, which says
   to synchronize the clock (NTP), rather than `AccessDeniedError` (a managed batch then ends
   with its items unprocessed, rather than sending them again in new rounds),
-- timeouts and connection failures (unless `RetryPolicy(retry_timeouts=False)`).
+- timeouts, connection failures and answers that cannot be read (unless
+  `RetryPolicy(retry_timeouts=False)`). A `200 OK` that is empty, cut short, damaged or not
+  DynamoDB's (the page of a proxy or load balancer in between) is such a lost answer, a
+  `TransportError`, never a success.
 
 Conditional failures, validation errors and access errors are never retried, nor are the
 `LimitExceededException`s that waiting a few seconds does not fix: a table creates or deletes one
@@ -418,8 +421,8 @@ a `save()` or `put()` writes the same values again.
 
 ## Writes with unknown outcome
 
-An attempt that times out, loses its connection or gets a 5xx may have been applied (DynamoDB:
-"the operation may have succeeded or failed"). A throttled or refused attempt applies nothing,
+An attempt that times out, loses its connection, gets a 5xx or an answer that cannot be read may
+have been applied (DynamoDB: "the operation may have succeeded or failed"). A throttled or refused attempt applies nothing,
 and neither does one that never left the process: a failure to connect (connection refused, DNS,
 TLS handshake, connect timeout, no file descriptors for the socket). Such attempts are sent
 again whatever the write, increments too, and never leave the outcome unknown; when all of them
@@ -443,11 +446,11 @@ may have caused itself, and never applies a write twice:
   (`return_old=True`) may be the earlier attempt's own write, or the absence of the item it
   deleted, and raise it too.
 - When the attempts run out without an answer that says whether the write was applied (the
-  later attempts were throttled, or the last attempt itself timed out or got a 5xx), the call
-  raises `WriteOutcomeUnknownError` too, not the last attempt's `ThrottlingError` or
-  `InternalServerError`: those say that nothing was applied, and invite a retry that could
-  apply the write twice. This holds for one attempt as well (`RetryPolicy.none()`), and for
-  transactions, whose later attempts would only return the earlier one's result.
+  later attempts were throttled, or the last attempt itself timed out, got a 5xx or an answer that
+  cannot be read), the call raises `WriteOutcomeUnknownError` too, not the last attempt's
+  `ThrottlingError` or `InternalServerError`: those say that nothing was applied, and invite a retry
+  that could apply the write twice. This holds for one attempt as well (`RetryPolicy.none()`), and
+  for transactions, whose later attempts would only return the earlier one's result.
 
 Table operations follow the same rule, settled by looking at the table:
 
@@ -511,7 +514,8 @@ attempt's error.
 A write that must apply exactly once even when the application repeats it takes a token of
 your own: see [Retrying a request](#retrying-a-request).
 
-`RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout or a lost connection.
+`RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout, a lost connection or
+an answer that cannot be read.
 A write whose attempt may have been applied raises `WriteOutcomeUnknownError` (a
 `TransportError` that is not `.retryable`), which model writes settle by their write id as
 above; reads and batch writes raise the attempt's `TransportError`, which is `.retryable`
