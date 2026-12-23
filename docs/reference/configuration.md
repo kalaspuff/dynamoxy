@@ -303,3 +303,13 @@ It returns the `testing.Fault`: `triggered` (calls affected), `remaining`, `pend
 `fault.cancel()`. Mistakes (a misspelt operation or error shortcut, `times` below 1, a table name
 DynamoDB refuses or one without the client's `table_prefix`) raise `ValueError` before anything is
 stored.
+
+## Environment variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DYNAMOXY_WORKER_THREADS` | one per CPU, at least 2 and at most 4 | Threads that run the I/O of every client of the process (HTTP, TLS, signing, JSON), outside the GIL. A whole number of at least 1; anything else is ignored. Read once, when the process makes its first call. When to change it: [Deployment](../guides/deployment.md#worker-threads) |
+
+The AWS SDK reads its own variables (`AWS_REGION`, `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, ...;
+[Deployment](../guides/deployment.md) has the credential chain). `AWS_SDK_UA_APP_ID` names the application in the
+user agent of its requests (`app/<name>`), next to `lib/dynamoxy/<version>`, which dynamoxy adds.

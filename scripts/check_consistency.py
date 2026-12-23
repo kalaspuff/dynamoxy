@@ -183,6 +183,13 @@ def configuration_reference() -> Iterator[str]:
                 yield f"docs/reference/configuration.md section {section} does not document `{name}`"
         for name in sorted(documented - set(names)):
             yield f"docs/reference/configuration.md section {section} documents unknown parameter `{name}`"
+    variables = docs.pop("Environment variables", "")
+    documented = set(re.findall(r"^\| `(DYNAMOXY_[A-Z_]+)` \|", variables, re.MULTILINE))
+    sources = [*(ROOT / "crates").glob("*/src/**/*.rs"), *(ROOT / "python/dynamoxy").rglob("*.py")]
+    used = {name for path in sources for name in re.findall(r"\"(DYNAMOXY_[A-Z_]+)\"", path.read_text("utf-8"))}
+    for name in sorted(used ^ documented):
+        problem = "does not document" if name in used else "documents unknown variable"
+        yield f"docs/reference/configuration.md section Environment variables {problem} `{name}`"
     for section in sorted(set(docs) - set(CONFIGURATION) - {""}):
         yield f"docs/reference/configuration.md section {section} is not checked: add it to CONFIGURATION"
 
