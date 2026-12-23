@@ -219,8 +219,9 @@ count, such as an idempotency record.
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
 (equal, but its JSON differs). Where the exponent matters, such as prices in an API, quantize in
 a property or the API's response model; `field(validators=...)` and constraints (`min_length`,
-`ge`, ...) run on construction and assignment, not on reads (pydantic's own validators, model
-validators too, do run on reads: an older item that breaks one does not decode; `@dynamoxy.validator` does not): `instance.validate()` checks a read instance.
+`ge`, ...) run on construction and assignment, not on reads (a `PydanticModel` is
+read with all of pydantic's own checks, `Field(ge=0)`, field and model validators: an older item that breaks one does
+not decode; `@dynamoxy.validator` does not run): `instance.validate()` checks a read instance.
 
 Timestamp formats: `"iso"` (default, `2026-10-13T08:48:47.966937+00:00`), `"iso_z"`
 (`2026-10-13T08:48:47.966937Z`, the RFC 3339 style with a `Z` suffix), `"epoch"` and
