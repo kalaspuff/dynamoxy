@@ -151,6 +151,18 @@ class Pending:
     # put() or save() does not have. It is another write than theirs, and they write again.
     guarded: bool = False
 
+    def left(self, current: dict[str, Any] | None) -> bool:
+        """Whether ``current`` is stored as this write left it, so that the instance's next write settles it.
+
+        A put stands for the whole item. An update leaves the other attributes to other writers: its item is
+        known by the write id and the version, also once another application, which leaves both, changed it (#472).
+        """
+        if self.kind == "delete" or self.item is None or current is None:
+            return False
+        if self.kind == "update":
+            return all(self.item.get(name) == current.get(name) for name in ("_wid", "version"))
+        return self.item == current
+
 
 def family(kind: str) -> str:
     return "put" if kind in ("create", "put", "save") else kind
@@ -404,6 +416,12 @@ class InvariantMachine(RuleBasedStateMachine):
             predicted = operation.predict(reference, versions, self.valid)
             errors = predicted.errors if isinstance(predicted, Fails) else ()
             return Fails((dynamoxy.TransactionCanceledError, *errors), "a pending update of the instance was applied")
+        if settling == "refused":
+            predicted = operation.predict(reference, versions)
+            errors = predicted.errors if isinstance(predicted, Fails) else ()
+            return Fails(
+                (dynamoxy.ConditionalCheckFailedError, *errors), "a pending put was applied, and changed since"
+            )
         if settling == "write":
             # The instance's own earlier write is stored (ADR 0044): a put()/save(), or a create()
             # of values changed since, writes the instance's values again on the stored version;
@@ -453,8 +471,10 @@ class InvariantMachine(RuleBasedStateMachine):
 
         An update requires that no pending update did, and so does a put() or save(), which also
         requires that no pending put did once an update is pending (it may have settled the update).
+        The condition names their write ids, which another application's change of the item may leave.
         """
-        landed = {p.kind for p in held.pending if p.item is not None and p.item == current}
+        written = current.get("_wid") if current is not None else None
+        landed = {p.kind for p in held.pending if p.item is not None and p.item.get("_wid") == written}
         if step.kind == "update":
             return "update" in landed
         return step.kind in ("put", "save") and bool(landed) and any(p.kind == "update" for p in held.pending)
@@ -466,7 +486,9 @@ class InvariantMachine(RuleBasedStateMachine):
         values it stored, the same update again, a delete of an item that is gone, a repeat of a write by
         key with a token that was applied); ``"write"``: it writes on the item the earlier write
         left (a create/put/save that settles an update writes that item with the fields changed
-        since the update was called, :attr:`merged`); ``None``: it finds no pending write of its own.
+        since the update was called, :attr:`merged`); ``"refused"``: its condition names the write id of an
+        earlier put, which cannot be settled as another application changed that put's item since; ``None``: it
+        finds no pending write of its own.
         """
         self.merged.pop(id(operation), None)
         self.found.pop(id(operation), None)
@@ -488,9 +510,11 @@ class InvariantMachine(RuleBasedStateMachine):
         kind = family(step.kind)
         if kind == "delete" and current is None:
             return "nothing" if any(p.kind == "delete" for p in held.pending) else None
-        matches = [p for p in held.pending if p.kind != "delete" and p.item is not None and p.item == current]
-        if not matches or current is None:
+        matches = [p for p in held.pending if p.left(current)]
+        if current is None:
             return None
+        if not matches:
+            return "refused" if self.refuses_landed(step, held, current) else None
         match = matches[-1]
         if (
             step.kind in ("put", "save")

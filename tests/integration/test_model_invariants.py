@@ -21,6 +21,7 @@ After every step a raw scan of the table must hold what the reference model hold
 from __future__ import annotations
 
 import dataclasses
+import itertools
 from collections.abc import Awaitable, Iterable, Iterator
 from datetime import datetime
 from typing import Annotated, Any, ClassVar
@@ -939,3 +940,88 @@ def test_a_put_settles_an_earlier_one_that_changed_unique_values(members: Member
     members.fault_next("cancel_after_call_1")
     members.attempt(Operation([members.instance_step("put", held)]))
     members.attempt(Operation([members.instance_step("put", held)]))  # its guards tell it of the first
+
+
+def seen_by_another_application(machine: MemberMachine, member_id: str) -> None:
+    """Adds an attribute that the model does not declare, and leaves the write id and the version."""
+    key = {"member_id": member_id}
+    machine.run(machine.repository.table.update(key, dynamoxy.F("seen_by").set("them")))
+
+
+def test_a_create_settles_a_cut_update_of_an_item_that_another_application_changed(members: MemberMachine) -> None:
+    """The steps of #472: an update is known by its write id, as it leaves the other attributes to other writers."""
+    held = members.project(fields={"email"}, member_id="m1")
+    members.put(held=held)
+    members.fault_next(fault="cancel_after_call_1")
+    members.update(chosen=[Action("set_email", "a@x")], held=held, style="repository", token=False)
+    members.rewrite(chosen=set(), lost=False, page_size=1, races={}, segments=1, strangers={"m1"})
+    before = members.reference
+    members.create(held=held, style="repository")
+    assert members.reference == before, "it wrote nothing"
+    members.consistent()
+
+
+def test_a_put_is_refused_when_another_application_changed_what_a_cut_one_left(members: MemberMachine) -> None:
+    """Once an update is pending, a put may have settled it: the next one must not replace what it cannot settle."""
+    held = Held("held", members.new("m1", Values("a@x")))
+    members.attempt(Operation([members.instance_step("create", held)]))
+    members.fault_next("cancel_after_call_1")
+    members.attempt(Operation([members.instance_step("update", held, chosen=(Action("set_email", "b@x"),))]))
+    members.fault_next("cancel_after_call_2")
+    members.attempt(Operation([members.instance_step("create", held)]))
+    seen_by_another_application(members, "m1")
+    put = Operation([members.instance_step("put", held)])
+    assert members.settling(put, members.run(members.items())[0]) == "refused"
+    members.attempt(put)
+    members.refresh(held)
+    members.attempt(Operation([members.instance_step("put", held)]))
+    members.consistent()
+
+
+PAIRED: tuple[tuple[str, dict[str, Any], bool], ...] = (  # kind, options, in a transaction
+    *((kind, {}, transaction) for kind in ("create", "put", "save", "delete") for transaction in (False, True)),
+    *(
+        ("update", {"chosen": chosen, **options}, transaction)
+        for chosen in ((Action("increment", 1),), (Action("set_email", "b@x"),))
+        for options, transaction in (({}, False), ({}, True), ({"token": True}, False))
+    ),
+    ("update", {"chosen": (Action("set_name", "bo"),), "style": "patch"}, False),
+    ("delete", {"token": True}, False),
+)
+
+
+@pytest.mark.parametrize("machine_class", [MemberMachine, RuledMemberMachine])
+@pytest.mark.parametrize("first", PAIRED, ids=lambda write: f"{write[0]}{'-tx' if write[2] else ''}")
+def test_pairs_of_writes_with_a_change_of_another_application_in_between(
+    machine_class: type[MemberMachine], first: tuple[str, dict[str, Any], bool]
+) -> None:
+    """Every cut write, then every other one twice, on the reference model (#472): enumerated, not drawn."""
+
+    def write(machine: MemberMachine, held: Held, planned: tuple[str, dict[str, Any], bool]) -> None:
+        kind, options, transaction = planned
+        if "token" in options:
+            options = {**options, "token": machine.label("token")}
+        steps = [machine.instance_step(kind, held, **options)]
+        if transaction:
+            other = machine.label("other")
+            values = Values(f"{other}@x")
+            steps.append(Step("create", other, held=Held(other, machine.new(other, values)), values=values))
+        machine.attempt(Operation(steps, transaction=transaction))
+
+    for fault, second in itertools.product([f"cancel_after_call_{nth}" for nth in (1, 2, 3)], PAIRED):
+        machine = machine_class()
+        try:
+            held = Held("held", machine.new("m1", Values("a@x")))
+            machine.attempt(Operation([machine.instance_step("create", held)]))
+            machine.fault_next(fault)
+            write(machine, held, first)
+            if "m1" not in machine.reference:
+                continue  # deleted: there is nothing to change
+            seen_by_another_application(machine, "m1")
+            for _ in range(2):
+                write(machine, held, second)
+            machine.consistent()
+        except AssertionError as error:
+            raise AssertionError(f"{first} cut by {fault}, then {second}") from error
+        finally:
+            machine.teardown()
