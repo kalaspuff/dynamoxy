@@ -162,7 +162,8 @@ dynamoxy.Client(retry=dynamoxy.RetryPolicy.none(), timeout=0.5)                 
 
 `max_attempts` counts the attempts of a request. A managed batch sends what a request left, or what
 failed with a retryable error, again in up to `Client(batch_max_rounds=8)` rounds: a batch without any
-retry needs `batch_max_rounds=1` too.
+retry needs `batch_max_rounds=1` too. A read that got some of its keys and left others goes on without
+counting as a round ([Batches](#batches)).
 
 The delay before retry *r* (the first retry is 1) is random between 0 and
 `min(max_delay, base_delay * 2^(r-1))`. After throttling (a transaction canceled because one
@@ -748,7 +749,10 @@ items with that `TransportError` in `.error`.
 
 ## Batches
 
-Managed batches retry unprocessed items for `batch_max_rounds` rounds. A chunk whose request
+Managed batches retry unprocessed items for `batch_max_rounds` rounds. `BatchGetItem` also leaves keys
+unprocessed when a request asks for more than 1 MB of one partition, or 16 MB in all, and doesn't
+say why it left them. So only a round that read none of its keys counts, and waits as after throttling;
+after one that read some, `batch_get()` asks for the rest at once or after a short delay. A chunk whose request
 fails with a retryable error (throttling, 5xx, a lost connection) after its attempts is sent
 again in the next round, while the other chunks go on. A request that fails with an error that
 is not retried (validation, access denied, a missing table), or with a clock skew error its own

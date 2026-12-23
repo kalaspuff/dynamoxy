@@ -725,6 +725,10 @@ fn index_to_py<'py>(py: Python<'py>, index: &IndexDescription) -> PyResult<Bound
     dict.set_item("index_size_bytes", index.index_size_bytes)?;
     dict.set_item("index_arn", &index.index_arn)?;
     dict.set_item("provisioned_throughput", throughput_to_py(index.provisioned_throughput.as_ref()))?;
+    dict.set_item(
+        "on_demand_throughput",
+        index.on_demand_throughput.map(|value| (value.max_read_request_units, value.max_write_request_units)),
+    )?;
     dict.set_item("backfilling", index.backfilling)?;
     Ok(dict)
 }

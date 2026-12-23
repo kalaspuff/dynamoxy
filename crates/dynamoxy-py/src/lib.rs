@@ -97,6 +97,12 @@ fn is_item_size_message(message: &str) -> bool {
     dynamoxy_core::is_item_size_message(message)
 }
 
+/// Why requests cannot be sent to an endpoint URL, if they cannot.
+#[pyfunction]
+fn endpoint_problem(endpoint: &str) -> Option<String> {
+    dynamoxy_core::config::endpoint_problem(endpoint)
+}
+
 /// The size DynamoDB counts for a stored item, in bytes (attribute names and values), and its
 /// limit: writes check it before any request.
 #[pyfunction]
@@ -197,6 +203,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(unseal, m)?)?;
     m.add_function(wrap_pyfunction!(is_reserved_word, m)?)?;
     m.add_function(wrap_pyfunction!(is_item_size_message, m)?)?;
+    m.add_function(wrap_pyfunction!(endpoint_problem, m)?)?;
     m.add_function(wrap_pyfunction!(item_size, m)?)?;
     m.add_function(wrap_pyfunction!(_check_expressions, m)?)?;
     m.add_function(wrap_pyfunction!(_apply_update, m)?)?;

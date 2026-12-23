@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use serde_json::{Value, json};
+
 use super::*;
+use crate::backend::aws::canned::{Canned, refused};
 use crate::backend::memory::{Fault, FaultKind, MemoryBackend};
 use crate::config::RetryConfig;
 use crate::error::CancellationReason;
@@ -866,6 +869,152 @@ async fn keys_left_by_the_response_size_limit_are_requested_again_at_once() {
     assert!(kinds(&client).iter().all(|kind| *kind != EventKind::BatchUnprocessed));
 }
 
+/// A table `items` with a sort key, holding `count` items of 200 KB in partition `p`.
+async fn client_with_large_partition(
+    config: ClientConfig,
+    count: usize,
+) -> (Client, BTreeMap<String, KeysAndAttributes>) {
+    let client = Client::memory(config, None).unwrap();
+    client.events().set_enabled(EventKind::ALL);
+    let mut table = table_input("items", false);
+    table.key_schema.sort_key = Some("sk".into());
+    table.attribute_definitions.push(AttributeDefinition { name: "sk".into(), attribute_type: ScalarType::N });
+    client.create_table(table).await.result.unwrap();
+    client.wait_for_table("items", true, Duration::from_secs(5)).await.unwrap();
+    let data = AttributeValue::s("x".repeat(200 * 1024));
+    let key = |index: usize| [("pk", AttributeValue::s("p")), ("sk", AttributeValue::n(index as i64))];
+    let writes = (0..count)
+        .map(|index| {
+            let mut large = item(key(index));
+            large.insert("data".into(), data.clone());
+            ("items".to_owned(), WriteRequest::Put(large))
+        })
+        .collect();
+    assert!(client.batch_write(writes, ReturnConsumedCapacity::None).await.result.unwrap().unprocessed.is_empty());
+    kinds(&client);
+    let keys = KeysAndAttributes { keys: (0..count).map(|index| item(key(index))).collect(), ..Default::default() };
+    (client, BTreeMap::from([("items".to_owned(), keys)]))
+}
+
+#[tokio::test(start_paused = true)]
+async fn keys_left_by_the_limit_of_a_partition_are_requested_again_at_once() {
+    let (client, request) = client_with_large_partition(ClientConfig { batch_max_rounds: 1, ..config() }, 100).await;
+    let started = Instant::now();
+    let call = client.batch_get(request, ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!(result.items["items"].len(), 100, "although each response stopped at 1 MB of the partition");
+    assert!(result.unprocessed.is_empty());
+    assert_eq!(call.stats.requests, 17);
+    assert_eq!(started.elapsed(), Duration::ZERO, "no backoff");
+    assert!(kinds(&client).iter().all(|kind| *kind != EventKind::BatchUnprocessed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_cut_in_its_last_round_names_the_limit_that_cut_it() {
+    let slow = |operation: &str| Fault {
+        operation: Some(operation.into()),
+        table: None,
+        kind: FaultKind::Latency(Duration::from_millis(300)),
+        times: None,
+        after: 0,
+    };
+    let retry = RetryConfig { total_timeout: Some(1.0), ..config().retry };
+    let config = ClientConfig { batch_max_rounds: 1, retry, ..config() };
+    let (client, request) = client_with_large_partition(config, 100).await;
+    let backend = client.memory_backend().unwrap();
+    client.events().drain(1000);
+
+    // Three requests get a part of the keys each, and the fourth is cut off.
+    backend.inject_fault(slow("BatchGetItem")).unwrap();
+    let result = client.batch_get(request, ReturnConsumedCapacity::None).await.result.unwrap();
+    assert!(!result.unprocessed.is_empty() && !result.items["items"].is_empty());
+    let events = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["total_timeout"]);
+
+    backend.inject_fault(Fault { kind: FaultKind::Latency(Duration::from_secs(5)), ..slow("BatchWriteItem") }).unwrap();
+    let result = client.batch_write(puts("items", "w", 1), ReturnConsumedCapacity::None).await.result.unwrap();
+    assert_eq!(result.unprocessed.len(), 1);
+    let events = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["total_timeout"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_projection_that_hides_the_size_of_what_was_read_is_no_throttling() {
+    let (client, mut request) =
+        client_with_large_partition(ClientConfig { batch_max_rounds: 1, ..config() }, 100).await;
+    request.get_mut("items").unwrap().projection_expression = Some("sk".into());
+    let started = Instant::now();
+    let call = client.batch_get(request, ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!((result.items["items"].len(), result.unprocessed.len()), (100, 0));
+    assert_eq!(call.stats.requests, 17);
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(16 * 10), "no hot loop: {waited:?}");
+    assert!(waited <= Duration::from_millis(16 * 11), "nor the backoff after throttling: {waited:?}");
+}
+
+/// One table is read, and the other stays unprocessed for as long as it is throttled.
+#[tokio::test(start_paused = true)]
+async fn keys_of_a_throttled_table_back_off_when_the_other_tables_were_read() {
+    let retry = RetryConfig { throttle_base_delay: 1e6, throttle_max_delay: 1e6, ..config().retry };
+    let client = client_with_table(ClientConfig { batch_max_rounds: 3, retry, ..config() }).await;
+    create_table(&client, "orders").await;
+    let mut writes = puts("items", "i", 30);
+    writes.extend(puts("orders", "o", 5));
+    client.batch_write(writes, ReturnConsumedCapacity::None).await.result.unwrap();
+    client
+        .memory_backend()
+        .unwrap()
+        .inject_fault(Fault {
+            operation: Some("BatchGetItem".into()),
+            table: Some("orders".into()),
+            kind: FaultKind::Unprocessed,
+            times: None,
+            after: 0,
+        })
+        .unwrap();
+    client.events().drain(1000);
+    let mut request = keys("items", "i", 30);
+    request.extend(keys("orders", "o", 5));
+    let started = Instant::now();
+    let call = client.batch_get(request, ReturnConsumedCapacity::None).await;
+    let result = call.result.unwrap();
+    assert_eq!((result.items["items"].len(), result.unprocessed["orders"].keys.len()), (30, 5));
+    assert_eq!(call.stats.requests, 4, "the round that read items is none of the three");
+    assert!(started.elapsed() > Duration::from_secs(10), "the two rounds after it back off as after throttling");
+    let events = client.events().drain(1000);
+    assert_eq!(of(&events, EventKind::BatchUnprocessed, "round"), ["1", "1", "2"]);
+    assert_eq!(of(&events, EventKind::BatchUnprocessed, "count"), ["5", "5", "5"]);
+    assert_eq!(of(&events, EventKind::BatchIncomplete, "reason"), ["batch_max_rounds"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_batches_add_up_the_capacity_of_each_index_and_table() {
+    let client = active_client(&[table_input("things", true)]).await;
+    let writes = (0..30)
+        .map(|index| {
+            let item = item([("pk", AttributeValue::s(format!("k{index}"))), ("g", AttributeValue::s("g"))]);
+            ("things".to_owned(), WriteRequest::Put(item))
+        })
+        .collect();
+    let result = client.batch_write(writes, ReturnConsumedCapacity::Indexes).await.result.unwrap();
+    let [capacity] = result.consumed_capacity.as_slice() else { panic!("{:?}", result.consumed_capacity) };
+    assert_eq!(capacity.capacity_units, 60.0);
+    assert_eq!(capacity.table.unwrap().capacity_units, 30.0, "of two requests");
+    let index = capacity.global_secondary_indexes["by_g"];
+    assert_eq!((index.capacity_units, index.write_capacity_units, index.read_capacity_units), (30.0, 30.0, 0.0));
+    let local = Capacity { capacity_units: 2.0, read_capacity_units: 2.0, write_capacity_units: 0.0 };
+    let report = ConsumedCapacity {
+        table_name: "t".into(),
+        local_secondary_indexes: BTreeMap::from([("by_time".to_owned(), local)]),
+        ..Default::default()
+    };
+    let mut totals = BTreeMap::new();
+    merge_capacity(&mut totals, vec![report.clone(), report]);
+    assert_eq!(totals["t"].local_secondary_indexes["by_time"].read_capacity_units, 4.0);
+    assert_eq!(totals["t"].table, None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn closed_clients_refuse_calls() {
     let client = client_with_table(config()).await;
@@ -1146,6 +1295,88 @@ async fn a_table_an_attempt_created_settles_a_lost_create_table_response() {
     let call = client.create_table(table_input("tallies", false)).await;
     assert!(unknown_message(&call).contains("describing the table to find out failed"), "{:?}", call.result);
     assert!(kinds(&client).contains(&EventKind::RequestOutcomeUnknown));
+}
+
+/// A client of the AWS adapter that gets these answers.
+async fn canned_client(answers: Vec<(u16, Value)>) -> (Client, Canned) {
+    let (backend, canned) = Canned::backend(answers).await;
+    (Client::with_backend(Arc::new(backend), config()).unwrap(), canned)
+}
+
+/// DynamoDB's description of [`table_input`] without indexes, in `status`.
+fn described(name: &str, status: &str) -> (u16, Value) {
+    let table = json!({
+        "TableName": name,
+        "TableStatus": status,
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+    });
+    (200, json!({"Table": table}))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_table_being_deleted_is_not_the_one_a_lost_create_table_made() {
+    for (status, ours) in [("DELETING", false), ("CREATING", true), ("ACTIVE", true)] {
+        let answers = vec![
+            refused(500, "InternalServerError"),
+            refused(400, "ResourceInUseException"),
+            described("things", status),
+        ];
+        let (client, canned) = canned_client(answers).await;
+        let result = client.create_table(table_input("things", false)).await.result;
+        assert_eq!(canned.requests().len(), 3);
+        if ours {
+            assert_eq!(result.unwrap().table_status.as_str(), status);
+        } else {
+            assert_eq!(result.unwrap_err().kind(), Some(ErrorKind::ResourceInUse));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_demand_limits_an_index_does_not_show_were_not_set() {
+    let limits = |read: Option<i64>, write: Option<i64>| crate::types::OnDemandThroughput {
+        max_read_request_units: read,
+        max_write_request_units: write,
+    };
+    // (requested, described, whether the description shows what was requested)
+    let cases = [
+        (limits(Some(100), Some(50)), json!(null), false),
+        (limits(Some(100), Some(50)), json!({"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 40}), false),
+        (limits(Some(100), Some(50)), json!({"MaxReadRequestUnits": 90, "MaxWriteRequestUnits": 50}), false),
+        (limits(Some(100), Some(50)), json!({"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}), true),
+        (limits(Some(100), None), json!({"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}), true),
+        (limits(Some(-1), None), json!(null), true),
+        (limits(Some(-1), None), json!({"MaxReadRequestUnits": 100}), false),
+    ];
+    for of_index in [true, false] {
+        for (requested, shown, applied) in &cases {
+            let (_, mut description) = described("things", "ACTIVE");
+            let mut index = json!({"IndexName": "by_g", "IndexStatus": "ACTIVE"});
+            let holder = if of_index { &mut index } else { &mut description["Table"] };
+            holder["OnDemandThroughput"] = shown.clone();
+            description["Table"]["GlobalSecondaryIndexes"] = json!([index]);
+            let answers =
+                vec![refused(500, "InternalServerError"), refused(400, "ValidationException"), (200, description)];
+            let (client, _) = canned_client(answers).await;
+            let mut input = UpdateTableInput { table_name: "things".into(), ..Default::default() };
+            if of_index {
+                input.global_secondary_index_updates.push(GlobalSecondaryIndexUpdate::Update {
+                    index_name: "by_g".into(),
+                    provisioned_throughput: None,
+                    on_demand_throughput: Some(*requested),
+                });
+            } else {
+                input.on_demand_throughput = Some(*requested);
+            }
+            let result = client.update_table(input).await.result;
+            if *applied {
+                assert!(result.is_ok(), "{requested:?} {shown} {result:?}");
+            } else {
+                assert_eq!(result.unwrap_err().kind(), Some(ErrorKind::Validation), "{requested:?} {shown}");
+            }
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
