@@ -537,8 +537,7 @@ dynamoxy.set_default_client(None)  # clears it
   there does not reach request handlers, which run in other tasks. Tests use a `use()` block per
   test (section 16), never the process-wide default.
 - Repository subclasses (`UserRepository(client)`), transactions, batch writers and
-  `client.table()` keep taking the client explicitly. Pass clients explicitly where an
-  application has several.
+  `client.table()` keep taking the client explicitly.
 
 ### Queries
 
@@ -636,7 +635,7 @@ short) and for models with an entity type or unique attributes (whose reads carr
 dynamoxy adds); only the items returned are decoded.
 
 `.prefetch(pages=1)` makes iteration, `pages()` and `all()` request up to `pages` pages ahead of your
-loop's work, with the same results, cursors and errors.
+loop's work.
 
 One stored item that does not decode raises `ItemDecodeError` and stops a query, scan or
 `batch_get()`, before any item of its page is returned. Jobs that must read the others pass a
@@ -1496,7 +1495,7 @@ def upgrade(member: Member) -> Member | None:
     if member.plan is not None:
         return None  # nothing to do: an item may be given again
     member.plan = "free"
-    return member  # the instance given, changed (not a copy())
+    return member  # the instance given, changed (not a copy()); written when it stores differently
 
 
 def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Member | None:
@@ -1514,7 +1513,8 @@ print(result.read, result.written, result.skipped, result.failed)
 ```
 
 - For a dry run, return `None` in the transform and in `on_decode_error`, and count there. Items written get a new `updated_at()`, unless `keep_updated_at=True`.
-- Store `progress.cursor` in `on_progress` (sync or async); after a crash, `rewrite(..., after=cursor)` continues. It
+- Store the `cursor` of the `RewriteResult` that `on_progress` (sync or async) is given after each page, which may hold
+  no item of the model (guard items); after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: functions must bear running twice on one.
 - The function changes the instance and returns it, and must not write that same item in another way
   (`save()`, an update by key, a transaction, a batch): it could be given the item again, up to 8 times.
@@ -1548,7 +1548,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `connection_idle_timeout` | `30.0` | Idle connections closed after this, so none that a frozen Lambda environment lost is reused (in Lambda, `await client.wait_for_hooks()` before each invocation's `asyncio.run()` ends, so async event hooks finish) |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths (with `batch_max_rounds=1` for managed batches); more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | The time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
-| `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left (`with ... as d`: `d.remaining`). Of nested blocks the earliest end counts |
+| `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left (`with ... as d`: `d.remaining`, `None` before the block). Of nested blocks the earliest end counts |
 | `RetryPolicy(budget=..., throttle_base_delay=..., throttle_max_delay=...)` | `500`, `1.0`, `20.0` | The client-wide retry budget (retries stop when an outage spends it; conflicts on a hot item take nothing from it; `None` disables it) and the longer backoff after throttling and between rounds of unprocessed batch items |
 | `cursor_secret` | none | Seal cursors in web APIs (section 4, "Pagination") |
 | `table_prefix`, `table_names` | none | Environments sharing an account (section 10) |
@@ -1566,7 +1566,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
   conflicts, replicated write conflicts of global tables, too many control-plane operations at
   once (`LimitExceededException`, with throttling's backoff; not the one online index a table
   builds at a time) and timeouts. A signature refused because the host's clock is off is retried
-  once, at once (the AWS SDK corrects its clock from the response). Conditional and validation
+  once, at once. Conditional and validation
   failures are never retried.
 - A failure to connect (refused, DNS, TLS, no file descriptors, a timeout while connecting) sent
   nothing: every write is sent again after it, increments too.
@@ -1814,7 +1814,7 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   create tables at once, without awaiting (`ACTIVE`, TTL enabled); `testing.clear(client_or_store)` empties every table and keeps its definition, and
   `testing.reset(...)` deletes the tables too.
 - `testing.inject_fault(client, operation="PutItem", error="throttling", times=2)`: throttling,
-  server errors, latency (`latency=0.5`), unprocessed batch items (`unprocessed=True`) and
+  server errors (`"internal"`), latency (`latency=0.5`), unprocessed batch items (`unprocessed=True`) and
   lost responses of applied writes (`lose_response=True`) and refused connections, which send
   nothing (`refuse_connection=True`), one kind in a call; `error="conflict"` on `TransactWriteItems` cancels a
   transaction as another writer's does. Faults belong to the store, so every client of it
@@ -1822,7 +1822,7 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   `testing.clear_faults(client)` drops the rest. `inject_fault()` returns the fault
   (`fault.triggered` calls affected, `fault.pending`, `fault.cancel()`), and
   `testing.pending_faults(client)` lists those still waiting: assert that a fault fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
-  `table=User` names a model's table. Misspelt names and `times=0` raise `ValueError`. A lost response followed by throttling
+  `table=User` names a model's table. A lost response followed by throttling
   of every retry (`times=3`) makes an unknown outcome, which a model write settles by a `GetItem`:
   throttle that too (`times=None`) for a `WriteOutcomeUnknownError` (section 13; writes with guard items of `unique` fields are
   one `TransactWriteItems`: inject the faults on that operation).
