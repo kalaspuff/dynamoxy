@@ -528,6 +528,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - An `after_save` hook that raised a plain `ConditionalCheckFailedError` (of a write of its own) on
   a model with unique attributes was taken for a conflict of the write it followed, which was made
   again with its hooks, several times. The hook's error is raised after the one write.
+- `dynamoxy.deadline()` takes a time below 0 as a deadline that has passed. The time a Lambda
+  invocation has left, less a margin, is below 0 when little is left, and the `ValueError` it raised
+  ended the handler with the whole batch failed: calls in the block now raise the retryable
+  `TransportError` of a passed deadline, and are not sent.
 
 ### Performance
 

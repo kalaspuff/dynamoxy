@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import threading
 import time
@@ -12,7 +13,7 @@ import warnings
 import weakref
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 from dynamoxy import _core, _utils
@@ -37,7 +38,6 @@ from dynamoxy.telemetry import Collector, Telemetry, TelemetryRecorder, active_c
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
-    from datetime import timedelta
     from types import TracebackType
 
     from dynamoxy.batch import BatchWriter
@@ -1577,10 +1577,13 @@ def deadline(seconds: float | timedelta) -> Deadline:
         with dynamoxy.deadline(context.get_remaining_time_in_millis() / 1000 - 0.5):
             await Order.create(order_id="o1", total=10)
 
+    Below 0, as the time left less a margin can be, the deadline has passed: no call is sent.
+
     Raises:
-        ValueError: ``seconds`` is negative or not finite.
+        ValueError: ``seconds`` is not finite.
     """
-    return Deadline(_utils.seconds(seconds, "deadline", allow_zero=True))
+    left = seconds.total_seconds() if isinstance(seconds, timedelta) else seconds
+    return Deadline(_utils.seconds(0.0 if left < 0 and math.isfinite(left) else left, "deadline", allow_zero=True))
 
 
 def set_default_client(client: Client | None) -> None:

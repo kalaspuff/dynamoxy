@@ -87,9 +87,21 @@ async def test_nested_deadlines_keep_the_earliest() -> None:
     assert not block.expired
     with block, pytest.raises(RuntimeError, match="active already"):
         block.__enter__()
-    for value in (-1, float("nan"), float("inf")):
+    for value in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError, match="deadline must be"):
             dynamoxy.deadline(value)
+
+
+@pytest.mark.parametrize("seconds", [-0.2, timedelta(seconds=-3)])
+async def test_a_deadline_below_zero_has_passed(
+    client: dynamoxy.Client, events: dynamoxy.Repository[Event], seconds: float | timedelta
+) -> None:
+    # The time an invocation has left, less a margin, is below 0 when little is left: its calls
+    # end as at any deadline, with an error the handler expects.
+    with dynamoxy.deadline(seconds) as block:
+        assert (block.expired, block.remaining) == (True, 0)
+        with pytest.raises(dynamoxy.TransportError, match="not sent: the call's deadline passed"):
+            await events.put(Event(stream="s", seq=1, kind="a"))
 
 
 async def test_a_write_cut_by_its_deadline_has_an_unknown_outcome() -> None:
