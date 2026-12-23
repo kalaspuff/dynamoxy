@@ -10,18 +10,19 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [0.9.0] - Unreleased
 
-This release makes dynamoxy's defaults safe for a production service, after a review of its
-retries, timeouts, inputs and stored keys. Calls are bounded (a retry budget, a backoff for
-throttling, `total_timeout`, `max_connections`), inputs from requests fail as `ValidationError`
-before any request, cursors can be sealed, and unknown outcomes of more writes settle by
-themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
+This release makes dynamoxy's defaults safe for a production service, after a review of its retries,
+timeouts, inputs and stored keys. Calls are bounded (a retry budget, a backoff for throttling,
+`total_timeout`, `max_connections`), inputs from requests fail as `ValidationError` before any request,
+cursors can be sealed, and unknown outcomes of more writes settle by themselves. New are `rewrite()` for
+migrations of stored items, `patch()` for updates from a request's body, and reads by key that type
+checkers check. It has breaking changes: read [Upgrading](CHANGELOG.md#upgrading-to-090) first.
 
 ### Upgrading to 0.9.0
 
 Items that 0.8.1 stored read, and are written back, byte for byte as before: every codec, key
 template, guard item, version and timestamp format was compared, in both directions. No migration is
 needed, and 0.8.1 and 0.9.0 can work on one table while you deploy, or roll back, except as said
-under [During the deploy](#during-the-deploy). Follow the notes from top to bottom; the first list
+under [During the deploy](CHANGELOG.md#during-the-deploy). Follow the notes from top to bottom; the first list
 is what no error, warning or type checker will tell you.
 
 #### What changes without an error
@@ -38,7 +39,7 @@ is what no error, warning or type checker will tell you.
   Where a client could reuse a key for another request, or ask again for one that was refused,
   create a record of the request in the transaction instead. A record does not know what a
   transaction with a token did: before you replace tokens by records, drain the queue as under
-  [During the deploy](#during-the-deploy)
+  [During the deploy](CHANGELOG.md#during-the-deploy)
   ([retrying a request](docs/guides/errors-and-retries.md#retrying-a-request),
   [ADR 0056](docs/adr/0056-what-a-used-token-says.md)).
 - **A batch writer whose `async with` block raised sends nothing more by itself.** Writes queued on
@@ -66,6 +67,9 @@ is what no error, warning or type checker will tell you.
   as they are stored and read. The instance you wrote kept the fraction until it was read again.
 - **After a transaction's `update()` of an instance without a version, dynamoxy reads the item**
   (one more consistent `GetItem`), so the instance shows other writers' changes.
+- **`create_tables(..., exist_ok=True)` enables Time to Live on an existing table that has none**, for a
+  model with a `ttl()` field: DynamoDB then deletes the items whose time has passed. It left such a
+  table alone. `ensure_tables()` enabled it already.
 - **Hooks of the core's events (`request.*`, `batch.*`) no longer see the `dynamoxy.use()` client of
   a request.** Model calls in them use the default client, or raise `RuntimeError`, which is
   reported as `hook.failed`: give them a client.
@@ -117,8 +121,8 @@ where it answered 400. `ValidationError` is not a `ValueError`.
   ([ADR 0030](docs/adr/0030-refused-key-values-raise-validation-error.md),
   [0034](docs/adr/0034-query-mistakes-raise-dynamodbs-error-before-the-request.md),
   [0041](docs/adr/0041-the-last-refused-keys-raise-validation-error.md)). Values that DynamoDB
-  cannot store raise it too, in transactions, batches and cursors, where they raised `TypeError` or
-  `ValueError`.
+  cannot store raise it too in transactions, `batch_get()` keys and transactions or batches of PartiQL
+  statements, where they raised `TypeError` (`ValueError` for a NaN in a key).
 - **`WriteOutcomeUnknownError` is no longer a `TransportError`**, so that code which tries again
   after connection trouble does not apply a write twice. Handle it by itself: repeat the call with
   the same `token=`, or read the item, and answer a 504 rather than a 503. Where the two shared a
@@ -304,12 +308,15 @@ Once no 0.8.1 process is left:
   `WriteOutcomeUnknownError` for a write that may have been applied). Prefer it to
   `asyncio.timeout()`, which neither settles nor records the call
   ([errors and retries](docs/guides/errors-and-retries.md#timeouts)).
-- A client-wide retry budget, `RetryPolicy(budget=500)`, as in the AWS SDKs' standard retry mode:
-  a retry after throttling takes 5 tokens, any other 14, a success gives them back, and with too
-  few left calls stop retrying (`request.gave_up` with `reason="retry_budget"`), so an outage is
-  not multiplied by `max_attempts`. `RetryPolicy(throttle_base_delay=1.0, throttle_max_delay=20.0)`
-  is the backoff after throttling (a transaction canceled by throttling included) and between a
-  managed batch's rounds ([ADR 0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)).
+- A client-wide retry budget, `RetryPolicy(budget=500)`, as in the AWS SDKs' standard retry mode: a retry
+  after throttling takes 5 tokens, one after a conflict on an item none, any other 14, a success gives
+  them back, and with too few left calls stop retrying (`request.gave_up` with `reason="retry_budget"`),
+  so an outage is not multiplied by `max_attempts`. `RetryPolicy(throttle_base_delay=1.0,
+  throttle_max_delay=20.0)` is the backoff after throttling (a transaction canceled by throttling
+  included) and between a managed batch's rounds ([ADR
+  0033](docs/adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md), [ADR
+  0051](docs/adr/0051-conflicts-take-nothing-from-the-retry-budget.md), [a hot
+  item](docs/guides/errors-and-retries.md#a-hot-item), #411).
 - `Client(max_connections=128)` bounds a client's requests in flight and so its HTTP
   connections (before, a burst of 500 calls opened 500); waits of 100 ms or longer emit
   `request.queued`, and a wait ends after the attempt's `timeout`.
@@ -386,28 +393,29 @@ Once no 0.8.1 process is left:
   handler with a wrong `table_prefix` or `table_names` answered that it had handled every record. A
   function that reads other tables' records on purpose keeps it out of the logs with
   `LoggingConfig(disabled=("stream.table_skipped",))`.
-- `Repository.rewrite(transform, segments=..., max_read_units=..., on_progress=...)` for backfills
-  and migrations: it saves what `transform` returns for each stored item, in parallel segments, and
-  continues from its last cursor after a crash without missing an item. Only the attributes that changed are written,
-  and nothing for an item that did not change. No change of another writer
-  is lost and no item it deletes comes back, with or without a version, dynamoxy's or not: the item
-  is compared with what was read, and attributes that no field declares stay. `keep_updated_at=True` leaves
-  `updated_at()` as it is; `on_decode_error` may return an item converted, which replaces the one that does not decode. It returns a `RewriteResult` and emits `rewrite.progress`,
-  `rewrite.finished` and `item.rewrite_failed`
-  ([ADR 0049](docs/adr/0049-rewriting-stored-items.md), [ADR 0057](docs/adr/0057-edits-write-what-changed.md),
+- `Repository.rewrite(transform, segments=..., max_read_units=..., on_progress=...)` for backfills and
+  migrations: it saves what `transform` returns for each stored item, in parallel segments, and continues
+  from its last cursor after a crash without missing an item. Only the attributes that changed are
+  written, and nothing for an item that did not change. No change of another writer is lost and no item it
+  deletes comes back, with or without a version, dynamoxy's or not: the item is compared with what was
+  read, and attributes that no field declares stay. `keep_updated_at=True` leaves `updated_at()` as it is;
+  `on_decode_error` may return an item converted, which replaces the one that does not decode. It returns
+  a `RewriteResult` and emits `rewrite.progress`, `rewrite.finished` and `item.rewrite_failed` ([ADR
+  0049](docs/adr/0049-rewriting-stored-items.md), [ADR 0057](docs/adr/0057-edits-write-what-changed.md),
   [rewriting stored items](docs/guides/patterns.md#rewriting-stored-items), #194, #412).
-- `Repository.patch(target, values, fields=...)` updates an item from a dict, as a PATCH request's body
-  or an admin form gives it. Unknown names, keys and the fields key templates use, derived, automatic and
+- `Repository.patch(target, values, fields=...)` updates an item from a dict, as a PATCH request's body or
+  an admin form gives it. Unknown names, keys and the fields key templates use, derived, automatic and
   immutable fields, names outside `fields=` and invalid values raise one `ValidationError` that lists them
   all, before any request; values are validated as assignments (pydantic's conversions and aliases
-  included), `None` empties optional fields only, nested objects are replaced, and `{}` writes nothing
-  and returns the item. `fields=` is required; `dynamoxy.ALL_FIELDS` allows every field an update can
-  change. It writes through `update()`; `patch_actions()` gives the actions for a transaction. For a model with rules of
-  the whole item (model validators) or `before_save` hooks it reads the item, assigns the values and calls `save()`, which
-  writes what changed only while the item is the one that was read: `after_save` hooks run, and `upsert=` and `token=` raise `TypeError`
-  ([ADR 0050](docs/adr/0050-partial-updates-from-data-and-from-an-instance.md),
-  [ADR 0057](docs/adr/0057-edits-write-what-changed.md),
-  [partial updates](docs/guides/writing-data.md#partial-updates-from-a-dict), #193, #422).
+  included), `None` empties optional fields only, nested objects are replaced, and `{}` writes nothing and
+  returns the item. `fields=` is required; `dynamoxy.ALL_FIELDS` allows every field an update can change.
+  It writes through `update()`; `patch_actions()` gives the actions for a transaction. For a model with
+  rules of the whole item (model validators) or `before_save` hooks it reads the item, assigns the values
+  and calls `save()`, which writes what changed only while the item is the one that was read: `after_save`
+  hooks run, and `upsert=` and `token=` raise `TypeError` ([ADR
+  0050](docs/adr/0050-partial-updates-from-data-and-from-an-instance.md), [ADR
+  0057](docs/adr/0057-edits-write-what-changed.md), [partial
+  updates](docs/guides/writing-data.md#partial-updates-from-a-dict), #193, #422).
 - `dynamoxy.changes(instance)` gives the update actions for what changed on a loaded instance, in place
   too: `await user.update(*dynamoxy.changes(user))` stores what `save()` would, validators and
   `before_save` hooks included, and leaves the fields that other writers changed alone
@@ -455,10 +463,9 @@ Once no 0.8.1 process is left:
   (a bare `dynamoxy.Condition` stays any model's). Nothing changes at runtime ([ADR
   0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 - **typing:** `== None` and `!= None` are conditions of every model field, not only of fields that
-  can be `None` (they ask whether the item has the attribute, as at runtime; a `filter()` refused
-  them), and `testing.ClientOptions` is a closed `TypedDict` (PEP 728), so ty refuses a misspelled
-  option of `testing.memory_client()` too ([ADR
-  0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
+  can be `None` (they ask whether the item has the attribute, as at runtime), and
+  `testing.ClientOptions` is a closed `TypedDict` (PEP 728), so ty refuses a misspelled option of
+  `testing.memory_client()` too ([ADR 0045](docs/adr/0045-a-type-complete-api-for-strict-applications.md)).
 - [**breaking**] **typing:** a `default_factory=` of `field()` or `ttl()` that takes the other
   fields' values gets them typed `dict[str, object]` (mypy, pyrefly and ty left the lambda's
   parameter untyped, and its result passed as `Any`): narrow a value with `cast()`
@@ -475,7 +482,7 @@ Once no 0.8.1 process is left:
   Order.order_id.eq("o1"))`, so that pyright, mypy, pyrefly and ty refuse a misspelled field, a value
   of another type and another model's field; all of them type-checked before. `eq()` returns a
   `dynamoxy.KeyValue`, which writes by key take too. Plain values and keyword arguments are deprecated
-  (see [Upgrading](#upgrading-to-090)). Error messages about keys name the new form, values are
+  (see [Upgrading](CHANGELOG.md#upgrading-to-090)). Error messages about keys name the new form, values are
   validated as before, and an override of `Repository.update()` that types its target must accept
   `KeyValue` ([ADR 0047](docs/adr/0047-typed-key-values.md), #335).
 - Key values name the model of a transaction's `update()` and `delete()` and of the batch writer's
@@ -484,30 +491,24 @@ Once no 0.8.1 process is left:
 - A stored key may be any `Mapping` wherever it is typed as one: `batch_get()` and writes by key
   took a `dict` only.
 - `batch_put()` and `batch_writer()` store a new write id (`_wid`) in each item, as every other model
-  write does. They kept the one of the loaded item, by which `rewrite()` could not tell that the item
-  had been written ([ADR 0016](docs/adr/0016-writes-store-a-write-id.md), #194).
+  write does. They kept the one of the loaded item, which did not show that the item had been
+  written since ([ADR 0016](docs/adr/0016-writes-store-a-write-id.md), #194).
 - `testing.inject_fault(client, error="conflict")` cancels a transaction, as DynamoDB does: the
   commit raises `TransactionCanceledError` (`.retryable`, with the reason `TransactionConflict` for
   the first operation on the fault's table) where it raised `TransactionConflictError`, which no
   transaction meets in production. Other calls raise `TransactionConflictError` as before.
-- Retries after a conflict (`TransactionConflictException`, a transaction canceled only by conflicts,
-  a replicated write conflict) take nothing from the client's retry budget. About 35 of them, on one
-  popular item, emptied it, and then no call of the client retried, on other items either. They are
-  bounded by `max_attempts` and the backoff, and the errors guide says what an application does about
-  [a hot item](docs/guides/errors-and-retries.md#a-hot-item)
-  ([ADR 0051](docs/adr/0051-conflicts-take-nothing-from-the-retry-budget.md), #411).
 - Requests to AWS name dynamoxy in their user agent (`lib/dynamoxy/<version>`), so that CloudTrail and
   support cases tell its calls apart; nothing about the application is added, and a name set with
   `AWS_SDK_UA_APP_ID` stays. The SDK's defaults are pinned to a dated behavior version, which an SDK
   upgrade no longer changes. `DYNAMOXY_WORKER_THREADS`, the number of I/O threads, is documented
   ([deployment](docs/guides/deployment.md#worker-threads)) (#180).
 - [**breaking**] `ItemDecodeError`, and with it `StreamRecordError`, derives from `DynamoxyError` instead of
-  `ValidationError` (see [Upgrading](#upgrading-to-090)). A codec that refuses a stored value with
+  `ValidationError` (see [Upgrading](CHANGELOG.md#upgrading-to-090)). A codec that refuses a stored value with
   dynamoxy's `ValidationError` makes the item undecodable (`ItemDecodeError`), and an update that sets a
   nested object which would not read back raises `ValidationError` naming the field, where it raised an
   `ItemDecodeError` about a "stored" value.
 - [**breaking**] `WriteOutcomeUnknownError` derives from `DynamoxyError` instead of `TransportError` (see
-  [Upgrading](#upgrading-to-090)). The guides show a handler that answers it with a 504.
+  [Upgrading](CHANGELOG.md#upgrading-to-090)). The guides show a handler that answers it with a 504.
 
 ### Deprecated
 
@@ -553,7 +554,7 @@ Once no 0.8.1 process is left:
 
 ### Fixed
 
-- An update by key, or a `patch()`, of a model with a `version()` that was sent again after a lost answer could
+- An update by key of a model with a `version()` that was sent again after a lost answer could
   make a later `save()` or `update()` replace another writer's change without a `VersionConflictError`, or
   apply an update twice: its second attempt put the version of the first back on an item that had been written
   in between. Each attempt stores a version of its own
@@ -572,18 +573,6 @@ Once no 0.8.1 process is left:
   segments filled the limit before it reached the reader, and returned the items as if nothing
   had happened. It now raises it, as a read without background tasks does. Found by running the
   e2e tests on Windows.
-- A `save()`, `put()`, `create()`, `update()` or `delete()` of an instance that settles its own
-  earlier write, cut after it was sent (a timeout, `dynamoxy.deadline()`, a cancelled task), ran
-  its `before_save`, `before_update` or `before_delete` hooks twice in one call: once for the
-  write that found the earlier one applied and again for the write made on top of it. A hook
-  that counts or appends stored the change twice. They now run once per call, as the `after_*`
-  hooks already did ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)).
-- `update(token=...)` and `delete(token=...)` of an instance whose own earlier write was cut
-  after it was sent and applied raised `VersionConflictError` for that write. They now settle it
-  as the same calls without a token do: the same update returns without applying its actions
-  twice, another update or the delete is made on the item the earlier write left, with the
-  token, and a delete after a cut delete returns as deleted.
-
 - A cursor of another query of the same partition (a members listing's cursor given to the
   projects listing of one tenant, or to a query of another sort key range) was sent, and
   DynamoDB refused it with a `ValidationError` that APIs answered as a server error. A cursor
@@ -616,9 +605,9 @@ Once no 0.8.1 process is left:
   (`email_key = field(template="EMAIL#{tenant_id}#{email}", unique=True)`) rendered the attribute
   again but left its guard item behind: the new value was not reserved and the old one stayed
   taken. The update moves the guard now, as `save()` did.
-- A value DynamoDB cannot store (a NaN, a number out of range) in a transaction, a batch, a
-  batch writer, a PartiQL statement or a cursor raised `TypeError` or `ValueError` where the same
-  value in a `put()` raised `ValidationError`; all raise `ValidationError` now (#304).
+- A value DynamoDB cannot store (a NaN, a number out of range) in a transaction, a `batch_get()` key
+  or a transaction or batch of PartiQL statements raised `TypeError` (`ValueError` for a NaN in a key)
+  where the same value in a `put()` raised `ValidationError`; all raise `ValidationError` now (#304).
 - Writes of models with unique attributes that read the item first (`put()` of an instance that
   was not loaded, `update()` and `delete()` by key) are planned again when another writer created
   the item or changed its unique values in between, as writes of loaded instances were, where
@@ -638,15 +627,8 @@ Once no 0.8.1 process is left:
   `.step`, the position of the `tx.*()` call that planned them.
 - `table.delete_table()` and `client.delete_tables()` wait until a table or index being created
   or updated is active, then delete it, where they raised `ResourceInUseError`.
-- A managed batch whose request fails with a clock skew error ends with its items unprocessed,
-  where it sent the request again in every round.
-- `ClockSkewError.retryable` (and the `UnprocessedItemsError` of a batch it ended) said `True`
-  after the client's one clock skew retry had been refused too; it is `False` then, and `True`
-  only when the call ended before that retry. A managed batch whose request ran out of attempts
-  before its clock skew retry sends it again once (#328).
 - A scan cursor of one segment given to another segment read nothing (in-memory backend) or
   whatever DynamoDB does with it; it raises `InvalidCursorError` before the request (#328).
-- `cargo doc` of the core built with a broken link; CI builds the docs with `-D warnings` (#328).
 - Number texts with exponents beyond a million (a megabyte of digits) read as their value, where
   they were clamped to another number.
 - Hooks of the core's events (`request.retry`, `request.throttled`, `batch.*`, ...) ran in the
@@ -656,18 +638,13 @@ Once no 0.8.1 process is left:
 - `table.wait_until_active()`/`wait_until_deleted()` (and the waits of `create_tables()` and
   index changes) overran their `timeout` by a slow `DescribeTable`'s whole time and retries;
   the wait ends at the timeout.
-- The public API is type-complete: `pyright --verifytypes dynamoxy` scored 82.4%, with 291
-  attributes and overrides (`Client.timeout`, `ModelSchema.codecs`, `Repository.table`,
-  `DynamoxyError.message` of subclasses, ...) whose types checkers could infer differently, and
-  now scores 100%; CI keeps it there, and checks the typing suite, the examples and the docs'
-  examples with pyright in strict mode and `mypy --strict`.
+- The public API is type-complete: `pyright --verifytypes dynamoxy` scores 100%, where checkers could infer
+  the types of some attributes and overrides differently; CI keeps it there, and checks the typing suite,
+  the examples and the docs' examples with pyright in strict mode and `mypy --strict`.
 - `client.close()` (and the end of `async with client`) swallowed a cancellation that reached it
   while it stopped the event pump, so `asyncio.timeout()` around it raised no `TimeoutError` and
   a cancelled task ran on; a `close()` cancelled while it waited for hooks left the client open
   for good, with its event pump running. It raises the cancellation now, after closing the client.
-- A parallel scan (`segments(n)`) or a `prefetch()` read whose request raised a `CancelledError`
-  that was not the reader's own (a middleware awaiting a call another task cancelled) waited
-  forever: the reader raises it now.
 - A batch writer flush that was cancelled or failed before sending put its writes back in the
   queue even when another task had queued and flushed a newer write of the same key meanwhile,
   so the next flush stored the older value.
@@ -680,9 +657,10 @@ Once no 0.8.1 process is left:
 - `update()` of a unique attribute read the item back after its transaction was applied and
   raised that read's error (a `ThrottlingError` that says nothing was applied) or its
   cancellation with the instance on its old version: an instance whose version was checked is
-  evaluated locally, as in a transaction, and a failed or cancelled read-back no longer fails
-  the update: the instance (or the item returned for a key) takes the update evaluated on the
-  item the plan read.
+  evaluated locally, as in a transaction, and a failed read-back no longer fails the update: the
+  instance (or the item returned for a key) takes the update evaluated on the item the plan read,
+  and the instance refuses `save()` until you `refresh()` it. A cancelled read-back still raises the
+  cancellation, and the instance holds the update.
 - `repair_unique()` reported a fix whose task was cancelled as applied.
 - Every `Client` made while `opentelemetry-api` was installed without an SDK left a meter and
   five instruments in OpenTelemetry's global placeholder provider for good (about 1 KB a
@@ -704,14 +682,9 @@ Once no 0.8.1 process is left:
   `await client.wait_for_hooks()` (new) waits for them.
 - A hook added (or a model declared) in one thread while another thread routed an event or
   matched lifecycle hooks could be left out of the cached route for good, and a model without an
-  entity in a table of more than 100 entity models failed every read with `ValueError` (DynamoDB's
+  entity in a table of more than 100 entity models failed every query, scan and count with `ValueError` (DynamoDB's
   `IN` takes at most 100 values), as did a collection of more than 100 entity models; their
   filters now take the names 100 at a time.
-- A call cancelled while it waited to send a retry (an `asyncio.timeout()` that ended during a
-  throttling backoff, or in the wait for a `max_connections` slot after it; managed batches too)
-  kept the retry budget's tokens for a retry it never sent, so a burst of
-  timeouts under throttling spent the budget and stopped the client's other calls from retrying;
-  it gives them back now.
 - `ensure_tables()`, `create_tables()`, `enable_time_to_live()` and `disable_time_to_live()`
   raised `ValidationError` ("TimeToLive is already enabled") when another process, such as a
   replica starting at the same time, made the same Time to Live change between their read of it
@@ -737,30 +710,25 @@ Once no 0.8.1 process is left:
   client): the pump holds the client weakly, and a client collected without `close()` warns with
   `ResourceWarning`. A client entered again in a new event loop started no pump there; it does
   now (#338).
-- A `prefetch()` read or a parallel scan (`segments(n)`) waited for good when middleware (or
-  anything but the reader) cancelled the task that makes its requests: the reader raises the
-  `CancelledError` now, as the same middleware's cancellation does on a read without a
-  background task, and the other segments' tasks stop (#360). An async event hook that raised an
-  exception that is not an `Exception` (other than a cancellation) left it in its task, for
-  asyncio to report only when the task was collected: it is reported as `hook.failed`, like a
-  hook's `Exception`.
-- A `create()`, `put()` or `save()` cancelled (or ended by `WriteOutcomeUnknownError`) after it
-  was sent left the instance on its old version, so running it again raised
-  `ItemAlreadyExistsError`/`VersionConflictError` for its own write. The instance keeps the
-  write's id, and its next such write settles it by the stored item: a `create()` of the same
-  values returns as created, and a `save()`/`put()` writes again on the version it stored,
-  leaving the instance as it was until that write answers ([ADR 0044](docs/adr/0044-call-deadlines.md), #337).
-- An `update()` or `delete()` of an instance cut after it was sent raised `VersionConflictError`
-  for its own write when run again, and an unversioned update could apply its relative actions
-  twice. Its next `update()` settles it by the write id: the same update returns the item it
-  left without applying it again, another applies on top; a `delete()` that finds the item gone
-  returns as deleted ([ADR 0044](docs/adr/0044-call-deadlines.md), #337).
-- Writes of an instance cut after they were sent are settled by its next write of any kind, and
-  after a `client.transaction()` commit too: a `save()` after a cut `update()` raised
-  `VersionConflictError` for its own write (and a `put()` replaced what the update did); it now
-  writes the item the update left with the fields changed since on top. An `update()` after a
-  cut `save()` applies on the saved item, and a `delete()` deletes it
-  ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md), #337).
+- A `prefetch()` read or a parallel scan (`segments(n)`) waited for good when something else than the
+  reader cancelled the task that makes its requests (middleware, or a call it awaits that another task
+  cancelled): the reader raises the `CancelledError` now, as a read without a background task does, and
+  the other segments' tasks stop (#360).
+- An async event hook that raised an exception that is not an `Exception` (other than a cancellation) left
+  it in its task, for asyncio to report only when the task was collected: it is reported as `hook.failed`,
+  like a hook's `Exception`.
+- A write of an instance, alone or in a `client.transaction()`, that was cut after it was sent (cancelled, or ended by
+  `WriteOutcomeUnknownError`) left the instance on its old state, so the next write of it raised
+  `ItemAlreadyExistsError` or `VersionConflictError` for its own earlier write, and without a version a
+  relative `update()` could be applied twice. The instance keeps the write's id, and its next write made
+  alone (a `client.transaction()` settles nothing) settles it by the stored item: the same `create()` or `update()` returns as
+  applied, another write goes on from what the earlier one left (with the fields changed since on top), and
+  a `delete()` that finds the item gone returns as deleted
+  ([ADR 0044](docs/adr/0044-call-deadlines.md),
+  [ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md), #337).
+- `TransactionInProgressError.retryable` is `True` on the class as well, as on the errors calls raise.
+- A change in place inside an `Any` or JSON value of a loaded instance (`user.settings["theme"]["dark"] = True`
+  of an `Attr[dict[str, Any]]`) also changed the stored item that the instance remembers (#193).
 - The in-memory backend took kinds of request DynamoDB refuses, so tests on it passed where
   production fails with a `ValidationError`: a condition or filter whose first operand is named
   again by its others (`a = a`, `a IN (b, a)`, `begins_with(a, a)`; `contains` was refused
@@ -787,21 +755,19 @@ Once no 0.8.1 process is left:
   a guard item) was refused by DynamoDB: its transaction deleted and put that item. It keeps it.
 - An `after_save` hook that raised a plain `ConditionalCheckFailedError` (of a write of its own) on
   a model with unique attributes was taken for a conflict of the write it followed, which was made
-  again with its hooks, several times. The hook's error is raised after the one write.
+  a second time, with its hooks. The hook's error is raised after the one write.
 - A dynamoxy error raised in an `after_save`, `after_update` or `after_delete` hook, or in an `after_load`
   hook on the item a write returned, looked like the write's own: code that tried again after the
   `TransportError` of a hook's own call applied the write twice. The caller gets an `AfterHookError`, which is not
   `.retryable`, says that the write was applied and which hook failed, and holds the hook's error in
-  `.error` (see [Upgrading](#upgrading-to-090))
+  `.error` (see [Upgrading](CHANGELOG.md#upgrading-to-090))
   ([ADR 0054](docs/adr/0054-an-after-hooks-error-is-not-the-writes.md)).
 - A write whose answer was lost and whose next attempt was refused (a token that expired in between,
   permissions, a missing table, a limit) was reported as refused although it may have been applied. It settles
   by its write id as after a timeout, or raises `WriteOutcomeUnknownError` with the refusal in its message
   ([ADR 0055](docs/adr/0055-a-refusal-after-a-lost-answer-settles-nothing.md)).
-- `patch(key, {})` and a transaction that only checks conditions write nothing, and no longer raise
-  `WriteOutcomeUnknownError` after a lost answer.
-- A `delete()` that settled an earlier write of the instance, and whose `after_delete` hook failed, left the
-  instance as if it were still stored.
+- A transaction that only checks conditions no longer raises `WriteOutcomeUnknownError` after a lost
+  answer: it writes nothing.
 - A model of a `SortKeyPrefix` that another model's longer one starts with (`"order#"` next to
   `"order#line#"`) read that model's items as its own, in queries, scans, counts, reads by key,
   `from_item()`, collections and `streams.changes()` without the other model, and could overwrite
@@ -814,10 +780,6 @@ Once no 0.8.1 process is left:
   invalid input does, in writes, keys, conditions and nested values; they raised `OverflowError`.
   So do values that a `RootModel`, enum, nested document or JSON field refuses only when it encodes
   them, which raised `ValueError` (or `TypeError`, from a JSON field).
-- `dynamoxy.deadline()` takes a time below 0 as a deadline that has passed. The time a Lambda
-  invocation has left, less a margin, is below 0 when little is left, and the `ValueError` it raised
-  ended the handler with the whole batch failed: calls in the block now raise the retryable
-  `TransportError` of a passed deadline, and are not sent.
 - An `Any` field with `default=None` can be `None`, as an `X | None` field: its constructor refused its
   own default (`must not be None`), and `set(None)` and `remove()` were refused with the advice to
   give the field a default.
@@ -842,7 +804,7 @@ Once no 0.8.1 process is left:
   returned as read, with another value than the stored one. It is a lost answer now, retried as one.
 - The in-memory backend answers as DynamoDB did in rounds 4, 5 and 7 of the probes (eu-north-1,
   2026-12-23, docs/parity). The idempotency token of a cancelled transaction stays used: the
-  identical request is evaluated again, and another request with the token gets
+  identical request is evaluated again (which starts its ten minutes anew), and another request with the token gets
   `IdempotentParameterMismatchError`, though nothing was written (#381). A table being created
   takes no reads or writes. A `Scan` refuses the start key of another segment. An index key over
   its size limit is refused with a message that names the index, and in a transaction cancels it
@@ -855,65 +817,40 @@ Once no 0.8.1 process is left:
   docs/parity):
   - `batch_get()` of more than 1 MB of one partition leaves keys unprocessed: what is over 1 MB in each
     16 keys, whole items counted whatever the projection. The keys left cost read units too.
-  - The ten minutes of a cancelled transaction's token start anew when the identical request is evaluated
-    again. A request refused for its table key, or as a whole, uses no token. A
+  - A request refused for its table key, or as a whole, uses no token. A
     `TransactionConflictException` that a test injects uses the transaction's token, as a real one does.
   - A table key over its size limit cancels a transaction with a `ValidationError` reason, also in
     `TransactGetItems` and in updates, deletes and condition checks. The other actions' conditions
     are not looked at.
   - `TransactGetItems` returns at most 4,194,067 bytes of items, a little less than 4 MiB.
-  - A restore takes a time up to the current one, also after the latest restorable time.
+  - A restore to a time in the future is refused.
   - `UpdateTable` with one on-demand limit keeps the other, and -1 for both removes them.
   - A map member with an empty name in an expression's value has the message it has in an item.
 - An error that an application kept (a logger, `sys.last_exc`) kept the client that raised it alive
   in its traceback, and with it the pooled HTTP connections after `client.close()`, until their
   idle timeout.
-- A write of an instance that settled an earlier one, cut after it was sent, raised `VersionConflictError`
-  when another cut write of the same instance reached DynamoDB in between, as if another writer had
-  changed the item. It settles that one too
-  ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)).
-- `update(key, ..., token=...)` whose read of the item after the update failed raised the read's error,
-  often a retryable one that says nothing was applied. It raises `WriteOutcomeUnknownError`, whose
-  message says that the update was applied; the same call with the same token returns the item. So
-  does a repeat that is not the same request (a later timestamp) when the item that tells whether the
-  first was applied cannot be read, where it raised `IdempotentParameterMismatchError`.
-- An instance could take back a change that it never read, or apply its own twice (#434):
-  - `update(instance, ..., token=...)` of a model without a version returned the old values when the read
-    of the item after it failed, and the next `save()` stored them. It raises `WriteOutcomeUnknownError`
-    as an update by key does. An instance whose write was applied and could not be read back or loaded (an
-    `after_load` hook that raises, an item that does not decode), also by a transaction, now refuses `save()`, `put()` and batch puts with `ConditionalCheckFailedError`
-    (`VersionConflictError` for a model with a version) until you `refresh()` it. An update settled by its
-    token takes the item as stored, not what an older copy of the instance would have become.
-  - A cut `update()` made again with `token=` or in a transaction, or cut in its read back or its
-    `after_update` hook, was applied twice, and so was one made again after an earlier call was repeated
-    with its token. An error that the hook itself raises, or an `after_load` hook, says that the update was
-    made: the same one made again is another.
-  - After a settling write was refused or cut, a partial instance passed for a whole one, whose `save()`
-    stored defaults, and other cut writes of the instance were forgotten; a `patch()` that failed dropped
-    the instance's unsaved fields.
-  - A `save(condition=...)` or `put(condition=...)` made again after it was applied raised
-    `ConditionalCheckFailedError`.
-  - An update by key with a token, settled after a `dynamoxy.deadline()` cut it, raised
-    `WriteOutcomeUnknownError`, since its read back had no time left.
-
-- A call that DynamoDB throttled with reasons raised a bare `TypeError` instead of its `ThrottlingError`
-  when a hook or the log (`dynamoxy` at INFO) wanted `operation.failed`. Whatever fails while a call is
-  told of (an event, a log line, a metric, a span; a log filter or a span processor that raises) is now
-  logged as an error of the `dynamoxy` logger, and the call keeps its result or error.
+- An instance could take back a change that it never read, or apply its own twice (#434). One whose
+  write was applied, alone or by a transaction, and could not be read back or loaded (an `after_load`
+  hook that raises, an item that does not decode) kept its old values, which its next `save()` stored:
+  it now refuses `save()`, `put()` and batch puts with `ConditionalCheckFailedError`
+  (`VersionConflictError` for a model with a version) until you `refresh()` it. An `update()` of a model
+  without a version that was cut in its read back or its `after_update` hook, or cut and then made again
+  in a transaction, was applied twice. A `save(condition=...)` or `put(condition=...)` made again after
+  it was applied raised `ConditionalCheckFailedError`.
+- Whatever failed while a call was told of (an event, a log line, a metric, a span; a log filter or a span
+  processor that raises) replaced the call's result or error. It is now logged as an error of the
+  `dynamoxy` logger, and the call keeps its own.
 - An attempt that timed out while it was still connecting (`timeout` shorter than `connect_timeout`, or
   a slow credentials provider) counted as sent: a write ended as `WriteOutcomeUnknownError`, and an
   `ADD` was not retried. dynamoxy now knows whether a request had a connection to go out on: without
   one it is retried, and ends as a retryable `TransportError` that says `not sent`.
-- A call that waited for one of the `max_connections` slots and got none, the worst saturation, emitted
-  neither `request.queued` nor `request.gave_up`; it emits both. So does a call whose deadline had
-  passed before its first attempt emit `request.gave_up`.
 - `UnprocessedItemsError` has the `.attempts`, `.throttles`, `.requests` and `.duration` of its batch,
   whichever way the batch ran; they were `None`.
 - `batch.incomplete` is emitted whenever a managed batch leaves items: also after an error that is not
   retried (`reason="not_retried"`, and `"stopped"` for what was not sent because of it) and after a
   timeout with `retry_timeouts=False` (`"retry_timeouts"`).
 - A transaction canceled because DynamoDB throttled one of its operations emits `request.throttled` and
-  counts in `.throttles`. `operation.failed` of a canceled transaction gives the codes in `reasons`.
+  counts in `.throttles`.
 - `float("inf")` is a duration that means no limit; it was refused. `None` for `timeout`,
   `connect_timeout` and other durations that need a value, and capacity units in `Throughput` that are
   not `int`s, raise a `TypeError` that names them at once, not an obscure error of the first call.
@@ -925,17 +862,13 @@ Once no 0.8.1 process is left:
 - `AWS_RETRY_MODE=legacy`, which boto3 and the AWS CLI take, or a value of `AWS_MAX_ATTEMPTS` that is no
   positive number made every call raise a `DynamoxyError` (`a dynamoxy task panicked`). dynamoxy ignores both
   variables, and the same settings of a profile: `RetryPolicy` decides.
-- `IdempotentParameterMismatchError` no longer passes for proof that a write was made. DynamoDB keeps the token of a
-  transaction it canceled, too, so a repeat of a refused write gets it although nothing was written. Its message now
-  names what it may mean, and the guide's handler, which answered 200 for a withdrawal that had been refused, answers a
-  409. A repeated delete with a condition or a version, planned anew, gets the error too when its item is gone: another
-  writer may have deleted it. Check your handlers: a write that may be refused and sent again needs a record of the request instead of a `token=`
+- The message of `IdempotentParameterMismatchError` names what it may mean. DynamoDB keeps the token of a
+  transaction it canceled, too, so the error is no proof that the write was made. Check your handlers: a
+  write that may be refused and sent again needs a record of the request instead of a `token=`
   ([ADR 0056](docs/adr/0056-what-a-used-token-says.md)).
-- A write with a `token=` that dynamoxy or its caller made again after a version conflict was refused with
-  `IdempotentParameterMismatchError` for ten minutes, though it had not been applied: an `update()` or `delete()` of an
-  instance with an earlier write that was cut, or a loop that loads the item again. It
-  goes on with a token derived from yours, and is still applied once. Without a version, an `update()` or `delete()`
-  with `token=` after a cut write of a unique field reads the item before it sends anything.
+- A `client.transaction(token=...)` made again with the item loaded anew after a version conflict was
+  refused by DynamoDB with `IdempotentParameterMismatchError` for ten minutes, though it had not been
+  applied. It goes on with a token derived from yours, and is still applied once.
 - `add()` and `delete()` of a set that is an element of a list (`F("l")[0].delete({"x"})`, PartiQL's
   `set_add()` and `set_delete()` too) were sent again after a lost answer and applied twice, and the call
   succeeded: a delete that empties the set removes the element, and the second one changed the next
@@ -948,28 +881,19 @@ Once no 0.8.1 process is left:
   does the flush of a batch writer whose `put_item()` got no `key=`. A batch of more than 25 writes
   asks for the table's key attributes once (`DescribeTable`); without permission for it the batch is
   written unchecked ([low-level access](docs/guides/low-level-access.md#batches-of-raw-items)).
-- `batch_get()` of more than 1 MB of one partition failed with `UnprocessedItemsError` after half a minute, on a
-  table that was not throttled: DynamoDB returns the rest of the keys unprocessed, which was taken for
-  throttling. A request that read some of its keys counts against `batch_max_rounds` no more, and the rest is
-  asked for at once or after a short delay. The in-memory backend returns such partial answers too
-  ([ADR 0058](docs/adr/0058-a-batch-read-that-read-something-was-not-throttled.md)).
+- `batch_get()` of many large items of one partition could fail with `UnprocessedItemsError` on a table that
+  was not throttled: DynamoDB returns what is over 1 MB unprocessed, which was taken for throttling. A
+  request that read some of its keys counts against `batch_max_rounds` no more, and the rest is asked for at
+  once or after a short delay ([ADR 0058](docs/adr/0058-a-batch-read-that-read-something-was-not-throttled.md)).
 - A lost answer to `UpdateTable` with on-demand limits of an index passed for success when the limits had not been
   set, and one to `CreateTable` when a table of that name was being deleted (`create_tables()` then waited until
   its timeout): both raise DynamoDB's refusal.
-- An endpoint URL that no request can be sent to (`http://`, a space or a letter outside ASCII in the host, a port
-  over 65535) made every write raise `WriteOutcomeUnknownError`. `Client(endpoint_url=...)` raises `ValueError`, and
-  one from `AWS_ENDPOINT_URL` or a profile `ConfigurationError` when the client connects.
+- An endpoint URL that no request can be sent to (`http://`, a space or a letter outside ASCII in the
+  host) made every write raise `WriteOutcomeUnknownError`. `Client(endpoint_url=...)` raises `ValueError`,
+  and one from `AWS_ENDPOINT_URL` or a profile `ConfigurationError` when the client connects.
 - With `consumed_capacity="INDEXES"`, managed batches left out the capacity of the table and of each index.
-- `batch.incomplete` gave `batch_max_rounds` as its reason when the batch's `total_timeout` or deadline had cut off the last round.
 
 ### Performance
-
-- A model write alone (`create()`, `put()`, `save()`, `update()` of an instance) no longer
-  deep-copies the instance's fields on every call to settle it later: it copies them only when
-  the write is cut after it was sent and kept pending (writes of a transaction still copy them
-  when planned). On the in-memory backend that saves 140-220 µs per write of a model with two
-  1,000-element lists and a map of 100 lists (9-25% of the write), and about 1 µs on a small
-  model.
 
 - **testing:** The in-memory backend no longer walks the whole table for `DescribeTable` (so
   `table.exists()`, `ensure_tables()` and every waiter round), PartiQL `SELECT` pages, item
@@ -978,11 +902,6 @@ Once no 0.8.1 process is left:
   and each scan segment is one range of keys. On a table of 100,000 items, `DescribeTable` takes
   9 µs instead of 145 ms and a `SELECT` page of 10 rows 18 µs instead of 11 ms; answers are
   unchanged, except which parallel scan segment holds an item (#181).
-- A change in place inside an `Any` or JSON value of a loaded instance (`user.settings["theme"]["dark"] = True`
-  of an `Attr[dict[str, Any]]`) also changed the stored item the instance remembers. A `rewrite()` of a model
-  without a version whose function wrote the item with `update()`, and whose `after_load` hook changes such
-  values, reported a conflict with itself (#193).
-
 - A call to AWS takes about 2 µs less CPU in Rust, 2% to 3% of a small `GetItem`'s: the SDK's
   stalled-stream protection is off, as the attempt's `timeout` ends a response that stalls in the
   middle. With a `timeout` above 5 seconds, such a response now has all of it to go on; the
