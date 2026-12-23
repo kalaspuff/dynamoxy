@@ -839,15 +839,18 @@ class Large(Writer):
         return (f"{op} " * (size // (len(op) + 1) + 1))[:size]
 
     async def run(self, until: float) -> None:
-        rounds = 0
-        while time.monotonic() < until and rounds < self.crew.large_rounds:
-            rounds += 1
-            for number in range(self.ITEMS):
-                await self.crew.pace.turn()
-                await self.put(number)
-            await self.pages()
-            await self.grow()
-            await asyncio.sleep(self.random.random() * 5 * self.crew.job.pause)
+        """Its writes, spread over the time: they have a part of the budget to themselves (:class:`Pace`)."""
+        started = time.monotonic()
+        rounds = self.crew.large_rounds
+        for step in range(rounds * self.ITEMS):
+            due = started + (until - started) * 0.9 * step / (rounds * self.ITEMS)
+            await asyncio.sleep(max(0.0, due - time.monotonic()))
+            if time.monotonic() >= until:
+                return
+            await self.put(step % self.ITEMS)
+            if step % self.ITEMS == self.ITEMS - 1:
+                await self.pages()
+                await self.grow()
 
     async def put(self, number: int) -> None:
         op = self.op()
@@ -919,20 +922,41 @@ class Pace:
     #: How much of the budget the steps may use up: what is left is for the last calls and their attempts.
     SHARE = 0.85
 
-    def __init__(self, meter: Meter, seconds: float) -> None:
+    def __init__(self, meter: Meter, seconds: float, *, heavy: float = 0.0) -> None:
         self.meter = meter
         self.seconds = seconds
         self.started = time.monotonic()
+        # What of the budget is for the heavy calls, which come rarely: the other steps do not wait for them.
+        self.heavy = heavy
         # Each slot of the clock has a share, which is used at once: the processes, whose clocks are the same, then
         # all write in the same moments, and meet each other as often as they can.
         self.slot = min(2.0, seconds / 10) or 1.0
+        self.steps = 0
+        self.going: set[asyncio.Task[Any] | None] = set()  # the tasks that are in a step
+
+    def used(self) -> float:
+        """The share of the budget for light steps that is spent, and that the steps going on will spend."""
+        meter = self.meter
+        aside, heavy = meter.limit * self.heavy, meter.heavy
+        extra = Budget(
+            max(0.0, heavy.writes - aside.writes),
+            max(0.0, heavy.reads - aside.reads),
+            max(0, heavy.requests - aside.requests),
+            max(0.0, heavy.received - aside.received),
+        )
+        used = (meter.spent + heavy * -1 + extra).share_of(meter.limit * (1 - self.heavy))
+        return used * (1 + len(self.going) / max(self.steps - len(self.going), 1))
 
     async def turn(self) -> bool:
-        """Waits until the budget has something for a step; whether there is time for one."""
+        """Waits until the budget has something for a step of this task; whether there is time for one."""
+        task = asyncio.current_task()
+        self.going.discard(task)
         while (passed := time.monotonic() - self.started) < self.seconds:
             into = time.time() % self.slot
             now = min(1.0, (passed - into + self.slot) / self.seconds)
-            if self.meter.spent.share_of(self.meter.limit) < self.SHARE * now:
+            if self.used() < self.SHARE * now:
+                self.steps += 1
+                self.going.add(task)
                 return True
             await asyncio.sleep(min(self.slot - into, self.seconds - passed) + 0.005)
         return False
@@ -957,13 +981,13 @@ class Crew:
         self.counts = Counts()
         self.counts.watch(client)
         self.lags: list[float] = []
-        self.pace = Pace(meter, job.seconds)
+        self.bulk_size = 99 if job.budget.writes >= 30_000 else 14
+        self.pace = Pace(meter, job.seconds, heavy=0.3 if job.large else 0.15 if self.bulk_size > 14 else 0.0)
         #: Up to how many seconds a call is given that is cut: around the time that one takes.
         self.cut = 0.01 if job.target == "memory" else 0.12
         #: For how long a request whose caller is gone may still be on its way.
         self.landing = 0.02 if job.target == "memory" else 1.0
         self.bulk = 0.02
-        self.bulk_size = 99 if job.budget.writes >= 30_000 else 14
         self.large_rounds = 2
 
     async def run(self) -> None:
