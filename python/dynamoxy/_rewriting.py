@@ -471,7 +471,9 @@ class Rewrite[M]:
                     leave = [
                         name
                         for name, value in current.items()
-                        if version is not None and isinstance(value, (list, dict, set)) and value != before.get(name)
+                        if version is not None
+                        and isinstance(value, (list, dict, set))
+                        and stored_identity(value) != stored_identity(before.get(name))
                     ]
                     condition = unchanged(schema, current, leave=leave)
                 else:
