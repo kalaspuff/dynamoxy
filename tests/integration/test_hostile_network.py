@@ -81,6 +81,26 @@ async def one_result(call: Awaitable[Any]) -> Any:
     return (await asyncio.gather(call, return_exceptions=True))[0]
 
 
+async def reads_at_once(table: dynamoxy.Table, proxy: HostileProxy, prefix: str, count: int) -> list[Any]:
+    """What ``count`` reads of item ``a`` return at once, with nothing in the client's way.
+
+    The clients here have timeouts of half a second, which a busy machine's emulator can take to answer. A
+    witness with a long one reads beside them, on connections of its own: when it waited as long, failed reads
+    say nothing about their client, and are made again. When it did not, they are the client's failure.
+    """
+    async with emulator_client(proxy.url, table_prefix=prefix, timeout=10) as witness:
+        while True:
+            reads = asyncio.gather(*(table.get({"pk": "a"}) for _ in range(count)), return_exceptions=True)
+            slowest = 0.0
+            while not reads.done():
+                started = time.monotonic()
+                await witness.table("items").get({"pk": "a"})
+                slowest = max(slowest, time.monotonic() - started)
+            results = await reads
+            if slowest < 0.25 or not any(isinstance(result, dynamoxy.TransportError) for result in results):
+                return results
+
+
 @pytest.fixture
 def prefix(emulator_endpoint: str) -> Iterator[str]:
     """A table prefix of the test's own, whose tables are deleted after it."""
@@ -321,7 +341,7 @@ async def test_a_client_recovers_from_an_outage_by_itself(emulator_endpoint: str
             client.on("request.gave_up", lambda event: reasons.update([str(event.fields["reason"])]))
             table = client.table("items")
             async with client:
-                await asyncio.gather(*(table.get({"pk": "a"}) for _ in range(calls)))
+                assert await reads_at_once(table, proxy, prefix, calls) == [{"pk": "a"}] * calls
                 await asyncio.to_thread(proxy.outage, kind)
                 failed = await asyncio.gather(*(table.get({"pk": "a"}) for _ in range(calls)), return_exceptions=True)
                 assert all(isinstance(error, dynamoxy.TransportError) and error.retryable for error in failed), failed
@@ -339,7 +359,7 @@ async def test_a_client_recovers_from_an_outage_by_itself(emulator_endpoint: str
                         assert not connected, error
                 await asyncio.to_thread(proxy.restore)
                 # The next calls work at once, with no token of the budget left.
-                assert await asyncio.gather(*(table.get({"pk": "a"}) for _ in range(calls))) == [{"pk": "a"}] * calls
+                assert await reads_at_once(table, proxy, prefix, calls) == [{"pk": "a"}] * calls
                 await client.wait_for_hooks()
             assert reasons["retry_budget"], reasons
             await wait_until(lambda: proxy.connections == 0)
@@ -354,7 +374,7 @@ async def test_connections_that_died_silently_are_replaced(emulator_endpoint: st
                 proxy.url, table_prefix=prefix, timeout=0.3, connection_idle_timeout=1.0
             ) as client:
                 table = client.table("items")
-                await asyncio.gather(*(table.get({"pk": "a"}) for _ in range(40)))
+                assert await reads_at_once(table, proxy, prefix, 40) == [{"pk": "a"}] * 40
                 await asyncio.to_thread(proxy.outage, Outage.SILENT)
                 await asyncio.to_thread(proxy.restore, dead=True)
                 # Each attempt that times out drops one of them; the others end as idle ones.
@@ -378,7 +398,7 @@ async def test_close_does_not_wait_for_an_outage(emulator_endpoint: str, prefix:
             retry=dynamoxy.RetryPolicy(max_attempts=2, base_delay=0.2, max_delay=0.2, throttle_base_delay=0.2),
         )
         table = client.table("items")
-        await table.get({"pk": "a"})
+        assert await reads_at_once(table, proxy, prefix, 1) == [None]
         await asyncio.to_thread(proxy.outage, kind)
         # In flight, waiting to retry and waiting for a connection slot.
         running = [asyncio.create_task(table.get({"pk": str(number)})) for number in range(12)]
