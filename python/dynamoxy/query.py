@@ -1336,10 +1336,10 @@ class _Reader[T]:
         """The first item, or ``None``."""
         reader = self.limit(1)
         if self._segments is not None:
-            async with contextlib.aclosing(reader.__aiter__()) as items:
-                async for item in items:
-                    return item
-            return None
+            # Read to the limit, as all() does: what ended another segment before the first item
+            # came (middleware that cancels or raises) is raised, not dropped.
+            items = await reader.all()
+            return items[0] if items else None
         async with contextlib.aclosing(reader.pages()) as pages:
             async for page in pages:
                 if page.items:

@@ -261,6 +261,37 @@ async def test_what_ends_a_segment_before_a_limited_parallel_scan_fills_its_limi
         assert reported == []
 
 
+async def test_the_first_item_of_a_parallel_scan_comes_with_what_ended_another_segment_meanwhile() -> None:
+    """first() reads to its limit of one item as all() does: a segment cancelled before the first
+    item came is raised, however the reader's and that segment's next steps fall."""
+    async with testing.memory_client(tables=(Event,)) as client:
+        events = client.model(Event)
+        await events.batch_put([Event(stream=f"s{seq}", seq=seq, kind="k") for seq in range(60)])
+        held = asyncio.Event()
+        first: list[asyncio.Task[Any]] = []
+
+        async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+            segment = request.params.get("segment")
+            if request.operation != "Scan" or segment is None:
+                return await call_next(request)
+            if segment == 0:
+                first.append(asyncio.current_task())  # type: ignore[arg-type]
+                await held.wait()
+                return await call_next(request)
+            response = await call_next(request)
+            if response.output["items"]:
+                if first[0].cancelling():  # another segment's item came first: it is the reader's
+                    await held.wait()
+                first[0].cancel()  # before this segment queues its item
+            return response
+
+        remove = client.use(middleware)
+        reader = await outcome_of(events.scan().page_size(2).segments(4).first())
+        assert reader.cancelled(), "the cancellation of segment 0 reaches the reader"
+        remove()
+        assert await events.scan().page_size(2).segments(4).first() is not None, "the client goes on reading"
+
+
 def held_requests(release: asyncio.Event, started: asyncio.Event) -> dynamoxy.Middleware:
     """Middleware that holds every read request after the first until ``release`` is set."""
     seen = 0
