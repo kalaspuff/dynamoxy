@@ -10,7 +10,8 @@
 //! It powers the Rust and Python test suites and `dynamoxy.testing.memory_client()`.
 //! Test helpers: [`MemoryBackend::inject_fault`] (throttling, unprocessed batch items, latency),
 //! [`MemoryBackend::purge_expired`] (TTL deletion on demand), and [`MemoryBackend::snapshot`] and
-//! [`MemoryBackend::restore`] (the same seeded state for each test).
+//! [`MemoryBackend::restore`] (the same seeded state for each test), and [`MemoryBackend::items`] and
+//! [`MemoryBackend::load`] (reading and writing raw items without requests).
 //!
 //! State lives behind one synchronous lock, held only inside each (synchronous) operation and
 //! never across an `.await`: operations are atomic, which also makes transactions trivially
@@ -47,7 +48,7 @@ use crate::types::{
     TransactWriteItemsInput, TransactWriteItemsOutput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput,
     WriteItemOutput,
 };
-use crate::value::AttributeValue;
+use crate::value::{AttributeValue, Item};
 
 /// Seconds since the Unix epoch, by the system clock.
 pub(crate) fn system_now() -> f64 {
@@ -617,6 +618,49 @@ impl MemoryBackend {
             std::mem::replace(&mut *state, copy)
         };
         drop(old);
+    }
+
+    /// Every item of the table `name`, in the order a `Scan` returns them, for a test to look at:
+    /// no page, capacity, fault or table status is involved.
+    pub fn items(&self, name: &str) -> Result<Vec<Item>> {
+        let state = self.state.lock();
+        let table = state.tables.get(name).ok_or_else(|| admin::not_found(name))?;
+        Ok(table.items.values().cloned().collect())
+    }
+
+    /// Puts `items` into the table `name`: test setup, without requests (and so without faults,
+    /// capacity or a limit of 25 items). Each is checked as `PutItem` checks it, and replaces a
+    /// stored item with its key. All are written, or none when one of them is refused or two
+    /// have the same key; the error names the position.
+    pub fn load(&self, name: &str, items: Vec<Item>) -> Result<()> {
+        let mut state = self.state.lock();
+        let now = state.clock.now();
+        let table = state.tables.get_mut(name).ok_or_else(|| admin::not_found(name))?;
+        let mut positions = BTreeMap::new();
+        for (position, item) in items.iter().enumerate() {
+            let checked = table.validate_item(item).and_then(|key| {
+                table.check_local_index_size(item, false)?;
+                Ok(key)
+            });
+            let key = checked.map_err(|error| match error {
+                Error::Service(mut error) => {
+                    error.message = format!("items[{position}]: {}", error.message);
+                    Error::Service(error)
+                }
+                other => other,
+            })?;
+            if let Some(first) = positions.insert(key, position) {
+                return Err(ServiceError::validation(format!(
+                    "items[{first}] and items[{position}] have the same key: load each item once"
+                ))
+                .into());
+            }
+        }
+        let mut items: Vec<Option<Item>> = items.into_iter().map(Some).collect();
+        for (key, position) in positions {
+            table.write(&key, items[position].take(), now);
+        }
+        Ok(())
     }
 
     /// Applies a matching fault: fails or sleeps now, or returns what to do once the operation ran.

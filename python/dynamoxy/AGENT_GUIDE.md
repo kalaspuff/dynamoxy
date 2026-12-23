@@ -1788,22 +1788,16 @@ class User(dynamoxy.Model, table="users"):  # as in section 2
 -->
 
 ```python
-import asyncio
-
 import pytest
 
 import dynamoxy
 from dynamoxy import testing
 
 
-async def seed(client: dynamoxy.Client) -> None:  # the data every test starts from
-    await client.model(User).create(User(user_id="u1", email="a@example.com", name="Ada"))
-
-
 @pytest.fixture(scope="session")
-def seeded() -> dynamoxy.MemoryStore:
+def seeded() -> dynamoxy.MemoryStore:  # the data every test starts from
     client = testing.memory_client(tables=(User,))
-    asyncio.run(seed(client))
+    testing.load(client, User(user_id="u1", email="a@example.com", name="Ada"))
     return testing.snapshot(client)
 
 
@@ -1819,12 +1813,19 @@ async def test_signup(client: dynamoxy.Client) -> None:
 
 <!-- example: setup
 memory = testing.memory_client(tables=(User,))  # what pytest does with the fixtures
-await seed(memory)
+testing.load(memory, User(user_id="u1", email="a@example.com", name="Ada"))
 await test_signup(testing.memory_client(store=testing.snapshot(memory)))
 -->
 
 - FastAPI: `app.dependency_overrides[get_users] = lambda: UserRepository(client)` in a fixture, and
   `TestClient(app)` without a `with` block, so that the lifespan opens no real client.
+- The same fixtures ready-made: `pytest_plugins = ["dynamoxy.pytest_plugin"]` in the top `conftest.py`, override the session
+  fixtures `dynamoxy_models` (return `(User,)`) and `dynamoxy_seed` (return instances), and take `dynamoxy_client` or
+  `dynamoxy_store` in tests. It also fails a test whose injected faults never fired.
+- `testing.load(client, *instances)` creates instances as `create()` does (validation, hooks, guard items), without awaiting.
+  `testing.load_items(client, User, items)` puts raw items (dicts; `dynamoxy.from_wire()` for DynamoDB's JSON) without model
+  or guard items, all or none. `testing.items(client, User)` returns every stored item of the table,
+  guard items included: assert on what was written with it.
 - `testing.snapshot(client_or_store)` returns an independent `MemoryStore`: tables with items, indexes, guard items and
   settings, backups and the clock, without pending faults and transaction tokens.
   `testing.restore(client_or_store, snapshot)` puts a store back to it, at once, for clients that outlive a test;

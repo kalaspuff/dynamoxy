@@ -23,8 +23,9 @@ use pythonize::depythonize;
 
 use crate::convert::{
     ItemsInSteps, PyItem, PyStrMap, PyValueList, PyValues, as_dict, backup_description, backup_details, backup_summary,
-    capacities, collection_metrics, collection_metrics_map, continuous_backups, keys_and_attributes, optional_capacity,
-    optional_item, py_to_item, stats, table_description, ttl_to_py, write_request_to_py,
+    capacities, collection_metrics, collection_metrics_map, continuous_backups, items_to_py, keys_and_attributes,
+    optional_capacity, optional_item, py_to_item, py_to_named_item, stats, table_description, ttl_to_py,
+    write_request_to_py,
 };
 use crate::errors::{ConfigurationError, ShutdownError, ValidationError, call_error_in, error_in, to_py_err};
 use crate::runtime::{Deferred, future_into_py, future_into_py_in, future_into_py_inline};
@@ -580,6 +581,27 @@ impl PyMemoryStore {
     /// and returns the clock to the system clock; the tables keep their keys, indexes and settings.
     fn clear(&self) {
         self.backend.clear();
+    }
+
+    /// Every item of the table (its physical name) as it is stored, guard items included, in the
+    /// order a scan returns them.
+    fn items<'py>(&self, py: Python<'py>, table: &str) -> PyResult<Bound<'py, PyList>> {
+        let items = py.detach(|| self.backend.items(table)).map_err(|error| error_in(py, error))?;
+        items_to_py(py, &items)
+    }
+
+    /// Puts raw items into the table (its physical name) at once, checked as `PutItem` checks
+    /// them: all of them, or none when one is refused. An item replaces the stored one with its key.
+    fn load(&self, py: Python<'_>, table: &str, items: &Bound<'_, PyAny>) -> PyResult<()> {
+        if items.is_instance_of::<PyDict>() || items.is_instance_of::<PyString>() {
+            return Err(PyTypeError::new_err("load takes a list of items (dicts), not one item"));
+        }
+        let items = items
+            .try_iter()?
+            .enumerate()
+            .map(|(position, item)| py_to_named_item(&item?, &format!("items[{position}]")))
+            .collect::<PyResult<Vec<Item>>>()?;
+        py.detach(|| self.backend.load(table, items)).map_err(|error| error_in(py, error))
     }
 
     /// An independent copy of the store: its tables with everything they hold and their

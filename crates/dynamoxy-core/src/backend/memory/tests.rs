@@ -5087,3 +5087,43 @@ fn put_marker(table: &str, marker: i64) -> TransactWriteItem {
 fn block_on<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(future)
 }
+
+#[tokio::test]
+async fn items_are_read_and_loaded_without_requests() {
+    let backend = backend_with_table().await;
+    backend.inject_fault(Fault { times: None, ..Fault::new(FaultKind::RefuseConnection) }).unwrap();
+    let old = item([("pk", s("p")), ("sk", n(1)), ("status", s("old"))]);
+    let new = item([("pk", s("p")), ("sk", n(1)), ("status", s("new"))]);
+    let other = item([("pk", s("p")), ("sk", n(2))]);
+    backend.load("items", vec![old]).unwrap();
+    backend.load("items", vec![other.clone(), new.clone()]).unwrap();
+    assert_eq!(backend.items("items").unwrap(), [new, other], "in the order of a scan, and replaced");
+    backend.clear_faults();
+    let description = backend.describe_table("items").await.unwrap();
+    assert_eq!(description.item_count, 2);
+    assert_eq!(description.global_secondary_indexes[0].item_count, 1, "the indexes are current");
+    let by_status =
+        QueryInput { index_name: Some("by_status".into()), ..query("#s = :s", values(&[(":s", s("new"))])) };
+    let by_status = QueryInput { expression_attribute_names: names(&[("#s", "status")]), ..by_status };
+    assert_eq!(backend.query(by_status).await.unwrap().items.len(), 1);
+}
+
+#[tokio::test]
+async fn loading_writes_every_item_or_none() {
+    let backend = backend_with_table().await;
+    let good = |sk: i64| item([("pk", s("p")), ("sk", n(sk))]);
+    let refused = |items: Vec<Item>| message(&backend.load("items", items).unwrap_err());
+    assert!(refused(vec![good(1), item([("pk", s("p"))])]).starts_with("items[1]: "));
+    assert!(refused(vec![good(1), good(2), item([("pk", s("p")), ("sk", n(3)), ("rank", s("x"))])]).contains("rank"));
+    assert_eq!(
+        refused(vec![good(1), good(2), good(1)]),
+        "items[0] and items[2] have the same key: load each item once"
+    );
+    let half = item([("pk", s("p")), ("sk", n(1)), ("rank", n(1)), ("text", s(&"x".repeat(401 * 1024)))]);
+    assert!(refused(vec![half]).contains("size"));
+    assert!(backend.items("items").unwrap().is_empty());
+    for error in [backend.items("other").unwrap_err(), backend.load("other", vec![good(1)]).unwrap_err()] {
+        assert_eq!(code(&error), "ResourceNotFoundException");
+        assert_eq!(message(&error), "Requested resource not found: Table: other not found");
+    }
+}

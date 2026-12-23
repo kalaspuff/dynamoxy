@@ -31,23 +31,20 @@ class UserRepository(dynamoxy.Repository[User]):
 -->
 
 ```python
-import asyncio
-
 import pytest
 
 import dynamoxy
 from dynamoxy import testing
 
 
-async def seed(client: dynamoxy.Client) -> None:
-    await client.model(User).create(User(user_id="u1", email="ada@example.com", name="Ada"))
-    await client.model(Order).create(Order(customer_id="u1", order_id="o1"))
-
-
 @pytest.fixture(scope="session")
 def seeded() -> dynamoxy.MemoryStore:
     client = testing.memory_client(tables=(User, Order))
-    asyncio.run(seed(client))
+    testing.load(
+        client,
+        User(user_id="u1", email="ada@example.com", name="Ada"),
+        Order(customer_id="u1", order_id="o1"),
+    )
     return testing.snapshot(client)
 
 
@@ -73,11 +70,15 @@ async def test_email_is_taken(users: UserRepository) -> None:
 
 <!-- example: setup
 memory = testing.memory_client(tables=(User, Order))  # what pytest does with the fixtures
-await seed(memory)
+testing.load(memory, User(user_id="u1", email="ada@example.com", name="Ada"))
 seeded_store = testing.snapshot(memory)
 for test in (test_rename, test_email_is_taken):
     await test(UserRepository(testing.memory_client(store=testing.snapshot(seeded_store))))
 -->
+
+`testing.load()` creates the instances as `create()` does, guard items included, without awaiting
+([more ways to fill a store](#loading-and-reading-a-store)). The [pytest plugin](#the-pytest-plugin) has these
+fixtures ready-made.
 
 The fixtures are plain functions, so they serve async tests of pytest-asyncio (set
 `asyncio_mode = "auto"`) and of anyio, and synchronous tests too: a client works in any event
@@ -146,7 +147,6 @@ session), put its store back before each test instead of replacing the client:
 
 <!-- example: setup
 app_client = testing.memory_client(tables=(User, Order))
-await seed(app_client)
 -->
 
 ```python
@@ -159,6 +159,130 @@ def initial() -> dynamoxy.MemoryStore:
 def restored(initial: dynamoxy.MemoryStore) -> None:
     testing.restore(app_client, initial)
 ```
+
+### The pytest plugin
+
+`dynamoxy.pytest_plugin` has the recommended fixtures, so that a suite says only which models have
+tables and what every test starts with. Enable it in the `conftest.py` at the top of the project
+(or with `addopts = ["-p", "dynamoxy.pytest_plugin"]`); it does nothing unless you do:
+
+<!-- example: new-namespace: a conftest.py that takes the client and seed from the plugin -->
+
+<!-- example: setup
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, testing
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+
+
+class UserRepository(dynamoxy.Repository[User]):
+    pass
+-->
+
+```python
+import pytest
+
+pytest_plugins = ["dynamoxy.pytest_plugin"]
+
+
+@pytest.fixture(scope="session")
+def dynamoxy_models() -> tuple[type[dynamoxy.Model], ...]:
+    return (User,)
+
+
+@pytest.fixture(scope="session")
+def dynamoxy_seed() -> list[dynamoxy.Model]:
+    return [User(user_id="u1", email="ada@example.com", name="Ada")]
+
+
+@pytest.fixture
+def users(dynamoxy_client: dynamoxy.Client) -> UserRepository:
+    return UserRepository(dynamoxy_client)
+
+
+async def test_ada_is_there(users: UserRepository) -> None:
+    assert await users.get(User.user_id.eq("u1")) is not None
+```
+
+<!-- example: setup
+memory = testing.memory_client(tables=(User,))  # what pytest does with the plugin's fixtures
+testing.load(memory, User(user_id="u1", email="ada@example.com", name="Ada"))
+await test_ada_is_there(UserRepository(memory))
+-->
+
+| Fixture | Scope | What it is |
+| --- | --- | --- |
+| `dynamoxy_client` | test | A client of the test's own store |
+| `dynamoxy_store` | test | That store: a copy of the seeded one. Override it to add what is not made of instances (`testing.load_items(dynamoxy_store, ...)`) |
+| `dynamoxy_models` | override | The model classes whose tables the store has |
+| `dynamoxy_seed` | override | The instances every test starts with; none by default |
+| `dynamoxy_client_options` | override | `testing.ClientOptions` of the client, such as `table_prefix`; none by default |
+
+Override the last three in `conftest.py` or in a test module, for that module's tests. Give them the scope
+`"session"`: the store is seeded once for as long as they return the same values. The plugin works with
+pytest-asyncio (auto and strict mode), anyio and pytest-xdist.
+
+After a test that passed, a fault that `testing.inject_fault()` set up on its store and that did not fire as
+often as it should have is an error, since the failure the test is about never happened. Faults with
+`times=None` may stay once they fired; `fault.cancel()` removes one on purpose.
+
+Code that calls models without a client gets the test's one from a fixture that wraps
+`dynamoxy.use()` around each test ([below](#a-default-client-per-test)).
+
+### Loading and reading a store
+
+Three functions fill a store and look into it at once, without awaiting. Those for raw items take the table
+as a model class or by its physical name:
+
+<!-- example: new-namespace: a client, not the fixture above -->
+
+<!-- example: setup
+import json
+
+import dynamoxy
+from dynamoxy import Attr, field, partition_key, testing
+
+
+class User(dynamoxy.Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    email: Attr[str] = field(unique=True)
+    name: Attr[str]
+
+
+client = testing.memory_client(tables=(User,))
+exported = json.dumps([{"user_id": {"S": "u7"}, "email": {"S": "grace@example.com"}, "name": {"S": "Grace"}}])
+-->
+
+```python
+# Model instances, created as client.model(User).create() creates them:
+testing.load(client, User(user_id="u1", email="ada@example.com", name="Ada"))
+
+# Raw items: a fixture file, or an export in DynamoDB's JSON.
+testing.load_items(client, User, [{"user_id": "u0", "email": "old@example.com", "name": "From 2019"}])
+testing.load_items(client, User, [dynamoxy.from_wire(item) for item in json.loads(exported)])
+
+# What the table holds, as it is stored:
+stored = {item["user_id"]: item for item in testing.items(client, User)}
+assert stored["u1"]["name"] == "Ada"
+assert "_unique#User#email#ada@example.com" in stored  # the guard item of the unique email
+```
+
+- `testing.load()` validates, runs hooks, writes guard items and raises what `create()` raises
+  (`UniqueConstraintError`, `ItemAlreadyExistsError`), with a note that says which instance it was. The instances can
+  be saved afterwards. Its writes are requests: pending faults, middleware and events see them.
+- `testing.load_items()` makes no request. Items are checked as `PutItem` checks them and replace those with the same key;
+  all are written, or none when one is refused. No model is involved, so items of a model with `unique`
+  fields bring their guard items, as an export of the whole table does, or have none: in the example,
+  `old@example.com` is not guarded.
+- `testing.items()` returns copies of every item of the table, other models' and guard items included, in the
+  order of a scan. Use it for what a model's read does not show: attribute names, stored formats, what
+  a delete left behind.
+
+`store.items(table_name)` and `store.load(table_name, items)` do the same for raw items on a `MemoryStore`.
 
 ### What a snapshot holds
 

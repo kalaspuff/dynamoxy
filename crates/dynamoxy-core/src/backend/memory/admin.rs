@@ -246,7 +246,8 @@ fn stream_label(at: f64) -> String {
     format!("{seconds}.{millis:03}")
 }
 
-fn not_found(table_name: &str) -> Error {
+/// The refusal of a call that names a table that does not exist.
+pub fn not_found(table_name: &str) -> Error {
     ServiceError::resource_not_found(format!("Requested resource not found: Table: {table_name} not found")).into()
 }
 

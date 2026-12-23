@@ -21,14 +21,21 @@ which returns a :class:`Fault` that counts the calls it affected, and Time to Li
 every table while keeping its definition, so tests can share the tables and start empty
 (:func:`reset` deletes the tables too). :func:`snapshot` copies a store that was seeded once, for
 each test to start from the same data, and :func:`restore` puts a store back to a snapshot.
+
+:func:`load` writes model instances, and :func:`load_items` raw items, without awaiting, and
+:func:`items` returns what a table holds, for assertions on what was stored. The pytest plugin
+:mod:`dynamoxy.pytest_plugin` has fixtures made of these.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import contextvars
 import difflib
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Unpack
 
@@ -57,6 +64,9 @@ __all__ = [
     "clear_faults",
     "create_tables",
     "inject_fault",
+    "items",
+    "load",
+    "load_items",
     "memory_client",
     "pending_faults",
     "purge_expired",
@@ -224,6 +234,109 @@ def _store(target: Client | MemoryStore) -> MemoryStore:
     return target.store
 
 
+def load(target: Client | MemoryStore, *instances: object) -> None:
+    """Writes model instances to the in-memory store, without awaiting.
+
+    For synchronous fixtures, such as one that seeds a store for the whole session::
+
+        client = testing.memory_client(tables=(User, Order))
+        testing.load(client, User(user_id="u1", email="ada@example.com", name="Ada"), Order(...))
+
+    Each instance is created as ``await client.model(type(instance)).create(instance)`` creates it,
+    in the order given: validated, with its guard items, version, timestamps and hooks, and it can be
+    saved afterwards as an instance that was read. With a store, tables have their logical names, as for
+    :func:`create_tables`.
+
+    The writes are requests like any other, so pending faults, middleware and events see them. They
+    run on an event loop of their own in another thread, so it also works where an event loop is
+    running, which waits meanwhile.
+
+    Raises:
+        TypeError: An argument is not an instance of a model, or ``target`` is not an in-memory client or store.
+        ItemAlreadyExistsError: An item with the instance's key exists.
+        UniqueConstraintError: A unique value is taken.
+        ValidationError: An instance is invalid.
+        ResourceNotFoundError: The table does not exist (:func:`create_tables`).
+    """
+    from dynamoxy.schema import schema_of
+
+    store = _store(target)
+    for instance in instances:
+        schema_of(type(instance))  # before the first write: every argument is an instance of a model
+    if not instances:
+        return
+    client = target if isinstance(target, Client) else memory_client(store=store)
+
+    async def create() -> None:
+        try:
+            for position, instance in enumerate(instances):
+                try:
+                    await client.model(type(instance)).create(instance)
+                except Exception as error:
+                    if len(instances) > 1:
+                        error.add_note(
+                            f"testing.load: instance {position + 1} of {len(instances)}, of {type(instance).__name__}"
+                        )
+                    raise
+        finally:
+            while hooks := client.events.pending():  # async hooks of events, which end with this loop
+                await asyncio.wait(hooks)
+
+    # A thread, since this one may be running an event loop; the context, for what hooks read from it.
+    with ThreadPoolExecutor(1, thread_name_prefix="dynamoxy-testing-load") as pool:
+        pool.submit(contextvars.copy_context().run, asyncio.run, create()).result()
+
+
+def load_items(target: Client | MemoryStore, table: str | type[Any], items: Iterable[Mapping[str, Any]]) -> None:
+    """Puts raw items into a table of the in-memory store at once, without awaiting.
+
+    For items as DynamoDB stores them: a fixture file, an export of a real table, items of an
+    older version of a model. ``items`` are dicts as :func:`items` returns them; read those in DynamoDB's
+    JSON with :func:`dynamoxy.from_wire`::
+
+        exported = json.loads(Path("tests/data/users.json").read_text())
+        testing.load_items(client, User, [dynamoxy.from_wire(item) for item in exported])
+
+    Each item is checked as ``PutItem`` checks it (keys, types, 400 KB) and replaces a stored one with its
+    key. Models are not involved: no validation, guard items or hooks, and no request is made.
+    Items of a model with ``unique`` fields need their guard items among them, or use :func:`load`.
+
+    Args:
+        target: An in-memory client or store.
+        table: Physical table name, or a model class (its table's name in ``target``).
+        items: The items. All are written, or none when one is refused or two have the same key.
+
+    Raises:
+        ValidationError: An item is refused; the message says which.
+        ResourceNotFoundError: The table does not exist.
+    """
+    _store(target).load(_table_name("load_items", target, table), items)
+
+
+def items(target: Client | MemoryStore, table: str | type[Any]) -> list[dict[str, Any]]:
+    """Every item of a table of the in-memory store as it is stored, without awaiting.
+
+    For assertions on what was written rather than on what a model reads back: attribute names,
+    stored formats, the items of every model of the table and the guard items of ``unique`` fields. No
+    request is made, so no fault, event or cost is involved::
+
+        await users.create(User(user_id="u1", email="ada@example.com", name="Ada"))
+        stored = testing.items(client, User)
+        assert {item["user_id"] for item in stored} == {"u1", "_unique#User#email#ada@example.com"}
+
+    Args:
+        target: An in-memory client or store.
+        table: Physical table name, or a model class (its table's name in ``target``).
+
+    Returns:
+        The items, in the order a scan returns them (not by partition key).
+
+    Raises:
+        ResourceNotFoundError: The table does not exist.
+    """
+    return _store(target).items(_table_name("items", target, table))
+
+
 def inject_fault(
     target: Client | MemoryStore,
     *,
@@ -291,7 +404,7 @@ def inject_fault(
     store = _store(target)
     _check_operation(operation)
     code = _error_code(error)
-    table_name = _fault_table(target, table)
+    table_name = None if table is None else _table_name("inject_fault", target, table)
     _check_count("times", times, minimum=1, optional=True)
     _check_count("after", after, minimum=0, optional=False)
     if isinstance(throttling_reasons, str):
@@ -350,22 +463,21 @@ def _error_code(error: str | None) -> str | None:
     )
 
 
-def _fault_table(target: Client | MemoryStore, table: str | type[Any] | None) -> str | None:
-    if table is None:
-        return None
+def _table_name(caller: str, target: Client | MemoryStore, table: str | type[Any]) -> str:
+    """The physical name of ``table`` (a name or a model class) in ``target``, checked for typical mistakes."""
     if isinstance(table, type):
         from dynamoxy.table import definitions_for
 
         definitions = definitions_for((table,))
         if not definitions:
-            raise TypeError(f"inject_fault: table takes a table name or a model class, not {table.__name__}")
+            raise TypeError(f"{caller}: table takes a table name or a model class, not {table.__name__}")
         logical = definitions[0].name
         return target.table(logical).physical_name if isinstance(target, Client) else logical
     if not isinstance(table, str):
-        raise TypeError(f"inject_fault: table takes a table name or a model class, not {type(table).__name__}")
+        raise TypeError(f"{caller}: table takes a table name or a model class, not {type(table).__name__}")
     if not _TABLE_NAME.fullmatch(table):
         raise ValueError(
-            f"inject_fault: {table!r} is not a DynamoDB table name (3 to 255 letters, digits, '_', '-' and '.')"
+            f"{caller}: {table!r} is not a DynamoDB table name (3 to 255 letters, digits, '_', '-' and '.')"
         )
     if (
         isinstance(target, Client)
@@ -374,7 +486,7 @@ def _fault_table(target: Client | MemoryStore, table: str | type[Any] | None) ->
         and table not in target.table_names.values()
     ):
         raise ValueError(
-            f"inject_fault: table {table!r} lacks the client's table_prefix {target.table_prefix!r}, so no call "
+            f"{caller}: table {table!r} lacks the client's table_prefix {target.table_prefix!r}, so no call "
             f"of the client uses it: pass the physical name, client.table_name({table!r}), or the model class"
         )
     return table
