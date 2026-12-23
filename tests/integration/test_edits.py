@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import itertools
 import uuid
@@ -554,7 +555,10 @@ class Copying(Repository[Any]):
     before = transaction = False
 
     async def keep(self, item: Any) -> None:
-        kept = item.copy(ticket_id="kept", **({"email": None} if hasattr(item, "email") else {}))
+        kept = copy.copy(item)  # keeps the state of a loaded instance, as copy.replace() does; item.copy() has none
+        kept.ticket_id, kept.code = "kept", None
+        if hasattr(kept, "email"):
+            kept.email = None
         if self.transaction:
             async with self.client.transaction() as tx:
                 tx.create(kept)
