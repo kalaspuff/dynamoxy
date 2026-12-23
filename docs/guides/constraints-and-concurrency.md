@@ -147,8 +147,10 @@ writer deleted the item, they behave as for other models: `put()` and `save()` s
 `delete()` returns `None` and `update()` raises `ItemNotFoundError`. A transaction cannot read
 again: such a write cancels it with a `ConditionalCheckFailedError` that says to `refresh()` the
 instance and retry. Upserts (`update(..., upsert=True)`) of such an instance raise that error too
-instead of writing again: had another writer deleted the item, an upsert planned again would
-create it without the unique values that its actions do not set. An upsert that sets a unique
+instead of writing again. An upsert of a loaded instance that leaves one of its unique values to
+the item never creates one: when another writer deleted the item, it raises
+`ConditionalCheckFailedError` (`.item` is `None`), as the item it would create lacked that value and its
+guard. `create()` the instance then. An upsert that sets a unique
 value and finds no item creates it only if it is still missing: when another writer created it
 since the read, the upsert reads it and writes again, deleting the guard of the value it
 replaces (in a transaction, it cancels with a `ConditionalCheckFailedError` that says to retry).

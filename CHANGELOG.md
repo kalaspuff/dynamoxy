@@ -26,6 +26,16 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ### Fixed
 
+- **An upsert of a loaded instance no longer stores an item without its unique values.** When another writer had
+  deleted the item, `update(person, Person.visits.add(1), upsert=True)` of a model with `unique` fields and no
+  `version()` created an item without those that the actions did not set: one without a required field raised
+  `ItemDecodeError` and could not be loaded, one without an optional field lost it silently. **It now
+  raises `ConditionalCheckFailedError`** with `.item` `None`, and stores nothing: `create()` the instance instead (#441).
+- **An upsert that creates an item writes the guards of its unique derived attributes** (`field(template=...,
+  unique=True)`) also when it touches none of the template's fields, and by key when the template uses a
+  key field, where the value was left out as well. Two items could hold one value. Such an upsert
+  now reads the item first. `repair_unique()` adds the guards of values stored without one, and the next `save()` of an
+  item whose value was left out writes both (#441).
 - **An instance no longer forgets a cut `update()` without an error.** It kept its last four writes of unknown outcome. After a
   fifth in a row, an `update()` made again could count twice in a model without a `version()`, or a `save()` take
   back what the cut update did. It now keeps 20, and **once those are full and the oldest is an update, the next write raises
