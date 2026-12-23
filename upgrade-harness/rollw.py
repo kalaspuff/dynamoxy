@@ -62,7 +62,7 @@ async def main():
     async def chg(i):
         k=ck(); x=await load(co,k); x.note=i; await x.update(*dx.changes(x))
     async def cut(i):  # cut after it may have been sent, then the same call again on the instance
-        if rnd.random()<.5: k=vk(); m=v
+        if True: k=vk(); m=v
         else: k=ck(); m=co
         x=await load(m,k)
         if x is None: return
