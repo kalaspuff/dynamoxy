@@ -233,7 +233,7 @@ class DeleteMany:
                 job.error = error
                 continue
             if not job.write.plan.operations:  # nothing is stored under the key
-                await self._applied([job])
+                await self._written([job])
             elif self._claims(job.write):
                 self._planned.append(job)
             else:

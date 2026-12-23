@@ -206,6 +206,22 @@ async def test_items_without_the_guard_wait_for_its_owner(
     assert await left(people) == []
 
 
+async def test_an_instance_with_nothing_stored_ends_as_after_delete(memory: dynamoxy.Client) -> None:
+    people = memory.model(Person)
+    fresh, cut = (Person(tenant="t1", person=f"p{n}", email=f"{n}@x") for n in range(2))
+    before_nth(memory, "TransactWriteItems", lambda: asyncio.sleep(10))
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await people.create(cut)
+    state = people.schema.state(cut)
+    assert state is not None
+    assert state.pending, "it was cut before it was sent"
+    assert await people.delete_many([fresh, cut]) == 2
+    assert state.pending is None
+    await fresh.save()  # through the repository that deleted it: there is no default client
+    assert await people.exists(Person.tenant.eq("t1"), Person.person.eq("p0"))
+
+
 async def test_hooks_run_as_for_delete(memory: dynamoxy.Client) -> None:
     people = memory.model(Person)
     made = await fill(people, 5)
