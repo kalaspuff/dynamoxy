@@ -1807,7 +1807,7 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
 
 - Code under test that calls models without a client: wrap each test in
   `with dynamoxy.use(client):` inside the fixture (`with dynamoxy.use(client): yield client`);
-  tests stay apart, also concurrent ones. Avoid `set_default_client()` there: the whole process shares it.
+  concurrent tests stay apart too. Avoid `set_default_client()` there: the whole process shares it.
 - `testing.memory_client(store=...)`: clients sharing a `dynamoxy.MemoryStore` share data.
 - `testing.create_tables(client_or_store, *models)` and `testing.memory_client(tables=(User,))`
   create tables at once, without awaiting (`ACTIVE`, TTL enabled); `testing.clear(client_or_store)` empties every table and keeps its definition, and
@@ -1821,9 +1821,9 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   (`fault.triggered` calls affected, `fault.pending`, `fault.cancel()`),
   `testing.pending_faults(client)` those waiting: assert that one fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
   `table=User` names a model's table. A lost response followed by throttling
-  of every retry (`times=3`) makes an unknown outcome, which a model write settles by a `GetItem`:
-  throttle that too (`times=None`) for a `WriteOutcomeUnknownError` (section 13). `create()`, `save()` and `put()` send a `PutItem`,
-  `update()`, `patch()` and `rewrite()` an `UpdateItem`, and writes with guard items of `unique` fields a `TransactWriteItems`.
+  of every retry (`times=3`) leaves the outcome unknown; a model write settles it by a `GetItem`:
+  throttle it too (`times=None`) for a `WriteOutcomeUnknownError` (section 13). `create()`, `save()` and `put()` send a `PutItem`,
+  `update()`, `patch()` and `rewrite()` an `UpdateItem`, and writes with `token=` or guard items of `unique` fields a `TransactWriteItems`.
 - Concurrent calls (`asyncio.gather`) interleave on the memory backend as on DynamoDB;
   `latency=` widens a race window.
 - `testing.purge_expired(client, at=...)` (synchronous; returns how many): deletes
