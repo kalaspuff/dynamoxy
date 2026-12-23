@@ -1603,7 +1603,7 @@ class ModelSchema:
         errors: list[FieldError] = []
         for spec in self._documents:
             encoded = item.get(spec.attribute)
-            if encoded is not None and (problem := unreadable(spec.codec, encoded)) is not None:
+            if encoded is not None and (problem := unreadable_document(spec.codec, encoded)) is not None:
                 errors.append(FieldError(spec.name, problem))
         if errors:
             raise validation_error(
@@ -2878,7 +2878,7 @@ def _holds_documents(codec: object) -> bool:
     return isinstance(codec, (DocumentCodec, RootModelCodec)) or (isinstance(inner, Codec) and _holds_documents(inner))
 
 
-def unreadable(codec: Any, encoded: Any) -> str | None:
+def unreadable_document(codec: Any, encoded: Any) -> str | None:
     """Why ``codec`` could not read back a value it encoded, if that holds nested documents (``None``: it can).
 
     The text quotes no value, which may be personal data.
@@ -2887,8 +2887,8 @@ def unreadable(codec: Any, encoded: Any) -> str | None:
         return None
     try:
         codec.decode(encoded)
-    except (ValueError, TypeError, ArithmeticError, ValidationError) as error:
-        if isinstance(error, ValidationError) and error.errors:
+    except (ValueError, TypeError, ArithmeticError, ValidationError, ItemDecodeError) as error:
+        if isinstance(error, (ValidationError, ItemDecodeError)) and error.errors:
             problem = "; ".join(map(str, error.errors)).replace("a stored ", "a ")
         else:
             told = next((one for one in (error, error.__cause__) if isinstance(one, RefusedByPydanticError)), None)

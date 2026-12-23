@@ -149,7 +149,7 @@ from dynamoxy.schema import (
     prefix_of,
     registry_generation,
     schema_of,
-    unreadable,
+    unreadable_document,
 )
 
 if TYPE_CHECKING:
@@ -1354,12 +1354,12 @@ class Repository[M]:
         return item, changes, expected
 
     def _check_readable(self, spec: FieldSpec, codec: object, encoded: Any) -> None:
-        """Refuses a value that an update stores in ``spec`` and that could not be read back (see :func:`unreadable`).
+        """Refuses a value that an update stores in ``spec`` and that cannot be read back (:func:`unreadable_document`).
 
         Raises:
             ValidationError: It holds a nested document with an invalid value, changed in place.
         """
-        problem = unreadable(codec, encoded)
+        problem = unreadable_document(codec, encoded)
         if problem is not None:
             raise validation_error(
                 f"{self.model_class.__name__}.{spec.name}: {problem}", [FieldError(spec.name, problem)]
