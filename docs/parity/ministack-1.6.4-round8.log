@@ -1,20 +1,20 @@
-# dynamoxy DynamoDB probes, round 8, 2026-12-23T14:29:08Z, region eu-north-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
-tables: dynamoxy-probe-1c0419-*
-### setup: create dynamoxy-probe-1c0419-r8b
+# dynamoxy DynamoDB probes, round 8, 2026-12-23T14:48:16Z, region eu-north-1, aws-cli/1.46.3 Python/3.15.0 Linux/6.18.35 botocore/1.43.62
+tables: dynamoxy-probe-5ac911-*
+### setup: create dynamoxy-probe-5ac911-r8b
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-1c0419-r8b", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036149, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8b", "TableId": "e51bd954-6e66-4344-a7b9-511434ad7f66", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8b", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037297, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8b", "TableId": "9389dcce-0493-48cd-8eff-9ca558d6a8c9", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
 
-### setup: create dynamoxy-probe-1c0419-r8c
+### setup: create dynamoxy-probe-5ac911-r8c
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-1c0419-r8c", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8c", "TableId": "8d94d83e-4efb-4cf0-b64d-046819eaad23", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8c", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037297, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8c", "TableId": "7c422093-8786-4aeb-b864-b64a4ff10262", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
 
-### setup: create dynamoxy-probe-1c0419-r8o
+### setup: create dynamoxy-probe-5ac911-r8o
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-1c0419-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o", "TableId": "e76c5b9a-2056-447a-8372-80f5bd5d55ef", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
 
-### setup: create dynamoxy-probe-1c0419-r8w
+### setup: create dynamoxy-probe-5ac911-r8w
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-1c0419-r8w", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036151, "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8w", "TableId": "8aab7374-9920-4f75-a032-0885de1f4785", "BillingModeSummary": {"BillingMode": "PROVISIONED"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8w", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 1, "WriteCapacityUnits": 1}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8w", "TableId": "2fa7afae-82cc-40d3-9df7-72da5e018401", "BillingModeSummary": {"BillingMode": "PROVISIONED"}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
 
 ## How long a token lasts (asked again after 5 and 11.5 minutes)
 ### setup: item window-again, a = 1
@@ -51,42 +51,18 @@ body: b'{"__type": "TransactionCanceledException", "message": "Transaction cance
 ## Point-in-time recovery, enabled now and asked for a restore once five minutes are over
 ### pitr8-enable: UpdateContinuousBackups: enable
 exit: 0
-out: {"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798036158.0, "LatestRestorableDateTime": 1798036158.0}}}
-body: b'{"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798036158.0, "LatestRestorableDateTime": 1798036158.0}}}'
+out: {"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798037305.0, "LatestRestorableDateTime": 1798037305.0}}}
+body: b'{"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798037305.0, "LatestRestorableDateTime": 1798037305.0}}}'
 
 ## BatchGetItem of more than 1 MB of a partition (ADR 0058)
-### setup: load00
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: load01
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: load02
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: load03
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: load04
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: load05
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: load06
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: load07
-exit: 0
-out: {"UnprocessedItems": {}}
-
+loaded load00 in 1 requests
+loaded load01 in 1 requests
+loaded load02 in 1 requests
+loaded load03 in 1 requests
+loaded load04 in 1 requests
+loaded load05 in 1 requests
+loaded load06 in 1 requests
+loaded load07 in 1 requests
 ### load-whole: Query counting the items of partition whole
 exit: 0
 out: 30
@@ -109,59 +85,59 @@ out: 100
 
 ### bg-whole: BatchGetItem of 30 items of 100 KB in one partition
 exit: 0
-out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 375.0}]}
+out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
 
 ### bg-whole-again: BatchGetItem of the same 30, again
 exit: 0
-out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 375.0}]}
+out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
 
 ### bg-whole-reversed: BatchGetItem of the same 30, the keys in the other order
 exit: 0
-out: {"count": 30, "returned": ["whole/29", "whole/28", "whole/27", "whole/26", "whole/25", "whole/24", "whole/23", "whole/22", "whole/21", "whole/20", "whole/19", "whole/18", "whole/17", "whole/16", "whole/15", "whole/14", "whole/13", "whole/12", "whole/11", "whole/10", "whole/09", "whole/08", "whole/07", "whole/06", "whole/05", "whole/04", "whole/03", "whole/02", "whole/01", "whole/00"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 375.0}]}
+out: {"count": 30, "returned": ["whole/29", "whole/28", "whole/27", "whole/26", "whole/25", "whole/24", "whole/23", "whole/22", "whole/21", "whole/20", "whole/19", "whole/18", "whole/17", "whole/16", "whole/15", "whole/14", "whole/13", "whole/12", "whole/11", "whole/10", "whole/09", "whole/08", "whole/07", "whole/06", "whole/05", "whole/04", "whole/03", "whole/02", "whole/01", "whole/00"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
 
 ### bg-whole-consistent: BatchGetItem of the same 30, with ConsistentRead
 exit: 0
-out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 750.0}]}
+out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 750.0}]}
 
 ### bg-whole-projection: BatchGetItem of the same 30, projecting only their keys
 exit: 0
-out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 375.0}]}
+out: {"count": 30, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14", "whole/15", "whole/16", "whole/17", "whole/18", "whole/19", "whole/20", "whole/21", "whole/22", "whole/23", "whole/24", "whole/25", "whole/26", "whole/27", "whole/28", "whole/29"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
 
 ### bg-whole-missing: BatchGetItem of 15 of them, then 5 keys without an item in that partition
 exit: 0
-out: {"count": 15, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 190.0}]}
+out: {"count": 15, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "whole/14"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 190.0}]}
 
 ### bg-spread: BatchGetItem of 30 items of 100 KB in 30 partitions
 exit: 0
-out: {"count": 30, "returned": ["spread00/1", "spread01/1", "spread02/1", "spread03/1", "spread04/1", "spread05/1", "spread06/1", "spread07/1", "spread08/1", "spread09/1", "spread10/1", "spread11/1", "spread12/1", "spread13/1", "spread14/1", "spread15/1", "spread16/1", "spread17/1", "spread18/1", "spread19/1", "spread20/1", "spread21/1", "spread22/1", "spread23/1", "spread24/1", "spread25/1", "spread26/1", "spread27/1", "spread28/1", "spread29/1"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 375.0}]}
+out: {"count": 30, "returned": ["spread00/1", "spread01/1", "spread02/1", "spread03/1", "spread04/1", "spread05/1", "spread06/1", "spread07/1", "spread08/1", "spread09/1", "spread10/1", "spread11/1", "spread12/1", "spread13/1", "spread14/1", "spread15/1", "spread16/1", "spread17/1", "spread18/1", "spread19/1", "spread20/1", "spread21/1", "spread22/1", "spread23/1", "spread24/1", "spread25/1", "spread26/1", "spread27/1", "spread28/1", "spread29/1"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
 
 ### bg-spread-projection: BatchGetItem of the same, projecting only their keys
 exit: 0
-out: {"count": 30, "returned": ["spread00/1", "spread01/1", "spread02/1", "spread03/1", "spread04/1", "spread05/1", "spread06/1", "spread07/1", "spread08/1", "spread09/1", "spread10/1", "spread11/1", "spread12/1", "spread13/1", "spread14/1", "spread15/1", "spread16/1", "spread17/1", "spread18/1", "spread19/1", "spread20/1", "spread21/1", "spread22/1", "spread23/1", "spread24/1", "spread25/1", "spread26/1", "spread27/1", "spread28/1", "spread29/1"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 375.0}]}
+out: {"count": 30, "returned": ["spread00/1", "spread01/1", "spread02/1", "spread03/1", "spread04/1", "spread05/1", "spread06/1", "spread07/1", "spread08/1", "spread09/1", "spread10/1", "spread11/1", "spread12/1", "spread13/1", "spread14/1", "spread15/1", "spread16/1", "spread17/1", "spread18/1", "spread19/1", "spread20/1", "spread21/1", "spread22/1", "spread23/1", "spread24/1", "spread25/1", "spread26/1", "spread27/1", "spread28/1", "spread29/1"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 375.0}]}
 
 ### bg-mixed: BatchGetItem of 14 items of 100 KB in one partition, 14 in 14 partitions, and 6 of 300 KB in another one
 exit: 0
-out: {"count": 34, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "spread00/1", "spread01/1", "spread02/1", "spread03/1", "spread04/1", "spread05/1", "spread06/1", "spread07/1", "spread08/1", "spread09/1", "spread10/1", "spread11/1", "spread12/1", "spread13/1", "large/00", "large/01", "large/02", "large/03", "large/04", "large/05"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 575.0}]}
+out: {"count": 34, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/08", "whole/09", "whole/10", "whole/11", "whole/12", "whole/13", "spread00/1", "spread01/1", "spread02/1", "spread03/1", "spread04/1", "spread05/1", "spread06/1", "spread07/1", "spread08/1", "spread09/1", "spread10/1", "spread11/1", "spread12/1", "spread13/1", "large/00", "large/01", "large/02", "large/03", "large/04", "large/05"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 575.0}]}
 
 ### bg-large: BatchGetItem of 6 items of 300 KB in one partition (does the item that crosses 1 MB come back?)
 exit: 0
-out: {"count": 6, "returned": ["large/00", "large/01", "large/02", "large/03", "large/04", "large/05"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 225.0}]}
+out: {"count": 6, "returned": ["large/00", "large/01", "large/02", "large/03", "large/04", "large/05"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 225.0}]}
 
 ### bg-exact: BatchGetItem of 4 items of exactly 1 MiB together, then a small one, in one partition
 exit: 0
-out: {"count": 5, "returned": ["exact/00", "exact/01", "exact/02", "exact/03", "exact/04"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 128.5}]}
+out: {"count": 5, "returned": ["exact/00", "exact/01", "exact/02", "exact/03", "exact/04"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 128.5}]}
 
 ### bg-under: BatchGetItem of 4 items of 1 MiB less one byte together, then a small one
 exit: 0
-out: {"count": 5, "returned": ["under/00", "under/01", "under/02", "under/03", "under/04"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 128.5}]}
+out: {"count": 5, "returned": ["under/00", "under/01", "under/02", "under/03", "under/04"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 128.5}]}
 
 ### bg-small: BatchGetItem of control: 100 items of 4 KB in one partition
 exit: 0
-out: {"count": 100, "returned": ["small/00", "small/01", "small/02", "small/03", "small/04", "small/05", "small/06", "small/07", "small/08", "small/09", "small/10", "small/11", "small/12", "small/13", "small/14", "small/15", "small/16", "small/17", "small/18", "small/19", "small/20", "small/21", "small/22", "small/23", "small/24", "small/25", "small/26", "small/27", "small/28", "small/29", "small/30", "small/31", "small/32", "small/33", "small/34", "small/35", "small/36", "small/37", "small/38", "small/39", "small/40", "small/41", "small/42", "small/43", "small/44", "small/45", "small/46", "small/47", "small/48", "small/49", "small/50", "small/51", "small/52", "small/53", "small/54", "small/55", "small/56", "small/57", "small/58", "small/59", "small/60", "small/61", "small/62", "small/63", "small/64", "small/65", "small/66", "small/67", "small/68", "small/69", "small/70", "small/71", "small/72", "small/73", "small/74", "small/75", "small/76", "small/77", "small/78", "small/79", "small/80", "small/81", "small/82", "small/83", "small/84", "small/85", "small/86", "small/87", "small/88", "small/89", "small/90", "small/91", "small/92", "small/93", "small/94", "small/95", "small/96", "small/97", "small/98", "small/99"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 50.0}]}
+out: {"count": 100, "returned": ["small/00", "small/01", "small/02", "small/03", "small/04", "small/05", "small/06", "small/07", "small/08", "small/09", "small/10", "small/11", "small/12", "small/13", "small/14", "small/15", "small/16", "small/17", "small/18", "small/19", "small/20", "small/21", "small/22", "small/23", "small/24", "small/25", "small/26", "small/27", "small/28", "small/29", "small/30", "small/31", "small/32", "small/33", "small/34", "small/35", "small/36", "small/37", "small/38", "small/39", "small/40", "small/41", "small/42", "small/43", "small/44", "small/45", "small/46", "small/47", "small/48", "small/49", "small/50", "small/51", "small/52", "small/53", "small/54", "small/55", "small/56", "small/57", "small/58", "small/59", "small/60", "small/61", "small/62", "small/63", "small/64", "small/65", "small/66", "small/67", "small/68", "small/69", "small/70", "small/71", "small/72", "small/73", "small/74", "small/75", "small/76", "small/77", "small/78", "small/79", "small/80", "small/81", "small/82", "small/83", "small/84", "small/85", "small/86", "small/87", "small/88", "small/89", "small/90", "small/91", "small/92", "small/93", "small/94", "small/95", "small/96", "small/97", "small/98", "small/99"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 50.0}]}
 
 ### bg-two-tables: BatchGetItem of 8 items of 100 KB of a partition key value in each of two tables
 exit: 0
-out: {"count": 16, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-1c0419-r8b", "CapacityUnits": 100.0}, {"TableName": "dynamoxy-probe-1c0419-r8c", "CapacityUnits": 100.0}]}
+out: {"count": 16, "returned": ["whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07", "whole/00", "whole/01", "whole/02", "whole/03", "whole/04", "whole/05", "whole/06", "whole/07"], "unprocessed": [], "settings": [], "capacity": [{"TableName": "dynamoxy-probe-5ac911-r8b", "CapacityUnits": 100.0}, {"TableName": "dynamoxy-probe-5ac911-r8c", "CapacityUnits": 100.0}]}
 
 ## ADD and DELETE of a set that is a list's element, sent twice
 ### setup: item set-delete-empties
@@ -823,7 +799,7 @@ try 8: 0 cancelled for a conflict so far
 (tok8-conflict-* not asked: too few conflicts)
 ## ClientRequestToken of a transaction throttled on a table with 1 write unit
 (tok8-throttled-other not asked: nothing was throttled)
-(waiting 116 s: the tokens' second request)
+(waiting 186 s: the tokens' second request)
 ### setup: item window-late, a = 2
 exit: 0
 body: b'{}'
@@ -852,130 +828,64 @@ out: {"Item": {"pk": {"S": "window-plain"}, "sk": {"S": "1"}, "a": {"N": "1"}, "
 body: b'{"Item": {"pk": {"S": "window-plain"}, "sk": {"S": "1"}, "a": {"N": "1"}, "n": {"N": "1"}}}'
 
 ## The largest TransactGetItems (taken at 4,000,900 bytes, refused at 4,194,304)
-### setup: item tget/00
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: item tget/01
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: item tget/02
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: item tget/03
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: item tget/04
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: item tget/05
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: item tget/06
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: item tget/07
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: item tget/08
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: item tget/09
-exit: 0
-out: {"UnprocessedItems": {}}
-
-### setup: item tget/10
-exit: 0
-
+loaded tg00 in 1 requests
+loaded tg01 in 1 requests
+loaded tg02 in 1 requests
+loaded tg03 in 1 requests
+loaded tg04 in 1 requests
+loaded tg05 in 1 requests
+loaded tg06 in 1 requests
+loaded tg07 in 1 requests
+loaded tg08 in 1 requests
+loaded tg09 in 1 requests
 TransactGetItems of eleven items of 4097602 bytes: taken
-### setup: item tget/10
-exit: 0
-
 TransactGetItems of eleven items of 4145953 bytes: taken
-### setup: item tget/10
-exit: 0
-
 TransactGetItems of eleven items of 4170128 bytes: taken
-### setup: item tget/10
-exit: 0
-
 TransactGetItems of eleven items of 4182216 bytes: taken
-### setup: item tget/10
-exit: 0
-
 TransactGetItems of eleven items of 4188260 bytes: taken
-### setup: item tget/10
-exit: 0
-
 TransactGetItems of eleven items of 4191282 bytes: taken
-### setup: item tget/10
-exit: 0
-
 TransactGetItems of eleven items of 4192793 bytes: taken
-### setup: item tget/10
-exit: 0
-
 TransactGetItems of eleven items of 4193548 bytes: taken
-### setup: item tget/10
-exit: 0
-
 TransactGetItems of eleven items of 4193926 bytes: taken
-### setup: item tget/10
-exit: 0
-
 TransactGetItems of eleven items of 4194115 bytes: taken
-### setup: item tget/10
-exit: 0
-
 TransactGetItems of eleven items of 4194209 bytes: taken
-### setup: item tget/10
-exit: 0
-
 TransactGetItems of eleven items of 4194256 bytes: taken
 tget-limit: the largest taken 4194256, the smallest refused 4194304
-(waiting 84 s: more than five minutes of point-in-time recovery)
+(waiting 96 s: more than five minutes of point-in-time recovery)
 ### pitr8-window: DescribeContinuousBackups 7 minutes after enabling it
 exit: 0
-out: {"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798036158.0, "LatestRestorableDateTime": 1798036274.7591126}}}
-body: b'{"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798036158.0, "LatestRestorableDateTime": 1798036274.7591126}}}'
+out: {"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798037305.0, "LatestRestorableDateTime": 1798037421.2572727}}}
+body: b'{"ContinuousBackupsDescription": {"ContinuousBackupsStatus": "ENABLED", "PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": "ENABLED", "RecoveryPeriodInDays": 35, "EarliestRestorableDateTime": 1798037305.0, "LatestRestorableDateTime": 1798037421.2572727}}}'
 
 ### pitr8-now: RestoreTableToPointInTime at the current time, after the latest restorable time
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-1c0419-pitr8-now", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "CREATING", "CreationDateTime": 1798036575, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 1600, "ItemCount": 8, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-pitr8-now", "TableId": "53bfcd03-bc8c-42b6-8b71-bfccc642b6e9", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "RestoreSummary": {"SourceTableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8c", "RestoreDateTime": 1798036574.0, "RestoreInProgress": true}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
-body: b'{"TableDescription": {"TableName": "dynamoxy-probe-1c0419-pitr8-now", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableStatus": "CREATING", "CreationDateTime": 1798036575, "ItemCount": 8, "TableSizeBytes": 1600, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-pitr8-now", "TableId": "53bfcd03-bc8c-42b6-8b71-bfccc642b6e9", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "RestoreSummary": {"SourceTableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8c", "RestoreDateTime": 1798036574.0, "RestoreInProgress": true}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-pitr8-now", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "TableStatus": "CREATING", "CreationDateTime": 1798037721, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 1600, "ItemCount": 8, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-pitr8-now", "TableId": "4fa3f6fd-d0ce-4692-a2eb-cd2db1359200", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "RestoreSummary": {"SourceTableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8c", "RestoreDateTime": 1798037721.0, "RestoreInProgress": true}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-pitr8-now", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}], "TableStatus": "CREATING", "CreationDateTime": 1798037721, "ItemCount": 8, "TableSizeBytes": 1600, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-pitr8-now", "TableId": "4fa3f6fd-d0ce-4692-a2eb-cd2db1359200", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "RestoreSummary": {"SourceTableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8c", "RestoreDateTime": 1798037721.0, "RestoreInProgress": true}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
 
 ### pitr8-future: the same an hour from now
 exit: 255
-err: An error occurred (InvalidRestoreTimeException) when calling the RestoreTableToPointInTime operation: RestoreDateTime '2026-12-23T15:36:15Z' must be within EarliestRestorableDateTime '2026-12-23T14:29:18Z' and LatestRestorableDateTime '2026-12-23T14:31:16.165Z' for table 'dynamoxy-probe-1c0419-r8c'
-body: b'{"__type": "InvalidRestoreTimeException", "message": "RestoreDateTime \'2026-12-23T15:36:15Z\' must be within EarliestRestorableDateTime \'2026-12-23T14:29:18Z\' and LatestRestorableDateTime \'2026-12-23T14:31:16.165Z\' for table \'dynamoxy-probe-1c0419-r8c\'"}'
+err: An error occurred (InvalidRestoreTimeException) when calling the RestoreTableToPointInTime operation: RestoreDateTime '2026-12-23T15:55:22Z' must be within EarliestRestorableDateTime '2026-12-23T14:48:25Z' and LatestRestorableDateTime '2026-12-23T14:50:22.531Z' for table 'dynamoxy-probe-5ac911-r8c'
+body: b'{"__type": "InvalidRestoreTimeException", "message": "RestoreDateTime \'2026-12-23T15:55:22Z\' must be within EarliestRestorableDateTime \'2026-12-23T14:48:25Z\' and LatestRestorableDateTime \'2026-12-23T14:50:22.531Z\' for table \'dynamoxy-probe-5ac911-r8c\'"}'
 
 ### pitr8-before: the same a day ago, before the earliest restorable time
 exit: 255
-err: An error occurred (InvalidRestoreTimeException) when calling the RestoreTableToPointInTime operation: RestoreDateTime '2026-12-22T14:36:16Z' must be within EarliestRestorableDateTime '2026-12-23T14:29:18Z' and LatestRestorableDateTime '2026-12-23T14:31:16.880Z' for table 'dynamoxy-probe-1c0419-r8c'
-body: b'{"__type": "InvalidRestoreTimeException", "message": "RestoreDateTime \'2026-12-22T14:36:16Z\' must be within EarliestRestorableDateTime \'2026-12-23T14:29:18Z\' and LatestRestorableDateTime \'2026-12-23T14:31:16.880Z\' for table \'dynamoxy-probe-1c0419-r8c\'"}'
+err: An error occurred (InvalidRestoreTimeException) when calling the RestoreTableToPointInTime operation: RestoreDateTime '2026-12-22T14:55:22Z' must be within EarliestRestorableDateTime '2026-12-23T14:48:25Z' and LatestRestorableDateTime '2026-12-23T14:50:23.131Z' for table 'dynamoxy-probe-5ac911-r8c'
+body: b'{"__type": "InvalidRestoreTimeException", "message": "RestoreDateTime \'2026-12-22T14:55:22Z\' must be within EarliestRestorableDateTime \'2026-12-23T14:48:25Z\' and LatestRestorableDateTime \'2026-12-23T14:50:23.131Z\' for table \'dynamoxy-probe-5ac911-r8c\'"}'
 
 (waiting 267 s: the end of ten minutes from the tokens' first requests, not from their second)
 ### window-again-690: at 690 s: another request with the token cancelled at 0 and 300 s
 exit: 0
 body: b'{}'
 
-### window-once-690: at 691 s: another request with the token cancelled at 0 s alone
+### window-once-690: at 690 s: another request with the token cancelled at 0 s alone
 exit: 0
 body: b'{}'
 
-### window-late-690: at 692 s: the identical request, cancelled at 0 s and applied at 300 s
+### window-late-690: at 691 s: the identical request, cancelled at 0 s and applied at 300 s
 exit: 0
 body: b'{}'
 
-### window-plain-690: at 692 s: the identical request, applied at 0 s and repeated at 300 s
+### window-plain-690: at 691 s: the identical request, applied at 0 s and repeated at 300 s
 exit: 0
 body: b'{}'
 
@@ -996,13 +906,13 @@ out: {"status": "ACTIVE", "table": {"MaxReadRequestUnits": 100, "MaxWriteRequest
 
 ### limits-same: UpdateTable with the limits the table has
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-1c0419-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o", "TableId": "e76c5b9a-2056-447a-8372-80f5bd5d55ef", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
-body: b'{"TableDescription": {"TableName": "dynamoxy-probe-1c0419-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o", "TableId": "e76c5b9a-2056-447a-8372-80f5bd5d55ef", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": 100, "MaxWriteRequestUnits": 50}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
 
 ### limits-one: UpdateTable with MaxWriteRequestUnits=60 alone
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-1c0419-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o", "TableId": "e76c5b9a-2056-447a-8372-80f5bd5d55ef", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
-body: b'{"TableDescription": {"TableName": "dynamoxy-probe-1c0419-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o", "TableId": "e76c5b9a-2056-447a-8372-80f5bd5d55ef", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
 
 ### limits-one-described: DescribeTable: after it
 exit: 0
@@ -1010,8 +920,8 @@ out: {"status": "ACTIVE", "table": {"MaxReadRequestUnits": -1, "MaxWriteRequestU
 
 ### limits-index-one: UpdateTable with MaxReadRequestUnits=90 alone for the index
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-1c0419-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o", "TableId": "e76c5b9a-2056-447a-8372-80f5bd5d55ef", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
-body: b'{"TableDescription": {"TableName": "dynamoxy-probe-1c0419-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o", "TableId": "e76c5b9a-2056-447a-8372-80f5bd5d55ef", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": 60}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
 
 ### limits-index-one-described: DescribeTable: after it
 exit: 0
@@ -1019,8 +929,8 @@ out: {"status": "ACTIVE", "table": {"MaxReadRequestUnits": -1, "MaxWriteRequestU
 
 ### limits-removed: UpdateTable with MaxReadRequestUnits=-1 for the table
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-1c0419-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o", "TableId": "e76c5b9a-2056-447a-8372-80f5bd5d55ef", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
-body: b'{"TableDescription": {"TableName": "dynamoxy-probe-1c0419-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o", "TableId": "e76c5b9a-2056-447a-8372-80f5bd5d55ef", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
 
 ### limits-removed-described: DescribeTable: after it
 exit: 0
@@ -1028,16 +938,16 @@ out: {"status": "ACTIVE", "table": {"MaxReadRequestUnits": -1, "MaxWriteRequestU
 
 ### limits-all-removed: UpdateTable with -1 for both limits of both
 exit: 0
-out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-1c0419-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o", "TableId": "e76c5b9a-2056-447a-8372-80f5bd5d55ef", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
-body: b'{"TableDescription": {"TableName": "dynamoxy-probe-1c0419-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798036150, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o", "TableId": "e76c5b9a-2056-447a-8372-80f5bd5d55ef", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-1c0419-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
+out: {"TableDescription": {"AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "TableSizeBytes": 0, "ItemCount": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexSizeBytes": 0, "ItemCount": 0, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}], "DeletionProtectionEnabled": false, "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}
+body: b'{"TableDescription": {"TableName": "dynamoxy-probe-5ac911-r8o", "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}], "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gk", "AttributeType": "S"}], "TableStatus": "ACTIVE", "CreationDateTime": 1798037298, "ItemCount": 0, "TableSizeBytes": 0, "TableArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o", "TableId": "a31d6310-4afa-4f01-9c9e-cd8dbb66742c", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "BillingModeSummary": {"BillingMode": "PAY_PER_REQUEST"}, "GlobalSecondaryIndexes": [{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "IndexStatus": "ACTIVE", "ProvisionedThroughput": {"ReadCapacityUnits": 0, "WriteCapacityUnits": 0}, "IndexArn": "arn:aws:dynamodb:eu-north-1:<account>:table/dynamoxy-probe-5ac911-r8o/index/gsi", "IndexSizeBytes": 0, "ItemCount": 0}], "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "DeletionProtectionEnabled": false, "WarmThroughput": {"ReadUnitsPerSecond": 0, "WriteUnitsPerSecond": 0, "Status": "ACTIVE"}}}'
 
 ### limits-all-removed-described: DescribeTable: after it
 exit: 0
 out: {"status": "ACTIVE", "table": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}, "index": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}, "keys": ["IndexName", "KeySchema", "Projection", "IndexStatus", "ProvisionedThroughput", "IndexSizeBytes", "ItemCount", "IndexArn", "OnDemandThroughput"]}
 
 ## cleanup
-deleted dynamoxy-probe-1c0419-r8b
-deleted dynamoxy-probe-1c0419-r8c
-deleted dynamoxy-probe-1c0419-r8o
-deleted dynamoxy-probe-1c0419-r8w
-deleted dynamoxy-probe-1c0419-pitr8-now
+deleted dynamoxy-probe-5ac911-r8b
+deleted dynamoxy-probe-5ac911-r8c
+deleted dynamoxy-probe-5ac911-r8o
+deleted dynamoxy-probe-5ac911-r8w
+deleted dynamoxy-probe-5ac911-pitr8-now
