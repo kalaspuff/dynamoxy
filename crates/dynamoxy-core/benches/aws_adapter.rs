@@ -721,8 +721,9 @@ fn instructions(scenarios: &[Scenario], layers: &[Layer]) {
             scope.spawn(|| {
                 while let Some(&(scenario, layer)) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let index = cases.iter().position(|case| *case == (scenario, layer)).unwrap();
-                    let (short, long) = (count(scenario, layer, 50), count(scenario, layer, 200));
-                    results.lock().unwrap().insert(index, (long - short) / 150);
+                    // Whole hundreds: the rows with 100 calls at once run no fewer.
+                    let (short, long) = (count(scenario, layer, 100), count(scenario, layer, 300));
+                    results.lock().unwrap().insert(index, (long - short) / 200);
                 }
             });
         }

@@ -53,7 +53,7 @@ lto = false
 codegen-units = 16
 strip = "symbols"
 
-# `cargo bench`: function names, for the instruction counts of `-- profile` (callgrind).
+# `cargo bench`: keeps function names, so that profilers (`valgrind --tool=callgrind`) can show them.
 [profile.bench]
 strip = false
 
