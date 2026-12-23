@@ -1278,6 +1278,10 @@ class DocumentCodec(Codec[Any]):
             raise validation_error(str(self._subclass_error(value)))
         encoded = self._schema().encode(value, include_type=False)
         undeclared = getattr(value, "__dict__", {}).get(_UNDECLARED)
+        if undeclared is None:
+            # A pydantic class with extra="allow" and validate_assignment=True: an assignment moved the
+            # entry to the extra values.
+            undeclared = (getattr(value, "__pydantic_extra__", None) or {}).get(_UNDECLARED)
         return {**undeclared, **encoded} if undeclared else encoded
 
     @override

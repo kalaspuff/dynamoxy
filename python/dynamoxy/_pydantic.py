@@ -170,11 +170,17 @@ class PydanticAdapter:
         # In the instance __dict__, as for native models, and not as a pydantic private attribute:
         # pydantic compares private attributes in ==, but ignores non-field __dict__ entries there,
         # in serialization and in repr, and keeps them when it validates an assignment.
-        state = instance.__dict__.get(_STATE)
+        state = _state_of(instance)
         if state is None:
             state = ModelState()
             instance.__dict__[_STATE] = state
         return state
+
+
+def _state_of(instance: Any) -> ModelState | None:
+    """The persistence state of an instance, also while pydantic validates an assignment to it."""
+    state = instance.__dict__.get(_STATE)
+    return state if state is not None else getattr(instance, "__dynamoxy_assigning__", None)
 
 
 def _input_keys(model: type[BaseModel]) -> dict[str, str]:
@@ -636,16 +642,23 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
         return _build(cls, cls.__dynamoxy_options__)
 
     if not TYPE_CHECKING:  # as pydantic does: checkers would allow any attribute
+        # Where the persistence state is while pydantic validates an assignment (extra="allow" only).
+        __slots__ = ("__dynamoxy_assigning__",)
 
         def __setattr__(self, name: str, value: Any) -> None:
+            own = self.__dict__
+            if self.model_config.get("extra") != "allow" or _STATE not in own:
+                super().__setattr__(name, value)
+                return
+            # Pydantic validates the instance's whole __dict__ with the assignment, and what no field
+            # declares would become an extra value, which validators see and model_dump() returns.
+            state = own.pop(_STATE)
+            object.__setattr__(self, "__dynamoxy_assigning__", state)
             try:
                 super().__setattr__(name, value)
             finally:
-                # With extra="allow", validating the assignment makes the persistence state, which no
-                # field declares, one of the extra values: it goes back to where state() finds it.
-                extra = getattr(self, "__pydantic_extra__", None)
-                if extra and _STATE in extra:
-                    self.__dict__[_STATE] = extra.pop(_STATE)
+                self.__dict__[_STATE] = state  # pydantic may have replaced the __dict__
+                object.__delattr__(self, "__dynamoxy_assigning__")
 
     @override
     def __copy__(self) -> Self:
@@ -731,7 +744,7 @@ class PydanticModel(BaseModel, _Persistence, metaclass=_Metaclass):
     @property
     def is_loaded(self) -> bool:
         """Whether this instance was read from or written to DynamoDB."""
-        state = self.__dict__.get(_STATE)
+        state = _state_of(self)
         return state is not None and state.loaded
 
 
