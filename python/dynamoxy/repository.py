@@ -589,12 +589,6 @@ class _WritePlan:
         return item if self.plan.operations[0]["kind"] == "update" else None
 
 
-def _open_basis(state: ModelState | None, mode: str) -> Basis | None:
-    """The item that a ``save()`` of ``rewrite()`` or ``patch()`` is made on, if the write is one (ADR 0057)."""
-    basis = state.basis if state is not None else None
-    return basis if basis is not None and basis.open and mode != "create" else None
-
-
 class Repository[M]:
     """Typed persistence for one model class (see the module documentation).
 
@@ -1484,6 +1478,21 @@ class Repository[M]:
         undeclared = {name: value for name, value in stored.items() if name not in declared}
         return {**undeclared, **item} if undeclared else item
 
+    def _basis(self, state: ModelState | None) -> Basis | None:
+        """The item that ``rewrite()`` or ``patch()`` saves the instance on, for a write to its table (ADR 0057).
+
+        An overridden ``save()`` may write the instance to another table, or by another client, too.
+        """
+        basis = state.basis if state is not None else None
+        if basis is None or basis.repository.client is not self.client:
+            return None
+        return basis if basis.repository.table_name == self.table_name else None
+
+    def _open_basis(self, state: ModelState | None, mode: str) -> Basis | None:
+        """The same, if the write is the ``save()`` that it is for."""
+        basis = self._basis(state)
+        return basis if basis is not None and basis.open and mode != "create" else None
+
     def _apply(self, instance: M, changes: Mapping[str, Any], item: dict[str, Any] | None) -> None:
         adapter = self.schema.adapter
         for name, value in changes.items():
@@ -1493,8 +1502,9 @@ class Repository[M]:
             state.stored = dict(item) if item is not None else None
             state.repository = self
             state.behind = False
-            if state.basis is not None:
-                state.basis.moved(item)
+            basis = self._basis(state)
+            if basis is not None:
+                basis.moved(item)
 
     @staticmethod
     def _guarded(old: Mapping[str, Any], specs: Iterable[FieldSpec]) -> dict[str, Any]:
@@ -1642,7 +1652,7 @@ class Repository[M]:
         hooks = self.client.hooks
         fresh = prepared is not None
         state = schema.state(instance)
-        basis = _open_basis(state, mode)
+        basis = self._open_basis(state, mode)
         # The instance's values when a put of a transaction was called (copies), for settling it
         # later (ADR 0046); a put alone takes them only if it is kept pending (_WritePlan.keep_snapshot).
         snapshot = None if standalone else {name: _copied(schema.adapter.get(instance, name)) for name in schema.fields}
@@ -1662,9 +1672,10 @@ class Repository[M]:
             return write
         item, changes, expected = prepared
         key = schema.key_values(item)
-        if state is not None and state.basis is not None:
+        edited = self._basis(state)
+        if state is not None and edited is not None:
             identity = schema._key_identity
-            if identity(key) != identity(schema.key_values(state.basis.item)):
+            if identity(key) != identity(schema.key_values(edited.item)):
                 state.basis = None  # a create() of a copy, another item than the one that the edit saves
         loaded = state.stored if state is not None and state.loaded else None
         assert schema.partition_key is not None
@@ -1805,7 +1816,7 @@ class Repository[M]:
         """
         state = self.schema.state(instance)
         pending = list(state.pending or ()) if state is not None else []
-        edit = _open_basis(state, mode) is not None
+        edit = self._open_basis(state, mode) is not None
         write = await self._plan_put(instance, mode, condition, standalone=True, hooked=settling)
         if edit:
             assert state is not None
@@ -2126,10 +2137,11 @@ class Repository[M]:
         state = self.schema.state(instance) if instance is not None else None
         if state is not None:
             state.pending = None
-            if state.basis is not None:
+            basis = self._basis(state)
+            if basis is not None:
                 if write.prepared is not None:  # a save
-                    state.basis.open = False
-                state.basis.moved(item or (write.prepared[0] if write.prepared is not None else None))
+                    basis.open = False
+                basis.moved(item or (write.prepared[0] if write.prepared is not None else None))
         if item is None:
             if state is not None:
                 self._fall_behind(instance)
@@ -2179,8 +2191,9 @@ class Repository[M]:
         if unknown and (kept or write.write_id is not None):
             write.keep_snapshot()
             state.pending = [*pending[-(_PENDING_WRITES - 1) :], write]
-            if state.basis is not None:
-                state.basis.pending = write
+            basis = write.repository._basis(state)
+            if basis is not None:
+                basis.pending = write
             if write.applied:  # the instance holds what it left
                 write.repository._stand_on(write.owner, state.pending)
 
@@ -2689,9 +2702,9 @@ class Repository[M]:
                 attributes = await self._refreshed_after_commit(
                     write, stored_old, instance, actions_list, rendered_update, exact=exact, read=read
                 )
-            state = self.schema.state(instance)
-            if state is not None and state.basis is not None and actions_list:
-                state.basis.moved(attributes)
+            basis = self._basis(self.schema.state(instance))
+            if basis is not None and actions_list:
+                basis.moved(attributes)
             if attributes is not None:
                 self._assign_written(instance, attributes, "update", applied=bool(actions_list))
 

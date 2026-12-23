@@ -699,8 +699,9 @@ class Transaction:
             if state is not None:
                 plan.keep_snapshot()
                 state.pending = [*(state.pending or ())[-(_PENDING_WRITES - 1) :], plan]
-                if state.basis is not None:
-                    state.basis.pending = plan
+                basis = plan.repository._basis(state)
+                if basis is not None:
+                    basis.pending = plan
                 if any(plan is one for one in applied) and state.stored is not None:
                     plan.repository._stand_on(owner, state.pending)
 

@@ -59,9 +59,17 @@ class Basis:
     follows the other writes of the instance that an overridden ``save()`` makes before or after it.
     """
 
-    __slots__ = ("check", "item", "keep_updated_at", "left", "open", "pending", "planned", "written")
+    __slots__ = ("check", "item", "keep_updated_at", "left", "open", "pending", "planned", "repository", "written")
 
-    def __init__(self, item: dict[str, Any], check: Callable[[dict[str, Any]], object] | None, keep: bool) -> None:
+    def __init__(
+        self,
+        repository: Repository[Any],
+        item: dict[str, Any],
+        check: Callable[[dict[str, Any]], object] | None,
+        keep: bool,
+    ) -> None:
+        #: Whose item it is: writes by another client, or to another table, are not this edit's.
+        self.repository: Repository[Any] = repository
         self.item: dict[str, Any] = item
         #: Given the item that would be stored, before it is: it raises to refuse it.
         self.check: Callable[[dict[str, Any]], object] | None = check
@@ -135,7 +143,7 @@ class Edit[M]:
             instance, base = made
             state = schema.state(instance)
             assert state is not None, "a loaded instance has a state"
-            self.basis = state.basis = Basis(base, self.check, self.keep_updated_at)
+            self.basis = state.basis = Basis(repository, base, self.check, self.keep_updated_at)
             try:
                 await repository.save(instance, condition=self.condition)
             except Exception as error:  # noqa: BLE001 - returned, but for conflicts

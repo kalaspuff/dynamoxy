@@ -39,6 +39,7 @@ whose function assigns the values.
   So a `save()` that an application overrides to write the item and a journal entry in one transaction has the same condition.
   One that writes the instance in another way too, or only (an `update()` with `changes()`), has that call's condition. The edit
   follows such writes: a save after one is made on the item it left, and `patch()` returns, and `rewrite()` counts, the last.
+  What it writes by another client, to another table or under another key (a mirror, a history item) is an ordinary write.
   A separate "partial save" on the public API was left out: an application that wants one has `changes()`.
 * **The condition covers what was read**: the write id, the unique values, the attributes that the write changes, those of the
   other fields (missing ones too) and the rest of the item, 100 at most, in this order. A field that nobody here changed may still

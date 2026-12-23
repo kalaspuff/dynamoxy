@@ -606,6 +606,55 @@ async def test_a_copy_that_an_overridden_save_creates_is_another_item(
     assert (kept.title, kept.note, kept.status) == ("b", "kept", "open")
 
 
+class Mirroring(Repository[Any]):
+    """Its ``save()`` puts the instance into the table of another client too, as during a migration."""
+
+    mirror: Repository[Any]
+    before = transaction = copied = False
+
+    async def reflect(self, item: Any) -> None:
+        item = copy.copy(item) if self.copied else item
+        if self.transaction:
+            async with self.mirror.client.transaction() as tx:
+                tx.put(item)
+        else:
+            await self.mirror.put(item)
+
+    async def save(self, item: Any, *, condition: Any = None) -> Any:
+        if self.before:
+            await self.reflect(item)
+        await super().save(item, condition=condition)
+        if not self.before:
+            await self.reflect(item)
+        return item
+
+
+@pytest.mark.parametrize("way", ["put", "transaction", "copy"])
+@pytest.mark.parametrize("before", [False, True], ids=["after", "before"])
+@changing
+@modelled
+async def test_a_write_to_another_table_is_not_the_edits(
+    client_factory: Callable[..., dynamoxy.Client], model: type[Any], change: Change, before: bool, way: str
+) -> None:
+    client = client_factory()
+    other = client_factory(table_prefix=f"{client.table_prefix}mirror-")
+    await other.create_tables(model)
+    await make(client, model, title="a")
+    tickets = Mirroring(client, model)
+    tickets.mirror = other.model(model)
+    tickets.before, tickets.transaction, tickets.copied = before, way == "transaction", way == "copy"
+    for title in ("a", "b"):  # nothing changes, which the mirror gets nevertheless; then something does
+        result = await change(tickets, {"title": title})
+        assert (await raw(tickets) or {})["title"] == title
+        assert (await raw(tickets.mirror) or {})["title"] == title
+        if change is rewrite:
+            assert (result.written, result.failed) == (int(title == "b"), 0)
+        else:
+            result.status = "done"
+            await client.model(model).save(result)  # it is this table's item, and not stale
+            assert (await raw(tickets) or {})["status"] == "done"
+
+
 async def test_a_copy_whose_create_is_cut_is_not_pending_on_the_patched_instance() -> None:
     async with dynamoxy.testing.memory_client(tables=(Ticket,)) as client:
         tickets = Copying(client, Ticket)
