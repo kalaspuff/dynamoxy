@@ -999,6 +999,55 @@ async def test_an_item_that_the_function_converted_is_written(
     assert (await tickets.rewrite(convert)).written == 0
 
 
+@pytest.mark.parametrize("bound", [True, False])
+@modelled
+async def test_an_item_that_the_function_restores_is_written(
+    client: dynamoxy.Client, model: type[Any], bound: bool
+) -> None:
+    """From a backup with the write id and version of then, which are no write of the function's."""
+    tickets = await make(client, model, title="old")
+    backup = await raw(tickets) or {}
+    await tickets.update(Ticket.ticket_id.eq("1"), F("title").set("broken"))
+
+    def restore(ticket: Any) -> Any:
+        return (tickets if bound else model).from_item(backup) if ticket.title == "broken" else None
+
+    assert (await tickets.rewrite(restore)).written == 1
+    assert (await raw(tickets) or {})["title"] == "old"
+
+
+async def test_a_function_that_converts_what_it_wrote_is_given_the_item_again(client: dynamoxy.Client) -> None:
+    tickets = await make(client, Ticket, title="a")
+
+    async def convert(ticket: Any) -> Any:
+        if ticket.note is None:
+            await tickets.update(Ticket.ticket_id.eq("1"), F("note").set("n"))
+        return tickets.from_item({**(await raw(tickets) or {}), "title": "b"})
+
+    assert (await tickets.rewrite(convert)).written == 1
+    stored = await raw(tickets) or {}
+    assert (stored["title"], stored["note"]) == ("b", "n")
+
+
+@modelled
+async def test_a_function_may_write_a_copy_and_return_it(client: dynamoxy.Client, model: type[Any]) -> None:
+    tickets = await make(client, model, title="a")
+
+    async def change(ticket: Any) -> Any:
+        copied = copy.copy(ticket)
+        await tickets.update(copied, F("note").set("n"))
+        copied.title = "b"
+        return copied
+
+    if model is Unmarked:  # nothing tells that it was written
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+            await tickets.rewrite(change)
+        return
+    assert (await tickets.rewrite(change)).written == 1
+    stored = await raw(tickets) or {}
+    assert (stored["title"], stored["note"]) == ("b", "n")
+
+
 async def test_a_function_that_mirrors_the_item_keeps_its_time(
     client_factory: Callable[..., dynamoxy.Client],
 ) -> None:

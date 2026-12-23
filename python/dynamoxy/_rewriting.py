@@ -388,8 +388,13 @@ class Rewrite[M]:
         current = None if repository._elsewhere(schema.state(changed)) else repository._stored(changed)
         version = schema.version_field
         tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
-        if current and any(current.get(name) not in (None, before.get(name)) for name in tells):
-            return changed, copy.deepcopy(current)  # the transform wrote or refreshed the instance itself
+        if (
+            current
+            and any(current.get(name) not in (None, before.get(name)) for name in tells)
+            # Written or refreshed by the transform, or converted from another copy of the item: the table tells.
+            and stored_identity(await repository._get_raw(key)) == stored_identity(current)
+        ):
+            return changed, copy.deepcopy(current)
         return changed, before
 
     async def _converted(
