@@ -380,6 +380,7 @@ class CoreClient:
         return_values_on_condition_check_failure: ReturnOnFailure = "NONE",
         return_consumed_capacity: ReturnCapacity = "NONE",
         return_item_collection_metrics: bool = False,
+        version: str | None = None,
     ) -> Awaitable[tuple[WriteItemOutput, Stats]]: ...
     def delete_item(
         self,

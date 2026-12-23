@@ -2382,3 +2382,60 @@ async def test_a_change_is_saved_after_a_repeated_token_that_settled_another_cut
     await repository.refresh(item)
     assert (item.hits if model is Counter else item.seen) == 11
     assert item.log == ["mine"] if model is Counter else item.note == "mine"
+
+
+@pytest.mark.parametrize("kind", ["update", "patch", "instance", "upsert"])
+async def test_an_update_sent_again_after_a_lost_answer_never_stores_its_version_a_second_time(kind: str) -> None:
+    """Else an instance loaded in between passes its version check on another writer's item, and replaces it."""
+    async with testing.memory_client() as client:
+        await client.create_tables(User)
+        users, key = client.model(User), User.user_id.eq("u1")
+        await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
+        testing.inject_fault(client, operation="UpdateItem", lose_response=True)
+        testing.inject_fault(client, operation="UpdateItem", latency=0.5)  # of the second attempt
+        name = User.name.set("Bo")
+        write = {
+            "update": lambda: users.update(key, name),
+            "patch": lambda: users.patch(key, {"name": "Bo"}, fields=["name"]),
+            "instance": lambda: users.update(User(user_id="u1", email="a@example.com", name="Ada"), name),  # not loaded
+            "upsert": lambda: users.update(key, name, User.email.set("a@example.com"), upsert=True),
+        }[kind]
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(write())
+            async with asyncio.timeout(5):
+                while True:
+                    stale = await users.get_or_raise(key, consistent=True)
+                    if stale.name == "Bo":
+                        break
+                    await asyncio.sleep(0.005)
+            first = stale.version
+            other = await users.get_or_raise(key, consistent=True)
+            other.visits += 1
+            await users.save(other)
+            assert not task.done()
+        written = task.result()
+        stored = await users.get_or_raise(key, consistent=True)
+        assert (written.version, stored.visits) == (stored.version, 1)
+        assert len({first, other.version, stored.version}) == 3
+        stale.name = "Cy"
+        with pytest.raises(dynamoxy.VersionConflictError):
+            await users.save(stale)
+
+
+async def test_an_update_whose_second_attempt_was_applied_too_is_settled_by_its_repeat() -> None:
+    retry = dynamoxy.RetryPolicy(max_attempts=2, base_delay=0, max_delay=0)
+    async with testing.memory_client(retry=retry) as client:
+        await client.create_tables(User)
+        users, key = client.model(User), User.user_id.eq("u1")
+        await users.create(User(user_id="u1", email="a@example.com", name="Ada"))
+        user = User(user_id="u1", email="a@example.com", name="Ada")  # not loaded: no version to check
+        testing.inject_fault(client, operation="UpdateItem", lose_response=True, times=2)
+        testing.inject_fault(client, operation="GetItem", error="throttling", times=2)
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+            await users.update(user, User.name.set("Bo"))
+        cut = await users.get_or_raise(key, consistent=True)
+        events = settled_events(client)
+        await users.update(user, User.name.set("Bo"))
+        stored = await users.get_or_raise(key, consistent=True)
+        assert user.version == stored.version == cut.version  # it was that write, not another
+        assert len(events) == 1

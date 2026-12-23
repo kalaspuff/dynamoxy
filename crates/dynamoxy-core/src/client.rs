@@ -67,7 +67,7 @@ use crate::types::{
     TransactGetItemsInput, TransactGetItemsOutput, TransactWriteItem, TransactWriteItemsInput,
     TransactWriteItemsOutput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput, WriteItemOutput, WriteRequest,
 };
-use crate::value::{BATCH_GET_PARTITION_LIMIT, Item, MAX_ITEM_SIZE, item_size};
+use crate::value::{AttributeValue, BATCH_GET_PARTITION_LIMIT, Item, MAX_ITEM_SIZE, item_size};
 
 tokio::task_local! {
     /// The deadline of the managed batch (`total_timeout` from its start, or the deadline of the
@@ -687,6 +687,14 @@ fn settle_statement(result: &Result<ExecuteStatementOutput>, old_values: OldValu
 /// The [`Safety`] of a single-item write.
 fn item_write(resend: bool, old_values: OldValues) -> Safety<WriteItemOutput> {
     Safety { resend, settle: Some(settle_item_write), old_values, writes: None, twice: None, lookup: false }
+}
+
+/// The version that a call's `attempt` stores (0: `version`), when it ends in two hex digits: the attempt
+/// is added to them, so that whoever knows the first one recognizes the others by the digits before.
+fn renewed_version(version: &str, attempt: u8) -> Option<String> {
+    let (same, last) = version.split_at_checked(version.len().checked_sub(2)?)?;
+    let last = u8::from_str_radix(last, 16).ok()?;
+    Some(format!("{same}{:02x}", last.wrapping_add(attempt)))
 }
 
 /// Whether an update changes nothing: it has no actions, and its condition requires the item (an
@@ -1442,6 +1450,16 @@ impl Client {
     /// `UpdateItem`. After an attempt that may have been applied, it is sent again only when it
     /// is idempotent ([`is_idempotent`]).
     pub async fn update_item(&self, input: UpdateItemInput) -> Call<WriteItemOutput> {
+        self.update_item_versioned(input, None).await
+    }
+
+    /// `UpdateItem` that stores a `version`: a random token in hex digits. Each attempt stores
+    /// another one, in every string value that holds it.
+    ///
+    /// An attempt that was applied may be followed by other writers' before the next one is, which
+    /// would put its version back on an item that holds more by now: whoever read the item in
+    /// between would pass a version check on it, and replace what the others wrote.
+    pub async fn update_item_versioned(&self, input: UpdateItemInput, version: Option<&str>) -> Call<WriteItemOutput> {
         let table = input.table_name.clone();
         if writes_nothing(&input) {
             return call!(self, UpdateItem, Some(&table), update_item(input); Safety::resendable());
@@ -1457,8 +1475,27 @@ impl Client {
             ReturnValues::UpdatedOld => updated_old(update.as_ref().and_then(|update| update.as_ref().ok())),
             _ => OldValues::Trusted,
         };
-        call!(self, UpdateItem, Some(&table), update_item(input);
-            Safety { settle: Some(settle_item_update), ..item_write(resend, old_values) })
+        let safety = Safety { settle: Some(settle_item_update), ..item_write(resend, old_values) };
+        let backend = Arc::clone(&self.inner.backend);
+        let mut attempt = 0;
+        self.run(Operation::UpdateItem, Some(&table), safety, move || {
+            let backend = Arc::clone(&backend);
+            let mut input = input.clone();
+            if let Some(version) = version.filter(|_| attempt > 0)
+                && let Some(renewed) = renewed_version(version, attempt)
+            {
+                for value in input.expression_attribute_values.values_mut() {
+                    if let AttributeValue::S(text) = value
+                        && text.contains(version)
+                    {
+                        *text = text.replace(version, &renewed);
+                    }
+                }
+            }
+            attempt = attempt.wrapping_add(1);
+            async move { backend.update_item(input).await }
+        })
+        .await
     }
 
     /// `DeleteItem`.

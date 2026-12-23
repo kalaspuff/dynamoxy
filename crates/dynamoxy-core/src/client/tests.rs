@@ -3160,3 +3160,40 @@ async fn deletes_that_no_attempt_answered_are_settled_by_what_is_left() {
     let call = client.delete_backup("arn:b").await;
     assert!(unknown_message(&call).contains("describing the backup to find out failed"), "{:?}", call.result);
 }
+
+#[tokio::test(start_paused = true)]
+async fn each_attempt_of_an_update_stores_a_version_of_its_own() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    let update = || UpdateItemInput {
+        table_name: "items".into(),
+        key: item([("pk", "a".into())]),
+        update_expression: Some("SET v = :v, shown = :shown, note = :note".into()),
+        expression_attribute_values: BTreeMap::from([
+            (":v".to_owned(), AttributeValue::from("00112233445566ff")),
+            (":shown".to_owned(), AttributeValue::from("V#00112233445566ff#a")),
+            (":note".to_owned(), AttributeValue::from("ff")),
+        ])
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    for (lost, version, expected) in [
+        (0, Some("00112233445566ff"), "00112233445566ff"),
+        (1, Some("00112233445566ff"), "0011223344556600"),
+        (2, Some("00112233445566ff"), "0011223344556601"),
+        (2, None, "00112233445566ff"),
+    ] {
+        for _ in 0..lost {
+            backend.inject_fault(lose("UpdateItem")).unwrap();
+        }
+        client.update_item_versioned(update(), version).await.result.unwrap();
+        let stored = stored(&client, "a").await.unwrap();
+        assert_eq!(stored["v"], AttributeValue::from(expected));
+        assert_eq!(stored["shown"], AttributeValue::from(format!("V#{expected}#a").as_str()));
+        assert_eq!(stored["note"], AttributeValue::from("ff"));
+    }
+    assert_eq!(renewed_version("7", 1), None);
+    assert_eq!(renewed_version("not hex", 1), None);
+    assert_eq!(renewed_version("vé", 1), None);
+}
