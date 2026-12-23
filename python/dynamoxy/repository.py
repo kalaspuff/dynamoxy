@@ -4016,7 +4016,7 @@ class Repository[M]:
                 rewrite goes on. An item that was written before its ``after_save`` hook raised
                 counts as written. Without it, such an error ends the rewrite. Failures that are not
                 the item's (throttling, the network, credentials, an unknown outcome) always do.
-            on_progress: Called after each page that was handled, one call at a time: store
+            on_progress: Called (sync or async) after each page that was handled, one call at a time: store
                 ``.cursor`` to be able to continue after a crash.
 
         Returns:

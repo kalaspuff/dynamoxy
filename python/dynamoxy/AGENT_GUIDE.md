@@ -514,7 +514,7 @@ predates a constraint or validator with `users.get({"user_id": "Ada"})`, and ind
 The client of model calls is optional. A call without one uses the innermost
 `dynamoxy.use(client)` block of the current context, else the process-wide
 `dynamoxy.set_default_client(client)`; with neither, it raises `RuntimeError` before any I/O
-(instance methods too). A client passed explicitly always wins.
+(instance methods too). One passed explicitly always wins.
 
 ```python
 with dynamoxy.use(client):  # this block and the tasks created in it; blocks nest
@@ -1393,8 +1393,8 @@ first result rather than an error. A token names one write (`f"{key}:debit"` for
 the item since, or that it was refused: never answer that it was made, read the item. A write that may be
 refused and sent again later (too little money) needs the record. After a `VersionConflictError`, load the
 item and use the same token again at once. `WriteOutcomeUnknownError`: make the same call again. `create()` alone needs neither.
-Bound handlers with `dynamoxy.deadline()` rather than
-`asyncio.timeout()`, so that a write cut by it is settled.
+Bound handlers with `dynamoxy.deadline()`, half of the time there is, rather than
+`asyncio.timeout()`: a write it cuts is settled, for as long again.
 
 A PATCH handler declares the body as a class of optional fields, and passes on what was sent:
 
@@ -1512,7 +1512,7 @@ print(result.read, result.written, result.skipped, result.failed)
 ```
 
 - For a dry run, return `None` in the transform and in `on_decode_error`, and count there. Items written get a new `updated_at()`, unless `keep_updated_at=True`.
-- Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
+- Store `progress.cursor` in `on_progress` (sync or async); after a crash, `rewrite(..., after=cursor)` continues. It
   never misses an item, but gives some again: functions must bear running twice on one.
 - The function changes the instance and returns it, and must not write that same item in another way
   (`save()`, an update by key, a transaction, a batch): it could be given the item again, up to 8 times.
@@ -1545,7 +1545,7 @@ field's stored name): deploy the model, run `verify_unique()`, resolve its `dupl
 | `connection_idle_timeout` | `30.0` | Idle connections closed after this, so none that a frozen Lambda environment lost is reused (in Lambda, `await client.wait_for_hooks()` before each invocation's `asyncio.run()` ends, so async event hooks finish) |
 | `retry` | `RetryPolicy(max_attempts=4, base_delay=0.05, max_delay=5.0)` | `RetryPolicy.none()` for latency-critical paths (with `batch_max_rounds=1` for managed batches); more attempts for batch jobs |
 | `RetryPolicy(total_timeout=...)` | `None` | The time limit of a call across its attempts and delays; use it instead of `asyncio.timeout()` around a call, which loses `WriteOutcomeUnknownError` and its settlement |
-| `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left (`with ... as d`: `d.remaining`). Settling a cut write gets the block's length again. Of nested blocks the earliest end counts |
+| `with dynamoxy.deadline(seconds):` | none | The same limit for the calls of a block (and its tasks), whichever of the two ends first: the time a web request or Lambda invocation has left (`with ... as d`: `d.remaining`). Of nested blocks the earliest end counts |
 | `RetryPolicy(budget=..., throttle_base_delay=..., throttle_max_delay=...)` | `500`, `1.0`, `20.0` | The client-wide retry budget (retries stop when an outage spends it; conflicts on a hot item take nothing from it; `None` disables it) and the longer backoff after throttling and between rounds of unprocessed batch items |
 | `cursor_secret` | none | Seal cursors in web APIs (section 4, "Pagination") |
 | `table_prefix`, `table_names` | none | Environments sharing an account (section 10) |
