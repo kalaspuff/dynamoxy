@@ -38,6 +38,7 @@ from dynamoxy.codecs import (
     Codec,
     DateTimeCodec,
     DecimalCodec,
+    DocumentCodec,
     IntCodec,
     OptionalCodec,
     _check_datetime_format,
@@ -1555,6 +1556,36 @@ class ModelSchema:
             item[self.type_attribute] = self.entity
         return item
 
+    @functools.cached_property
+    def _documents(self) -> tuple[FieldSpec, ...]:
+        return tuple(spec for spec in self.fields.values() if _holds_documents(spec.codec))
+
+    def check_documents(self, item: Mapping[str, Any]) -> None:
+        """Refuses an ``item`` to write whose nested documents could not be read back.
+
+        They were validated when they were made, and nothing saw what changed in place inside them since
+        (``box.inner.sizes.append("x")``).
+
+        Raises:
+            ValidationError: Naming every such field.
+        """
+        errors: list[FieldError] = []
+        for spec in self._documents:
+            encoded = item.get(spec.attribute)
+            if encoded is None:
+                continue
+            try:
+                spec.codec.decode(encoded)
+            except (ValueError, TypeError, ArithmeticError, ValidationError) as error:
+                inside = "; ".join(map(str, error.errors)) if isinstance(error, ValidationError) else ""
+                # Another error's text may quote the value, which may be personal data.
+                problem = inside.replace("a stored ", "a ") or f"it does not read back as {spec.codec.describe()}"
+                errors.append(FieldError(spec.name, f"holds an invalid value: {problem}"))
+        if errors:
+            raise validation_error(
+                f"{self.model.__name__} is invalid: " + "; ".join(str(problem) for problem in errors), errors
+            )
+
     def encode_field(self, spec: FieldSpec, value: Any) -> Any:
         """``value`` of a field in its stored form.
 
@@ -2639,3 +2670,8 @@ def collect_hooks(model: type[Any]) -> tuple[list[Callable[[Any], None]], dict[H
             else:
                 hooks[mark].append(function)
     return validators, hooks
+
+
+def _holds_documents(codec: Codec[Any]) -> bool:
+    inner = getattr(codec, "inner", None)
+    return isinstance(codec, DocumentCodec) or (isinstance(inner, Codec) and _holds_documents(inner))

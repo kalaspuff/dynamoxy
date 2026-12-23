@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Annotated, Any, ClassVar
 
 import pytest
-from pydantic import BaseModel, RootModel
+from pydantic import BaseModel, Field, RootModel
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key
@@ -374,3 +374,58 @@ async def test_values_refused_when_encoded_name_their_field(client: dynamoxy.Cli
         with pytest.raises(dynamoxy.ValidationError, match=r"^Gauge\.ratio: DynamoDB cannot store inf") as caught:
             await call()
         assert [error.path for error in caught.value.errors] == ["ratio"]
+
+
+class Inner(dynamoxy.Document):
+    sizes: Attr[list[int]] = field(default_factory=list)
+
+
+class Plain(BaseModel):
+    sizes: list[int] = Field(default_factory=list, max_length=2)
+
+
+class Box(Model, table="boxes-416"):
+    box_id: Attr[str] = partition_key()
+    inner: Attr[Inner] = field(default_factory=Inner)
+    many: Attr[dict[str, list[Inner]]] = field(default_factory=dict)
+    plain: Attr[Plain | None] = field(default=None)
+
+
+class PydanticBox(dynamoxy.PydanticModel, table="pydantic-boxes-416"):
+    box_id: Annotated[str, dynamoxy.PartitionKey()]
+    inner: Plain = Field(default_factory=Plain)
+
+
+async def test_values_put_into_nested_documents_in_place_are_refused(client: dynamoxy.Client) -> None:
+    """They were stored, and the item did not decode any more (#416)."""
+    await client.create_tables(Box, PydanticBox)
+    boxes, pydantic_boxes = client.model(Box), client.model(PydanticBox)
+    box: Any = await boxes.create(Box(box_id="b1", many={"a": [Inner()]}, plain=Plain()))
+    other: Any = await pydantic_boxes.create(PydanticBox(box_id="b1"))
+    broken: list[tuple[Any, Any, list[Any], str, Any]] = [
+        (boxes, box, box.inner.sizes, "inner", "secret"),
+        (boxes, box, box.many["a"][0].sizes, "many", "secret"),
+        (boxes, box, box.plain.sizes, "plain", "secret"),
+        (pydantic_boxes, other, other.inner.sizes, "inner", "secret"),
+        (pydantic_boxes, other, other.inner.sizes, "inner", [1, 2, 3]),
+    ]
+    for repository, instance, sizes, name, value in broken:
+        sizes += value if isinstance(value, list) else [value]
+
+        async def commit(repository: Any = repository, instance: Any = instance) -> None:
+            async with client.transaction() as tx:
+                tx.put(instance)
+
+        for call in (
+            lambda repository=repository, instance=instance: repository.save(instance),
+            lambda repository=repository, instance=instance: repository.put(instance),
+            lambda repository=repository, instance=instance: repository.batch_put([instance]),
+            commit,
+        ):
+            with pytest.raises(dynamoxy.ValidationError, match=rf"{name}: holds an invalid value") as caught:
+                await call()
+            assert [error.path for error in caught.value.errors] == [name]
+            assert "secret" not in str(caught.value)
+        sizes[:] = [1]
+        await repository.save(instance)
+    assert (await boxes.get_or_raise(Box.box_id.eq("b1"), consistent=True)).inner.sizes == [1]
