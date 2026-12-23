@@ -371,6 +371,23 @@ async def test_a_versioned_item_changed_meanwhile_is_transformed_again(
     assert (await docs.verify_unique()).ok
 
 
+async def test_a_versioned_item_changed_by_another_application_is_transformed_again(
+    docs: Repository[Doc], others: dynamoxy.Client
+) -> None:
+    # An application that is not dynamoxy's (an older one, with boto3) changes neither the version
+    # nor the write id: only the attributes tell.
+    await docs.create(Doc(doc_id="d1", slug="s1"))
+    table = others.table("rewrite-docs")
+    before_each_write(docs.client, lambda item: table.update({"doc_id": "d1"}, dynamoxy.F("level").set(5)))
+
+    def add_one(doc: Doc) -> Doc:
+        doc.level += 1
+        return doc
+
+    assert counts(await docs.rewrite(add_one)) == (1, 1, 0, 0)
+    assert (await stored(docs))["d1"]["level"] == 6
+
+
 async def test_a_versioned_model_protects_items_stored_before_it_had_a_version(
     docs: Repository[Doc], others: dynamoxy.Client
 ) -> None:

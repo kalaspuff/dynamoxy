@@ -21,10 +21,11 @@ capacity limit, conflict retries and resumption by hand, and two mistakes were e
 
 * **It writes with `save()`**, one item at a time per segment. Batch writes would be cheaper to
   send, but take no conditions, guards or versions.
-* **An item is written only while it is the one that was read.** An item with a version is checked by
-  it, as every `save()` is. For one without, the write carries a condition on the write id (which
-  every model write changes), on the attributes of the fields, missing ones included, and on the
-  other attributes read. Alternatives: the write id alone misses writers that are not dynamoxy models,
+* **An item is written only while it is the one that was read.** The write carries a condition on the
+  write id (which every model write changes), on the attributes of the fields, missing ones included,
+  and on the other attributes read, besides the version check of every `save()`. The version alone is
+  what `save()` relies on, and is not enough here: a migration is run while an older application, not
+  dynamoxy's, still writes the table and leaves the version as it is. Alternatives: the write id alone misses writers that are not dynamoxy models,
   and items stored without one; `attribute_exists` of the key alone only keeps deleted items deleted.
   The condition compares 100 attributes at most, since DynamoDB takes 300 operators in an expression.
   It cannot tell that an attribute no field declares was *added* by a write that leaves the write id:
@@ -63,9 +64,7 @@ capacity limit, conflict retries and resumption by hand, and two mistakes were e
 
 * A backfill is a function and one call, also for items the new model cannot decode, and the same
   code continues after a crash.
-* A write of an item without a version sends the item twice (as the new item and as the condition's
+* A write sends the item twice (as the new item and as the condition's
   values); write capacity is that of a plain `PutItem`.
-* Versioned items are as safe as `save()` makes them: a writer that does not change the version is not
-  seen.
 * Each run has its own counts. A rewrite over several processes, or of a filtered part of a table, is
   still a scan of the application's own.

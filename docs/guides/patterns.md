@@ -354,22 +354,23 @@ to the function again, and so is an item that another writer changed meanwhile. 
 therefore recognise an item that needs nothing any more, as `add_plan` does; one that adds 1 to a
 counter would add it twice. A cursor of `None` means that the whole table was handled.
 
-Change the instance and return it, rather than write it in the function. Without a version, an item
+Change the instance and return it, rather than write it in the function. An item
 that the function wrote with `update()` and whose `after_load` hook changes nested values in place
 no longer compares equal: the rewrite reports a conflict (`ConditionalCheckFailedError`) for it.
 
 **Other writers** keep their changes. An item is written only while it is the item that was read; one
 that changed is read again and given to the function again (up to 8 times), and one that was deleted
-stays deleted. What tells that an item is unchanged depends on the model:
+stays deleted. What tells is the write id, which every write of a dynamoxy model changes, the version
+if there is one, the attributes of the fields (missing ones too) and the other attributes the item
+had, 100 attributes at most.
 
-| The stored item | What is checked | What is not seen |
-| --- | --- | --- |
-| has a version (`version()`) | the version, as `save()` does | a write that does not change the version: one by a tool, or through `client.table(...)` |
-| has none | the write id, the attributes of the fields (missing ones too), and the other attributes it had | an attribute no field declares, added by a write that leaves the write id; changes by such writes past the first 100 attributes |
-| has none, and its model stores no write ids (`write_ids=False`) | the same, but no write id | an attribute no field declares, added by any writer, also by a newer version of the model with `update()`; changes past the first 100 attributes |
-| was converted by `on_decode_error` | what is checked without a version, and the version if it has one | the same as without a version |
+One change is not seen, and is lost: an attribute that **no field declares, added between the read and
+the write by a writer that leaves the write id**. If an application that is not dynamoxy's keeps
+writing the table, declare every attribute it writes; if you cannot know them all, make the change in
+the function with an update by key, on condition that what it was computed from is unchanged, and
+return `None`: an update leaves the attributes it does not name alone.
 
-Every write of a dynamoxy model stores a new write id. Writes that leave it are those of other tools,
+Writes that leave the write id are those of other tools and applications,
 of `client.table(...)` and PartiQL, of models with `write_ids=False`, and the batch writes
 (`batch_put()`, `batch_writer()`) of processes that still run dynamoxy before 0.9.
 
