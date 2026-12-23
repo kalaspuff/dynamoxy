@@ -1514,7 +1514,7 @@ DynamoxyError
 | `UniqueConstraintError` | A unique value is taken (`.field`, `.value`) | Conflict; ask for another value |
 | `ConditionalCheckFailedError` | Your `condition=` failed (`.item` is the stored item) | Business rule violated |
 | `TransactionCanceledError` | A transaction was canceled; see `.cancellation_reasons`, `.errors` | Inspect reasons |
-| `TransactionConflictError` | Concurrent transactions on the same items (retried first) | Retry later |
+| `TransactionConflictError` | A single write met a transaction on its item (retried first). A transaction that meets another one raises `TransactionCanceledError` with the reason `TransactionConflict` | Retry later |
 | `ThrottlingError` | Throughput exceeded after every retry; `.reasons` (`ThrottlingReason`: `.reason` such as `TableWriteKeyRangeThroughputExceeded`, `.resource` the table or index ARN) says which limit | Back off; a `KeyRange` reason is a hot partition key (spread the keys), others need more capacity |
 | `ReplicatedWriteConflictError` | A write to a multi-Region strongly consistent global table met a write of the same item in another Region, after every retry; nothing was applied | Retry later; route an item's writes to one Region |
 | `LimitExceededError` | Too many control-plane operations at once (after retries), one online index at a time per table, or a quota (tables, tags) | Wait for other table changes, or raise the quota |
@@ -1677,7 +1677,8 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
 - `testing.inject_fault(client, operation="PutItem", error="throttling", times=2)`: throttling,
   server errors, latency (`latency=0.5`), unprocessed batch items (`unprocessed=True`) and
   lost responses of applied writes (`lose_response=True`) and refused connections, which send
-  nothing (`refuse_connection=True`). Faults belong to the store, so every client of it
+  nothing (`refuse_connection=True`); `error="conflict"` on `TransactWriteItems` cancels a
+  transaction as another writer's does. Faults belong to the store, so every client of it
   (`client.store`) meets them; they are used in the order they were injected, and
   `testing.clear_faults(client)` drops the rest. `inject_fault()` returns the fault
   (`fault.triggered` calls affected, `fault.pending`, `fault.cancel()`), and

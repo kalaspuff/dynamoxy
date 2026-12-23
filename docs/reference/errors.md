@@ -78,7 +78,7 @@ DynamoxyError
 | `UniqueConstraintError` | no | A value of a `unique=True` attribute is used by another item; `.model`, `.field`, `.value`. Also raised by a write that would delete the guard item of a value another item owns (two items hold it); `.item` is that guard |
 | `TransactionCanceledError` | only when every failed operation hit a conflict or throttling (retried first) | DynamoDB canceled a transaction. `.cancellation_reasons` (or `dynamoxy.cancellation_reasons(error)`) lists a `CancellationReason` per operation; `.errors` holds the specific error of each failed condition: those of model operations, and a `ConditionalCheckFailedError` for a failed `tx.check()` or `condition=` |
 | `CancellationReason` | — | Not an exception: `.index`, `.code` (`"None"` when that operation did not fail, `"ConditionalCheckFailed"`, `"TransactionConflict"`, `"DuplicateItem"`, ...), `.message`, `.item`, `.error`, `.operation`, `.step` (the position of the `tx.*()` call that planned it; `.index` counts the guard items of unique values too), `.failed` |
-| `TransactionConflictError` | yes | Another transaction is updating one of the items |
+| `TransactionConflictError` | yes | A single write met a transaction that is updating its item. A transaction that meets a conflict raises `TransactionCanceledError` instead, with the reason `TransactionConflict` |
 | `TransactionInProgressError` | yes | A transaction with the same idempotency token is still running |
 | `IdempotentParameterMismatchError` | no | An idempotency token was reused for a different transaction |
 | `DuplicateItemError` | no | A PartiQL `INSERT` targets an existing item |

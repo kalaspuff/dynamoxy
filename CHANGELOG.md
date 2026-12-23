@@ -271,6 +271,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - `batch_put()` and `batch_writer()` store a new write id (`_wid`) in each item, as every other model
   write does. They kept the one of the loaded item, by which `rewrite()` could not tell that the item
   had been written ([ADR 0016](docs/adr/0016-writes-store-a-write-id.md), #194).
+- `testing.inject_fault(client, error="conflict")` cancels a transaction, as DynamoDB does: the
+  commit raises `TransactionCanceledError` (`.retryable`, with the reason `TransactionConflict` for
+  the first operation on the fault's table) where it raised `TransactionConflictError`, which no
+  transaction meets in production. Other calls raise `TransactionConflictError` as before.
 
 ### Deprecated
 

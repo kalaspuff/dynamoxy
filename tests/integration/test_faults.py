@@ -1012,3 +1012,32 @@ async def test_a_flush_of_a_key_waits_for_an_earlier_one_resending_it(first: str
         stored = await events.get(Event.stream.eq("s"), Event.seq.eq(1), consistent=True)
         assert stored is not None
         assert stored.kind == "new", "the last write queued wins"
+
+
+async def test_an_injected_conflict_cancels_a_transaction() -> None:
+    # DynamoDB answers a conflicting item write with TransactionConflictException, and a transaction
+    # with TransactionCanceledException, whose reasons say which operation met the conflict.
+    async with testing.memory_client(tables=(Event, User)) as client:
+        testing.inject_fault(client, operation="TransactWriteItems", error="conflict", times=2)
+        async with client.transaction() as tx:  # retried, as conflicts are
+            tx.create(event(1))
+        testing.inject_fault(client, table=User, error="conflict", times=4)
+        tx = client.transaction()
+        tx.create(event(2))
+        tx.create(User(user_id="u1", email="a@example.com", name="Ada"))
+        with pytest.raises(dynamoxy.TransactionCanceledError) as caught:
+            await tx.commit()
+        assert caught.value.retryable
+        assert not caught.value.errors
+        reasons = caught.value.cancellation_reasons
+        assert [(reason.step, reason.code) for reason in reasons if reason.failed] == [(1, "TransactionConflict")]
+        assert await client.model(Event).get(Event.stream.eq("s"), Event.seq.eq(2)) is None
+
+        testing.inject_fault(client, operation="TransactGetItems", error="conflict", times=4)
+        with pytest.raises(dynamoxy.TransactionCanceledError) as caught:
+            await client.transact_get(dynamoxy.Get(Event, Event.stream.eq("s"), Event.seq.eq(1)))
+        assert [reason.code for reason in caught.value.cancellation_reasons] == ["TransactionConflict"]
+
+        testing.inject_fault(client, operation="ExecuteTransaction", error="conflict", times=4)
+        with pytest.raises(dynamoxy.TransactionCanceledError):
+            await client.execute_transaction([('DELETE FROM "events" WHERE stream = ? AND seq = ?', ["s", 1])])
