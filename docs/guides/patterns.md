@@ -405,7 +405,8 @@ counter would add it twice. A cursor of `None` means that the whole table was ha
 returns it, and does not write that same item in another way: not with `save()`, an update by key, a
 transaction or a batch. Such a write can look like another writer's; the function is then given the item
 again, up to 8 times, and the rewrite of the item fails with a `ConditionalCheckFailedError` or a
-`VersionConflictError`. A function that has to write the item itself returns `None`. What it does to
+`VersionConflictError`. A function that has to write the item itself returns `None`. One that returns `repository.from_item(converted)`
+replaces the item: an attribute that `converted` leaves out is removed, also one that no field declares (`to_item()` has none of those). What it does to
 other items must bear being repeated: `put()` a copy, rather than add 1 to a total.
 
 **Other writers** keep their changes. An item is written only while it is the item that was read; one

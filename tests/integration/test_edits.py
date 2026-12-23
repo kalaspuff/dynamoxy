@@ -977,6 +977,28 @@ async def test_an_unbound_instance_is_not_another_tables(client: dynamoxy.Client
     assert (stored["title"], stored["note"]) == ("b", "n")
 
 
+@pytest.mark.parametrize("bound", [True, False])
+@modelled
+async def test_an_item_that_the_function_converted_is_written(
+    client: dynamoxy.Client, model: type[Any], bound: bool
+) -> None:
+    """``from_item()`` takes what it is given for the stored item, which is not what the table has."""
+    tickets = await make(client, model, title="a", note="n")
+    await tickets.table.update(KEY, F("legacy").set("x"))
+    calls: list[int] = []
+
+    def convert(ticket: Any) -> Any:
+        calls.append(1)
+        item = {name: value for name, value in ticket.to_item().items() if name != "note"}
+        return (tickets if bound else model).from_item({**item, "title": "b"})
+
+    assert (await tickets.rewrite(convert)).written == 1
+    stored = await raw(tickets) or {}
+    assert (stored["title"], len(calls)) == ("b", 1)
+    assert not {"note", "legacy"} & stored.keys(), "it replaces the item"
+    assert (await tickets.rewrite(convert)).written == 0
+
+
 async def test_a_function_that_mirrors_the_item_keeps_its_time(
     client_factory: Callable[..., dynamoxy.Client],
 ) -> None:
