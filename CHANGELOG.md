@@ -102,6 +102,14 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   item, and answer a 504 rather than a 503. Where the two shared a handler on purpose, write
   `except (dynamoxy.TransportError, dynamoxy.WriteOutcomeUnknownError)`. `.item`, `.retryable` (`False`) and the
   message are unchanged ([ADR 0053](docs/adr/0053-an-unknown-outcome-is-no-transport-error.md)).
+- **An instance behind its item refuses `save()`, `put()` and batch puts**, before anything is sent, with
+  `ConditionalCheckFailedError` (`VersionConflictError` for a model with a version): an earlier write of it
+  was applied, and its item could not be read back or loaded. That call may have returned normally (an
+  update of a unique field, a transaction). Handle it as any conflict: `refresh()` the instance (with a
+  consistent read, the default), change it again and save. `update(instance, token=...)` raises
+  `WriteOutcomeUnknownError` there rather than return old values. A role that updates unique fields or
+  passes tokens needs `dynamodb:GetItem`
+  ([an instance behind its item](docs/guides/errors-and-retries.md#an-instance-behind-its-item)).
 
 ### Added
 
@@ -637,6 +645,36 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
 - Answers are checked against DynamoDB's checksum of them (`x-amz-crc32`), as the AWS SDKs for Java
   and Go do and the one for Rust does not: a body damaged on the way that was still valid JSON was
   returned as read, with another value than the stored one. It is a lost answer now, retried as one.
+- An error that an application kept (a logger, `sys.last_exc`) kept the client that raised it alive
+  in its traceback, and with it the pooled HTTP connections after `client.close()`, until their
+  idle timeout.
+- A write of an instance that settled an earlier one, cut after it was sent, raised `VersionConflictError`
+  when another cut write of the same instance reached DynamoDB in between, as if another writer had
+  changed the item. It settles that one too
+  ([ADR 0046](docs/adr/0046-retried-writes-by-key-transactions-and-other-kinds.md)).
+- `update(key, ..., token=...)` whose read of the item after the update failed raised the read's error,
+  often a retryable one that says nothing was applied. It raises `WriteOutcomeUnknownError`, whose
+  message says that the update was applied; the same call with the same token returns the item. So
+  does a repeat that is not the same request (a later timestamp) when the item that tells whether the
+  first was applied cannot be read, where it raised `IdempotentParameterMismatchError`.
+- An instance could take back a change that it never read, or apply its own twice (#434):
+  - `update(instance, ..., token=...)` of a model without a version returned the old values when the read
+    of the item after it failed, and the next `save()` stored them. It raises `WriteOutcomeUnknownError`
+    as an update by key does. An instance whose write was applied and could not be read back or loaded (an
+    `after_load` hook that raises, an item that does not decode), also by a transaction, now refuses `save()`, `put()` and batch puts with `ConditionalCheckFailedError`
+    (`VersionConflictError` for a model with a version) until you `refresh()` it. An update settled by its
+    token takes the item as stored, not what an older copy of the instance would have become.
+  - A cut `update()` made again with `token=` or in a transaction, or cut in its read back or its
+    `after_update` hook, was applied twice, and so was one made again after an earlier call was repeated
+    with its token. An error that the hook itself raises, or an `after_load` hook, says that the update was
+    made: the same one made again is another.
+  - After a settling write was refused or cut, a partial instance passed for a whole one, whose `save()`
+    stored defaults, and other cut writes of the instance were forgotten; a `patch()` that failed dropped
+    the instance's unsaved fields.
+  - A `save(condition=...)` or `put(condition=...)` made again after it was applied raised
+    `ConditionalCheckFailedError`.
+  - An update by key with a token, settled after a `dynamoxy.deadline()` cut it, raised
+    `WriteOutcomeUnknownError`, since its read back had no time left.
 
 - A call that DynamoDB throttled with reasons raised a bare `TypeError` instead of its `ThrottlingError`
   when a hook or the log (`dynamoxy` at INFO) wanted `operation.failed`. Whatever fails while a call is

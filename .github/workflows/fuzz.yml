@@ -15,6 +15,12 @@ name: Fuzz
 # in-memory backend against MiniStack (tests/integration/test_backend_differential.py): a
 # divergence is a memory-backend bug to fix, or a MiniStack difference to list there and in
 # docs/parity.
+#
+# The hostile-network job runs a model workload through a proxy that breaks connections and answers
+# on purpose (tests/integration/test_hostile_network.py), with random seeds and outages: for 20
+# minutes every week, where the regular suite runs three short seeds, and for two on pull requests
+# that change it. It prints the process's memory, file descriptors, threads and connections after
+# each round, and a failure names the seed (CONTRIBUTING.md, Hostile network).
 
 on:
   schedule:
@@ -28,6 +34,8 @@ on:
       - "tests/invariants.py"
       - "tests/integration/test_*_invariants.py"
       - "tests/integration/test_backend_differential.py"
+      - "tests/hostile*.py"
+      - "tests/integration/test_hostile_network.py"
   workflow_dispatch:
     inputs:
       seconds:
@@ -38,6 +46,10 @@ on:
         description: Examples per state machine of the property tests
         type: number
         default: 2000
+      hostile_seconds:
+        description: Seconds to run the workload on the hostile network
+        type: number
+        default: 1200
 
 concurrency:
   group: fuzz-${{ github.ref }}
@@ -144,3 +156,26 @@ jobs:
           MACHINE: ${{ matrix.machine }}
           HYPOTHESIS_PROFILE: long
           HYPOTHESIS_MAX_EXAMPLES: ${{ github.event_name == 'pull_request' && '200' || inputs.examples || '2000' }}
+
+  hostile-network:
+    name: Hostile network
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      UV_LOCKED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - run: uv sync
+      - name: Run the workload
+        run: uv run pytest tests/integration/test_hostile_network.py -k "leave_nothing_behind or histories" -p no:logging --show-capture=no
+        env:
+          HYPOTHESIS_PROFILE: long
+          DYNAMOXY_HOSTILE_SECONDS: ${{ github.event_name == 'pull_request' && '120' || inputs.hostile_seconds || '1200' }}
