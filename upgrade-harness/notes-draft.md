@@ -58,7 +58,7 @@ async def refused_values(client: dynamoxy.Client, *models: type[Any]) -> None:
             try:
                 dynamoxy.schema_of(model).validate(item)
             except dynamoxy.ValidationError as error:
-                print(model.__name__, [problem.field for problem in error.errors])
+                print(model.__name__, [problem.path for problem in error.errors])
 ```
 
 For each field it names, allow the values with

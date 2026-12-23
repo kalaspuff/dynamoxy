@@ -5,7 +5,7 @@ pre=f"r{uuid.uuid4().hex[:5]}-"; log=f"/tmp/up/roll-{seed}.log"; [os.path.exists
 rnd=random.Random(seed); pport=str(int(port)+100+seed%50)
 px=subprocess.Popen(["/tmp/up/old/bin/python","/tmp/up/h/proxy.py",pport,port,"0.03"])
 def py(v,code):
-    p=subprocess.run([f"/tmp/up/{v}/bin/python","/tmp/up/h/w2.py",port,pre],input=code,capture_output=True,text=True,timeout=30)
+    p=subprocess.run([f"/tmp/up/{__import__('os').environ.get('NEWENV','new') if v=='new' else v}/bin/python","/tmp/up/h/w2.py",port,pre],input=code,capture_output=True,text=True,timeout=30)
     if p.returncode: raise SystemExit(v+p.stderr[-2500:])
     return json.loads(p.stdout)
 try:
@@ -18,7 +18,7 @@ for i in range(6): await c.model(C).create(C(cid=f"c{i}"))
 ''')
     def start(v,s):
         v="new" if "newonly" in sys.argv else v
-        return subprocess.Popen([f"/tmp/up/{v}/bin/python","/tmp/up/h/rollw.py",pport,pre,log,str(secs),str(s),excl],stderr=subprocess.PIPE,text=True)
+        return subprocess.Popen([f"/tmp/up/{__import__('os').environ.get('NEWENV','new') if v=='new' else v}/bin/python","/tmp/up/h/rollw.py",pport,pre,log,str(secs),str(s),excl],stderr=subprocess.PIPE,text=True)
     ps=[start(v,s) for v,s in(("old",1),("old",2),("new",3),("new",4))]; t=time.time()
     for v,s in(("old",5),("new",6)):  # killed in the middle, and replaced
         time.sleep(secs/3); q=ps.pop(rnd.choice([0,1]) if v=="old" else -1); q.send_signal(signal.SIGKILL); q.wait(); ps.append(start(v,s)) if time.time()-t<secs*.5 else None

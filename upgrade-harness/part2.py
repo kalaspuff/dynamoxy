@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 PORT=sys.argv[1]; pre=f"t{uuid.uuid4().hex[:5]}-"; other={"old":"new","new":"old"}
 db=boto3.client("dynamodb",endpoint_url=f"http://127.0.0.1:{PORT}",region_name="us-east-1",aws_access_key_id="test",aws_secret_access_key="test")
 def py(v,code,**o):
-    p=subprocess.run([f"/tmp/up/{v}/bin/python","/tmp/up/h/w2.py",PORT,o.pop("prefix",pre),json.dumps(o)],input=code,capture_output=True,text=True,timeout=30)
+    p=subprocess.run([f"/tmp/up/{__import__('os').environ.get('NEWENV','new') if v=='new' else v}/bin/python","/tmp/up/h/w2.py",PORT,o.pop("prefix",pre),json.dumps(o)],input=code,capture_output=True,text=True,timeout=30)
     if p.returncode: raise SystemExit(v+p.stderr[-2500:])
     return json.loads(p.stdout)
 py("old","await c.create_tables(*K.MODELS)")

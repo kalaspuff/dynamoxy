@@ -5,7 +5,7 @@ db=boto3.client("dynamodb",endpoint_url=f"http://127.0.0.1:{PORT}",region_name="
 import time
 def run(v,prefix,cmd):
     t=time.time()
-    p=subprocess.run([f"/tmp/up/{v}/bin/python","/tmp/up/h/w1.py",PORT,prefix,cmd],capture_output=True,text=True,timeout=20)
+    p=subprocess.run([f"/tmp/up/{__import__('os').environ.get('NEWENV','new') if v=='new' else v}/bin/python","/tmp/up/h/w1.py",PORT,prefix,cmd],capture_output=True,text=True,timeout=20)
     print(f"[{v} {cmd} {prefix} {time.time()-t:.1f}s]",flush=True)
     if p.returncode: print(p.stderr[-3000:]); raise SystemExit(f"{v} {cmd} failed")
     return json.loads(p.stdout)
