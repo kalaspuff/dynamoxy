@@ -360,7 +360,7 @@ def test_hours_of_it_leave_nothing_behind(
         for client in clients:
             watch(client, violations)
         say(
-            "\n   time round seed       rate requests faults  done refused unknown cut longest memory fds threads conns"
+            "\n   time round seed       rate requests faults  done refused unknown cut longest  late memory fds threads conns"
         )
         while time.monotonic() < end or len(samples) < 3:
             asyncio.run(restart())
@@ -389,10 +389,13 @@ def test_hours_of_it_leave_nothing_behind(
             say(
                 f"{time.monotonic() - started:7.0f} {len(samples):5} {seed:<10} {rate:4} {requests:8} "
                 f"{requests - proxy.met[Fault.NONE]:6} {tally.done:5} {tally.refused:7} {tally.unknown:7} "
-                f"{tally.cancelled:3} {tally.longest:7.2f} {sample['memory']:6.1f} {sample['descriptors']:3.0f} "
+                f"{tally.cancelled:3} {tally.longest:7.2f} {tally.overrun:5.2f} {sample['memory']:6.1f} {sample['descriptors']:3.0f} "
                 f"{sample['threads']:3.0f}/{sample['os_threads']:.0f} {proxy.connections:5} {kind or ''}"
             )
             assert not violations, report(str(seed), violations)
+            # A call cut at a deadline of at most 0.2 s ends by it, but for the read that settles a
+            # write (as long again): seconds past it would be a call that does not see its deadline.
+            assert tally.overrun < 5, f"seed {seed}: a call ended {tally.overrun:.2f} s after its deadline"
         asyncio.run(close_all(clients, proxy))
     # The first rounds fill caches and pools; from then on nothing may grow. The memory is the
     # proxy's too, which runs in this process: it creeps up by some 0.3 MB a round, while
