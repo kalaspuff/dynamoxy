@@ -252,7 +252,7 @@ class KeyParser:
             raise KeyFormError(self._name, f"{where} text that is no {_described(codec)}")
         given = value
         if name in self._normalizers:
-            # What a validator refuses is no other form: reads of native models do not check it, and pydantic reports it.
+            # What a validator refuses is no other form: native models read it, and pydantic reports it.
             with contextlib.suppress(Exception):
                 given = self._normalizers[name](value)
         try:
