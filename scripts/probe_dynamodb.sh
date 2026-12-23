@@ -669,6 +669,12 @@ probe creating-scan "Scan of the table still CREATING" scan --table-name "$P-new
 log "status after them: $(status "$P-new")"
 wait_active "$P-new"
 probe creating-get-active "GetItem of that item once the table is ACTIVE" get-item --table-name "$P-new" --key '{"pk": {"S": "a"}}' --consistent-read
+probe setup "add an index to $P-new" update-table --table-name "$P-new" --attribute-definitions AttributeName=g,AttributeType=S \
+    --global-secondary-index-updates '[{"Create": {"IndexName": "gsi", "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}}}]' >/dev/null
+log "status: $(status "$P-new")"
+probe del-index-itself-creating "UpdateTable deleting that index while it is still CREATING" update-table --table-name "$P-new" \
+    --global-secondary-index-updates '[{"Delete": {"IndexName": "gsi"}}]'
+log "status: $(status "$P-new")"
 wait_active "$P-del"
 
 log "## DeleteTable while a global index is CREATING"
@@ -680,14 +686,11 @@ probe del-other-index-creating "UpdateTable deleting gsi0 (ACTIVE) while gsi is 
     --global-secondary-index-updates '[{"Delete": {"IndexName": "gsi0"}}]'
 log "status: $(status "$P-del")"
 for _ in $(seq 300); do # until the table is ACTIVE again, the index still CREATING (or gone)
-    case "$(status "$P-del")" in "ACTIVE gsi=CREATING"* | MISSING | "ACTIVE gsi=ACTIVE") break ;; esac
+    case "$(status "$P-del")" in "ACTIVE"*" gsi=CREATING"* | MISSING | "ACTIVE"*" gsi=ACTIVE"*) break ;; esac
     sleep 2
 done
 log "status: $(status "$P-del")"
 probe del-index-backfilling "DeleteTable while the table is ACTIVE again and the index still CREATING" delete-table --table-name "$P-del"
-probe del-index-itself-backfilling "UpdateTable deleting gsi itself while it is still CREATING" update-table --table-name "$P-del" \
-    --global-secondary-index-updates '[{"Delete": {"IndexName": "gsi"}}]'
-log "status: $(status "$P-del")"
 
 log "## UpdateTimeToLive twice"
 create "$P-ttl2" --billing-mode PAY_PER_REQUEST --attribute-definitions AttributeName=pk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH
