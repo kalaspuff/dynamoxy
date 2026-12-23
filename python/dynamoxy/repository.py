@@ -2702,7 +2702,14 @@ class Repository[M]:
         if isinstance(target, model):
             return target
         key = self._write_key(target)
-        item = await self._get_raw(key, consistent=True)
+        try:
+            item = await self._get_raw(key, consistent=True)
+        except DynamoxyError as error:
+            # The read's own error would say that nothing was applied, and may be retryable.
+            raise WriteOutcomeUnknownError(
+                f"the update of {model.__name__} was applied, but reading the item back failed: {error}; "
+                "the same update with the same token returns the item"
+            ) from error
         if item is None:  # deleted by another writer since
             raise ItemNotFoundError(f"{model.__name__} does not exist (see .key)", model=model, key=key)
         return self._load_written(item, "update")

@@ -53,7 +53,7 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   raises the error the write alone raises (`ItemNotFoundError`, `VersionConflictError`,
   `ConditionalCheckFailedError`, `UniqueConstraintError`); an update by key reads the item back
   (consistently) and returns it, raising `ItemNotFoundError` when another writer deleted it
-  since; a delete returns `None`, since a transaction returns no item. Like any transaction, it
+  since, and `WriteOutcomeUnknownError` when the read fails; a delete returns `None`, since a transaction returns no item. Like any transaction, it
   does not plan again when another writer changes the unique values it read: its condition fails,
   and the caller retries. `create()`, `put()` and `save()` take no token: an instance's own
   pending writes settle them, a `create()` is idempotent by its condition, and a transaction with
