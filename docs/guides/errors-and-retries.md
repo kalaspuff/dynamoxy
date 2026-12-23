@@ -579,16 +579,20 @@ What to do with one depends on the write:
 
 Tell the caller of an API the same: a 504 says that the outcome is open, and its body how to find
 out. A `.retryable` error is a 503, which speaks of this request only: an earlier one with the same
-id may have been applied, so don't answer that nothing happened, and ask for the same id again:
+id may have been applied, so don't answer that nothing happened, and ask for the same id again.
+Derive the token from everything that tells one write from another, not from the caller's id alone: a
+mismatch then means that this write was made, not that the id was used for another one:
 
 ```python
 async def withdrawal(request_id: str, account_id: str, amount: Decimal) -> Response:
+    # The token names this withdrawal: the same id for another account is another one.
+    token = str(uuid.uuid5(uuid.NAMESPACE_OID, repr(("withdraw", account_id, request_id))))
     try:
-        account = await withdraw(request_id, account_id, amount)  # with token=request_id
+        account = await withdraw(token, account_id, amount)
     except dynamoxy.WriteOutcomeUnknownError:
         return Response(504, "it may have been withdrawn: send this request again with the same id")
     except dynamoxy.IdempotentParameterMismatchError:
-        # An earlier request with this id was applied, and the account was written since.
+        # An earlier request with this id was applied to this account, which was written since.
         account = await accounts.get_or_raise(Account.account_id.eq(account_id), consistent=True)
     except dynamoxy.DynamoxyError as error:
         if not error.retryable:
@@ -621,6 +625,8 @@ assert await balance() == 70  # once
 assert (await withdrawal("req-505", "a1", Decimal(10))).status == 200  # another writer
 assert (await withdrawal("req-504", "a1", Decimal(10))).status == 200  # refused by its token: applied before
 assert await balance() == 60
+await accounts.create(Account(account_id="a2", balance=Decimal(100)))
+assert (await withdrawal("req-504", "a2", Decimal(10))).body["balance"] == 90  # another account's: made, not only answered
 -->
 
 `RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout, a lost connection or
