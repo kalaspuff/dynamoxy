@@ -58,7 +58,7 @@ async def register(user_id: str, email: str, name: str) -> Response:
     except dynamoxy.DynamoxyError as error:
         if not error.retryable:
             raise
-        return Response(503, "nothing was registered: try again later")
+        return Response(503, "try again later")
     return created(user)
 ```
 
@@ -74,7 +74,7 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | `TransactionCanceledError` | see `.cancellation_reasons` / `.errors` | depends |
 | `ThrottlingError`, `TransportError`, `InternalServerError`, `ReplicatedWriteConflictError` | still failing after retries | 503, retry later |
 | `WriteOutcomeUnknownError` | a write may have been applied, and nothing says whether (not `.retryable`, and no `TransportError`) | 504, saying so: [repeat it with the same token, or read](#writes-with-unknown-outcome) |
-| `ClockSkewError` | the host's clock is more than 5 minutes off | 503; fix the clock (NTP) |
+| `ClockSkewError` | the host's clock is more than 5 minutes off, still after a retry (not `.retryable`) | 500, and an alert: fix the clock (NTP) |
 
 All dynamoxy errors are classes of `dynamoxy.errors` (also exported by `dynamoxy`), the module
 tracebacks name, and derive from `DynamoxyError`. They say whether retrying may help
@@ -572,11 +572,14 @@ What to do with one depends on the write:
 
 - **It has a token** (`token=`, see [Retrying a request](#retrying-a-request)): make the same call
   again with the same token, within 10 minutes. It returns what the first one wrote, or writes it now.
+  When another writer changed the item in between, it may raise `IdempotentParameterMismatchError`
+  instead: the token was used, so the first call was applied. Read the item.
 - **It has none:** read the item (`consistent=True`) and decide from what it holds. Repeat it
   unread only when applying it twice changes nothing that matters.
 
-Tell the caller of an API the same: the outcome is open. A 503 says that nothing happened, a 500
-that it failed; a 504 leaves it open, and the body says how to find out:
+Tell the caller of an API the same: a 504 says that the outcome is open, and its body how to find
+out. A `.retryable` error is a 503, which speaks of this request only: an earlier one with the same
+id may have been applied, so don't answer that nothing happened, and ask for the same id again:
 
 ```python
 async def withdrawal(request_id: str, account_id: str, amount: Decimal) -> Response:
@@ -584,10 +587,13 @@ async def withdrawal(request_id: str, account_id: str, amount: Decimal) -> Respo
         account = await withdraw(request_id, account_id, amount)  # with token=request_id
     except dynamoxy.WriteOutcomeUnknownError:
         return Response(504, "it may have been withdrawn: send this request again with the same id")
+    except dynamoxy.IdempotentParameterMismatchError:
+        # An earlier request with this id was applied, and the account was written since.
+        account = await accounts.get_or_raise(Account.account_id.eq(account_id), consistent=True)
     except dynamoxy.DynamoxyError as error:
         if not error.retryable:
             raise
-        return Response(503, "nothing was withdrawn: try again later")
+        return Response(503, "try again later with the same id")
     return Response(200, account.to_dict())
 ```
 
@@ -599,10 +605,22 @@ async def unanswered(times: int) -> Response:
     return await withdrawal("req-504", "a1", Decimal(10))
 
 
+async def balance() -> Decimal:
+    return (await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True)).balance
+
+
 assert (await unanswered(4)).status == 504
 dynamoxy.testing.clear_faults(client)
+assert await balance() == 70
+for fault in ("throttling", "TransactionInProgressException"):  # repeats that are not answered: withdrawn all the same
+    dynamoxy.testing.inject_fault(client, operation="TransactWriteItems", error=fault, times=4)
+    assert await withdrawal("req-504", "a1", Decimal(10)) == Response(503, "try again later with the same id")
+    dynamoxy.testing.clear_faults(client)
 assert (await withdrawal("req-504", "a1", Decimal(10))).status == 200
-assert (await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True)).balance == 70  # once
+assert await balance() == 70  # once
+assert (await withdrawal("req-505", "a1", Decimal(10))).status == 200  # another writer
+assert (await withdrawal("req-504", "a1", Decimal(10))).status == 200  # refused by its token: applied before
+assert await balance() == 60
 -->
 
 `RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout, a lost connection or
