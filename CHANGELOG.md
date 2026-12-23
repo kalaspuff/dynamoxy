@@ -535,9 +535,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   model's writes of such keys raise `ValidationError`.
 - `repair_unique()` of a model without an entity skipped, on every run, the guard item of a value
   whose owner is an item that another model of the table claims: it deletes the guard.
-- An `Any` field with `default=None` can be `None`, as an `X | None` field: its constructor refused its
-  own default (`must not be None`), and `set(None)` and `remove()` were refused with the advice to
-  give the field a default.
 
 ### Performance
 
