@@ -82,6 +82,11 @@ client = dynamoxy.Client(region="eu-west-1", cursor_secret=os.environ["CURSOR_SE
   (a parallel scan reads at most `concurrency=`, 16 by default, segments at once, but each of its
   `n` segments costs a request). Give
   text fields `max_length=` (a `pattern=` is checked after it, with Python's backtracking `re`).
+- **Give sets of numbers and of `UUID`s that clients fill a `max_length=`**, a few hundred, and
+  check it before you build the `set`. Python hashes both without a random key, so a client can
+  choose 10,000 of them that collide: building the set, which every read of the item does again,
+  then blocks the event loop for a second. Text and bytes are hashed with a random key, and
+  dynamoxy's own maps of stored names and keys are safe.
 - **Say which fields a request may change.** `users.patch(key, body, fields=[User.name, User.nickname])`
   refuses the others, and in any case keys, automatic, derived and immutable fields, unknown names, and
   values that the model's validators refuse for the item as stored.

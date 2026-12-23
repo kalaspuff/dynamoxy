@@ -31,9 +31,10 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from dynamoxy._core import ThrottlingError
+from dynamoxy._utils import report_failure
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping
+    from collections.abc import Callable, Generator, Mapping
 
     from dynamoxy.results import OperationRecord
 
@@ -299,6 +300,34 @@ class TelemetryRecorder:
         if self._tracer is None:
             yield None
             return
+        try:
+            manager = self._start_span(operation, table, params)
+            span = manager.__enter__()
+        except Exception as failure:  # noqa: BLE001 - a span that cannot be made must not break the call
+            report_failure("start a span", failure)
+            yield None
+            return
+        try:
+            yield span
+        except BaseException as error:
+            self._leave(manager, error)
+            raise
+        self._leave(manager, None)
+
+    @staticmethod
+    def _leave(manager: contextlib.AbstractContextManager[Any], error: BaseException | None) -> None:
+        """Ends a span: a processor or exporter that raises must not replace the call's outcome."""
+        try:
+            manager.__exit__(
+                None if error is None else type(error), error, None if error is None else error.__traceback__
+            )
+        except Exception as failure:  # noqa: BLE001 - see above
+            if failure is not error:
+                report_failure("end a span", failure)
+
+    def _start_span(
+        self, operation: str, table: str | None, params: Mapping[str, Any]
+    ) -> contextlib.AbstractContextManager[Any]:
         attributes = self.base_attributes(operation, table)
         for parameter, attribute in (
             ("index_name", "aws.dynamodb.index_name"),
@@ -331,19 +360,25 @@ class TelemetryRecorder:
                 attributes["db.query.text"] = "; ".join(expressions)
         name = f"{operation} {table}" if table else operation
         kind = self._otel.SpanKind.CLIENT
-        with self._tracer.start_as_current_span(name, kind=kind, attributes=attributes, record_exception=False) as span:
-            yield span
+        return self._tracer.start_as_current_span(name, kind=kind, attributes=attributes, record_exception=False)
 
     def finish_span(
         self,
         span: Any,
         output: Any,
-        entry: OperationRecord,
+        build: Callable[[], OperationRecord],
         error: BaseException | None,
     ) -> None:
         """Adds the outcome to a span (``output`` is the native response, usually a dict)."""
-        if span is None or not span.is_recording():
+        if span is None:
             return
+        try:
+            if span.is_recording():
+                self._add_outcome(span, output, build(), error)
+        except Exception as failure:  # noqa: BLE001 - a span never replaces the call's outcome
+            report_failure("add the outcome of a call to its span", failure)
+
+    def _add_outcome(self, span: Any, output: Any, entry: OperationRecord, error: BaseException | None) -> None:
         span.set_attribute("dynamoxy.attempts", entry.attempts)
         if entry.throttles:
             span.set_attribute("dynamoxy.throttles", entry.throttles)

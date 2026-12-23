@@ -69,7 +69,7 @@ many HTTP connections: hyper opens a connection only when no idle one is free, a
 one request at a time. More calls at once wait for a slot, in the order they came, for at most
 the attempt's `timeout` (then a retryable `TransportError` that sent nothing, or the error a
 retry was for) and never past `RetryPolicy(total_timeout=...)`; the wait counts in the call's
-duration, and a wait of 100 ms or longer emits `request.queued` (`wait_ms`). Measured against an emulator, 500 concurrent calls
+duration, and a wait of 100 ms or longer, or one that gets no slot, emits `request.queued` (`wait_ms`). Measured against an emulator, 500 concurrent calls
 opened 500 sockets without a limit, and 128 with the default.
 
 - Frequent `request.queued` events mean the process sends more at once than its limit: raise

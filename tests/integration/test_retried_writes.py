@@ -2317,3 +2317,56 @@ async def test_a_change_made_between_two_cut_attempts_of_a_token_is_saved(
     await repository.refresh(item)
     assert (item.hits if model is Counter else item.seen) == 1
     assert item.log == ["mine"] if model is Counter else item.note == "mine"
+
+
+@pytest.mark.parametrize("second", ["applied and cut", "applied, read cut"])
+@pytest.mark.parametrize("by", ["save", "create"])
+@pytest.mark.parametrize("model", [Memo, Slip])
+async def test_a_value_set_back_after_two_cut_puts_with_a_token_is_saved(
+    client: dynamoxy.Client, model: type[Memo | Slip], by: str, second: str
+) -> None:
+    """The second attempt is the one that was stored: what it held is what a later change is compared with."""
+    late, repository = await _late(client, model), client.model(model)
+    item = model(memo_id="m1", note="a") if by == "create" else await repository.create(model(memo_id="m1", note="a"))
+    token = t("cut")
+    for note, step in (("a", "cut on its way"), ("b", second)):
+        item.note, late.script = note, [step]
+        tx = client.transaction(token=token)
+        (tx.create if by == "create" else tx.save)(item)
+        with contextlib.suppress(asyncio.CancelledError):
+            await tx.commit()
+    late.script, late.next_read = [], None
+    item.note = "a"
+    await repository.save(item)
+    assert item.note == "a"
+    await repository.refresh(item)
+    assert item.note == "a"
+
+
+@pytest.mark.parametrize("model", [Memo, Slip, Counter])
+async def test_a_change_is_saved_after_a_repeated_token_that_settled_another_cut_update(
+    client: dynamoxy.Client, model: Any
+) -> None:
+    late, repository = await _late(client, model), client.model(model)
+    item = await repository.create(Counter(counter_id="c1") if model is Counter else model(memo_id="m1", note="0"))
+    number = model.hits if model is Counter else model.seen
+    token = t("cut")
+    late.script = ["cut on its way"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, number.add(1), token=token)
+    late.script = ["applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, number.add(10))
+    if model is Counter:
+        item.log.append("mine")
+    else:
+        item.note = "mine"
+    # With a version, its first request is refused: it is planned again on what the cut update left.
+    late.script = ["applied and cut"] if model is Counter else ["", "applied and cut"]
+    with pytest.raises(asyncio.CancelledError):
+        await repository.update(item, number.add(1), token=token)
+    late.script = []
+    await repository.save(item)
+    await repository.refresh(item)
+    assert (item.hits if model is Counter else item.seen) == 11
+    assert item.log == ["mine"] if model is Counter else item.note == "mine"

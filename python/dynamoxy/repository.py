@@ -263,9 +263,10 @@ def _copied(value: Any) -> Any:
 def _first_snapshot(
     state: ModelState | None, write_id: str | None, snapshot: dict[str, Any] | None
 ) -> dict[str, Any] | None:
-    """The values that a write with a token was first called with, when an attempt of it is pending: else ``snapshot``.
+    """The values an update with a token was first called with, when an attempt of it is pending: else ``snapshot``.
 
     The first attempt may be the one that was applied: what changed between the two is a change since.
+    A put needs none of this: it stores what the instance holds, so its attempts tell themselves apart.
     """
     pending = state.pending if state is not None and write_id is not None else None
     return next((write.snapshot for write in pending or () if write.write_id == write_id), snapshot)
@@ -1321,7 +1322,7 @@ class Repository[M]:
         pending = output["unprocessed_keys"].get(self.table_name)
         if pending and pending["keys"]:
             raise unprocessed_items_error(
-                f"keys of {self.table_name}", [("get", key) for key in pending["keys"]], output["error"]
+                f"keys of {self.table_name}", [("get", key) for key in pending["keys"]], output
             )
         found = {identity(item): item for item in output["items"].get(self.table_name, [])}
         result: list[M] = []
@@ -1735,7 +1736,7 @@ class Repository[M]:
         )
         write.owner = instance
         write.call = ((), condition, False)
-        write.snapshot = _first_snapshot(state, write_id, snapshot)
+        write.snapshot = snapshot
         write.called = called
         return write
 
@@ -1949,7 +1950,8 @@ class Repository[M]:
         before.restore(instance, state)
         rewrites = [write for write in state.pending or () if write not in pending]
         for rewrite in rewrites:
-            rewrite.snapshot = {name: _copied(value) for name, value in before.values.items()}
+            values = {name: _copied(value) for name, value in before.values.items()}
+            rewrite.snapshot = next((write.snapshot for write in pending if write.is_same(rewrite)), values)
         state.pending = [*pending, *rewrites][-_PENDING_WRITES:]
         if behind:
             self._fall_behind(instance)
@@ -4134,11 +4136,11 @@ class Repository[M]:
             prepared[identity] = (instance, item, changes)
         if not prepared:
             return
-        left, error = await self._batch_write([("put", item) for _, item, _ in prepared.values()])
+        left, output = await self._batch_write([("put", item) for _, item, _ in prepared.values()])
         done = [entry for identity, entry in prepared.items() if identity not in left]
         for instance, item, changes in done:
             self._apply(instance, changes, item)
-        await self._run_hooks("after_save", [instance for instance, _, _ in done], "batch_put", left, error)
+        await self._run_hooks("after_save", [instance for instance, _, _ in done], "batch_put", left, output)
 
     async def batch_delete(self, targets: Iterable[M | Mapping[str, Any] | Any]) -> None:
         """Deletes many items by instance or key (managed ``BatchWriteItem``; not atomic).
@@ -4159,7 +4161,7 @@ class Repository[M]:
         keys = {key_identity(key): key for key in (self._write_key(target) for target in targets)}
         if not keys:
             return
-        left, error = await self._batch_write([("delete", key) for key in keys.values()])
+        left, output = await self._batch_write([("delete", key) for key in keys.values()])
         done = [
             target
             for target in targets
@@ -4167,16 +4169,16 @@ class Repository[M]:
         ]
         for target in done:
             self._apply(target, {}, None)
-        await self._run_hooks("after_delete", done, "batch_delete", left, error)
+        await self._run_hooks("after_delete", done, "batch_delete", left, output)
 
     async def _batch_write(
         self, requests: list[tuple[str, dict[str, Any]]]
-    ) -> tuple[dict[Any, tuple[str, dict[str, Any]]], DynamoxyError | None]:
+    ) -> tuple[dict[Any, tuple[str, dict[str, Any]]], dict[str, Any]]:
         """Sends a managed ``BatchWriteItem``.
 
         Returns:
-            The unprocessed requests by key identity, and the error of the request that left
-            them, if one failed.
+            The unprocessed requests by key identity, and the output, which has the ``error`` of the
+            request that left them, if one failed.
         """
         output = await self.client.call(
             "batch_write",
@@ -4187,7 +4189,7 @@ class Repository[M]:
         )
         key_identity = self.schema._key_identity
         left = {key_identity(item): (kind, item) for _, kind, item in output["unprocessed"]}
-        return left, output["error"]
+        return left, output
 
     async def _run_hooks(
         self,
@@ -4195,7 +4197,7 @@ class Repository[M]:
         instances: list[M],
         operation: str,
         left: dict[Any, tuple[str, dict[str, Any]]],
-        failure: DynamoxyError | None,
+        output: dict[str, Any],
     ) -> None:
         """Runs ``after_*`` hooks of written instances, then raises what failed.
 
@@ -4212,7 +4214,7 @@ class Repository[M]:
                 except Exception as error:  # noqa: BLE001 - raised once every hook ran
                     errors.append(error)
         if left:
-            unprocessed = unprocessed_items_error(f"writes of {self.table_name}", list(left.values()), failure)
+            unprocessed = unprocessed_items_error(f"writes of {self.table_name}", list(left.values()), output)
             if errors:
                 raise unprocessed from errors[0]
             raise unprocessed

@@ -2,8 +2,8 @@
 
 Every option of the public configuration surface. `scripts/check_consistency.py` verifies that
 each parameter listed here exists in the code and that every parameter in the code is listed.
-Durations accept seconds (`float`) or `timedelta`; durations longer than about 31 years
-(1e9 seconds) mean no limit and are capped there. Counts are `int`s (not `float`s or `bool`s) of
+Durations accept seconds (`float`) or `timedelta`; `float("inf")` and durations longer than about
+31 years (1e9 seconds) mean no limit and are capped there. Counts are `int`s (not `float`s or `bool`s) of
 at most 4,294,967,295; other types raise `TypeError` when the object is created.
 
 ## `Client(...)`
@@ -14,9 +14,9 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `endpoint_url` | `None` | A DynamoDB-compatible endpoint (DynamoDB Local, MiniStack, VPC endpoint); must start with `http://` or `https://`, without credentials (`user:password@`) |
 | `profile` | `None` | Named AWS profile |
 | `credentials` | `None` | Static `Credentials`; default: the AWS credential chain (environment, profiles, SSO, web identity, container and instance roles) |
-| `timeout` | `10.0` | Time limit of one attempt of a request |
+| `timeout` | `10.0` | Time limit of one attempt of a request, connecting included |
 | `connect_timeout` | `3.1` | Time limit to establish a connection |
-| `max_connections` | `128` | Requests the client has in flight at once, and so its HTTP connections; an attempt waits for a slot before its `timeout` starts, for at most `timeout` (then a retryable `TransportError` that sent nothing) and never past `total_timeout`; one of 100 ms or longer emits `request.queued`. `None`: no limit ([ADR 0035](../adr/0035-bounded-connections.md)) |
+| `max_connections` | `128` | Requests the client has in flight at once, and so its HTTP connections; an attempt waits for a slot before its `timeout` starts, for at most `timeout` (then a retryable `TransportError` that sent nothing) and never past `total_timeout`; a wait of 100 ms or longer, and one that ends without a slot, emits `request.queued`. `None`: no limit ([ADR 0035](../adr/0035-bounded-connections.md)) |
 | `connection_idle_timeout` | `30.0` | Seconds an idle HTTP connection stays open for the next request before it is closed |
 | `retry` | `RetryPolicy()` | How throttling, server errors, transaction and replicated write conflicts, concurrent-operation limits, clock skew and timeouts are retried, and the client's retry budget |
 | `table_prefix` | `""` | Prefix added to every logical table name (`"prod-"`) |

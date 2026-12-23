@@ -273,10 +273,10 @@ assert hot_keys and hot_keys[0].reason == "TableReadKeyRangeThroughputExceeded"
 
 ## Timeouts
 
-`timeout` limits each attempt (default 10 s), `connect_timeout` the connection (default 3.1 s),
-and an attempt waits for one of the client's `max_connections` slots for at most `timeout` too
+`timeout` limits each attempt (default 10 s), `connect_timeout` the connection within it (default
+3.1 s; an attempt that times out before it has one sent nothing), and an attempt waits for one of the client's `max_connections` slots for at most `timeout` too
 (when none is free by then, a first attempt raises a retryable `TransportError` that sent
-nothing, and a retry ends the call with the error it retried, `request.gave_up` with
+nothing, and a retry ends the call with the error it retried; `request.gave_up` has
 `reason="max_connections"`). Without
 `total_timeout`, the defaults bound a call as follows ([ADR
 0040](../adr/0040-how-long-a-call-takes-with-the-defaults.md)):
@@ -517,10 +517,8 @@ have been applied (DynamoDB: "the operation may have succeeded or failed"). A th
 and neither does one that never left the process: a failure to connect (connection refused, DNS,
 TLS handshake, connect timeout, no file descriptors for the socket). Such attempts are sent
 again whatever the write, increments too, and never leave the outcome unknown; when all of them
-fail to connect, the call raises the last one's retryable `TransportError`. A connect timeout
-counts as sending nothing only when `connect_timeout` is shorter than `timeout`: otherwise the
-attempt's `timeout` ends a slow connect first, and an attempt that times out may have been
-applied.
+fail to connect, the call raises the last one's retryable `TransportError`. An attempt whose
+`timeout` ends while it is still connecting is one of them.
 After an attempt that may have been applied, dynamoxy never reports a conflict that the write
 may have caused itself, and never applies a write twice:
 
