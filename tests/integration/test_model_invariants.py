@@ -21,10 +21,11 @@ After every step a raw scan of the table must hold what the reference model hold
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Iterable, Iterator
 from datetime import datetime
 from typing import Annotated, Any, ClassVar
 
+import pytest
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, invariant, rule
 
@@ -878,3 +879,63 @@ TestRuledMembers = RuledMemberMachine.TestCase
 TestRuledMembers.settings = machine_settings(25)
 TestRuledPydanticMembers = RuledPydanticMemberMachine.TestCase
 TestRuledPydanticMembers.settings = machine_settings(15)
+
+
+def refused_then_updated(machine: MemberMachine) -> Held:
+    """The steps of #449: an update of a unique field, cut while its item is read back, on an instance never loaded."""
+    values = Values("b@x", "h1")
+    other = Held("other", machine.new("m3", values))
+    machine.race_next(Step("create", "m3", held=other, values=values))
+    held = Held("held", machine.new("m3", Values(EMAILS[0])))
+    machine.attempt(Operation([machine.instance_step("save", held)]))  # refused: the other writer created the item
+    assert not held.instance.is_loaded
+    machine.fault_next("cancel_after_call_3")
+    chosen = (Action("remove_handle"), Action("increment", 1))
+    machine.attempt(Operation([machine.instance_step("update", held, chosen=chosen)]))
+    assert (held.instance.handle, held.instance.visits) == (None, 1), "it took what the update left"
+    return held
+
+
+@pytest.fixture
+def members() -> Iterator[MemberMachine]:
+    machine = MemberMachine()
+    yield machine
+    machine.teardown()
+
+
+def test_a_create_settles_an_update_cut_while_its_item_is_read_back(members: MemberMachine) -> None:
+    held = refused_then_updated(members)
+    before = members.reference
+    members.attempt(Operation([members.instance_step("create", held)]))
+    assert members.reference == before, "it wrote nothing"
+    members.consistent()
+
+
+def test_an_update_cut_while_its_item_is_read_back_counts_once_when_it_is_made_again(members: MemberMachine) -> None:
+    held = refused_then_updated(members)
+    for visits in (1, 2):  # the same call again is the cut one; a third is another
+        chosen = (Action("remove_handle"), Action("increment", 1))
+        members.attempt(Operation([members.instance_step("update", held, chosen=chosen)]))
+        assert members.reference["m3"].visits == visits
+    members.consistent()
+
+
+def test_a_delete_with_a_token_ends_what_was_pending(members: MemberMachine) -> None:
+    held = Held("held", members.new("m1", Values("a@x")))
+    members.attempt(Operation([members.instance_step("create", held)]))
+    members.fault_next("cancel_before_call_1")
+    members.attempt(Operation([members.instance_step("update", held, chosen=(Action("increment", 1),))]))
+    members.attempt(Operation([members.instance_step("delete", held, token="token")]))
+    members.fault_next("cancel_after_call_2")  # the first reads the unique values
+    members.attempt(Operation([members.instance_step("put", held)]))
+    assert "m1" in members.reference, "the cut put was applied"
+    members.attempt(Operation([members.instance_step("put", held)]))  # another write: no update is pending
+
+
+def test_a_put_settles_an_earlier_one_that_changed_unique_values(members: MemberMachine) -> None:
+    held = Held("held", members.new("m1", Values("a@x")))
+    members.attempt(Operation([members.instance_step("create", held)]))
+    held.instance.email = "b@x"
+    members.fault_next("cancel_after_call_1")
+    members.attempt(Operation([members.instance_step("put", held)]))
+    members.attempt(Operation([members.instance_step("put", held)]))  # its guards tell it of the first
