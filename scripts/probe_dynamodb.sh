@@ -26,14 +26,20 @@
 # which validation errors of a transaction refuse it as a whole and which cancel it with a reason,
 # index keys over the key size limits in single writes and transactions, the 4 MB limits of
 # transactions at the byte, and the emulators' remaining disagreements (docs/parity,
-# "Differential fuzzing").
+# "Differential fuzzing"). ROUND 8 asks everything docs/parity and ADR 0056 and 0058 named as open
+# after round 7: what BatchGetItem returns of more than 1 MB of a partition, ADD and DELETE of a set in a
+# list sent twice, which refusals keep a ClientRequestToken (another reason than a condition, a
+# conflict, throttling, ExecuteTransaction) and for how long, empty and oversized table keys and empty
+# member names, on-demand limits as DescribeTable shows them, the largest TransactGetItems, and
+# point-in-time restores after the latest restorable time.
 #
 # It creates a few tables named dynamoxy-probe-<random>-*, writes to them, and deletes them at the
 # end (also when interrupted: Ctrl-C once, then let the cleanup finish; it lists any table it could
 # not delete, with the command that does). It costs cents: on-demand tables (round 1 also has one provisioned
 # at 1 read and 1 write unit for a few minutes). Round 1 takes 15-30 minutes, mostly waiting for
 # index creation and billing switches; round 2 about 5; round 4 15-40 (two indexes and a
-# point-in-time restore); rounds 5, 6 and 7 a few minutes each, mostly waiting for their tables.
+# point-in-time restore); rounds 5, 6 and 7 a few minutes each, mostly waiting for their tables;
+# round 8 about 15 (it waits for a token's ten minutes to pass; one table has 1 read and 1 write unit).
 # Rounds use tables of their own, so several may run at the same time. Every request and answer goes to
 # dynamoxy-probe-<round>-<time>.log, with 12-digit numbers (account ids) replaced by <account>;
 # send that file back.
@@ -56,9 +62,9 @@ fi
 P="dynamoxy-probe-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
 ROUND="${1:-1}"
 case "$ROUND" in
-1 | 2 | 3 | 4 | 5 | 6 | 7) ;;
+1 | 2 | 3 | 4 | 5 | 6 | 7 | 8) ;;
 *)
-    echo "Unknown round $ROUND: give 1, 2, 3, 4, 5, 6 or 7." >&2
+    echo "Unknown round $ROUND: give 1, 2, 3, 4, 5, 6, 7 or 8." >&2
     exit 2
     ;;
 esac
@@ -1221,6 +1227,397 @@ probe distinct-condition "UpdateItem with the condition a = a" update-item --tab
     --update-expression "SET c = :one" --condition-expression "a = a" --expression-attribute-values '{":one": {"N": "1"}}'
 probe key-update-condition-holds "UpdateItem SET pk = :v with a condition that holds" update-item --table-name "$T" --key '{"pk": {"S": "x"}}' \
     --update-expression "SET pk = :v" --condition-expression "attribute_exists(a)" --expression-attribute-values '{":v": {"S": "y"}}'
+}
+
+# after SECONDS WHAT: waits until that many seconds after the round's first token ($r8_start).
+r8_after() {
+    local left=$(($1 - (SECONDS - r8_start)))
+    if ((left > 0)); then
+        log "(waiting $left s: $2)"
+        sleep "$left"
+    fi
+}
+
+# r8_read ID DESCRIPTION [ARGS...]: a BatchGetItem of $TMP/ID.json: how much came back, not what.
+r8_read() {
+    local id=$1 what=$2
+    shift 2
+    BODY='' probe "$id" "BatchGetItem of $what" batch-get-item --request-items "file://$TMP/$id.json" --return-consumed-capacity TOTAL "$@" \
+        --query "{count: length(Responses.*[]), returned: Responses.*[].join('/', [pk.S, sk.S]), unprocessed: UnprocessedKeys.*.Keys[].join('/', [pk.S, sk.S]) | [], settings: UnprocessedKeys.*.[ConsistentRead, ProjectionExpression], capacity: ConsumedCapacity}"
+}
+
+r8_token() { echo "p8-$1-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"; }
+
+round8() {
+local BODY=1 # every answer's body, also an empty one ({}), which the CLI prints as nothing
+local B="$P-r8b" C="$P-r8c" O="$P-r8o" W="$P-r8w" t
+for t in "$B" "$C"; do
+    create "$t" --billing-mode PAY_PER_REQUEST --attribute-definitions "${KEY_ATTRS[@]}" --key-schema "${KEY_SCHEMA[@]}"
+done
+create "$O" --billing-mode PAY_PER_REQUEST --on-demand-throughput MaxReadRequestUnits=100,MaxWriteRequestUnits=50 \
+    --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=gk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH \
+    --global-secondary-indexes '[{"IndexName": "gsi", "KeySchema": [{"AttributeName": "gk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "KEYS_ONLY"}, "OnDemandThroughput": {"MaxReadRequestUnits": 80, "MaxWriteRequestUnits": 40}}]'
+create "$W" --provisioned-throughput ReadCapacityUnits=1,WriteCapacityUnits=1 \
+    --attribute-definitions AttributeName=pk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH
+for t in "$B" "$C" "$O" "$W"; do wait_active "$t"; done
+python3 - "$TMP" "$B" "$C" "$W" <<'PY'
+import json, sys
+tmp, b, c, w = sys.argv[1:]
+KB = 1024
+
+def s(v): return {"S": v}
+def n(v): return {"N": v}
+def write(name, data):
+    with open(f"{tmp}/{name}.json", "w") as f:
+        json.dump(data, f)
+def key(pk, sk="1"): return {"pk": s(pk), "sk": s(sk)}
+def sized(pk, sk, size):  # an item of exactly `size` bytes
+    return {**key(pk, sk), "z": s("z" * (size - 5 - len(pk) - len(sk)))}
+def update(pk, expression, condition=None, values=None, table=b, sk="1"):
+    action = {"TableName": table, "Key": key(pk, sk), "UpdateExpression": expression}
+    if condition: action["ConditionExpression"] = condition
+    if values: action["ExpressionAttributeValues"] = values
+    return {"Update": action}
+
+# What BatchGetItem returns: partitions of 3 MB, 1.8 MB, exactly 1 MiB and one byte less (each of these
+# followed by a small item), and the same 30 items spread over 30 partitions.
+MIB = 1024 * KB
+items = [(b, sized("whole", f"{i:02}", 100 * KB)) for i in range(30)]
+items += [(b, sized(f"spread{i:02}", "1", 100 * KB)) for i in range(30)]
+items += [(b, sized("large", f"{i:02}", 300 * KB)) for i in range(6)]
+for pk, less in (("exact", 0), ("under", 1)):
+    items += [(b, sized(pk, f"{i:02}", 256 * KB - (less if i == 3 else 0))) for i in range(4)]
+    items.append((b, key(pk, "04")))
+items += [(b, sized("small", f"{i:02}", 4 * KB)) for i in range(100)]
+items += [(c, sized("whole", f"{i:02}", 100 * KB)) for i in range(8)]
+batches, batch, size = [], [], 0
+for table, item in items:
+    length = len(item.get("z", s(""))["S"]) + 100
+    if batch and (size + length > 3 * MIB or len(batch) == 25):
+        batches.append(batch)
+        batch, size = [], 0
+    batch.append((table, item))
+    size += length
+batches.append(batch)
+for number, batch in enumerate(batches):
+    request = {}
+    for table, item in batch:
+        request.setdefault(table, []).append({"PutRequest": {"Item": item}})
+    write(f"load{number:02}", request)
+def read(name, keys, table=b, **settings):
+    write(name, {table: {"Keys": keys, **settings}})
+whole = [key("whole", f"{i:02}") for i in range(30)]
+read("bg-whole", whole)
+read("bg-whole-again", whole)
+read("bg-whole-reversed", whole[::-1])
+read("bg-whole-consistent", whole, ConsistentRead=True)
+read("bg-whole-projection", whole, ProjectionExpression="pk, sk")
+read("bg-whole-missing", whole[:15] + [key("whole", f"none{i}") for i in range(5)])
+read("bg-spread", [key(f"spread{i:02}") for i in range(30)])
+read("bg-spread-projection", [key(f"spread{i:02}") for i in range(30)], ProjectionExpression="pk, sk")
+read("bg-mixed", whole[:14] + [key(f"spread{i:02}") for i in range(14)] + [key("large", f"{i:02}") for i in range(6)])
+read("bg-large", [key("large", f"{i:02}") for i in range(6)])
+read("bg-exact", [key("exact", f"{i:02}") for i in range(5)])
+read("bg-under", [key("under", f"{i:02}") for i in range(5)])
+read("bg-small", [key("small", f"{i:02}") for i in range(100)])
+write("bg-two-tables", {b: {"Keys": whole[:8]}, c: {"Keys": whole[:8]}})
+
+# Sets that are elements of a list, or inside a map of one: (id, the item, the clause, its values).
+x, y, z = {"SS": ["x"]}, {"SS": ["y"]}, {"SS": ["z"]}
+cases = {
+    "delete-empties": ({"l": {"L": [x, {"SS": ["x", "y"]}]}}, "DELETE l[0] :s", x),
+    "delete-keeps": ({"l": {"L": [{"SS": ["x", "y"]}, x]}}, "DELETE l[0] :s", x),
+    "delete-absent": ({"l": {"L": [y, x]}}, "DELETE l[0] :s", x),
+    "delete-past-end": ({"l": {"L": [y]}}, "DELETE l[5] :s", x),
+    "add": ({"l": {"L": [y, x]}}, "ADD l[0] :s", x),
+    "add-past-end": ({"l": {"L": [y]}}, "ADD l[5] :s", x),
+    "delete-in-map": ({"l": {"L": [{"M": {"tags": x}}, {"M": {"tags": {"SS": ["x", "y"]}}}]}}, "DELETE l[0].tags :s", x),
+    "add-in-map": ({"l": {"L": [{"M": {}}, {"M": {}}]}}, "ADD l[0].tags :s", x),
+    "delete-nested-list": ({"l": {"L": [{"L": [x, {"SS": ["x", "y"]}]}]}}, "DELETE l[0][0] :s", x),
+    "delete-top": ({"tags": x}, "DELETE tags :s", x),
+}
+for name, (attributes, clause, value) in cases.items():
+    write(f"set-{name}-item", {**key(f"set-{name}"), **attributes})
+    write(f"set-{name}-key", key(f"set-{name}"))
+    write(f"set-{name}-values", {":s": value})
+    write(f"set-{name}-tx-item", {**key(f"set-{name}-tx"), **attributes})
+    write(f"set-{name}-tx", [update(f"set-{name}-tx", clause, values={":s": value})])
+    with open(f"{tmp}/set-{name}.clause", "w") as f:
+        f.write(clause)
+write("set-partiql-item", {**key("set-partiql"), "l": {"L": [x, {"SS": ["x", "y"]}]}})
+
+# Tokens. Each "first" is refused or cancelled in its own way, "other" is another request that would be taken.
+one, two = {":one": n("1")}, {":one": n("1"), ":two": n("2")}
+for name in ("reason", "whole", "conflict", "throttled"):
+    write(f"tok8-{name}-other", [update(f"tok8-{name}", "SET c = :one", values=one)])
+write("tok8-reason", [{"Put": {"TableName": b, "Item": {"pk": n("1"), "sk": s("1")}}}])
+write("tok8-whole", [{"Put": {"TableName": b, "Item": {**key("tok8-whole"), "z": s("z" * 409700)}}}])
+write("tok8-conflict", [update(f"conflict{i:02}", "ADD n :one SET z = :z", values={**one, ":z": s("z" * KB)}) for i in range(100)])
+write("tok8-throttled", [{"Put": {"TableName": w, "Item": {"pk": s(f"t{i:02}"), "z": s("z" * 900)}}} for i in range(100)])
+for name in ("again", "late", "plain"):
+    condition = "a = :two" if name != "plain" else None
+    write(f"window-{name}", [update(f"window-{name}", "ADD n :one", condition, two if condition else one)])
+    write(f"window-{name}-other", [update(f"window-{name}", "SET c = :one", values=one)])
+def statement(value):
+    return [{"Statement": f"UPDATE \"{b}\" SET c = ? WHERE pk = 'tok8-partiql' AND sk = '1' AND a = 2", "Parameters": [n(value)]}]
+write("tok8-partiql", statement("1"))
+write("tok8-partiql-other", statement("9"))
+
+# Table keys that are empty or over their size limit (2048 and 1024 bytes), in each action of a transaction.
+for name, bad in (("pk-big", key("k" * 2049)), ("pk-empty", key("")), ("sk-big", key("k", "s" * 1025)), ("sk-empty", key("k", ""))):
+    target = {"TableName": b, "Key": bad}
+    write(f"key-{name}", bad)
+    write(f"key-{name}-put", [{"Put": {"TableName": b, "Item": {**bad, "a": s("a")}}}])
+    write(f"key-{name}-update", [{"Update": {**target, "UpdateExpression": "SET a = :one", "ExpressionAttributeValues": one}}])
+    write(f"key-{name}-delete", [{"Delete": target}])
+    write(f"key-{name}-check", [{"ConditionCheck": {**target, "ConditionExpression": "attribute_not_exists(pk)"}}])
+    write(f"key-{name}-get", [{"Get": target}])
+    # After an action whose condition fails: refused as a whole, or a reason beside the other's?
+    failing = update("none", "SET a = :one", "a = :two", two)
+    write(f"key-{name}-after-failing", [failing, {"Put": {"TableName": b, "Item": bad}}])
+
+# A nested map with a member whose name is empty.
+empty = {"M": {"": n("1")}}
+write("member-map", {**key("member"), "data": empty})
+write("member-list", {**key("member"), "data": {"L": [empty]}})
+write("member-value", {":v": empty})
+write("member-batch", {b: [{"PutRequest": {"Item": {**key("member"), "data": empty}}}]})
+write("member-tx-put", [{"Put": {"TableName": b, "Item": {**key("member"), "data": empty}}}])
+write("member-tx-update", [update("member", "SET d = :v", values={":v": empty})])
+write("member-tx-condition", [update("member", "SET d = :one", "attribute_not_exists(d) OR d = :v", {**one, ":v": empty})])
+
+# TransactGetItems between 4,000,900 bytes (taken) and 4 MiB (refused): ten items and one that is changed.
+for i in range(10):
+    write(f"tg{i:02}", {b: [{"PutRequest": {"Item": sized("tget", f"{i:02}", 381_300)}}]})
+write("tget8", [{"Get": {"TableName": b, "Key": key("tget", f"{i:02}")}} for i in range(11)])
+PY
+
+local r8_start=$SECONDS token id file name number
+declare -A tokens
+log "## How long a token lasts (asked again after 5 and 11.5 minutes)"
+for name in again late plain; do
+    tokens[$name]=$(r8_token "window-$name")
+    probe setup "item window-$name, a = 1" put-item --table-name "$B" --item "{\"pk\": {\"S\": \"window-$name\"}, \"sk\": {\"S\": \"1\"}, \"a\": {\"N\": \"1\"}}" >/dev/null
+    r7_tx "window-$name-0" "at 0 s: ADD n 1$([ "$name" = plain ] || echo " with the condition a = 2, which fails")" "window-$name" --client-request-token "${tokens[$name]}"
+done
+tokens[once]=$(r8_token window-once)
+r7_tx window-once-0 "at 0 s: the first request of another token (a = 2 fails), which is not asked again before the end" window-again --client-request-token "${tokens[once]}"
+log "## Point-in-time recovery, enabled now and asked for a restore once five minutes are over"
+probe pitr8-enable "UpdateContinuousBackups: enable" update-continuous-backups --table-name "$C" \
+    --point-in-time-recovery-specification PointInTimeRecoveryEnabled=true
+
+log "## BatchGetItem of more than 1 MB of a partition (ADR 0058)"
+for file in "$TMP"/load*.json; do
+    BODY='' probe setup "$(basename "$file" .json)" batch-write-item --request-items "file://$file" >/dev/null
+done
+for name in whole large exact under small; do
+    BODY='' probe "load-$name" "Query counting the items of partition $name" query --table-name "$B" --select COUNT --consistent-read \
+        --key-condition-expression "pk = :p" --expression-attribute-values "{\":p\": {\"S\": \"$name\"}}" --query Count
+done
+r8_read bg-whole "30 items of 100 KB in one partition"
+r8_read bg-whole-again "the same 30, again"
+r8_read bg-whole-reversed "the same 30, the keys in the other order"
+r8_read bg-whole-consistent "the same 30, with ConsistentRead"
+r8_read bg-whole-projection "the same 30, projecting only their keys"
+r8_read bg-whole-missing "15 of them, then 5 keys without an item in that partition"
+r8_read bg-spread "30 items of 100 KB in 30 partitions"
+r8_read bg-spread-projection "the same, projecting only their keys"
+r8_read bg-mixed "14 items of 100 KB in one partition, 14 in 14 partitions, and 6 of 300 KB in another one"
+r8_read bg-large "6 items of 300 KB in one partition (does the item that crosses 1 MB come back?)"
+r8_read bg-exact "4 items of exactly 1 MiB together, then a small one, in one partition"
+r8_read bg-under "4 items of 1 MiB less one byte together, then a small one"
+r8_read bg-small "control: 100 items of 4 KB in one partition"
+r8_read bg-two-tables "8 items of 100 KB of a partition key value in each of two tables"
+
+log "## ADD and DELETE of a set that is a list's element, sent twice"
+local clause
+for id in delete-empties delete-keeps delete-absent delete-past-end add add-past-end delete-in-map add-in-map delete-nested-list delete-top; do
+    clause=$(cat "$TMP/set-$id.clause")
+    probe setup "item set-$id" put-item --table-name "$B" --item "file://$TMP/set-$id-item.json" >/dev/null
+    probe setup "item set-$id-tx" put-item --table-name "$B" --item "file://$TMP/set-$id-tx-item.json" >/dev/null
+    for number in 1 2; do
+        probe "set-$id-$number" "UpdateItem $clause ($(cat "$TMP/set-$id-values.json")) of $(cat "$TMP/set-$id-item.json"), time $number, ALL_NEW" \
+            update-item --table-name "$B" --key "file://$TMP/set-$id-key.json" --update-expression "$clause" \
+            --expression-attribute-values "file://$TMP/set-$id-values.json" --return-values ALL_NEW
+    done
+    for number in 1 2; do
+        r7_tx "set-$id-tx-$number" "the same in TransactWriteItems, time $number" "set-$id-tx"
+        probe "set-$id-tx-$number-get" "GetItem after it" get-item --table-name "$B" --consistent-read \
+            --key "{\"pk\": {\"S\": \"set-$id-tx\"}, \"sk\": {\"S\": \"1\"}}"
+    done
+done
+for id in delete add; do
+    probe setup "item set-partiql" put-item --table-name "$B" --item "file://$TMP/set-partiql-item.json" >/dev/null
+    name=$([ "$id" = delete ] && echo "l[0]" || echo "l[5]")
+    for number in 1 2; do
+        probe "set-partiql-$id-$number" "PartiQL SET $name = set_$id($name, <<'x'>>) of l = [{x}, {x, y}], time $number" execute-statement \
+            --statement "UPDATE \"$B\" SET $name = set_$id($name, <<'x'>>) WHERE pk = 'set-partiql' AND sk = '1' RETURNING ALL NEW *"
+    done
+done
+
+log "## UPDATED_OLD of what an update removes, sent twice"
+probe setup "item old" put-item --table-name "$B" --item '{"pk": {"S": "old"}, "sk": {"S": "1"}, "code": {"S": "c"}, "tags": {"SS": ["x"]}, "note": {"S": "n"}}' >/dev/null
+for number in 1 2; do
+    probe "old-remove-$number" "UpdateItem REMOVE code, UPDATED_OLD, time $number" update-item --table-name "$B" --key '{"pk": {"S": "old"}, "sk": {"S": "1"}}' \
+        --update-expression "REMOVE code" --return-values UPDATED_OLD
+    probe "old-delete-$number" "UpdateItem DELETE tags {x}, UPDATED_OLD, time $number" update-item --table-name "$B" --key '{"pk": {"S": "old"}, "sk": {"S": "1"}}' \
+        --update-expression "DELETE tags :s" --expression-attribute-values '{":s": {"SS": ["x"]}}' --return-values UPDATED_OLD
+    probe "old-set-remove-$number" "UpdateItem SET fresh = :f REMOVE note, UPDATED_OLD, time $number" update-item --table-name "$B" --key '{"pk": {"S": "old"}, "sk": {"S": "1"}}' \
+        --update-expression "SET fresh = :f REMOVE note" --expression-attribute-values '{":f": {"S": "f"}}' --return-values UPDATED_OLD
+done
+
+log "## A nested map with an empty member name"
+probe member-put "PutItem {\"data\": {\"M\": {\"\": 1}}}" put-item --table-name "$B" --item "file://$TMP/member-map.json"
+probe member-put-list "PutItem with that map in a list" put-item --table-name "$B" --item "file://$TMP/member-list.json"
+probe member-update "UpdateItem SET d = :v, :v that map" update-item --table-name "$B" --key '{"pk": {"S": "member"}, "sk": {"S": "1"}}' \
+    --update-expression "SET d = :v" --expression-attribute-values "file://$TMP/member-value.json"
+probe member-filter "Query with the filter d = :v, :v that map" query --table-name "$B" --key-condition-expression "pk = :p" --filter-expression "d = :v" \
+    --expression-attribute-values '{":p": {"S": "member"}, ":v": {"M": {"": {"N": "1"}}}}'
+probe member-batch "BatchWriteItem of that item" batch-write-item --request-items "file://$TMP/member-batch.json"
+r7_tx member-tx-put "TransactWriteItems Put of that item" member-tx-put
+r7_tx member-tx-update "TransactWriteItems Update SET d = :v, :v that map" member-tx-update
+r7_tx member-tx-condition "TransactWriteItems Update with that map in its condition" member-tx-condition
+
+log "## Table keys that are empty or too large, in transactions"
+for name in pk-big pk-empty sk-big sk-empty; do
+    probe "key-$name-single" "control: PutItem of a key with $name" put-item --table-name "$B" --item "file://$TMP/key-$name.json"
+    for id in put update delete check after-failing; do
+        r7_tx "key-$name-$id" "TransactWriteItems with a key with $name: $id" "key-$name-$id"
+    done
+    probe "key-$name-get" "TransactGetItems of that key" transact-get-items --transact-items "file://$TMP/key-$name-get.json"
+done
+
+log "## ClientRequestToken of requests refused otherwise than for a condition, and of ExecuteTransaction"
+token=$(r8_token reason)
+r7_tx tok8-reason-first "a transaction cancelled with a ValidationError reason (pk a number), with a new token" tok8-reason --client-request-token "$token"
+r7_tx tok8-reason-other "another request, which would be taken, with that token" tok8-reason-other --client-request-token "$token"
+r7_tx tok8-reason-same "the first request again" tok8-reason --client-request-token "$token"
+token=$(r8_token whole)
+r7_tx tok8-whole-first "a transaction refused as a whole (an item over 400 KB), with a new token" tok8-whole --client-request-token "$token"
+r7_tx tok8-whole-other "another request, which would be taken, with that token" tok8-whole-other --client-request-token "$token"
+probe setup "item tok8-partiql, a = 1" put-item --table-name "$B" --item '{"pk": {"S": "tok8-partiql"}, "sk": {"S": "1"}, "a": {"N": "1"}}' >/dev/null
+token=$(r8_token partiql)
+probe tok8-partiql-first "ExecuteTransaction UPDATE ... SET c = 1 whose condition (a = 2) fails, with a new token" execute-transaction \
+    --transact-statements "file://$TMP/tok8-partiql.json" --client-request-token "$token"
+probe tok8-partiql-other "another one (SET c = 9) with that token" execute-transaction --transact-statements "file://$TMP/tok8-partiql-other.json" --client-request-token "$token"
+r7_tx tok8-partiql-write "a TransactWriteItems with that token" tok8-reason-other --client-request-token "$token"
+probe setup "item tok8-partiql, a = 2" put-item --table-name "$B" --item '{"pk": {"S": "tok8-partiql"}, "sk": {"S": "1"}, "a": {"N": "2"}}' >/dev/null
+probe tok8-partiql-same "the first one again, its condition now holding" execute-transaction --transact-statements "file://$TMP/tok8-partiql.json" --client-request-token "$token"
+probe tok8-partiql-get "GetItem of that item" get-item --table-name "$B" --key '{"pk": {"S": "tok8-partiql"}, "sk": {"S": "1"}}' --consistent-read
+
+log "## ClientRequestToken of transactions cancelled for a TransactionConflict: ten at once on the same 100 items"
+local lost=() pids try
+for try in 1 2 3 4 5 6 7 8; do
+    pids=()
+    for number in 0 1 2 3 4 5 6 7 8 9; do
+        tokens[$try-$number]=$(r8_token "conflict-$try-$number")
+        AWS_MAX_ATTEMPTS=1 ddb transact-write-items --transact-items "file://$TMP/tok8-conflict.json" \
+            --client-request-token "${tokens[$try-$number]}" >/dev/null 2>"$TMP/conflict-$try-$number" &
+        pids+=($!)
+    done
+    wait "${pids[@]}"
+    for number in 0 1 2 3 4 5 6 7 8 9; do
+        if grep -q TransactionConflict "$TMP/conflict-$try-$number"; then lost+=("$try-$number"); fi
+    done
+    log "try $try: ${#lost[@]} cancelled for a conflict so far"
+    if ((${#lost[@]} >= 3)); then break; fi
+done
+if ((${#lost[@]} >= 3)); then
+    log "the first: $(grep -v '^[[:space:]]*$' "$TMP/conflict-${lost[0]}" | head -c 600)"
+    r7_tx tok8-conflict-other "another request, which would be taken, with the token of one cancelled for a conflict" tok8-conflict-other --client-request-token "${tokens[${lost[0]}]}"
+    r7_tx tok8-conflict-other-2 "the same with the token of a second one" tok8-conflict-other --client-request-token "${tokens[${lost[1]}]}"
+    probe tok8-conflict-before "n of an item, before" get-item --table-name "$B" --key '{"pk": {"S": "conflict00"}, "sk": {"S": "1"}}' --consistent-read --projection-expression n
+    r7_tx tok8-conflict-same "the identical request with the token of a third one" tok8-conflict --client-request-token "${tokens[${lost[2]}]}"
+    probe tok8-conflict-after "n of that item, after" get-item --table-name "$B" --key '{"pk": {"S": "conflict00"}, "sk": {"S": "1"}}' --consistent-read --projection-expression n
+else
+    log "(tok8-conflict-* not asked: too few conflicts)"
+fi
+
+log "## ClientRequestToken of a transaction throttled on a table with 1 write unit"
+lost=()
+for try in $(seq 12); do
+    token=$(r8_token "throttled-$try")
+    AWS_MAX_ATTEMPTS=1 ddb transact-write-items --transact-items "file://$TMP/tok8-throttled.json" --client-request-token "$token" >/dev/null 2>"$TMP/throttled"
+    if grep -qE 'Throttl|ThroughputExceeded' "$TMP/throttled"; then
+        log "try $try: $(grep -v '^[[:space:]]*$' "$TMP/throttled" | head -c 600)"
+        lost=("$token")
+        break
+    fi
+done
+if ((${#lost[@]})); then
+    r7_tx tok8-throttled-other "another request, of an on-demand table, with that token" tok8-throttled-other --client-request-token "${lost[0]}"
+else
+    log "(tok8-throttled-other not asked: nothing was throttled)"
+fi
+
+log "## On-demand limits as DescribeTable shows them, set, set again, one of two changed, and removed with -1"
+r8_limits() {
+    wait_active "$O"
+    BODY='' probe "$1" "DescribeTable: $2" describe-table --table-name "$O" \
+        --query "Table.{status: TableStatus, table: OnDemandThroughput, index: GlobalSecondaryIndexes[0].OnDemandThroughput, keys: keys(GlobalSecondaryIndexes[0])}"
+}
+r8_limits limits-created "limits 100/50 of the table and 80/40 of its index, from CreateTable"
+probe limits-same "UpdateTable with the limits the table has" update-table --table-name "$O" --on-demand-throughput MaxReadRequestUnits=100,MaxWriteRequestUnits=50
+wait_active "$O"
+probe limits-one "UpdateTable with MaxWriteRequestUnits=60 alone" update-table --table-name "$O" --on-demand-throughput MaxWriteRequestUnits=60
+r8_limits limits-one-described "after it"
+probe limits-index-one "UpdateTable with MaxReadRequestUnits=90 alone for the index" update-table --table-name "$O" \
+    --global-secondary-index-updates '[{"Update": {"IndexName": "gsi", "OnDemandThroughput": {"MaxReadRequestUnits": 90}}}]'
+r8_limits limits-index-one-described "after it"
+probe limits-removed "UpdateTable with MaxReadRequestUnits=-1 for the table" update-table --table-name "$O" --on-demand-throughput MaxReadRequestUnits=-1
+r8_limits limits-removed-described "after it"
+probe limits-all-removed "UpdateTable with -1 for both limits of both" update-table --table-name "$O" --on-demand-throughput MaxReadRequestUnits=-1,MaxWriteRequestUnits=-1 \
+    --global-secondary-index-updates '[{"Update": {"IndexName": "gsi", "OnDemandThroughput": {"MaxReadRequestUnits": -1, "MaxWriteRequestUnits": -1}}}]'
+r8_limits limits-all-removed-described "after it"
+
+r8_after 300 "the tokens' second request"
+probe setup "item window-late, a = 2" update-item --table-name "$B" --key '{"pk": {"S": "window-late"}, "sk": {"S": "1"}}' \
+    --update-expression "SET a = :two" --expression-attribute-values '{":two": {"N": "2"}}' >/dev/null
+r7_tx window-again-300 "at 300 s: the identical request, cancelled again" window-again --client-request-token "${tokens[again]}"
+r7_tx window-late-300 "at 300 s: the identical request, its condition now holding" window-late --client-request-token "${tokens[late]}"
+r7_tx window-plain-300 "at 300 s: the identical request of the transaction that was applied" window-plain --client-request-token "${tokens[plain]}"
+for name in late plain; do
+    probe "window-$name-300-get" "GetItem: n" get-item --table-name "$B" --key "{\"pk\": {\"S\": \"window-$name\"}, \"sk\": {\"S\": \"1\"}}" --consistent-read
+done
+
+log "## The largest TransactGetItems (taken at 4,000,900 bytes, refused at 4,194,304)"
+for number in 00 01 02 03 04 05 06 07 08 09; do
+    BODY='' probe setup "item tget/$number" batch-write-item --request-items "file://$TMP/tg$number.json" >/dev/null
+done
+local low=4000900 high=4194304 middle
+for _ in $(seq 12); do
+    middle=$(((low + high) / 2))
+    python3 -c 'import json, sys; print(json.dumps({"pk": {"S": "tget"}, "sk": {"S": "10"}, "z": {"S": "z" * (int(sys.argv[1]) - 3813000 - 11)}}))' "$middle" >"$TMP/tget-last.json"
+    BODY='' probe setup "item tget/10" put-item --table-name "$B" --item "file://$TMP/tget-last.json" >/dev/null
+    if ddb transact-get-items --transact-items "file://$TMP/tget8.json" --query 'length(Responses)' >/dev/null 2>"$TMP/tget-err"; then
+        low=$middle
+        log "TransactGetItems of eleven items of $middle bytes: taken"
+    else
+        high=$middle
+        log "TransactGetItems of eleven items of $middle bytes: $(grep -v '^[[:space:]]*$' "$TMP/tget-err" | head -c 300)"
+        if ! grep -q "too large" "$TMP/tget-err"; then break; fi # another error: no measure of the limit
+    fi
+done
+log "tget-limit: the largest taken $low, the smallest refused $high"
+
+r8_after 420 "more than five minutes of point-in-time recovery"
+probe pitr8-window "DescribeContinuousBackups 7 minutes after enabling it" describe-continuous-backups --table-name "$C"
+TABLES+=("$P-pitr8-now" "$P-pitr8-future" "$P-pitr8-before")
+probe pitr8-now "RestoreTableToPointInTime at the current time, after the latest restorable time" restore-table-to-point-in-time \
+    --source-table-name "$C" --target-table-name "$P-pitr8-now" --restore-date-time "$(date -u +%s)"
+probe pitr8-future "the same an hour from now" restore-table-to-point-in-time \
+    --source-table-name "$C" --target-table-name "$P-pitr8-future" --restore-date-time "$(($(date -u +%s) + 3600))"
+probe pitr8-before "the same a day ago, before the earliest restorable time" restore-table-to-point-in-time \
+    --source-table-name "$C" --target-table-name "$P-pitr8-before" --restore-date-time "$(($(date -u +%s) - 86400))"
+
+r8_after 690 "the end of ten minutes from the tokens' first requests, not from their second"
+r7_tx window-again-690 "at 690 s: another request with the token cancelled at 0 and 300 s" window-again-other --client-request-token "${tokens[again]}"
+r7_tx window-once-690 "at 690 s: another request with the token cancelled at 0 s alone" window-again-other --client-request-token "${tokens[once]}"
+r7_tx window-late-690 "at 690 s: the identical request, cancelled at 0 s and applied at 300 s" window-late --client-request-token "${tokens[late]}"
+r7_tx window-plain-690 "at 690 s: the identical request, applied at 0 s and repeated at 300 s" window-plain --client-request-token "${tokens[plain]}"
+for name in late plain; do
+    probe "window-$name-690-get" "GetItem: n (2 when it was applied anew)" get-item --table-name "$B" --key "{\"pk\": {\"S\": \"window-$name\"}, \"sk\": {\"S\": \"1\"}}" --consistent-read
+done
 }
 
 "round$ROUND"
