@@ -2065,6 +2065,37 @@ async fn an_update_that_writes_nothing_has_no_unknown_outcome() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_transaction_that_only_checks_has_no_unknown_outcome() {
+    let client = client_with_table(config()).await;
+    let backend = client.memory_backend().unwrap();
+    client.put_item(put("a")).await.result.unwrap();
+    let target = || TransactTarget {
+        table_name: "items".into(),
+        condition_expression: Some("attribute_exists(pk)".into()),
+        ..Default::default()
+    };
+    let check = || TransactWriteItem::ConditionCheck { target: target(), key: item([("pk", AttributeValue::s("a"))]) };
+    let write = || TransactWriteItem::Put { target: target(), item: item([("pk", AttributeValue::s("a"))]) };
+    for (items, unknown) in [(vec![check()], false), (vec![check(), write()], true)] {
+        backend.inject_fault(lose("TransactWriteItems")).unwrap();
+        backend.inject_fault(fail("TransactWriteItems", "AccessDeniedException", 1)).unwrap();
+        let input = TransactWriteItemsInput { transact_items: items, ..Default::default() };
+        let error = client.transact_write_items(input).await.result.unwrap_err();
+        assert_eq!(matches!(error, Error::OutcomeUnknown { .. }), unknown, "{error:?}");
+        backend.clear_faults();
+    }
+    let exists = "EXISTS(SELECT * FROM items WHERE pk = 'a')";
+    backend.inject_fault(lose("ExecuteTransaction")).unwrap();
+    backend.inject_fault(fail("ExecuteTransaction", "AccessDeniedException", 1)).unwrap();
+    let input = ExecuteTransactionInput {
+        transact_statements: vec![ParameterizedStatement { statement: exists.into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let error = client.execute_transaction(input).await.result.unwrap_err();
+    assert_eq!(error.kind(), Some(ErrorKind::AccessDenied), "{error:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_refusal_after_a_lost_response_of_a_table_operation_is_settled_by_describing_the_table() {
     let client = active_client(&[table_input("old", false), table_input("kept", false)]).await;
     let backend = client.memory_backend().unwrap();

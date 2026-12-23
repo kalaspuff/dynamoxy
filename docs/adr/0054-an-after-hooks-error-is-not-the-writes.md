@@ -25,9 +25,17 @@ bad input.
 * Other exceptions of a hook pass through as they are. No handler of dynamoxy's errors takes them
   for the write's, and an application that raises its own class in a hook wants to catch it.
 * `before_*` hooks and `after_load` hooks of reads keep raising their errors as they are: nothing was
-  written. So does an `after_load` hook on the item that an earlier, cut write of the instance left,
-  while the call's own write is yet to be made on it, and one on the item an empty `patch()` found.
-* Hooks still run in order and stop at the first that fails, and the instance holds what was written.
+  written. So does an `after_load` hook on the item that an earlier, cut write of the instance left, and
+  one on the item an empty `patch()` found: the call has sent no write that was applied. The earlier
+  write stays pending, and the call made again settles it, also when it asks for what that write did.
+* A `before_*` hook may make a write of its own whose after hook fails. The write that the `before_*` hook
+  comes before was not made, so its caller gets the error that the nested hook met, not an
+  `AfterHookError` that a handler would take for "written"; a note on it says where it comes from. A call made
+  again runs its `before_*` hooks again, as always, and their writes with them.
+* Whatever an after hook raises, a dynamoxy error or not, the write is done: nothing stays pending on the
+  instance, and the same call again is another write ([0046](0046-retried-writes-by-key-transactions-and-other-kinds.md)).
+  Hooks still run in order and stop at the first that fails. The instance holds what was written; one whose
+  item did not load (`after_load`) is behind it, and refuses to be saved until it is refreshed.
 
 ## Alternatives
 

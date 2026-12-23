@@ -318,7 +318,7 @@ repositories and transactions alike; writes by key run none. `before_update` hoo
 the update only writes its actions, so changes they make to the instance are not stored. `after_*`
 hooks run when the write is done: a dynamoxy error of one reaches the caller as `AfterHookError`
 (never `.retryable`; `.error` is the hook's), so don't make the write again; your own exceptions
-pass through. Client
+pass through. Around a failed `before_*` hook you get the hook's error, and the write was not made. Client
 hooks apply to any model and receive a `HookContext` (operation, model, client):
 
 <!-- example: setup
@@ -814,7 +814,9 @@ key), and `.error` holds the request's error; only the writes that were made upd
 instances and run `after_*` hooks. A batch writer flush that fails before its request (a hook or
 validation raised) keeps the other writes queued; what its `UnprocessedItemsError` reports is no
 longer queued. A block that raises writes nothing more (also no automatic flush of what other tasks
-queue afterwards); `await batch.flush()` writes what is still queued. Tasks can share a writer: a
+queue afterwards); `await batch.flush()` writes what is still queued. That includes a block stopped by the
+`AfterHookError` of an `after_*` hook: its flush was written, the rest was not, and writing the whole
+block again is safe while nobody else changed the items. Tasks can share a writer: a
 flush waits for an earlier one still sending the same key, so the last write queued wins.
 
 A put (`put()`, batch puts) replaces the whole item, attributes that other writers set by

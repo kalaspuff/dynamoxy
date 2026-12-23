@@ -706,9 +706,10 @@ class Repository[M]:
     def _load_written(self, item: dict[str, Any], operation: str, *, applied: bool = True) -> M:
         """:meth:`_load` of the item a write returned: its errors say that the write was made.
 
-        Not ``applied``: the call has written nothing (yet), and its errors are a read's. The item
-        is the one an earlier write of the instance left, which the call's own write is made on, or
-        the one an update without actions found.
+        Not ``applied``: the call has sent nothing that was applied, and its errors are a read's. The
+        item is the one an update without actions found, or the one an earlier write of the instance
+        left. That write stays pending then, also when it is what the call asks for: made again, the
+        call finds it, and does not write twice (ADR 0046).
         """
         if not applied:
             return self._load(item)
@@ -1860,7 +1861,7 @@ class Repository[M]:
                 earlier.call is not None and self._same_update(earlier.call, ((), condition, False))
             )
             if same and (self._same_values(item, written, changed) or self._unchanged_since(instance, earlier)):
-                self._assign_written(instance, item, mode)
+                self._assign_written(instance, item, mode, applied=False)
                 await self._end_settled(instance, state, others, earlier)
                 return instance
         before = _Before(self.schema, instance, state)
@@ -2107,11 +2108,10 @@ class Repository[M]:
         self._emit_settled("update")
         others = [write for write in pending if not write.is_same(earlier)]
         before = _Before(self.schema, instance, state)
-        call = earlier.call if earlier.mode == "update" else None  # patch() settles a save by one without actions
-        same = call is not None and self._same_update(call, (tuple(actions), condition, upsert))
-        self._assign_written(instance, item, "update", applied=same)  # another update is yet to be sent
+        self._assign_written(instance, item, "update", applied=False)
         settled = state.stored
-        if same:
+        call = earlier.call if earlier.mode == "update" else None  # patch() settles a save by one without actions
+        if call is not None and self._same_update(call, (tuple(actions), condition, upsert)):
             await self._end_settled(instance, state, others, earlier)
             return instance
         state.pending = others or None
@@ -3046,7 +3046,7 @@ class Repository[M]:
             if earlier is not None and earlier.patch is not None and self._same_update(earlier.patch, call):
                 assert stored is not None
                 self._emit_settled("update")
-                self._assign_written(own, stored, "update")
+                self._assign_written(own, stored, "update", applied=False)
                 others = [write for write in state.pending if not write.is_same(earlier)]
                 await self._end_settled(own, state, others, earlier)
                 return own
@@ -3562,6 +3562,8 @@ class Repository[M]:
                 return None
             return await self._delete(target, condition, settling=True)
         except BaseException as error:
+            if state.stored is None and isinstance(error, Exception):
+                raise  # deleted: what failed came after, an after_delete hook
             landed = self._unsettled(target, state, pending, earlier, before, settled, error)
             deleted = next((write for write in reversed(pending) if write.mode == "delete"), None)
             gone = isinstance(error, ConditionalCheckFailedError) and error.item is None

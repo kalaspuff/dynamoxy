@@ -60,8 +60,9 @@ use crate::types::{
     IndexDescription, IndexStatus, KeySchema, KeysAndAttributes, ListBackupsInput, ListBackupsOutput, ListTablesInput,
     ListTablesOutput, ListTagsOutput, Projection, PutItemInput, QueryInput, QueryOutput, RestoreTableFromBackupInput,
     RestoreTableToPointInTimeInput, ReturnConsumedCapacity, ReturnValues, ScanInput, TableDescription, TableStatus,
-    TimeToLiveDescription, TimeToLiveStatus, TransactGetItemsInput, TransactGetItemsOutput, TransactWriteItemsInput,
-    TransactWriteItemsOutput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput, WriteItemOutput, WriteRequest,
+    TimeToLiveDescription, TimeToLiveStatus, TransactGetItemsInput, TransactGetItemsOutput, TransactWriteItem,
+    TransactWriteItemsInput, TransactWriteItemsOutput, UpdateItemInput, UpdateTableInput, UpdateTimeToLiveInput,
+    WriteItemOutput, WriteRequest,
 };
 use crate::value::{BATCH_GET_RESPONSE_LIMIT, Item, MAX_ITEM_SIZE, item_size};
 
@@ -1481,13 +1482,15 @@ impl Client {
     }
 
     /// `TransactWriteItems`. Without a client request token one is generated, so that retries
-    /// are idempotent.
+    /// are idempotent. The outcome of one that only checks conditions is never unknown, like a read's.
     pub async fn transact_write_items(&self, mut input: TransactWriteItemsInput) -> Call<TransactWriteItemsOutput> {
         if input.client_request_token.is_none() {
             input.client_request_token = Some(request_token());
         }
         let table = input.transact_items.first().map(|item| item.target().table_name.clone());
-        call!(self, TransactWriteItems, table.as_deref(), transact_write_items(input); Safety::transaction())
+        let checks = input.transact_items.iter().all(|item| matches!(item, TransactWriteItem::ConditionCheck { .. }));
+        let safety = if checks { Safety::resendable() } else { Safety::transaction() };
+        call!(self, TransactWriteItems, table.as_deref(), transact_write_items(input); safety)
     }
 
     /// `ExecuteStatement` (PartiQL). Writes are classified like item writes, by the statement's effect.
@@ -1548,7 +1551,15 @@ impl Client {
         if input.client_request_token.is_none() && writes {
             input.client_request_token = Some(request_token());
         }
-        let safety = if writes { Safety { writes: Some(true), ..Safety::transaction() } } else { Safety::resendable() };
+        // `EXISTS(SELECT ...)` checks a condition, as a transaction's `ConditionCheck` does.
+        let checks = input.transact_statements.iter().all(|statement| {
+            statement.statement.trim_start().get(..6).is_some_and(|word| word.eq_ignore_ascii_case("EXISTS"))
+        });
+        let safety = match (writes, checks) {
+            (false, _) => Safety::resendable(),
+            (true, true) => Safety { writes: Some(true), ..Safety::resendable() },
+            (true, false) => Safety { writes: Some(true), ..Safety::transaction() },
+        };
         call!(self, ExecuteTransaction, None, execute_transaction(input); safety)
     }
 

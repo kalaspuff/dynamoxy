@@ -196,6 +196,9 @@ class HookRegistry:
     async def run(self, point: HookPoint, instance: Any, context: HookContext) -> None:
         """Runs the model's own hooks, then the client's hooks.
 
+        A ``before_*`` hook that made a write of its own, whose ``after_*`` hook failed, raises what
+        that one met: an ``AfterHookError`` would say that the write it comes before was applied.
+
         Raises:
             AfterHookError: A hook that runs after a write failed with a dynamoxy error, which would
                 read as the write's own.
@@ -207,13 +210,21 @@ class HookRegistry:
             (method, (instance,)) for method in schema_of(model).hooks.get(point, ())
         ]
         hooks += [(hook, (instance, context)) for hook in self._matching(point, model)]
+        nested: DynamoxyError
         for hook, arguments in hooks:
             try:
                 await maybe_await(hook(*arguments))
+                continue
             except DynamoxyError as error:
-                if point.startswith("before_"):
+                if not point.startswith("before_"):
+                    raise _after_hook_error(point, hook, instance, context.operation, error) from error
+                nested = error
+                while isinstance(nested, AfterHookError) and nested.error is not None:
+                    nested = nested.error
+                if nested is error:
                     raise
-                raise _after_hook_error(point, hook, instance, context.operation, error) from error
+                nested.add_note(f"in the {point} hook of {model.__name__}, which was not written: {error}")
+            raise nested  # here, so that the error does not become its own context
 
     def run_sync(self, point: HookPoint, instance: Any, context: HookContext, *, written: str | None = None) -> None:
         """Runs ``after_load`` hooks, which must be synchronous.

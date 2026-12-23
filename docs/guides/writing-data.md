@@ -441,6 +441,9 @@ found = await events.batch_get(keys) # BatchGetItem in chunks of 100
   tasks queue afterwards (it no longer flushes at `flush_size`), and `await batch.flush()`
   writes it. After that `flush()`, or entering the writer again with `async with`, it flushes
   at `flush_size` again.
+  An `after_*` hook that fails stops the block too: its `AfterHookError` says that the item of `.key` was
+  written, and so were the others of its flush, but not what came after them. Batch writes are unconditional,
+  so writing the whole block again is safe while nobody else changed the items.
 - Refused for models with unique attributes (use transactions or single writes).
 - `before_save` hooks run for batch puts; conditions and versions do not apply.
 

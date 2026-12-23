@@ -12,8 +12,8 @@ The write read as refused, no `request.outcome_unknown` was emitted, and nothing
 
 ## Decision
 
-After an attempt that may have been applied, an error of a later one ends the call as the write's only when it
-tells about the earlier one:
+After an attempt of an item write, a transaction or a PartiQL write that may have been applied, an error of a
+later one ends the call as the write's only when it tells about the earlier one:
 
 * `IdempotentParameterMismatchException` and `TransactionCanceledException`: DynamoDB would have answered a
   transaction that was applied with its result, by its token.
@@ -25,14 +25,19 @@ Every other error settles nothing: expired or refused credentials, permissions, 
 limits, a full item collection, and codes dynamoxy does not know. So does the `ValidationException` of an
 update or a PartiQL statement, which may be about the item as another writer left it (a path that is gone, an
 operand of another type). The write settles by its write id, or raises `WriteOutcomeUnknownError` with the
-refusal in its message. Table operations describe the table after any of these.
+refusal in its message. `CreateTable`, `DeleteTable`, `UpdateTable` and `UpdateTimeToLive` describe the table after
+any of these.
 
 An update without actions whose condition requires the item (`patch(key, {})`) writes nothing, so its
-outcome is never unknown: it raises the last attempt's error, as a read does.
+outcome is never unknown: it raises the last attempt's error, as a read does. Nor is that of a transaction
+that only checks conditions.
 
 ## Consequences
 
-* A write is reported as refused only when no attempt can have applied it.
+* An item write or a transaction is reported as refused when the refusal shows that no earlier attempt
+  applied it.
+* Batch writes, tags and point-in-time recovery settings still raise the refusal, although an earlier
+  attempt may have been applied: they are sent again as they are, and apply once however often that is.
 * A first attempt that was refused raises its error as before; so do refusals after attempts that sent
   nothing (a failed connection) or were themselves answered.
 * With credentials that stay refused, the settling read is refused too: the call raises

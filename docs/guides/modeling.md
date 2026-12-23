@@ -398,6 +398,9 @@ except dynamoxy.AfterHookError as error:  # the visit was counted: don't count i
 assert (customer.visits, retried) == (1, [{"customer_id": "c1"}])
 -->
 
+Around a write whose `before_*` hook failed you never get an `AfterHookError`, also when the hook made a write of
+its own whose `after_*` hook failed: you get the error that one met, since your write was not made.
+
 What must happen with the write belongs in [its transaction](transactions.md) or in a consumer of the
 table's [stream](streams.md), not in an after hook.
 

@@ -220,50 +220,207 @@ def other_update(accounts: dynamoxy.Repository[Any], account: Any) -> Awaitable[
     return accounts.update(account, accounts.model_class.balance.add(7))
 
 
-SETTLING: dict[str, tuple[Call, bool]] = {
-    # The call, and whether the write that was cut before it is the call itself: then it is applied.
-    "save": (lambda accounts, account: accounts.save(account), False),
-    "another update": (other_update, False),
-    "delete": (lambda accounts, account: accounts.delete(account), False),
-    "delete with a token": (lambda accounts, account: accounts.delete(account, token=uuid.uuid4().hex), False),
-    "empty patch": (lambda accounts, account: accounts.patch(account, {}, fields=ALL_FIELDS), False),
-    "patch": (lambda accounts, account: accounts.patch(account, {"balance": 5}, fields=ALL_FIELDS), False),
-    "the same update": (UPDATES["update"], True),
+def patched(accounts: dynamoxy.Repository[Any], account: Any) -> Awaitable[Any]:
+    return accounts.patch(account, {"balance": 5}, fields=ALL_FIELDS)
+
+
+#: The calls of an instance that find an earlier write of it stored: the write that was cut
+#: ("the same": the call itself), the call, and the balance stored once it is made again.
+SETTLING: dict[str, tuple[Call, Call, int | None]] = {
+    "save": (UPDATES["update"], lambda accounts, account: accounts.save(account), 110),
+    "put": (UPDATES["update"], lambda accounts, account: accounts.put(account), 110),
+    "another update": (UPDATES["update"], other_update, 117),
+    "delete": (UPDATES["update"], lambda accounts, account: accounts.delete(account), None),
+    "delete with a token": (
+        UPDATES["update"],
+        lambda accounts, account: accounts.delete(account, token=uuid.uuid4().hex),
+        None,
+    ),
+    "empty patch": (UPDATES["update"], lambda accounts, account: accounts.patch(account, {}, fields=ALL_FIELDS), 110),
+    "patch": (UPDATES["update"], patched, 5),
+    "the same update": (UPDATES["update"], UPDATES["update"], 110),
+    "the same patch": (patched, patched, 5),
 }
 
 
-class Audited(Account, table="after-writes-audited"):
+class Versioned(Account, table="after-writes-versioned"):
     version: Attr[str] = dynamoxy.version()
 
+
+class Audited(Versioned, table="after-writes-audited"):
     @dynamoxy.before_save
     def check(self) -> None:
         """Makes a patch one of the whole item, which settles an earlier write by itself."""
 
 
-@pytest.mark.parametrize("name", SETTLING)
-async def test_a_hook_that_fails_before_the_calls_own_write_is_not_said_to_follow_it(name: str) -> None:
-    call, same = SETTLING[name]
-    async with testing.memory_client(tables=(Audited,)) as client:
-        accounts = client.model(Audited)
-        account = await accounts.create(Audited(account_id="a1", balance=100))
-        # An update whose answer is lost, and which cannot be read back: it stays pending.
-        testing.inject_fault(client, operation="UpdateItem", lose_response=True)
-        testing.inject_fault(client, operation="GetItem", error="AccessDeniedException")
-        with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
-            await UPDATES["update"](accounts, account)
-        testing.clear_faults(client)
-        error = dynamoxy.TransportError("the hook's")
+async def cut(client: dynamoxy.Client, call: Awaitable[Any]) -> None:
+    """Makes an update whose answer is lost, and which cannot be read back: it stays pending."""
+    testing.inject_fault(client, operation="UpdateItem", lose_response=True)
+    testing.inject_fault(client, operation="UpdateItem", error="AccessDeniedException")
+    testing.inject_fault(client, operation="GetItem", error="AccessDeniedException")
+    with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+        await call
+    testing.clear_faults(client)
 
-        def refuse(instance: Audited, context: dynamoxy.HookContext) -> None:
+
+async def stored_balance(accounts: dynamoxy.Repository[Any]) -> int | None:
+    return ((await accounts.table.get({"account_id": "a1"}, consistent=True)) or {}).get("balance")
+
+
+@pytest.mark.parametrize("error", [dynamoxy.TransportError("the hook's"), LookupError("the application's")], ids=type)
+@pytest.mark.parametrize("model", [Versioned, Audited])
+@pytest.mark.parametrize("name", SETTLING)
+async def test_a_hook_that_fails_as_an_earlier_write_is_settled_leaves_it_pending(
+    name: str, model: Any, error: Exception
+) -> None:
+    earlier, call, after = SETTLING[name]
+    async with testing.memory_client(tables=(model,)) as client:
+        accounts = client.model(model)
+        account = await accounts.create(model(account_id="a1", balance=100))
+        await cut(client, earlier(accounts, account))
+        left = await stored_balance(accounts)
+
+        def refuse(instance: Any, context: dynamoxy.HookContext) -> None:
             raise error
 
-        client.hooks.add("after_load", refuse, Audited)
-        with pytest.raises(dynamoxy.DynamoxyError) as caught:
+        remove = client.hooks.add("after_load", refuse, model)
+        with pytest.raises(type(error)) as caught:
             await call(accounts, account)
-        if same:
-            assert isinstance(caught.value, dynamoxy.AfterHookError)
-            assert caught.value.error is error
-        else:
-            assert caught.value is error, "nothing of this call was written"
-        stored = await accounts.table.get({"account_id": "a1"}, consistent=True)
-        assert (stored or {})["balance"] == 110  # by the earlier update alone
+        assert caught.value is error, "no write of this call was applied"
+        assert await stored_balance(accounts) == left
+        remove()
+        await call(accounts, account)  # finds the earlier write, and applies nothing twice
+        assert await stored_balance(accounts) == after
+
+
+@pytest.mark.parametrize("error", [dynamoxy.TransportError("the hook's"), LookupError("the application's")], ids=type)
+@pytest.mark.parametrize("model", [Account, Versioned, Audited])
+@pytest.mark.parametrize("name", ["another update", "save", "put", "patch", "the same update"])
+async def test_a_write_that_settles_another_and_whose_hook_fails_is_done(
+    name: str, model: Any, error: Exception
+) -> None:
+    """The instance holds both writes, a save() of it takes neither back, and the same call is another."""
+    earlier, call, after = SETTLING[name]
+    async with testing.memory_client(tables=(model,)) as client:
+        accounts = client.model(model)
+        account = await accounts.create(model(account_id="a1", balance=100))
+        await cut(client, earlier(accounts, account))
+
+        def fail(instance: Any, context: dynamoxy.HookContext) -> None:
+            raise error
+
+        removes = [client.hooks.add(point, fail, model) for point in ("after_update", "after_save")]
+        with pytest.raises(dynamoxy.AfterHookError if isinstance(error, dynamoxy.DynamoxyError) else LookupError):
+            await call(accounts, account)
+        for remove in removes:
+            remove()
+        assert await stored_balance(accounts) == account.balance == after
+        await accounts.save(account)
+        assert await stored_balance(accounts) == after
+        await accounts.update(account, model.balance.add(10))
+        assert await stored_balance(accounts) == account.balance == (after or 0) + 10
+
+
+@pytest.mark.parametrize("token", [None, "token"])
+@pytest.mark.parametrize("error", [dynamoxy.TransportError("the hook's"), LookupError("the application's")], ids=type)
+async def test_a_delete_that_settles_an_update_and_whose_hook_fails_is_done(
+    error: Exception, token: str | None
+) -> None:
+    async with testing.memory_client(tables=(Versioned,)) as client:
+        accounts = client.model(Versioned)
+        account = await accounts.create(Versioned(account_id="a1", balance=100))
+        await cut(client, UPDATES["update"](accounts, account))
+
+        def fail(instance: Any, context: dynamoxy.HookContext) -> None:
+            raise error
+
+        client.hooks.add("after_delete", fail, Versioned)
+        with pytest.raises(dynamoxy.AfterHookError if isinstance(error, dynamoxy.DynamoxyError) else LookupError):
+            await accounts.delete(account, token=token)
+        assert await stored_balance(accounts) is None
+        assert not account.is_loaded
+
+
+async def test_a_nested_write_of_a_before_hook_does_not_speak_for_the_write_it_comes_before(
+    client: dynamoxy.Client,
+) -> None:
+    await client.create_tables(Account, Handle)
+    accounts, handles = client.model(Account), client.model(Handle)
+    unreachable = dynamoxy.TransportError("unreachable")
+
+    async def nested(instance: Any, context: dynamoxy.HookContext) -> None:
+        await handles.create(Handle(account_id=uuid.uuid4().hex))
+
+    def fail(instance: Any, context: dynamoxy.HookContext) -> None:
+        raise unreachable
+
+    account = await accounts.create(Account(account_id="a1"))
+    client.hooks.add("after_save", fail, Handle)
+    for point in ("before_save", "before_update", "before_delete"):
+        client.hooks.add(point, nested, Account)
+    calls: dict[str, Callable[[], Awaitable[Any]]] = {
+        "create": lambda: accounts.create(Account(account_id="a2")),
+        "update": lambda: accounts.update(account, Account.balance.add(1)),
+        "delete": lambda: accounts.delete(account),
+        "transaction": lambda: in_transaction(accounts, lambda tx: tx.create(Account(account_id="a2"))),
+        "batch_put": lambda: accounts.batch_put([Account(account_id="a2")]),
+    }
+    for name, call in calls.items():
+        with pytest.raises(dynamoxy.TransportError) as caught:
+            await call()
+        assert caught.value is unreachable, name
+        assert "Account, which was not written" in caught.value.__notes__[-1], name
+        assert caught.value.__cause__ is None, name
+    stored = {item["account_id"]: item["balance"] async for item in accounts.table.scan(consistent=True)}
+    assert stored == {"a1": 0}
+
+    # A hook that comes after the write still speaks for it, whatever its nested write met.
+    client.hooks.add("after_save", nested, Transferred)
+    await client.create_tables(Transferred)
+    with pytest.raises(dynamoxy.AfterHookError) as outer:
+        await Transferred.create(client, transfer_id="t1")
+    assert outer.value.model is Transferred
+    assert isinstance(outer.value.error, dynamoxy.AfterHookError)
+    assert outer.value.error.error is unreachable
+
+
+class Transferred(Model, table="after-writes-transfers"):
+    transfer_id: Attr[str] = partition_key()
+
+
+async def test_a_transaction_of_checks_never_has_an_unknown_outcome() -> None:
+    async with testing.memory_client(tables=(Account,)) as client:
+        await client.model(Account).create(Account(account_id="a1"))
+        testing.inject_fault(client, operation="TransactWriteItems", lose_response=True)
+        testing.inject_fault(client, operation="TransactWriteItems", error="AccessDeniedException")
+        with (
+            testing.capture_events(client, "request.outcome_*") as events,
+            pytest.raises(dynamoxy.AccessDeniedError),
+        ):
+            async with client.transaction() as tx:
+                tx.check(Account, Account.account_id.eq("a1"), Account.balance == 0)
+        assert not events
+
+
+async def test_a_batch_writer_that_a_hook_stops_wrote_its_flush_and_can_be_made_again() -> None:
+    async with testing.memory_client(tables=(Account,)) as client:
+        accounts, failing = client.model(Account), ["2"]
+
+        def fail(instance: Account, context: dynamoxy.HookContext) -> None:
+            if instance.account_id in failing:
+                raise dynamoxy.TransportError("unreachable")
+
+        client.hooks.add("after_save", fail, Account)
+
+        async def write() -> None:
+            async with client.batch_writer(flush_size=10) as batch:
+                for number in range(25):
+                    await batch.put(Account(account_id=str(number)))
+
+        with pytest.raises(dynamoxy.AfterHookError) as caught:
+            await write()
+        assert caught.value.key == {"account_id": "2"}
+        assert len([item async for item in accounts.table.scan()]) == 10
+        failing.clear()
+        await write()
+        assert len([item async for item in accounts.table.scan()]) == 25
