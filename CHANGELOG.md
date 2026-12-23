@@ -194,11 +194,6 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `rewrite.finished` and `item.rewrite_failed`
   ([ADR 0049](docs/adr/0049-rewriting-stored-items.md),
   [rewriting stored items](docs/guides/patterns.md#rewriting-stored-items), #194).
-- `streams.changes(event, ..., client=client)` reports a table whose records it skips, since none of
-  its models is stored there, as a `stream.table_skipped` event (a warning in the logs). A stream
-  handler with a wrong `table_prefix` or `table_names` answered that it had handled every record. A
-  function that reads other tables' records on purpose keeps it out of the logs with
-  `LoggingConfig(disabled=("stream.table_skipped",))`.
 
 ### Changed
 
