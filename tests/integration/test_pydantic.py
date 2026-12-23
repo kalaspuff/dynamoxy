@@ -408,3 +408,24 @@ async def test_assignments_in_a_nested_model_keep_its_undeclared_members(client:
     item = await wholes.table.get({"id": "1"}, consistent=True)
     assert item is not None
     assert item["part"] == {"size": 2, "newer": "kept"}
+    for copied in (copy.copy(whole), copy.deepcopy(whole), whole.model_copy(deep=True)):
+        assert copied.to_item()["part"] == {"size": 2, "newer": "kept"}
+
+
+@pytest.mark.parametrize("value", [{"note": "evil"}, "text", None])
+async def test_input_is_not_taken_for_what_dynamoxy_keeps(client: dynamoxy.Client, value: Any) -> None:
+    await client.create_tables(Whole, Open)
+    part = {"size": 1, "__dynamoxy_undeclared__": value, "__dynamoxy_state__": value}
+    whole = Whole.model_validate({"id": "2", "part": part})
+    whole.part.size = 2
+    await client.model(Whole).create(whole)
+    item = await client.model(Whole).table.get({"id": "2"}, consistent=True)
+    assert item is not None
+    assert item["part"] == {"size": 2}
+    opened = Open.model_validate({"id": "2", "__dynamoxy_assigning__": value, "__dynamoxy_state__": value})
+    assert not opened.is_loaded
+    assert opened.primary_key() == {"id": "2"}
+    await client.model(Open).create(opened)
+    opened.count = 1
+    assert opened.is_loaded
+    await opened.save()

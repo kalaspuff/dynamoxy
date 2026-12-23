@@ -180,7 +180,13 @@ class PydanticAdapter:
 def _state_of(instance: Any) -> ModelState | None:
     """The persistence state of an instance, also while pydantic validates an assignment to it."""
     state = instance.__dict__.get(_STATE)
-    return state if state is not None else getattr(instance, "__dynamoxy_assigning__", None)
+    if state is not None:
+        return state
+    try:
+        # Not getattr(): pydantic answers for a slot that is not set, with an extra value of that name.
+        return object.__getattribute__(instance, "__dynamoxy_assigning__")
+    except AttributeError:
+        return None
 
 
 def _input_keys(model: type[BaseModel]) -> dict[str, str]:
