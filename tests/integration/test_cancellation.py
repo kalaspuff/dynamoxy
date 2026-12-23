@@ -544,7 +544,7 @@ async def test_a_delete_cancelled_for_another_reason_is_not_settled() -> None:
         await users.delete(user)
     remove()
     testing.inject_fault(client, operation="TransactWriteItems", error="conflict")
-    with pytest.raises(dynamoxy.TransactionConflictError):
+    with pytest.raises(dynamoxy.TransactionCanceledError):
         await users.delete(user)
     assert user.is_loaded
     assert await users.get(User.user_id.eq("u1"), consistent=True) is not None

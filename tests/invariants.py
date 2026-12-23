@@ -675,7 +675,10 @@ class InvariantMachine(RuleBasedStateMachine):
             if tolerated is not None:
                 allowed += tolerated(before)
         if fault is not None:
-            allowed += (dynamoxy.ThrottlingError, dynamoxy.TransportError, dynamoxy.TransactionConflictError)
+            allowed += (dynamoxy.ThrottlingError, dynamoxy.TransportError)
+            if fault == "conflict":  # it cancels a transaction, whose only failed reason it is
+                conflict = isinstance(error, dynamoxy.TransactionCanceledError) and error.retryable
+                allowed += (dynamoxy.TransactionCanceledError,) if conflict else ()
         if raced and (
             operation.transaction
             or any(step.upsert and step.held is not None for step in operation.steps)
