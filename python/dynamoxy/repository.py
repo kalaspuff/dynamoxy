@@ -314,11 +314,14 @@ def _and_pending(pending: Sequence[_WritePlan], write: _WritePlan) -> list[_Writ
     """``pending`` and ``write``, which was cut: the last few, without the oldest one.
 
     An update is not forgotten, as nothing would tell when the same one is made again (ADR 0046):
-    ``write`` is left out then. It is a delete, or another attempt of a pending write with its token:
-    :meth:`Repository._refuse_forgetting` has refused any other.
+    ``write`` is left out then: it has a token, and any other is refused until the instance is read again
+    (:meth:`Repository._refuse_forgetting`). Only a delete is kept beyond the limit, the latest one, which
+    the same delete finds when the item is gone.
     """
     if len(pending) >= _PENDING_WRITES and pending[0].mode == "update":
-        return list(pending)
+        if write.mode != "delete":
+            return list(pending)
+        return [*(earlier for earlier in pending if earlier.mode != "delete"), write]
     return [*pending, write][-_PENDING_WRITES:]
 
 
@@ -944,6 +947,10 @@ class Repository[M]:
         key = self.schema.key_values(stored) if stored is not None else self._target_key(instance)
         item = await self._get_raw(key, consistent=consistent)
         if item is None or self._not_own(item):
+            state = self.schema.state(instance)
+            if consistent and state is not None and len(state.pending or ()) >= _PENDING_WRITES:
+                # No update left an item, and the instance would refuse to be written again (_refuse_forgetting).
+                state.pending = [write for write in state.pending or () if write.mode != "update"] or None
             raise self._not_found(key, item, "no longer exists")
         state = self.schema.state(instance)
         behind = state is not None and state.behind
@@ -2042,7 +2049,7 @@ class Repository[M]:
         except Exception:
             raise  # the hook's: the caller knows that the write was made
         except BaseException:  # cut: it is made again
-            state.pending = [*others, earlier][-_PENDING_WRITES:]
+            state.pending = _and_pending(others, earlier)
             raise
 
     def _stand_on(self, instance: M, pending: Iterable[_WritePlan]) -> None:
@@ -2098,7 +2105,7 @@ class Repository[M]:
         for rewrite in rewrites:
             values = {name: _copied(value) for name, value in before.values.items()}
             rewrite.snapshot = next((write.snapshot for write in pending if write.is_same(rewrite)), values)
-        state.pending = [*pending, *rewrites][-_PENDING_WRITES:]
+        state.pending = functools.reduce(_and_pending, rewrites, pending)
         if behind:
             self._fall_behind(instance)
         return self._landed(error, pending, earlier)
@@ -2254,7 +2261,7 @@ class Repository[M]:
         """
         pending = state.pending or []
         if not any(write is earlier for write in pending) and self._own_pending([earlier], state.stored) is not None:
-            state.pending = [*pending, earlier][-_PENDING_WRITES:]
+            state.pending = _and_pending(pending, earlier)
             self._stand_on(instance, state.pending)
 
     async def _settle_update(

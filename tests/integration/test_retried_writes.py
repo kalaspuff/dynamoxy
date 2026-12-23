@@ -1603,6 +1603,53 @@ async def test_more_cut_writes_than_an_instance_keeps_do_not_stop_what_forgets_n
         assert await counters.get(Counter.counter_id.eq("c1"), consistent=True) is None
 
 
+async def test_a_settling_write_that_is_cut_does_not_push_a_cut_update_out() -> None:
+    async with testing.memory_client(tables=(Counter,)) as client:
+        late, counters = await _late(client), client.model(Counter)
+        counter = await counters.create(Counter(counter_id="c1"))
+        add = Counter.hits.add(1)
+        await _cut_in_a_row(late, ["applied and cut"], lambda: counters.update(counter, add))
+        await _cut_in_a_row(late, ["lost"], lambda: counters.save(counter))
+        await _cut_in_a_row(late, ["lost"] * (_PENDING_WRITES - 2), lambda: counters.update(counter, add))
+        late.script = ["", "lost"]  # finds the update applied, and is cut as it is made again on its item
+        with pytest.raises(dynamoxy.WriteOutcomeUnknownError):
+            await counters.delete(counter, condition=Counter.hits == 0)
+        assert late.script == []
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="was not sent"):
+            await counters.update(counter, add)
+        assert await _hits(client) == 1
+
+
+async def test_a_delete_made_again_is_settled_however_many_writes_were_cut_before() -> None:
+    async with testing.memory_client(tables=(Memo,)) as client:
+        late, memos = await _late(client), client.model(Memo)
+        memo = await memos.create(Memo(memo_id="m1", note="0"))
+        await _cut_in_a_row(late, ["lost"] * _PENDING_WRITES, lambda: memos.update(memo, Memo.seen.add(1)))
+        await _cut_in_a_row(late, ["lost", "applied and cut", "lost"], lambda: memos.delete(memo))
+        with pytest.raises(dynamoxy.VersionConflictError, match="was not sent"):
+            await memos.update(memo, Memo.seen.add(1))
+        await memos.delete(memo)
+        assert await memos.get(Memo.memo_id.eq("m1"), consistent=True) is None
+
+
+@pytest.mark.parametrize("cut", [1, _PENDING_WRITES])
+async def test_a_refresh_that_finds_no_item_lets_an_instance_be_written_again(cut: int) -> None:
+    async with testing.memory_client(tables=(Counter,)) as client:
+        late, counters = await _late(client), client.model(Counter)
+        counter, add = Counter(counter_id="c1"), Counter.hits.add(1)
+
+        async def upsert() -> object:
+            return await counters.update(counter, add, upsert=True)
+
+        await _cut_in_a_row(late, [*["lost"] * (cut - 1), "cut on its way"], upsert)
+        with pytest.raises(dynamoxy.ItemNotFoundError):
+            await counters.refresh(counter)
+        if cut == 1:  # one that arrives only now is still known
+            await late.land()
+        await upsert()
+        assert await _hits(client) == 1
+
+
 @pytest.mark.parametrize("model", [Counter, Memo])
 def test_an_instance_that_keeps_few_writes_counts_each_update_once(monkeypatch: pytest.MonkeyPatch, model: Any) -> None:
     """Each call is made again until it is answered, one that is refused after a refresh()."""
