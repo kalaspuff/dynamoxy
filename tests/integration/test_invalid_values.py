@@ -520,3 +520,24 @@ async def test_parts_of_a_root_model_are_not_checked_as_whole_values(client: dyn
     await tally.update(typed.names.append_or_create(["a", "b"]))
     await tally.update(typed.names.append(["c", "d"]))
     assert (tally.count.root, tally.names) == (4, Pair(["a", "b", "c", "d"]))
+
+
+class Nums(RootModel[list[Annotated[int, Field(ge=0)]]]):
+    pass
+
+
+class Series(Model, table="series-416"):
+    series_id: Attr[str] = partition_key()
+    nums: Attr[Nums] = field(default_factory=lambda: Nums([]))
+
+
+async def test_a_root_model_changed_in_place_is_not_appended(client: dynamoxy.Client) -> None:
+    await client.create_tables(Series)
+    series = await client.model(Series).create(Series(series_id="s1", nums=Nums([1])))
+    more = Nums([2])
+    more.root.append(-1)
+    for action in (Series.nums.append(more), Series.nums.prepend(more), Series.nums.append_or_create(more)):
+        with pytest.raises(dynamoxy.ValidationError, match=r"^Series\.nums: holds an invalid value"):
+            await series.update(action)
+    await series.update(Series.nums.append(Nums([3])))
+    assert series.nums == Nums([1, 3])
