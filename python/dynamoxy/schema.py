@@ -22,6 +22,7 @@ import string
 import threading
 import typing
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -58,7 +59,7 @@ from dynamoxy.errors import FieldError, ItemDecodeError, validation_error
 from dynamoxy.expressions import Condition, KeyValue, Path
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable
 
     from dynamoxy.client import Client
     from dynamoxy.codecs import DateTimeFormat
@@ -763,6 +764,9 @@ class ModelState:
     repository: Repository[Any] | None = None
     partial: dict[str, Any] | None = None
     pending: list[Any] | None = None  # copies and pickles leave it out
+    #: ``(stored, values)``: the stored form, by attribute, of the fields that hold defaults which each
+    #: read makes anew (``uuid4``), as this one made them. Of the stored item it names only.
+    made: tuple[dict[str, Any], dict[str, Any]] | None = None
 
     @property
     def loaded(self) -> bool:
@@ -770,13 +774,18 @@ class ModelState:
         return self.stored is not None
 
     def __copy__(self) -> ModelState:
-        return ModelState(self.stored, self.repository, self.partial)
+        return ModelState(self.stored, self.repository, self.partial, made=self.made)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ModelState:
-        return ModelState(copy.deepcopy(self.stored, memo), self.repository, copy.deepcopy(self.partial, memo))
+        return ModelState(
+            copy.deepcopy(self.stored, memo),
+            self.repository,
+            copy.deepcopy(self.partial, memo),
+            made=copy.deepcopy(self.made, memo),  # the memo keeps the stored item the same object
+        )
 
-    def __reduce__(self) -> tuple[type[ModelState], tuple[dict[str, Any] | None, None, dict[str, Any] | None]]:
-        return ModelState, (self.stored, None, self.partial)
+    def __reduce__(self) -> tuple[type[ModelState], tuple[Any, ...]]:
+        return ModelState, (self.stored, None, self.partial, None, self.made)
 
 
 class ModelAdapter(Protocol):
@@ -1649,7 +1658,10 @@ class ModelSchema:
                 self._fill_value_defaults(values)  # the application's factories may raise anything
             load_stored = self._load_stored
             if load_stored is not None:
-                return load_stored(values, stored, repository)
+                instance = load_stored(values, stored, repository)
+                if self._remade:
+                    self.remember_made(instance)
+                return instance
             instance = self.adapter.load(values)
         except ItemDecodeError:
             raise
@@ -1664,6 +1676,33 @@ class ModelSchema:
             state.stored = stored
             state.repository = repository
         return instance
+
+    @functools.cached_property
+    def _remade(self) -> tuple[tuple[FieldSpec, bool], ...]:
+        """The fields that may hold a default each read makes anew, and whether it is inside a document."""
+        found = []
+        for spec in self.fields.values():
+            if spec.role is not None or spec.template is not None or spec.set_on_writes:
+                continue
+            inside = _makes_values(spec.codec, set())
+            if inside or _makes_value(spec):
+                found.append((spec, inside))
+        return tuple(found)
+
+    def remember_made(self, instance: Any) -> None:
+        """Notes the values a read of the stored item made (``ModelState.made``), for :func:`dynamoxy.changes`."""
+        state = self.adapter.state(instance)
+        if state is None or state.stored is None:
+            return
+        values: dict[str, Any] = {}
+        for spec, inside in self._remade:
+            if inside or spec.attribute not in state.stored:
+                value = self.adapter.get(instance, spec.name)
+                try:
+                    values[spec.attribute] = None if value is None else _encoding(spec.codec)(value)
+                except _DECODE_ERRORS:
+                    continue  # an invalid default: the write that stores it says so
+        state.made = (state.stored, values)
 
     def decode_partial(
         self, item: Mapping[str, Any], read: frozenset[str], repository: Repository[Any] | None = None
@@ -2276,6 +2315,32 @@ def _value_check(spec: FieldSpec) -> Callable[[Any], Any]:
     return spec.codec.validate
 
 
+#: Default factories that give equal values on every call: a field with one may be removed by an
+#: update (see ``Repository._after_removal``). Others (``uuid4``, ``datetime.now``, the
+#: application's own functions) may give another value for each read of the item.
+#: Compared by identity: a factory may be a callable object that cannot be hashed.
+_EMPTY_FACTORIES: tuple[Any, ...] = (list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal)
+
+
+def _makes_value(spec: FieldSpec) -> bool:
+    """Whether each read of an item without the attribute may give the field another value."""
+    factory = spec.default_factory
+    return factory is not None and not any(factory is empty for empty in _EMPTY_FACTORIES)
+
+
+def _makes_values(codec: Codec[Any], seen: set[type[Any]]) -> bool:
+    """Whether documents in values of ``codec`` have such a field (``seen``: the classes looked at)."""
+    if isinstance(codec, DocumentCodec):
+        if codec.model in seen:
+            return False
+        seen.add(codec.model)
+        return any(
+            _makes_value(spec) or _makes_values(spec.codec, seen) for spec in schema_of(codec.model).fields.values()
+        )
+    inner = getattr(codec, "inner", None)
+    return isinstance(inner, Codec) and _makes_values(inner, seen)
+
+
 def _shares(codec: Codec[Any]) -> bool:
     """Whether a codec may hand on lists, maps or sets of the value it is given, in either direction.
 
@@ -2297,14 +2362,17 @@ _UNSHARING = frozenset({DocumentCodec, SetCodec, EnumCodec, LiteralCodec})
 
 
 def _unshared(value: Any) -> Any:
-    """A stored value with lists, maps and sets of its own (the values in them never change)."""
-    kind = value.__class__
-    if kind is dict:
+    """A stored value with plain lists, maps and sets of its own (the values in them never change)."""
+    if value.__class__ in _SHARED_DEFAULTS:
+        return value
+    if isinstance(value, Mapping):  # an application's defaultdict or Counter too
         return {key: _unshared(element) for key, element in value.items()}
-    if kind is list:
+    if isinstance(value, (list, tuple)):
         return [_unshared(element) for element in value]
-    if kind is set:
+    if isinstance(value, (set, frozenset)):
         return set(value)
+    if isinstance(value, bytearray):
+        return bytes(value)
     return value
 
 

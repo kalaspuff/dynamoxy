@@ -15,7 +15,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from dynamoxy._core import to_wire
-from dynamoxy._utils import MISSING, stored_identity
+from dynamoxy._utils import stored_identity
 from dynamoxy.errors import FieldError, ItemDecodeError, ValidationError, validation_error
 from dynamoxy.expressions import Path, UpdateAction, Value
 from dynamoxy.schema import schema_of
@@ -95,6 +95,7 @@ def _checked(schema: ModelSchema, spec: FieldSpec, value: Any) -> Any:
     Raises:
         ValueError: The field refuses the value.
         TypeError: A nested object names something that is not a field.
+        ArithmeticError: A number or datetime overflows its type.
         ValidationError: A nested object is invalid, or DynamoDB cannot store the value or key an
             index with it.
         RecursionError: The value is nested too deeply.
@@ -106,8 +107,7 @@ def _checked(schema: ModelSchema, spec: FieldSpec, value: Any) -> Any:
     encoded = spec.codec.encode(spec.check(value))
     if encoded is not None:
         schema.check_key_values({spec.attribute: encoded})
-        if isinstance(encoded, (dict, list)):
-            to_wire({spec.attribute: encoded})  # untyped members: refused here, by their field's name
+        to_wire({spec.attribute: encoded})  # what cannot be sent is refused here, by its field's name
     return encoded
 
 
@@ -167,7 +167,7 @@ def patch_actions(
         given[spec.name] = shown
         try:
             encoded = _checked(schema, spec, value)
-        except (ValueError, TypeError) as error:
+        except (ValueError, TypeError, ArithmeticError) as error:
             errors.append(FieldError(shown, str(error), value))
         except RecursionError:
             errors.append(FieldError(shown, "is nested too deeply (DynamoDB stores at most 32 levels)", value))
@@ -191,10 +191,7 @@ def missing_for_upsert(schema: ModelSchema, known: Iterable[str]) -> ValidationE
     errors = [
         FieldError(spec.name, "is required: the item is created when it is missing")
         for spec in schema.fields.values()
-        if spec.name not in known
-        and _refusal(schema, spec) is None
-        and not spec.has_default
-        and spec.empty() is MISSING
+        if spec.name not in known and _refusal(schema, spec) is None and not spec.has_default and not spec.optional
     ]
     return _refused(schema, errors) if errors else None
 
@@ -216,11 +213,6 @@ def _as_read(schema: ModelSchema, state: ModelState) -> dict[str, Any]:
     else:
         for hook in schema.hooks.get("after_load", ()):
             hook(instance)
-    return _encoded(schema, instance)
-
-
-def _encoded(schema: ModelSchema, instance: Any) -> dict[str, Any]:
-    """The stored form of an instance's values by attribute, ``None`` where it stores no attribute."""
     values = schema.values(instance)
     return {
         attribute: encode(values[name]) if values[name] is not None else None
@@ -271,40 +263,43 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
             f"{name}: the key of this instance changed since it was loaded, and DynamoDB cannot change keys: write "
             "the new item from a copy (create(instance.copy())) and delete the old one"
         )
-    current = _encoded(schema, instance)
+    # Defaults that each read makes anew (uuid4) are compared with those that this instance's read made.
+    made = state.made[1] if state.made is not None and state.made[0] is stored else {}
     as_read: dict[str, Any] | None = None
-    again: dict[str, Any] | None = None
     actions: list[UpdateAction[M]] = []
     errors: list[FieldError] = []
-    for spec in schema.fields.values():
+    for field, attribute, encode, spec in schema._encoders:
         if spec.role is not None or spec.template is not None or spec.auto in ("updated_at", "version"):
             continue
-        attribute = spec.attribute
-        value = current[attribute]
-        if stored_identity(value) == stored_identity(stored.get(attribute)):
+        held = schema.adapter.get(instance, field)
+        try:
+            value = None if held is None else encode(held)
+        except Exception as error:  # noqa: BLE001 - a codec given a value (changed in place) of another type
+            try:
+                spec.validate(held)
+            except (ValueError, TypeError, ValidationError) as refused:
+                errors.append(FieldError(field, str(refused), held))
+            else:
+                errors.append(FieldError(field, f"cannot be stored: {error}", held))
+            continue
+        identity = stored_identity(value)
+        if identity == stored_identity(stored.get(attribute)):
+            continue
+        if attribute in made and identity == stored_identity(made[attribute]):
             continue
         if as_read is None:
             as_read = _as_read(schema, state)
-        read = as_read.get(attribute)
-        if stored_identity(value) == stored_identity(read) or (value is None and spec.set_on_writes):
+        if identity == stored_identity(as_read.get(attribute)) or (value is None and spec.set_on_writes):
             continue
         if spec.immutable:
             raise ValueError(f"{name}.{spec.name} is immutable: an update cannot change it")
         try:
-            spec.validate(schema.adapter.get(instance, spec.name))
-        except (ValueError, ValidationError) as error:
-            errors.append(FieldError(spec.name, str(error), schema.adapter.get(instance, spec.name)))
+            spec.validate(held)
+        except (ValueError, TypeError, ValidationError) as error:
+            errors.append(FieldError(field, str(error), held))
             continue
-        action = _set_or_remove(schema, spec, value)
-        if stored.get(attribute) is None and spec.default_factory is not None and not spec.unique:
-            # The item has no value, and the instance holds one that a default factory made. If the
-            # factory gives another at each read (uuid4), nobody can tell whether the application
-            # changed it: it is stored unless another writer stored one since.
-            again = again if again is not None else _as_read(schema, state)
-            if stored_identity(read) != stored_identity(again.get(attribute)):
-                action = schema._path(attribute).set_if_not_exists(value)
-        actions.append(action)
-    if actions or errors:
+        actions.append(_set_or_remove(schema, spec, value))
+    if actions and not errors:  # model validators read valid values, as in save()
         for check in schema.validators:
             try:
                 check(instance)

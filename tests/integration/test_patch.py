@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import copy
 import pickle
 import uuid
@@ -547,9 +548,12 @@ async def test_what_reads_as_the_instance_holds_it_is_no_change(docs: dynamoxy.R
     # Other writers' forms of the same values, attributes that are missing, and one no field declares.
     await docs.table.put({"id": "d2", "count": Decimal("5.0"), "at": "2026-01-01T01:00:00+01:00", "note": None, "x": 1})
     doc = await docs.get_or_raise(Doc.id.eq("d2"))
-    actions = dynamoxy.changes(doc)
-    # Each read makes another token: this one is kept, unless another writer stored one.
-    assert names(actions) == [("SET", "token")]
+    # Each read makes another token: the one this read made is no change, in copies of the instance too.
+    for copied in (doc, copy.copy(doc), copy.deepcopy(doc), pickle.loads(pickle.dumps(doc))):
+        assert dynamoxy.changes(copied) == []
+        copied.token = "mine"
+        assert names(dynamoxy.changes(copied)) == [("SET", "token")]
+    doc = await docs.get_or_raise(Doc.id.eq("d2"))
     await docs.table.update({"id": "d2"}, dynamoxy.F("token").set("theirs"))
     doc.title = "u"
     await doc.update(*dynamoxy.changes(doc))
@@ -605,6 +609,7 @@ class Span(Model, table="patch-spans"):
     start: Attr[int]
     end: Attr[int]
     sizes: Attr[list[int]] = field(default_factory=list, max_length=2)
+    days: Attr[list[datetime]] = field(default_factory=list)
 
     @dynamoxy.validator
     def ordered(self) -> None:
@@ -620,7 +625,72 @@ async def test_changed_values_are_validated_with_the_model_validators(client: dy
     span.sizes.append(3)  # in place: no assignment validates it
     with pytest.raises(dynamoxy.ValidationError) as caught:
         dynamoxy.changes(span)
-    assert [problem.path for problem in caught.value.errors] == ["sizes", "__model__"]
+    assert [problem.path for problem in caught.value.errors] == ["sizes"]
+    span.sizes = []
+    with pytest.raises(dynamoxy.ValidationError, match="start must not be after end"):
+        dynamoxy.changes(span)
+    span.start = 1
+    span.days.append("2026-01-01")  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]
+    with pytest.raises(dynamoxy.ValidationError, match="days: "):
+        dynamoxy.changes(span)
+
+
+class Part(Document):
+    name: Attr[str]
+    part_id: Attr[str] = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+class Kit(Model, table="patch-kits"):
+    id: Attr[str] = partition_key()
+    labels: Attr[set[str]]
+    title: Attr[str] = field(default="")
+    parts: Attr[list[Part]] = field(default_factory=list)
+
+    @dynamoxy.after_load
+    def noticed(self) -> None:
+        for part in self.parts:
+            part.name = part.name.lower()
+
+
+async def test_members_that_each_read_makes_are_no_change(client: dynamoxy.Client) -> None:
+    await client.create_tables(Kit)
+    kits = client.model(Kit)
+    await kits.table.put({"id": "1", "labels": {"a"}, "parts": [{"name": "Bolt"}]})
+    kit = await kits.get_or_raise(Kit.id.eq("1"))
+    assert dynamoxy.changes(kit) == []
+    await kits.update(kit, Kit.title.set("x"))  # refreshed with another id
+    assert dynamoxy.changes(kit) == []
+    kit.parts[0].part_id = "p1"
+    assert names(dynamoxy.changes(kit)) == [("SET", "parts")]
+    await kit.save()
+    made = kit.parts[0].part_id
+    kit.parts[0].part_id = "p2"
+    await kit.save()
+    kit.parts[0].part_id = made
+    assert names(dynamoxy.changes(kit)) == [("SET", "parts")], "back to an earlier value is a change"
+
+
+async def test_an_upsert_needs_a_required_set(client: dynamoxy.Client) -> None:
+    await client.create_tables(Kit)
+    with pytest.raises(dynamoxy.ValidationError, match="labels: is required"):
+        await client.model(Kit).patch(Kit.id.eq("2"), {"title": "x"}, upsert=True)
+
+
+async def test_values_that_cannot_be_sent_are_listed(client: dynamoxy.Client, docs: dynamoxy.Repository[Doc]) -> None:
+    for body in ({"title": "\ud800", "nope": 1}, {"anything": float("nan"), "nope": 1}):
+        with pytest.raises(dynamoxy.ValidationError) as caught:
+            await docs.patch(Doc.id.eq("d1"), body)
+        assert [problem.path for problem in caught.value.errors] == list(body)
+    with pytest.raises(dynamoxy.ValidationError, match="joined: "):
+        client.model(Customer).patch_actions({"joined": "0001-01-01T00:00:00+14:00"})
+
+
+async def test_containers_of_other_classes_are_not_shared(docs: dynamoxy.Repository[Doc]) -> None:
+    counts = collections.Counter({"a": 1})
+    doc = await docs.create(Doc(id="d4", data={"counts": counts}))
+    assert dynamoxy.changes(doc) == []
+    doc.data["counts"]["a"] += 1
+    assert names(dynamoxy.changes(doc)) == [("SET", "data")]
 
 
 async def test_changes_of_pydantic_models(client: dynamoxy.Client) -> None:

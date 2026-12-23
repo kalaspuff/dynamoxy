@@ -112,6 +112,7 @@ from dynamoxy.query import (
     emit_decode_error,
 )
 from dynamoxy.schema import (
+    _EMPTY_FACTORIES,
     WRITE_ID_ATTRIBUTE,
     EntityClaims,
     FieldSpec,
@@ -564,6 +565,8 @@ class Repository[M]:
         hooks = self.client.hooks
         if hooks.has("after_load", self.model_class):
             hooks.run_sync("after_load", instance, self._context("load"))
+            if self.schema._remade:
+                self.schema.remember_made(instance)
 
     def _check_entity(self, item: dict[str, Any]) -> None:
         """Refuses an item that another model of the table stores (see :meth:`ModelSchema.other_entity`).
@@ -863,6 +866,8 @@ class Repository[M]:
                         values = None
                 if values is not None and len(values) == len(schema.fields):
                     load_into(instance, values, dict(item), self)
+                    if schema._remade:
+                        schema.remember_made(instance)
                     return
         self._assign(instance, self._load_written(item, operation), item)
 
@@ -879,6 +884,8 @@ class Repository[M]:
             state.stored = dict(item)
             state.repository = self
             state.partial = None
+            if self.schema._remade:
+                self.schema.remember_made(instance)
 
     def _partial_decoder(self, read: frozenset[str]) -> Callable[[dict[str, Any]], M]:
         """How ``project(..., as_model=True)`` decodes items: partial instances bound to this repository."""
@@ -3665,13 +3672,6 @@ class Repository[M]:
     async def create_table(self, **options: Any) -> None:
         """Creates this model's table (see ``Client.create_tables`` for options)."""
         await self.client.create_tables(self.model_class, **options)
-
-
-#: Default factories that give equal values on every call: a field with one may be removed by an
-#: update (see ``Repository._after_removal``). Others (``uuid4``, ``datetime.now``, the
-#: application's own functions) may give another value for each read of the item.
-#: Compared by identity: a factory may be a callable object that cannot be hashed.
-_EMPTY_FACTORIES: tuple[Any, ...] = (list, dict, set, frozenset, tuple, str, bytes, int, float, bool, Decimal)
 
 
 def projects_attribute(schema: ModelSchema, spec: IndexSpec, attribute: str) -> bool:

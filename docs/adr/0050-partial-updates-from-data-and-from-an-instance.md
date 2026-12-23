@@ -57,9 +57,9 @@ time, and any field of the model open to the client. After changing a loaded ins
   field differs from the attribute. A snapshot at each load would cost every read a deep copy.
 * **Whole fields.** Two writers of one map or list overwrite each other; nested actions would need the parents
   to exist, and list positions shift.
-* **A default that each read makes anew** (`default_factory=uuid4`), for an attribute the item lacks: nobody can
-  tell whether the application changed it. It is stored with `if_not_exists`, so that another writer's value
-  stays (a unique field, whose guard needs a plain value, is set, on the condition that it still has none).
+* **A default that each read makes anew** (`default_factory=uuid4`, also of a member of a nested document), where
+  the item has no value: decoding again gives another one. Models with such fields remember what each read made
+  (`ModelState.made`), so only a value that the application set is a change. The other models pay nothing.
 * **It validates as `save()` does**, model validators included, since a changed list was never assigned.
 
 Loaded instances shared lists and maps inside `Any` and JSON values with the stored item they remember, so a
