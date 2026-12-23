@@ -208,7 +208,7 @@ impl KeyInfo {
     /// the schema (an attribute missing or of another type), which cancels the transaction with a
     /// reason once the action is prepared (measured in eu-north-1 on 2026-12-23, round 7,
     /// tx-update-key-type). An empty key value refuses the request (measured for
-    /// `TransactGetItems`, empty-key-tget), and so does a key over the size limits (not measured).
+    /// `TransactGetItems`, empty-key-tget).
     pub fn transaction_key(&self, key: &Item) -> Result<Option<StoredKey>> {
         let matches = key.len() == self.names().len()
             && self.attributes().all(|attribute| {
@@ -648,7 +648,7 @@ impl Table {
 
     /// [`Self::validate_item`] for a transaction's put as a request, which returns `None` for an
     /// item without the table's key. DynamoDB refuses the request for the item's size, its
-    /// values and an empty key value, but cancels the transaction with a `ValidationError` reason
+    /// values, an empty key value and a table key over the size limits (the last not measured), but cancels the transaction with a `ValidationError` reason
     /// for a table key that is missing or has the wrong type, and for an index key of the wrong
     /// type or over its size limit ([`Self::validate_item`], once the action is prepared). So an
     /// item over 400 KB later in the request is refused first, as a whole. Measured in eu-north-1
@@ -657,6 +657,9 @@ impl Table {
     pub fn validate_transaction_put(&self, item: &Item) -> Result<Option<StoredKey>> {
         Self::validate_names(item)?;
         let key = self.key.transaction_key(&self.key.key_of(item))?;
+        if key.is_some() {
+            self.check_key_size(item)?;
+        }
         Self::validate_attributes(item, false)?;
         for index in &self.indexes {
             index.check_empty_values(item, false)?;
@@ -695,9 +698,8 @@ impl Table {
         Ok(())
     }
 
-    fn validate_written(&self, item: &Item, update: bool) -> Result<StoredKey> {
-        Self::validate_names(item)?;
-        let key = self.key.item_key(item)?;
+    /// Refuses a table key over DynamoDB's size limits.
+    fn check_key_size(&self, item: &Item) -> Result<()> {
         if let Some(partition) = item.get(&self.key.partition.name)
             && value_size(partition) > MAX_PARTITION_KEY_SIZE
         {
@@ -708,6 +710,13 @@ impl Table {
         {
             return Err(invalid(RANGE_KEY_TOO_LARGE));
         }
+        Ok(())
+    }
+
+    fn validate_written(&self, item: &Item, update: bool) -> Result<StoredKey> {
+        Self::validate_names(item)?;
+        let key = self.key.item_key(item)?;
+        self.check_key_size(item)?;
         Self::validate_attributes(item, update)?;
         for index in &self.indexes {
             index.check_item(item, update)?;

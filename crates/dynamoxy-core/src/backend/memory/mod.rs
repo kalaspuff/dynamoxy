@@ -352,6 +352,11 @@ pub(crate) struct State {
     account_id: String,
 }
 
+/// DynamoDB's refusal of a read or write of a table that does not exist or is being created.
+fn table_not_found() -> Error {
+    ServiceError::resource_not_found("Requested resource not found").into()
+}
+
 impl State {
     /// Removes every pending fault (their handles report them no longer pending).
     fn clear_faults(&mut self) {
@@ -364,10 +369,11 @@ impl State {
     /// answers `PutItem`, `GetItem`, `Query` and `Scan` of it (measured in eu-north-1 on 2026-12-23,
     /// round 4, creating-*); the refusal counts towards its becoming active.
     fn table(&self, name: &str) -> Result<&Table> {
-        self.active_table(name).ok_or_else(|| ServiceError::resource_not_found("Requested resource not found").into())
+        self.active_table(name).ok_or_else(table_not_found)
     }
 
-    /// [`Self::table`], `None` for a table that does not exist or is still being created.
+    /// [`Self::table`], `None` for a table that does not exist or is still being created. Each
+    /// refusal counts, so a call that goes on after one asks once per table.
     fn active_table(&self, name: &str) -> Option<&Table> {
         let table = self.tables.get(name)?;
         let left = table.describes_until_active.get();

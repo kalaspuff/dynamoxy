@@ -1215,6 +1215,54 @@ async fn a_table_being_created_takes_no_reads_or_writes() {
 }
 
 #[tokio::test]
+async fn every_statement_of_a_call_gets_the_same_answer_from_a_table_being_created() {
+    // The refused call counts once towards the table's becoming active, whatever it holds.
+    let statements = |texts: [&str; 4]| -> Vec<ParameterizedStatement> {
+        texts.map(|text| ParameterizedStatement { statement: text.into(), ..Default::default() }).into()
+    };
+    let inserts = || {
+        statements([
+            "INSERT INTO items VALUE {'pk': 'x', 'sk': 1}",
+            "INSERT INTO items VALUE {'pk': 'x', 'sk': 2}",
+            "INSERT INTO items VALUE {'pk': 'x', 'sk': 3}",
+            "INSERT INTO items VALUE {'pk': 'x', 'sk': 4}",
+        ])
+    };
+    let selects = || {
+        statements([
+            "SELECT * FROM items WHERE pk = 'x' AND sk = 1",
+            "SELECT * FROM items WHERE pk = 'x' AND sk = 2",
+            "SELECT * FROM items WHERE pk = 'x' AND sk = 3",
+            "SELECT * FROM items WHERE pk = 'x' AND sk = 4",
+        ])
+    };
+    for list in [inserts(), selects()] {
+        let backend = MemoryBackend::default();
+        backend.create_table(table_input("items")).await.unwrap();
+        let batch = BatchExecuteStatementInput { statements: list.clone(), ..Default::default() };
+        for _ in 0..2 {
+            let responses = backend.batch_execute_statement(batch.clone()).await.unwrap().responses;
+            assert_eq!(responses.len(), 4);
+            for response in responses {
+                assert_eq!(response.error.map(|error| error.code).as_deref(), Some("ResourceNotFound"));
+            }
+        }
+        let responses = backend.batch_execute_statement(batch).await.unwrap().responses;
+        assert!(responses.iter().all(|response| response.error.is_none()));
+
+        let backend = MemoryBackend::default();
+        backend.create_table(table_input("items")).await.unwrap();
+        let transaction = ExecuteTransactionInput { transact_statements: list, ..Default::default() };
+        for _ in 0..2 {
+            let error = backend.execute_transaction(transaction.clone()).await.unwrap_err();
+            let codes: Vec<String> = reasons(&error).into_iter().map(|(code, _)| code).collect();
+            assert_eq!(codes, ["ResourceNotFound"; 4]);
+        }
+        backend.execute_transaction(transaction).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_table_restored_while_its_source_was_creating_an_index_becomes_active() {
     let backend = backend_with_table().await;
     backend
@@ -4232,6 +4280,20 @@ async fn transactions_place_validation_errors_as_dynamodb_does() {
         let error = backend.transact_write_items(tx(vec![operation])).await.unwrap_err();
         assert_eq!(reasons(&error), [reason("ValidationError", too_large)]);
     }
+
+    // The table key's own size refuses the request, as its other limits do (not measured).
+    let error = backend
+        .transact_write_items(tx(vec![TransactWriteItem::Put {
+            target: tx_target(None, Values::new()),
+            item: item([("pk", s(&"k".repeat(2049))), ("sk", n(1))]),
+        }]))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "ValidationException");
+    assert_eq!(
+        message(&error),
+        "One or more parameter values were invalid: Size of hashkey has exceeded the maximum size limit of2048 bytes"
+    );
 
     // tx-put-key-type, tx-put-key-missing, tx-update-key-type, tx-update-key: what the table's key
     // refuses of an action is its reason.
