@@ -7,7 +7,6 @@ import copy
 import dataclasses
 import time
 from collections.abc import Awaitable, Callable
-from decimal import Decimal
 from typing import Annotated, Any
 
 import pytest
@@ -233,9 +232,7 @@ async def test_a_concurrent_update_of_a_model_without_a_version_is_kept(
         if write_ids:
             await others.model(Note).update(Note.note_id.eq(item["note_id"]), Note.text.set("theirs"))
         else:  # not a model's write: it leaves the write id as it is
-            await others.table(Note.__name__ and "rewrite-notes").update(
-                {"note_id": item["note_id"]}, dynamoxy.F("text").set("theirs")
-            )
+            await others.table("rewrite-notes").update({"note_id": item["note_id"]}, dynamoxy.F("text").set("theirs"))
 
     before_each_write(notes.client, update, times=2)
     seen: list[str] = []
@@ -255,15 +252,14 @@ async def test_a_concurrent_update_of_a_model_without_a_version_is_kept(
 async def test_each_kind_of_concurrent_change_of_an_item_without_a_version_is_seen(
     notes: Repository[Note], others: dynamoxy.Client
 ) -> None:
-    F = dynamoxy.F
     table = others.table("rewrite-notes")
     changes = {
-        "a field changed": F("level").set(5),
-        "a field added": F("extra").set({"by": "them"}),
-        "a nested value changed": F("labels").set(["x", "y"]),
-        "a field removed": F("text").remove(),
-        "an undeclared attribute changed": F("legacy").set(2),
-        "an undeclared attribute removed": F("legacy").remove(),
+        "a field changed": dynamoxy.F("level").set(5),
+        "a field added": dynamoxy.F("extra").set({"by": "them"}),
+        "a nested value changed": dynamoxy.F("labels").set(["x", "y"]),
+        "a field removed": dynamoxy.F("text").remove(),
+        "an undeclared attribute changed": dynamoxy.F("legacy").set(2),
+        "an undeclared attribute removed": dynamoxy.F("legacy").remove(),
     }
     for number, (what, action) in enumerate(changes.items()):
         key = {"note_id": f"n{number}"}
@@ -432,7 +428,9 @@ async def test_a_converted_item_replaces_only_the_item_it_was_converted_from(
     def refuse(note: Note) -> Note:
         raise AssertionError("the transform is not given converted items")
 
-    result = await notes.rewrite(refuse, on_decode_error=convert)
+    with testing.capture_events(notes.client, "item.*") as events:
+        result = await notes.rewrite(refuse, on_decode_error=convert)
+    assert events == [], "none was left as it was for not decoding"
     assert counts(result) == (3, 2, 1, 0)
     assert seen[1] == (seen[0][0], "high"), "converted again from the item as stored then"
     items = await stored(notes)
@@ -747,4 +745,4 @@ async def test_the_scan_stays_within_its_read_units_per_second(client: dynamoxy.
         # A second's worth at once, and the pages in flight when it ran out.
         assert consumed <= rate * (started - begin) + rate + 4 * page + 0.5
         consumed += units
-    assert max(units for _, units in spent) <= page + Decimal("0.5").__float__()
+    assert max(units for _, units in spent) <= page + 0.5

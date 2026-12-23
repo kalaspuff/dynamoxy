@@ -304,6 +304,7 @@ class Rewrite[M]:
         scan = self._scans[index]
         if self._on_decode_error is not None:
             scan = scan.on_decode_error(lambda error, item: undecoded.append(_Undecoded(error, item)))
+            scan = scan._replace(emits_decode_errors=False)  # _item() does, for those it leaves as they are
         while not self._stopped.is_set():
             reserved = await self._budget.reserve(self._stopped) if self._budget is not None else 0.0
             if self._stopped.is_set():
@@ -340,6 +341,8 @@ class Rewrite[M]:
                 changed = await maybe_await(self._on_decode_error(item.error, item.item))
                 if changed is None:
                     self._failed += 1
+                    table = repository.table_name
+                    emit_decode_error(repository.client, item.error, table=table, operation="Scan")
                     return
                 self._check_returned(changed, key, "on_decode_error")
             else:
@@ -386,8 +389,6 @@ class Rewrite[M]:
                 item = repository._load(raw)
             except ItemDecodeError as error:
                 item = _Undecoded(error, raw)
-                if self._on_decode_error is not None:
-                    emit_decode_error(repository.client, error, table=repository.table_name, operation="GetItem")
 
     def _check_returned(self, changed: Any, key: dict[str, Any], who: str) -> None:
         """Refuses a result that is not the item given: saved, it would write another item, or none."""

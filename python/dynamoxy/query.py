@@ -391,20 +391,6 @@ def emit_decode_error(client: Client, error: ItemDecodeError, *, table: str, ope
         )
 
 
-async def report_decode_error(
-    client: Client,
-    handler: DecodeErrorHandler,
-    error: ItemDecodeError,
-    item: dict[str, Any],
-    *,
-    table: str,
-    operation: str,
-) -> None:
-    """Emits ``item.decode_failed`` for an item a read leaves out, and gives it to the read's handler."""
-    emit_decode_error(client, error, table=table, operation=operation)
-    await maybe_await(handler(error, item))
-
-
 #: The most segments a parallel scan can have (DynamoDB's ``TotalSegments`` limit).
 MAX_SEGMENTS = 1_000_000
 
@@ -750,6 +736,7 @@ class _Reader[T]:
         # A local index that does not hold every attribute: DynamoDB reads the rest from the table.
         self._select_all = select_all
         self._on_decode_error: DecodeErrorHandler | None = None  # see on_decode_error()
+        self._emits_decode_errors = True  # not for rewrite(), whose handler may convert the item
         self._prefetch = 0  # pages requested ahead of the one being read (see prefetch())
         # A query of a partition that holds no item of the model, such as a guard item's: it reads
         # nothing, and sends no request.
@@ -1273,7 +1260,9 @@ class _Reader[T]:
         else:
             return
         # Outside the except block: what the handler raises is not raised "during" the decode error.
-        await report_decode_error(self._client, handler, failure, item, table=self._table, operation=self._operation)
+        if self._emits_decode_errors:
+            emit_decode_error(self._client, failure, table=self._table, operation=self._operation)
+        await maybe_await(handler(failure, item))
 
     async def _key_after(self, entry: dict[str, Any], last: dict[str, Any] | None) -> dict[str, Any]:
         """The start key that continues right after ``entry``: the last item of a page cut at a limit.

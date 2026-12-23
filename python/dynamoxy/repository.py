@@ -54,7 +54,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
-from dynamoxy._utils import MISSING, stored_identity
+from dynamoxy._utils import MISSING, maybe_await, stored_identity
 from dynamoxy.client import renewed_deadline
 from dynamoxy.constraints import (
     GUARD_PREFIX,
@@ -104,7 +104,7 @@ from dynamoxy.query import (
     Scan,
     check_decode_error_handler,
     cursor_error,
-    report_decode_error,
+    emit_decode_error,
 )
 from dynamoxy.rewriting import MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
 from dynamoxy.schema import (
@@ -1209,14 +1209,9 @@ class Repository[M]:
                 if instance is not None:
                     result.append(instance)
                 continue
-            await report_decode_error(
-                self.client,
-                on_decode_error,
-                failure,
-                found.pop(identity(key)),  # reported once, also when its key is given twice
-                table=self.table_name,
-                operation="BatchGetItem",
-            )
+            item = found.pop(identity(key))  # reported once, also when its key is given twice
+            emit_decode_error(self.client, failure, table=self.table_name, operation="BatchGetItem")
+            await maybe_await(on_decode_error(failure, item))
         return result
 
     # ---- writes ---------------------------------------------------------------------------
