@@ -127,10 +127,11 @@ dynamoxy.Client(credentials=dynamoxy.Credentials(access_key_id, secret_access_ke
 - `credentials=` replaces the chain: no other source is consulted.
 - `profile=` only selects the profile of step 2. Environment variables still come first: with
   `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` set, `profile="dev"` does not change the
-  credentials.
+  credentials, and its calls go to the account of those keys.
 - Credentials are resolved on the first request, not when the client is created or connects, and
-  the SDK refreshes temporary credentials before they expire. When no source provides any, the
-  first request raises `CredentialsError` (never retried).
+  the SDK refreshes temporary credentials before they expire. A `profile=` that does not exist
+  provides none, and the chain goes on: on a host with a role, calls use the role's credentials. When no
+  source provides any, the first request raises `CredentialsError` (never retried).
 
 Use roles (instance profiles, ECS task roles, IRSA, Lambda roles) rather than static keys.
 

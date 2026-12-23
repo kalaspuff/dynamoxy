@@ -1,7 +1,7 @@
 # Configuration reference
 
-Every option of the public configuration surface. `scripts/check_consistency.py` verifies that
-each parameter listed here exists in the code and that every parameter in the code is listed.
+Every option of the public configuration surface. `scripts/check_consistency.py` compares the
+parameters listed here, and their defaults, with the code's.
 Durations accept seconds (`float`) or `timedelta`; `float("inf")` and durations longer than about
 31 years (1e9 seconds) mean no limit and are capped there. Counts are `int`s (not `float`s or `bool`s) of
 at most 4,294,967,295; other types raise `TypeError` when the object is created.
@@ -10,9 +10,9 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `region` | `None` | AWS region; default from the environment or profile (`AWS_REGION`, `~/.aws/config`) |
-| `endpoint_url` | `None` | A DynamoDB-compatible endpoint (DynamoDB Local, MiniStack, VPC endpoint); must start with `http://` or `https://`, without credentials (`user:password@`) |
-| `profile` | `None` | Named AWS profile |
+| `region` | `None` | AWS region; default: `AWS_REGION`, `AWS_DEFAULT_REGION`, then the profile's ([Deployment](../guides/deployment.md#region)) |
+| `endpoint_url` | `None` | A DynamoDB-compatible endpoint (DynamoDB Local, MiniStack, VPC endpoint); must start with `http://` or `https://`, without credentials (`user:password@`). Default: `AWS_ENDPOINT_URL_DYNAMODB` or `AWS_ENDPOINT_URL`, else AWS |
+| `profile` | `None` | Named AWS profile. Credentials and `AWS_REGION` of the environment win over it ([Deployment](../guides/deployment.md#credentials)) |
 | `credentials` | `None` | Static `Credentials`; default: the AWS credential chain (environment, profiles, SSO, web identity, container and instance roles) |
 | `timeout` | `10.0` | Time limit of one attempt of a request, connecting included |
 | `connect_timeout` | `3.1` | Time limit to establish a connection |
@@ -24,7 +24,7 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 | `consumed_capacity` | `"TOTAL"` | Capacity reporting requested from DynamoDB: `"TOTAL"`, `"INDEXES"` or `"NONE"` |
 | `batch_concurrency` | `4` | Requests of one managed batch sent in parallel |
 | `batch_max_rounds` | `8` | Rounds for unprocessed batch items before they are reported (`UnprocessedItemsError`) |
-| `slow_operation_threshold` | `None` | Calls slower than this emit `request.slow` |
+| `slow_operation_threshold` | `None` | Requests slower than this emit `request.slow`: each of a managed batch's, not the batch |
 | `telemetry` | `Telemetry()` | OpenTelemetry settings; `None` disables spans and OpenTelemetry metrics |
 | `logging` | `None` | `LoggingConfig`; default: every event to the `dynamoxy.*` loggers at its default level |
 | `event_buffer` | `10000` | Core events buffered for hooks before new ones are dropped (`events.dropped`) |
@@ -36,14 +36,17 @@ at most 4,294,967,295; other types raise `TypeError` when the object is created.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `max_attempts` | `4` | Attempts per request, the first included; `1` disables retries (`RetryPolicy.none()`) |
+| `max_attempts` | `4` | Attempts per request, the first included; `1` disables retries (`RetryPolicy.none()`), but a managed batch still sends what is left in later rounds, unless `batch_max_rounds=1` |
 | `base_delay` | `0.05` | Seconds before the first retry; doubles with every attempt, with full jitter (a `timedelta` is stored as float seconds) |
-| `max_delay` | `5.0` | Longest delay between attempts, in seconds |
-| `retry_timeouts` | `True` | Retry requests that timed out, lost their connection or got an answer that cannot be read. Such a write may have been applied: writes that would apply twice are not sent again, and an answer the earlier attempt may have caused raises `WriteOutcomeUnknownError` (see [writes with unknown outcome](../guides/errors-and-retries.md#writes-with-unknown-outcome)). When `False`, nothing is sent again after such an attempt: writes raise `WriteOutcomeUnknownError`, reads a retryable `TransportError`, and managed batches report the chunk's items in `UnprocessedItemsError` (`.error`) instead of sending them in a later round |
-| `total_timeout` | `None` | Time limit of a call across its attempts and delays, in seconds: no retry starts when its delay would end past it, and the last attempt's timeout is cut to the time left; the call raises its last error, or `WriteOutcomeUnknownError` for a write that may have been applied. A managed batch is one call. `None`: only `max_attempts` and `timeout` bound a call, about 40 s for one whose attempts all hang (see [timeouts](../guides/errors-and-retries.md#timeouts)) |
+| `max_delay` | `5.0` | Longest delay between attempts, in seconds; at least `base_delay` |
+| `retry_timeouts` | `True` | Retry requests that timed out, lost their connection or got an answer that cannot be read. Such a write may have been applied: writes that would apply twice are not sent again, and an answer the earlier attempt may have caused raises `WriteOutcomeUnknownError` (see [writes with unknown outcome](../guides/errors-and-retries.md#writes-with-unknown-outcome)). When `False`, nothing is sent again after such an attempt, nor after one that failed to connect: writes that may have been applied raise `WriteOutcomeUnknownError`, other calls a retryable `TransportError`, and managed batches report the chunk's items in `UnprocessedItemsError` (`.error`) instead of sending them in a later round |
+| `total_timeout` | `None` | Time limit of a call across its attempts and delays, in seconds: no retry starts when its delay would end past it, and the last attempt's timeout is cut to the time left; the call raises its last error, or `WriteOutcomeUnknownError` for a write that may have been applied. A managed batch is one call; the read that settles a model write has the limit to itself again. `None`: only `max_attempts` and `timeout` bound a call, and `batch_max_rounds` a batch ([how long that is](../guides/errors-and-retries.md#timeouts)) |
 | `throttle_base_delay` | `1.0` | Seconds before the first retry after throttling, and before the second round of a managed batch's unprocessed items; doubles each time, with full jitter ([ADR 0033](../adr/0033-a-retry-budget-and-longer-backoff-for-throttling.md)) |
-| `throttle_max_delay` | `20.0` | Longest delay after throttling and between rounds of unprocessed items, in seconds |
+| `throttle_max_delay` | `20.0` | Longest delay after throttling and between rounds of unprocessed items, in seconds; at least `throttle_base_delay` |
 | `budget` | `500` | Tokens of the client's retry budget, shared by all its calls: a retry after throttling takes 5, one after a conflict (of a transaction, or a replicated write) none, any other retry 14; a call that succeeds gives one back (or those of its last retry that took any). A managed batch sending a failed request again in a new round takes them too. With too few left, calls stop retrying (`request.gave_up` with `reason="retry_budget"`, `batch.incomplete` for batches). At least `14`; `None` disables it |
+
+`with dynamoxy.deadline(seconds):` limits the calls of a block as `total_timeout` limits every call
+([Timeouts](../guides/errors-and-retries.md#timeouts)).
 
 ## `Credentials(...)`
 
@@ -84,7 +87,7 @@ subclasses take `datetime_format` too.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `table` | inherited | Logical table name; models without one are abstract (fields only, for inheritance) |
-| `entity` | `None` | Entity name stored in the type attribute, for several models in one table; for a layout without one, `dynamoxy.SortKeyPrefix("round#")` (the model's items are those whose sort key starts with it) or `dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own, which may be a field). Without one, a model of a table that other models with an entity share reads the items that none of them claims ([ADR 0028](../adr/0028-models-without-an-entity-read-the-items-no-other-model-claims.md)) |
+| `entity` | the class name with `type_attribute` (given or inherited), else `None` | Entity name stored in the type attribute, for several models in one table; for a layout without one, `dynamoxy.SortKeyPrefix("round#")` (the model's items are those whose sort key starts with it) or `dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own, which may be a field). Without one, a model of a table that other models with an entity share reads the items that none of them claims ([ADR 0028](../adr/0028-models-without-an-entity-read-the-items-no-other-model-claims.md)) |
 | `type_attribute` | `"_type"` with `entity`, else `None` | Attribute that stores the entity name |
 | `abstract` | `False` | A base model that is not stored itself |
 | `datetime_format` | inherited, else `"iso"` | How `datetime` fields and automatic timestamps are stored unless a field chooses a codec: `"iso"` (`2026-10-13T08:48:47.966937+00:00`), `"iso_z"` (`2026-10-13T08:48:47.966937Z`), `"epoch"` or `"epoch_ms"` (numbers). Both ISO styles are always read |
@@ -96,7 +99,7 @@ subclasses take `datetime_format` too.
 | --- | --- | --- |
 | `default` | none (required) | Value used when none is given |
 | `default_factory` | `None` | Creates the value when none is given (`list`, `set`, `uuid4`, ...); a function of one parameter gets the values of the fields declared before it, typed `dict[str, object]` (`lambda values: cast(datetime, values["starts_at"]) + timedelta(days=60)`) |
-| `template` | `None` | Derive the value from other fields (`"STATUS#{status}"`, or a `KeyTemplate`); not a constructor argument. Text values of the fields it reads must not contain its separators (`#`) unless `KeyTemplate(..., allow_separators=[...])` names them |
+| `template` | `None` | Derive the value from other fields (`"STATUS#{status}"`, or a `KeyTemplate`); not a constructor argument: an instance has it from its first write, and each write renders it again. Text values of the fields it reads must not contain its separators (`#`) unless `KeyTemplate(..., allow_separators=[...])` names them |
 | `init` | `True` | For type checkers only: templated fields pass `init=False` implicitly |
 | `attribute_name` | the field name | DynamoDB attribute name |
 | `codec` | from the annotation | How the value is stored (`dynamoxy.codecs`) |
@@ -108,8 +111,8 @@ subclasses take `datetime_format` too.
 | `gt` | `None` | Values must be greater than this |
 | `le` | `None` | Values must be less than or equal to this |
 | `lt` | `None` | Values must be less than this |
-| `validators` | `()` | Callables `value -> value` raising `ValueError` |
-| `immutable` | `False` | The value cannot change once stored (updates of it are rejected) |
+| `validators` | `()` | Callables `value -> value` raising `ValueError`. They run after the constraints; a write of the whole item (`put()`, `create()`, `save()`) checks the constraints on what they returned, `update()` and the constructor do not |
+| `immutable` | `False` | `update()` of the value, and writes of a loaded instance that changed it, raise `ValueError`; `put()` of a new instance over a stored item replaces it |
 | `description` | `None` | Documentation of the field |
 | `repr` | `True` | Show the field in `repr()` |
 
@@ -150,7 +153,7 @@ strings, numbers or bytes.
 
 ## `created_at(...)`
 
-A `datetime` set on the first write; `updated_at(...)` takes the same parameters and is set on
+A `datetime` set on the first write (a `put()` of a new instance over a stored item is one); `updated_at(...)` takes the same parameters and is set on
 every write.
 
 | Parameter | Default | Description |
@@ -241,8 +244,8 @@ An index of `Table.create()` (dict-level tables).
 | --- | --- | --- |
 | `models` | required | Model classes (positional); models sharing a table are merged |
 | `billing` | on demand | `Billing` |
-| `wait` | `True` | Wait until each table is active |
-| `exist_ok` | `False` | Skip tables that exist instead of raising `ResourceInUseError` |
+| `wait` | `True` | Wait until each table is active; one with a `ttl()` field is waited for in any case |
+| `exist_ok` | `False` | Skip tables that exist instead of raising `ResourceInUseError`, but enable the models' Time to Live on one that has none |
 | `stream` | `None` | Stream view type: `"NEW_AND_OLD_IMAGES"`, `"NEW_IMAGE"`, `"OLD_IMAGE"`, `"KEYS_ONLY"` |
 | `deletion_protection` | `False` | Turn on deletion protection |
 | `tags` | `None` | Tags for every table |
@@ -299,7 +302,8 @@ and TTL settings and never deletes anything.
 | `after` | `0` | Matching calls to let through before the fault affects one |
 | `throttling_reasons` | `None` | With `error`: the `ThrottlingReasons` of the throttling error (`["TableWriteKeyRangeThroughputExceeded"]`), which `ThrottlingError.reasons`, `request.throttled` events and spans carry; each names the ARN of `table` when it is given |
 
-It returns the `testing.Fault`: `triggered` (calls affected), `remaining`, `pending` and
+Give exactly one of `error`, `unprocessed`, `latency`, `lose_response` and `refuse_connection`. It
+returns the `testing.Fault`: `triggered` (calls affected), `remaining`, `pending` and
 `fault.cancel()`. Mistakes (a misspelt operation or error shortcut, `times` below 1, a table name
 DynamoDB refuses or one without the client's `table_prefix`) raise `ValueError` before anything is
 stored.
@@ -313,3 +317,5 @@ stored.
 The AWS SDK reads its own variables (`AWS_REGION`, `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, ...;
 [Deployment](../guides/deployment.md) has the credential chain). `AWS_SDK_UA_APP_ID` names the application in the
 user agent of its requests (`app/<name>`), next to `lib/dynamoxy/<version>`, which dynamoxy adds.
+`HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` apply to every endpoint, a local `http://127.0.0.1` one too
+unless `NO_PROXY` lists it. `AWS_MAX_ATTEMPTS` and `AWS_RETRY_MODE` are ignored: `RetryPolicy` decides.
