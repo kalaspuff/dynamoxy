@@ -47,7 +47,8 @@ capacity limit, conflict retries and resumption by hand, and two mistakes were e
   (`repository.from_item(converted)`), which is written on the condition that the stored item is still
   the one it was given. A rewrite is what such items are waiting for, and only here is there a write
   for a replacement to go to. A conversion that changes what the key is made from is refused, as
-  `save()` refuses it of a loaded instance: the item would contradict its own key. `on_error` gets what the transform, a hook or the write of one item
+  `save()` refuses it of a loaded instance: the item would contradict its own key. What the handler raises ends the rewrite, as it ends a read:
+  there is no instance to give to `on_error`, and it can return `None`. `on_error` gets what the transform, a hook or the write of one item
   raised; when that was an `after_save` hook, the item was written, and counts as written. Failures of the service, the network, credentials and unknown outcomes always end the run:
   the next item would meet them too, and going on would move the cursor past every item.
 * **`max_read_units`** is per second over all segments, measured from the capacity DynamoDB reports.

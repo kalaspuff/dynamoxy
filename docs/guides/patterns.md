@@ -377,7 +377,8 @@ of `client.table(...)` and PartiQL, of models with `write_ids=False`, and the ba
 hook or the write refuses, ends the rewrite with its error. `on_decode_error` may return the item
 converted (`repository.from_item(converted)`), which replaces the stored one, or `None`, which
 leaves it and counts it as failed. It cannot change a value that the key is made from, as the
-function cannot: DynamoDB cannot change keys. `on_error` is given the error and the instance of the others
+function cannot: DynamoDB cannot change keys. What it raises, `from_item()` included, ends the
+rewrite, also with `on_error`: catch it, and return `None` for an item it cannot convert. `on_error` is given the error and the instance of the others
 (`ValidationError`, `UniqueConstraintError`, an item that kept changing, what the function raised),
 and the rewrite goes on; an item whose `after_save` hook raised was written, and counts as such.
 Throttling after the retries, network failures, missing permissions and

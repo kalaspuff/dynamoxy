@@ -1390,6 +1390,7 @@ print(result.read, result.written, result.skipped, result.failed)
 - A model without `entity=` in a shared table also gets the items of entity types whose models the
   process did not import: `on_decode_error` must check the item (`_type`, its key) before it
   converts it, or it stores them as its own model. It cannot change values the key is made from.
+  What it raises ends the rewrite, also with `on_error`: return `None` for what it cannot convert.
 - The first item that does not decode, or whose write is refused, ends the rewrite, unless
   `on_decode_error`, or `on_error` (given the error and the instance), takes it; failures of the service always end it.
 

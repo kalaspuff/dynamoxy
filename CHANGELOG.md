@@ -518,6 +518,8 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   one; DynamoDB counts the digits before and after the decimal point apart, and a byte more for
   a negative number (`-1` 3 bytes, `1.5` 3, `0` 1; measured by dynoxide-rs), so items near
   400 KB that DynamoDB refuses were taken, and capacity and page sizes were off by those bytes.
+- A write that changed only the type of a unique value (the number `5` to the text `"5"`, which share
+  a guard item) was refused by DynamoDB: its transaction deleted and put that item. It keeps it.
 - An `after_save` hook that raised a plain `ConditionalCheckFailedError` (of a write of its own) on
   a model with unique attributes was taken for a conflict of the write it followed, which was made
   again with its hooks, several times. The hook's error is raised after the one write.

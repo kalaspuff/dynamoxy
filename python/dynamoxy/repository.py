@@ -1385,6 +1385,11 @@ class Repository[M]:
             # As DynamoDB compares them: a float read back is the Decimal that was stored.
             if stored_identity(before) == stored_identity(after):
                 continue
+            guard = guard_item(schema, spec, after, key) if after is not None else None
+            if guard is not None and before is not None:
+                own = guard_key(schema, spec, before)
+                if all(guard[name] == value for name, value in own.items()):
+                    continue  # the number 5 and the text "5" have one guard item, which the item owns
             if before is not None:
                 # Only the item's own guard: when stored data breaks the constraint (items stored
                 # before the field became unique, or by other writers), another item may own it.
@@ -1403,13 +1408,13 @@ class Repository[M]:
                     },
                     ("owned guard", spec, before),
                 )
-            if after is not None:
+            if guard is not None:
                 builder = ExpressionBuilder()
                 plan.add(
                     {
                         "kind": "put",
                         "table_name": self.table_name,
-                        "item": guard_item(schema, spec, after, key),
+                        "item": guard,
                         "condition_expression": builder.condition(
                             schema._path(schema.partition_key.attribute).not_exists()
                         ),
@@ -3187,6 +3192,8 @@ class Repository[M]:
                 Without it, such an item ends the rewrite. Convert only what you recognise: a model
                 without an ``entity`` in a shared table is also given items of entity types that no
                 model imported in this process declares, and a converted one is stored as this model.
+                What it raises (``from_item()`` too, for an item that still does not decode) ends the
+                rewrite, also with ``on_error``: return ``None`` for an item it cannot convert.
             on_error: Given what ``transform``, a hook or the write of an item raised
                 (``ValidationError``, ``UniqueConstraintError``, a ``VersionConflictError`` of an
                 item that kept changing, ...) and the instance: the item counts as failed and the

@@ -524,6 +524,41 @@ async def test_a_conversion_cannot_contradict_the_key(client: dynamoxy.Client) -
     assert (item["pk"], item["sk"], item["age"]) == ("USER#Ada@X.com", sort, 41)
 
 
+async def test_a_unique_value_converted_to_another_type_keeps_its_guard(docs: Repository[Doc]) -> None:
+    # A number and its text have one guard item: a transaction cannot delete and put it.
+    await docs.create(Doc(doc_id="d1", slug="5"))
+    await docs.table.update({"doc_id": "d1"}, dynamoxy.F("slug").set(5))
+
+    def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Doc:
+        return docs.from_item({**item, "slug": str(item["slug"])})
+
+    assert counts(await docs.rewrite(lambda doc: None, on_decode_error=convert)) == (1, 1, 0, 0)
+    assert (await stored(docs))["d1"]["slug"] == "5"
+    assert (await docs.verify_unique()).ok
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await docs.create(Doc(doc_id="d2", slug="5"))
+
+
+async def test_what_on_decode_error_raises_ends_the_rewrite(notes: Repository[Note]) -> None:
+    # There is no instance to give to on_error: the handler returns None for what it cannot convert.
+    await notes.table.put({"note_id": "bad", "level": "high", "text": 7})
+    failures: list[Exception] = []
+
+    def convert(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Note:
+        return notes.from_item({**item, "level": 9})  # its text does not decode either
+
+    def careful(error: dynamoxy.ItemDecodeError, item: dict[str, Any]) -> Note | None:
+        try:
+            return convert(error, item)
+        except dynamoxy.ItemDecodeError:
+            return None
+
+    with pytest.raises(dynamoxy.ItemDecodeError):
+        await notes.rewrite(raise_level, on_decode_error=convert, on_error=lambda error, note: failures.append(error))
+    assert failures == []
+    assert counts(await notes.rewrite(raise_level, on_decode_error=careful)) == (1, 0, 0, 1)
+
+
 async def test_a_validator_that_changes_nested_values_of_an_undecodable_item_is_no_conflict(
     client: dynamoxy.Client,
 ) -> None:
