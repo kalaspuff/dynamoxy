@@ -641,11 +641,11 @@ may have read up to `pages` pages for nothing.
 
 One stored item that does not decode raises `ItemDecodeError` and stops a query, scan or
 `batch_get()`, before any item of its page is returned. Jobs that must read the others pass a
-handler (sync or async), which gets the error (`.key`, `.errors`) and the item as stored:
+handler (sync or async), which gets the error (`.errors`: `.path` and `.message` of each) and the item as stored:
 `users.scan().on_decode_error(handler)`, also on queries and collection reads, and
 `users.batch_get(keys, on_decode_error=handler)`. Each item left out emits `item.decode_failed`
 (no values or keys) and does not count toward `limit()`; cursors lose and repeat none; what the
-handler raises ends the read. `count()` and `exists()` decode nothing, so they count such items.
+handler raises ends the read. `count()` and `exists()` count such items.
 
 ### Scans
 
@@ -746,8 +746,7 @@ name that is unknown, a key (or used by a key template), automatic, derived, imm
 Values are validated as assignments (pydantic models: as pydantic does, aliases included). `None`
 empties an `X | None` field and is refused by every other one, with a default or not; a name left out
 changes nothing, so pass `body.model_dump(exclude_unset=True)`. A nested object replaces the stored one
-(change one member with `User.address["city"].set(...)`). `{}` writes nothing and returns the item, after
-the checks of an update. Rules that span fields hold (`@dynamoxy.validator`, pydantic model validators,
+(change one member with `User.address["city"].set(...)`). `{}` writes nothing and returns the item. Rules that span fields hold (`@dynamoxy.validator`, pydantic model validators,
 validators with a `ValidationInfo`), and `before_save` hooks run: for a model with any of these, `patch()` reads
 the item, assigns the values and calls `save()`, which writes the attributes that changed, only while the item is the one read
 (retried otherwise). So `after_save` hooks and an overridden `save()` see it (not `after_update`, `update()`; pass its `condition=` on to whatever writes the item), nothing is written when
@@ -759,7 +758,8 @@ with the fields your own actions change left out of `fields=`; models with such 
 it (`TypeError`): load, assign, `tx.save()`.
 
 `dynamoxy.changes(instance)` compares a loaded instance with its item as read: fields that others
-changed and the instance did not are not written. It sets whole fields (use `increment()` for counters),
+changed and the instance did not are not written. It sets whole fields, a set or map changed in place too
+(`increment()` a counter; keep others' tags with `condition=User.tags == tags_as_read`),
 stores what `save()` would (validators and `before_save` hooks run, on a copy; asynchronous ones raise
 `TypeError`), and refuses instances that were not loaded and changed keys (`ValueError`). An unpickled instance
 is bound to no repository: call it inside `with dynamoxy.use(client):`, or it raises `RuntimeError`.
@@ -1511,23 +1511,23 @@ result = await members.rewrite(
 print(result.read, result.written, result.skipped, result.failed)
 ```
 
-- For a dry run, count in functions that return `None`, both the transform and `on_decode_error`
-  (what that one returns is written too). Items written get a new `updated_at()`, unless `keep_updated_at=True`.
+- For a dry run, return `None` in the transform and in `on_decode_error`, and count there. Items written get a new `updated_at()`, unless `keep_updated_at=True`.
 - Store `progress.cursor` in `on_progress`; after a crash, `rewrite(..., after=cursor)` continues. It
-  never misses an item, but gives some again: write functions that can run twice on an item.
+  never misses an item, but gives some again: functions must bear running twice on one.
 - The function changes the instance and returns it, and must not write that same item in another way
   (`save()`, an update by key, a transaction, a batch): it could be given the item again, up to 8 times.
-  One that writes the item itself returns `None`. What it does to other items must bear being repeated.
+  One that writes the item itself returns `None`.
 - Other writers keep their changes, with or without a `version()`, dynamoxy's or not (the item's
   attributes are compared, up to 100): a changed item is read and given again, a deleted one stays
-  deleted, and an attribute that no field declares stays. Only an item with more than 4 KB of update expression (some 300
-  attributes changed at once) is put whole.
+  deleted, and an attribute that no field declares stays.
 - A model without `entity=` in a shared table also gets the items of entity types whose models the
-  process did not import: `on_decode_error` must check the item (`_type`, its key) before it
-  converts it, or it stores them as its own model. It cannot change values the key is made from.
+  process did not import: `on_decode_error` must check the item (`_type`, its key) before
+  converting it, or it stores them as its own model. It cannot change values the key is made from.
   What it raises ends the rewrite, also with `on_error`: return `None` for what it cannot convert.
+- Until it is done, `update()` by key of an item in the old shape is applied and then raises `ItemDecodeError`:
+  write it with `client.table(...).update()`, or give the field a codec that reads both shapes.
 - The first item that does not decode, or whose write is refused, ends the rewrite, unless
-  `on_decode_error`, or `on_error` (given the error and the instance), takes it; failures of the service always end it.
+  `on_decode_error`, or `on_error` (given the error and the instance), takes it; service failures always end it.
 
 Adding `unique=True` to a field with stored items (or renaming the entity type or a unique
 field's stored name): deploy the model, run `verify_unique()`, resolve its `duplicates`, then
@@ -1818,14 +1818,13 @@ async with testing.memory_client(tables=(User,)) as memory:  # what pytest does 
   (`client.store`) meets them; they are used in the order they were injected, and
   `testing.clear_faults(client)` drops the rest. `inject_fault()` returns the fault
   (`fault.triggered` calls affected, `fault.pending`, `fault.cancel()`), and
-  `testing.pending_faults(client)` lists those still waiting: assert on them rather than assume a
-  fault fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
+  `testing.pending_faults(client)` lists those still waiting: assert that a fault fired. `times=None` lasts until cleared, `after=N` lets N matching calls through first,
   `table=User` names a model's table. Misspelt operations or errors, `times=0` and table names
   without the client's `table_prefix` raise `ValueError`. A lost response followed by throttling
   of every retry (`times=3`) makes an unknown outcome, which a model write settles by a `GetItem`:
   throttle that too for a `WriteOutcomeUnknownError` (section 13; writes with guard items of `unique` fields are
   one `TransactWriteItems`: inject the faults on that operation).
-- Concurrent calls (`asyncio.gather`) interleave on the memory backend as they would on DynamoDB;
+- Concurrent calls (`asyncio.gather`) interleave on the memory backend as on DynamoDB;
   `latency=` widens a race window.
 - `testing.purge_expired(client, at=...)` (synchronous; returns the number deleted): deletes
   expired TTL items, as DynamoDB eventually does; without `at`, by the store's clock when a test
