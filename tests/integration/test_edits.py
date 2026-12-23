@@ -979,54 +979,59 @@ async def test_an_unbound_instance_is_not_another_tables(client: dynamoxy.Client
 
 @pytest.mark.parametrize("bound", [True, False])
 @modelled
-async def test_an_item_that_the_function_converted_is_written(
+async def test_a_converted_item_replaces_the_one_that_was_read_or_is_refused(
     client: dynamoxy.Client, model: type[Any], bound: bool
 ) -> None:
-    """``from_item()`` takes what it is given for the stored item, which is not what the table has."""
+    """``from_item()`` of a copy without the write id or version that the table has says nothing of what it has."""
     tickets = await make(client, model, title="a", note="n")
     await tickets.table.update(KEY, F("legacy").set("x"))
-    calls: list[int] = []
 
     def convert(ticket: Any) -> Any:
-        calls.append(1)
         item = {name: value for name, value in ticket.to_item().items() if name != "note"}
         return (tickets if bound else model).from_item({**item, "title": "b"})
 
+    if model is not Unmarked:
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+            await tickets.rewrite(convert)
+        stored = await raw(tickets) or {}
+        assert (stored["title"], stored["note"], stored["legacy"]) == ("a", "n", "x")
+        return
     assert (await tickets.rewrite(convert)).written == 1
     stored = await raw(tickets) or {}
-    assert (stored["title"], len(calls)) == ("b", 1)
+    assert stored["title"] == "b"
     assert not {"note", "legacy"} & stored.keys(), "it replaces the item"
     assert (await tickets.rewrite(convert)).written == 0
 
 
 @pytest.mark.parametrize("bound", [True, False])
 @modelled
-async def test_an_older_copy_is_restored_or_refused(client: dynamoxy.Client, model: type[Any], bound: bool) -> None:
-    """With the write id or version of then it says that the item is still that one, which it is not."""
+async def test_an_older_copy_is_refused(client: dynamoxy.Client, model: type[Any], bound: bool) -> None:
+    """Its write id or version says that the item is still that one, which it is not."""
     tickets = await make(client, model, title="old")
     backup = await raw(tickets) or {}
     await tickets.update(Ticket.ticket_id.eq("1"), F("title").set("broken"))
-    named = model is not Unmarked
 
     def restore(ticket: Any) -> Any:
         return (tickets if bound else model).from_item(backup) if ticket.title == "broken" else None
 
-    if named:
-        with pytest.raises(dynamoxy.ConditionalCheckFailedError):
-            await tickets.rewrite(restore)
-        assert (await raw(tickets) or {})["title"] == "broken"
-        backup = {name: value for name, value in backup.items() if name not in ("_wid", "version")}
-    assert (await tickets.rewrite(restore)).written == 1
-    assert (await raw(tickets) or {})["title"] == "old"
+    if model is Unmarked:  # nothing tells the two apart
+        assert (await tickets.rewrite(restore)).written == 1
+        return
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await tickets.rewrite(restore)
+    assert (await raw(tickets) or {})["title"] == "broken"
 
 
 @pytest.mark.parametrize("changes", [True, False])
+@pytest.mark.parametrize("ids", [True, False], ids=["ids", "no-ids"])
 @pytest.mark.parametrize("model", [Ticket, Versioned, Unique], ids=lambda model: model.__name__)
 async def test_an_instance_of_an_earlier_read_reverts_nothing(
-    client: dynamoxy.Client, model: type[Any], changes: bool
+    client: dynamoxy.Client, model: type[Any], ids: bool, changes: bool
 ) -> None:
     """A result that the function keeps, and returns again when another writer changed the item."""
     tickets = await make(client, model, title="a")
+    if not ids:  # as older data, or another application's
+        await tickets.table.update(KEY, F("_wid").remove(), F("version").remove())
     kept: list[Any] = []
 
     async def cached(ticket: Any) -> Any:
@@ -1036,7 +1041,7 @@ async def test_an_instance_of_an_earlier_read_reverts_nothing(
             await tickets.update(Ticket.ticket_id.eq("1"), F("note").set("theirs"))
         return kept[0]
 
-    if changes:
+    if changes or not (ids or model is Ticket):  # a missing version is written, too
         with pytest.raises(dynamoxy.ConditionalCheckFailedError):
             await tickets.rewrite(cached)
     else:  # it changes nothing of what it read, the first time: there is nothing to write

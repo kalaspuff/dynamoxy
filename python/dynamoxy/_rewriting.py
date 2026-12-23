@@ -385,9 +385,9 @@ class Rewrite[M]:
         self._check_returned(changed, key, "the transform")
         # Another table's item is not the one that this one holds.
         current = None if repository._elsewhere(schema.state(changed)) else repository._stored(changed)
-        ids = zip(written_as(schema, current or {}), written_as(schema, before), strict=True)
-        if current and any(now not in (None, then) for now, then in ids):
-            return changed, copy.deepcopy(current)  # the transform wrote or refreshed the instance itself
+        if current and written_as(schema, current) != written_as(schema, before):
+            # The transform wrote or refreshed the instance itself, or made or kept it from another copy of the item.
+            return changed, copy.deepcopy(current)
         return changed, before
 
     async def _converted(
