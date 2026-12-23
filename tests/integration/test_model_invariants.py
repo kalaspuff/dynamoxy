@@ -43,6 +43,7 @@ from tests.invariants import (
     Operation,
     Outcome,
     Versions,
+    apart,
     as_dict,
     is_partial,
     loaded_item,
@@ -773,7 +774,7 @@ class MemberMachine(InvariantMachine):
                 race = Step(kind, member_id, chosen=tuple(actions_left or ()))
                 outcome = race.predict(reference, {})
                 try:
-                    await race.run(self)
+                    await apart(race.run(self))
                 except dynamoxy.UniqueConstraintError:
                     assert isinstance(outcome, Fails)
                 else:

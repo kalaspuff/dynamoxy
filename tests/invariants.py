@@ -35,6 +35,7 @@ tests/conftest.py, with ``HYPOTHESIS_MAX_EXAMPLES`` examples, 2000 by default) r
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
 import os
 from collections.abc import Awaitable, Callable, Hashable, Mapping
@@ -57,6 +58,15 @@ WRITES = frozenset({"PutItem", "UpdateItem", "DeleteItem", "TransactWriteItems",
 PENDING_WRITES = 4
 CANCELS = tuple(f"cancel_{when}_call_{nth}" for when in ("before", "after") for nth in (1, 2, 3))
 FAULTS = ("lose_response", "lose_then_throttle", "throttling", "refuse_connection", "timeout", "conflict", *CANCELS)
+
+
+async def apart(write: Awaitable[Any]) -> Any:
+    """Runs another writer's write inside the function of a ``rewrite()``, which must not take it for its own."""
+
+    async def run() -> Any:
+        return await write
+
+    return await asyncio.create_task(run(), context=contextvars.Context())
 
 
 def machine_settings(examples: int) -> settings:

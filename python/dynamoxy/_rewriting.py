@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from dynamoxy.schema import ModelSchema
 
 __all__ = [
-    "APPLIED_UPDATES",
+    "APPLIED_WRITES",
     "ATTEMPTS",
     "MAX_SEGMENTS",
     "ReadBudget",
@@ -208,19 +208,20 @@ class ReadBudget:
 APPLIED_PUTS: ContextVar[list[Any] | None] = ContextVar("dynamoxy_applied_puts", default=None)
 
 
-#: The items (table and key) that updates changed, added as soon as each was applied: ``patch()`` tells by
-#: it that an error came after its write (an ``after_update`` hook's, an ``update()`` override's).
-APPLIED_UPDATES: ContextVar[list[Any] | None] = ContextVar("dynamoxy_applied_updates", default=None)
+#: The items (table and key) that were written, added as soon as each write was applied. ``patch()`` tells by it
+#: that an error came after its write (an ``after_update`` hook's, an ``update()`` override's), and
+#: ``rewrite()`` that its function wrote the item itself.
+APPLIED_WRITES: ContextVar[list[Any] | None] = ContextVar("dynamoxy_applied_writes", default=None)
 
 
 @contextmanager
 def sending() -> Generator[None]:
-    """While a write is sent, the updates that middleware makes are not the ones ``patch()`` waits for."""
-    token = APPLIED_UPDATES.set(None)
+    """While a write is sent, the writes that middleware makes are not the caller's own."""
+    token = APPLIED_WRITES.set(None)
     try:
         yield
     finally:
-        APPLIED_UPDATES.reset(token)
+        APPLIED_WRITES.reset(token)
 
 
 class _Loaded[M]:
@@ -481,11 +482,15 @@ class Rewrite[M]:
                 stored = repository._stored(instance)
                 assert stored is not None
                 key = schema.key_values(stored)
+                writes: list[Any] = []
+                reset = APPLIED_WRITES.set(writes)
                 try:
                     changed = await maybe_await(self._transform(instance))
                 except Exception as error:  # noqa: BLE001 - the application's code: on_error decides
                     await self._fail(error, instance)
                     return
+                finally:
+                    APPLIED_WRITES.reset(reset)
                 if changed is None:
                     self._skipped += 1
                     return
@@ -493,7 +498,17 @@ class Rewrite[M]:
                 current = repository._stored(changed)
                 version = schema.version_field
                 tells = (WRITE_ID_ATTRIBUTE,) if version is None else (WRITE_ID_ATTRIBUTE, version.attribute)
-                if current and any(current.get(name) != before.get(name) for name in tells):
+                wrote = (repository.table_name, stored_identity(key)) in writes
+                if wrote and stored_identity(current) == stored_identity(before):
+                    # Given the item again, the transform would write it again.
+                    name = repository.model_class.__name__
+                    refused = ValueError(
+                        f"rewrite(): the transform wrote the item of the {name} it returned, by its key or another "
+                        "instance: return None to leave it at that, or change the instance and return it"
+                    )
+                    await self._fail(refused, changed)
+                    return
+                if current and (wrote or any(current.get(name) != before.get(name) for name in tells)):
                     condition = unchanged(schema, current)  # the transform wrote or refreshed the instance itself
                 else:
                     condition = unchanged(schema, before)

@@ -6,6 +6,7 @@ import asyncio
 import collections
 import copy
 import pickle
+import threading
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -1583,6 +1584,109 @@ async def test_an_upsert_leaves_an_empty_immutable_set_out(client: dynamoxy.Clie
     assert "labels" not in await raw(items, {"id": "1"})
     assert (await items.patch(key, {"name": "labeled"}, fields=ALL_FIELDS)).labels == {"a"}
     assert (await items.patch(key, {"name": "y"}, fields=ALL_FIELDS, upsert=True)).labels == {"a"}
+
+
+class Ruled(PydanticModel, table="patch-ruled"):
+    """A field that a validator with a ValidationInfo converts."""
+
+    id: Annotated[str, dynamoxy.PartitionKey()]
+    tags: list[str] = pydantic.Field(default_factory=list)
+
+    @pydantic.field_validator("tags", mode="before")
+    @classmethod
+    def split(cls, value: Any, info: pydantic.ValidationInfo) -> Any:
+        return value.split(",") if isinstance(value, str) and "id" in info.data else value
+
+
+async def test_a_validator_with_info_may_convert_the_value(client: dynamoxy.Client) -> None:
+    await client.create_tables(Ruled)
+    items = client.model(Ruled)
+    key = dynamoxy.attr(Ruled.id).eq("1")
+    created = await items.patch(key, {"tags": "a,b"}, fields=ALL_FIELDS, upsert=True)
+    assert created.tags == ["a", "b"]
+    for target in (key, created):
+        assert (await items.patch(target, {"tags": "c,d"}, fields=ALL_FIELDS)).tags == ["c", "d"]
+    for refused in (5, [1], None):
+        with pytest.raises(dynamoxy.ValidationError) as caught:
+            await items.patch(key, {"tags": refused}, fields=ALL_FIELDS)
+        assert [problem.path for problem in caught.value.errors] == ["tags"]
+    assert (await raw(items, {"id": "1"}))["tags"] == ["c", "d"]
+
+
+async def test_what_a_hook_changes_is_checked_as_save_checks_it(client: dynamoxy.Client) -> None:
+    class Coded(Model, table="patch-hook-rules"):
+        id: Attr[str] = partition_key()
+        name: Attr[str] = field(default="")
+        slug: Attr[str] = field(default="", pattern="[a-z]*")
+        note: Attr[str] = field(default="", max_length=3)
+
+        @dynamoxy.before_save
+        def make(self) -> None:
+            self.slug = self.name
+
+    await client.create_tables(Coded)
+    items = client.model(Coded)
+    key = Coded.id.eq("1")
+    await items.table.put({"id": "1", "name": "a", "note": "older, and longer than allowed now"})
+    held = await items.get_or_raise(key, consistent=True)
+    with pytest.raises(dynamoxy.ValidationError, match="slug: must match the pattern"):
+        await items.patch(key, {"name": "A 1"}, fields=ALL_FIELDS)
+    held.name = "A 1"
+    with pytest.raises(dynamoxy.ValidationError, match="slug: must match the pattern"):
+        dynamoxy.changes(held)
+    patched = await items.patch(key, {"name": "b"}, fields=ALL_FIELDS)
+    assert (patched.name, patched.slug) == ("b", "b"), "a field that nobody changed may break a newer rule"
+
+
+async def test_changes_of_an_instance_that_holds_a_lock(client: dynamoxy.Client) -> None:
+    class Locked(Model, table="patch-locked"):
+        id: Attr[str] = partition_key()
+        tags: Attr[list[str]] = field(default_factory=list)
+
+        @dynamoxy.before_save
+        def order(self) -> None:
+            self.tags.sort()
+
+    class LockedPydantic(PydanticModel, table="patch-locked-pydantic"):
+        id: Annotated[str, dynamoxy.PartitionKey()]
+        tags: list[str] = pydantic.Field(default_factory=list)
+        _lock: Any = pydantic.PrivateAttr(default_factory=threading.Lock)
+
+        @dynamoxy.before_save
+        def order(self) -> None:
+            assert self._lock is not None
+            self.tags.sort()
+
+    await client.create_tables(Locked, LockedPydantic)
+    for model in (Locked, LockedPydantic):
+        items: Any = client.model(model)
+        await items.create(model(id="1"))
+        held: Any = await items.get_or_raise(dynamoxy.attr(model.id).eq("1"), consistent=True)
+        if model is Locked:
+            held.lock = threading.Lock()
+        held.tags += ["b", "a"]
+        actions = dynamoxy.changes(held)
+        assert held.tags == ["b", "a"], "the hook ran on a copy"
+        assert (await held.update(*actions)).tags == ["a", "b"]
+
+
+async def test_an_update_of_an_item_that_does_not_decode_says_so(client: dynamoxy.Client) -> None:
+    class Ranked(Model, table="patch-ranked"):
+        id: Attr[str] = partition_key()
+        level: Attr[int] = field(default=0)
+        name: Attr[str] = field(default="")
+        rank: Attr[str] = field(template="{level}#{name}")
+
+    await client.create_tables(Ranked)
+    items = client.model(Ranked)
+    await items.table.put({"id": "1", "level": "secret"})
+    for write in (
+        lambda: items.update(Ranked.id.eq("1"), Ranked.name.set("x")),
+        lambda: items.patch(Ranked.id.eq("1"), {"name": "x"}, fields=ALL_FIELDS),
+    ):
+        with pytest.raises(dynamoxy.ItemDecodeError, match="level: cannot decode a stored str as int") as caught:
+            await write()
+        assert "secret" not in str(caught.value)
 
 
 class Login(Model, table="patch-login"):

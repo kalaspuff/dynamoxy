@@ -255,6 +255,7 @@ def patch_actions(
         raise _refused(schema, [FieldError("__model__", problem, values)])
     allowed = _allowed(schema, fields)
     aliases: Mapping[str, tuple[str, ...]] = getattr(schema.adapter, "aliases", {})
+    informed: frozenset[str] = getattr(schema.adapter, "informed", frozenset())
     actions: list[UpdateAction] = []
     errors: list[FieldError] = []
     given: dict[str, Given] = {}
@@ -281,6 +282,10 @@ def patch_actions(
             errors.append(FieldError(shown, problem, value))
             continue
         named[spec.name] = shown
+        if spec.name in informed and value is not None:
+            # Only the whole item can tell (patched_actions()): such a validator may also convert the value.
+            given[spec.name] = Given(shown, value, None)
+            continue
         try:
             encoded = _checked(schema, spec, value)
         except (ValueError, TypeError, ArithmeticError) as error:
@@ -358,6 +363,17 @@ def _same(encode: Callable[[Any], Any], one: _Held, other: _Held) -> bool:
     return bool(one.value == other.value)
 
 
+def _copied(schema: ModelSchema, instance: Any) -> Any:
+    """A copy with field values of its own. What else the instance holds (a lock, a client) is shared."""
+    clone = copy.copy(instance)
+    memo: dict[int, Any] = {}
+    values = vars(clone)
+    for name in schema.fields:
+        if name in values:
+            values[name] = copy.deepcopy(values[name], memo)
+    return clone
+
+
 def _as_made(schema: ModelSchema, spec: FieldSpec, encoded: Any) -> _Held:
     """A default that the instance's read made (``ModelState.made``), with its value."""
     if encoded is None:
@@ -420,8 +436,9 @@ def _as_saved(
         value = schema.adapter.get(candidate, name)
         try:
             encoded = None if value is None else encode(value)
-            if name in named and value is not None:
-                spec.check(value)
+            changed = attribute not in held or not _same(encode, _Held(encoded, value), held[attribute])
+            if value is not None and (name in named or changed):
+                spec.check(value)  # as save() checks it
         except Exception as error:  # noqa: BLE001 - a hook set anything
             if name in named or attribute in held:
                 errors.append(FieldError(named.get(name, name), str(error), value))
@@ -474,7 +491,7 @@ async def patched_actions(
     if base is not None:
         loaded = _read(schema, copy.deepcopy(base), repository)
     elif instance is not None:
-        loaded = copy.deepcopy(instance)  # an upsert creates the item with its other values
+        loaded = _copied(schema, instance)  # an upsert creates the item with its other values
     else:
         loaded = None
     held = _held(schema, loaded, base) if base is not None else {}
@@ -649,7 +666,7 @@ def changes[M: Model | PydanticModel](instance: M) -> list[UpdateAction[M]]:
     hooked = repository.client.hooks.has("before_save", type(instance))
     if not actions or not (hooked or schema.validates_whole):
         return actions
-    candidate = copy.deepcopy(instance)
+    candidate = _copied(schema, instance)
     if hooked:
         _run_before_save(schema, candidate, repository)
     return _as_saved(schema, stored, held_values, candidate, named, repository)
