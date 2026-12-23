@@ -93,6 +93,21 @@ async def test_raw_items_are_deduplicated_only_by_a_key_given(client: dynamoxy.C
     assert sorted((item["seq"], item["kind"]) for item in items) == [(1, "last"), (2, "a"), (3, "a")]
 
 
+async def test_a_flush_refuses_raw_items_of_one_key_queued_without_it(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    batch = client.batch_writer()
+    for number in range(30):
+        await batch.put_item("events", {"stream": "s", "seq": number, "kind": "first"})
+    await batch.put_item("events", {"stream": "s", "seq": 3, "kind": "last"})
+    with pytest.raises(dynamoxy.ValidationError, match="write 30 of the flush has the same key as write 3 "):
+        await batch.flush()
+    assert await client.table("events").scan(consistent=True).all() == [], "nothing was sent"
+    assert len(batch) == 30, "the others are still queued"
+    await batch.flush()
+    items = await client.table("events").scan(consistent=True).all()
+    assert sorted((item["seq"], item["kind"]) for item in items) == [(number, "first") for number in range(30)]
+
+
 async def test_models_with_unique_attributes_and_flush_sizes_below_one_are_refused(client: dynamoxy.Client) -> None:
     await client.create_tables(User)
     batch = client.batch_writer()
