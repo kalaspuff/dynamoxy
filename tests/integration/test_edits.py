@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import uuid
 import warnings
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -455,6 +456,69 @@ async def test_an_overridden_save_sees_each_write(client: dynamoxy.Client, chang
         client.hook(point, Ticket)(lambda _, context, point=point: ran.append((point, context.operation)))
     await change(tickets, {"title": "b"})
     assert (tickets.journal, ran) == ([("save", None)], [("before_save", "save"), ("after_save", "save")])
+
+
+class Entry(Model, table="edit-journal"):
+    entry_id: Attr[str] = partition_key()
+
+
+class Journaled(Repository[Any]):
+    """Its ``save()`` writes the item and an entry of a journal in one transaction."""
+
+    async def save(self, item: Any, *, condition: Any = None) -> Any:
+        async with self.client.transaction() as tx:
+            tx.save(item, condition=condition)
+            tx.create(Entry(entry_id=uuid.uuid4().hex))
+        return item
+
+
+@pytest.mark.parametrize("applied", [True, False])
+@modelled
+async def test_a_cut_transaction_of_an_overridden_save_is_applied_once(
+    client: dynamoxy.Client, model: type[Any], *, applied: bool
+) -> None:
+    await make(client, model, title="a")
+    await client.create_tables(Entry)
+    tickets = Journaled(client, model)
+    ticket = await tickets.get_or_raise(Ticket.ticket_id.eq("1"), consistent=True)
+    cut = True
+
+    async def lose(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal cut
+        if not cut or request.operation != "TransactWriteItems":
+            return await call_next(request)
+        cut = False
+        if applied:
+            await call_next(request)
+        raise asyncio.CancelledError
+
+    client.use(lose)
+    with pytest.raises(asyncio.CancelledError):
+        await tickets.patch(ticket, {"title": "b"}, fields=ALL_FIELDS)
+    assert ticket.title == "a"
+    assert (await tickets.patch(ticket, {"title": "b"}, fields=ALL_FIELDS)).title == "b"
+    assert (await raw(tickets) or {})["title"] == "b"
+    written = len(await client.model(Entry).scan(consistent=True).all())
+    assert written == (2 if model is Unmarked and applied else 1), "a write id tells that it was made"
+
+
+@changing
+@modelled
+async def test_an_overridden_save_that_writes_a_transaction_loses_nothing(
+    client: dynamoxy.Client, model: type[Any], change: Change
+) -> None:
+    await make(client, model, title="a", tags={"x"})
+    await client.create_tables(Entry)
+    tickets = Journaled(client, model)
+    changed = await change(tickets, {"title": "b"})
+    if change is not rewrite:
+        assert changed.title == "b"
+    assert (await raw(tickets) or {})["title"] == "b"
+    Watch(client, lambda: tickets.table.update(KEY, F("tags").set({"y"}), F("theirs").set(1)))
+    await change(tickets, {"title": "c"})
+    item = await raw(tickets) or {}
+    assert (item["title"], item["tags"], item["theirs"]) == ("c", {"y"}, 1)
+    assert len(await client.model(Entry).scan(consistent=True).all()) == 2
 
 
 async def test_an_overridden_save_sees_the_condition_of_the_caller(client: dynamoxy.Client) -> None:

@@ -141,7 +141,7 @@ class Edit[M]:
             if now is None or repository._not_own(now):
                 self.gone = True
                 return None
-            transient = isinstance(failure, (TransactionConflictError, TransactionCanceledError))
+            transient = isinstance(failure, TransactionConflictError) or "TransactionConflict" in _codes(failure)
             if not transient and stored_identity(now) == stored_identity(base):
                 return failure  # the item is the one that was read: a condition of the caller's does not hold
             if attempt == ATTEMPTS:
@@ -158,11 +158,18 @@ class Edit[M]:
 def conflicts(error: DynamoxyError) -> bool:
     """Whether a write failed because of another write of the item: reading the item again helps."""
     if isinstance(error, TransactionCanceledError):
-        codes = {reason.code for reason in cancellation_reasons(error)}
-        return "TransactionConflict" in codes and codes <= {"TransactionConflict", "ConditionalCheckFailed", "None"}
+        # (A condition that failed may be another item's: the item is found unchanged then, and the error raised.)
+        return _codes(error) <= {"TransactionConflict", "ConditionalCheckFailed", "None"}
     return isinstance(error, (ConditionalCheckFailedError, TransactionConflictError)) and not isinstance(
         error, (UniqueConstraintError, ItemAlreadyExistsError)
     )
+
+
+def _codes(error: DynamoxyError) -> set[str]:
+    """Why a transaction was canceled (nothing for another error)."""
+    if not isinstance(error, TransactionCanceledError):
+        return set()
+    return {reason.code for reason in cancellation_reasons(error)}
 
 
 def _same(one: Any, other: Any) -> bool:
@@ -215,12 +222,19 @@ def unchanged(schema: ModelSchema, stored: Mapping[str, Any], first: Iterable[st
 
 
 def render(
-    table_name: str, key: dict[str, Any], item: dict[str, Any], changed: Iterable[str], condition: Condition
+    table_name: str,
+    key: dict[str, Any],
+    item: dict[str, Any],
+    changed: Iterable[str],
+    condition: Condition,
+    *,
+    standalone: bool = True,
 ) -> dict[str, Any]:
     """The operation that stores the ``changed`` attributes of ``item`` on ``condition``.
 
     An ``UpdateItem``, which leaves every other attribute alone; without changes, one that only checks the
-    condition. When the changes do not fit into an expression, a put of the whole ``item`` on the same condition.
+    condition (in a transaction, a ``ConditionCheck``). When the changes do not fit into an expression, a put of the
+    whole ``item`` on the same condition.
     """
     builder = ExpressionBuilder()
     sets = [f"{builder.name(name)} = {builder.value(item[name])}" for name in changed if name in item]
@@ -228,7 +242,9 @@ def render(
     sections = [f"{kind} {', '.join(parts)}" for kind, parts in (("SET", sets), ("REMOVE", removes)) if parts]
     expression = " ".join(sections) or None
     operation: dict[str, Any] = {"kind": "update", "key": key, "update_expression": expression}
-    if expression is not None and len(expression) > _MAX_EXPRESSION:
+    if expression is None and not standalone:
+        operation = {"kind": "condition_check", "key": key}
+    elif expression is not None and len(expression) > _MAX_EXPRESSION:
         builder = ExpressionBuilder()
         operation = {"kind": "put", "item": item}
     return {
