@@ -53,6 +53,12 @@ async def register(user_id: str, email: str, name: str) -> Response:
         return conflict("user exists")
     except dynamoxy.ValidationError as error:
         return bad_request({field_error.path: field_error.message for field_error in error.errors})
+    except dynamoxy.WriteOutcomeUnknownError:  # the user may exist now, or not
+        return Response(504, "unknown whether you are registered: look before you try again")
+    except dynamoxy.DynamoxyError as error:
+        if not error.retryable:
+            raise
+        return Response(503, "try again later")
     return created(user)
 ```
 
@@ -67,7 +73,8 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | `ConditionalCheckFailedError` | your business condition failed | depends |
 | `TransactionCanceledError` | see `.cancellation_reasons` / `.errors` | depends |
 | `ThrottlingError`, `TransportError`, `InternalServerError`, `ReplicatedWriteConflictError` | still failing after retries | 503, retry later |
-| `ClockSkewError` | the host's clock is more than 5 minutes off | 503; fix the clock (NTP) |
+| `WriteOutcomeUnknownError` | a write may have been applied, and nothing says whether (not `.retryable`, and no `TransportError`) | 504, saying so: [repeat it with the same token, or read](#writes-with-unknown-outcome) |
+| `ClockSkewError` | the host's clock is more than 5 minutes off, still after a retry (not `.retryable`) | 500, and an alert: fix the clock (NTP) |
 
 All dynamoxy errors are classes of `dynamoxy.errors` (also exported by `dynamoxy`), the module
 tracebacks name, and derive from `DynamoxyError`. They say whether retrying may help
@@ -436,9 +443,11 @@ model without a version, reads the item back, and
 a delete returns `None` (a transaction returns no item). When that read fails, the update raises
 `WriteOutcomeUnknownError`, whose message says that it was applied: the same call returns the item
 (not of a model with `write_ids=False` and a timestamp or version: read it). An instance then holds
-its old values, and cannot write them over the new ones: its next `save()` or `put()` reads the item
-first and writes it with only the fields you changed on top, and a batch put, or a put or save in a
-transaction, refuses it with a `ValueError` until you `refresh()` it. When the item was deleted before
+its old values, which must not replace the new ones: until you `refresh()` it, or an `update()` of it
+answers with the item, every write of the whole item (`save()`, `put()`, a batch put, a put or save in
+a transaction) raises `ConditionalCheckFailedError`, or `VersionConflictError` for a model with a
+`version()`, without sending anything. Handle it as any conflict: `refresh()`, make the change again
+and save. When the item was deleted before
 it was read back, the update raises `ItemNotFoundError`. Within 10 minutes
 DynamoDB applies a
 token once, whatever other writers do meanwhile; a retry while the first attempt is still running
@@ -572,20 +581,78 @@ The outcome stays unknown when another writer wrote in between, for deletes of m
 `unique` fields and deletes that check a version or a condition, for transactions that only
 delete and check, for the dict-level API, and for models declared with `write_ids=False`.
 
-`WriteOutcomeUnknownError` is a `TransportError` and never a `ConditionalCheckFailedError`, so
-code that handles lost races does not mistake a write that happened for one. It is not
-`.retryable`: read the item to find out what happened, and repeat only writes that apply once.
-Each one emits `request.outcome_unknown`. Reads have no outcome to lose: they raise the last
-attempt's error.
+`WriteOutcomeUnknownError` is an error of its own
+([ADR 0053](../adr/0053-an-unknown-outcome-is-no-transport-error.md)): no `ConditionalCheckFailedError`,
+so code that handles lost races does not mistake a write that happened for one, and no
+`TransportError`, so code that tries again after connection trouble does not apply a write twice. It
+is not `.retryable`. Each one emits `request.outcome_unknown`. Reads have no outcome to lose: they
+raise the last attempt's error.
 
-A write that must apply exactly once even when the application repeats it takes a token of
-your own: see [Retrying a request](#retrying-a-request).
+What to do with one depends on the write:
+
+- **It has a token** (`token=`, see [Retrying a request](#retrying-a-request)): make the same call
+  again with the same token, within 10 minutes. It returns what the first one wrote, or writes it now.
+  When another writer changed the item in between, it may raise `IdempotentParameterMismatchError`
+  instead: the token was used, so the first call was applied. Read the item.
+- **It has none:** read the item (`consistent=True`) and decide from what it holds. Repeat it
+  unread only when applying it twice changes nothing that matters.
+
+Tell the caller of an API the same: a 504 says that the outcome is open, and its body how to find
+out. A `.retryable` error is a 503, which speaks of this request only: an earlier one with the same
+id may have been applied, so don't answer that nothing happened, and ask for the same id again.
+Derive the token from everything that tells one write from another, not from the caller's id alone: a
+mismatch then means that this write was made, not that the id was used for another one:
+
+```python
+async def withdrawal(request_id: str, account_id: str, amount: Decimal) -> Response:
+    # The token names this withdrawal: the same id for another account is another one.
+    token = str(uuid.uuid5(uuid.NAMESPACE_OID, repr(("withdraw", account_id, request_id))))
+    try:
+        account = await withdraw(token, account_id, amount)
+    except dynamoxy.WriteOutcomeUnknownError:
+        return Response(504, "it may have been withdrawn: send this request again with the same id")
+    except dynamoxy.IdempotentParameterMismatchError:
+        # An earlier request with this id was applied to this account, which was written since.
+        account = await accounts.get_or_raise(Account.account_id.eq(account_id), consistent=True)
+    except dynamoxy.DynamoxyError as error:
+        if not error.retryable:
+            raise
+        return Response(503, "try again later with the same id")
+    return Response(200, account.to_dict())
+```
+
+<!-- example: setup
+async def unanswered(times: int) -> Response:
+    dynamoxy.testing.inject_fault(client, operation="TransactWriteItems", lose_response=True)
+    dynamoxy.testing.inject_fault(client, operation="TransactWriteItems", error="throttling", times=3)
+    dynamoxy.testing.inject_fault(client, operation="GetItem", error="throttling", times=times)
+    return await withdrawal("req-504", "a1", Decimal(10))
+
+
+async def balance() -> Decimal:
+    return (await accounts.get_or_raise(Account.account_id.eq("a1"), consistent=True)).balance
+
+
+assert (await unanswered(4)).status == 504
+dynamoxy.testing.clear_faults(client)
+assert await balance() == 70
+for fault in ("throttling", "TransactionInProgressException"):  # repeats that are not answered: withdrawn all the same
+    dynamoxy.testing.inject_fault(client, operation="TransactWriteItems", error=fault, times=4)
+    assert await withdrawal("req-504", "a1", Decimal(10)) == Response(503, "try again later with the same id")
+    dynamoxy.testing.clear_faults(client)
+assert (await withdrawal("req-504", "a1", Decimal(10))).status == 200
+assert await balance() == 70  # once
+assert (await withdrawal("req-505", "a1", Decimal(10))).status == 200  # another writer
+assert (await withdrawal("req-504", "a1", Decimal(10))).status == 200  # refused by its token: applied before
+assert await balance() == 60
+await accounts.create(Account(account_id="a2", balance=Decimal(100)))
+assert (await withdrawal("req-504", "a2", Decimal(10))).body["balance"] == 90  # another account's: made, not only answered
+-->
 
 `RetryPolicy(retry_timeouts=False)` sends nothing again after a timeout, a lost connection or
 an answer that cannot be read.
-A write whose attempt may have been applied raises `WriteOutcomeUnknownError` (a
-`TransportError` that is not `.retryable`), which model writes settle by their write id as
-above; reads and batch writes raise the attempt's `TransportError`, which is `.retryable`
+A write whose attempt may have been applied raises `WriteOutcomeUnknownError`, which model writes
+settle by their write id as above; reads and batch writes raise the attempt's `TransportError`, which is `.retryable`
 because sending them again is safe. Table operations describe the table first, as above, and
 raise that `TransportError` only when the table shows that nothing was applied;
 `create_backup()` and the restores raise `WriteOutcomeUnknownError`. A managed batch does not send such a chunk again

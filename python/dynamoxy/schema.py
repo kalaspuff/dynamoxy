@@ -769,10 +769,9 @@ class ModelState:
             (``create``, ``put``, ``save``), upserts and ``copy()`` refuse it, since they would
             store defaults for the other fields; ``update()``, ``delete()`` and ``refresh()``
             work as by this key.
-        behind: The item that an instance was last known to hold, when an update of it is known to
-            have been applied and could not be read back (``{}``: it was never loaded). ``put()``
-            and ``save()`` read the item first then, and change only what the application changed
-            since this one; other writes of the whole item refuse the instance (ADR 0046).
+        behind: Whether a write of the instance is known to have been applied, and its item could not
+            be read back: the instance refuses the writes of the whole item until it is read again
+            or a write answers with its item (ADR 0046).
     """
 
     stored: dict[str, Any] | None = None
@@ -782,7 +781,7 @@ class ModelState:
     #: ``(stored, values)``: the stored form, by attribute, of the fields that hold defaults which each
     #: read makes anew (``uuid4``), as this one made them. Of the stored item it names only.
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
-    behind: dict[str, Any] | None = None
+    behind: bool = False
 
     @property
     def loaded(self) -> bool:
@@ -798,7 +797,7 @@ class ModelState:
             self.repository,
             copy.deepcopy(self.partial, memo),
             made=copy.deepcopy(self.made, memo),  # the memo keeps the stored item the same object
-            behind=copy.deepcopy(self.behind, memo),
+            behind=self.behind,
         )
 
     def __reduce__(self) -> tuple[type[ModelState], tuple[Any, ...]]:

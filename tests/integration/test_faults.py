@@ -401,7 +401,7 @@ async def test_timeouts_of_writes_can_be_left_to_the_caller() -> None:
         testing.inject_fault(client, operation="PutItem", latency=0.5)
         with pytest.raises(dynamoxy.WriteOutcomeUnknownError) as caught:
             await client.table("events").put(event(1).to_item())
-        assert isinstance(caught.value, dynamoxy.TransportError)
+        assert not isinstance(caught.value, dynamoxy.TransportError)
         assert not caught.value.retryable
         assert client.metrics().operations["PutItem"].attempts == 1
 
@@ -423,7 +423,7 @@ async def test_without_retries_of_timeouts_lost_writes_are_not_retryable() -> No
             testing.inject_fault(client, lose_response=True)
             with pytest.raises(dynamoxy.WriteOutcomeUnknownError) as caught:
                 await write()
-            assert isinstance(caught.value, dynamoxy.TransportError), name
+            assert not isinstance(caught.value, dynamoxy.TransportError), name
             assert not caught.value.retryable, name
             assert caught.value.attempts == 1, name
         # Each lost write was applied once.
@@ -466,7 +466,7 @@ async def test_conditions_that_fail_after_a_lost_response_have_an_unknown_outcom
         await table.put(item, condition=F("stream").not_exists())
     # The first attempt wrote the item; the second one failed its condition because of it.
     error = caught.value
-    assert isinstance(error, dynamoxy.TransportError)
+    assert not isinstance(error, dynamoxy.TransportError)
     assert not isinstance(error, dynamoxy.ConditionalCheckFailedError)
     assert not error.retryable
     assert error.item == item

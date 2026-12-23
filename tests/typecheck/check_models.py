@@ -252,8 +252,15 @@ async def errors(client: dynamoxy.Client) -> None:
         await User.create(client, user_id="u2", email="ada@example.com", name="Imposter")
     except dynamoxy.UniqueConstraintError as error:
         assert_type(error.field, str)
+    except dynamoxy.WriteOutcomeUnknownError as error:
+        assert_type(error.item, dict[str, Any] | None)
+        try_again(error)  # type: ignore[arg-type]
     except dynamoxy.DynamoxyError as error:
         assert_type(error, dynamoxy.DynamoxyError)
+
+
+def try_again(error: dynamoxy.TransportError) -> None:
+    """A write that may have been applied is no connection trouble: its error does not fit."""
 
 
 def bad_request(error: dynamoxy.ValidationError) -> None:

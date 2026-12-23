@@ -121,16 +121,20 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   repeat raises `IdempotentParameterMismatchError`, as any retry after a canceled attempt would.
 * An instance never carries a version, or passes for up to date, with values that it neither read nor
   computed from what is stored. When dynamoxy knows that a write of the instance was applied and
-  cannot read its item back, the instance of a model with a version keeps its old one, whose check
-  refuses its next write. One without a version is known to be behind (`ModelState.behind`, the
-  item it was last known to hold): its next `save()` or `put()` alone first reads the item and puts
-  only the fields the application changed since that item on top, also those it changed before the
-  update. Until that write answers the instance stays as it was, as for any settling write. Batch
-  puts and the puts and saves of a transaction, which settle nothing, refuse it. Refusing
-  every write until a `refresh()` was the alternative: safe too, but it fails a handler for what one
-  read answers. Only a caller that was told that the write was applied leaves an instance behind: a
-  write that was cut stays pending, which is enough to settle it. An instance that
+  cannot read its item back, the instance is behind it (`ModelState.behind`), and so is one that
+  an update answers with, evaluated on the item its plan read. Until it is read again, deleted, or a
+  write of it answers with the item, it refuses every write of the whole item: `save()`, `put()`,
+  batch puts, and the puts and saves of a transaction. The error is a `ConditionalCheckFailedError`,
+  with a version a `VersionConflictError`: what a conflict raises, so that a handler that refreshes
+  and tries again handles it, though nothing was sent. `create()`, which replaces nothing, and
+  `update()` are not refused. Only a caller that was told that the write was applied leaves an
+  instance behind: one that was cut stays pending, which is enough to settle it. An instance that
   holds only the fields a projection read stays so until a write answers.
+  *Alternative*: a `save()` that reads the item first and puts the fields the application changed on
+  top. It was built and taken out again: it needs to know what the instance was loaded with, through
+  cut writes and hooks, and each case missed is a lost change, for a failure that is rare and whose
+  caller has usually just been told of it. One rule for every write of the whole item is also easier
+  to explain than one for `save()` and another for batch puts.
 * The call that settles a pending write and writes again on top of it runs its `before_*`
   hooks once, before the write that found the earlier one, as it runs its `after_*` hooks once
   (one call, one run of each hook; the first version ran the `before_*` hooks again for the
