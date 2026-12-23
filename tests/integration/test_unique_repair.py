@@ -9,6 +9,7 @@ import pytest
 
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key, sort_key, testing
+from dynamoxy.constraints import guard_item
 from tests.integration.test_unique import Current, Legacy, guards
 
 
@@ -237,3 +238,46 @@ def test_lock_names_do_not_depend_on_the_order_of_key_attributes() -> None:
     key = {"org_id": "o1", "member_id": "m1", "seq": 1}  # schema order
     assert _lock_name(owner) == _lock_name(key)
     assert _lock_name(key) != _lock_name({"org_id": "o1", "member_id": "m2", "seq": 1})
+
+
+class Seat(Model, table="seats-claimed", entity=dynamoxy.SortKeyPrefix("seat#")):
+    hall: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+    code: Attr[str] = field(unique=True)
+
+
+class SeatBooking(Model, table="seats-claimed", entity=dynamoxy.SortKeyPrefix("seat#booking#")):
+    hall: Attr[str] = partition_key()
+    sk: Attr[str] = sort_key()
+
+
+class Guest(Model, table="guests-claimed"):
+    guest_id: Attr[str] = partition_key()
+    code: Attr[str] = field(unique=True)
+
+
+class Host(Model, table="guests-claimed", entity="Host"):
+    guest_id: Attr[str] = partition_key()
+
+
+async def test_guards_of_items_that_other_models_claim_are_released(client: dynamoxy.Client) -> None:
+    # The items were stored through the model before the other model of the table was declared.
+    await client.create_tables(Seat, SeatBooking, Guest, Host)
+    seats, guests = client.model(Seat), client.model(Guest)
+    await seats.create(Seat(hall="h", sk="seat#1", code="A"))
+    await guests.create(Guest(guest_id="g1", code="A"))
+    booking = {"hall": "h", "sk": "seat#booking#1"}
+    await client.table("seats-claimed").put({**booking, "code": "B"})
+    await client.table("seats-claimed").put(guard_item(dynamoxy.schema_of(Seat), Seat.code.spec, "B", booking))
+    await client.table("guests-claimed").put({"guest_id": "g2", "_type": "Host", "code": "B"})
+    await client.table("guests-claimed").put(
+        guard_item(dynamoxy.schema_of(Guest), Guest.code.spec, "B", {"guest_id": "g2"})
+    )
+    for repository in (seats, guests):
+        [orphan] = (await repository.verify_unique()).orphaned
+        assert orphan.reason == "owner missing"
+        repair = await repository.repair_unique()
+        assert (len(repair.deleted), repair.skipped) == (1, ())
+        assert (await repository.verify_unique()).ok
+    await seats.create(Seat(hall="h", sk="seat#2", code="B"))  # the value is free again
+    await guests.create(Guest(guest_id="g3", code="B"))

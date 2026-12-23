@@ -533,6 +533,8 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `from_item()`, collections and `streams.changes()` without the other model, and could overwrite
   them. The longest prefix wins there too, as documented: such items are left out, and the
   model's writes of such keys raise `ValidationError`.
+- `repair_unique()` of a model without an entity skipped, on every run, the guard item of a value
+  whose owner is an item that another model of the table claims: it deletes the guard.
 
 ### Performance
 

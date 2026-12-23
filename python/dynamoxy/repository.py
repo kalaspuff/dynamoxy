@@ -3337,6 +3337,26 @@ class Repository[M]:
             duplicates=report.duplicates,
         )
 
+    def _holds_no_item(self, key: Mapping[str, Any]) -> Condition | None:
+        """The condition that ``key`` holds no item of this model: none is stored, or another model's.
+
+        ``None`` where no item with the key can be this model's (another model's sort key prefix
+        claims it).
+        """
+        schema = self.schema
+        assert schema.partition_key is not None
+        condition: Condition = F(schema.partition_key.attribute).not_exists()
+        if schema.type_attribute is not None and schema.entity is not None:
+            return condition | ~(F(schema.type_attribute) == schema.entity)
+        if schema.other_entity(key) is not None:
+            return None
+        claims = schema.rest_claims()
+        for attribute, entities in claims.typed.items() if claims is not None else ():
+            names = sorted(entities)
+            for start in range(0, len(names), 100):  # IN takes at most 100 values
+                condition = condition | F(attribute).is_in(names[start : start + 100])
+        return condition
+
     def _holds(self, attribute: str, value: Any) -> Condition:
         """The condition that an item of this model holds ``value`` (as stored) in ``attribute``."""
         schema = self.schema
@@ -3388,13 +3408,11 @@ class Repository[M]:
                     self._operation("condition_check", self._holds(spec.attribute, fix.stored), key=fix.holder),
                 ]
             if fix.owner is not None and fix.reason != "not unique":
-                if fix.owner_found:
-                    owner = self._holds(fix.attribute, fix.owner_value)
-                else:
-                    owner = F(partition).not_exists()
-                    if schema.type_attribute is not None and schema.entity is not None:
-                        owner = owner | ~(F(schema.type_attribute) == schema.entity)
-                operations.append(self._operation("condition_check", owner, key=fix.owner))
+                owner = (
+                    self._holds(fix.attribute, fix.owner_value) if fix.owner_found else self._holds_no_item(fix.owner)
+                )
+                if owner is not None:
+                    operations.append(self._operation("condition_check", owner, key=fix.owner))
         try:
             await self.client.call(
                 "transact_write_items",
