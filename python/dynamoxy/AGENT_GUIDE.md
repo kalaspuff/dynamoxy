@@ -723,6 +723,32 @@ them. For templated keys, pass the key as field values
 (`orders.update((Order.customer_id.eq("c1"), Order.order_id.eq("o1")), ..., upsert=True)`, or a
 dict of them).
 
+### Partial updates
+
+```python
+body = {"name": "Ada Lovelace", "tags": {"vip"}}  # names and values from a request
+user = await users.patch(User.user_id.eq("u1"), body, fields=[User.name, User.tags])
+
+user.name = "Ada"
+user.tags.add("beta")  # changes in place count
+if changed := dynamoxy.changes(user):  # the SET/REMOVE actions of what changed; [] when nothing did
+    await user.update(*changed)
+```
+
+`patch(target, values)` is `update()` from a dict: one `ValidationError` before any request lists every
+name that is unknown, a key (or used by a key template), automatic, derived, immutable or not in
+`fields=`, and every invalid value. Never build actions from request names with `getattr()`.
+Values are validated as assignments (pydantic models: as pydantic does, aliases included). `None`
+empties an `X | None` field and is refused by every other one, with a default or not; a name left out
+changes nothing, so pass `body.model_dump(exclude_unset=True)`. A nested object replaces the stored one
+(change one member with `User.address["city"].set(...)`). `{}` writes nothing and returns the item, after
+the checks of an update. Model validators do not run: load, assign and `save()` where a rule spans
+fields. In a transaction: `tx.update(key, *users.patch_actions(body))`.
+
+`dynamoxy.changes(instance)` compares a loaded instance with its item as read: fields that others
+changed and the instance did not are not written. It sets whole fields (use `increment()` for counters),
+and refuses instances that were not loaded and changed keys (`ValueError`).
+
 ### Writing through an instance
 
 An instance that a repository read or wrote (`get`, queries, scans, `create`, `save`,
@@ -1311,6 +1337,55 @@ async def withdraw(account_id: str, amount: Decimal, idempotency_key: str) -> Ac
 first = await withdraw("a1", Decimal(10), "req-7f3a")
 again = await withdraw("a1", Decimal(10), "req-7f3a")  # the client's retry
 assert first.balance == again.balance == 90
+```
+
+A PATCH handler declares the body as a class of optional fields, and passes on what was sent:
+
+<!-- example: new-namespace: a handler of its own -->
+
+<!-- example: setup
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
+import dynamoxy
+from dynamoxy import Attr, Model, field, partition_key
+
+
+class User(Model, table="users"):
+    user_id: Attr[str] = partition_key()
+    name: Attr[str] = field(min_length=1)
+    bio: Attr[str | None] = field(default=None)
+    role: Attr[str] = field(default="member")
+
+
+app = FastAPI()
+client = dynamoxy.testing.memory_client(tables=(User,))
+users = client.model(User)
+await users.create(User(user_id="u1", name="Ada", bio="Mathematician"))
+-->
+
+```python
+class UserPatch(BaseModel, extra="forbid"):  # only what a client may change: no role
+    name: str | None = None
+    bio: str | None = None
+
+
+@app.patch("/users/{user_id}")
+async def patch_user(user_id: str, body: UserPatch) -> dict[str, str | None]:
+    try:
+        user = await users.patch(
+            User.user_id.eq(user_id),
+            body.model_dump(exclude_unset=True),  # a field not sent stays; {"bio": null} removes it
+            fields=[User.name, User.bio],
+        )
+    except dynamoxy.ItemNotFoundError:
+        raise HTTPException(404) from None
+    except dynamoxy.ValidationError as error:  # {"name": null}, {"name": ""}
+        raise HTTPException(422, [{"field": e.path, "message": e.message} for e in error.errors]) from None
+    return {"name": user.name, "bio": user.bio}
+
+
+assert await patch_user("u1", UserPatch(bio=None)) == {"name": "Ada", "bio": None}
 ```
 
 Tests of such an application build it with a memory client (a factory parameter of the app, or

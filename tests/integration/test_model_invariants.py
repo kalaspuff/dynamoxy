@@ -3,7 +3,8 @@
 Members have two unique fields (one optional), a version, timestamps, a counter and a set, as a
 native and as a pydantic model. The machines create, put, save, update and delete fresh, loaded,
 stale and partial instances (``project(..., as_model=True)``), through repositories and through
-instance methods under ``dynamoxy.use()``; update, upsert and delete by key (on condition);
+instance methods under ``dynamoxy.use()``; update, upsert and delete by key (on condition); patch by
+key and through instances, and update with the changes of an instance;
 commit transactions of two or three such writes; rewrite the table while another writer changes
 it; and make the next write meet a race or a fault.
 After every step a raw scan of the table must hold what the reference model holds:
@@ -145,14 +146,21 @@ UNIQUE_TAKEN = Fails((dynamoxy.UniqueConstraintError,), "a unique value is taken
 class Action:
     """An update action, and what it does to the stored values."""
 
-    kind: str  # set_email, set_handle, remove_handle, set_name, increment, add_tags, delete_tags
+    # set_email, set_handle, remove_handle, set_name, set_visits, set_tags, increment, add_tags, delete_tags
+    kind: str
     value: Any = None
 
     @property
     def attribute(self) -> str:
-        return {"set_email": "email", "set_name": "name", "increment": "visits"}.get(
+        return {"set_email": "email", "set_name": "name", "set_visits": "visits", "increment": "visits"}.get(
             self.kind, "handle" if "handle" in self.kind else "tags"
         )
+
+    @property
+    def data(self) -> Any:
+        """The value a ``patch()`` gives the attribute (``None`` removes the handle)."""
+        assert self.kind.startswith("set_") or self.kind == "remove_handle"
+        return set(self.value) if self.kind == "set_tags" else self.value
 
     def build(self, model: Any) -> dynamoxy.UpdateAction:
         match self.kind:
@@ -164,6 +172,10 @@ class Action:
                 return model.handle.remove()
             case "set_name":
                 return model.name.set(self.value)
+            case "set_visits":
+                return model.visits.set(self.value)
+            case "set_tags":
+                return model.tags.set(set(self.value))
             case "increment":
                 return model.visits.increment(self.value)
             case "add_tags":
@@ -182,6 +194,10 @@ class Action:
                 return dataclasses.replace(values, handle=None)
             case "set_name":
                 return dataclasses.replace(values, name=self.value)
+            case "set_visits":
+                return dataclasses.replace(values, visits=self.value)
+            case "set_tags":
+                return dataclasses.replace(values, tags=frozenset(self.value))
             case "increment":
                 return dataclasses.replace(values, visits=values.visits + self.value)
             case "add_tags":
@@ -214,6 +230,33 @@ upsert_lists = st.builds(
 )
 
 
+# What a patch() can say: values of fields, or nothing at all.
+patch_lists = st.lists(
+    st.one_of(
+        st.builds(Action, st.just("set_email"), st.sampled_from(EMAILS)),
+        st.builds(Action, st.just("set_handle"), st.sampled_from(HANDLES[1:])),
+        st.just(Action("remove_handle")),
+        st.builds(Action, st.just("set_name"), st.sampled_from(NAMES)),
+        st.builds(Action, st.just("set_visits"), st.integers(0, 3)),
+        st.builds(Action, st.just("set_tags"), st.frozensets(st.sampled_from(TAGS), max_size=2)),
+    ),
+    max_size=3,
+    unique_by=lambda action: action.attribute,
+)
+
+
+def differences(before: Values, after: Values) -> tuple[Action, ...]:
+    """The actions that make ``before`` ``after``, one per changed field, in field order."""
+    changed = []
+    for name in ("email", "handle", "name", "visits", "tags"):
+        value = getattr(after, name)
+        if value != getattr(before, name):
+            changed.append(
+                Action("remove_handle") if name == "handle" and value is None else Action(f"set_{name}", value)
+            )
+    return tuple(changed)
+
+
 def apply_actions(values: Values, chosen: Iterable[Action]) -> Values:
     for action in chosen:
         values = action.apply(values)
@@ -238,7 +281,9 @@ class Step:
     chosen: tuple[Action, ...] = ()
     upsert: bool = False
     condition: str | None = None  # delete: on condition that the name is this
-    style: str = "repository"  # or "instance": instance methods and Model.create under dynamoxy.use()
+    # or "instance": instance methods and Model.create under dynamoxy.use(); an update may also be a
+    # "patch" (Repository.patch), or write the "changes" of its instance (dynamoxy.changes).
+    style: str = "repository"
     # The instance as it was when the step was made (predictions are made after it ran too).
     partial: bool = False
     loaded: Values | None = None  # the values of the item it was loaded with
@@ -388,6 +433,13 @@ class Step:
                     return scoped(instance.update(*actions_built, upsert=self.upsert, token=self.token))
                 case "delete":
                     return scoped(instance.delete(condition=condition, token=self.token))
+        if self.style == "patch":
+            values = {action.attribute: action.data for action in self.chosen}
+            return repository.patch(target, values, upsert=self.upsert, token=self.token)
+        if self.style == "changes":
+            changed = dynamoxy.changes(instance)
+            assert [str(action.path) for action in changed] == [action.attribute for action in self.chosen]
+            return repository.update(instance, *changed, token=self.token)
         match self.kind:
             case "create":
                 return repository.create(instance)
@@ -551,6 +603,13 @@ class MemberMachine(InvariantMachine):
         held.instance.handle = handle
         held.instance.name = name
 
+    @rule(held=held, tag=st.sampled_from(TAGS), visits=st.integers(0, 3))
+    def modify_in_place(self, held: Held, tag: str, visits: int) -> None:
+        """Adds a tag to the set the instance holds, which no assignment sees."""
+        if not held.partial:
+            held.instance.tags.add(tag)
+            held.instance.visits = visits
+
     # ---- rules: writes ------------------------------------------------------------------------
 
     def instance_step(self, kind: str, held: Held, **options: Any) -> Step:
@@ -589,6 +648,32 @@ class MemberMachine(InvariantMachine):
     @rule(member_id=st.sampled_from(IDS), chosen=action_lists)
     def update_by_key(self, member_id: str, chosen: list[Action]) -> None:
         self.attempt(Operation([Step("update", member_id, chosen=tuple(chosen))]))
+
+    @rule(held=held, chosen=patch_lists, token=st.booleans())
+    def patch(self, held: Held, chosen: list[Action], token: bool) -> None:
+        """A partial update of an instance from a dict (maybe an empty one, which writes nothing), #193."""
+        new_token = self.label("token") if token and chosen else None
+        step = self.instance_step("update", held, chosen=tuple(chosen), style="patch", token=new_token)
+        self.attempt(Operation([step]))
+
+    @rule(member_id=st.sampled_from(IDS), chosen=patch_lists, upsert=st.booleans())
+    def patch_by_key(self, member_id: str, chosen: list[Action], upsert: bool) -> None:
+        upsert = upsert and any(action.kind == "set_email" for action in chosen)
+        self.attempt(Operation([Step("update", member_id, chosen=tuple(chosen), style="patch", upsert=upsert)]))
+
+    @rule(held=held, token=st.booleans())
+    def update_changes(self, held: Held, token: bool) -> None:
+        """An update with what changed on an instance since it was loaded, #193."""
+        if held.partial or not held.instance.is_loaded:
+            return
+        step = self.instance_step("update", held, style="changes", token=self.label("token") if token else None)
+        assert step.loaded is not None
+        assert step.values is not None
+        step.chosen = differences(step.loaded, step.values)
+        if not step.chosen:
+            assert dynamoxy.changes(held.instance) == []
+            return
+        self.attempt(Operation([step]))
 
     @rule(member_id=st.sampled_from(IDS), chosen=upsert_lists)
     def upsert_by_key(self, member_id: str, chosen: list[Action]) -> None:

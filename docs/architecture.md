@@ -194,6 +194,15 @@ a page can cost until its answer says what it did. An item is copied before its 
 see it, which may change nested values in place, and `APPLIED_PUTS` tells a write that failed from an
 `after_save` hook that did.
 
+### A partial update (`repository.patch(target, values)`, `dynamoxy.changes(instance)`)
+
+`_patching.py` turns a dict, or the difference between an instance and its item as a read gives it, into
+update actions; `Repository.update()` plans and writes them ([ADR 0050](adr/0050-partial-updates-from-data-and-from-an-instance.md)).
+Their values are validated there, once: `_plan_update` does not validate a `CheckedSet` again. A plan without
+actions (an empty patch) is an `UpdateItem` with a condition and no update expression, which changes nothing.
+What an instance holds shares no list, map or set with `ModelState.stored` (`schema._shares`), so that changes
+in place show.
+
 ### Events
 
 The core records events in a bounded buffer (`events.rs`) only for kinds the Python layer

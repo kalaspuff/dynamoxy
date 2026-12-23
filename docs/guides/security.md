@@ -82,6 +82,10 @@ client = dynamoxy.Client(region="eu-west-1", cursor_secret=os.environ["CURSOR_SE
   (a parallel scan reads at most `concurrency=`, 16 by default, segments at once, but each of its
   `n` segments costs a request). Give
   text fields `max_length=` (a `pattern=` is checked after it, with Python's backtracking `re`).
+- **Say which fields a request may change.** `users.patch(key, body, fields=[User.name, User.nickname])`
+  refuses the others, and in any case keys, automatic, derived and immutable fields and unknown names.
+  `save()` of an instance whose attributes were set in a loop over the body checks none of that
+  ([partial updates](writing-data.md#partial-updates-from-a-dict)).
 - **Choose attribute names from an allowlist.** A sort, filter or projection field taken from a
   query string can name any stored attribute (`_wid`, another entity's data), and a filter on it
   answers whether a value matches even when the attribute is not returned. Map request names to

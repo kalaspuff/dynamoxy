@@ -24,6 +24,8 @@ Write semantics:
   loaded with (for new instances: when the key exists).
 * ``update`` changes attributes in place (``SET``/``ADD``/``REMOVE``/``DELETE``) and returns
   the new state; the item must exist unless ``upsert=True``.
+* ``patch`` is an ``update`` from a dict of field values (a PATCH request's body), which refuses
+  names and values that no request may write.
 * ``delete`` removes the item and returns what was deleted.
 
 Every write maintains ``created_at``/``updated_at``/``version`` fields, derived (templated)
@@ -54,6 +56,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Never, overload
 
 from dynamoxy import _core
+from dynamoxy._patching import EMPTY_PATCH, CheckedSet, missing_for_upsert, patch_actions
 from dynamoxy._rewriting import APPLIED_PUTS, MAX_SEGMENTS, Rewrite, decode_rewrite_cursor
 from dynamoxy._utils import MISSING, maybe_await, stored_identity
 from dynamoxy.client import renewed_deadline
@@ -92,6 +95,7 @@ from dynamoxy.expressions import (
     F,
     IfNotExists,
     KeyValue,
+    Path,
     UpdateAction,
     Value,
     and_,
@@ -149,6 +153,11 @@ _SINGLE_OPERATIONS = {
     "update": ("update_item", "UpdateItem", "ALL_NEW"),
     "delete": ("delete_item", "DeleteItem", "ALL_OLD"),
 }
+
+
+_NO_ACTIONS = (
+    "update() needs at least one action, e.g. User.visits.add(1) (dynamoxy.changes() gives none when nothing changed)"
+)
 
 
 def utcnow() -> datetime:
@@ -1968,12 +1977,16 @@ class Repository[M]:
         requires that the item does not hold it yet (see :meth:`_plan_put`).
 
         A ``fresh`` plan is made again, from the item as stored now (its hooks ran already).
+
+        Without actions (an empty :meth:`patch`), the plan changes nothing: it only requires what
+        an update requires (the item, the instance's version, ``condition``), and returns the item.
         """
         schema = self.schema
         instance = self._own(target)
         actions_list = list(actions)
-        if not actions_list:
-            raise ValueError("update() needs at least one action, e.g. User.visits.add(1)")
+        changing = bool(actions_list)
+        if not changing and not standalone:
+            raise ValueError(_NO_ACTIONS)
         state = schema.state(instance) if instance is not None else None
         if upsert and state is not None and state.partial:  # before any hook
             raise ValueError(
@@ -1995,7 +2008,13 @@ class Repository[M]:
             else None
         )
         hooks = self.client.hooks
-        if not fresh and not hooked and instance is not None and hooks.has("before_update", type(instance)):
+        if (
+            changing
+            and not fresh
+            and not hooked
+            and instance is not None
+            and hooks.has("before_update", type(instance))
+        ):
             await hooks.run("before_update", instance, self._context("update"))
         key = self._write_key(target)
         touched: dict[str, FieldSpec] = {}
@@ -2030,6 +2049,8 @@ class Repository[M]:
                 else:
                     self._check_default(spec, action)
                     continue
+                if isinstance(action, CheckedSet):
+                    continue  # validated when it was made: a validator runs once per value
                 # Values set outright must satisfy the field like a constructor argument would
                 # (arithmetic such as add() cannot be checked locally: guard it with a condition);
                 # so must the default that a removed attribute reads back as.
@@ -2070,16 +2091,17 @@ class Repository[M]:
         automatic: dict[str, Any] = {}
         stored_version: Any = None
         if schema.version_field is not None:
-            version = new_version(version_seed)
-            field = schema.version_field
-            stored_version = field.codec.encode(version)
-            actions_list.append(UpdateAction("SET", schema._path(field.attribute), Value(stored_version)))
-            automatic[field.name] = version
+            if changing:
+                version = new_version(version_seed)
+                field = schema.version_field
+                stored_version = field.codec.encode(version)
+                actions_list.append(UpdateAction("SET", schema._path(field.attribute), Value(stored_version)))
+                automatic[field.name] = version
             if instance is not None:
                 expected = schema.adapter.get(instance, schema.version_field.name)
                 if expected is not None:
                     parts.append(schema._path(schema.version_field.attribute) == expected)
-        if schema.updated_at_field is not None and schema.updated_at_field.name not in touched:
+        if changing and schema.updated_at_field is not None and schema.updated_at_field.name not in touched:
             field = schema.updated_at_field
             actions_list.append(UpdateAction("SET", schema._path(field.attribute), Value(field.codec.encode(now))))
             automatic[field.name] = now
@@ -2207,7 +2229,8 @@ class Repository[M]:
                 parts.append(~F(WRITE_ID_ATTRIBUTE).is_in(earlier_ids))
         # Guards of the values the instance was loaded with, and no version or caller's condition.
         stale = bool(unique_touched) and loaded is not None and expected is None and user_condition is None
-        write_id = new_write_id(write_seed) if (standalone or write_seed is not None) and schema.write_ids else None
+        storing = changing and schema.write_ids and (standalone or write_seed is not None)
+        write_id = new_write_id(write_seed) if storing else None
         if repeat_guard and write_id is not None:
             parts.append(_repeat_guard(write_id))
         if write_id is not None:
@@ -2257,7 +2280,7 @@ class Repository[M]:
                 self._assign_written(instance, attributes, "update")
 
         async def after() -> None:
-            if instance is not None and hooks.has("after_update", type(instance)):
+            if changing and instance is not None and hooks.has("after_update", type(instance)):
                 await hooks.run("after_update", instance, self._context("update"))
 
         def evaluated() -> dict[str, Any]:
@@ -2573,6 +2596,10 @@ class Repository[M]:
             IdempotentParameterMismatchError: ``token`` was used for another write within 10
                 minutes, and no item holds the id it derives (see ADR 0046).
         """
+        if not actions:
+            if not EMPTY_PATCH.get():
+                raise ValueError(_NO_ACTIONS)
+            return await self._update(target, (), condition, False)
         if token is not None:
             own = target if isinstance(target, self.model_class) else None
             state = self.schema.state(own) if own is not None else None
@@ -2588,6 +2615,78 @@ class Repository[M]:
                     own, actions, condition, upsert, state, pending, earlier, error.item, token=token
                 )
         return await self._update(target, actions, condition, upsert)
+
+    async def patch(
+        self,
+        target: M | KeyValue[M] | tuple[KeyValue[M], ...] | Mapping[str, Any],
+        values: Mapping[str, Any],
+        /,
+        *,
+        fields: Iterable[Path[Any, M] | str] | None = None,
+        condition: Condition[M] | None = None,
+        upsert: bool = False,
+        token: str | None = None,
+    ) -> M:
+        """Sets the fields that ``values`` names and returns the new state: an update from data.
+
+        For the body of a PATCH request, an admin form, a message: data whose names and values are
+        not trusted. ``target``, ``condition``, ``upsert`` and ``token`` are :meth:`update`'s,
+        which writes the item::
+
+            await users.patch(User.user_id.eq("u1"), body.model_dump(exclude_unset=True))
+            await users.patch(user, {"name": "Ada", "nickname": None}, fields=[User.name, User.nickname])
+
+        * **Names** are the fields' Python names, or a pydantic model's aliases. ``fields`` is what
+          this call may change: give it unless something else decides which names arrive here.
+          Refused in any case: names that are no fields, key fields and the fields key templates
+          use, derived (templated), automatic (``created_at``, ``updated_at``, ``version``) and
+          immutable ones.
+        * **Values** are validated as an assignment to the field is, by pydantic for pydantic
+          models. A value replaces the field's whole value: a nested object is not merged with
+          the stored one. Checks of several fields together (model validators) do not run.
+        * **None** empties a field that can be ``None``, and is refused by the others, also when
+          they have a default. A name left out leaves the field as it is.
+        * **No values** (``{}``) write nothing: ``updated_at``, the version and the write id stay,
+          and no hooks run. The item must exist (also with ``upsert``) and pass the version check
+          and ``condition``, as for an update, and is returned.
+
+        Every refused name and invalid value is reported in one error, before any request.
+
+        Raises:
+            ValidationError: ``values`` is no mapping, or names or values in it are refused, or an
+                upsert by key leaves a required field without a value (``.errors`` has them all,
+                by the names in ``values``).
+            ValueError: ``fields`` names something that is not a field.
+            DynamoxyError: As :meth:`update` raises.
+        """
+        actions, given = patch_actions(self.schema, values, fields)
+        if upsert and self._own(target) is None:
+            missing = missing_for_upsert(self.schema, given | self._field_values_of(target).keys())
+            if missing is not None:
+                raise missing
+        # Through update(), whose overrides (auditing, tenant checks) see every patch, empty ones too.
+        reset = EMPTY_PATCH.set(not actions)
+        try:
+            return await self.update(target, *actions, condition=condition, upsert=upsert, token=token)
+        finally:
+            EMPTY_PATCH.reset(reset)
+
+    def patch_actions(
+        self, values: Mapping[str, Any], /, *, fields: Iterable[Path[Any, M] | str] | None = None
+    ) -> list[UpdateAction[M]]:
+        """The update actions :meth:`patch` writes for ``values``, for a transaction or with actions of your own.
+
+        ::
+
+            tx.update(User.user_id.eq("u1"), *users.patch_actions(body), User.edits.add(1))
+
+        No values give no actions, which an update refuses unless it has others.
+
+        Raises:
+            ValidationError: Names or values are refused (as :meth:`patch` raises).
+            ValueError: ``fields`` names something that is not a field.
+        """
+        return patch_actions(self.schema, values, fields)[0]
 
     async def _update(
         self,

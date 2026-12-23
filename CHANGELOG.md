@@ -194,6 +194,17 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   `rewrite.finished` and `item.rewrite_failed`
   ([ADR 0049](docs/adr/0049-rewriting-stored-items.md),
   [rewriting stored items](docs/guides/patterns.md#rewriting-stored-items), #194).
+- `Repository.patch(target, values, fields=...)` updates an item from a dict, as a PATCH request's body
+  or an admin form gives it. Unknown names, keys and the fields key templates use, derived, automatic and
+  immutable fields, names outside `fields=` and invalid values raise one `ValidationError` that lists them
+  all, before any request; values are validated as assignments (pydantic's conversions and aliases
+  included), `None` empties optional fields only, nested objects are replaced, and `{}` writes nothing
+  and returns the item. It writes through `update()`; `patch_actions()` gives the actions for a transaction
+  ([ADR 0050](docs/adr/0050-partial-updates-from-data-and-from-an-instance.md),
+  [partial updates](docs/guides/writing-data.md#partial-updates-from-a-dict), #193).
+- `dynamoxy.changes(instance)` gives the update actions for what changed on a loaded instance, in place
+  too: `await user.update(*dynamoxy.changes(user))` leaves the fields that other writers changed alone
+  ([updating what changed](docs/guides/writing-data.md#updating-what-changed-on-an-instance), #193).
 
 ### Changed
 
@@ -545,6 +556,10 @@ themselves. It has breaking changes: read [Upgrading](#upgrading-to-090) first.
   and each scan segment is one range of keys. On a table of 100,000 items, `DescribeTable` takes
   9 µs instead of 145 ms and a `SELECT` page of 10 rows 18 µs instead of 11 ms; answers are
   unchanged, except which parallel scan segment holds an item (#181).
+- A change in place inside an `Any` or JSON value of a loaded instance (`user.settings["theme"]["dark"] = True`
+  of an `Attr[dict[str, Any]]`) also changed the stored item the instance remembers. A `rewrite()` of a model
+  without a version whose function wrote the item with `update()`, and whose `after_load` hook changes such
+  values, reported a conflict with itself (#193).
 
 ## [0.8.1] - 2026-12-05
 

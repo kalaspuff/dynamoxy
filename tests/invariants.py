@@ -142,6 +142,11 @@ def family(kind: str) -> str:
     return "put" if kind in ("create", "put", "save") else kind
 
 
+def writes_nothing(step: Any) -> bool:
+    """Whether a step is an update without actions: an empty ``patch()``."""
+    return step.kind == "update" and not step.chosen
+
+
 @dataclasses.dataclass
 class Held:
     """An instance the test holds (loaded, stale, deleted, fresh or partial)."""
@@ -707,6 +712,8 @@ class InvariantMachine(RuleBasedStateMachine):
         items, _ = await self.items()
         with_instances = [step for step in operation.steps if step.instance is not None]
         for step, held in holders:
+            if writes_nothing(step):
+                continue  # there is nothing to settle
             if snapshots is not None:
                 snapshot = snapshots[next(i for i, other in enumerate(with_instances) if other is step)]
                 if self.snapshot(held.instance) != snapshot:
@@ -774,6 +781,8 @@ class InvariantMachine(RuleBasedStateMachine):
                     assert after["created_at"] <= after["updated_at"], f"{step!r}: created after it was updated"
                 if before is not None and settled == "nothing":
                     assert after == before, f"{step!r} settled its earlier write, and wrote nothing"
+                elif writes_nothing(step):
+                    assert after == before, f"{step!r} has nothing to write, and changed the item"
                 elif before is not None:
                     assert after["version"] != before["version"], f"{step!r} did not change the version"
                     if not raced:

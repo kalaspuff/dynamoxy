@@ -54,6 +54,7 @@ from dynamoxy import telemetry as telemetry
 from dynamoxy import transactions as transactions
 from dynamoxy._core import MemoryStore, from_wire, to_wire
 from dynamoxy._core import __version__ as __version__
+from dynamoxy._patching import changes
 from dynamoxy.attributes import (
     TTL,
     Attr,
@@ -296,6 +297,7 @@ __all__ = [
     "before_save",
     "before_update",
     "cancellation_reasons",
+    "changes",
     "codecs",
     "collect",
     "condition",

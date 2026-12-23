@@ -8,6 +8,7 @@
 | `put(item)` | replaces whatever is stored | only on `condition=` | idempotent upserts of whole items |
 | `save(item)` | replaces | the stored version differs (`VersionConflictError`) | read-modify-write of versioned models |
 | `update(item_or_key, *actions)` | changes attributes in place | item missing (`ItemNotFoundError`, unless `upsert=True`) | counters, partial changes |
+| `patch(item_or_key, values)` | an update from a dict of field values | as `update()`; names or values that a request may not write (`ValidationError`) | PATCH endpoints, admin forms |
 | `delete(item_or_key)` | removes it | version (instances) or `condition=` | deletes |
 
 All writes validate first, run hooks, maintain automatic and derived fields and unique guards,
@@ -220,6 +221,93 @@ with a condition (`condition=Account.balance >= amount`).
 `update()` of an instance checks its version (for versioned models) and refreshes it; `update()` of
 a key (`User.user_id.eq("u1")`) only needs the key, so it suits hot counters. Keys can also be given
 as field values: `devices.update({"device_id": device_uuid}, ...)`.
+
+## Partial updates from a dict
+
+`patch(target, values)` sets the fields that a dict names. It is the update for data whose names and
+values are not trusted: the body of a PATCH request, an admin form, a message.
+
+```python
+body = {"name": "Ada Lovelace", "nickname": None}     # request JSON, or body.model_dump(exclude_unset=True)
+user = await users.patch(
+    User.user_id.eq("u1"), body, fields=[User.name, User.nickname, User.address]
+)
+```
+
+It writes through `update()`, so unique guards, versions, `updated_at`, derived attributes and write ids
+follow as there, and `condition=`, `upsert=` and `token=` are the same. What it adds is what it refuses,
+all at once, in one `ValidationError` before any request (`.errors` lists each by the name in the dict):
+
+- **Names** are the fields' Python names, or the aliases of a pydantic model. Refused whatever the call
+  allows: names that are no fields, key fields and the fields a key template uses, derived (templated)
+  fields, automatic ones (`created_at()`, `updated_at()`, `version()`) and immutable ones (also pydantic's
+  `Field(frozen=True)`). The entity type and the write id are no fields.
+- **`fields=`** is what this call may change. A model also has fields that a client must not set, such as
+  a role or a balance, and dynamoxy cannot know them: name the fields here, or validate the body with a
+  class that declares only those (as a web framework does) and pass `body.model_dump(exclude_unset=True)`.
+- **Values** are validated as an assignment to the field is: its type, constraints and validators, and for
+  a pydantic model what pydantic makes of the value (`"41"` is an `int` unless the field is strict, a JSON
+  list fills a set, `mode="before"` validators run). Checks of several fields together do not run, as in
+  `update()`: model validators, and pydantic validators that take a `ValidationInfo`. Where the model has
+  such rules, load the item, assign, and `save()` it.
+
+A name left out and an explicit `None` (JSON's `null`) are different things:
+
+| Field | Left out | `None` |
+| --- | --- | --- |
+| `X \| None`, also with another default | stays as stored | becomes `None` (the attribute is removed, not set to the default) |
+| required | stays as stored | refused |
+| not optional, with a default (sets, lists and maps too) | stays as stored | refused: send the value; an empty set, list or map empties it |
+
+With `model_dump()` instead of `model_dump(exclude_unset=True)`, every field the client left out arrives
+as an explicit `None` or default, and is written.
+
+**Nested objects are replaced, not merged.** `{"address": {"city": "Lund"}}` sets the whole address, as
+`user.address = Address(city="Lund")` does: its other members get their defaults, and a required one that
+is missing is refused. The value stored is then one that was validated as a whole, and does not depend on
+what another request stored. To change one member, update its path
+(`User.address["city"].set("Lund")`).
+
+**A patch without values** (`{}`) writes nothing: `updated_at`, the version and the write id stay as they
+are, and no hooks run. It checks what an update would, that the item exists (also with `upsert=True`, since
+it creates nothing), the version of an instance and `condition=`, and returns the item as stored. A patch
+that names a field is a write, also when the value is the stored one.
+
+`users.patch_actions(values, fields=...)` gives the update actions alone, for a transaction or together
+with actions of your own:
+
+```python
+async with client.transaction() as tx:
+    tx.update(User.user_id.eq("u1"), *users.patch_actions(body), User.visits.add(1))
+```
+
+## Updating what changed on an instance
+
+`save()` writes the whole item. `dynamoxy.changes(instance)` gives the update actions for the fields that
+changed since the instance was read or written:
+
+```python
+user = await users.get_or_raise(User.user_id.eq("u1"))
+user.name = "Ada"
+user.tags.add("vip")                                  # changed in place: counts too
+if changed := dynamoxy.changes(user):                 # [] when nothing changed, which update() refuses
+    await user.update(*changed)                       # SET name, tags
+```
+
+- Fields that did not change are not written, so what another writer stored in them meanwhile stays. For a
+  model without a version that is the difference to `save()`, which replaces the item. The update of an
+  instance checks its version, so with a version another writer's change is a `VersionConflictError`;
+  `users.update(User.user_id.eq("u1"), *changed)` writes the changes on whatever is stored.
+- A field is set as a whole: of two writers that change two members of one map, the last one wins. A counter
+  changed with `user.visits += 1` sets the number; use `increment()` for counters.
+- A field changed when its value differs from what a read of the item as loaded gives. The comparison
+  decodes that item again and runs the `after_load` hooks on it, so that what they change (a decrypted
+  field) is no change. Values that a codec of your own returns must not share lists or dicts with what it was
+  given, or changes in place cannot be seen.
+- Changed values are validated, and the model's validators run, as for `save()`. An update runs the
+  `before_update` hooks, not `before_save`.
+- It raises `ValueError` for an instance that was not loaded, or holds only the fields a projection read,
+  and when the key or an immutable field changed.
 
 ## Conditions
 

@@ -99,6 +99,10 @@ class PydanticAdapter:
         # The fields that pydantic reads under another key than their name (their alias), by name:
         # decoded values come by field name, and pydantic would ignore them under it.
         self._renamed = {name: key for name, key in _input_keys(model).items() if key != name}
+        #: The names of the fields by the aliases that pydantic reads them from.
+        self.aliases: dict[str, tuple[str, ...]] = _aliases(model)
+        #: The fields whose assignment pydantic refuses (``Field(frozen=True)``).
+        self.frozen = frozenset(name for name, info in model.model_fields.items() if info.frozen)
 
     def get(self, instance: Any, name: str) -> Any:
         return instance.__dict__.get(name)
@@ -204,6 +208,18 @@ def _input_keys(model: type[BaseModel]) -> dict[str, str]:
                 "value: use a string alias, or set populate_by_name=True in the model's configuration"
             )
     return keys
+
+
+def _aliases(model: type[BaseModel]) -> dict[str, tuple[str, ...]]:
+    """The fields that each alias names in pydantic's input: a string alias, or a string of ``AliasChoices``."""
+    aliases: dict[str, tuple[str, ...]] = {}
+    for name, info in model.model_fields.items():
+        alias = info.validation_alias if info.validation_alias is not None else info.alias
+        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+        for choice in choices:
+            if isinstance(choice, str) and name not in aliases.get(choice, ()):
+                aliases[choice] = (*aliases.get(choice, ()), name)
+    return aliases
 
 
 def _without_inputs(error: PydanticValidationError, model: type[BaseModel]) -> ValueError:

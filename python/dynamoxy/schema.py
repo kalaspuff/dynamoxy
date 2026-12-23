@@ -38,8 +38,14 @@ from dynamoxy.codecs import (
     Codec,
     DateTimeCodec,
     DecimalCodec,
+    DictCodec,
+    DocumentCodec,
+    EnumCodec,
     IntCodec,
+    ListCodec,
+    LiteralCodec,
     OptionalCodec,
+    SetCodec,
     _check_datetime_format,
     _decoder,
     _decodes_unchanged,
@@ -1215,7 +1221,7 @@ class ModelSchema:
                 )
         # (name, attribute, encode, spec) in field order.
         self._encoders: tuple[tuple[str, str, Callable[[Any], Any], FieldSpec], ...] = tuple(
-            (spec.name, spec.attribute, spec.codec.encode, spec) for spec in fields
+            (spec.name, spec.attribute, _encoding(spec.codec), spec) for spec in fields
         )
         # attribute -> (name, decode (None: values are stored as they are), type the decoder
         # returns unchanged, so values of exactly that type skip it)
@@ -2270,9 +2276,58 @@ def _value_check(spec: FieldSpec) -> Callable[[Any], Any]:
     return spec.codec.validate
 
 
+def _shares(codec: Codec[Any]) -> bool:
+    """Whether a codec may hand on lists, maps or sets of the value it is given, in either direction.
+
+    ``AnyCodec`` does, also as the codec of a collection's elements, and codecs of the application
+    may. An instance would share them with the stored item it remembers, and changing one in place
+    would change both, which hides the change from :func:`dynamoxy.changes`. The fields of
+    documents are handled by the document's own schema.
+    """
+    kind = type(codec)
+    if kind in (OptionalCodec, ListCodec, DictCodec):
+        return _shares(codec.inner)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if kind is AnyCodec:
+        return not codec.allowed  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    return kind not in _UNSHARING and codec.dynamo_type not in ("S", "N", "B", "BOOL")
+
+
+#: Codec classes (exact types) whose values share nothing mutable with what they are given.
+_UNSHARING = frozenset({DocumentCodec, SetCodec, EnumCodec, LiteralCodec})
+
+
+def _unshared(value: Any) -> Any:
+    """A stored value with lists, maps and sets of its own (the values in them never change)."""
+    kind = value.__class__
+    if kind is dict:
+        return {key: _unshared(element) for key, element in value.items()}
+    if kind is list:
+        return [_unshared(element) for element in value]
+    if kind is set:
+        return set(value)
+    return value
+
+
+def _encoding(codec: Codec[Any]) -> Callable[[Any], Any]:
+    """``codec.encode``, giving values that share nothing with the instance's."""
+    encode = codec.encode
+    if not _shares(codec):
+        return encode
+
+    def encode_unshared(value: Any) -> Any:
+        encoded = encode(value)
+        try:
+            return _unshared(encoded)
+        except RecursionError:
+            return encoded  # deeper than DynamoDB stores: the core refuses it, and says why
+
+    return encode_unshared
+
+
 def _decoding(codec: Codec[Any]) -> tuple[Callable[[Any], Any] | None, type | None]:
     """How the schema decodes a codec's values: ``(decode, unchanged type)``.
 
+    A codec that may return parts of the stored value decodes a copy of it (see :func:`_shares`).
     ``decode`` is ``None`` for codecs that return stored values as they are; values of exactly
     the unchanged type are returned as they are by ``decode`` too (``str`` for ``StrCodec``), so
     the call is skipped for them. Only the built-in codecs are recognized (exact types: a
@@ -2280,7 +2335,10 @@ def _decoding(codec: Codec[Any]) -> tuple[Callable[[Any], Any] | None, type | No
     """
     inner = codec.inner if type(codec) is OptionalCodec else codec
     if _decodes_unchanged(inner):  # also when optional: None decodes to None
-        return None, None
+        return (_unshared, None) if _shares(inner) else (None, None)
+    if _shares(inner):
+        decode = codec.decode
+        return (lambda value: decode(_unshared(value))), None
     return _decoder(codec), _UNCHANGED.get(type(inner))
 
 

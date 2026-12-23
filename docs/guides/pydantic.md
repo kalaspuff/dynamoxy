@@ -163,6 +163,11 @@ Instances have the same persistence methods as native models (`save()`, `delete(
 `update(...)`, `add(...)`, `increment(...)`, `decrement(...)`, `refresh()`), through the
 repository that read or wrote them:
 
+Partial updates from a dict (`customers.patch(key, body.model_dump(exclude_unset=True), fields=...)`, see
+[writing data](writing-data.md#partial-updates-from-a-dict)) take the fields' names or their aliases, and
+values as pydantic takes them in an assignment: converted where the field is not strict, after its
+`mode="before"` validators.
+
 ```python
 customer = await customers.get_or_raise(dynamoxy.attr(Customer.customer_id).eq("c1"))
 customer.name = "Ada"  # validated by pydantic
