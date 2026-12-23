@@ -279,5 +279,11 @@ async def test_guards_of_items_that_other_models_claim_are_released(client: dyna
         repair = await repository.repair_unique()
         assert (len(repair.deleted), repair.skipped) == (1, ())
         assert (await repository.verify_unique()).ok
+    # An item that no model claims, as one not migrated to the prefix yet, keeps its value.
+    old = {"hall": "h", "sk": "chair#1"}
+    await client.table("seats-claimed").put({**old, "code": "C"})
+    await client.table("seats-claimed").put(guard_item(dynamoxy.schema_of(Seat), Seat.code.spec, "C", old))
+    repair = await seats.repair_unique()
+    assert (repair.deleted, len(repair.skipped)) == ((), 1)
     await seats.create(Seat(hall="h", sk="seat#2", code="B"))  # the value is free again
     await guests.create(Guest(guest_id="g3", code="B"))

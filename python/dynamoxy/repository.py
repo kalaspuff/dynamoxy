@@ -3348,8 +3348,9 @@ class Repository[M]:
         condition: Condition = F(schema.partition_key.attribute).not_exists()
         if schema.type_attribute is not None and schema.entity is not None:
             return condition | ~(F(schema.type_attribute) == schema.entity)
-        if schema.other_entity(key) is not None:
-            return None
+        other = schema.other_entity(key)
+        if other is not None and other[0] is not None:
+            return None  # a key that only lacks this model's prefix may be of an item not migrated to it
         claims = schema.rest_claims()
         for attribute, entities in claims.typed.items() if claims is not None else ():
             names = sorted(entities)
