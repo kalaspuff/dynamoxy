@@ -367,7 +367,9 @@ cancelled call leaves depends on when it was cut:
   again. An instance keeps its last 20 pending writes. When that many were cut in a row, and the oldest is an
   `update()` or a `patch()`, the next write is refused before it is sent, with `ConditionalCheckFailedError`
   (`VersionConflictError` for a model with a `version()`): forgetting that update could count it twice.
-  `refresh()` the instance, which shows what the cut writes did. All this holds for an
+  `refresh()` the instance, which shows what the cut writes did. An older `create()`, `put()` or `save()` is forgotten:
+  in a model with a `version()`, the next `save()` can then raise `VersionConflictError` for a write of the
+  instance's own, and a `refresh()` helps there too. All this holds for an
   `update(token=...)` or `delete(token=...)` of the instance and for the
   writes of a `client.transaction()` too. A `client.transaction()` settles
   nothing itself: a `tx.put()`/`tx.save()`/`tx.update()` of an instance whose cut `update()` was applied is
