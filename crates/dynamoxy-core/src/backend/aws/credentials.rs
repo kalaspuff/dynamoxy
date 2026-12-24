@@ -188,7 +188,9 @@ impl State {
         let Some(held) = &self.held else { return Need::Credentials };
         if !self.usable(now, refused) || (held.refused && self.in_grace()) {
             Need::Credentials
-        } else if held.refresh.is_some_and(|refresh| now >= refresh) && self.rest(now, false).is_zero() {
+        } else if (held.refused || held.refresh.is_some_and(|refresh| now >= refresh))
+            && self.rest(now, false).is_zero()
+        {
             Need::Refresh
         } else {
             Need::Nothing

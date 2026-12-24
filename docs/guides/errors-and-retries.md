@@ -75,7 +75,7 @@ async def register(user_id: str, email: str, name: str) -> Response:
 | `ThrottlingError`, `TransportError`, `InternalServerError`, `ReplicatedWriteConflictError` | still failing after retries | 503, retry later |
 | `WriteOutcomeUnknownError` | a write may have been applied, and nothing says whether (not `.retryable`, and no `TransportError`) | 504, saying so: [repeat it with the same token, or read](#writes-with-unknown-outcome) |
 | `AfterHookError` | the write was applied, and then an `after_*` hook of it failed with the dynamoxy error in `.error` (not `.retryable`) | 500, and an alert: the write is done, [the hook's work](modeling.md#lifecycle-hooks) is not |
-| `CredentialsError` | no credentials: nothing was sent. `.retryable` when their source was slow or down, not when none is configured or the source refused | 503, retry later; else 500, and an alert: [fix the configuration](deployment.md#credentials-in-production) |
+| `CredentialsError` | no credentials, or DynamoDB refused them and no others came: nothing was applied. `.retryable` when their source was slow or down, not when none is configured or the source refused | 503, retry later; else 500, and an alert: [fix the configuration](deployment.md#credentials-in-production) |
 | `ClockSkewError` | the host's clock is more than 5 minutes off, still after a retry (not `.retryable`) | 500, and an alert: fix the clock (NTP) |
 
 All dynamoxy errors are classes of `dynamoxy.errors` (also exported by `dynamoxy`), the module

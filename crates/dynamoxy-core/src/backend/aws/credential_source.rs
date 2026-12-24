@@ -151,7 +151,10 @@ impl Exchange {
     /// The request that a failed load is explained with: the last one, or the one that made it fail.
     fn asked(&self) -> Option<Asked> {
         let trail = self.0.lock();
-        let refused = trail.asked.as_ref().is_some_and(|asked| !asked.answer.passes());
+        // Only the portal's refusal of the token: any other answer is about something else.
+        let is_of_the_token =
+            |asked: &Asked| asked.service == Service::Sso && matches!(asked.answer, Answer::Status(401));
+        let refused = trail.asked.as_ref().is_some_and(is_of_the_token);
         trail.refresh.as_ref().filter(|_| refused).or(trail.asked.as_ref()).cloned()
     }
 
@@ -450,4 +453,29 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
 /// The first line of `text`, of at most 300 characters.
 fn shortened(text: &str) -> String {
     text.lines().next().unwrap_or_default().chars().take(300).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refused_token_is_blamed_on_the_service_that_did_not_renew_it() {
+        let blamed = |answer, after: Service, status| {
+            let exchange = Exchange::default();
+            exchange.set(Service::Sso, "oidc", answer);
+            exchange.refreshed();
+            exchange.set(after, "after", Answer::Status(status));
+            exchange.asked().unwrap().host
+        };
+        let down = || Answer::Status(500);
+        assert_eq!(blamed(down(), Service::Sso, 401), "oidc");
+        assert_eq!(blamed(Answer::Failed("closed".into()), Service::Sso, 401), "oidc");
+        // The token was still valid, and what follows failed for a reason of its own.
+        assert_eq!(blamed(down(), Service::Sso, 403), "after");
+        assert_eq!(blamed(down(), Service::Sso, 200), "after");
+        assert_eq!(blamed(down(), Service::Sts, 403), "after");
+        // The token service refused: the session has ended.
+        assert_eq!(blamed(Answer::Status(400), Service::Sso, 401), "after");
+    }
 }

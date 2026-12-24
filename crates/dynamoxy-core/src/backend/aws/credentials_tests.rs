@@ -360,6 +360,31 @@ async fn refused_credentials_stay_in_use_while_the_source_is_down_but_not_for_th
 }
 
 #[tokio::test(start_paused = true)]
+async fn refused_credentials_are_loaded_again_without_a_retry_that_asks_for_it() {
+    // With one attempt for each call, no call waits for the load that its refusal is worth.
+    let (cache, source) = cache(Does::Unlimited);
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Fails);
+    source.loads();
+    let refused = held(&cache);
+    let end = Instant::now() + 10 * MINUTE;
+    while Instant::now() < end {
+        assert_eq!(call(&cache).await.0, ok(1));
+        cache.refused(refused);
+        sleep(SECOND).await;
+    }
+    assert!((10..=20).contains(&source.loads()));
+    // The source is back: so is the client, within the rest of a minute.
+    source.does(Does::Unlimited);
+    let end = Instant::now() + MINUTE;
+    while Instant::now() < end && call(&cache).await.0 == ok(1) {
+        cache.refused(refused);
+        sleep(SECOND).await;
+    }
+    assert_ne!(call(&cache).await.0, ok(1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_a_refused_call_waits_for_a_source_that_hangs() {
     let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
     assert_eq!(call(&cache).await.0, ok(1));
