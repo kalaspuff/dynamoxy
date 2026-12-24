@@ -88,7 +88,6 @@ class Get[M]:
     Args:
         model: The model class.
         key: A value for each key field, or for each field their templates use.
-        key_values: Deprecated, as plain values in ``key`` are: the key by field name.
     """
 
     def __init__(self, model: type[M], *key: KeyValue[M], **key_values: Never) -> None:

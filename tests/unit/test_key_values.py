@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -77,30 +76,21 @@ def test_conditions_and_mixed_forms_are_refused() -> None:
         any_event.key(Event.stream.eq("s"), seq=1)
 
 
-def test_plain_values_and_keyword_arguments_are_deprecated() -> None:
+def test_plain_values_and_keyword_arguments_are_refused() -> None:
     any_order: Any = Order
     message = (
-        r"^Order: key\(\) takes its key as values of fields, .*\(the table's key: Order\.customer_id\.eq\(\.\.\.\), "
-        r"Order\.order_id\.eq\(\.\.\.\)\); .* removed in dynamoxy 0\.10$"
+        r"^Order: key\(\) takes its key as values of fields \(the table's key: Order\.customer_id\.eq\(\.\.\.\), "
+        r"Order\.order_id\.eq\(\.\.\.\)\), not as plain values or keyword arguments$"
     )
-    with pytest.warns(DeprecationWarning, match=message) as warned:
-        assert any_order.key(customer_id="c1", order_id="o1") == {"pk": "CUSTOMER#c1", "sk": "ORDER#o1"}
-    assert [warning.filename for warning in warned] == [__file__], "points at the caller"
-    with pytest.warns(DeprecationWarning, match=r"Order\.customer_id\.eq"):
-        assert any_order.key("CUSTOMER#c1", "ORDER#o1") == {"pk": "CUSTOMER#c1", "sk": "ORDER#o1"}
+    with pytest.raises(TypeError, match=message):
+        any_order.key(customer_id="c1", order_id="o1")
+    with pytest.raises(TypeError, match=message):
+        any_order.key("CUSTOMER#c1", "ORDER#o1")
     any_get: Any = Get
-    with pytest.warns(DeprecationWarning, match=r"User: Get\(\) takes its key"):
-        assert any_get(User, "u1").key == {"user_id": "u1"}
-
-
-def test_the_deprecation_warning_blames_a_sibling_package() -> None:
-    # A package next to dynamoxy whose name starts with its name is a caller, not this package.
-    sibling = f"{Path(dynamoxy.__file__).parent}_fastapi/keys.py"
-    namespace: dict[str, Any] = {"User": User}
-    exec(compile("def key(): return User.key('u1')", sibling, "exec"), namespace)
-    with pytest.warns(DeprecationWarning, match="User: key") as warned:
-        assert namespace["key"]() == {"user_id": "u1"}
-    assert [warning.filename for warning in warned] == [sibling]
+    with pytest.raises(TypeError, match=r"User: Get\(\) takes its key as values of fields"):
+        any_get(User, "u1")
+    with pytest.raises(ValueError, match=r"^Event: the key needs Event\.stream\.eq"):
+        Event.key()
 
 
 def test_key_values_do_not_show_their_value() -> None:

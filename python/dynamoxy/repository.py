@@ -931,7 +931,7 @@ class Repository[M]:
 
         A stored key (a dict of the key attributes with their stored values, as ``update()`` and
         ``delete()`` take) is used as it is, so it reaches an item whose key predates a
-        validator that normalizes values; a dict of field values is checked like keyword values.
+        validator that normalizes values; a dict of field values is checked like key values.
         """
         if len(key) == 1 and not key_values and isinstance(key[0], Mapping):
             return self._target_key(key[0])
@@ -948,8 +948,6 @@ class Repository[M]:
         (``User.user_id.eq("u1")``), checked like the fields' values on writes, or as one
         stored key, used as it is (``users.get({"user_id": "Ada"})`` reaches an item stored before
         a validator lower-cased new ones).
-
-        Plain values and keyword arguments (``users.get("u1")``) are deprecated.
 
         Reads by key see this model's items only, as queries and scans do: the item of another
         model of the table (``entity=``, such as a settings row under a well-known id among ids
@@ -1147,7 +1145,7 @@ class Repository[M]:
 
         ``values`` give the partition key (its field, or the fields its template uses:
         ``Order.customer_id.eq("c1")``) and optionally the sort key, checked like the fields'
-        values on writes; keyword arguments (``customer_id="c1"``) are deprecated. ``key``
+        values on writes. ``key``
         gives them as stored instead, by attribute name, used as they are
         (``key={"email": "Ada@Example.com"}`` reaches entries stored before a validator
         lower-cased new ones). Without a sort key value, a templated sort key with
@@ -1180,18 +1178,11 @@ class Repository[M]:
         partition_spec = spec.partition_key if spec is not None else self.schema.partition_key
         sort_spec = spec.sort_key if spec is not None else self.schema.sort_key
         assert partition_spec is not None
-        named: Mapping[str, Any] = key_values
-        if key is not None and not isinstance(key, Mapping):
-            # The value of a key attribute stored as "key", given by name as key_values are:
-            # stored keys are mappings, key values never are.
-            named = {**key_values, "key": key}
-            key = None
-        if values:
-            if named:
+        if key_values or (key is not None and not isinstance(key, Mapping)):  # key="k1" may name a field
+            if values:
                 raise TypeError(f"{self.model_class.__name__}.query(): give the key as values of fields only")
-            named = self.schema.named_values(values, "query")
-        elif named:
-            self.schema.warn_untyped_key((), "query", spec)
+            self.schema.refuse_untyped_key((), "query", spec)
+        named: Mapping[str, Any] = self.schema.named_values(values, "query")
         if key is not None:
             if named:
                 raise ValueError(
@@ -1431,7 +1422,7 @@ class Repository[M]:
 
         A key given more than once is read and decoded once: the list holds the same instance in each of its places.
         Keys are values of the key field (``User.user_id.eq("u1")``), tuples of them for keys of
-        several fields, or stored keys (``User.key(...)``); plain values are deprecated. Keys
+        several fields, or stored keys (``User.key(...)``). Keys
         whose item is another model's, or a guard item, are skipped as missing (see :meth:`get`).
 
         ``on_decode_error`` is given each stored item that does not decode, once, with its
@@ -1450,8 +1441,7 @@ class Repository[M]:
         for key in keys:
             first = key[0] if isinstance(key, tuple) and key else key
             if type(first) is not KeyValue and not isinstance(first, (Mapping, self.model_class)):
-                self.schema.warn_untyped_key((first,), "batch_get")
-                break  # one warning for the call
+                self.schema.refuse_untyped_key((first,), "batch_get")
         stored = [self._target_key(key) for key in keys]
         identity = self.schema._key_identity
         unique: dict[Any, dict[str, Any]] = {}
