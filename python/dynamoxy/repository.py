@@ -1146,6 +1146,7 @@ class Repository[M]:
                 behind = any(not _same_stored(now, item, attribute) for attribute in changed)
             elif now is None and kept:  # assigned since a cut put, which need not have made this item
                 behind = not self._is_its_own((*self._pending_bases(state), basis, *basis.settled), item)
+            behind = behind or (state.behind and bool(kept))  # what they were made on was not this item's either
         else:
             mine: Collection[str] = basis.stores or ()
             if basis.settled:

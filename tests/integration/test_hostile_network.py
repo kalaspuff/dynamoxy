@@ -362,6 +362,7 @@ LOST = [
     pytest.param("1400006437", 16, 0.25, id="a save after a cut create and an update of another's item (version)"),
     pytest.param("1200030562", 12, 0.45, id="the same, of an instance that was put again"),
     pytest.param("1300040715", 16, 0.45, id="an update with a token of another's item after a cut create"),
+    pytest.param("2100039076", 12, 0.45, id="an update of an instance behind with a change of its own"),
 ]
 
 

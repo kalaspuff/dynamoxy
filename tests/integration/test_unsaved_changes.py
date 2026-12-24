@@ -559,8 +559,9 @@ async def test_a_field_emptied_after_a_cut_write_that_may_have_created_the_item_
     assert (now.name, now.tags, user.name, user.tags) == ("", set(), "", set())
 
 
+@pytest.mark.parametrize("then", [None, *WRITES], ids=lambda write: write.__name__ if write else "nothing")
 async def test_what_was_assigned_after_a_cut_create_is_not_saved_over_another_writers_item(
-    client: dynamoxy.Client,
+    client: dynamoxy.Client, then: Write | None
 ) -> None:
     """The ``create()`` was refused, and nobody heard of it: the item that the update left is another writer's."""
     await client.create_tables(VersionedProfile)
@@ -571,9 +572,16 @@ async def test_what_was_assigned_after_a_cut_create_is_not_saved_over_another_wr
     user.name = "Mary"
     await users.update(user, VersionedProfile.logins.add(1))
     assert (user.name, user.city, user.logins) == ("Mary", "Paris", 1)
+    if then is not None:  # it knows the item now, but the value was not made from it
+        await then(client, users, user)
+        assert user.name == "Mary"
     with pytest.raises(dynamoxy.VersionConflictError):
         await users.save(user)
     assert (await stored(users)).name == "Grace"
+    await users.update(user, VersionedProfile.name.set("Mary"))  # replaces it: nothing is left to refuse
+    await users.save(user)
+    assert (await stored(users)).name == "Mary"
+    await users.update(VersionedProfile.user_id.eq("u1"), VersionedProfile.name.set("Grace"))
     await users.refresh(user)
     user.name = "Mary"
     await users.save(user)
