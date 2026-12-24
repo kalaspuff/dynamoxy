@@ -154,7 +154,8 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   `refresh()`, as nothing tells which value is the later one (#484).
 - **A `save()` or `put()` after an `update()` that was cut stores what you had assigned before that update.** When the cut update turned out to be applied,
   the assignments made before it were dropped without an error: `user.name = "Ada"`, an `update()` of another field that timed out, and `save()` answered as if
-  it had stored the name. The same held for a cut `patch()`, `update(token=)` or transaction. 0.9.1 and earlier have this: there, `refresh()` after an update that was cut, then assign.
+  it had stored the name. Where the update changed a part of what you had assigned (a member of the map, an `add()` to the number), `save()` now raises
+  `ConditionalCheckFailedError` until a `refresh()`, as nothing tells what both make. The same held for a cut `patch()`, `update(token=)` or transaction. 0.9.1 and earlier have this: there, `refresh()` after an update that was cut, then assign.
 - **Tasks that share an instance lose no more answered writes when calls are cut.** A `save()` could take back an update of its own instance that was cut and applied while
   another task's answer came, an `update()` given again with its `token=` could bring back older values, a cancelled update could undo what a `refresh()` had just read,
   an update cut while a transaction read its items back could be applied twice, and `delete_many()` could report an item as deleted that

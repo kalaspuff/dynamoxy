@@ -144,7 +144,7 @@ from dynamoxy.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Container, Iterable, Sequence
 
     from dynamoxy._rewriting import Place
     from dynamoxy.client import Client
@@ -2205,6 +2205,7 @@ class Repository[M]:
         before = _Before(self.schema, instance, state)
         # Its item (version and timestamps, which the rewrite plans on), and the fields changed since.
         changed = self._changed_since(instance, state, earlier)
+        self._refuse_mixed(instance, state, earlier, found_item, changed, f"{mode}()")
         changes = {name: value for name, value in before.values.items() if name in changed}
         self._emit_settled(mode)
         found = "update" if earlier.mode == "update" else mode
@@ -2257,11 +2258,48 @@ class Repository[M]:
             changed |= self._unsaved(snapshot, earlier)
         return changed
 
-    def _unsaved(self, held: _Snapshot, update: _WritePlan | None = None) -> set[str]:
+    def _refuse_mixed(
+        self,
+        instance: M,
+        state: ModelState,
+        earlier: _WritePlan,
+        item: dict[str, Any],
+        changed: set[str],
+        operation: str,
+    ) -> None:
+        """Refuses to settle an update that changed a part of a value which the application had changed as well.
+
+        Such as ``user.profile.nickname = "x"`` before ``update(User.profile["city"].set("y"))``, or an assigned
+        number before an ``add()``: the instance shows the one, the item holds the other, and neither is both. With a
+        version, nor one of an instance that was never loaded: what it holds was not made from the item (``item``).
+
+        Raises:
+            ConditionalCheckFailedError: With a version, a ``VersionConflictError``.
+        """
+        snapshot = earlier.snapshot
+        if earlier.mode != "update" or snapshot is None or earlier.planned_on not in (MISSING, state.reads):
+            return
+        actions = earlier.call[0] if earlier.call is not None else ()
+        parts = {str(action.path.elements[0]) for action in actions if not action.replaces()}
+        version = self.schema.version_field
+        if version is not None and snapshot.stored is None and self._unsaved(snapshot, earlier):
+            raise self._version_conflict(self._write_key(instance), snapshot.get(version.name), item)
+        if parts and (mixed := self._unsaved(snapshot, only=parts) - changed):
+            raise self._not_sent(
+                instance,
+                operation,
+                f"an earlier update of this instance was applied, and changed a part of {', '.join(sorted(mixed))}, "
+                "which had been changed in the instance before and was not saved: refresh() the instance, change it "
+                "again and repeat this",
+            )
+
+    def _unsaved(
+        self, held: _Snapshot, update: _WritePlan | None = None, *, only: Container[str] | None = None
+    ) -> set[str]:
         """The fields whose values in ``held`` the application assigned: they are not those of its stored item.
 
-        Without those that ``update`` set itself. An instance that was not loaded is compared with what an item
-        without the attributes reads: its other values are the application's.
+        Without those that ``update`` set itself, or ``only`` those of these attributes. An instance that was not
+        loaded is compared with what an item without the attributes reads: its other values are the application's.
         """
         schema, stored, made = self.schema, held.stored, held.made
         own: set[str] = set()
@@ -2274,6 +2312,8 @@ class Repository[M]:
         for name, attribute, encode, spec in schema._encoders:
             derived = spec.role is not None or spec.template is not None or spec.set_on_writes or spec.from_key
             if derived or attribute in own or name in given or name not in held:
+                continue
+            if only is not None and attribute not in only:
                 continue
             value = held[name]
             try:

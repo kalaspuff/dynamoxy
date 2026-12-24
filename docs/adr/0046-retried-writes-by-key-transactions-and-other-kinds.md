@@ -165,7 +165,10 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
 * What an update stores is only what it sets, so when a `put()` or `save()` finds a cut update applied, two kinds of values are put on top of the
   item it left: those assigned since the update was called, and those assigned before it that differ from the item the instance was
   read as. (The first version compared with the values at the call only: what was assigned before a cut update was dropped, and `save()`
-  answered as if it had stored it.) What a read or another task's answer gave the instance since is no change of the application's, and
+  answered as if it had stored it.) An update can also change a part of a value that was assigned or changed in place before it (a member of a map, an
+  element, an `add()` to a number): the instance shows one change, the item holds the other, and nothing tells what both make. The `save()` is
+  refused then, with nothing changed, until a `refresh()`. Merging them was not tried: it would need a rule for every action. With a version it is
+  also refused, as a conflict, when the instance was never loaded and holds assigned values: they were not made from the item that the update found. What a read or another task's answer gave the instance since is no change of the application's, and
   is not put on top: it would take back what the update did. Without a version, nothing tells then whether the instance's values or the
   item found are newer, so the instance is behind its item and the write is refused. For the same reason a call that is cut puts the
   instance back as it was only while no other task's answer has come. (An answered write was lost in each of these cases before; a soak of

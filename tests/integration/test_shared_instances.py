@@ -803,6 +803,66 @@ async def test_a_save_after_a_cut_update_stores_what_was_assigned_before_the_upd
     assert (stored.views, stored.clicks) == (tally.views, tally.clicks) == (1, 5)
 
 
+class Profile(Model, table="shared-profiles"):
+    profile_id: Attr[str] = partition_key()
+    name: Attr[str] = field(default="")
+    clicks: Attr[int] = field(default=0)
+    place: Attr[dict[str, str]] = field(default_factory=dict)
+    log: Attr[list[str]] = field(default_factory=list)
+    tags: Attr[set[str]] = field(default_factory=set)
+
+
+class VersionedProfile(Profile, table="shared-versioned-profiles"):
+    version: Attr[str] = dynamoxy.version()
+
+
+PARTS: dict[str, tuple[Callable[[Any], object], Callable[[Any], Any]]] = {
+    "a member": (lambda profile: profile.place.update(street="Storgatan"), lambda m: m.place["city"].set("Lund")),
+    "an element": (lambda profile: profile.log.append("mine"), lambda m: m.log.append(["cut"])),
+    "a tag": (lambda profile: profile.tags.add("mine"), lambda m: m.tags.add({"cut"})),
+    "a number": (lambda profile: setattr(profile, "clicks", 5), lambda m: m.clicks.add(1)),
+}
+
+
+@pytest.mark.parametrize("model", [Profile, VersionedProfile])
+@pytest.mark.parametrize("part", PARTS)
+@pytest.mark.parametrize("whole", ["save", "put"])
+async def test_a_save_after_a_cut_update_of_a_part_of_a_changed_value_is_refused(
+    client: dynamoxy.Client, model: Any, part: str, whole: str
+) -> None:
+    """The instance shows one change and the item holds the other: a save() of either loses one without an error."""
+    change, action = PARTS[part]
+    await client.create_tables(model)
+    profiles: Tallies = client.model(model)
+    profile = await profiles.create(model(profile_id="p1", place={"zip": "1"}, log=["a"], tags={"a"}))
+    cut = True
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if cut and request.operation == "UpdateItem":
+            raise asyncio.CancelledError
+        return response
+
+    client.use(middleware)
+    change(profile)
+    with pytest.raises(asyncio.CancelledError):
+        await profiles.update(profile, action(model))
+    cut = False
+    left = await profiles.get_or_raise(model.profile_id.eq("p1"), consistent=True)
+    for _ in range(2):
+        with pytest.raises(
+            dynamoxy.ConditionalCheckFailedError, match=r"was applied, and changed a part of \w+, which"
+        ):
+            await getattr(profiles, whole)(profile)
+    assert await profiles.get_or_raise(model.profile_id.eq("p1"), consistent=True) == left
+    await profiles.refresh(profile)
+    change(profile)
+    await getattr(profiles, whole)(profile)
+    stored = await profiles.get_or_raise(model.profile_id.eq("p1"), consistent=True)
+    assert stored == profile
+    assert stored != left
+
+
 @pytest.mark.usefixtures("tables")
 @pytest.mark.parametrize("model", [Tally, RuledTally])
 @pytest.mark.parametrize("write", [by_update, by_token, by_transaction])
@@ -1009,3 +1069,26 @@ async def test_an_update_cut_after_settling_does_not_take_back_what_was_read_mea
     await tallies.save(tally)
     stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
     assert (stored.clicks, stored.views) == (1, 1)
+
+
+async def test_a_save_after_a_cut_update_does_not_store_an_instance_that_never_saw_the_item(
+    client: dynamoxy.Client,
+) -> None:
+    """A version says that nothing was undone unseen: a new instance holds nothing of the item its update found."""
+    await client.create_tables(VersionedTally)
+    tallies = client.model(VersionedTally)
+    await tallies.create(VersionedTally(tally_id="t1", clicks=25))
+    tally = VersionedTally(tally_id="t1", clicks=16)
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        await call_next(request)
+        raise asyncio.CancelledError
+
+    remove = client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, VersionedTally.views.add(1))
+    remove()
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await tallies.save(tally)
+    await tallies.refresh(tally)
+    assert (tally.views, tally.clicks) == (1, 25)
