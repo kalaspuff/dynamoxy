@@ -1857,12 +1857,12 @@ class SharedRound:
         """Makes ``write``, perhaps cut from outside, and checks its answer."""
         write.calls += 1
         call = Try(write, {}, {})
-        for holder in write.holders:
-            self.enter(holder, call)
         starts = [len(self.history[number]) - 1 for number in range(2)]
 
         async def run() -> Any:
             _TRY.set(call)
+            for holder in write.holders:
+                self.enter(holder, call)
             with dynamoxy.deadline(limit) if limit is not None else contextlib.nullcontext():
                 return await self.make(write)
 
@@ -1876,7 +1876,8 @@ class SharedRound:
             running.cancel()
         await asyncio.wait([running])
         for holder in write.holders:
-            holder.calls.remove(call)
+            if call in holder.calls:  # not cancelled before it began
+                holder.calls.remove(call)
         outcome = self.outcome(call, running)
         self.trail.append(f"{write} (call {write.calls}): {type(outcome).__name__} {outcome!r:.150}")
         if not isinstance(outcome, Refused | Unknown):
@@ -1885,6 +1886,9 @@ class SharedRound:
             for holder in write.holders:
                 holder.cut.add(write.name)
         for holder in self.holders:
+            state = self.repository.schema.state(holder.instance)
+            if state.stored == self.stored[holder.number] and not state.behind:
+                self.learn(holder)
             self.coherent(holder, write)
         return outcome
 
@@ -1980,8 +1984,7 @@ class SharedRound:
             if holder.mixed:
                 continue
             state = self.repository.schema.state(holder.instance)
-            current = call.alone or state.stored == self.stored[holder.number]
-            if current and write.kind not in self.WHOLE and not state.behind:
+            if call.alone and write.kind not in self.WHOLE and not state.behind:
                 self.learn(holder)
             if write.kind in self.UPDATES:
                 if write.name in self.held(holder):
