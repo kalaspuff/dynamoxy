@@ -74,6 +74,8 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **A key given to `batch_get()` more than once is decoded once**, and the list holds the same instance in each of its places. The item was
   decoded anew for each repetition, so a client whose list of ids reached `batch_get()` could repeat the id of one large item
   to block the event loop and use up the process's memory. 0.9.1 and earlier have this: there, remove repeated ids first.
+- **A `TransportError` says what happened to the connection.** One that was closed in the middle of a request was reported as `TLS handshake
+  failed`. That is said only of a handshake that failed; a proxy that refuses, closes or cannot be reached is named instead of the endpoint.
 
 ## [0.9.1] - 2026-12-23
 

@@ -42,8 +42,8 @@ mistake as `where(a & b)` reached DynamoDB and raised `ValidationError`.
   classification stay. Table names are not personal data: events carry them already.
 * A transport error says what failed in one line: `cannot connect to <endpoint>: <cause>` for
   failures to connect (the innermost error of the chain, with `DNS lookup failed` or `TLS
-  handshake failed` when the chain says so), `the connection to <endpoint> failed: <cause>`
-  otherwise. The SDK's `Debug` rendering of the chain is left out, and is built only where its
+  handshake failed` when that is what failed, and the proxy named when it was the proxy), `the connection to
+  <endpoint> failed: <cause>` otherwise. The SDK's `Debug` rendering of the chain is left out, and is built only where its
   text decides the error's kind (credentials), not for every service error.
 
 ## Consequences
