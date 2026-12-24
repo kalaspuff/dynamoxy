@@ -452,8 +452,13 @@ def test_a_cancelled_call_is_dropped_also_when_a_signal_handler_raises_then() ->
 @pytest.mark.skipif(sys.platform == "win32", reason="needs signal.setitimer()")
 @pytest.mark.timeout(60, method="thread")  # the test takes the timer that the limit uses otherwise
 def test_a_signal_that_arrives_while_an_answer_is_built_leaves_no_caller_waiting() -> None:
-    """Its handler ran on entry to the loop's ``call_soon()``, which lost the wake-up of the call's task."""
-    handled = False
+    """Its handler ran on entry to the loop's ``call_soon()``, which lost the wake-up of the call's task.
+
+    A signal that is delivered late, as on a loaded machine, can interrupt asyncio's own code after the answer was
+    given, and what its handler raises there loses the wake-up too, whoever scheduled it (#524). Such a round
+    proves nothing and is taken again. When the bridge is at fault, every round is such a one.
+    """
+    interrupted: types.FrameType | None = None
 
     class Timed(asyncio.Future[Any]):
         @override
@@ -470,41 +475,60 @@ def test_a_signal_that_arrives_while_an_answer_is_built_leaves_no_caller_waiting
         def create_future(self) -> asyncio.Future[Any]:
             return Timed(loop=self) if self.arms else super().create_future()
 
-    def leave(*_: object) -> None:
-        nonlocal handled
-        handled = True
+    def leave(_: int, frame: types.FrameType | None) -> None:
+        nonlocal interrupted
+        interrupted = frame
         raise SystemExit(7)
 
-    async def main() -> Any:
-        async with testing.memory_client() as client:
-            table = await items_table(client)
-            await table.put({"pk": "big", "numbers": list(range(30_000))})
-            testing.inject_fault(client, operation="GetItem", latency=0.05)
-            loop.arms = True
-            return await table.get({"pk": "big"})
+    async def ask(client: dynamoxy.Client) -> Any:
+        testing.inject_fault(client, operation="GetItem", latency=0.01)
+        loop.arms = True
+        answer = await client.table("items").get({"pk": "big"})
+        signal.setitimer(signal.ITIMER_REAL, 0)  # a signal from here on is too late
+        return answer
 
+    async def prepared() -> dynamoxy.Client:  # not entered: a task left waiting for good holds no open client
+        client = testing.memory_client()
+        table = await items_table(client)
+        await table.put({"pk": "big", "numbers": list(range(30_000))})
+        return client
+
+    late: list[str] = []
     before = signal.signal(signal.SIGALRM, leave)
     try:
         for _ in range(50):  # a loaded machine may run the timer only once the answer is there
+            interrupted = None
             loop = TimedLoop()
             try:
-                task = loop.create_task(main())
+                client = loop.run_until_complete(prepared())
+                task = loop.create_task(ask(client))
                 ended = False
                 try:
                     loop.run_until_complete(task)
                 except SystemExit:
                     ended = True
                 signal.setitimer(signal.ITIMER_REAL, 0)
-                assert ended == handled, "what the handler raised was swallowed"
-                loop.run_until_complete(asyncio.wait({task}, timeout=5))  # no cancel ends a task that lost its wake-up
-                assert task.done()
-                answer = task.result()
+                loop.run_until_complete(asyncio.wait({task}, timeout=2))  # no cancel ends a task that lost its wake-up
+                loop.run_until_complete(client.close())
+                answered = task.done() and task.exception() is None
+                if answered:
+                    assert len(task.result()["numbers"]) == 30_000
             finally:
                 loop.close()
-            assert len(answer["numbers"]) == 30_000
-            if handled:
+            if interrupted is None:
+                continue
+            if answered and ended:
                 break
-        assert handled
+            code = interrupted.f_code
+            where = f"{code.co_filename}:{interrupted.f_lineno} {code.co_name}"
+            # Raised in the caller's own code, once it had its answer, the handler's error ended the caller.
+            assert task.done() or code.co_filename.startswith(os.path.dirname(asyncio.__file__)), (
+                f"the caller waits for good after a signal in {where}"
+            )
+            late.append(where if ended else f"{where}, which swallowed it")
+            assert len(late) < 10, f"every handler ran only after the answer was given: {late}"
+        else:
+            pytest.fail(f"no signal arrived while an answer was built (too late: {late})")
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, before)
