@@ -116,6 +116,7 @@ user = await users.get(User.user_id.eq("u1"), consistent=True)  # strongly consi
 user = await users.get_or_raise(User.user_id.eq("u1"))              # ItemNotFoundError
 order = await orders.get(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))
 # Any number of keys: the order is kept, and missing items are skipped.
+# A key given twice is read once: the list holds the same instance in both places.
 found = await users.batch_get([User.user_id.eq("u1"), User.user_id.eq("u2")])
 await users.refresh(user)                          # reload in place (consistent by default)
 ```
