@@ -1070,11 +1070,17 @@ class OptionalCodec[T](Codec[T | None]):
             return None
         result = self.inner.validate(value)
         if self._none_member is not None and result is self._none_member:
-            raise ValueError(f"{result} has the value None, which would read back as None and not as the member")
+            raise ValueError(self._reads_as_none(result))
         return result
+
+    @staticmethod
+    def _reads_as_none(member: Any) -> str:
+        return f"{member} has the value None, which would read back as None and not as the member"
 
     @override
     def encode(self, value: T | None) -> Any:
+        if value is not None and value is self._none_member:  # given to a path into a list or map: not validated
+            raise validation_error(self._reads_as_none(value))
         return None if value is None else self.inner.encode(value)
 
     @override

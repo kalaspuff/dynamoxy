@@ -821,6 +821,19 @@ def test_an_optional_enum_refuses_the_member_that_would_read_back_as_none() -> N
         codec.validate(Switch.OFF)
 
 
+def test_a_path_into_a_list_or_map_refuses_the_member_that_would_read_back_as_none() -> None:
+    class Panel(dynamoxy.Model, table="panels"):
+        name: Attr[str] = dynamoxy.partition_key()
+        row: Attr[list[Switch | None]] = dynamoxy.field(default_factory=list)
+        named: Attr[dict[str, Switch | None]] = dynamoxy.field(default_factory=dict)
+
+    for path in (Panel.row[0], Panel.named["a"]):
+        path.set(Switch.ON)
+        path.set(None)
+        with pytest.raises(dynamoxy.ValidationError, match=r"Switch\.OFF has the value None"):
+            path.set(Switch.OFF)
+
+
 def test_a_released_memoryview_is_a_validation_error() -> None:
     view = memoryview(b"x")
     view.release()
