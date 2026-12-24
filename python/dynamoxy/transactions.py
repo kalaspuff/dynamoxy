@@ -422,11 +422,11 @@ class Transaction:
                 # loaded since): the earlier one was applied when an item holds its id (ADR 0046).
                 try:
                     settled = await self._settled_items(error, plans, deletes=self._only_deletes(owners, plans))
-                except WriteOutcomeUnknownError:
-                    self._keep_pending(plans)
-                    raise
                 except IdempotentParameterMismatchError:
                     raise token_mismatch(error) from error  # applied and written since, or canceled: nothing tells
+                except BaseException:  # cut or failed as it looked: the earlier one may have been applied
+                    self._keep_pending(plans)
+                    raise
             except WriteOutcomeUnknownError as error:
                 try:
                     if self.token is None:

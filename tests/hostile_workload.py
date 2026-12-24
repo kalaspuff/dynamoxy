@@ -1535,6 +1535,7 @@ class Holder:
     #: give the instance an older item (ADR 0046): what it was told counts again once it was read by itself.
     mixed: bool = False
     cut: set[str] = dataclasses.field(default_factory=set)  # updates of it whose outcome its task was not told
+    missed: set[str] = dataclasses.field(default_factory=set)  # in flight as it was read: they may arrive after it
 
     def __str__(self) -> str:
         return f"{self.number} ({self.name})"
@@ -1905,7 +1906,8 @@ class SharedRound:
             self.answered(call, starts)
         elif isinstance(outcome, Unknown) and write.kind in self.UPDATES:
             for holder in write.holders:
-                holder.cut.add(write.name)
+                if write.name not in holder.missed:
+                    holder.cut.add(write.name)
         for holder in self.holders:
             state = self.repository.schema.state(holder.instance)
             if state.stored == self.stored[holder.number] and not state.behind:
@@ -1920,6 +1922,8 @@ class SharedRound:
             other.alone = call.alone = False
             if not self.versioned and (call.write.kind in loose or other.write.kind in loose):
                 holder.mixed = True
+        if all(other.write is not call.write for other in holder.calls):
+            holder.missed.discard(call.write.name)
         holder.calls.append(call)
         call.cut[holder.number] = set(holder.cut)
         if holder.mixed:
@@ -1984,6 +1988,7 @@ class SharedRound:
             if call.alone:
                 holder.mixed = False
             holder.cut.clear()  # it holds what they left, and knows nothing of one that arrives from now on
+            holder.missed = {other.write.name for other in holder.calls}
             holder.entries = set(self.entries(state.stored)) & set(self.held(holder))
             holder.marks = {name: getattr(holder.instance, name) for name in ("mark0", "mark1", "mark2")}
             return

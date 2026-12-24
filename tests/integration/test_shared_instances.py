@@ -1094,6 +1094,36 @@ async def test_a_save_after_a_cut_update_does_not_store_an_instance_that_never_s
     assert (tally.views, tally.clicks) == (1, 25)
 
 
+async def test_a_repeated_commit_cut_as_it_looks_for_the_first_is_settled_by_the_next_save(
+    client: dynamoxy.Client,
+) -> None:
+    """The first was applied, so the instance is a write behind its item: save() would undo it."""
+    await client.create_tables(NamedTally)
+    tallies = client.model(NamedTally)
+    await tallies.create(NamedTally(tally_id="t1", name="Ada"))
+    tally, other = [await tallies.get_or_raise(NamedTally.tally_id.eq("t1"), consistent=True) for _ in range(2)]
+    token = uuid.uuid4().hex
+
+    async def commit(instance: NamedTally, name: str) -> None:
+        async with client.transaction(token=token) as tx:
+            tx.update(instance, NamedTally.clicks.add(1), NamedTally.name.set(name))
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation in {"GetItem", "BatchGetItem"}:
+            raise asyncio.CancelledError
+        return await call_next(request)
+
+    await commit(other, "Grace")
+    remove = client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await commit(tally, "Joan")  # another request with the token: it reads what the first one left
+    remove()
+    tally.name = "Ada L."
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(NamedTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.name, stored.clicks) == ("Ada L.", 1)
+
+
 @pytest.mark.usefixtures("tables")
 async def test_an_instance_behind_stays_so_when_an_earlier_update_is_answered(client: dynamoxy.Client) -> None:
     """The answer holds nothing of the write whose item was not read back: a save() of it undid that write."""
