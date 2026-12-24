@@ -203,8 +203,8 @@ class BatchWriter:
                         # It would take the place of the item it was queued as, without a word.
                         if self._identity(repository._write_key(instance)) != self._identity(item):
                             raise validation_error(  # noqa: TRY301 - handled as any write refused before the request
-                                f"the key of an instance of {model.__name__} changed after put() queued it, and the "
-                                "flush writes an instance as it is then: put() a new instance, or a copy(), for each item"
+                                f"the key of an instance of {model.__name__} changed after put() queued it, "
+                                "and a flush writes it as it is then: put() a new instance, or a copy(), for each item"
                             )
                         if hooks.has("before_save", model):
                             await hooks.run("before_save", instance, repository._context("batch_put"))
