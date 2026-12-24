@@ -1083,7 +1083,7 @@ class Order(Model, table="app", entity="Order"):
   `entity=dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
   index key, declared `field(template="plan")`). Collections, `from_item()` and
   `streams.changes()` tell items apart the same way. Keep the old service's timestamp format
-  (`datetime_format="iso_z"` for `2026-05-01T12:00:00.000000Z`, a codec as below for whole seconds). Writes add `_wid`: where the old service
+  (`datetime_format="iso_z"` for `2026-05-01T12:00:00.000000Z`, a codec as below for whole seconds, for `created_at()` too: `Attr[Annotated[datetime, dynamoxy.UseCodec(Seconds())]]`). Writes add `_wid`: where the old service
   refuses unknown attributes, or a job run again must write equal items, declare the model with `write_ids=False` (costs: section 13).
 - Old items whose keys hold values that no attribute does (`sk = "EVT#<time>#<id>"`, no `time` attribute): declare
   the fields `at: Attr[datetime] = field(from_key=True)` with the usual key templates. They are read from the stored key
