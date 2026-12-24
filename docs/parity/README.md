@@ -554,7 +554,7 @@ Of PartiQL, `tests/integration/test_partiql_differential.py` leaves these out (i
 ### Open questions
 
 Run 5 answered what was open after round 8, but for two questions. `scripts/probe_backends.py` asks these in its next run
-on AWS (`restore`, `tokens` and `sizes`), where it can:
+on AWS (`restore`, `tokens`, `sizes` and `table_settings`), where it can:
 
 - which writes a restore to a time after the latest restorable one holds. The in-memory backend restores every
   write up to that time. Run 5 did not come to it;
@@ -565,6 +565,9 @@ on AWS (`restore`, `tokens` and `sizes`), where it can:
 - what the name behind a `#placeholder`, spaces and the values of a `DELETE` add to a transaction's payload;
 - whether a value over 400 KB is refused when the item would not store it (`if_not_exists` of an attribute that is there),
   and before the condition is evaluated. The in-memory backend does both;
+- how DynamoDB refuses the tags that its documentation rules out: a key with the reserved prefix `aws:`, an empty or too long one, other
+  characters (`tag_*`). The in-memory backend takes each of them;
+- how long the restore of a small table takes (`minutes_until_active`). `restore_backup()` and `restore_to()` wait for up to an hour;
 - how long DynamoDB takes to have backups of a new table. `enable_point_in_time_recovery()` and `create_backup()` wait for
   up to five minutes.
 

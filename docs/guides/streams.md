@@ -198,6 +198,48 @@ that does not fit its model, typed JSON that is not valid, a record that is not 
 Streams record (records of Kinesis Data Streams for DynamoDB are not supported), or a key that
 fits several models.
 
+### A record that never decodes
+
+An item that this version of a model cannot read (an older shape, or one that a newer version of the service stored) fails in
+the stream as well, also as the old image of a `MODIFY` that repaired it, as a `rewrite()` with `on_decode_error` does. Retrying does not help then: by default
+Lambda retries the record until it leaves the stream after 24 hours, and the shard's later records wait for it. Limit
+the retries of the event source mapping (`MaximumRetryAttempts`) and give it an on-failure destination, or put
+such a record aside yourself and go on. The iterator of `changes()` ends with the error, so give it one record at a time:
+
+<!-- example: setup
+from collections.abc import Mapping
+
+
+class Queue:
+    async def put(self, record: Mapping[str, Any]) -> None: ...
+
+
+dead_letters = Queue()
+-->
+
+```python
+async def handle_what_decodes(event: dict[str, list[dict[str, Any]]]) -> None:
+    for record in event["Records"]:
+        try:
+            changes = list(streams.changes(record, Order, client=client))  # one change, or none
+        except dynamoxy.StreamRecordError as error:
+            logger.error("record %s does not decode", error.sequence_number)
+            await dead_letters.put(record)  # keep it: the write it tells of is not handled
+            continue
+        for change in changes:
+            if change.event_name == "INSERT" and change.new is not None:
+                await count(change.new)
+```
+
+<!-- example: setup
+undecodable = stream_event(client.table_name("app"), {**Order(customer_id="c1", order_id="o2").to_item(), "counted_at": {"no": "time"}})
+placed = stream_event(client.table_name("app"), (await Order.create(client, customer_id="c1", order_id="o3")).to_item())
+await handle_what_decodes({"Records": [*undecodable["Records"], *placed["Records"]]})
+assert (await client.model(Customer).get_or_raise(Customer.customer_id.eq("c1"))).orders == 2
+-->
+
+Before a version that stores a new shape goes live, deploy stream handlers that read both.
+
 ## One item at a time
 
 To decode one image yourself:

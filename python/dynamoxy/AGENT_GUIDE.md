@@ -1240,6 +1240,9 @@ def handler(event: streams.StreamEvent, context: object) -> dict[str, list[dict[
 - One image: `client.model(User).from_item(dynamoxy.from_wire(image))` (bound) or
   `User.from_item(...)` (unbound); both refuse guard items and other models' items
   (`ItemDecodeError`).
+- `changes()` ends with the first record that does not decode (its old image counts too), and Lambda retries that record
+  until it expires, with the shard's later ones waiting: set `MaximumRetryAttempts` and an on-failure destination, or call
+  `changes(record, ...)` for each record and put aside what raises `StreamRecordError`.
 - Lambda delivers records at least once: make effects idempotent (section 12). A counter
   `add(1)` per record counts a redelivered record twice: write it in a transaction with a
   marker on the record's item, by key (`tx.update({"customer_id": ..., "order_id": ...},

@@ -8,6 +8,11 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Fixed
+
+- `streams.changes()` raises `StreamRecordError`, not a bare `TypeError`, for a record whose `eventName` is a list or a mapping. The streams guide says
+  how to go on after a record that never decodes, which holds up its shard for a day by default.
+
 ### Performance
 
 - Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, 37% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).

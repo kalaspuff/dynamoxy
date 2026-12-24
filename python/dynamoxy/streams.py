@@ -146,7 +146,8 @@ def changes(event: StreamEvent, *models: type[Any], client: Client | None = None
 
     Records of guard items and of entities not in ``models`` are skipped (see the module
     documentation). The models and the event are checked when this is called; each record when
-    the iterator reaches it, so the changes before a record that fails are processed first.
+    the iterator reaches it, so the changes before a record that fails are processed first. The iterator
+    ends with that error: to go on with the records after it, give ``changes()`` one record at a time.
 
     Args:
         event: A Lambda event (``{"Records": [...]}``), a list of records, or one record.
@@ -392,7 +393,7 @@ class _Router:
             )
         if not isinstance(data, Mapping):
             raise error("it has no 'dynamodb' object")
-        if event_name not in _EVENT_NAMES:
+        if not isinstance(event_name, str) or event_name not in _EVENT_NAMES:
             raise error(f"its eventName is {event_name!r}, not 'INSERT', 'MODIFY' or 'REMOVE'")
         table = _table_of(record.get("eventSourceARN"))
         group = self._group(table, error)

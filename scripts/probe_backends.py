@@ -856,6 +856,17 @@ async def table_settings(probe: Probe) -> None:
     await table.delete_table()
     await table.create(partition_key=("pk", "S"))
     probe.note("ttl_after_created_again", (await table.time_to_live()).status)
+    # Tags that DynamoDB's documentation rules out, one by one: the code and the message of each.
+    for label, tags in (
+        ("reserved", {"aws:team": "a"}),
+        ("empty_key", {"": "a"}),
+        ("empty_value", {"team": ""}),
+        ("character", {"team#1": "a"}),
+        ("long_key", {"k" * 129: "a"}),
+        ("long_value", {"team": "v" * 257}),
+        ("none", {}),
+    ):
+        await probe.fact(f"tag_{label}", table.tag(tags))
     await probe.table(
         "icm",
         partition_key=("pk", "S"),
@@ -1217,7 +1228,9 @@ async def restore(probe: Probe) -> None:
     if restored is None:
         return
     target = probe.client.table("recovered")
+    started = time.monotonic()
     await target.wait_until_active(timeout=WAIT)
+    probe.note("minutes_until_active", round((time.monotonic() - started) / 60, 1))
     found = {item["pk"] for item in await target.scan(consistent=True).all()}
     probe.note("holds_the_item_from_before", "before" in found)
     probe.note("writes_of_two_minutes_missing", [key for key in written if key not in found])
