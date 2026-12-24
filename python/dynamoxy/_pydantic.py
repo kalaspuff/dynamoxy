@@ -620,9 +620,8 @@ _LIMITS = frozenset({"min_length", "max_length", "pattern", "ge", "gt", "le", "l
 #: Keys of a core schema that change no value.
 _NO_CHANGE = frozenset({"type", "strict", "metadata", "ref", "serialization", "max_digits", "decimal_places"})
 #: ``^...$`` of what Rust's syntax and Python's read alike: no alternatives, no class within a class, few escapes.
-_WHOLE_PATTERN = re.compile(
-    r"\^((?:\\[dDwW.\-+]|\[\^?(?:[^\]\[\\&~^-]|-(?!-)|\\[dDwW.\-])+\]|[^\\\[\]|()^$]|\((?:\?:)?|\))*)\$"
-)
+#: Each character fits one branch, so that no pattern makes it backtrack.
+_WHOLE_PATTERN = re.compile(r"\^((?:\\[dDwW.\-+]|\[\^?(?:[^\]\[\\&~^-]|-(?!-)|\\[dDwW.\-])+\]|[^\\\[\]|^$])*)\$")
 #: ``a?+``: any number of ``a`` in Rust's syntax, at most one in Python's.
 _REPEATED_TWICE = re.compile(r"[*+?}]\+")
 

@@ -554,3 +554,13 @@ def test_a_declaration_is_checked_in_no_time() -> None:
         except TypeError:
             continue
     assert time.perf_counter() - started < 10
+
+
+def test_a_long_pattern_of_pydantic_is_read_in_no_time() -> None:
+    from dynamoxy._pydantic import _WHOLE_PATTERN
+
+    started = time.perf_counter()
+    for repeated in ("?:(", "(?:", "[a-", "a-", r"\d", "[a]"):
+        assert _WHOLE_PATTERN.fullmatch("^(" + repeated * 5_000) is None
+    assert _WHOLE_PATTERN.fullmatch("^(?:[a-z0-9_-]{2})+$") is not None
+    assert time.perf_counter() - started < 5
