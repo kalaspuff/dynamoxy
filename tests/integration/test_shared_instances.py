@@ -500,8 +500,9 @@ async def answered_in_turns(
 
 @pytest.mark.parametrize("model", [Tally, LabelledTally])
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+@pytest.mark.parametrize("upsert", [False, True])
 async def test_a_save_after_two_updates_at_once_undoes_neither(
-    client: dynamoxy.Client, model: Any, order: tuple[int, int]
+    client: dynamoxy.Client, model: Any, upsert: bool, order: tuple[int, int]
 ) -> None:
     """The answers come in any order: the later one may be of the update that was applied first."""
     await client.create_tables(model)
@@ -509,10 +510,17 @@ async def test_a_save_after_two_updates_at_once_undoes_neither(
     tally = await tallies.create(model(tally_id="t1"))
     await answered_in_turns(
         client,
-        [lambda: tallies.update(tally, model.views.add(1)), lambda: tallies.update(tally, model.clicks.add(1))],
+        [
+            lambda: tallies.update(tally, model.views.add(1), upsert=upsert),
+            lambda: tallies.update(tally, model.clicks.add(1), upsert=upsert),
+        ],
         order,
     )
     assert (tally.views, tally.clicks) == (1, 1)
+    held = (tally.label, tally.updated_at) if model is LabelledTally else None
+    if model is LabelledTally:
+        stored = await tallies.get_or_raise(model.tally_id.eq("t1"), consistent=True)
+        assert held == (stored.label, stored.updated_at) == ("1/1", stored.updated_at)
     await tallies.save(tally)
     stored = await tallies.get_or_raise(model.tally_id.eq("t1"), consistent=True)
     assert (stored.views, stored.clicks) == (1, 1)
@@ -557,6 +565,44 @@ async def test_an_instance_behind_stays_so_for_answers_of_earlier_updates(client
     await tallies.save(tally)
     stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
     assert (stored.views, stored.clicks) == (2 + (ends == "update"), 1)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_refresh_answered_after_an_instance_fell_behind_reads_again(client: dynamoxy.Client) -> None:
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    refreshing: list[asyncio.Future[Any]] = []
+    read, answer = asyncio.Event(), asyncio.Event()
+
+    async def held(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if refreshing and asyncio.current_task() is refreshing[0] and not read.is_set():
+            read.set()
+            await answer.wait()
+        return response
+
+    client.use(held)
+    late_planned, first_answered = asyncio.Event(), asyncio.Event()
+
+    async def in_turn(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "UpdateItem" and asyncio.current_task() is late:
+            late_planned.set()
+            await first_answered.wait()
+            refreshing.append(asyncio.ensure_future(tallies.refresh(tally)))
+            await read.wait()
+        return await call_next(request)
+
+    client.use(in_turn)
+    late = asyncio.ensure_future(tallies.update(tally, Tally.views.add(1)))
+    await late_planned.wait()
+    await tallies.update(tally, Tally.views.add(1))
+    first_answered.set()
+    await late
+    answer.set()
+    await refreshing[0]
+    assert tally.views == 2
+    await tallies.save(tally)
+    assert (await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)).views == 2
 
 
 @pytest.mark.usefixtures("tables")
@@ -634,9 +680,13 @@ async def test_a_save_after_updates_at_once_undoes_none_or_is_refused(shared: bo
                 # A transaction is not planned again when the label changed meanwhile: it is refused, and made nothing.
                 refusals = dynamoxy.ConditionalCheckFailedError, dynamoxy.TransactionCanceledError
                 with contextlib.suppress(*refusals):
-                    match chance.choice(["update", "update", "token", "transaction"]):
+                    match chance.choice(["update", "update", "upsert", "token", "transaction", "refresh"]):
                         case "update":
                             await tallies.update(tally, action)
+                        case "upsert":
+                            await tallies.update(tally, action, upsert=True)
+                        case "refresh":
+                            await tallies.refresh(tally)
                         case "token":
                             await tallies.update(tally, action, token=f"{chance.random()}")
                         case _:

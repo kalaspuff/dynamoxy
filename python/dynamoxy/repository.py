@@ -465,7 +465,7 @@ class _WritePlan:
         self.needs_item: bool = False
         # The version an update stores, of an instance or not; one sent again stores another (_same_version).
         self.stores_version: str | None = None
-        # An update of an instance: its actions with those that dynamoxy added, and the item and ModelState.sets that
+        # An update of an instance: its caller's actions, and the item and ModelState.sets that
         # it was planned from, by which its answer is compared with others that came first.
         self.actions: Sequence[UpdateAction] = ()
         self.base: dict[str, Any] | None = None
@@ -1009,13 +1009,15 @@ class Repository[M]:
         pending = list(state.pending or ()) if state is not None else []
         reads = 0
         while True:
-            held = (state.stored, state.pending) if state is not None else (None, None)
+            held = (state.stored, state.pending, state.reads) if state is not None else (None, None, None)
             item = await self._get_raw(key, consistent=consistent)
             # Another task that shares the instance wrote it meanwhile (answered, or cut): what was read may be
             # older, and older values must not replace what the instance holds. It is read again, unless the instance
-            # holds just what was read (another refresh()).
+            # holds just what was read (another refresh()), or once it fell behind meanwhile: then it does not hold it.
             overtaken = state is not None and (
-                state.pending != held[1] or (state.stored != held[0] and state.stored != item)
+                state.pending != held[1]
+                or (state.stored != held[0] and state.stored != item)
+                or (state.behind and state.reads is not held[2])
             )
             reads += 1
             if not overtaken or reads >= _REPLANS:
@@ -1035,7 +1037,7 @@ class Repository[M]:
             _drop_pending(state, pending)
             if not overtaken:
                 self._stand_on(instance, state.pending or ())
-            elif self.schema.version_field is not None:
+            elif behind or self.schema.version_field is not None:
                 self._fall_behind(instance)  # other tasks kept writing it: what was read last may be older too
         elif behind:
             self._fall_behind(instance)
@@ -3014,7 +3016,7 @@ class Repository[M]:
             write.planned_on = held_reads
             write.new_version = stored_version
             write.owner, write.puts = instance, puts
-            write.actions, write.base, write.sets_before = actions_list, held_item, held_sets
+            write.actions, write.base, write.sets_before = actions_list[: len(actions)], held_item, held_sets
             write.snapshot = _first_snapshot(state, write_id, snapshot)
             write.called = called
         return write
