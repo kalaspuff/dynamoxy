@@ -309,6 +309,80 @@ async def test_a_default_that_each_read_makes_anew_is_stored_with_the_key_that_i
     assert (await tickets.verify_unique()).ok
 
 
+class Badge(Model, table="missing-defaults-badge"):
+    user_id: Attr[str] = partition_key()
+    name: Attr[str]
+    note: Attr[str | None] = field(default=None)
+    ref: Attr[str] = field(default_factory=new_id, unique=True)
+    serial: Attr[str] = field(default_factory=new_id, unique=True)
+    label: Attr[str] = field(template="L#{name}#{ref}")
+    code: Attr[str] = field(template="C#{ref}")
+    pair: Attr[str] = field(template="P#{ref}#{serial}", unique=True)
+    last: Attr[str] = field(template="S#{serial}")
+
+
+class PydanticBadge(PydanticModel, table="missing-defaults-badge-pydantic"):
+    user_id: Annotated[str, dynamoxy.PartitionKey()]
+    name: str
+    note: str | None = None
+    ref: Annotated[str, dynamoxy.Unique()] = pydantic.Field(default_factory=new_id)
+    serial: Annotated[str, dynamoxy.Unique()] = pydantic.Field(default_factory=new_id)
+    label: Annotated[str | None, dynamoxy.Template("L#{name}#{ref}")] = None
+    code: Annotated[str | None, dynamoxy.Template("C#{ref}")] = None
+    pair: Annotated[str | None, dynamoxy.Template("P#{ref}#{serial}"), dynamoxy.Unique()] = None
+    last: Annotated[str | None, dynamoxy.Template("S#{serial}")] = None
+
+
+async def upsert(client: dynamoxy.Client, model: Any, user: Any) -> None:
+    await client.model(model).update(user, F("name").set("new"), upsert=True)
+
+
+@pytest.mark.parametrize("model", [Badge, PydanticBadge])
+@pytest.mark.parametrize("update", [*UPDATES, upsert, save], ids=lambda update: update.__name__)
+async def test_a_unique_value_made_anew_is_stored_with_its_guard_and_with_all_that_is_made_of_it(
+    client: dynamoxy.Client, model: Any, update: Update
+) -> None:
+    """The update stores ``ref`` for ``label``: ``code`` and ``pair`` need it too, and with ``pair`` ``serial``."""
+    if update is of_an_instance_made_here:
+        pytest.skip("as by key")
+    await client.ensure_tables(model)
+    badges, user_id = client.model(model), uuid.uuid4().hex
+    await badges.table.put({"user_id": user_id, "name": "old"})
+    badge = await badges.get_or_raise({"user_id": user_id}, consistent=True)
+    await update(client, model, badge)
+
+    item = await raw(client, model, user_id)
+    ref, serial = item["ref"], item["serial"]
+    assert (item["label"], item["code"]) == (f"L#new#{ref}", f"C#{ref}")
+    assert (item["pair"], item["last"]) == (f"P#{ref}#{serial}", f"S#{serial}")
+    assert (await badges.verify_unique()).ok
+    for taken in ({"ref": ref}, {"serial": serial}):
+        with pytest.raises(dynamoxy.UniqueConstraintError):
+            await badges.create(model(user_id=uuid.uuid4().hex, name="other", **taken))
+    # The guards follow the item from now on.
+    await badges.update({"user_id": user_id}, F("ref").set(new_ref := new_id()))
+    assert (await raw(client, model, user_id))["pair"] == f"P#{new_ref}#{serial}"
+    await badges.delete({"user_id": user_id})
+    assert (await badges.verify_unique()).ok
+    await badges.create(model(user_id=uuid.uuid4().hex, name="other", ref=ref, serial=serial))
+
+
+async def test_a_unique_value_made_anew_that_another_item_has_is_refused(client: dynamoxy.Client) -> None:
+    class Seat(Model, table="missing-defaults-seat"):
+        user_id: Attr[str] = partition_key()
+        name: Attr[str]
+        ref: Attr[str] = field(default_factory=lambda: "same", unique=True)
+        label: Attr[str] = field(template="L#{name}#{ref}")
+
+    await client.ensure_tables(Seat)
+    seats = client.model(Seat)
+    await seats.create(Seat(user_id="1", name="first"))
+    await seats.table.put(before := {"user_id": "2", "name": "old", "label": "L#old#?"})
+    with pytest.raises(dynamoxy.UniqueConstraintError):
+        await seats.update({"user_id": "2"}, Seat.name.set("new"))
+    assert await raw(client, Seat, "2") == before
+
+
 async def test_a_made_default_that_the_field_refuses_is_not_stored(client: dynamoxy.Client) -> None:
     class Checked(Model, table="missing-defaults-checked"):
         user_id: Attr[str] = partition_key()

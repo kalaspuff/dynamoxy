@@ -15,7 +15,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   from which `remove()` took it. An `update()`, `patch()` or update in a transaction of another field of the template then removed the derived attribute without an error: an index on it lost the item,
   and the value of a `unique` one was free for others. 0.9.1 has this. The template now gets what the item reads as, as in `save()`:
   - A fixed default is rendered, and is not stored in its own field.
-  - A default that each read makes anew (`uuid4`, a function of yours) is stored with the attribute that is made of it, and so is a missing `created_at()`.
+  - A default that each read makes anew (`uuid4`, a function of yours) is stored with the attributes that are made of it, and with its guard item when it is `unique`. So is a missing `created_at()`.
   - When the item lacks a required field of the template, `ItemDecodeError` is raised and nothing is written.
   - An upsert of a loaded instance that fills in such a field renders the derived attributes of it.
 

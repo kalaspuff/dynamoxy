@@ -3213,7 +3213,23 @@ class Repository[M]:
             if stored_old is None:
                 known.update(self._key_field_values(key))  # a template may use them; a created item has them
             else:
-                actions_list.extend(self._read_missing(instance, stored_old, actions_list, derived_specs, known, now))
+                while storing := self._read_missing(instance, stored_old, actions_list, derived_specs, known, now):
+                    # Changes of the item like those of the caller's actions: a unique value needs its guard,
+                    # and the other attributes that are made of these fields are rendered too.
+                    actions_list.extend(storing.values())
+                    for spec in schema.unique_fields:
+                        if spec.name in storing:
+                            literals[spec.name] = known[spec.name]
+                            unique_touched.append(spec)
+                    for spec in schema._derived:
+                        if (
+                            spec.role is None
+                            and spec not in derived_specs
+                            and not storing.keys().isdisjoint(spec.template.fields)  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+                        ):
+                            derived_specs.append(spec)
+                            if spec.unique:
+                                unique_touched.append(spec)
             for spec in derived_specs:
                 rendered = schema.render_template(spec, known)
                 schema.check_key_values({spec.attribute: rendered})
@@ -3371,14 +3387,14 @@ class Repository[M]:
         derived: Iterable[FieldSpec],
         known: dict[str, Any],
         now: Any,
-    ) -> list[UpdateAction]:
+    ) -> dict[str, UpdateAction]:
         """Adds to ``known`` what the ``stored`` item reads as in the fields that ``derived`` need and it lacks (#526).
 
         It was stored before the model had the field, or an update removed the attribute. ``save()`` renders such a
         default too. ``known`` holds the values of the item after ``actions``, by field.
 
         Returns:
-            The actions that store the values which another read would make anew (``uuid4``, a function of the
+            By field, the actions that store the values which another read would make anew (``uuid4``, a function of the
             application's, ``created_at``): the item would read another one than its key has. A fixed default stays
             out of the item, as an update stores what its actions name, and is read again from it.
 
@@ -3395,11 +3411,11 @@ class Repository[M]:
             if spec.name in names - known.keys() and (spec is created_at or spec.empty() is MISSING)
         ]
         if not missing:  # what reads as None or an empty set has no text in a key
-            return []
+            return {}
         read = schema.decode(self._evaluate(stored, actions))
         state = schema.state(instance) if instance is not None else None
         made = state.made[1] if state is not None and state.made is not None and state.made[0] is state.stored else {}
-        storing: list[UpdateAction] = []
+        storing: dict[str, UpdateAction] = {}
         for spec in missing:
             if spec is created_at:
                 value = schema.automatic_time(spec, now)
@@ -3415,9 +3431,8 @@ class Repository[M]:
                     raise validation_error(
                         f"{model}.{spec.name}: {error}", [FieldError(spec.name, str(error), value)]
                     ) from None
-                storing.append(
-                    UpdateAction("SET", schema._path(spec.attribute), Value(schema.encode_field(spec, value)))
-                )
+                encoded = Value(schema.encode_field(spec, value))
+                storing[spec.name] = UpdateAction("SET", schema._path(spec.attribute), encoded)
             known[spec.name] = value
         return storing
 
