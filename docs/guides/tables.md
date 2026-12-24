@@ -153,7 +153,8 @@ await table.delete_backup(backup.arn)
 DynamoDB has no backups of a new table for a while after it is active, and refuses both
 `enable_point_in_time_recovery()` and `create_backup()` until then. They wait for it, for up to five
 minutes or until the end of a `dynamoxy.deadline()` block, and then raise `BackupError`
-(`ContinuousBackupsUnavailableException`): nothing was changed, so call them again later.
+(`ContinuousBackupsUnavailableException`): nothing was changed, so call them again later. A
+`total_timeout` limits each of their requests, not the wait.
 
 Restores create new tables; indexes and settings come from the backup, but TTL, tags, streams
 and auto scaling must be configured again. A point-in-time restore reads the table as it was at

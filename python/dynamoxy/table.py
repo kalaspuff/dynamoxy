@@ -1007,7 +1007,8 @@ class Table:
         """Enables point-in-time recovery (1-35 days of history, 35 by default).
 
         DynamoDB prepares the backups of a new table for a while after the table is active, and refuses this until
-        then: the call waits for that, for up to five minutes.
+        then: the call waits for that, for up to five minutes. ``RetryPolicy(total_timeout=...)``
+        limits each request of it, not the wait.
 
         Raises:
             BackupError: The table's backups are still not available after five minutes, or by the end of a
