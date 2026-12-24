@@ -995,6 +995,7 @@ _REGISTRY: dict[tuple[str, str], type[Any]] = {}
 _TYPE_ATTRIBUTES: dict[tuple[str, str], str] = {}
 #: Guards _REGISTRY, _TYPE_ATTRIBUTES, _PREFIXES and _registrations: models may be declared in one
 #: thread while another reads (free-threaded Python runs them at once). Readers iterate snapshots.
+#: Also decides which schema of a model stays when several threads use the model first at once.
 _REGISTRY_LOCK = threading.Lock()
 #: Counts the registrations of models: what depends on the other models of a table (what they
 #: claim of the items of a model without an entity, see :meth:`ModelSchema.rest_claims`) is
@@ -3010,7 +3011,11 @@ def schema_of(model: type[Any]) -> ModelSchema:
             raise TypeError(f"{model!r} is not a dynamoxy model (subclass dynamoxy.Model or dynamoxy.PydanticModel)")
     else:
         schema = builder()
-    type.__setattr__(model, "__dynamoxy_schema__", schema)
+    with _REGISTRY_LOCK:  # not held while a schema is built: that runs code of the application (annotations)
+        existing = model.__dict__.get("__dynamoxy_schema__")
+        if existing is not None:
+            return existing  # of another thread, whose first use came at the same time
+        type.__setattr__(model, "__dynamoxy_schema__", schema)
     return schema
 
 
@@ -3269,8 +3274,9 @@ def collect_hooks(model: type[Any]) -> tuple[list[Callable[[Any], None]], dict[H
     # Every attribute name, base classes first; the most derived definition wins (like lookup).
     # The library's own base classes declare no hooks: only names that models define are looked
     # up (a model that redefines one of their names still has it in its own namespace).
+    # Copies: another thread's first use of the model adds the schema to the class meanwhile.
     names = dict.fromkeys(
-        name for klass in reversed(model.__mro__) if klass not in LIBRARY_BASES for name in vars(klass)
+        name for klass in reversed(model.__mro__) if klass not in LIBRARY_BASES for name in vars(klass).copy()
     )
     for name in names:
         value = inspect.getattr_static(model, name)

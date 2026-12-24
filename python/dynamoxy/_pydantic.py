@@ -737,7 +737,8 @@ def _build(model: type[BaseModel], options: ModelOptions) -> ModelSchema:
     validators, hooks = collect_hooks(model)
     declarations = []
     for klass in reversed(model.__mro__):
-        declarations.extend(value for value in vars(klass).values() if isinstance(value, _IndexDeclaration))
+        # A copy: another thread's first use of the model adds the schema to the class meanwhile.
+        declarations.extend(value for value in vars(klass).copy().values() if isinstance(value, _IndexDeclaration))
     unique_declarations = {declaration.name: declaration for declaration in declarations}
     return ModelSchema(
         model,

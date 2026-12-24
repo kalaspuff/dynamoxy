@@ -212,6 +212,8 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - The in-memory backend answers as DynamoDB did on 2026-12-24: it takes an update whose value comes within a few bytes of 400 KB when the
   item stays under it, counts an expression toward a transaction's 4 MB as its text and its values, lets items of exactly 1 MiB reach the
   limit of a partition in `BatchGetItem`, and leaves the token of a transaction unused when a put gives an index key the wrong type.
+- The first use of a model by several threads at once no longer fails with `RuntimeError: dictionary changed size during iteration`, on ordinary
+  Python as on free-threaded builds.
 - A dict that another thread changes while it is converted is written as it was when its conversion began. Members
   could be left out or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch.
 - **`sys.exit()` in a signal handler ends the process also when it is raised while dynamoxy answers calls.** What a handler raises in the moment the event

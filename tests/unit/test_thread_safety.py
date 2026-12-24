@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import sys
 import threading
-from typing import Any
+from collections.abc import Iterator
+from typing import Annotated, Any
+
+import pytest
 
 import dynamoxy
 from dynamoxy import Attr, Model, events, partition_key, sort_key, testing
@@ -117,3 +121,56 @@ async def test_a_model_without_an_entity_reads_beside_more_than_100_entity_model
         "Many149",
     ]
     assert len(await collection.scan().all()) == 3
+
+
+@pytest.fixture
+def eager_threads() -> Iterator[None]:
+    """Threads take turns after every few instructions, as they may at any time."""
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    yield
+    sys.setswitchinterval(interval)
+
+
+def new_model() -> type[Any]:
+    class User(Model, table="thread-safety-new"):
+        pk: Attr[str] = partition_key()
+        email: Attr[str]
+        by_email = dynamoxy.GlobalIndex("by_email", partition_key="email")
+
+        @dynamoxy.before_save
+        def lower(self) -> None:
+            self.email = self.email.lower()
+
+    return User
+
+
+def new_pydantic_model() -> type[Any]:
+    class User(dynamoxy.PydanticModel, table="thread-safety-new"):
+        pk: Annotated[str, dynamoxy.PartitionKey()]
+        email: str
+        by_email = dynamoxy.GlobalIndex("by_email", partition_key="email")
+
+    return User
+
+
+@pytest.mark.parametrize("declare", [new_model, new_pydantic_model])
+def test_threads_that_use_a_new_model_at_once_share_one_schema(eager_threads: None, declare: Any) -> None:
+    for _ in range(60):
+        model = declare()
+        found: list[Any] = []
+        start = threading.Barrier(6)
+
+        def use(model: type[Any] = model, found: list[Any] = found, start: threading.Barrier = start) -> None:
+            start.wait()
+            try:
+                found.append(schema_of(model))
+            except Exception as error:  # "dictionary changed size during iteration"
+                found.append(error)
+
+        threads = [threading.Thread(target=use) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert found == [schema_of(model)] * 6
