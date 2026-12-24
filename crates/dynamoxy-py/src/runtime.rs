@@ -419,7 +419,10 @@ impl Port {
             if let Some((_, canceller)) = entry {
                 let _ = future.call_method1(intern!(py, "remove_done_callback"), (canceller,));
             }
-            if let Err(error) = resolve(future, outcome) {
+            // The handler of a signal that arrived meanwhile runs here: what it raises on entry to the loop's
+            // `call_soon()`, before that has queued anything, would lose the future's callbacks for good.
+            let signals = py.check_signals();
+            if let Err(error) = resolve(future, outcome).and(signals) {
                 raised = Some(error);
                 break;
             }

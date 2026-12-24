@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -337,7 +338,53 @@ def test_what_a_signal_handler_raises_while_calls_are_answered_ends_the_loop(sch
     finally:
         loop.close()
     assert [answer["n"] for answer in answers[:5]] == [1] * 5
-    assert len(answers[5]["Items"] if isinstance(answers[5], dict) else answers[5]) > 0
+    assert len(answers[5][0]["items"]) == 20_000
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs signal.setitimer()")
+def test_a_signal_that_arrives_while_an_answer_is_built_leaves_no_caller_waiting() -> None:
+    """Its handler ran on entry to the loop's ``call_soon()``, which lost the wake-up of the call's task."""
+
+    class Timed(asyncio.Future[Any]):
+        @override
+        def cancelled(self) -> bool:  # what the bridge asks before it builds an answer, for some milliseconds
+            if loop.arms:
+                loop.arms = False
+                signal.setitimer(signal.ITIMER_REAL, 0.0002)
+            return super().cancelled()
+
+    class TimedLoop(asyncio.SelectorEventLoop):
+        arms = False
+
+        @override
+        def create_future(self) -> asyncio.Future[Any]:
+            return Timed(loop=self) if self.arms else super().create_future()
+
+    def leave(*_: object) -> None:
+        raise SystemExit(7)
+
+    async def main() -> Any:
+        async with testing.memory_client() as client:
+            table = await items_table(client)
+            await table.put({"pk": "big", "numbers": list(range(30_000))})
+            testing.inject_fault(client, operation="GetItem", latency=0.005)
+            loop.arms = True
+            return await table.get({"pk": "big"})
+
+    loop = TimedLoop()
+    before = signal.signal(signal.SIGALRM, leave)
+    try:
+        task = loop.create_task(main())
+        with pytest.raises(SystemExit):
+            loop.run_until_complete(task)
+        loop.run_until_complete(asyncio.wait({task}, timeout=5))  # a lost wake-up leaves a task that no cancel ends
+        assert task.done()
+        answer = task.result()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+        loop.close()
+    assert len(answer["numbers"]) == 30_000
 
 
 def test_loops_without_add_reader_are_woken_threadsafe() -> None:
