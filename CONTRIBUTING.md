@@ -77,6 +77,29 @@ A failure names its seed and the calls that led to it. The seed decides the oper
 faults, not how tasks and threads interleave, so a race may need several runs of it: write what the
 calls show as a step-by-step test with a middleware or `inject_fault()` first, then fix the library.
 
+## What a call costs
+
+The job "Instructions per call" ([cost.yml](.github/workflows/cost.yml)) counts the instructions of a dozen
+common calls on the in-memory backend, with a pull request and with what it is merged into, on one
+machine. It fails when a call takes over 2% more in each of three measurements, or leaves more
+objects to the garbage collector, and names the call. Look first whether the work is needed on
+every call (a check that can be made once per model, a value computed twice). Where it is, accept it
+with a line in the message of a commit, which the failure spells out; an empty commit will do:
+
+```sh
+git commit --allow-empty -m "chore: accept what the check costs" -m "Costs-more: get() +5% (checks each item's type)"
+```
+
+To see the numbers on Linux, with `valgrind` installed and the other version's package, native
+module included, in a directory of its own:
+
+```sh
+uv run python scripts/count_instructions.py check ../main/python
+```
+
+It counts neither the AWS SDK (`cargo bench -p dynamoxy-core --bench aws_adapter -- instructions`
+does) nor what the kernel and waiting cost (`scripts/benchmark.py` measures time).
+
 ## Fuzzing
 
 Input that dynamoxy parses but does not control, such as cursors web clients send back,
