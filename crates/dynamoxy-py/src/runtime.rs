@@ -476,13 +476,17 @@ fn ends_loop(py: Python<'_>, error: &PyErr) -> bool {
 /// loop scheduled the future's callbacks.
 fn resolve(future: &Bound<'_, PyAny>, outcome: PyResult<Py<PyAny>>) -> PyResult<()> {
     let py = future.py();
-    let resolved = match outcome {
-        Ok(value) => future.call_method1(intern!(py, "set_result"), (value,)),
-        Err(error) => future.call_method1(intern!(py, "set_exception"), (error.into_value(py),)),
+    let (method, answer) = match outcome {
+        Ok(value) => (intern!(py, "set_result"), value),
+        Err(error) => (intern!(py, "set_exception"), error.into_value(py).into_any()),
     };
-    match resolved {
+    match future.call_method1(method, (&answer,)) {
         Ok(_) => Ok(()),
-        Err(error) if ends_loop(py, &error) => Err(error),
+        Err(error) if ends_loop(py, &error) => {
+            // Raised before the future was done, it would leave its caller waiting; a future that is done refuses this.
+            let _ = future.call_method1(method, (answer,));
+            Err(error)
+        }
         // Cancelled, or its loop is closed: nobody waits for it.
         Err(_) => Ok(()),
     }

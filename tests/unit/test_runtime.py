@@ -341,7 +341,7 @@ def test_what_a_signal_handler_raises_while_calls_are_answered_ends_the_loop(sch
     assert len(answers[5][0]["items"]) == 20_000
 
 
-@pytest.mark.parametrize("asked", ["cancelled", "remove_done_callback"])
+@pytest.mark.parametrize("asked", ["cancelled", "remove_done_callback", "set_result", "set_exception"])
 @pytest.mark.parametrize("raised", [SystemExit(7), KeyboardInterrupt()], ids=repr)
 def test_what_a_signal_handler_raises_in_a_future_of_a_call_ends_the_loop(asked: str, raised: BaseException) -> None:
     """A handler may run in a future whose methods are Python: that was taken for "cancelled", and the call was lost."""
@@ -364,6 +364,16 @@ def test_what_a_signal_handler_raises_in_a_future_of_a_call_ends_the_loop(asked:
             self.interrupt("remove_done_callback")
             return super().remove_done_callback(function)
 
+        @override
+        def set_result(self, result: Any, /) -> None:
+            self.interrupt("set_result")
+            super().set_result(result)
+
+        @override
+        def set_exception(self, exception: Any, /) -> None:
+            self.interrupt("set_exception")
+            super().set_exception(exception)
+
     class InterruptedLoop(asyncio.SelectorEventLoop):
         interrupts = own = False
 
@@ -374,12 +384,13 @@ def test_what_a_signal_handler_raises_in_a_future_of_a_call_ends_the_loop(asked:
     async def main() -> list[Any]:
         async with testing.memory_client() as client:
             table = await items_table(client)
+            key = {"unknown": "a"} if asked == "set_exception" else {"pk": "a"}
             testing.inject_fault(client, operation="GetItem", latency=0.05, times=3)
             loop.own = True
-            calls = [asyncio.ensure_future(table.get({"pk": "a"})) for _ in range(3)]
+            calls = [asyncio.ensure_future(table.get(key)) for _ in range(3)]
             await asyncio.sleep(0)
             loop.own, loop.interrupts = False, True
-            return await asyncio.gather(*calls)
+            return await asyncio.gather(*calls, return_exceptions=True)
 
     loop = InterruptedLoop()
     try:
@@ -389,7 +400,11 @@ def test_what_a_signal_handler_raises_in_a_future_of_a_call_ends_the_loop(asked:
         assert asks == [asked]
         loop.run_until_complete(asyncio.wait({task}, timeout=20))
         assert task.done(), "a call was never answered"
-        assert [answer["n"] for answer in task.result()] == [1] * 3
+        answers = task.result()
+        if asked == "set_exception":
+            assert [type(answer) for answer in answers] == [dynamoxy.ValidationError] * 3
+        else:
+            assert [answer["n"] for answer in answers] == [1] * 3
     finally:
         loop.close()
 
