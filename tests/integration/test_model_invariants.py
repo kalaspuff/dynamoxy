@@ -608,6 +608,24 @@ class MemberMachine(InvariantMachine):
         assert is_partial(member)
         return Held(self.label(f"partial {member_id} {sorted(fields)}"), member)
 
+    @rule(
+        target=held,
+        member_id=st.sampled_from(IDS),
+        fields=st.sampled_from(({"name"}, {"visits"}, {"name", "version"})),
+        theirs=st.sampled_from(NAMES),
+        ours=st.sampled_from(NAMES),
+        saves=st.booleans(),
+    )
+    def update_a_projection(self, member_id: str, fields: set[str], theirs: str, ours: str, saves: bool) -> Held:
+        """An update of a partial instance whose name was assigned, and perhaps changed by another writer since."""
+        held = self.project(member_id, fields)
+        self.attempt(Operation([Step("update", member_id, chosen=(Action("set_name", theirs),))]))
+        held.instance.name = ours
+        self.attempt(Operation([self.instance_step("update", held, chosen=(Action("increment", 1),))]))
+        if saves:
+            self.attempt(Operation([self.instance_step("save", held)]))
+        return held
+
     @rule(held=held)
     def refresh(self, held: Held) -> None:
         member = held.instance
