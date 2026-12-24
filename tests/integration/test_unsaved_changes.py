@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import gc
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
@@ -437,3 +439,209 @@ async def test_a_change_of_a_projected_instance_can_be_saved_unless_another_writ
         await users.save(user)
     now = await users.get_or_raise(VersionedProfile.user_id.eq("u1"), consistent=True)
     assert now.name == ("Grace" if read == "name" else "Joan")
+
+
+class Cut:
+    """Cuts a write once it was applied (:meth:`after`) or before it is sent (:meth:`before`)."""
+
+    def __init__(self, client: dynamoxy.Client) -> None:
+        self.end = ""
+        client.use(self)
+
+    async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if not self.end or request.operation not in ("PutItem", "UpdateItem", "TransactWriteItems"):
+            return await call_next(request)
+        if self.end == "after":
+            await call_next(request)  # one that is refused is made again
+        self.end = ""
+        raise asyncio.CancelledError
+
+    async def after(self, call: Awaitable[Any]) -> None:
+        self.end = "after"
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    async def before(self, call: Awaitable[Any]) -> None:
+        self.end = "before"
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+
+async def test_a_value_set_back_after_a_cut_put_and_a_cut_update_is_stored(client: dynamoxy.Client, users: Any) -> None:
+    """The item may hold what the ``save()`` stored: the value that the instance was made with is a change then."""
+    user, cut = await created(users, name="Ada"), Cut(client)
+    user.name = "Grace"
+    await cut.after(users.save(user))
+    await cut.after(users.update(user, type(user).logins.add(1)))
+    user.name = "Ada"
+    await users.save(user)
+    assert user.name == (await stored(users)).name == "Ada"
+
+
+@pytest.mark.parametrize("end", ["after", "before"])
+async def test_a_value_set_back_after_a_cut_update_and_a_cut_save_is_stored(
+    client: dynamoxy.Client, users: Any, end: str
+) -> None:
+    user, cut = await created(users, name="Ada"), Cut(client)
+    await cut.after(users.update(user, type(user).name.set("Grace")))
+    user.name = "Mary"
+    await getattr(cut, end)(users.save(user))
+    user.name = "Ada"
+    await users.save(user)
+    assert user.name == (await stored(users)).name == "Ada"
+
+
+async def test_a_value_set_back_after_a_cut_save_stays_after_an_update(client: dynamoxy.Client, users: Any) -> None:
+    user, cut = await created(users, name="Ada"), Cut(client)
+    user.name = "Grace"
+    await cut.after(users.save(user))
+    user.name = "Ada"
+    assert [str(action.path) for action in dynamoxy.changes(user)] == ["name"]
+    await users.update(user, type(user).logins.add(1))
+    assert (user.name, user.logins) == ("Ada", 1)
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.logins) == ("Ada", 1)
+
+
+async def test_the_same_update_again_holds_what_it_was_made_on(client: dynamoxy.Client, users: Any) -> None:
+    """A ``save()`` was cut, then an update of a part of what it stored: the next ``save()`` undoes neither."""
+    user, cut = await created(users), Cut(client)
+    user.tags = {"a"}
+    await cut.after(users.save(user))
+    await cut.after(users.update(user, type(user).tags.add({"b"})))
+    await users.update(user, type(user).tags.add({"b"}))
+    assert user.tags == {"a", "b"}
+    await users.save(user)
+    assert (await stored(users)).tags == {"a", "b"}
+
+
+async def test_a_transaction_that_is_not_read_back_ends_the_change_that_it_replaced(client: dynamoxy.Client) -> None:
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user = await created(users)
+    fails = True
+
+    async def fail_once(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal fails
+        if fails and request.operation in ("GetItem", "BatchGetItem"):
+            fails = False
+            raise dynamoxy.InternalServerError("the read failed")
+        return await call_next(request)
+
+    client.use(fail_once)
+    user.name = "mine"
+    async with client.transaction() as tx:
+        tx.update(user, Profile.name.set("later"))
+    assert not fails
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError):
+        await users.save(user)  # it is behind its item
+    await users.update(user, Profile.logins.add(1))
+    assert user.name == "later"
+    await users.save(user)
+    assert (await stored(users)).name == "later"
+
+
+@pytest.mark.parametrize("cut_first", ["create", "upsert"])
+async def test_a_field_emptied_after_a_cut_write_that_may_have_created_the_item_is_removed(
+    client: dynamoxy.Client, users: Any, cut_first: str
+) -> None:
+    model, cut = users.model_class, Cut(client)
+    user = model(user_id="u1", name="Ada", tags={"a"})
+    if cut_first == "create":
+        await cut.after(users.create(user))
+        await cut.after(users.update(user, model.logins.set(1)))
+    else:
+        await cut.after(users.update(user, model.logins.set(1), upsert=True))
+    user.name, user.tags = "", set()
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.tags, user.name, user.tags) == ("", set(), "", set())
+
+
+async def test_what_was_assigned_after_a_cut_create_is_not_saved_over_another_writers_item(
+    client: dynamoxy.Client,
+) -> None:
+    """The ``create()`` was refused, and nobody heard of it: the item that the update left is another writer's."""
+    await client.create_tables(VersionedProfile)
+    users = client.model(VersionedProfile)
+    user, cut = VersionedProfile(user_id="u1", name="Ada"), Cut(client)
+    await cut.before(users.create(user))
+    await created(users, name="Grace", city="Paris")
+    user.name = "Mary"
+    await users.update(user, VersionedProfile.logins.add(1))
+    assert (user.name, user.city, user.logins) == ("Mary", "Paris", 1)
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await users.save(user)
+    assert (await stored(users)).name == "Grace"
+    await users.refresh(user)
+    user.name = "Mary"
+    await users.save(user)
+    assert (await stored(users)).name == "Mary"
+
+
+async def test_an_update_with_the_actions_of_changes_that_was_cut_does_not_refuse_the_save(
+    client: dynamoxy.Client, users: Any
+) -> None:
+    """Whichever of the two cut updates came last, the instance holds what they stored."""
+    user, cut = await created(users), Cut(client)
+    await cut.after(users.update(user, type(user).city.set("London")))
+    user.name = "Ada"
+    await cut.before(users.update(user, *dynamoxy.changes(user)))
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.city) == ("Ada", "London")
+
+
+async def test_cut_updates_are_not_kept_for_as_long_as_the_instance_lives(client: dynamoxy.Client) -> None:
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user, cut = await created(users), Cut(client)
+    alive = weakref.WeakSet[Any]()
+    for number in range(60):
+        await cut.before(users.update(user, Profile.logins.add(1)))
+        await users.update(user, Profile.name.set(str(number)))
+        state = users.schema.state(user)
+        assert state is not None
+        alive.update(state.pending or ())
+    gc.collect()
+    assert len(alive) == len(state.pending or ()) <= 40  # none of them holds an earlier one
+
+
+async def test_what_an_after_update_hook_changes_in_place_is_no_change_of_the_applications(
+    client: dynamoxy.Client,
+) -> None:
+    class Shown(Profile, table="unsaved-shown-profiles"):
+        @dynamoxy.after_update
+        def show(self) -> None:
+            self.links["home"] = self.links["home"].upper()
+
+    await client.create_tables(Shown)
+    users = client.model(Shown)
+    user = await created(users, links={"home": "/a"})
+    for number in range(3):
+        await users.update(user, Shown.links["work"].set(f"/{number}"))
+        assert user.links == {"home": "/A", "work": f"/{number}"}
+    assert (await stored(users)).links == {"home": "/a", "work": "/2"}
+
+
+class Options(Model, table="unsaved-options"):
+    user_id: Attr[str] = partition_key()
+    values: Attr[dict[str, Any]] = field(default_factory=dict)
+    logins: Attr[int] = field(default=0)
+
+
+@pytest.mark.parametrize(("first", "then"), [(0, False), (1, True), (True, 1), (False, 0), (1, 2)])
+@pytest.mark.parametrize("nested", [False, True])
+async def test_a_number_that_becomes_true_is_a_change(
+    client: dynamoxy.Client, first: object, then: object, nested: bool
+) -> None:
+    await client.create_tables(Options)
+    options = client.model(Options)
+    row = await options.create(Options(user_id="u1", values={"dark": [first] if nested else first}))
+    row.values["dark"] = [then] if nested else then
+    await options.update(row, Options.logins.add(1))
+    await options.save(row)
+    now = (await options.get_or_raise(Options.user_id.eq("u1"), consistent=True)).values["dark"]
+    value = now[0] if nested else now
+    assert (value, isinstance(value, bool)) == (then, isinstance(then, bool))

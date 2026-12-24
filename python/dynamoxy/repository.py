@@ -1143,6 +1143,8 @@ class Repository[M]:
                 if state.partial and state.read is not None:
                     changed &= state.read  # nothing is known of the others, which no answer can contradict
                 behind = any(not _same_stored(now, item, attribute) for attribute in changed)
+            elif now is None and kept:  # assigned since a cut put, which need not have made this item
+                behind = not self._is_its_own((*self._pending_bases(state), basis, *basis.settled), item)
         else:
             mine: Collection[str] = basis.stores or ()
             if basis.settled:
@@ -1215,8 +1217,8 @@ class Repository[M]:
             return {name: get(instance, name) for name in schema.fields if name in kept}
         stored = (basis, *basis.settled)
         known = {id(one) for one in stored}
-        maybe = [one.basis for one in state.pending or () if one.basis is not None and id(one.basis) not in known]
-        maybe = [one for one in maybe if one.base is last]  # else what the item gave the instance since is newer
+        # (Of one with another base: what the item gave the instance since is newer.)
+        maybe = [one for one in self._pending_bases(state) if one.base is last and id(one) not in known]
         address = address and last is None and all(one.stores is not None for one in stored)
         if address and all(one.stores is not None for one in maybe):
             return {}
@@ -1255,7 +1257,7 @@ class Repository[M]:
         state = self.schema.state(instance)
         if state is None or state.pending is None:
             return set()
-        maybe = [one.basis for one in state.pending if one.basis is not None and one.basis.base is state.last]
+        maybe = [one for one in self._pending_bases(state) if one.base is state.last]
         return {name for one in maybe for name in self._later(instance, state, one)}
 
     def _end_changes(self, instance: M, basis: _Basis) -> None:
@@ -1900,14 +1902,13 @@ class Repository[M]:
 
         When another task's answer gave the instance another item since the call, it keeps those values. With a
         version they belong together: with this write's version, a later write would pass the check and undo this one
-        (ADR 0066). Without one, what they differ in from this item is no change of the application's.
+        (ADR 0066). Without one, it takes what this put changed (:meth:`_take_changes`).
         """
         schema = self.schema
         state = schema.state(instance)
         overtaken = basis is not None and state is not None and state.reads is not basis.reads
         if view is not None and basis is not None and state is not None:
             overtaken = overtaken or state.last is not basis.base  # its values are not all the instance's
-        given: set[str] = set()
         if overtaken:
             assert basis is not None
             assert item is not None
@@ -1918,10 +1919,9 @@ class Repository[M]:
                     self._end_changes(instance, basis)
                     self._fall_behind(instance)
                 return  # else it was read since, and holds this very item
-            if state.last is not None and basis.base is not None:
+            if state.last is not None:
                 self._take_changes(instance, basis, item)
                 return
-            given = schema.unsaved(instance, item) - schema.unsaved(instance, state.last, state.gave())
         adapter = schema.adapter
         if view is not None:
             for name in schema.fields:
@@ -1936,8 +1936,6 @@ class Repository[M]:
             if item is None:
                 state.given = None
             state.repository = self
-            if given:
-                schema.give(instance, given)
             if basis is None or (not overtaken and state.fell is basis.fell):
                 state.behind = False
 
@@ -2614,7 +2612,7 @@ class Repository[M]:
             if (
                 version is not None
                 and schema.unsaved(instance, item) & kept.keys()
-                and not self._is_its_own(state.pending or (), item)
+                and not self._is_its_own(self._pending_bases(state), item)
             ):
                 raise self._version_conflict(self._write_key(instance), None, item)
             whole: dict[str, bool] = {}  # by attribute: whether the last update that sets it replaced the value
@@ -2642,13 +2640,16 @@ class Repository[M]:
         if doubtful:
             raise self._mixed(instance, operation, doubtful, cut=True)
 
-    def _is_its_own(self, pending: Iterable[_WritePlan], item: dict[str, Any]) -> bool:
-        """Whether a pending put or upsert made ``item``, which a pending update left: it is that one's but for updates.
+    @staticmethod
+    def _pending_bases(state: ModelState) -> list[_Basis]:
+        return [write.basis for write in state.pending or () if write.basis is not None]
+
+    def _is_its_own(self, bases: Collection[_Basis], item: dict[str, Any]) -> bool:
+        """Whether a put or an upsert of ``bases`` made ``item``, which an update left: it is that one's but for these.
 
         Any other item may be another writer's.
         """
         schema = self.schema
-        bases = [write.basis for write in pending if write.basis is not None]
         ours = set(schema._computed_attributes)
         if schema.version_field is not None:
             ours.add(schema.version_field.attribute)

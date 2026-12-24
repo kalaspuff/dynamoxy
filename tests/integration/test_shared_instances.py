@@ -2150,3 +2150,139 @@ async def test_a_repeated_commit_of_a_save_does_not_take_back_an_update_answered
             await tallies.save(tally)  # nothing tells which of the two items is the newer one
         stored = await tallies.refresh(tally)
         assert (stored.views, stored.clicks) == (5, 1)
+
+
+class Answers:
+    """Holds answers of writes that were applied, until they are let through."""
+
+    def __init__(self, client: dynamoxy.Client) -> None:
+        self.waiting: tuple[str, asyncio.Event, asyncio.Event] | None = None
+        client.use(self)
+
+    async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if self.waiting is not None and self.waiting[0] == request.operation:
+            (_, applied, answer), self.waiting = self.waiting, None
+            applied.set()
+            await answer.wait()
+        return response
+
+    async def hold(self, operation: str, call: Awaitable[Any]) -> Callable[[], Awaitable[Any]]:
+        """Makes ``call``, whose request is applied, and gives what lets its answer through."""
+        applied, answer = asyncio.Event(), asyncio.Event()
+        self.waiting = operation, applied, answer
+        calling = asyncio.ensure_future(call)
+        await asyncio.wait_for(applied.wait(), 10)
+
+        async def let() -> Any:
+            answer.set()
+            return await calling
+
+        return let
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("write", ["save", "put", "tx.save"])
+async def test_a_put_answered_after_a_later_update_gives_only_what_it_changed(
+    client: dynamoxy.Client, write: str
+) -> None:
+    """The item of the update is the newer one: an answer that comes after it takes none of it back."""
+    tallies, answers = client.model(Tally), Answers(client)
+    tally = await tallies.create(Tally(tally_id="t1"))
+
+    async def commit() -> None:
+        async with client.transaction() as tx:
+            tx.save(tally)
+
+    tally.views = 5
+    put = commit() if write == "tx.save" else getattr(tallies, write)(tally)
+    saved = await answers.hold("TransactWriteItems" if write == "tx.save" else "PutItem", put)
+    await tallies.update(tally, Tally.clicks.add(1))
+    added = await answers.hold("UpdateItem", tallies.update(tally, Tally.clicks.add(1)))
+    await saved()
+    assert (tally.views, tally.clicks) == (5, 1)
+    assert dynamoxy.changes(tally) == []
+    await added()
+    assert (tally.views, tally.clicks) == (5, 2)
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (5, 2)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_put_answered_after_a_read_that_was_older_gives_the_value_that_it_stored(
+    client: dynamoxy.Client,
+) -> None:
+    """The read took the assigned value from the instance, as it was not stored then. Now it is."""
+    tallies, answers = client.model(Tally), Answers(client)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    refreshed = await answers.hold("GetItem", tallies.refresh(tally))
+    tally.views = 5
+    saved = await answers.hold("PutItem", tallies.save(tally))
+    await refreshed()
+    assert tally.views == 0
+    await saved()
+    assert tally.views == 5
+    assert dynamoxy.changes(tally) == []
+    await tallies.save(tally)
+    assert (await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)).views == 5
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_put_and_a_read_that_changed_one_value_leave_the_instance_behind(client: dynamoxy.Client) -> None:
+    """Nothing tells which value is the later one, so that the next save() must not store either."""
+    tallies, answers = client.model(Tally), Answers(client)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    tally.views = 5
+    saved = await answers.hold("PutItem", tallies.save(tally))
+    await tallies.update(Tally.tally_id.eq("t1"), Tally.views.set(9))  # by key: the instance does not hear of it
+    await tallies.refresh(tally)
+    await saved()
+    assert dynamoxy.changes(tally) == []
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="was not sent"):
+        await tallies.save(tally)
+    await tallies.refresh(tally)
+    assert tally.views == 9
+    await tallies.save(tally)
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("write", ["save", "put"])
+async def test_a_versioned_put_answered_after_a_newer_item_leaves_the_instance_behind(
+    client: dynamoxy.Client, write: str
+) -> None:
+    """The instance holds an older item with values of this put's: with either version, a save() would undo a write."""
+    tallies, answers = client.model(VersionedTally), Answers(client)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    refreshed = await answers.hold("GetItem", tallies.refresh(tally))
+    tally.views = 5
+    saved = await answers.hold("PutItem", getattr(tallies, write)(tally))
+    await refreshed()
+    await saved()
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await tallies.save(tally)
+    with pytest.raises(dynamoxy.VersionConflictError):  # nor does a put(), which checks no version
+        await tallies.put(tally)
+    await tallies.refresh(tally)
+    assert tally.views == 5
+    await tallies.save(tally)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_answer_that_an_instance_behind_does_not_take_ends_the_change_that_it_replaced(
+    client: dynamoxy.Client,
+) -> None:
+    tallies, answers = client.model(Tally), Answers(client)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    tally.views = 5
+    saved = await answers.hold("PutItem", tallies.save(tally))
+    tally.clicks = 3
+    await tallies.save(tally)
+    replaced = await answers.hold("UpdateItem", tallies.update(tally, Tally.clicks.set(8)))
+    await saved()
+    await replaced()
+    await tallies.update(tally, Tally.views.add(1))
+    assert tally.clicks == 8
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (6, 8)
