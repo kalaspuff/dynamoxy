@@ -1077,7 +1077,10 @@ class Table:
             except BackupError as error:
                 if error.code != "ContinuousBackupsUnavailableException" or time.monotonic() + delay >= until:
                     raise
+                refused = error
             await asyncio.sleep(delay)
+            if time.monotonic() >= until:  # it slept longer than asked: another call would not be sent
+                raise refused
             delay = min(delay * 1.5, _BACKUPS_MAX_DELAY)
 
     async def backups(self) -> list[Backup]:

@@ -10,6 +10,7 @@ import asyncio
 import dataclasses
 import json
 import pickle
+import time
 from collections.abc import AsyncIterator
 
 import pytest
@@ -1162,15 +1163,24 @@ async def test_recovery_and_backups_wait_until_a_new_table_has_them(
 
 
 async def test_recovery_is_not_waited_for_without_end(client: dynamoxy.Client, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("dynamoxy.table._BACKUPS_DELAY", 0.001)
-    monkeypatch.setattr("dynamoxy.table._BACKUPS_MAX_DELAY", 0.002)
+    monkeypatch.setattr("dynamoxy.table._BACKUPS_DELAY", 0.02)
     table = client.table("events")
     fault = testing.inject_fault(client, operation="UpdateContinuousBackups", error=UNAVAILABLE, times=None)
     # DynamoDB's refusal, which says to try later, rather than that a last call was not sent in time.
-    with dynamoxy.deadline(0.2), pytest.raises(dynamoxy.BackupError) as caught:
+    with dynamoxy.deadline(0.5), pytest.raises(dynamoxy.BackupError) as caught:
         await table.enable_point_in_time_recovery()
     assert caught.value.code == UNAVAILABLE
     assert fault.triggered > 1
+    before = fault.triggered
+
+    async def oversleep(delay: float) -> None:
+        time.sleep(0.12)  # noqa: ASYNC251 - as a loaded machine, or a coarse timer, may
+
+    with monkeypatch.context() as patched:
+        patched.setattr("dynamoxy.table.asyncio.sleep", oversleep)
+        with dynamoxy.deadline(0.1), pytest.raises(dynamoxy.BackupError):
+            await table.enable_point_in_time_recovery()
+    assert fault.triggered == before + 1
     monkeypatch.setattr("dynamoxy.table._BACKUPS_TIMEOUT", 0.0)
     before = fault.triggered
     with pytest.raises(dynamoxy.BackupError):
