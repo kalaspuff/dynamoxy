@@ -21,6 +21,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -35,6 +36,11 @@ from hypothesis import settings
 
 import dynamoxy
 from dynamoxy import testing
+from tests import socketpairs
+
+if sys.platform == "win32":
+    # Each event loop makes a pair, and CPython's waits without a limit for a connection that may never arrive.
+    socket.socketpair = socketpairs.socketpair
 
 # How to start the emulator ("{port}" is replaced by a free port) and how to tell it is ready.
 EMULATOR_COMMAND = ["ministack"]

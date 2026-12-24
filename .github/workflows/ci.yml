@@ -136,7 +136,8 @@ jobs:
     env:
       # pytest-timeout's limit is a signal: it ends no test that took the signal over, or that is stuck in native code.
       # This watchdog is a thread. It prints the stack of every thread and ends the worker, whose test pytest-xdist names.
-      PYTEST_ADDOPTS: "-o faulthandler_timeout=400 -o faulthandler_exit_on_timeout=true"
+      # On Windows it comes first: pytest-timeout has no signal there, and ends the worker with its stacks unseen.
+      PYTEST_ADDOPTS: "-o faulthandler_timeout=${{ matrix.os == 'windows-latest' && 150 || 400 }} -o faulthandler_exit_on_timeout=true"
     strategy:
       fail-fast: false
       matrix:
