@@ -1,6 +1,7 @@
 """Every sequence of calls and assignments on one instance, compared with a plain model of the item.
 
-Each call is answered, cut after it was applied, or cut before it was sent, and a ``save()`` ends each sequence.
+Each call is answered, cut after it was applied, or cut before it was sent, and may be made again then; a ``save()``
+ends each sequence.
 A write may be refused, which loses nothing; what is stored must be what the calls and assignments make. The
 sequences of two are all tried, and with ``HYPOTHESIS_PROFILE=long`` those of three (50,000 for each case, about a
 minute). Seeded rounds with tasks at once are in ``test_hostile_network.py``.
@@ -69,7 +70,8 @@ UPDATES = {
 }
 ASSIGNMENTS = ("assign", "assign note", "change in place")
 #: With "+" the call is answered, with "!" it is cut once it was applied, with "-" before it is sent.
-STEPS = [*ASSIGNMENTS, *(f"{kind}{end}" for kind in (*UPDATES, "save", "put", "refresh") for end in "+!-")]
+#: "again": the last call, if it was cut, is made once more, and answered.
+STEPS = [*ASSIGNMENTS, "again", *(f"{kind}{end}" for kind in (*UPDATES, "save", "put", "refresh") for end in "+!-")]
 
 
 class Cut:
@@ -106,6 +108,9 @@ class Sequence:
         self.told = True  # whether the instance knows every update that was applied
         self.unknown = False  # whether the last write that was applied was cut
         self.refused = 0
+        #: The last call, if it was cut: its kind, value and token, and whether it was applied.
+        self.last: tuple[str, int, str, bool] | None = None
+        self.token = ""
 
     async def begin(self, start: str) -> None:
         names = {"name": self.sheet_id} if "name" in self.model.__annotations__ else {}
@@ -146,7 +151,7 @@ class Sequence:
             case "add views":
                 await sheets.update(sheet, model.views.add(value))
             case "with token":
-                await sheets.update(sheet, model.views.add(value), token=uuid.uuid4().hex)
+                await sheets.update(sheet, model.views.add(value), token=self.token)
             case "in transaction":
                 async with self.client.transaction() as tx:
                     tx.update(sheet, model.views.add(value))
@@ -171,7 +176,17 @@ class Sequence:
         if step in ASSIGNMENTS:
             self.assign(step, value)
             return
+        self.token = uuid.uuid4().hex
+        if step == "again":
+            if self.last is None:
+                return
+            kind, value, self.token, applied = self.last
+            if applied and kind in UPDATES and kind != "in transaction":
+                await self.again(kind, value)
+                return
+            step = f"{kind}+"
         kind, end, held = step[:-1], step[-1], self.shown()
+        self.last = (kind, value, self.token, end == "!") if end != "+" and kind != "refresh" else None
         self.cut.end, self.cut.on = end, {"GetItem", "BatchGetItem"} if kind == "refresh" else WRITES
         try:
             await self.call(kind, value)
@@ -205,6 +220,19 @@ class Sequence:
             self.assigned = {}
         self.mixed, self.seen, self.told, self.unknown = set(), True, True, False
         assert self.shown() == self.item | self.assigned, f"the instance does not show the item after {step}"
+
+    async def again(self, kind: str, value: int) -> None:
+        """The same update as the cut one, which was applied: it returns as that would have, and writes nothing."""
+        self.last = None
+        await self.call(kind, value)
+        assert await self.stored() == self.item, f"{kind} was applied twice"
+        name, whole = UPDATES[kind]
+        if whole:  # this call came later than what was assigned
+            self.assigned.pop(name, None)
+        if not self.seen:
+            self.assigned = {}
+        self.mixed, self.seen, self.told, self.unknown = set(), True, True, False
+        assert self.shown() == self.item | self.assigned, f"the instance does not show the item after {kind} again"
 
     def shown(self) -> Item:
         return {name: copy.copy(getattr(self.sheet, name)) for name in FIELDS}

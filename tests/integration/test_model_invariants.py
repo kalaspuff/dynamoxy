@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
-from collections.abc import Awaitable, Iterable, Iterator
+from collections.abc import Awaitable, Iterable, Iterator, Mapping
 from datetime import datetime
 from typing import Annotated, Any, ClassVar
 
@@ -523,6 +523,12 @@ class MemberMachine(InvariantMachine):
     def value_of(self, item: dict[str, Any]) -> Values:
         return stored_values(item)
 
+    def read_as(self, step: Any, item: Mapping[str, Any]) -> dict[str, Any]:
+        return self.fields_of(stored_values({"email": None, **item}))
+
+    def values_from(self, step: Any, fields: Mapping[str, Any]) -> Values:
+        return Values(**fields)
+
     def valid(self, reference: Any) -> bool:
         return not any(taken(reference, member_id, values) for member_id, values in reference.items())
 
@@ -988,7 +994,7 @@ def test_a_create_settles_a_cut_update_of_an_item_that_another_application_chang
 def test_what_was_assigned_before_a_cut_update_is_kept_or_refused(
     members: MemberMachine, start: str, update: Action, then: str
 ) -> None:
-    """The model follows ADR 0046: the values are put on the item that the update found if they were made from it."""
+    """The model follows ADR 0066: the values are put on the item that the update found if they were made from it."""
     held = Held("held", members.new("m1", Values("a@x")))
     if start == "loaded":
         members.attempt(Operation([members.instance_step("create", held)]))
@@ -1007,7 +1013,7 @@ def test_what_was_assigned_before_a_cut_update_is_kept_or_refused(
 def test_of_two_cut_updates_only_the_one_that_was_applied_counts(
     members: MemberMachine, applied: tuple[bool, bool]
 ) -> None:
-    """One that was not applied may have been, before the other: what it set is stored again, or refused."""
+    """The version tells that the other one was not: what was assigned before it is still not stored."""
     held = Held("held", members.new("m1", Values("a@x")))
     members.attempt(Operation([members.instance_step("create", held)]))
     held.instance.name = "ann"
@@ -1018,7 +1024,7 @@ def test_of_two_cut_updates_only_the_one_that_was_applied_counts(
         members.fault_next(f"cancel_{'after' if sent else 'before'}_call_1")
         members.attempt(Operation([members.instance_step("update", held, chosen=(update,))]))
     members.attempt(Operation([members.instance_step("save", held)]))
-    assert members.reference["m1"].name == ("ann" if applied[1] else "")
+    assert members.reference["m1"].name == "ann"
     members.consistent()
 
 

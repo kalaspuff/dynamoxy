@@ -2022,7 +2022,8 @@ class Repository[M]:
         edited, added = Unchanged.of(condition, self, state, mode)
         source = instance if view is None else view.instance  # whose values it stores
         if prepared is None:
-            self._refuse_partial(instance, f"{mode}()")  # before any hook
+            if view is None:  # a create() replaces nothing, and is made with the item that it found
+                self._refuse_partial(instance, f"{mode}()")  # before any hook
             self._refuse_forgetting(instance, f"{mode}()", write_seed)
             if view is None and hooks.has("before_save", type(instance)):
                 held = self._held(instance)
@@ -2545,7 +2546,7 @@ class Repository[M]:
         unsaved = schema.unsaved(source, stored, state.gave(), only=parts)
         if unsaved:
             with contextlib.suppress(DynamoxyError):  # it does not apply to the item: DynamoDB says why, if it does
-                unsaved = schema.unsaved(source, self._evaluate(stored, actions), only=parts)
+                unsaved &= schema.unsaved(source, self._evaluate(stored, actions), only=parts)
         if not unsaved:
             return
         owner = schema.state(instance)
@@ -3916,11 +3917,24 @@ class Repository[M]:
             call = earlier.call if earlier.mode == "update" and waits else None
             if call is not None and self._same_update(call, (tuple(actions), condition, upsert)):
                 self._emit_settled("update")
-                self._take(own, basis, item, applied=False)
+                self._take(own, self._basis_of_same(basis, earlier), item, applied=False)
                 await self._end_same(own, state, earlier, puts)
                 return own
             view = self._view(own, earlier, item, "update", view)
             basis = basis.on(self._bases(view.found))
+
+    def _basis_of_same(self, basis: _Basis, earlier: _WritePlan) -> _Basis:
+        """``basis`` of an update that finds the ``earlier`` one stored, which was the same: it answers for that.
+
+        A value that both changed a part of was changed in the instance since, if at all, as an update refuses one that
+        was changed before: the change stays.
+        """
+        fields, stores = self.schema.fields, basis.stores or {}
+        basis = copy.copy(basis)
+        basis.values = {name: value for name, value in (basis.values or {}).items() if stores[fields[name].attribute]}
+        if earlier.basis is not None and earlier.basis.reads is basis.reads:
+            basis.checked = earlier.basis.checked
+        return basis
 
     async def _update_once(
         self,

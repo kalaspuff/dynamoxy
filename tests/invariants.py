@@ -41,9 +41,10 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import dataclasses
+import itertools
 import os
 import time
-from collections.abc import Awaitable, Callable, Hashable, Mapping
+from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, Protocol
 
@@ -111,6 +112,10 @@ type Outcome = Ok | Fails
 
 STALE = Fails((dynamoxy.VersionConflictError,), "the instance is stale")
 GONE = Fails((dynamoxy.VersionConflictError, dynamoxy.ItemNotFoundError), "the item was deleted after it was loaded")
+MIXED = Fails(
+    (dynamoxy.ConditionalCheckFailedError,),
+    "an update of a part of a value that was changed in the instance and not saved",
+)
 PARTIAL = Fails((ValueError,), "a partial instance cannot write the whole item")
 
 
@@ -139,6 +144,20 @@ def loaded_item(instance: Any) -> dict[str, Any] | None:
     return state.stored if state is not None else None
 
 
+@dataclasses.dataclass(frozen=True)
+class Holding:
+    """What an instance holds as a write of it is called (ADR 0066)."""
+
+    now: Mapping[str, Any]  # its values, by field
+    was: Mapping[str, Any]  # those of the item that it was given last (of none: what an item without them reads)
+    base: dict[str, Any] | None  # that item, the object itself: another one with the same values was given since
+
+    @property
+    def unsaved(self) -> set[str]:
+        """The fields that the application changed."""
+        return {name for name, value in self.now.items() if value != self.was[name]}
+
+
 def as_dict(instance: Any) -> dict[str, Any]:
     if isinstance(instance, PydanticModel):
         return instance.model_dump()
@@ -152,16 +171,17 @@ class Pending:
     kind: str  # put (create, put, save), update or delete
     item: dict[str, Any] | None  # the item it left stored, if it was applied (not a delete)
     call: Any = None  # an update's actions and upsert, which tell the same update again
-    snapshot: Any = None  # the instance's values when the write was called (ADR 0046)
+    then: Mapping[str, Any] = dataclasses.field(default_factory=dict)  # the instance's values when it was called
+    base: dict[str, Any] | None = None  # the item that the instance was given last then (``Holding.base``)
     # What a create() wrote to settle an earlier write: on condition of that write's item, which a
     # put() or save() does not have. It is another write than theirs, and they write again.
     guarded: bool = False
-    # What the application had assigned to the instance, and not stored, when an update was called.
-    unsaved: frozenset[str] = frozenset()
-    never_loaded: bool = False  # the instance, of a model with a version, had not been read or written then
-    # What an update set; ``partly``: not as a whole.
-    sets: frozenset[str] = frozenset()
+    # What an update set, and which of it not as a whole. ``None``: it is a put, of all that the instance held.
+    sets: frozenset[str] | None = None
     partly: frozenset[str] = frozenset()
+    made_on: tuple[Pending, ...] = ()  # the earlier writes of the instance, found stored, whose item it changed
+    checked: bool = False  # whether an update checked the version that the instance held
+    late: bool = False  # an update that a later write did not find, and which may still arrive
 
     def left(self, current: dict[str, Any] | None) -> bool:
         """Whether ``current`` is stored as this write left it, so that the instance's next write settles it.
@@ -183,15 +203,6 @@ def family(kind: str) -> str:
 def writes_nothing(step: Any) -> bool:
     """Whether a step is an update without actions: an empty ``patch()``."""
     return step.kind == "update" and not step.chosen
-
-
-@dataclasses.dataclass(frozen=True)
-class Doubt:
-    """The fields of the item with ``key`` whose value may be that of either of two ``values``."""
-
-    key: Any
-    names: frozenset[str]
-    values: tuple[Any, Any]  # the item's, and the instance's
 
 
 @dataclasses.dataclass
@@ -369,9 +380,9 @@ class InvariantMachine(RuleBasedStateMachine):
         self.counter = 0
         self.cancel_planned = False  # whether the last cancellation came once the write was planned
         self.cancel_answered = False  # whether it came after the write was answered, as its item was read back
-        # The values a create/put/save that settles an earlier update writes, by operation (id).
+        # The values a create/put/save that settles an earlier write stores, by operation (id).
         self.merged: dict[int, Any] = {}
-        self.doubts: dict[int, Doubt] = {}  # by operation (id)
+        self.holdings: dict[int, Holding] = {}  # by step (id), as the operation was called
         self.found: dict[int, Pending] = {}  # the pending write that an operation settles, by operation (id)
 
     def teardown(self) -> None:
@@ -437,6 +448,8 @@ class InvariantMachine(RuleBasedStateMachine):
         if settling == "canceled":
             predicted = operation.predict(reference, versions, self.valid)
             errors = predicted.errors if isinstance(predicted, Fails) else ()
+            if self.any_mixed(operation):  # it reads the item then, before the transaction is sent
+                errors += MIXED.errors
             return Fails((dynamoxy.TransactionCanceledError, *errors), "a pending update of the instance was applied")
         if settling == "refused":
             predicted = operation.predict(reference, versions)
@@ -445,17 +458,19 @@ class InvariantMachine(RuleBasedStateMachine):
                 (dynamoxy.ConditionalCheckFailedError, *errors), "a pending put was applied, and changed since"
             )
         if settling == "write":
-            # The instance's own earlier write is stored (ADR 0044): a put()/save(), or a create()
-            # of values changed since, writes the instance's values again on the stored version;
-            # another update than the earlier one applies on the item it left, and so does a
-            # delete (ADR 0046).
+            # The instance's own earlier write is stored (ADR 0066): a put()/save(), or a create()
+            # of values changed since, writes the item it left with the instance's other changes on top;
+            # another update than the earlier one applies on that item, and so does a delete.
             step = operation.steps[0]
+            if step.kind == "update" and self.is_mixed(step, self.viewed(step, self.found[id(operation)])):
+                return MIXED
             if step.kind in ("update", "delete"):
                 return dataclasses.replace(step, version=None).predict(reference, versions)
-            merged = self.merged.get(id(operation))
-            values = merged if merged is not None else step.values
-            return dataclasses.replace(step, kind="put", values=values).predict(reference, versions)
-        return operation.predict(reference, versions, self.valid)
+            return dataclasses.replace(step, kind="put", values=self.merged[id(operation)]).predict(reference, versions)
+        predicted = operation.predict(reference, versions, self.valid)
+        if self.any_mixed(operation):
+            return Fails((*MIXED.errors, *(predicted.errors if isinstance(predicted, Fails) else ())), MIXED.why)
+        return predicted
 
     @staticmethod
     def pending_holders(operation: Operation) -> list[tuple[Any, Held]]:
@@ -487,35 +502,133 @@ class InvariantMachine(RuleBasedStateMachine):
             return ("patch", frozenset(step.chosen))
         return (step.chosen, step.upsert) if step.kind == "update" else None
 
-    @staticmethod
-    def refuses_landed(step: Any, held: Held, current: dict[str, Any] | None) -> bool:
+    # ---- the rule (ADR 0066) ------------------------------------------------------------------
+
+    def hold(self, operation: Operation) -> None:
+        """Notes what the instances of ``operation`` hold as it is called."""
+        self.holdings.clear()
+        for step in operation.steps:
+            if step.instance is None:
+                continue
+            state = schema_of(type(step.instance)).state(step.instance)
+            base = state.last if state is not None else None
+            was = self.read_as(step, base or {})
+            held = step.instance.__dict__  # without the fields that a projection left out
+            now = {name: held[name] for name in was if name in held}
+            now = {name: frozenset(value) if isinstance(value, set) else value for name, value in now.items()}
+            self.holdings[id(step)] = Holding(now, was, base)
+
+    def read_as(self, step: Any, item: Mapping[str, Any]) -> dict[str, Any]:
+        """The values, by field, that the ``item`` of a step reads as, also when it lacks some."""
+        raise NotImplementedError
+
+    def values_from(self, step: Any, fields: Mapping[str, Any]) -> Any:
+        """The item of a step as the reference model holds it, from its values by field."""
+        raise NotImplementedError
+
+    def entry_of(
+        self, step: Any, *, made_on: tuple[Pending, ...] = (), item: Any = None, guarded: bool = False
+    ) -> Pending:
+        """The write that a step makes, as its instance keeps it pending when it is cut."""
+        holding = self.holdings.get(id(step))
+        sets = partly = None
+        if step.kind == "update":
+            sets = frozenset(action.attribute for action in step.chosen)
+            partly = frozenset(action.attribute for action in step.chosen if action.changes_part)
+        return Pending(
+            family(step.kind),
+            item,
+            self.call_of(step),
+            then=holding.now if holding is not None else {},
+            base=holding.base if holding is not None else None,
+            guarded=guarded,
+            sets=sets,
+            partly=partly or frozenset(),
+            made_on=made_on,
+            checked=getattr(step, "version", None) is not None or bool(made_on),
+        )
+
+    def kept(self, step: Any, writes: Sequence[Pending], *, address: bool = True) -> dict[str, Any]:
+        """The application's changes that stay in the instance of a step, on top of the item that ``writes`` left.
+
+        Those that none of them stored: a put stores the whole item, an update what it sets, unless that was assigned
+        again since it was called. An instance that was never read nor written is an ``address`` to an update.
+        """
+        holding = self.holdings[id(step)]
+        now, unsaved = holding.now, holding.unsaved
+        if address and holding.base is None and all(write.sets is not None for write in writes):
+            return {}
+        kept, stored = set(unsaved), set[str]()
+        for write in writes:
+            fields = set(now) if write.sets is None else write.sets & now.keys()
+            later = {name for name in fields if now[name] != write.then.get(name)}
+            if write.sets is None:
+                assert write.item is not None
+                item = self.read_as(step, write.item)
+                later = {name for name in later if now[name] != item[name]}
+            if write.base is not holding.base:  # what another item gave it since is no change
+                later &= unsaved
+            kept |= later
+            stored |= fields - later
+        return {name: now[name] for name in kept - stored}
+
+    def viewed(self, step: Any, found: Pending) -> Holding | None:
+        """What the write of a step is made on when its call finds an earlier write: that one's item and the changes."""
+        if id(step) not in self.holdings or found.item is None:
+            return None
+        item = self.read_as(step, found.item)
+        return Holding(item | self.kept(step, (found, *found.made_on)), item, found.item)
+
+    def is_mixed(self, step: Any, holding: Holding | None) -> bool:
+        """Whether an update changes a part of a value that the application changed too: neither would be both.
+
+        Not when the instance holds what the update makes of its item: that is one change, made in both places.
+        """
+        if step.kind != "update" or holding is None or holding.base is None:
+            return False
+        after = self.values_from(step, holding.was)
+        for action in step.chosen:
+            after = action.apply(after)
+        fields = self.fields_of(after)
+        parts = {action.attribute for action in step.chosen if action.changes_part} & holding.unsaved
+        return any(holding.now[name] != fields[name] for name in parts)
+
+    def any_mixed(self, operation: Operation) -> bool:
+        return any(self.is_mixed(step, self.holdings.get(id(step))) for step in operation.steps)
+
+    def refuses_landed(self, step: Any, held: Held, current: dict[str, Any] | None) -> bool:
         """Whether the condition of a write fails since ``current`` is what a pending write of its instance left.
 
-        An update requires that no pending update did, and so does a put() or save(), which also
-        requires that no pending put did once an update is pending (it may have settled the update).
+        An update requires that no pending update did, nor a put whose item the instance does not show. A put() or
+        save() requires that no pending write did once an update is pending (a put may have settled the update).
         The condition names their write ids, which another application's change of the item may leave.
         """
         written = current.get("_wid") if current is not None else None
-        landed = {p.kind for p in held.pending if p.item is not None and p.item.get("_wid") == written}
+        landed = [p for p in held.pending if p.item is not None and p.item.get("_wid") == written]
         if step.kind == "update":
-            return "update" in landed
+            return any(not p.late and (p.kind == "update" or self.is_unseen(step, p)) for p in landed)
         return step.kind in ("put", "save") and bool(landed) and any(p.kind == "update" for p in held.pending)
 
+    def is_unseen(self, step: Any, put: Pending) -> bool:
+        """Whether the instance of a step does not show what its pending ``put`` left."""
+        assert put.item is not None
+        now, item = self.holdings[id(step)].now, self.read_as(step, put.item)
+        later = any(now[name] not in (item[name], put.then[name]) for name in now)
+        return bool(put.made_on) or (put.base is None and later)
+
     def settling(self, operation: Operation, items: Mapping[Any, dict[str, Any]]) -> str | None:
-        """Whether the operation settles one of its instance's pending writes (ADR 0044, ADR 0046).
+        """Whether the operation finds one of its instance's pending writes stored (ADR 0066).
 
         ``"nothing"``: it returns as the earlier write left the item (a create or save of the
         values it stored, the same update again, a delete of an item that is gone, a repeat of a write by
         key with a token that was applied); ``"write"``: it writes on the item the earlier write
-        left (a create/put/save that settles an update writes that item with the fields changed
-        since the update was called, :attr:`merged`); ``"refused"``: its condition names the write id of an
-        earlier put, which cannot be settled as another application changed that put's item since, or it settles an
-        update that does not go together with what the instance holds; ``None``: it
-        finds no pending write of its own.
+        left (a create/put/save writes that item with the instance's other changes, :attr:`merged`);
+        ``"refused"``: its condition names the write id of an earlier put, which cannot be settled as another
+        application changed that put's item since, or its values were not made from what it would replace;
+        ``None``: it finds no pending write of its own.
         """
         self.merged.pop(id(operation), None)
         self.found.pop(id(operation), None)
-        self.doubts.pop(id(operation), None)
         if operation.transaction:
             # A transaction settles nothing: one that finds an earlier update of its instance
             # stored is canceled.
@@ -553,95 +666,45 @@ class InvariantMachine(RuleBasedStateMachine):
         self.found[id(operation)] = match
         if kind == "delete":
             return "write"
-        if (
-            kind == "put"
-            and match.kind == "put"
-            and (step.kind == "create" or not match.guarded)
-            and step.values in (self.value_of(current), match.snapshot)
-        ):
-            return "nothing"
-        if step.kind == "update" and match.kind == "update" and match.call == self.call_of(step):
-            return "nothing"
-        if kind == "put":
-            # As if the earlier write had answered: its item, and what the instance changed since
-            # it was called (for an earlier put of the same values, the instance's values).
-            stored = self.value_of(current)
-            doubtful = self.doubtful(held)
-            if doubtful and step.values is not None:
-                self.doubts[id(operation)] = Doubt(step.key, doubtful, (stored, step.values))
-            merged = self.merge_values(stored, step.values, match.snapshot)
-            if match.kind == "update" and step.values is not None:
-                now, then, found = map(self.fields_of, (step.values, match.snapshot, stored))
-                unsaved = match.unsaved - match.sets
-                lost = match.never_loaded and any(found[name] != then[name] for name in unsaved)
-                mixed = any(now[name] == then[name] for name in match.unsaved & match.partly)
-                if (lost or mixed) and not doubtful:
-                    # Its values were not made from the item that the update found, or the item has one of two changes.
-                    self.found.pop(id(operation))
-                    return "refused"
-                merged = self.with_fields(merged, {name: now[name] for name in unsaved})
-            self.merged[id(operation)] = merged
+        if step.kind == "update":
+            return "nothing" if not match.late and match.call == self.call_of(step) else "write"
+        now, item = self.holdings[id(step)].now, self.read_as(step, current)
+        if match.sets is None and (step.kind == "create" or not match.guarded):
+            if all(now[name] in (item[name], match.then[name]) for name in now):
+                return "nothing"
+        elif match.sets is not None and self.is_doubtful(step, held, match, item):
+            self.found.pop(id(operation))
+            return "refused"
+        self.merged[id(operation)] = self.values_from(
+            step, item | self.kept(step, (match, *match.made_on), address=False)
+        )
         return "write"
 
-    @staticmethod
-    def doubtful(held: Held) -> frozenset[str]:
-        """The fields whose value nothing but the library's own bookkeeping tells once a put or save settles an update.
-
-        Those that cut updates set, and those assigned before them, when several writes are pending: whether each was
-        applied, and before which other, decides. The model does not repeat that bookkeeping: see :meth:`resolved`.
-        """
-        writes = [entry for entry in held.pending if entry.kind != "delete"]
-        updates = [entry for entry in writes if entry.kind == "update"]
-        if len(writes) < 2:
-            return frozenset()
-        return frozenset().union(*(entry.unsaved | entry.sets for entry in updates))
-
-    async def resolved(self, operation: Operation, expected: Outcome) -> Outcome:
-        """``expected``, with the values that were stored of doubtful fields, if they are the item's or the instance's.
-
-        ``tests/integration/test_every_sequence.py`` checks which of the two it has to be.
-        """
-        doubt = self.doubts.get(id(operation))
-        merged = self.merged.get(id(operation))
-        if doubt is None or merged is None:
-            return expected
-        now = (await self.actual()).get(doubt.key)
-        if now is None:
-            return expected
-        fields, choices = self.fields_of(now), [self.fields_of(values) for values in doubt.values]
-        chosen = {name: fields[name] for name in doubt.names if any(fields[name] == one[name] for one in choices)}
-        return Ok(with_value(self.reference, doubt.key, self.with_fields(merged, chosen)))
-
-    def unsaved_by(self, step: Any) -> frozenset[str]:
-        """The fields that the instance of an update holds other values of than the item it was read as."""
-        if step.values is None:
-            return frozenset()
-        loaded = getattr(step, "loaded", None)
-        was = self.fields_of(loaded) if loaded is not None else self.defaults_of(step.values)
-        return frozenset(name for name, value in self.fields_of(step.values).items() if was[name] != value)
+    def is_doubtful(self, step: Any, held: Held, update: Pending, item: Mapping[str, Any]) -> bool:
+        """Whether a put on the ``item`` that a cut update left may undo something: its values are not made from it."""
+        holding = self.holdings[id(step)]
+        kept = self.kept(step, (update, *update.made_on), address=False)
+        differs = {name for name, value in holding.now.items() if value != item[name]}
+        versioned = schema_of(type(step.instance)).version_field is not None
+        doubtful: set[str] = set()
+        if holding.base is None:
+            if versioned and kept.keys() & differs:
+                return True
+            whole: dict[str, bool] = {}
+            for write in itertools.takewhile(lambda one: one.sets is not None, (update, *update.made_on)):
+                whole = {name: name not in write.partly for name in write.sets or ()} | whole
+            doubtful = {name for name in holding.unsaved - kept.keys() if not whole.get(name, True)}
+            if update.base is not None:
+                doubtful |= holding.unsaved & whole.keys()
+        if not versioned or not update.checked:
+            # Of another update, cut after it, nothing tells whether it was applied before it.
+            for later in held.pending[held.pending.index(update) + 1 :]:
+                doubtful |= {name for name in kept if name in (later.sets or ()) and kept[name] == later.then[name]}
+        return bool(doubtful & differs)
 
     def fields_of(self, values: Any) -> dict[str, Any]:
         """The fields of an item's ``values``."""
         return {field.name: getattr(values, field.name) for field in dataclasses.fields(values)}
-
-    def defaults_of(self, values: Any) -> dict[str, Any]:
-        """What the fields of an item like ``values`` read as when it does not have them."""
-        return {field.name: field.default for field in dataclasses.fields(values)}
-
-    def with_fields(self, values: Any, changes: Mapping[str, Any]) -> Any:
-        """``values`` with ``changes``."""
-        return dataclasses.replace(values, **changes)
-
-    def instance_step(self, kind: str, held: Held) -> Any:
-        """The step that writes a held instance as it is now."""
-        raise NotImplementedError
-
-    def merge_values(self, stored: Any, now: Any, then: Any) -> Any:
-        """``stored`` with the fields whose value ``now`` differs from ``then`` set to ``now``'s."""
-        if now is None or then is None:
-            return now
-        was = self.fields_of(then)
-        return self.with_fields(stored, {n: value for n, value in self.fields_of(now).items() if value != was[n]})
 
     async def _attempt(self, operation: Operation) -> None:
         before_items, _ = await self.items()
@@ -649,6 +712,7 @@ class InvariantMachine(RuleBasedStateMachine):
         self.race = self.fault = None
         initial = self.reference
         self.cancel_planned = self.cancel_answered = False
+        self.hold(operation)
         settling = self.settling(operation, before_items)
         planned = self.predict(operation, initial, self.versions_of(before_items), settling=settling)
         raced = written = False
@@ -734,7 +798,9 @@ class InvariantMachine(RuleBasedStateMachine):
 
     async def run_race(self, race: Any) -> None:
         """Makes the other writer's write, checks it, and moves the reference on."""
-        operation = Operation([race])
+        operation, holdings = Operation([race]), self.holdings
+        self.holdings = {}
+        self.hold(operation)
         before_items, _ = await self.items()
         settling = self.settling(operation, before_items)
         expected = self.predict(operation, self.reference, self.versions_of(before_items), settling=settling)
@@ -746,6 +812,7 @@ class InvariantMachine(RuleBasedStateMachine):
             error = caught
         await self.settle(operation, expected, error, before_items=before_items, snapshots=snapshots, settled=settling)
         self.race_items, _ = await self.items()
+        self.holdings = holdings
 
     # ---- delete_many() --------------------------------------------------------------------------
 
@@ -838,7 +905,7 @@ class InvariantMachine(RuleBasedStateMachine):
                 assert isinstance(then, Ok) or (raced and isinstance(first, Ok)), f"{what} should not delete {step}"
             if step.held is None:
                 continue
-            entry = Pending("delete", None, None, step.values)
+            entry = Pending("delete", None)
             if isinstance(error, asyncio.CancelledError):
                 self.keep_many(step, entry, gone=gone and key in self.reference, what=what)
             elif unknown:
@@ -939,7 +1006,6 @@ class InvariantMachine(RuleBasedStateMachine):
         ``settled``: the operation settles its instance's own earlier write (ADR 0044, :meth:`settling`).
         """
         before = self.reference
-        expected = await self.resolved(operation, expected)
         holders = self.pending_holders(operation)
         if settled:
             event(f"{operation.kind} settled its earlier write ({settled}): {type(error).__name__ if error else 'ok'}")
@@ -965,7 +1031,7 @@ class InvariantMachine(RuleBasedStateMachine):
             else:
                 assert actual == before, f"{what}: neither applied nor unchanged after a cancellation: {actual}"
             await self.check_store(self.reference)
-            await self.check_cancelled(operation, snapshots)
+            await self.check_cancelled(operation, snapshots, settled)
             if self.cancel_planned:
                 await self.keep_pending(holders, operation, before_items, settled, before, expected)
             return
@@ -983,8 +1049,6 @@ class InvariantMachine(RuleBasedStateMachine):
             await self.keep_pending(holders, operation, before_items, settled, before, expected)
             return
         allowed: tuple[type[BaseException], ...] = (expected.errors if isinstance(expected, Fails) else ()) + also
-        if id(operation) in self.doubts:
-            allowed += (dynamoxy.ConditionalCheckFailedError,)
         for step in operation.steps:
             tolerated = getattr(step, "tolerated", None)
             if tolerated is not None:
@@ -1021,15 +1085,17 @@ class InvariantMachine(RuleBasedStateMachine):
         elif getattr(step, "token", None) is not None:
             pending = [entry for entry in pending if entry.kind != "delete"]
         elif settled != "nothing":
-            pending = []
-        held.pending = self.standing_on(step, held, pending)
+            pending = self.late(step, pending)
+        held.pending = pending
 
-    def standing_on(self, step: Any, held: Held, pending: list[Pending]) -> list[Pending]:
-        """``pending``, now that the instance holds its item: only what changes from now on is a change since."""
-        if step.kind == "delete" or not held.instance.is_loaded:
-            return pending
-        values = self.instance_step(step.kind, held).values
-        return [dataclasses.replace(entry, snapshot=values, unsaved=frozenset()) for entry in pending]
+    @staticmethod
+    def late(step: Any, pending: list[Pending]) -> list[Pending]:
+        """What is left of ``pending`` once a later write was answered: updates that no version refuses may come."""
+        schema = schema_of(type(step.instance))
+        if schema.version_field is not None or not schema.write_ids:
+            return []
+        updates = (entry for entry in pending if entry.kind == "update" and entry.call[0] != "patch")
+        return [dataclasses.replace(entry, late=True) for entry in updates]
 
     async def keep_pending(
         self,
@@ -1060,29 +1126,39 @@ class InvariantMachine(RuleBasedStateMachine):
             after = items.get(step.key)
             applied = after if after != before_items.get(step.key) else None
             token = getattr(step, "token", None)
-            if self.cancel_answered and (operation.transaction or (token is not None and step.kind == "delete")):
+            if self.cancel_answered and step.kind == "delete" and (operation.transaction or token is not None):
                 held.pending = []
+            elif self.cancel_answered and operation.transaction:
+                held.pending = self.late(step, held.pending)
             elif self.cancel_answered and token is not None:
                 held.pending = [entry for entry in held.pending if entry.kind != "delete"]
-            guarded = step.kind == "create" and settled == "write"
-            entry = Pending(family(step.kind), applied, self.call_of(step), step.values, guarded)
-            if step.kind == "update":
-                versioned = schema_of(type(step.instance)).version_field is not None
-                entry = dataclasses.replace(
-                    entry,
-                    unsaved=self.unsaved_by(step),
-                    never_loaded=versioned and getattr(step, "loaded", None) is None,
-                    sets=frozenset(action.attribute for action in step.chosen),
-                    partly=frozenset(action.attribute for action in step.chosen if action.changes_part),
-                )
+            found = self.found.get(id(operation)) if settled == "write" else None
+            entry = self.entry_of(
+                step,
+                item=applied,
+                made_on=(found, *found.made_on) if found is not None else (),
+                guarded=step.kind == "create" and settled == "write",
+            )
             held.pending = [*held.pending, entry][-PENDING_WRITES:]
-            if self.cancel_answered:
-                held.pending = self.standing_on(step, held, held.pending)
 
     def snapshot(self, instance: Any) -> Any:
         return (as_dict(instance), instance.is_loaded)
 
-    async def check_cancelled(self, operation: Operation, snapshots: list[Any] | None) -> None:
+    def changes(self, operation: Operation, step: Any, settled: str | None) -> dict[str, Any]:
+        """What the instance of a step that was answered holds on top of its item: the changes it did not store."""
+        if step.kind != "update":
+            return {}
+        entry, found = self.entry_of(step), self.found.get(id(operation))
+        if settled == "nothing":  # it answers for the earlier one: what that changed a part of was assigned since
+            assert entry.sets is not None
+            entry = dataclasses.replace(entry, sets=entry.sets - entry.partly)
+        elif found is not None:
+            return self.kept(step, (entry, found, *found.made_on))
+        return self.kept(step, (entry,))
+
+    async def check_cancelled(
+        self, operation: Operation, snapshots: list[Any] | None, settled: str | None = None
+    ) -> None:
         """After a cancellation: each instance is as it was, forgot its stored copy, or matches its item."""
         if snapshots is None:
             return
@@ -1095,7 +1171,7 @@ class InvariantMachine(RuleBasedStateMachine):
                 continue
             stored = await self.read_back(step)
             assert stored is not None, f"{operation!r} cancelled: {instance!r} changed, and its item is gone"
-            assert as_dict(instance) == as_dict(stored), (
+            assert as_dict(instance) == as_dict(stored) | self.changes(operation, step, settled), (
                 f"{operation!r} cancelled: {instance!r} is neither as it was ({snapshot}) nor its item"
             )
 
@@ -1116,7 +1192,7 @@ class InvariantMachine(RuleBasedStateMachine):
         raced: bool = False,
         settled: str | None = None,
     ) -> None:
-        """After a success: instances match their items, versions changed and timestamps moved on.
+        """After a success: instances match their items and unsaved changes, versions changed and timestamps moved on.
 
         An operation that ``settled`` its earlier write with ``"nothing"`` to write left the item as it was;
         ``"before"``: it wrote nothing, for the item that another writer changed since.
@@ -1153,8 +1229,8 @@ class InvariantMachine(RuleBasedStateMachine):
                 continue
             stored = await self.read_back(step)
             assert stored is not None
-            mine, theirs = as_dict(instance), as_dict(stored)
-            assert mine == theirs, f"{step!r}: the instance {mine} differs from its item {theirs}"
+            mine, theirs = as_dict(instance), as_dict(stored) | self.changes(operation, step, settled)
+            assert mine == theirs, f"{step!r}: the instance {mine} differs from its item and its changes {theirs}"
             assert instance.is_loaded
             if self.versioned and snapshot["created_at"] is not None and step.kind != "create":
                 assert instance.created_at == snapshot["created_at"], f"{step!r} changed created_at"
