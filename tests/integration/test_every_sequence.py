@@ -4,8 +4,8 @@ Each call is answered, cut after it was applied, or cut before it was sent, and 
 ends each sequence.
 A write may be refused, which loses nothing; what is stored must be what the calls and assignments make.
 The sequences of two are all tried, and with ``HYPOTHESIS_PROFILE=long`` those of three (60,000 for each case, about a
-minute); of a few steps that follow cut calls, those of four and five. Seeded rounds with tasks at once are in
-``test_hostile_network.py``.
+minute); of a few steps that follow cut calls, those of four and five. Longer ones are drawn at random.
+Seeded rounds with tasks at once are in ``test_hostile_network.py``.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import collections
 import copy
 import itertools
 import os
+import random
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -116,9 +117,11 @@ class Sequence:
         self.after_call: dict[str, tuple[bool, bool]] = {}
         #: Assigned before a cut update changed a part of the value: neither is both, so a save() must be refused.
         self.mixed: set[str] = set()
-        #: Of an instance that was never loaded: what was assigned since a put that was cut, which may have stored the
-        #: rest. ``None``: there was none, and the instance is an address for an update.
-        self.since: Item | None = None
+        #: Of an instance that was never loaded: what was assigned since a cut call that may have stored that field. An
+        #: update keeps it if one was a put, which may have stored the rest. Otherwise the instance is an address.
+        self.since: Item = {}
+        self.doubted: set[str] = set()  # those fields
+        self.put = False
         self.seen = True  # the instance was made from the item, or a write of it told it about the item
         self.told = True  # whether the instance knows every update that was applied
         self.unknown = False  # whether the last write that was applied was cut
@@ -160,18 +163,20 @@ class Sequence:
             else:
                 setattr(self.sheet, name, self.first[name])
             if self.called[name] == self.first[name]:  # as if it had not been assigned since that call
+                self.since.pop(name, None)
                 assigned, mixed = self.after_call.get(name, (False, False))
-                if not assigned:
-                    self.assigned.pop(name, None)
                 (self.mixed.add if mixed else self.mixed.discard)(name)
-                if not assigned or mixed:
-                    return
+                if assigned:
+                    self.assigned[name] = self.first[name]
+                else:
+                    self.assigned.pop(name, None)
+                return
         elif name == "tags":
             self.sheet.tags.append(value)
         else:
             setattr(self.sheet, name, value if name == "clicks" else f"note {value}")
         self.assigned[name] = copy.copy(getattr(self.sheet, name))
-        if self.since is not None:
+        if name in self.doubted:
             self.since[name] = self.assigned[name]
         self.mixed.discard(name)
 
@@ -254,7 +259,9 @@ class Sequence:
             self.note_call(held, UPDATES[kind][0])
         elif kind != "refresh":
             self.note_call(held, *FIELDS)
-            self.since = {}
+            self.put = True
+        if kind != "refresh":
+            self.doubted |= {UPDATES[kind][0]} if kind in UPDATES else set(FIELDS)
         if not answered:
             assert self.shown() == held, f"{step} was cut, and changed the instance"
             return
@@ -282,7 +289,7 @@ class Sequence:
 
     def changed_address(self, kind: str) -> Item:
         """What stays of an instance that was made from no item, once an update of ``kind`` was answered."""
-        return {name: value for name, value in (self.since or {}).items() if name != UPDATES[kind][0]}
+        return {name: value for name, value in self.since.items() if self.put and name != UPDATES[kind][0]}
 
     def note_call(self, held: Item, *fields: str) -> None:
         self.called = self.called | {name: held[name] for name in fields}
@@ -294,7 +301,8 @@ class Sequence:
     def is_mixed(self, kind: str) -> bool:
         """Whether an update of ``kind`` changes a part of what the application changed too: neither would be both."""
         name, whole = UPDATES.get(kind, ("", True))
-        return not whole and self.seen and name in self.assigned and self.assigned[name] != self.item[name]
+        changed = self.assigned if self.seen else self.since if self.put else {}
+        return not whole and name in changed and changed[name] != self.item[name]
 
     async def applied(self, kind: str, value: int) -> None:
         now = await self.stored()
@@ -303,6 +311,7 @@ class Sequence:
             name, whole = UPDATES[kind]
             whole = whole or self.assigned.get(name) == self.item[name]  # set back to what the item holds: no change
             self.item, self.told = now, False
+            self.since.pop(name, None)
             if name in self.assigned:
                 if whole:  # the update came later
                     del self.assigned[name]
@@ -332,8 +341,8 @@ async def check(model: Any, start: str, sequences: Iterable[tuple[str, ...]]) ->
             sequence = Sequence(client, other, cut, model)
             await sequence.begin(start)
             try:
-                for step, value in zip((*steps, "save+"), (3, 40, 500, 6000, 70000, 800000), strict=False):
-                    await sequence.step(step, value)
+                for number, step in enumerate((*steps, "save+")):
+                    await sequence.step(step, 3 * 10**number + number)
             except AssertionError as error:
                 failed[", ".join(steps)] = (str(error) or "it stored something else").splitlines()[0]
             outcomes[sequence.refused > 0] += 1
@@ -361,3 +370,17 @@ async def test_no_sequence_of_calls_loses_or_repeats_a_change(model: Any, start:
 @EACH_MODEL
 async def test_no_sequence_of_cut_calls_in_a_row_loses_or_repeats_a_change(model: Any, start: str) -> None:
     await check(model, start, itertools.product(CUTS, repeat=LENGTH + 2))
+
+
+@pytest.mark.timeout(600 if LENGTH > 2 else 120)
+@STARTS
+@EACH_MODEL
+async def test_no_long_sequence_of_calls_loses_or_repeats_a_change(model: Any, start: str) -> None:
+    """Drawn from all of them: the message names the steps, for ``check()``."""
+    draw = random.Random(f"{model.__name__} {start}") if LENGTH == 2 else random.Random()
+    cuts = [*CUTS, *(step for step in STEPS if step in ASSIGNMENTS or step in ("put!", "append!", "patch note!"))]
+    sequences = (
+        tuple(draw.choices(draw.choice([STEPS, cuts]), k=draw.randint(4, 8)))
+        for _ in range(500 if LENGTH == 2 else 20_000)
+    )
+    await check(model, start, sequences)

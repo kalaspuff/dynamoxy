@@ -2686,8 +2686,12 @@ class Repository[M]:
         """
         schema, stored = self.schema, state.last
         parts = [name for name, whole in (basis.stores or {}).items() if not whole]
-        if stored is None or not parts:
+        if not parts:
             return set()
+        if stored is None:  # an address, but for what was assigned since a put that was cut
+            put = view is None and any(one.stores is None for one in self._pending_bases(state))
+            changed = self._reassigned(instance) if put else ()
+            return {name for name in changed if schema.fields[name].attribute in parts}
         unsaved = schema.unsaved(source, stored, state.gave(), only=parts)
         if view is None and state.pending:
             unsaved |= {name for name in self._reassigned(instance) if schema.fields[name].attribute in parts}
