@@ -415,30 +415,31 @@ async def test_an_answer_does_not_end_a_later_attempt_with_the_token_of_one_that
 
 @pytest.mark.parametrize("write", ["update", "patch", "empty patch"])
 @pytest.mark.parametrize("read", ["name", "city"])
+@pytest.mark.parametrize("model", [Profile, VersionedProfile])
 async def test_a_change_of_a_projected_instance_can_be_saved_unless_another_writer_changed_what_it_read(
-    client: dynamoxy.Client, write: str, read: str
+    client: dynamoxy.Client, model: type[Profile], write: str, read: str
 ) -> None:
     """The instance holds no version that an update could check: only what was read tells of the other writer."""
-    await client.create_tables(VersionedProfile)
-    users = client.model(VersionedProfile)
-    await users.create(VersionedProfile(user_id="u1", name="Ada", city="London"))
-    projected = users.query(VersionedProfile.user_id.eq("u1")).project(F(read), as_model=True)
+    await client.create_tables(model)
+    users = client.model(model)
+    await users.create(model(user_id="u1", name="Ada", city="London"))
+    projected = users.query(model.user_id.eq("u1")).project(F(read), as_model=True)
     (user,) = await projected.all()
     user = copy.deepcopy(user) if write == "patch" else user
-    await users.update(VersionedProfile.user_id.eq("u1"), VersionedProfile.name.set("Grace"))
+    await users.update(model.user_id.eq("u1"), model.name.set("Grace"))
     user.name = "Joan"
     if write == "update":
-        await users.update(user, VersionedProfile.logins.add(1))
+        await users.update(user, model.logins.add(1))
     else:
         values = {"logins": 1} if write == "patch" else {}
         await users.patch(user, values, fields=list(values))
     assert (user.name, user.city) == ("Joan", "London")
     if read == "name":
-        with pytest.raises(dynamoxy.VersionConflictError, match="was not sent"):
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="was not sent"):
             await users.save(user)
     else:
         await users.save(user)
-    now = await users.get_or_raise(VersionedProfile.user_id.eq("u1"), consistent=True)
+    now = await users.get_or_raise(model.user_id.eq("u1"), consistent=True)
     assert now.name == ("Grace" if read == "name" else "Joan")
 
 
