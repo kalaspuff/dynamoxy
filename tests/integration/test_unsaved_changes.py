@@ -290,6 +290,40 @@ async def test_a_transaction_that_updates_several_instances_keeps_the_changes_of
     ]
 
 
+class Underway:
+    """Holds the first ``UpdateItem``: on its way to DynamoDB, or, once it was applied, its answer."""
+
+    def __init__(self, *, applied: bool = False) -> None:
+        self.applied = applied
+        self.held, self.goes_on = asyncio.Event(), asyncio.Event()
+        self.request: asyncio.Future[dynamoxy.Response] | None = None
+
+    async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation != "UpdateItem" or self.request is not None:
+            return await call_next(request)
+        self.request = asyncio.ensure_future(self.send(request, call_next))
+        return await asyncio.shield(self.request)  # a call that is cut does not stop its request
+
+    async def send(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request) if self.applied else None
+        self.held.set()
+        await self.goes_on.wait()
+        return response if response is not None else await call_next(request)
+
+    async def cut(self, call: Awaitable[Any]) -> None:
+        """Makes ``call`` and cuts it while its request is on its way."""
+        calling = asyncio.ensure_future(call)
+        await asyncio.wait_for(self.held.wait(), 10)
+        calling.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await calling
+
+    async def arrive(self) -> None:
+        self.goes_on.set()
+        assert self.request is not None
+        await self.request
+
+
 @pytest.mark.parametrize("read", ["patch", "refresh"])
 async def test_a_put_undoes_no_cut_update_that_arrives_after_a_read(client: dynamoxy.Client, read: str) -> None:
     """A read changes no version, which would refuse the request that is still on its way (#507)."""
@@ -302,35 +336,74 @@ async def test_a_put_undoes_no_cut_update_that_arrives_after_a_read(client: dyna
     await client.create_tables(Ruled)
     users = client.model(Ruled)
     user = await users.create(Ruled(user_id="u1", name="Ada"))
-    sent, on_its_way = asyncio.Event(), asyncio.Event()
-
-    async def slow(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        if request.operation == "UpdateItem" and not sent.is_set():
-            arriving.append(asyncio.ensure_future(arrive(request, call_next)))
-            sent.set()
-            await asyncio.sleep(60)
-        return await call_next(request)
-
-    async def arrive(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> None:
-        await on_its_way.wait()
-        await call_next(request)
-
-    arriving: list[asyncio.Future[None]] = []
-    remove = client.use(slow)
-    updating = asyncio.ensure_future(users.update(user, Ruled.logins.add(1)))
-    await asyncio.wait_for(sent.wait(), 10)
-    updating.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await updating
+    underway = Underway()
+    client.use(underway)
+    await underway.cut(users.update(user, Ruled.logins.add(1)))
     if read == "patch":
         await users.patch(user, {"name": "Ada"}, fields=["name"])  # nothing to write
     else:
         await users.refresh(user)
     assert user.logins == 0
-    on_its_way.set()
-    await arriving[0]
-    remove()
+    await underway.arrive()
     user.city = "London"
     await users.put(user)
     now = await users.get_or_raise(Ruled.user_id.eq("u1"), consistent=True)
     assert (now.logins, now.city) == (1, "London")
+
+
+@pytest.mark.parametrize("write", ["update", "save", "put", "refresh"])
+async def test_a_save_undoes_no_cut_update_that_arrives_after_another_call_was_answered(
+    client: dynamoxy.Client, write: str
+) -> None:
+    """Without a version nothing refuses the request then (#507)."""
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user = await users.create(Profile(user_id="u1"))
+    underway = Underway()
+    client.use(underway)
+    await underway.cut(users.update(user, Profile.logins.add(1)))
+    if write == "update":
+        await users.update(user, Profile.name.set("Ada"))
+    else:
+        user.name = "" if write == "refresh" else "Ada"
+        await getattr(users, write)(user)
+    assert user.logins == 0
+    await underway.arrive()
+    user.name, user.city = "Ada", "London"
+    await users.save(user)
+    now = await users.get_or_raise(Profile.user_id.eq("u1"), consistent=True)
+    assert (now.logins, now.name, now.city) == (1, "Ada", "London")
+    assert user == now
+
+
+async def test_an_answer_does_not_end_a_later_attempt_with_the_token_of_one_that_it_knew(
+    client: dynamoxy.Client,
+) -> None:
+    """The next ``save()`` finds the update that the later attempt made (#507)."""
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user = await users.create(Profile(user_id="u1"))
+    applied = [False, True]  # what becomes of each attempt, which are both cut
+
+    async def cut(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if request.operation == "TransactWriteItems":
+            if applied.pop(0):
+                await call_next(request)
+            raise asyncio.CancelledError
+        return await call_next(request)
+
+    client.use(cut)
+    with pytest.raises(asyncio.CancelledError):
+        await users.update(user, Profile.logins.add(1), token="t1")
+    underway = Underway(applied=True)
+    client.use(underway)
+    updating = asyncio.ensure_future(users.update(user, Profile.name.set("Ada")))  # knows of the first attempt
+    await asyncio.wait_for(underway.held.wait(), 10)
+    with pytest.raises(asyncio.CancelledError):
+        await users.update(user, Profile.logins.add(1), token="t1")
+    await underway.arrive()
+    await updating
+    user.city = "London"
+    await users.save(user)
+    now = await users.get_or_raise(Profile.user_id.eq("u1"), consistent=True)
+    assert (now.logins, now.name, now.city) == (1, "Ada", "London")
