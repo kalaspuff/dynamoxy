@@ -842,8 +842,8 @@ class ModelState:
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0066).
-        astray: Why it is behind, in a model with a version: the item is known, but the changes on top were not made
-            from it. No write ends that as long as one of them is left.
+        astray: Why it is behind: the item is known, but a change on top was not made from it, and would undo what
+            another writer stored. No write ends that as long as such changes are left.
         fell: A new object each time the instance fell behind, for the writes planned before.
         reads: Which item of a read or an update the instance became last, a new object each time: a write
             tells by it that another task's answer changed what it was made from (ADR 0066).

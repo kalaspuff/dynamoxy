@@ -1162,6 +1162,7 @@ class Repository[M]:
         instance since this write was called: then it is the newer item. Otherwise the instance takes over what this
         update set, and keeps the rest. When both changed one attribute, nothing tells which value is the later one:
         the instance is behind its item until it is read again.
+        So it is when a change would undo what another writer stored in its field (:meth:`_contradicted`).
         """
         schema = self.schema
         state = schema.state(instance)

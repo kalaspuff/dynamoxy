@@ -78,6 +78,7 @@ What tells that values belong together, when tasks share an instance:
   other fields no longer drops anything.
 
 `tests/integration/test_every_sequence.py` compares all sequences of three calls on one instance, those of five that follow cut calls and longer ones drawn at random with a plain model of this rule,
+and tries those of three with another writer's change between them,
 `tests/invariants.py` predicts by it, and `run_shared()` in `tests/hostile_workload.py` judges tasks that share instances by their journal.
 
 ## Alternatives
