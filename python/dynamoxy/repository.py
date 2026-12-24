@@ -287,16 +287,16 @@ class _Basis:
         self.base: dict[str, Any] | None = state.last if state is not None else None
         self.sets: dict[str, object] | None = state.sets if state is not None else None
         #: The attributes that an update sets, and whether it replaces them or changes a part. ``None``: it is a put.
-        self.stores = stores
+        self.stores: dict[str, bool] | None = stores
         #: The item of a put.
         self.item: dict[str, Any] | None = None
         #: What the instance held in the fields that an update sets, or in all of them for a put of a view. These are
         #: references, and copies once the write is kept pending: a value changed in place before that counts as stored.
         self.values = values
         #: The writes whose items this one was made on, and which the instance never took (:class:`_View`).
-        self.settled = settled
+        self.settled: tuple[_Basis, ...] = settled
         #: Whether an update checked the version that the instance held.
-        self.checked = checked
+        self.checked: bool = checked
         #: The version that it stores, if any.
         self.left: Any = None
 
