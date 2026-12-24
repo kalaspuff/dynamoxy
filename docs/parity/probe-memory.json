@@ -6,7 +6,7 @@
         "found_at_least": 4
       },
       "1_mib_and_a_small_item": {
-        "found_at_least": 5
+        "found_at_least": 4
       },
       "1_mib_less_1_and_a_small_item": {
         "found_at_least": 5
@@ -468,107 +468,127 @@
       "payload_updates_11": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393455"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393224"
       },
       "payload_updates_condition_and": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4395050"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393719"
       },
       "payload_updates_condition_attribute_type": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394269"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393499"
       },
       "payload_updates_condition_begins_with": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394236"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393466"
       },
       "payload_updates_condition_between": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394291"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393488"
       },
       "payload_updates_condition_compare": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394137"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393334"
       },
       "payload_updates_condition_compare_longer_value": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394148"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393356"
       },
       "payload_updates_condition_compare_paths": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394324"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393334"
       },
       "payload_updates_condition_compare_size": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394379"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393400"
       },
       "payload_updates_condition_contains": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394203"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393433"
       },
       "payload_updates_condition_exists_long": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394258"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393532"
       },
       "payload_updates_condition_exists_nested": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394346"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393477"
       },
       "payload_updates_condition_exists_pk": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394170"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393444"
       },
       "payload_updates_condition_in": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394236"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393422"
       },
       "payload_updates_condition_not": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394401"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393488"
       },
       "payload_updates_condition_not_equal": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4394137"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393345"
       },
       "payload_updates_condition_or": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4395039"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393708"
+      },
+      "payload_updates_delete_from_set": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393422"
       },
       "payload_updates_longer_key": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393488"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393257"
+      },
+      "payload_updates_placeholder": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393180"
       },
       "payload_updates_plus_check": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393535"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393259"
       },
       "payload_updates_plus_delete": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393466"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393235"
       },
       "payload_updates_plus_put_with_condition": {
         "code": "ValidationException",
         "error": "ValidationError",
-        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393535"
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393259"
+      },
+      "payload_updates_second_value": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393356"
+      },
+      "payload_updates_spaces": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Transaction payload size cannot exceed 4MB. Payload Size: 4393257"
       },
       "transact_get_10": {
         "ok": 10
@@ -579,6 +599,14 @@
         "message": "Payload in response is too large."
       },
       "update_charge_over_400kb": {
+        "ok": true
+      },
+      "update_value_over_400kb_condition_fails": {
+        "code": "ValidationException",
+        "error": "ItemTooLargeError",
+        "message": "Item size to update has exceeded the maximum allowed size"
+      },
+      "update_value_over_400kb_unused": {
         "code": "ValidationException",
         "error": "ItemTooLargeError",
         "message": "Item size to update has exceeded the maximum allowed size"
@@ -694,11 +722,36 @@
         ]
       },
       "reason_index_key_then_another": {
+        "ok": true
+      },
+      "reason_index_key_then_the_first": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
+        "reasons": [
+          [
+            "ValidationError",
+            "One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"
+          ]
+        ]
+      },
+      "reason_index_key_update": {
+        "code": "TransactionCanceledException",
+        "error": "TransactionCanceledError",
+        "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",
+        "reasons": [
+          [
+            "ValidationError",
+            "One or more parameter values were invalid: Type mismatch for Index Key gk Expected: S Actual: N IndexName: gsi"
+          ]
+        ]
+      },
+      "reason_index_key_update_then_another": {
         "code": "IdempotentParameterMismatchException",
         "error": "IdempotentParameterMismatchError",
         "message": "Specified idempotent token was used with different request parameters within the idempotency window"
       },
-      "reason_index_key_then_the_first": {
+      "reason_index_key_update_then_the_first": {
         "code": "TransactionCanceledException",
         "error": "TransactionCanceledError",
         "message": "Transaction cancelled, please refer cancellation reasons for specific reasons [ValidationError]",

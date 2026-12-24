@@ -53,14 +53,13 @@ uv run python scripts/probe_backends.py iam-policy --account <account-id>  # wha
 ```
 
 A run on AWS takes about 15 minutes and costs cents; its tables are named `dynamoxy-probe-*` and
-deleted at the end (`cleanup --target aws` deletes what an interrupted run left). The scenarios
-on settled writes, tokens, edits, `delete_many()`, cursors and segments, Time to Live, single tables and
-the open questions below are newer than the runs on AWS: [the next one](#a-workload-that-checks-its-results)
-asks them. The runs are kept here: DynamoDB's in eu-north-1 on 2026-10-31 ([run 1](probe-aws-eu-north-1-2026-10-31.json),
+deleted at the end (`cleanup --target aws` deletes what an interrupted run left). The runs are kept here:
+DynamoDB's in eu-north-1 on 2026-10-31 ([run 1](probe-aws-eu-north-1-2026-10-31.json),
 [run 2](probe-aws-eu-north-1-2026-10-31-run2.json) and [run 3](probe-aws-eu-north-1-2026-10-31-run3.json)),
-and on 2026-11-01 ([run 4](probe-aws-eu-north-1-2026-11-01.json), dynamoxy 0.4.0),
-[the in-memory backend](probe-memory.json), [MiniStack](probe-ministack-1.5.33.json) and
-[LocalStack](probe-localstack-2026.3.0.json).
+on 2026-11-01 ([run 4](probe-aws-eu-north-1-2026-11-01.json), dynamoxy 0.4.0) and on 2026-12-24
+([run 5](probe-aws-eu-north-1-2026-12-24.json), with [the workload](#a-workload-that-checks-its-results)),
+[the in-memory backend](probe-memory.json), MiniStack ([1.5.33](probe-ministack-1.5.33.json) and
+[1.6.4](probe-ministack-1.6.4.json)) and [LocalStack](probe-localstack-2026.3.0.json).
 
 Runs 1 and 2 stopped the `sizes` and `tables` scenarios early (on-demand throttling of eleven 390 KB
 writes to a new table, an index backfill longer than the wait); run 3, with more retries and longer
@@ -81,10 +80,15 @@ still gets an `InternalFailure` from LocalStack, which dynamoxy now settles as a
 index already reads 1/1 (#215). DynamoDB Local lists the types of an `attribute_type` operand
 error in a different order on each start.
 
-The facts of [the in-memory backend](probe-memory.json) are those of today, and four of them read otherwise
+The facts of [the in-memory backend](probe-memory.json) are those of today. Four of them read otherwise
 than in run 4 because dynamoxy changed: an item over 400 KB is an `ItemTooLargeError`, and a
-transaction of a model that names an item twice is refused before it is sent. [MiniStack
-1.6.4](probe-ministack-1.6.4.json) answered the new scenarios too.
+transaction of a model that names an item twice is refused before it is sent.
+
+Run 5 asked the scenarios written since (settled writes, tokens, edits, `delete_many()`, cursors and segments,
+Time to Live, single tables, and what round 8 left open), and found [what DynamoDB answers
+otherwise](#what-dynamodb-answered-run-5) than before or than the in-memory backend did, which follows it since. What
+still differs: how many of 60 items `BatchGetItem` returned, the order in which a batch's tables are looked at,
+and what only AWS can answer (`throttled_token`) or did not (`restore`, below).
 
 ## A workload that checks its results
 
@@ -123,6 +127,53 @@ conflicts, throttling and lost answers injected, and MiniStack. `--fast --worklo
 a change to how writes are planned or settled, undo a part of it and see that the run has findings: it
 does without the condition that names pending writes, without pending writes at all, without the condition on the
 unique values that a write replaces, and without the condition on a new guard.
+
+### The run on DynamoDB of 2026-12-24
+
+dynamoxy at 37f5fcb (after 0.9.1) in eu-north-1: 48,134 requests in 23 minutes, for 0.30 USD ([report](probe-aws-eu-north-1-2026-12-24-report.json)).
+No write was lost, applied twice, applied in part or reported as something else than it was. The one finding is the
+`restore` scenario, which DynamoDB refused because the table was too new to have backups: `enable_point_in_time_recovery()`
+and `create_backup()` wait for them since.
+
+What the run exercised, by the writes in its journals:
+
+| | How often | What it shows |
+| --- | --- | --- |
+| writes | 11,497: 7,344 done, 3,798 refused, 355 of an unknown outcome | the stored items hold each done one once, and no refused one |
+| writes made again after an unknown outcome, then done | 322, of every kind but `patch()`, `update()` by key and the large transactions | none was applied twice |
+| writes whose caller never learned the outcome, and that are stored | 112 | answers were lost after DynamoDB applied the write. The proxies of the workload lost 163 of 3,605 requests (reads among them), 87 of them after DynamoDB had run the request |
+| versions and unique values | 91 version conflicts, 313 refused unique values, 66 items that `delete_many()` left because they had changed | conflicts were met, and stopped the right write |
+| throttling | 3,888 throttled requests of a table with one write unit | calls gave up with `ThrottlingError`, and nothing of them was stored |
+| conflicts between transactions | 36 retried, one given up on | |
+| the table's stream | 823 items, the last state of all 98 that were still stored | no change was taken back on the way |
+
+Every call that gave up is accounted for: `deadline` by the tenth of the calls that the workload gives up on after at
+most 120 ms (their settling reads included) and by the calls that the network part limits, `retry_budget` and
+`max_attempts` by the throttled table. DynamoDB answered no request with an `InternalServerError`, so nothing here says how
+dynamoxy takes one.
+
+What it shows little or nothing of:
+
+- processes killed in the middle of a write: eight were killed, and only two had a write under way (a `create` and a
+  `transaction()`). Lost answers and abandoned calls put DynamoDB in the same state far more often;
+- transactions of 100 operations (7) and of 15 (4): all succeeded at once, none was cut, throttled or refused;
+- queries of several pages of 1 MB: 4 were read to the end, and one was cut;
+- `update(token=)` of a held instance: 15, of which 11 were done;
+- global tables, and several regions: not part of it.
+
+Latencies as a client sees them, in milliseconds. The report does not say where the script ran, only that opening
+a TLS connection took it 12.6 ms (p50 of 20), so compare them with each other rather than with those of another place:
+
+| Call | Requests | p50 | p99 | p99.9 |
+| --- | --- | --- | --- | --- |
+| `get` | 6,000 | 10.3 | 15.1 | 23.5 |
+| `put` | 6,000 | 12.8 | 18.8 | 24.7 |
+| transaction | 3,000 | 27.2 | 36.0 | 65.8 |
+| query of 100 items | 3,000 | 17.5 | 24.5 | 43.4 |
+
+A new item was in a global index 10 to 13 ms after its write was acknowledged (p50 of each of the 13 processes, 512
+writes in all, the read that found it included), and 98 ms after it at the latest. Over ten minutes of steady calls DynamoDB
+closed none of four connections.
 
 ## What DynamoDB answered
 
@@ -185,60 +236,48 @@ measured in rounds 1 and 2; an update of a key attribute stays bare), and refuse
 | `TransactGetItems` of eleven 300 KB binary items (4.4 MB as base64), or of 4,000,900 bytes of items | accepted: the limit counts the items | accepted | accepted |
 | `TransactGetItems` of eleven items of 4,194,304 bytes (4 MiB) in all, or one byte more (round 7) | `Payload in response is too large.` for both; the limit lies between 4,194,067 and 4,194,115 bytes (round 8) | accepted | not asked |
 | `TransactWriteItems` of eleven `Put`s whose items come to 4,194,304 bytes (round 7) | accepted; one byte more: `Transaction payload size cannot exceed 4MB. Payload Size: 4194305` | both refused: `Transaction request exceeds the 4MB transaction size limit` | not asked |
+| `UpdateItem` of a new item with a value of 409,580 bytes, which makes it 409,595 (run 5) | accepted; what the request's charge of October refused | accepted | not asked |
 | `TransactWriteItems` of ten `Update`s writing 390 KB each | accepted | accepted | accepted |
-| the same with eleven | `Transaction payload size cannot exceed 4MB. Payload Size: 4393445` | `Transaction request exceeds the 4MB transaction size limit` | `... Payload Size: 4393214` |
+| the same with eleven (round 1; [less since](#the-payload-size-of-a-transaction)) | `Transaction payload size cannot exceed 4MB. Payload Size: 4393445` | `Transaction request exceeds the 4MB transaction size limit` | `... Payload Size: 4393214` |
 
 The in-memory backend refuses these with DynamoDB's messages and kinds, counts a local index entry
 as the attributes it holds, the 4 MB of a read as the items returned (4,194,067 bytes at most), and the payload
-size of a write transaction as DynamoDB does, from the request: a put's item, an update's key,
-request charge and 8 bytes, a delete's and a check's key, and each one's condition, by the rule
-below (measured for every condition form by dynamoxy's probe on AWS). It holds a standalone
-`UpdateItem` to 400 KB by the same update charge before it reads the item (dynoxide-rs), and
-reports item collection sizes as whole gigabytes, `[0.0, 1.0]` for a small collection.
+size of a write transaction as DynamoDB does, from the request (below). It refuses a standalone `UpdateItem` before it
+reads the item when the values that it writes are over 400 KB (dynoxide-rs), and otherwise by the size of the item it
+makes. It reports item collection sizes as whole gigabytes, `[0.0, 1.0]` for a small collection.
 
-How DynamoDB counts that payload size (round 2, one change at a time to eleven 390 KB updates
-that read 4,393,455): a `Put` counts its item's size (eleven puts of the same items: 4,393,125). An
-`Update` counts its key, the update's charge as dynoxide-rs measured it for `UpdateItem` (3 bytes,
-19 for each value it sets plus the target's name and the value's size, 1 for each attribute it
-removes), and 8 bytes more: a second `SET note = :w` of `"x"` added 24 bytes per update, three more
-bytes of key 3. The table's name and placeholder names count nothing, and an
-`attribute_not_exists(absent)` condition added 73 bytes per update. Eleven updates of 363,700
-bytes were taken, and the limit is 4 MiB (4,194,304 bytes are taken, one more is not: round 7).
+#### The payload size of a transaction
 
-| Eleven 390 KB updates (`SET filler = :v`, keys `upd`/`00`..`10`), changed in one way | Payload Size | Source |
+DynamoDB counts a transaction's payload otherwise since some time between 2026-11-01 and 2026-12-24. Run 5
+asked every request of runs 1 to 4 again: puts still count their items' sizes, and everything else counts less. One rule
+gives all 21 sizes to the byte, and the in-memory backend follows it: a put counts its item, another action its key,
+and each expression the bytes of its text as sent plus the size of every value, as often as the expression names it.
+
+| Eleven 390 KB updates (`SET filler = :v`, 15 bytes and the value; keys `upd`/`00`..`10`), changed in one way | Payload Size since | until November |
 | --- | --- | --- |
-| none | 4,393,455 | round 2, `93-tx-base`; probe `sizes.payload_updates_11` |
-| a second `SET note = :w` of `"x"` | 4,393,719 | round 2, `93-tx-expression` |
-| a longer table name, or `#f` for `filler` | 4,393,455 | round 2, `93-tx-long-table`, `93-tx-names` |
-| a key `updupd` | 4,393,488 | round 2, `93-tx-long-key`; probe `sizes.payload_updates_longer_key` |
-| eleven puts of the same items instead | 4,393,125 | round 2, `93-tx-puts`; probe `sizes.payload_puts_11` |
-| `attribute_not_exists(absent)` on each | 4,394,258 | round 2, `93-tx-condition` |
-| `attribute_exists(pk)` on each | 4,394,170 | probe `sizes.payload_updates_condition_exists_pk` |
-| `attribute_exists(abcdefghij)` on each | 4,394,258 | probe `sizes.payload_updates_condition_exists_long` |
-| `note = :w` on each | 4,394,137 | probe `sizes.payload_updates_condition_compare` |
-| a delete of a 11-byte key added | 4,393,466 | probe `sizes.payload_updates_plus_delete` |
-| a check `attribute_not_exists(pk)` of that key added | 4,393,535 | probe `sizes.payload_updates_plus_check` |
-| a put of that key with `attribute_not_exists(pk)` added | 4,393,535 | probe `sizes.payload_updates_plus_put_with_condition` |
-| `attribute_exists(ab.cd)` on each | 4,394,346 | probe run 3 `sizes.payload_updates_condition_exists_nested` |
-| `note = alt` (two paths) on each | 4,394,324 | probe run 3 `sizes.payload_updates_condition_compare_paths` |
-| `size(note) > :w` on each | 4,394,379 | probe run 3 `sizes.payload_updates_condition_compare_size` |
-| `note BETWEEN :w AND :w` on each | 4,394,291 | probe run 3 `sizes.payload_updates_condition_between` |
-| `note IN (:w, :w)` on each | 4,394,236 | probe run 3 `sizes.payload_updates_condition_in` |
-| `begins_with(note, :w)` on each | 4,394,236 | probe run 3 `sizes.payload_updates_condition_begins_with` |
-| `contains(note, :w)` on each | 4,394,203 | probe run 3 `sizes.payload_updates_condition_contains` |
-| `attribute_type(note, :t)` on each | 4,394,269 | probe run 3 `sizes.payload_updates_condition_attribute_type` |
-| `attribute_exists(pk) AND attribute_exists(pk)` on each | 4,395,050 | probe run 3 `sizes.payload_updates_condition_and` |
-| `attribute_exists(pk) OR attribute_exists(pk)` on each | 4,395,039 | probe run 3 `sizes.payload_updates_condition_or` |
-| `NOT attribute_exists(pk)` on each | 4,394,401 | probe run 3 `sizes.payload_updates_condition_not` |
+| none | 4,393,224 | 4,393,455 |
+| a key `updupd` | 4,393,257 | 4,393,488 |
+| eleven puts of the same items instead | 4,393,125 | 4,393,125 |
+| a delete of a 11-byte key added | 4,393,235 | 4,393,466 |
+| a check `attribute_not_exists(pk)` of that key added, or a put of it with that condition | 4,393,259 | 4,393,535 |
+| `attribute_exists(pk)` on each (20 bytes) | 4,393,444 | 4,394,170 |
+| `attribute_exists(abcdefghij)` on each (28) | 4,393,532 | 4,394,258 |
+| `attribute_exists(ab.cd)` on each (23) | 4,393,477 | 4,394,346 |
+| `note = :w` on each (9, and `"w"`) | 4,393,334 | 4,394,137 |
+| `note = :ww` on each (10, and `"ww"`) | 4,393,356 | 4,394,148 |
+| `note = alt` on each (10) | 4,393,334 | 4,394,324 |
+| `note BETWEEN :w AND :w` on each (22, and `"w"` twice) | 4,393,488 | 4,394,291 |
+| `note IN (:w, :w)` on each (16, and `"w"` twice) | 4,393,422 | 4,394,236 |
+| `attribute_exists(pk) AND attribute_exists(pk)` on each (45) | 4,393,719 | 4,395,050 |
 
-The probe facts come from dynamoxy's own probe runs on DynamoDB, kept here as
-[probe-aws-eu-north-1-2026-10-31.json](probe-aws-eu-north-1-2026-10-31.json) and
-[run 3](probe-aws-eu-north-1-2026-10-31-run3.json) (their script, `scripts/probe_backends.py`,
-comes with the probe's pull request). They fit one rule, which the in-memory backend follows: a
-path in a condition counts as where it is read (1, plus 14 and the element for each element), a
-value its size, `size(p)` 22 more than its path, and on top of its operands `attribute_exists`
-48, `attribute_not_exists` 52, a comparison 42, `BETWEEN` 55, `IN` 50, `begins_with` 51,
-`contains` 48, `attribute_type` 54, `AND` 15, `OR` 14 and `NOT` 21.
+The others are facts `sizes.payload_updates_condition_*` of the runs. Not asked yet: what the name behind a
+`#placeholder` adds (the in-memory backend counts nothing for it), and whether spaces and the values of a `DELETE` count
+(it counts both). It matters within a few KB of 4 MB only.
+
+Until November an update counted a charge that dynoxide-rs had measured for `UpdateItem` (3 bytes, 19 for each value it
+sets plus the target's name and the value's size, 1 for each attribute it removes) and 8 bytes more, and a condition a
+number of bytes for each function, operator and path (rounds 1 and 2, runs 1 to 4). The in-memory backend counted
+so up to dynamoxy 0.9.1. The limit is 4 MiB (4,194,304 bytes are taken, one more is not: round 7).
 
 ### Table updates (#87)
 
@@ -415,6 +454,27 @@ partition key values, and which keys it leaves is arbitrary, so don't rely on ei
 every partition key value for a partition of its own and leaves the last keys of each 16. A token is not
 looked at before the table's keys are found valid.
 
+### What DynamoDB answered (run 5)
+
+`scripts/probe_backends.py` on 2026-12-24, in eu-north-1:
+
+| Request | DynamoDB | MiniStack 1.6.4 |
+| --- | --- | --- |
+| another request with the token of a transaction cancelled because a put gives an index key the wrong type | taken. The first request again gets its `ValidationError` reason, not a mismatch | taken; then a mismatch |
+| the same when it was cancelled for an operand of the wrong type (`SET c = a + :one`, `a` a string) | `IdempotentParameterMismatchException`; the identical request is evaluated anew | the same; the identical request is answered as applied |
+| the same when it was throttled | taken: a throttled transaction uses no token | not asked (it has no throttling) |
+| another request 690 s after a token's first request, when one at 300 s was refused for the token | taken: a request that is refused for the token does not start its ten minutes anew | not comparable: it takes the one at 300 s |
+| 4 items of 1 MiB together and a small one in one partition, asked 30 times | 4 items at the least: 1 MiB reaches the limit. With one byte less always all 5 (round 8 asked once, and got all 5 of 1 MiB too) | all 5 |
+| 60 items of 300 KB with a partition key value each | 22 items, 38 unprocessed keys; 826 read units | everything |
+| `BatchWriteItem` with a key given twice and an item over 400 KB, in one table | the first of the two mistakes, in the order of the requests | same |
+| the same with a mistake in each of two tables, twelve times | either one | either one |
+| `UpdateContinuousBackups` of a table created just before | `ContinuousBackupsUnavailableException: Backups are being enabled for the table: <table>. Please retry later` | taken |
+
+The in-memory backend answers each as DynamoDB does, but for two. It has every partition key value in a partition of its
+own, so that it returns 56 of the 60 items, those of 16 MB; DynamoDB's 22 fit the limit for each 16 keys of a storage
+partition if the 60 keys share a few of those, which depends on their hashes. Don't count on `BatchGetItem` to return more than
+1 MB. And of two tables with a mistake it always names that of the first by name.
+
 ### MiniStack's differences
 
 MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out (its `QUIRKS`):
@@ -446,20 +506,20 @@ MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out 
 
 ### Open questions
 
-Round 8 answered the questions that were open after round 7. What it left open, `scripts/probe_backends.py` asks
-(`throttled_token`, `tokens`, `tokens_by_the_clock`, `restore`, `batch_get` and `sizes`), in its next run on AWS:
+Run 5 answered what was open after round 8, but for two questions. `scripts/probe_backends.py` asks these in its next run
+on AWS (`restore`, `tokens` and `sizes`), where it can:
 
-- whether a transaction cancelled for throttling keeps its token (nothing was throttled in round 8), and one
-  cancelled with a `ValidationError` reason for something else than the table's key (an index key, an
-  operand). The in-memory backend keeps both;
-- whether another request that is refused for the token starts its ten minutes anew;
 - which writes a restore to a time after the latest restorable one holds. The in-memory backend restores every
-  write up to that time;
-- whether the keys that `BatchGetItem` leaves for its 16 MB are charged like those it leaves for a partition's
-  1 MB, and whether exactly 1 MiB reaches that limit. The in-memory backend charges them, and reads on;
-- which mistake a `BatchWriteItem` with a key given twice and an item over 400 KB is refused for (`sizes`, #492). The
-  in-memory backend names the first one it meets, table by table in the order of their names, and MiniStack in the order
-  they are sent, which the AWS SDK leaves to chance.
+  write up to that time. Run 5 did not come to it;
+- what the keys cost that `BatchGetItem` leaves. In round 8 each of them cost 0.5 units. In run 5 the 22 items of 300 KB cost 814 of
+  the 826 units, and the other 12 pay for 24 of the 38 keys left. The in-memory backend charges every one;
+- whether an update that gives an index key the wrong type uses up its transaction's token (a put does not). In the
+  in-memory backend it does;
+- what the name behind a `#placeholder`, spaces and the values of a `DELETE` add to a transaction's payload;
+- whether a value over 400 KB is refused when the item would not store it (`if_not_exists` of an attribute that is there),
+  and before the condition is evaluated. The in-memory backend does both;
+- how long DynamoDB takes to have backups of a new table. `enable_point_in_time_recovery()` and `create_backup()` wait for
+  up to five minutes.
 
 ### What no probe settles
 

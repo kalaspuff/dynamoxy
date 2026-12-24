@@ -2751,8 +2751,8 @@ async fn updates_count_toward_the_size_of_a_transaction() {
 
 #[tokio::test]
 async fn the_payload_size_of_a_transaction_is_counted_like_dynamodb() {
-    // Round 2 against DynamoDB in eu-north-1 on 2026-10-31 (docs/parity): eleven 390 KB updates,
-    // one change at a time, and the payload size each was refused with.
+    // Measured in eu-north-1 on 2026-12-24 (sizes.payload_* in docs/parity): eleven 390 KB updates, one change
+    // at a time, and the payload size each was refused with.
     let backend = MemoryBackend::default();
     create_active(
         &backend,
@@ -2781,38 +2781,14 @@ async fn the_payload_size_of_a_transaction_is_counted_like_dynamodb() {
             (0..11)
                 .map(|sk| update("upd", sk, "SET filler = :v", Names::new(), values(&[(":v", filler.clone())])))
                 .collect(),
-            4_393_455,
-        ),
-        (
-            "a second value",
-            (0..11)
-                .map(|sk| {
-                    update(
-                        "upd",
-                        sk,
-                        "SET filler = :v, note = :w",
-                        Names::new(),
-                        values(&[(":v", filler.clone()), (":w", s("x"))]),
-                    )
-                })
-                .collect(),
-            4_393_719,
+            4_393_224,
         ),
         (
             "a longer key",
             (0..11)
                 .map(|sk| update("updupd", sk, "SET filler = :v", Names::new(), values(&[(":v", filler.clone())])))
                 .collect(),
-            4_393_488,
-        ),
-        (
-            "a placeholder",
-            (0..11)
-                .map(|sk| {
-                    update("upd", sk, "SET #f = :v", names(&[("#f", "filler")]), values(&[(":v", filler.clone())]))
-                })
-                .collect(),
-            4_393_455,
+            4_393_257,
         ),
         (
             "puts",
@@ -2825,7 +2801,7 @@ async fn the_payload_size_of_a_transaction_is_counted_like_dynamodb() {
             4_393_125,
         ),
     ];
-    // Conditions, deletes and checks (dynamoxy's probe on AWS, and round 2 for `absent`).
+    // Conditions, deletes and checks (the same run).
     let conditioned = |condition: &str, vals: Values| {
         (0..11)
             .map(|sk| match update("upd", sk, "SET filler = :v", Names::new(), vals.clone()) {
@@ -2847,15 +2823,37 @@ async fn the_payload_size_of_a_transaction_is_counted_like_dynamodb() {
         ..Default::default()
     };
     let mut variants = variants;
+    for (condition, size) in [
+        ("attribute_exists(pk)", 4_393_444),
+        ("attribute_exists(abcdefghij)", 4_393_532),
+        ("attribute_exists(ab.cd)", 4_393_477),
+        ("note = :w", 4_393_334),
+        ("note = :ww", 4_393_356),
+        ("note = alt", 4_393_334),
+        ("size(note) > :w", 4_393_400),
+        ("note <> :w", 4_393_345),
+        ("begins_with(note, :w)", 4_393_466),
+        ("contains(note, :w)", 4_393_433),
+        ("attribute_type(note, :t)", 4_393_499),
+        ("note BETWEEN :w AND :w", 4_393_488),
+        ("note IN (:w, :w)", 4_393_422),
+        ("attribute_exists(pk) AND attribute_exists(pk)", 4_393_719),
+        ("attribute_exists(pk) OR attribute_exists(pk)", 4_393_708),
+        ("NOT attribute_exists(pk)", 4_393_488),
+    ] {
+        let mut vals = filler_only.clone();
+        for (name, value) in [(":w", "w"), (":ww", "ww"), (":t", "S")] {
+            if condition.split(|c: char| !(c.is_alphanumeric() || c == ':')).any(|word| word == name) {
+                vals.insert(name.into(), s(value));
+            }
+        }
+        variants.push((condition, conditioned(condition, vals), size));
+    }
     variants.extend([
-        ("attribute_exists(pk)", conditioned("attribute_exists(pk)", filler_only.clone()), 4_394_170),
-        ("attribute_exists(abcdefghij)", conditioned("attribute_exists(abcdefghij)", filler_only.clone()), 4_394_258),
-        ("attribute_not_exists(absent)", conditioned("attribute_not_exists(absent)", filler_only.clone()), 4_394_258),
-        ("note = :w", conditioned("note = :w", values(&[(":v", filler.clone()), (":w", s("w"))])), 4_394_137),
         (
             "a delete",
             base().chain([TransactWriteItem::Delete { target: target(None), key: other() }]).collect(),
-            4_393_466,
+            4_393_235,
         ),
         (
             "a check",
@@ -2865,14 +2863,14 @@ async fn the_payload_size_of_a_transaction_is_counted_like_dynamodb() {
                     key: other(),
                 }])
                 .collect(),
-            4_393_535,
+            4_393_259,
         ),
         (
             "a put with a condition",
             base()
                 .chain([TransactWriteItem::Put { target: target(Some("attribute_not_exists(pk)")), item: other() }])
                 .collect(),
-            4_393_535,
+            4_393_259,
         ),
     ]);
     for (variant, transact_items, size) in variants {
@@ -2891,19 +2889,24 @@ async fn the_payload_size_of_a_transaction_is_counted_like_dynamodb() {
         .transact_write_items(TransactWriteItemsInput { transact_items: ten.collect(), ..Default::default() })
         .await
         .unwrap();
-    // A standalone update is held to 400 KB by what its request carries, before the item is read
-    // (captured by dynoxide-rs): 3 + 19 + 6 + 409,580 bytes.
-    let error = backend
-        .update_item(UpdateItemInput {
+    // A standalone update is held to 400 KB by the item it makes: 9 bytes of key, 6 of name and the value
+    // (sizes.update_charge_over_400kb in docs/parity). Before it reads the item, only by the values it writes.
+    let update = |condition: Option<&str>, size: usize| {
+        backend.update_item(UpdateItemInput {
             table_name: "big".into(),
             key: item([("pk", s("new")), ("sk", s("00"))]),
             update_expression: Some("SET filler = :v".into()),
-            expression_attribute_values: values(&[(":v", s(&"c".repeat(409_580)))]),
+            condition_expression: condition.map(Into::into),
+            expression_attribute_values: values(&[(":v", s(&"c".repeat(size)))]),
             ..Default::default()
         })
-        .await
-        .unwrap_err();
-    assert_eq!(message(&error), "Item size to update has exceeded the maximum allowed size");
+    };
+    update(None, 409_580).await.unwrap();
+    update(None, 409_585).await.unwrap();
+    let too_large = "Item size to update has exceeded the maximum allowed size";
+    assert_eq!(message(&update(None, 409_586).await.unwrap_err()), too_large);
+    let error = update(Some("attribute_not_exists(pk)"), 409_601).await.unwrap_err();
+    assert_eq!(message(&error), too_large, "before the condition, which fails");
 }
 
 #[tokio::test]
@@ -4515,7 +4518,7 @@ async fn a_cancelled_transaction_keeps_its_token() {
 }
 
 #[tokio::test]
-async fn an_injected_conflict_uses_the_token_of_its_transaction() {
+async fn an_injected_conflict_uses_the_token_of_its_transaction_and_a_throttle_does_not() {
     // Measured in eu-north-1 on 2026-12-23, round 8, tok8-conflict-*: another request with the token of a
     // transaction cancelled for a conflict is refused, and the identical one evaluated.
     let backend = backend_with_table().await;
@@ -4551,6 +4554,20 @@ async fn an_injected_conflict_uses_the_token_of_its_transaction() {
     backend.transact_write_items(add(1)).await.unwrap_err();
     backend.transact_write_items(add(1)).await.unwrap();
     assert_eq!(hits().await, Some(n(1)));
+
+    // One that is throttled uses no token (measured on 2026-12-24, throttled_token in docs/parity).
+    let throttled = Fault {
+        kind: FaultKind::Error { code: "ProvisionedThroughputExceededException".into(), message: "slow down".into() },
+        ..conflict("TransactWriteItems")
+    };
+    backend.inject_fault(throttled).unwrap();
+    let with_token = |amount: i64| TransactWriteItemsInput { client_request_token: Some("t".into()), ..add(amount) };
+    assert_eq!(
+        code(&backend.transact_write_items(with_token(1)).await.unwrap_err()),
+        "ProvisionedThroughputExceededException"
+    );
+    backend.transact_write_items(with_token(2)).await.unwrap();
+    assert_eq!(hits().await, Some(n(3)));
 
     let statement = |value: i64| ExecuteTransactionInput {
         transact_statements: vec![ParameterizedStatement {
@@ -4590,6 +4607,47 @@ async fn a_request_refused_for_its_own_content_uses_no_token() {
     let error = backend.transact_write_items(put_item("whole", large)).await.unwrap_err();
     assert_eq!(message(&error), "Item size has exceeded the maximum allowed size");
     backend.transact_write_items(put_item("whole", good)).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_index_key_of_the_wrong_type_in_a_put_uses_no_token_and_an_operand_does() {
+    // Measured in eu-north-1 on 2026-12-24 (tokens.reason_* in docs/parity).
+    let backend = backend_with_table().await;
+    put(&backend, item([("pk", s("text")), ("sk", n(1)), ("a", s("x"))])).await;
+    let key = |partition: &str| item([("pk", s(partition)), ("sk", n(1))]);
+    let send = |token: &str, operations: Vec<TransactWriteItem>| {
+        backend.transact_write_items(TransactWriteItemsInput {
+            client_request_token: Some(token.into()),
+            ..tx(operations)
+        })
+    };
+    let put_item = |item: Item, condition: Option<&str>| TransactWriteItem::Put {
+        target: tx_target(condition, Values::new()),
+        item,
+    };
+    let mut wrong = key("n");
+    wrong.insert("status".into(), n(1));
+    let wrong = || vec![put_item(wrong.clone(), None), put_item(key("other"), Some("attribute_exists(pk)"))];
+    let mismatch = "One or more parameter values were invalid: Type mismatch for Index Key status Expected: S Actual: N IndexName: by_status";
+    let failed = ("ConditionalCheckFailed".to_owned(), Some("The conditional request failed".to_owned()));
+    let expected = [("ValidationError".to_owned(), Some(mismatch.to_owned())), failed];
+    assert_eq!(reasons(&send("index", wrong()).await.unwrap_err()), expected);
+    send("index", vec![put_item(key("x"), None)]).await.unwrap();
+    assert_eq!(reasons(&send("index", wrong()).await.unwrap_err()), expected, "answered for its key, not its token");
+
+    let operand = || {
+        vec![TransactWriteItem::Update {
+            target: tx_target(None, values(&[(":one", n(1))])),
+            key: key("text"),
+            update_expression: "SET c = a + :one".into(),
+        }]
+    };
+    let incorrect = "An operand in the update expression has an incorrect data type".to_owned();
+    let expected = [("ValidationError".to_owned(), Some(incorrect))];
+    assert_eq!(reasons(&send("operand", operand()).await.unwrap_err()), expected);
+    let error = send("operand", vec![put_item(key("y"), None)]).await.unwrap_err();
+    assert_eq!(code(&error), "IdempotentParameterMismatchException");
+    assert_eq!(reasons(&send("operand", operand()).await.unwrap_err()), expected);
 }
 
 #[tokio::test]
@@ -4748,8 +4806,8 @@ async fn values_of_the_wrong_type_are_refused_before_the_condition() {
 
 #[tokio::test]
 async fn a_batch_read_stops_after_one_megabyte_of_sixteen_keys_of_a_partition() {
-    // Measured in eu-north-1 on 2026-12-23, round 8, bg-*: the numbers of items returned and left, and the
-    // capacity. Which keys are left is arbitrary there; here the last of each sixteen.
+    // Measured in eu-north-1 on 2026-12-23, round 8, bg-*, and 2026-12-24, batch_get.*: the numbers of items
+    // returned and left, and the capacity. Which keys are left is arbitrary there; here the last of each sixteen.
     let backend = backend_with_table().await;
     let key = |partition: &str, sort: i64| item([("pk", s(partition)), ("sk", n(sort))]);
     let store = |partition: &'static str, sort: i64, size: usize| {
@@ -4772,6 +4830,9 @@ async fn a_batch_read_stops_after_one_megabyte_of_sixteen_keys_of_a_partition() 
         store("exact", sort, 256 * 1024).await;
     }
     store("exact", 4, 100).await;
+    for (sort, size) in [(0, 256 * 1024 - 1), (1, 256 * 1024), (2, 256 * 1024), (3, 256 * 1024), (4, 100)] {
+        store("less", sort, size).await;
+    }
     let read = |keys: Vec<Item>, projection: Option<&str>, consistent_read: bool| {
         let request = KeysAndAttributes {
             keys,
@@ -4791,7 +4852,8 @@ async fn a_batch_read_stops_after_one_megabyte_of_sixteen_keys_of_a_partition() 
         (keys("whole", 30), None, true, 22, 8, 558.0),            // bg-whole-consistent
         (keys("whole", 30), Some("pk, sk"), false, 22, 8, 279.0), // bg-whole-projection
         (keys("large", 6), None, false, 4, 2, 151.0),             // bg-large
-        (keys("exact", 5), None, false, 5, 0, 128.5),             // bg-exact
+        (keys("exact", 5), None, false, 4, 1, 128.5),             // batch_get.1_mib_and_a_small_item
+        (keys("less", 5), None, false, 5, 0, 128.5),              // batch_get.1_mib_less_1_and_a_small_item
     ] {
         let output = read(requested, projection, consistent).await.unwrap();
         let unprocessed = output.unprocessed_keys.get("items");

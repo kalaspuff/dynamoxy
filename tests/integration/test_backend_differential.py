@@ -731,6 +731,13 @@ def batch_writes(draw: st.DrawFn) -> Operation:
             writes.append(write)
             touches.append((table, key))
         requests[table] = writes
+    return batch_of(requests, touches)
+
+
+def batch_of(
+    requests: dict[str, list[tuple[str, dict[str, Any]]]], touches: Sequence[tuple[str, dict[str, Any]]] = ()
+) -> Operation:
+    """A ``BatchWriteItem`` of ``requests`` per table."""
 
     def params(client: dynamoxy.Client) -> dict[str, Any]:
         return {
@@ -739,7 +746,7 @@ def batch_writes(draw: st.DrawFn) -> Operation:
         }
 
     shown = {table: [(kind, short(item)) for kind, item in writes] for table, writes in requests.items()}
-    return Operation("BatchWriteItem", None, params, touches, describe("BatchWriteItem", None, requests=shown))
+    return Operation("BatchWriteItem", None, params, list(touches), describe("BatchWriteItem", None, requests=shown))
 
 
 @st.composite
@@ -1285,6 +1292,38 @@ def too_large(quirk: Quirk) -> bool:
     return False
 
 
+DUPLICATE = "Provided list of item keys contains duplicates"
+
+
+def names_another_table_of_a_batch(quirk: Quirk) -> bool:
+    """A batch write with a key given twice in one table and an item over 400 KB in another: either is named.
+
+    Within one table the first mistake of its requests is the one named, so that both answers have to be the first
+    mistake of a table.
+    """
+    if quirk.operation.operation != "BatchWriteItem":
+        return False
+    first = set()
+    for table, writes in quirk.request["request_items"].items():
+        seen = set()
+        for kind, item in writes:
+            if kind == "put" and item_over_limit(table, item):
+                first.add("too large")
+                break
+            key = canonical({name: item.get(name) for name in TABLE_KEYS[table] if name})
+            if key in seen:
+                first.add("twice")
+                break
+            seen.add(key)
+    named = set()
+    for outcome in (quirk.memory, quirk.ministack):
+        if DUPLICATE in (outcome.message or ""):
+            named.add("twice")
+        elif re.search(SIZE_REFUSAL, outcome.message or ""):
+            named.add("too large")
+    return first == named == {"twice", "too large"}
+
+
 def beyond_38_digits(quirk: Quirk) -> bool:
     """The in-memory backend refused arithmetic whose exact result needs more than 38 significant
     digits or lies outside 1E-130 to 1E+126, which MiniStack stored: checked over every sum and
@@ -1443,6 +1482,12 @@ QUIRKS: list[tuple[str, str, Case]] = [
         "runs '<>' in a key condition",
         "DynamoDB refuses it (round 7, query-key-ne)",
         refused_by_memory(r"Invalid operator used in KeyConditionExpression"),
+    ),
+    (
+        "names the mistake of another table of a batch write that has one in each",
+        "DynamoDB names either one, whichever table it looks at first, and within a table the first mistake (measured "
+        "in eu-north-1 on 2026-12-24, sizes.batch_twice_* and batch_too_large_then_twice; #492)",
+        names_another_table_of_a_batch,
     ),
     (
         "takes items over 400 KB, counted with their local index entries",
@@ -2047,6 +2092,26 @@ EXAMPLES_FOUND = [
             return_values="NONE",
         )
     ],
+    # A mistake in each of two tables of a batch write, which the backends look at in different orders (#492).
+    [
+        batch_of(
+            {
+                HASH: [("put", {"pk": "p1"}), ("put", {"pk": "p0", "z": "z" * 409_700})],
+                BIN: [("delete", {"pk": b"\x00", "sk": "b"}), ("delete", {"pk": b"\x00", "sk": "b"})],
+            }
+        )
+    ],
+    [
+        batch_of(
+            {
+                BIN: [("delete", {"pk": b"\x00", "sk": "b"}), ("delete", {"pk": b"\x00", "sk": "b"})],
+                HASH: [("put", {"pk": "p1"}), ("put", {"pk": "p0", "z": "z" * 409_700})],
+            }
+        )
+    ],
+    # Both in one table: DynamoDB names the first one.
+    [batch_of({HASH: [("delete", {"pk": "p"}), ("delete", {"pk": "p"}), ("put", {"pk": "q", "z": "z" * 409_700})]})],
+    [batch_of({HASH: [("put", {"pk": "q", "z": "z" * 409_700}), ("delete", {"pk": "p"}), ("delete", {"pk": "p"})]})],
 ]
 
 
