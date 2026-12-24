@@ -2541,7 +2541,9 @@ class Repository[M]:
                     ) from None
                 if spec.name in removed:
                     continue  # the action stores nothing, whatever the field reads back
-                if checked is not None and checked != literals[spec.name]:  # a validator normalized it
+                literal = literals[spec.name]
+                # A validator normalized it. (Not compared with itself: a signaling NaN raises.)
+                if checked is not None and checked is not literal and checked != literal:
                     encoded = schema.encode_field(spec, checked)
                     if encoded is None:  # to a value stored as no attribute (an empty set)
                         literals[spec.name] = self._after_removal(spec)

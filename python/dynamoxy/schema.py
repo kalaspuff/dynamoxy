@@ -119,7 +119,7 @@ class KeyTemplate:
     queries use to select the items of one entity type in a shared partition.
 
     The characters of the literal text that are not letters or digits (``#`` here) are the
-    template's :attr:`separators`. A text value of a field the template reads must not contain
+    template's :attr:`separators`. A text value (or list or map) of a field the template reads must not contain
     them: ``order_id="5#LINE#1"`` would render ``"ORDER#5#LINE#1"``, the key of another item. Such
     values are refused with :class:`dynamoxy.ValidationError` wherever the field's values are
     checked (native models' constructors, writes, updates and keys), before any request. A layout whose values must
@@ -284,7 +284,10 @@ class KeyTemplate:
             stored = inner.decode(_core.value_from_wire({"N": number_text(stored)}))
             if isinstance(stored, Decimal):
                 return number_text(stored)
-        return str(stored)
+        try:
+            return _text(stored)
+        except ValueError as error:
+            raise validation_error(f"{name}: {error}", [FieldError(name, str(error), value)]) from None
 
     def missing(self, values: Mapping[str, Any], codecs: Mapping[str, Codec[Any]]) -> list[str]:
         """Why :meth:`render` returns ``None`` for ``values``: a description of each missing field.
@@ -600,6 +603,22 @@ _SHARED_DEFAULTS: frozenset[type[Any]] = frozenset(
 )
 
 
+def _text(stored: Any) -> str:
+    """A stored value as a key template renders it.
+
+    Raises:
+        ValueError: It is a list or map too deep for Python to write out.
+    """
+    try:
+        return str(stored)
+    except RecursionError:
+        raise ValueError("is nested too deeply") from None
+
+
+#: Values whose text in a key may be anything a client sent (numbers, dates, ... have texts of their own).
+_RENDERED_TEXT = (str, list, tuple, dict, set, frozenset)
+
+
 @dataclass(eq=False)
 class FieldSpec:
     """One field of a model, resolved.
@@ -751,9 +770,11 @@ class FieldSpec:
             raise ValueError(problem)
         for validator in self.validators:
             value = validator(value)
-        if self.separators and isinstance(value, str) and not isinstance(value, enum.Enum):
+        if self.separators and isinstance(value, _RENDERED_TEXT) and not isinstance(value, enum.Enum):
+            # A list or map (of an `Any` field, say) renders as its text, which holds the text inside it.
+            rendered = value if isinstance(value, str) else _text(self.codec.encode(value))
             for characters, template in self.separators:
-                found = [char for char in characters if char in value]
+                found = [char for char in characters if char in rendered]
                 if found:
                     # The message names the separator, not the value (values may be personal data).
                     raise ValueError(

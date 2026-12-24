@@ -228,6 +228,33 @@ async fn queries_and_scans() {
 }
 
 #[tokio::test]
+async fn answers_that_cannot_be_right_are_refused() {
+    // Reading on from such a page would ask for it again for ever.
+    let stuck = || answering(json!({"Items": [], "LastEvaluatedKey": row_json("k"), "NextToken": "t"}));
+    let start = Some(row("k"));
+    let query = QueryInput { table_name: "t".into(), exclusive_start_key: start.clone(), ..Default::default() };
+    let scan = ScanInput { table_name: "t".into(), exclusive_start_key: start, ..Default::default() };
+    let statement = ExecuteStatementInput { statement: "s".into(), next_token: Some("t".into()), ..Default::default() };
+    let backups = ListBackupsInput { exclusive_start_backup_arn: Some("t".into()), ..Default::default() };
+    let tables = ListTablesInput { exclusive_start_table_name: Some("t".into()), ..Default::default() };
+    let errors = [
+        stuck().await.0.query(query).await.unwrap_err(),
+        stuck().await.0.scan(scan).await.unwrap_err(),
+        stuck().await.0.execute_statement(statement).await.unwrap_err(),
+        answering(json!({"LastEvaluatedTableName": "t"})).await.0.list_tables(tables).await.unwrap_err(),
+        stuck().await.0.list_tags_of_resource("arn", Some("t".into())).await.unwrap_err(),
+        answering(json!({"LastEvaluatedBackupArn": "t"})).await.0.list_backups(backups).await.unwrap_err(),
+    ];
+    for error in errors {
+        assert!(error.to_string().contains("ends at the position it started from"), "{error}");
+    }
+    let get = TransactGet { table_name: "t".into(), key: row("a"), ..Default::default() };
+    let input = TransactGetItemsInput { transact_items: vec![get], ..Default::default() };
+    let error = answering(json!({})).await.0.transact_get_items(input).await.unwrap_err();
+    assert!(error.to_string().contains("0 responses to 1 reads"), "{error}");
+}
+
+#[tokio::test]
 async fn batch_reads_and_the_keys_left_unprocessed() {
     let asked = json!({
         "Keys": [row_json("a"), row_json("b")], "ConsistentRead": true, "ProjectionExpression": "#a",
@@ -296,8 +323,10 @@ async fn transactions() {
         projection_expression: Some("#a".into()),
         expression_attribute_names: names(),
     };
-    let input =
-        TransactGetItemsInput { transact_items: vec![get], return_consumed_capacity: ReturnConsumedCapacity::Total };
+    let input = TransactGetItemsInput {
+        transact_items: vec![get.clone(), get],
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+    };
     let expected =
         TransactGetItemsOutput { responses: vec![Some(row("a")), None], consumed_capacity: vec![capacity("t")] };
     assert_eq!(backend.transact_get_items(input).await.unwrap(), expected);
@@ -305,7 +334,7 @@ async fn transactions() {
         "TableName": "t", "Key": row_json("a"), "ProjectionExpression": "#a",
         "ExpressionAttributeNames": {"#a": "attribute"},
     });
-    let sent = json!({"TransactItems": [{"Get": get}], "ReturnConsumedCapacity": "TOTAL"});
+    let sent = json!({"TransactItems": [{"Get": get}, {"Get": get}], "ReturnConsumedCapacity": "TOTAL"});
     assert_sent(&canned, "TransactGetItems", sent);
 
     let answer = json!({"ItemCollectionMetrics": {"t": [metrics_json()]}, "ConsumedCapacity": [capacity_json("t")]});

@@ -300,3 +300,14 @@ class _ClosedTypedDictMeta(type):
 ClosedTypedDict: Any = (
     typing.TypedDict if sys.version_info >= (3, 15) else type.__new__(_ClosedTypedDictMeta, "TypedDict", (), {})
 )
+
+
+#: How much of a name that the data gives messages show.
+_SHOWN_NAME = 64
+
+
+def shown_name(key: object) -> str:
+    """A key of the data as messages name it: names that are no identifiers are quoted, and long ones cut."""
+    text = key if isinstance(key, str) else f"<{type(key).__name__}>"
+    short = text if len(text) <= _SHOWN_NAME else f"{text[:_SHOWN_NAME]}..."
+    return short if text.isidentifier() or not isinstance(key, str) else repr(short)

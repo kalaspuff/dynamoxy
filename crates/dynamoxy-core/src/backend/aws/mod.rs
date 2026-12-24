@@ -266,6 +266,14 @@ fn write_request_from_sdk(request: sdk::WriteRequest) -> Result<WriteRequest> {
     Err(protocol_error("write request without put or delete"))
 }
 
+/// Refuses a page that ends where it started: reading on from it would ask for the same page for ever.
+fn advanced<T: PartialEq>(last: Option<&T>, start: Option<&T>) -> Result<()> {
+    if last.is_some() && last == start {
+        return Err(protocol_error("a page that ends at the position it started from"));
+    }
+    Ok(())
+}
+
 fn transact_write_to_sdk(item: TransactWriteItem) -> Result<sdk::TransactWriteItem> {
     let builder = sdk::TransactWriteItem::builder();
     Ok(match item {
@@ -497,6 +505,7 @@ impl Backend for AwsBackend {
     }
 
     async fn query(&self, input: QueryInput) -> Result<QueryOutput> {
+        let start = input.exclusive_start_key.clone();
         let output = self
             .client
             .query()
@@ -516,16 +525,19 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| map_error(&self.origin, "Query", error, no_extra))?;
+        let last_evaluated_key = convert::optional_item(output.last_evaluated_key)?;
+        advanced(last_evaluated_key.as_ref(), start.as_ref())?;
         Ok(QueryOutput {
             items: output.items.unwrap_or_default().into_iter().map(convert::item_from_sdk).collect::<Result<_>>()?,
             count: output.count.max(0) as u32,
             scanned_count: output.scanned_count.max(0) as u32,
-            last_evaluated_key: convert::optional_item(output.last_evaluated_key)?,
+            last_evaluated_key,
             consumed_capacity: output.consumed_capacity.as_ref().map(convert::consumed_capacity),
         })
     }
 
     async fn scan(&self, input: ScanInput) -> Result<QueryOutput> {
+        let start = input.exclusive_start_key.clone();
         let output = self
             .client
             .scan()
@@ -545,11 +557,13 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| map_error(&self.origin, "Scan", error, no_extra))?;
+        let last_evaluated_key = convert::optional_item(output.last_evaluated_key)?;
+        advanced(last_evaluated_key.as_ref(), start.as_ref())?;
         Ok(QueryOutput {
             items: output.items.unwrap_or_default().into_iter().map(convert::item_from_sdk).collect::<Result<_>>()?,
             count: output.count.max(0) as u32,
             scanned_count: output.scanned_count.max(0) as u32,
-            last_evaluated_key: convert::optional_item(output.last_evaluated_key)?,
+            last_evaluated_key,
             consumed_capacity: output.consumed_capacity.as_ref().map(convert::consumed_capacity),
         })
     }
@@ -621,6 +635,7 @@ impl Backend for AwsBackend {
     }
 
     async fn transact_get_items(&self, input: TransactGetItemsInput) -> Result<TransactGetItemsOutput> {
+        let asked = input.transact_items.len();
         let items = input
             .transact_items
             .into_iter()
@@ -651,11 +666,16 @@ impl Backend for AwsBackend {
                     _ => Extra::None,
                 })
             })?;
+        let responses = output.responses.unwrap_or_default();
+        if responses.len() != asked {
+            return Err(protocol_error(format!(
+                "TransactGetItems with {} responses to {asked} reads",
+                responses.len()
+            )));
+        }
         Ok(TransactGetItemsOutput {
             consumed_capacity: convert::consumed_capacities(output.consumed_capacity.as_deref()),
-            responses: output
-                .responses
-                .unwrap_or_default()
+            responses: responses
                 .into_iter()
                 .map(|response| convert::optional_item(response.item))
                 .collect::<Result<_>>()?,
@@ -688,6 +708,7 @@ impl Backend for AwsBackend {
     }
 
     async fn execute_statement(&self, input: ExecuteStatementInput) -> Result<ExecuteStatementOutput> {
+        let start = input.next_token.clone();
         let output = self
             .client
             .execute_statement()
@@ -711,6 +732,7 @@ impl Backend for AwsBackend {
                     _ => Extra::None,
                 })
             })?;
+        advanced(output.next_token.as_ref(), start.as_ref())?;
         Ok(ExecuteStatementOutput {
             items: output.items.unwrap_or_default().into_iter().map(convert::item_from_sdk).collect::<Result<_>>()?,
             next_token: output.next_token,
@@ -968,6 +990,7 @@ impl Backend for AwsBackend {
     }
 
     async fn list_tables(&self, input: ListTablesInput) -> Result<ListTablesOutput> {
+        let start = input.exclusive_start_table_name.clone();
         let output = self
             .client
             .list_tables()
@@ -976,6 +999,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| map_error(&self.origin, "ListTables", error, no_extra))?;
+        advanced(output.last_evaluated_table_name.as_ref(), start.as_ref())?;
         Ok(ListTablesOutput {
             table_names: output.table_names.unwrap_or_default(),
             last_evaluated_table_name: output.last_evaluated_table_name,
@@ -1046,6 +1070,7 @@ impl Backend for AwsBackend {
     }
 
     async fn list_tags_of_resource(&self, resource_arn: &str, next_token: Option<String>) -> Result<ListTagsOutput> {
+        let start = next_token.clone();
         let output = self
             .client
             .list_tags_of_resource()
@@ -1054,6 +1079,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| map_error(&self.origin, "ListTagsOfResource", error, no_extra))?;
+        advanced(output.next_token.as_ref(), start.as_ref())?;
         Ok(ListTagsOutput {
             tags: output.tags.unwrap_or_default().into_iter().map(|tag| (tag.key, tag.value)).collect(),
             next_token: output.next_token,
@@ -1144,6 +1170,7 @@ impl Backend for AwsBackend {
     }
 
     async fn list_backups(&self, input: ListBackupsInput) -> Result<ListBackupsOutput> {
+        let start = input.exclusive_start_backup_arn.clone();
         let output = self
             .client
             .list_backups()
@@ -1156,6 +1183,7 @@ impl Backend for AwsBackend {
             .send()
             .await
             .map_err(|error| map_error(&self.origin, "ListBackups", error, no_extra))?;
+        advanced(output.last_evaluated_backup_arn.as_ref(), start.as_ref())?;
         Ok(ListBackupsOutput {
             backups: output.backup_summaries.unwrap_or_default().iter().map(convert::backup_summary).collect(),
             last_evaluated_backup_arn: output.last_evaluated_backup_arn,

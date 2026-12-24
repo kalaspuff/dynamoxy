@@ -24,7 +24,7 @@ use pythonize::depythonize;
 use crate::convert::{
     ItemsInSteps, PyItem, PyStrMap, PyValueList, PyValues, as_dict, backup_description, backup_details, backup_summary,
     capacities, collection_metrics, collection_metrics_map, continuous_backups, items_to_py, keys_and_attributes,
-    optional_capacity, optional_item, py_to_item, py_to_named_item, stats, table_description, ttl_to_py,
+    members, optional_capacity, optional_item, py_to_item, py_to_named_item, stats, table_description, ttl_to_py,
     write_request_to_py,
 };
 use crate::errors::{ConfigurationError, ShutdownError, ValidationError, call_error_in, error_in, to_py_err};
@@ -1253,7 +1253,7 @@ impl PyCoreClient {
         let request_items = as_dict(request_items)?
             .ok_or_else(|| PyTypeError::new_err("request_items must be a mapping of table name to write requests"))?;
         let mut items = BTreeMap::new();
-        for (table, requests) in request_items.iter() {
+        for (table, requests) in members(&request_items) {
             let table: String = table.extract()?;
             let mut converted = Vec::new();
             for request in requests.try_iter()? {

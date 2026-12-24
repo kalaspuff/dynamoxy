@@ -50,7 +50,12 @@ send and expensive to handle), or code that runs in the build of the wheels (the
   addresses: `FieldError.value` holds the refused value (the whole map), and errors about items hold their key and item (`.key` of
   `ItemNotFoundError`, `ItemDecodeError` and `ConditionalCheckFailedError`, `.item` of the
   latter) for code that needs them, out of `str()` and `repr()`. Where DynamoDB
-  quotes values in a message (`AttributeValue: {...}`), dynamoxy leaves them out.
+  quotes values in a message (operands, set elements, an idempotency token, the request a signature was
+  made for), dynamoxy leaves them out. The one name that data gives and messages show, cut and quoted, is that of a field
+  the model does not have (`patch()`, a dict for a nested document). `tests/integration/test_taint.py` runs every call
+  through every kind of failure and looks for values in all of this. Pydantic's own `ValidationError`, which
+  the constructor of a pydantic model raises, quotes the input unless the model sets
+  `ConfigDict(hide_input_in_errors=True)`.
 - **Credentials stay hidden.** `Credentials` and the core's configuration hide secrets in
   `repr()`; `endpoint_url` must be `http://` or `https://` and may not hold credentials. TLS
   certificates are always verified; there is no option to turn that off.
@@ -134,7 +139,7 @@ assert await list_articles("a1", ["title"]) == []
 - **Keep expression text and statements constant.** `dynamoxy.condition()` takes expression text,
   and PartiQL helpers take statements: write them in code, and pass what comes from requests in
   `names=`/`values=` and `?` parameters only.
-- **Key template values hold no separator.** A value that holds the template's separator (`#`)
+- **Key template values hold no separator.** A text value, or a list or map with text, that holds the template's separator (`#`)
   could render another item's key (`order_id="5#LINE#1"`, the key of a line of order 5): dynamoxy
   refuses such text values with `ValidationError` before any request, and refuses values of a key
   field itself (`Order.sk.eq(...)`) that its template cannot have rendered. A template that must take them
@@ -144,7 +149,8 @@ assert await list_articles("a1", ["title"]) == []
 - **Keep secrets and personal data out of keys and unique fields where you can.** Keys and guard
   keys (which hold unique values as they are) appear in table exports, backups, streams and
   CloudWatch Contributor Insights. Model `repr()` shows field values, as dataclasses do: mark
-  sensitive fields `field(repr=False)` before logging instances.
+  sensitive fields `field(repr=False)` before logging instances. The `repr()` of pages, conditions, update actions and
+  `Get` shows their values too.
 - **Grant least privilege.** Give the service's role only the item actions it uses, on its own
   tables and their indexes (`arn:...:table/<name>` and `arn:...:table/<name>/index/*`), and keep
   admin actions (`CreateTable`, `UpdateTable`, `DeleteTable`, backups) for deploy roles; see

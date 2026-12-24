@@ -264,7 +264,7 @@ def _identity_bytes(value: Any) -> bytes:
     if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
         return b"N" + number_text(value).encode()
     if isinstance(value, str):
-        return b"S" + value.encode()
+        return b"S" + value.encode(errors="surrogatepass")  # a lone surrogate is refused with the request
     if isinstance(value, (bytes, bytearray, memoryview)):
         return b"B" + bytes(value)
     return b"?" + json.dumps(_core.value_to_wire(value, base64_binary=True), sort_keys=True).encode()
