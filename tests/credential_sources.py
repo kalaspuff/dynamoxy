@@ -127,9 +127,9 @@ class FakeDynamoDB(Server):
 class FakeAws(Server):
     """Every service that hands out credentials.
 
-    ``mode`` is what it does: ``"ok"``, ``"down"`` (500), ``"throttled"`` (429), ``"no refresh"`` (500, of the SSO token service only), ``"denied"`` (403) or ``"hang"`` (no answer until
-    ``mode`` changes). ``token`` is the only one it takes, when set: ``rotate`` is called after each load to
-    make the next.
+    ``mode`` is what it does: ``"ok"``, ``"down"`` (500), ``"throttled"`` (429), ``"no refresh"`` (500, of the
+    SSO token service only), ``"denied"`` (403) or ``"hang"`` (no answer until ``mode`` changes). ``token`` is
+    the only one it takes, when set: ``rotate`` is called after each load to make the next.
     """
 
     def __init__(self, lifetime: float) -> None:

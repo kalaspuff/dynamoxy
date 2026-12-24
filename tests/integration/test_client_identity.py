@@ -229,7 +229,7 @@ async def test_keys_renewed_in_place_are_the_same_identity(
         dynamodb.revoked.add("AKIAONE")
         write("AKIAEVE", "aws_account_id = 210987654321\n")
         # These keys never expire, so this is when the application hears of it.
-        with pytest.raises(dynamoxy.CredentialsError, match="another AWS account than the client's.* new client"):
+        with pytest.raises(dynamoxy.CredentialsError, match=r"another AWS account than the client's.* new client"):
             await table.get({"id": "a"})
     assert "AKIAEVE" not in dynamodb.keys + dynamodb.refused
 
