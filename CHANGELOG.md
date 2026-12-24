@@ -50,7 +50,8 @@ were read by each other, and both can work on one table while you deploy, or rol
     key, by its `__format__` in a template.
 
   A process that has neither needs nothing here. Otherwise, once no 0.9.1 process is left: where the table's key changes, write the item
-  under its new key and delete the one under the old. Where only the key of an index does, save the item with the exact value, which moves
+  under its new key and delete the one under the old, which has to go first in a model with `unique` fields, as it holds their values (keep a copy of it until
+  the new one is written). Where only the key of an index does, save the item with the exact value, which moves
   it in the index: it is the same item, so **delete nothing**. Take the exact values from your own data: the stored field was rounded as the key was, but for a subclass with a `__format__` alone.
 
 #### Before the deploy of 0.10.0
