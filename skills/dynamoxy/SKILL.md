@@ -67,7 +67,7 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    write was made or refused. Bound its calls with `dynamoxy.deadline()`.
    `ItemDecodeError` (stored data that does not fit) is a 500, and no `ValidationError`.
 9. **Untrusted input** (1, docs/guides/security.md): access from the session, never from a key or
-   cursor; `Client(cursor_secret=...)` seals a web API's cursors; allowlist attribute names; never
+   cursor; `Client(cursor_secret=...)` seals a web API's cursors; allowlist attribute names; cap lists of ids and filters; never
    format request data into `dynamoxy.condition()` or PartiQL text. Never log item contents.
 10. **Streams** (11): read DynamoDB Streams records with
     `dynamoxy.streams.changes(event, Model, client=client)`, never by decoding images by hand,

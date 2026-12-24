@@ -94,7 +94,8 @@ client = dynamoxy.Client(region="eu-west-1", cursor_secret=os.environ["CURSOR_SE
   `n` segments costs a request). Give
   text fields `max_length=` (a `pattern=` is checked after it, with Python's backtracking `re`).
 - **Bound the lists clients send, too.** `batch_get()`, `delete_many()` and batch writers take lists of any length and
-  make as many requests as it takes: 10,000 ids are 100 requests and the capacity of 10,000 reads. Cap the ids of
+  make as many requests as it takes: for 10,000 ids `batch_get()` sends 100 and a batch writer 400, and `delete_many()` writes in
+  transactions, at twice the write capacity. Cap the ids of
   a request, the steps it adds to a transaction, and the terms of a filter you build from it: `|`, `&` and `filter()`
   in a loop copy the terms so far each time (use `is_in()`, of up to 100 values, or one `dynamoxy.or_(*terms)`), and DynamoDB refuses an
   expression over 4 KB anyway. Give `hydrate()` a `page_size()`: a page of a `KEYS_ONLY` index
