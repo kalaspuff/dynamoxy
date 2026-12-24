@@ -28,7 +28,7 @@ await tx("create", lambda x: x.create(K.Rest(pid=t("cre"),sk="s")))
 await tx("create_unique", lambda x: x.create(K.U(uid=t("cu"),email=t("cu"))))
 await tx("delete", lambda x: x.delete({"pid":t("del"),"sk":"s"},model=K.Rest))
 await tx("raw+check", lambda x: x.put_item("plans",{"pid":t("rp"),"sk":"s"}).check_item("plans",{"pid":t("upd"),"sk":"s"},dx.F("sk")=="s"))
-x=await A.query(pk="tok",sk=ARG["n"]).all(); out["counter"]=x[0].i
+x=await A.query(K.All.pk.eq("tok"),K.All.sk.eq(ARG["n"])).all(); out["counter"]=x[0].i
 x=await c.table("plans").get({"pid":t("raw"),"sk":"s"}); out["rawcounter"]=int(x["n"])
 '''
 tag=uuid.uuid4().hex[:6]
@@ -50,10 +50,10 @@ for m,items in {
 '''
 py("old",SEED)
 READ='''
-Q={"round":lambda:c.model(K.Round).query(pid="p"),"rest":lambda:c.model(K.Rest).query(pid="p"),"plan_idx":lambda:c.model(K.Plan).query(index=K.Plan.by_type,rtype="plan"),
-"z_bin":lambda:c.model(K.Z).query(at=K.T),"e_num":lambda:c.model(K.E).query(at=K.T),"all_desc":lambda:c.model(K.All).query(pk="q").descending(),"all_gsi":lambda:c.model(K.All).query(index=K.All.by_s,req="rr"),
-"all_lsi":lambda:c.model(K.All).query(index=K.All.by_i,pk="q").where(K.All.i>90).project("pk","sk"),"ord_auto":lambda:c.model(K.Ord).query(cid="q"),"ord_idx":lambda:c.model(K.Ord).query(index=K.Ord.by_status,status=K.Color.RED),
-"ord_filter":lambda:c.model(K.Ord).query(cid="q").filter(K.Ord.oid>2),"coll":lambda:c.collection(K.Cust,K.Ord).query(cid="q"),"raw":lambda:c.table("plans").query(dx.F("pid")=="p"),"scan":lambda:c.model(K.All).scan(),"scan_idx":lambda:c.model(K.All).scan(index=K.All.by_s),"seg0":lambda:c.model(K.All).scan().segment(0,2),"seg1":lambda:c.model(K.All).scan().segment(1,2)}
+Q={"round":lambda:c.model(K.Round).query(K.Round.pid.eq("p")),"rest":lambda:c.model(K.Rest).query(K.Rest.pid.eq("p")),"plan_idx":lambda:c.model(K.Plan).query(K.Plan.rtype.eq("plan"),index=K.Plan.by_type),
+"z_bin":lambda:c.model(K.Z).query(K.Z.at.eq(K.T)),"e_num":lambda:c.model(K.E).query(K.E.at.eq(K.T)),"all_desc":lambda:c.model(K.All).query(K.All.pk.eq("q")).descending(),"all_gsi":lambda:c.model(K.All).query(K.All.req.eq("rr"),index=K.All.by_s),
+"all_lsi":lambda:c.model(K.All).query(K.All.pk.eq("q"),index=K.All.by_i).where(K.All.i>90).project("pk","sk"),"ord_auto":lambda:c.model(K.Ord).query(K.Ord.cid.eq("q")),"ord_idx":lambda:c.model(K.Ord).query(K.Ord.status.eq(K.Color.RED),index=K.Ord.by_status),
+"ord_filter":lambda:c.model(K.Ord).query(K.Ord.cid.eq("q")).filter(K.Ord.oid>2),"coll":lambda:c.collection(K.Cust,K.Ord).query(K.Cust.cid.eq("q")),"raw":lambda:c.table("plans").query(dx.F("pid")=="p"),"scan":lambda:c.model(K.All).scan(),"scan_idx":lambda:c.model(K.All).scan(index=K.All.by_s),"seg0":lambda:c.model(K.All).scan().segment(0,2),"seg1":lambda:c.model(K.All).scan().segment(1,2)}
 def ident(x): return json.dumps({k:str(v) for k,v in x.items()} if isinstance(x,dict) else x.primary_key(),default=str,sort_keys=True)
 for n,q in Q.items():
     try:
