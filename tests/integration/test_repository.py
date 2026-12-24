@@ -2364,3 +2364,14 @@ async def test_updates_that_only_remove_create_no_item(client: dynamoxy.Client, 
         ],
     )
     assert output["responses"] == [None]
+
+
+async def test_a_key_given_many_times_is_decoded_once(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event)
+    events = client.model(Event)
+    for seq in (1, 2):
+        await events.create(Event(stream="s", seq=seq, kind="k", payload={"rows": list(range(100))}))
+    one, two, missing = ({"stream": "s", "seq": seq} for seq in (1, 2, 3))
+    found = await events.batch_get([one, two, missing, one, {"stream": "s", "seq": Decimal("1.0")}] + [one] * 500)
+    assert [event.seq for event in found] == [1, 2, 1, 1] + [1] * 500
+    assert len({id(event) for event in found}) == 2

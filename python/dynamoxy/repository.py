@@ -1366,6 +1366,7 @@ class Repository[M]:
     ) -> list[M]:
         """Reads many items by key; missing keys are skipped and order follows ``keys``.
 
+        A key given more than once is read and decoded once: the list holds the same instance in each of its places.
         Keys are values of the key field (``User.user_id.eq("u1")``), tuples of them for keys of
         several fields, or stored keys (``User.key(...)``); plain values are deprecated. Keys
         whose item is another model's, or a guard item, are skipped as missing (see :meth:`get`).
@@ -1409,18 +1410,29 @@ class Repository[M]:
             )
         found = {identity(item): item for item in output["items"].get(self.table_name, [])}
         result: list[M] = []
+        # One instance for each key: a list of keys from a request may repeat one key of a large item many times.
+        instances: dict[Any, M | None] = {}
         for key in stored:
+            known = identity(key)
+            if known in instances:
+                instance = instances[known]
+                if instance is not None:
+                    result.append(instance)
+                continue
+            instances[known] = None  # an item that does not decode is reported once
+            item = found.get(known)
             try:
-                instance = self._found(found.get(identity(key)))
+                instance = self._found(item)
             except ItemDecodeError as error:
                 if on_decode_error is None:
                     raise
                 failure = error
             else:
                 if instance is not None:
+                    instances[known] = instance
                     result.append(instance)
                 continue
-            item = found.pop(identity(key))  # reported once, also when its key is given twice
+            assert item is not None
             emit_decode_error(self.client, failure, table=self.table_name, operation="BatchGetItem")
             await maybe_await(on_decode_error(failure, item))
         return result
