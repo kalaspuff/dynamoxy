@@ -29,6 +29,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
+use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMemoryView, PySet, PyString, PyTuple,
     PyType,
@@ -186,7 +187,7 @@ fn to_av(value: &Bound<'_, PyAny>, path: &ValuePath<'_>, depth: usize) -> PyResu
     }
     if let Ok(list) = value.cast::<PyList>() {
         let mut values = Vec::with_capacity(list.len());
-        for (index, element) in list.iter().enumerate() {
+        for (index, element) in elements(list).into_iter().enumerate() {
             values.push(to_av(&element, &ValuePath::Element(path, index), depth + 1)?);
         }
         return Ok(AttributeValue::L(values));
@@ -249,7 +250,8 @@ fn decimal(value: &Bound<'_, PyAny>, path: &ValuePath<'_>) -> PyResult<Attribute
 }
 
 fn set_to_av(value: &Bound<'_, PyAny>, path: &ValuePath<'_>, depth: usize) -> PyResult<AttributeValue> {
-    let elements: Vec<Bound<'_, PyAny>> = value.try_iter()?.collect::<PyResult<_>>()?;
+    // All at once, as the members of a dict (see [`members`]).
+    let elements: Vec<Bound<'_, PyAny>> = with_critical_section(value, || value.try_iter()?.collect::<PyResult<_>>())?;
     if elements.is_empty() {
         return Err(ValidationError::new_err(format!(
             "{path}: DynamoDB does not store empty sets; leave the attribute out (or use None or an empty list)"
@@ -314,9 +316,15 @@ fn mixed_set(path: &ValuePath<'_>, value: &AttributeValue) -> PyErr {
 
 /// The members of `dict` as they are now, taken before any of them is converted: that may run Python code,
 /// and with it another thread that changes the dict, which [`PyDict::iter`] panics on or leaves members
-/// out for.
+/// out for. The critical section keeps other threads from changing it meanwhile where there is no GIL to.
 pub fn members<'py>(dict: &Bound<'py, PyDict>) -> Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    dict.iter().collect()
+    with_critical_section(dict, || dict.iter().collect())
+}
+
+/// The elements of a list, taken at once as the members of a dict are: a list that another thread changes
+/// while its elements are converted would lose or repeat some without an error.
+fn elements<'py>(list: &Bound<'py, PyList>) -> Vec<Bound<'py, PyAny>> {
+    with_critical_section(list, || list.iter().collect())
 }
 
 /// Converts the members of a map whose values are `depth` levels deep.
@@ -987,7 +995,7 @@ impl<'py> ToWire<'py> {
         }
         if let Ok(list) = value.cast::<PyList>() {
             let values = PyList::empty(self.py);
-            for (index, element) in list.iter().enumerate() {
+            for (index, element) in elements(list).into_iter().enumerate() {
                 values.append(self.python(&element, &ValuePath::Element(path, index), depth + 1)?)?;
             }
             return self.tagged(&self.tags.l, values);
@@ -1161,7 +1169,7 @@ fn wire_to_py<'py>(value: &Bound<'py, PyAny>, path: &ValuePath<'_>, depth: usize
         if !(inner.is_instance_of::<PyList>() || inner.is_instance_of::<PyTuple>()) {
             return Err(expected("a list"));
         }
-        inner.try_iter()?.collect()
+        with_critical_section(&inner, || inner.try_iter()?.collect())
     };
     let set = || -> PyResult<Vec<Bound<'py, PyAny>>> {
         let elements = elements()?;

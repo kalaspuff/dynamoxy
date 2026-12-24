@@ -5183,7 +5183,7 @@ def index_argument(schema: ModelSchema, spec: IndexSpec) -> str:
     from dynamoxy.schema import GlobalIndex, LocalIndex
 
     for klass in schema.model.__mro__:
-        for attribute, value in vars(klass).items():
+        for attribute, value in vars(klass).copy().items():  # another thread may add the schema
             if isinstance(value, (GlobalIndex, LocalIndex)) and value.name == spec.name:
                 return f"index={schema.model.__name__}.{attribute}"
     return f"index={spec.name!r}"
