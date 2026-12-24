@@ -33,6 +33,7 @@ One rule says what an instance holds after a write:
 * **A write that was cut may be stored.** What was assigned after its call is a change therefore, also a value that is the one of the item that the
   instance was given: the stored item may hold the write's. Of several writes of a field, the last decides (`_Basis.at`). Only a value that is the
   one the instance held as the write was called is none: nothing tells it from one that was never assigned.
+  Batch puts count too (`ModelState.batched`), until the instance gets another item. They check nothing, so that no later write settles them.
 * **An answer ends the changes that its write stored or replaced**, also when the instance cannot take the item that comes with it.
 
 So an answered `update()` keeps what was assigned to other fields, the instance shows the stored item with it, and the next `save()` stores it.
@@ -55,6 +56,7 @@ What tells that values belong together, when tasks share an instance:
 * With a `version()`, changes go on top of an item only if it follows, by the instance's own writes, from the item that they were made
   on. Otherwise the instance is behind its item (`ModelState.behind`), or the write is a conflict.
   So it is with what was assigned after a `create()` that was cut, when an update finds an item which is not that one's.
+  It stays behind through later updates until none of these changes is left, or it is read again.
   An instance of a projection holds no version. Its changes go on top unless another writer changed a field that the projection read (`ModelState.read`).
 * Without one, they go on top of any item. The answers of two updates come in any order: the one that holds what the other set is the newer item. If neither
   does, the instance takes over what this update set. If both set one attribute to different values, nothing tells their order, and the instance is behind its item.

@@ -838,6 +838,7 @@ class ModelState:
             work as by this key.
         read: The attributes that this projection asked for, as nothing is known of the others (``None``: all).
         calls: How many writes of the instance were called, which tells their order.
+        batched: What the batch puts stored that were made of the instance as it is, and may have been applied.
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0066).
@@ -867,6 +868,7 @@ class ModelState:
     fell: object = None  # as reads
     read: frozenset[str] | None = None  # pickles leave it out
     calls: int = 0  # as reads
+    batched: list[Any] | None = None  # as reads
 
     @property
     def loaded(self) -> bool:

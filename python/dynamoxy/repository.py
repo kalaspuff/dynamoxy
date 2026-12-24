@@ -243,6 +243,9 @@ def _model_of_class(cls: type[Any]) -> type[Any] | None:
     return None
 
 
+#: How many batch puts of an instance are kept whose outcome is not known.
+_BATCH_PUTS = 5
+
 #: How many unsettled writes an instance keeps, which its next write checks (ADR 0044, ADR 0046).
 _PENDING_WRITES = 20
 
@@ -330,6 +333,16 @@ class _Basis:
         """Copies :attr:`values`, as the write stays pending: a value that changes in place from now on is a change."""
         if self.values is not None:
             self.values = {name: _copied(value) for name, value in self.values.items()}
+
+
+def note_batched(state: ModelState | None, basis: _Basis | None) -> None:
+    """Notes a put of a batch that may have been applied: what was assigned since is a change (ADR 0066).
+
+    Until the instance gets another item: such a put checks nothing, so that no later write settles it.
+    """
+    if state is not None and basis is not None and basis.base is state.last:
+        earlier = [one for one in state.batched or () if one.base is basis.base and one is not basis]
+        state.batched = [*earlier, basis][-_BATCH_PUTS:]
 
 
 class _View(NamedTuple):
@@ -1093,6 +1106,9 @@ class Repository[M]:
         errors say that the write was made.
         """
         schema = self.schema
+        state = schema.state(instance)
+        if state is not None and state.batched is not None:
+            state.batched = None  # they were made on another item than this one
         load_into = schema._load_into
         if load_into is not None and not self.client.hooks.has("after_load", self.model_class):
             type_attribute = schema.type_attribute
@@ -1205,7 +1221,13 @@ class Repository[M]:
         state = schema.state(instance)
         assert state is not None
         last, get = state.last, schema.adapter.get
-        if last is not None and not state.pending and not basis.settled and basis.stores is not None:
+        if (
+            last is not None
+            and not state.pending
+            and not state.batched
+            and not basis.settled
+            and basis.stores is not None
+        ):
             # Most updates: what is below, for this one write.
             unsaved = schema.unsaved(instance, last, state.gave())
             later = set()
@@ -1256,7 +1278,7 @@ class Repository[M]:
     def _reassigned(self, instance: M) -> set[str]:
         """The fields that were assigned since a cut write that may have stored them (:meth:`_later`)."""
         state = self.schema.state(instance)
-        if state is None or state.pending is None:
+        if state is None or (state.pending is None and state.batched is None):
             return set()
         maybe = [one for one in self._pending_bases(state) if one.base is state.last]
         return {name for one in maybe for name in self._later(instance, state, one)}
@@ -1937,6 +1959,8 @@ class Repository[M]:
             if item is None:
                 state.given = None
             state.repository = self
+            if state.batched is not None:
+                state.batched = None
             if basis is None or (not overtaken and state.fell is basis.fell):
                 state.behind = False
 
@@ -2646,7 +2670,9 @@ class Repository[M]:
 
     @staticmethod
     def _pending_bases(state: ModelState) -> list[_Basis]:
-        return [write.basis for write in state.pending or () if write.basis is not None]
+        """What the writes stored that may be applied, with the batch puts made on the item of the instance."""
+        bases = [write.basis for write in state.pending or () if write.basis is not None]
+        return bases + [basis for basis in state.batched or () if basis.base is state.last]
 
     def _is_its_own(self, bases: Collection[_Basis], item: dict[str, Any]) -> bool:
         """Whether a put or an upsert of ``bases`` made ``item``, which an update left: it is that one's but for these.
@@ -2697,7 +2723,7 @@ class Repository[M]:
             changed = self._reassigned(instance) if put else ()
             return {name for name in changed if schema.fields[name].attribute in parts}
         unsaved = schema.unsaved(source, stored, state.gave(), only=parts)
-        if view is None and state.pending:
+        if view is None and (state.pending or state.batched):
             unsaved |= {name for name in self._reassigned(instance) if schema.fields[name].attribute in parts}
         if unsaved:
             with contextlib.suppress(DynamoxyError):  # it does not apply to the item: DynamoDB says why, if it does
@@ -2714,7 +2740,7 @@ class Repository[M]:
             ConditionalCheckFailedError: With a version, a ``VersionConflictError``.
         """
         state = self.schema.state(instance)
-        if state is not None and state.pending:
+        if state is not None and (state.pending or state.batched):
             key = self._write_key(instance)
             item = await self._get_raw(key)
             if self._found_pending(instance, item, view) is not None:
@@ -5230,7 +5256,15 @@ class Repository[M]:
             prepared[identity] = (instance, item, changes, basis, state.puts if state is not None else 0)
         if not prepared:
             return
-        left, output = await self._batch_write([("put", item) for _, item, *_ in prepared.values()])
+        try:
+            left, output = await self._batch_write([("put", item) for _, item, *_ in prepared.values()])
+        except BaseException:
+            for instance, _, _, basis, _ in prepared.values():
+                note_batched(self.schema.state(instance), basis)
+            raise
+        for identity in left:  # a request that failed may have been applied
+            instance, _, _, basis, _ = prepared[identity]
+            note_batched(self.schema.state(instance), basis)
         done = [entry for identity, entry in prepared.items() if identity not in left]
         for instance, item, changes, basis, puts in done:
             state = self.schema.state(instance)

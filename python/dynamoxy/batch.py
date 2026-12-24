@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Self, overload
 
 from dynamoxy._utils import MISSING, request_identity, stored_identity
 from dynamoxy.errors import check_item_size, unprocessed_items_error, validation_error
-from dynamoxy.repository import _Basis
+from dynamoxy.repository import _Basis, note_batched
 from dynamoxy.schema import _unshared, bound_repository, key_model
 
 if TYPE_CHECKING:
@@ -141,6 +141,11 @@ class _Write:
         if self.repository._elsewhere(state):  # it was written to another table
             return False
         return self.identity == stored_identity(self.repository.schema.key_values(state.newest[1]))
+
+    def doubt(self) -> None:
+        """Notes on the instance that this put may have been applied, if it is still this item's."""
+        if self.kind == "put" and self.instance is not None and self.is_of_its_instance():
+            note_batched(self.repository.schema.state(self.instance), self.basis)
 
     def finish(self) -> None:
         """Makes the instance what the write left, if it is still this item's.
@@ -434,6 +439,8 @@ class BatchWriter:
             # The call itself failed (cancelled, or refused before anything was sent): batch
             # writes are unconditional, so sending them again (the next flush) is safe.
             self._requeue(pending, taken)
+            for write in writes.values():
+                write.doubt()
             raise
         finally:
             # Before the after_* hooks, which may flush this writer again.
@@ -446,7 +453,12 @@ class BatchWriter:
         done = [write for write in writes.values() if write.instance is not None]
         if unprocessed:
             left = {(table, kind, stored_identity(item)) for table, kind, item in unprocessed}
-            done = [write for write in done if (write.table, write.kind, stored_identity(write.item)) not in left]
+            of_instances, done = done, []
+            for write in of_instances:
+                if (write.table, write.kind, stored_identity(write.item)) in left:
+                    write.doubt()  # a request that failed may have been applied
+                else:
+                    done.append(write)
         for write in done:
             write.finish()
         errors: list[Exception] = []

@@ -441,6 +441,9 @@ async def test_a_change_of_a_projected_instance_can_be_saved_unless_another_writ
     assert now.name == ("Grace" if read == "name" else "Joan")
 
 
+WRITTEN = ("PutItem", "UpdateItem", "TransactWriteItems", "BatchWriteItem")
+
+
 class Cut:
     """Cuts a write once it was applied (:meth:`after`) or before it is sent (:meth:`before`)."""
 
@@ -449,7 +452,7 @@ class Cut:
         client.use(self)
 
     async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
-        if not self.end or request.operation not in ("PutItem", "UpdateItem", "TransactWriteItems"):
+        if not self.end or request.operation not in WRITTEN:
             return await call_next(request)
         if self.end == "after":
             await call_next(request)  # one that is refused is made again
@@ -740,3 +743,44 @@ async def test_the_same_patch_again_holds_what_it_was_made_on(client: dynamoxy.C
     await users.save(user)
     now = await stored(users)
     assert (now.name, now.city) == ("Grace", "Rome")
+
+
+@pytest.mark.parametrize("how", ["batch_put", "batch_writer", "put"])
+@pytest.mark.parametrize("end", ["after", "before"])
+@pytest.mark.parametrize("then", ["nothing", "update", "cut update", "add to it"])
+async def test_a_value_set_back_after_a_batch_put_was_cut_is_stored(
+    client: dynamoxy.Client, how: str, end: str, then: str
+) -> None:
+    """The item may hold what the batch stored, as after a ``put()`` that was cut."""
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user, cut = await created(users, name="Ada", logins=1), Cut(client)
+    user.name, user.logins = "Grace", 5
+
+    async def write() -> None:
+        async with client.batch_writer() as batch:
+            await batch.put(user)
+
+    calls: dict[str, Callable[[], Awaitable[Any]]] = {
+        "batch_put": lambda: users.batch_put([user]),
+        "batch_writer": write,
+        "put": lambda: users.put(user),
+    }
+    await getattr(cut, end)(calls[how]())
+    user.name, user.logins = "Ada", 1
+    added = 0
+    if then == "update":
+        await users.update(user, Profile.city.set("Oslo"))
+    elif then == "cut update":
+        await cut.after(users.update(user, Profile.city.set("Oslo")))
+    elif then == "add to it":
+        if end == "after":
+            with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="changes a part of logins"):
+                await users.update(user, Profile.logins.add(1))
+        else:  # the item holds that very value, as a read tells
+            await users.update(user, Profile.logins.add(1))
+            added = 1
+    assert (user.name, user.logins) == ("Ada", 1 + added)
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.logins, now.city) == ("Ada", 1 + added, "Oslo" if "update" in then else "")

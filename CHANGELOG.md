@@ -35,7 +35,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   attempt with a token that was forgotten once another attempt was answered, and a cut `update()` that a `put()` took back. Without a `version()`, a
   `save()` answered after another task's `update()` no longer takes the update out of the instance, so that the next `save()` keeps it. What an instance
   holds after a write is one rule now, in place of one for each case.
-- A value that is set back to the stored one after a `save()` was cut is stored by the next `save()` after an `update()` too: the item may hold the other one.
+- A value that is set back to the stored one after a `save()`, `batch_put()` or the flush of a batch writer was cut is stored by the next `save()` after an `update()` too: the item may hold the other one.
 - A `before_save` hook may `update()` another field of the instance during a `patch()` or `rewrite()`.
 - **An `update()` of an item that lacks a field with a default no longer deletes the derived attributes made of that field**
   ([#526](https://github.com/kalaspuff/dynamoxy/issues/526)). When a field with a default is added to a model whose template uses it, the items stored before lack it, as do those
