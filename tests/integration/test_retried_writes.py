@@ -25,6 +25,7 @@ import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key, testing
 from dynamoxy import repository as repository_module
 from dynamoxy.repository import _PENDING_WRITES
+from tests import loops
 from tests.integration.test_cancellation import cancel_at
 from tests.models import Player, User
 
@@ -1696,7 +1697,7 @@ def test_an_instance_that_keeps_few_writes_counts_each_update_once(monkeypatch: 
                 assert stored == wanted == getattr(item, name), f"seed {seed}, write {wanted}: {kind}"
 
     for seed in range(300):
-        asyncio.run(history(seed))
+        loops.run_alone(history(seed))
     assert refused > 50
 
 

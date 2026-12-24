@@ -60,7 +60,7 @@ class Unchanged(Condition):
     For any other write, of a copy or in another table, it is a condition like others.
     """
 
-    __slots__ = ("edit", "item", "loaded", "planned", "state", "unread", "updated_at", "written")
+    __slots__ = ("edit", "item", "loaded", "planned", "refused", "state", "unread", "updated_at", "written")
 
     def __init__(self, edit: Edit[Any], loaded: Mapping[str, Any], updated_at: Any, *, unread: bool = False) -> None:
         self.edit: Edit[Any] = edit
@@ -75,6 +75,8 @@ class Unchanged(Condition):
         #: Whether the repository planned the save, and whether that was applied.
         self.planned: bool = False
         self.written: bool = False
+        #: Whether the repository refused the save before anything was sent, as a hook had read the instance again.
+        self.refused: bool = False
 
     @staticmethod
     def of(
@@ -168,6 +170,8 @@ class Edit[M]:
                     raise
                 if self.written or not isinstance(error, DynamoxyError) or not conflicts(error):
                     return error
+                if same.refused:
+                    return error  # the hook would replace the change again, and make its own writes again
                 failure = error
             else:
                 self._note(same, before)
@@ -198,6 +202,9 @@ class Edit[M]:
         """What the instance, whose stored item was ``before`` the save, tells of the writes that were made."""
         state = self.state
         assert state is not None
+        if same.refused and not same.written:
+            self.left, self.written = None, False  # what the instance holds was read or written by a hook
+            return
         mine = self.repository.shares_table(state.repository)
         self.left = state.stored if mine and state.stored is not before and not state.behind else None
         self.written = same.written or self.left is not None or (mine and state.behind)

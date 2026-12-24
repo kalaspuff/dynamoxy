@@ -49,7 +49,7 @@ import sys
 import types
 import typing
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import MAXYEAR, MINYEAR, UTC, date, datetime, timedelta
 from decimal import Context, Decimal
@@ -89,6 +89,20 @@ __all__ = [
     "UseCodec",
     "resolve_codec",
 ]
+
+
+def _elements_of(value: Iterable[Any]) -> list[Any]:
+    """The elements of a list, tuple or set, taken in one step.
+
+    Checking and converting an element runs Python code, during which another thread may change the
+    container: its iterator then raises, or a list's repeats elements and leaves some out.
+    """
+    return list(value)
+
+
+def _members_of(value: Mapping[str, Any]) -> list[tuple[Any, Any]]:
+    """The members of a map, taken in one step (see :func:`_elements_of`)."""
+    return list(value.items())
 
 
 class Codec[T]:
@@ -969,10 +983,12 @@ def _json_value(value: Any, where: str, depth: int = 1) -> Any:
     if depth > MAX_DEPTH and isinstance(value, (list, tuple, Mapping)):  # not where: 32 levels of it
         raise ValueError(f"is nested too deeply (DynamoDB stores at most {MAX_DEPTH} levels)")
     if isinstance(value, (list, tuple)):
-        return [_json_value(element, f"{where}[{index}]", depth + 1) for index, element in enumerate(value)]
+        return [
+            _json_value(element, f"{where}[{index}]", depth + 1) for index, element in enumerate(_elements_of(value))
+        ]
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
-        for position, (key, element) in enumerate(value.items()):
+        for position, (key, element) in enumerate(_members_of(value)):
             if not isinstance(key, str):
                 raise ValueError(f"{prefix}map keys must be str, got {type(key).__name__}")
             # The member by position: map keys are data (user ids, emails), and messages end up in logs.
@@ -1125,7 +1141,7 @@ class ListCodec[T](Codec[list[T]]):
         if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
             raise _type_error("list", value)
         items = []
-        for index, element in enumerate(value):
+        for index, element in enumerate(_elements_of(value)):
             try:
                 items.append(self.inner.validate(element))
             except ValueError as error:
@@ -1137,7 +1153,7 @@ class ListCodec[T](Codec[list[T]]):
         inner = self.inner
         if _encodes_unchanged(inner):
             return list(value)
-        return [inner.encode(element) for element in value]
+        return [inner.encode(element) for element in _elements_of(value)]
 
     @override
     def decode(self, value: Any) -> Any:
@@ -1181,7 +1197,7 @@ class SetCodec[T](Codec[set[T]]):
     def validate(self, value: Any) -> Any:
         if not isinstance(value, AbstractSet):
             raise _type_error("set", value)
-        items = {self.inner.validate(element) for element in value}
+        items = {self.inner.validate(element) for element in _elements_of(value)}
         return frozenset(items) if self.frozen else items
 
     @override
@@ -1189,7 +1205,7 @@ class SetCodec[T](Codec[set[T]]):
         inner = self.inner
         if _encodes_unchanged(inner):
             return set(value) or None
-        return {inner.encode(element) for element in value} or None
+        return {inner.encode(element) for element in _elements_of(value)} or None
 
     @override
     def decode(self, value: Any) -> Any:
@@ -1231,7 +1247,7 @@ class DictCodec[T](Codec[dict[str, T]]):
         if not isinstance(value, Mapping):
             raise _type_error("dict", value)
         result: dict[str, T] = {}
-        for position, (key, element) in enumerate(value.items()):
+        for position, (key, element) in enumerate(_members_of(value)):
             if not isinstance(key, str):
                 raise ValueError(f"map keys must be str, got {type(key).__name__}")
             try:
@@ -1245,8 +1261,8 @@ class DictCodec[T](Codec[dict[str, T]]):
     def encode(self, value: dict[str, T]) -> dict[str, Any]:
         inner = self.inner
         if _encodes_unchanged(inner):
-            return dict(value.items())
-        return {key: inner.encode(element) for key, element in value.items()}
+            return dict(_members_of(value))
+        return {key: inner.encode(element) for key, element in _members_of(value)}
 
     @override
     def decode(self, value: Any) -> dict[str, T]:
