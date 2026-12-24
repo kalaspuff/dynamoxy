@@ -815,6 +815,7 @@ class ModelState:
 
     Attributes:
         stored: The item as last read or written (stored form), or ``None`` for a new instance.
+        forgotten: ``(reads, stored)`` as they were when a write was applied whose item was not read back: ``last``.
         repository: The repository that last read or wrote the instance (``None`` until one
             did). The instance's own ``save()``, ``delete()``, ``update()``, ... use it.
         pending: The planned writes (the last 20) of ``create()``, ``put()`` or ``save()`` of
@@ -829,6 +830,7 @@ class ModelState:
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0046).
+        fell: A new object each time the instance fell behind, for the writes planned before.
         reads: Which item of a read or an update the instance became last, a new object each time: a write
             tells by it that another task's answer changed what it was made from (ADR 0046).
         sets: An object for each attribute that an answered update of the instance set, a new one each time. For
@@ -852,11 +854,25 @@ class ModelState:
     puts: int = 0  # as reads, and so are the two below
     newest: tuple[int, dict[str, Any]] | None = None
     flushed: Any = None
+    forgotten: tuple[object, dict[str, Any]] | None = None  # as reads
+    fell: object = None  # as reads
 
     @property
     def loaded(self) -> bool:
         """Whether the instance was read from or written to DynamoDB."""
         return self.stored is not None
+
+    def forget(self) -> None:
+        """The stored item is no longer the one that was read last, and what it is now is not known."""
+        if self.stored is not None:
+            self.stored, self.forgotten = None, (self.reads, self.stored)
+
+    @property
+    def last(self) -> dict[str, Any] | None:
+        """The item that the instance took its values from last, also when it is forgotten."""
+        if self.stored is None and self.forgotten is not None and self.forgotten[0] is self.reads:
+            return self.forgotten[1]
+        return self.stored
 
     def note_write(self, item: dict[str, Any], puts: int) -> None:
         """A write that left ``item`` (its key will do) was applied, made when ``puts`` puts were queued."""

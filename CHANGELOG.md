@@ -182,6 +182,14 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - **A `save()` after two `update()` calls at once of an instance without a version undoes neither.** When their answers came in the other order, the
   instance held the older item, and `save()` stored it. When both changed the same attribute, `save()` raises `ConditionalCheckFailedError` until a
   `refresh()`, as nothing tells which value is the later one (#484).
+- **A `save()` or `put()` after an `update()` that was cut stores what you had assigned before that update.** When the cut update turned out to be applied,
+  the assignments made before it were dropped without an error: `user.name = "Ada"`, an `update()` of another field that timed out, and `save()` answered as if
+  it had stored the name. Where the update changed a part of what you had assigned (a member of the map, an `add()` to the number), `save()` now raises
+  `ConditionalCheckFailedError` until a `refresh()`, as nothing tells what both make. The same held for a cut `patch()`, `update(token=)` or transaction. 0.9.1 and earlier have this: there, `refresh()` after an update that was cut, then assign.
+- **Tasks that share an instance lose no more answered writes when calls are cut.** A `save()` could take back an update of its own instance that was cut and applied while
+  another task's answer came, an `update()` given again with its `token=` could bring back older values, a cancelled update could undo what a `refresh()` had just read, a write planned while another call settled an earlier one could make the next `save()` of a new instance store its defaults over the item,
+  an update cut while a transaction read its items back could be applied twice, a transaction repeated with its `token=` and cancelled as it looked for the first attempt could be undone by the next `save()`, an update, save, put or batch write answered late could make an instance that was known to be behind its item savable again, and `delete_many()` could report an item as deleted that
+  another task was writing. In a model without a `version()`, a `save()` that cannot tell which values are newer now raises `ConditionalCheckFailedError` until a `refresh()`.
 - **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
   each time, and items were missing without an error when the writes were in different requests. Lists and maps in an item given to
   `put_item()` are written as they were then, too.

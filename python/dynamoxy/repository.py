@@ -144,7 +144,7 @@ from dynamoxy.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Container, Iterable, Sequence
 
     from dynamoxy._rewriting import Place
     from dynamoxy.client import Client
@@ -266,16 +266,30 @@ def _copied(value: Any) -> Any:
         return value
 
 
-def _first_snapshot(
-    state: ModelState | None, write_id: str | None, snapshot: dict[str, Any] | None
-) -> dict[str, Any] | None:
+class _Snapshot(dict[str, Any]):
+    """Copies of an instance's field values, by name, and the stored item and ``ModelState.made`` it had then."""
+
+    __slots__ = ("made", "stored")
+
+    stored: dict[str, Any] | None
+    made: dict[str, Any]
+
+    def __init__(self, values: Mapping[str, Any], stored: dict[str, Any] | None, made: Any) -> None:
+        super().__init__(values)
+        self.stored = stored
+        self.made = made[1] if made is not None and made[0] is stored else {}
+
+
+def _first_snapshot(state: ModelState | None, write_id: str | None, snapshot: _Snapshot | None) -> _Snapshot | None:
     """The values an update with a token was first called with, when an attempt of it is pending: else ``snapshot``.
 
-    The first attempt may be the one that was applied: what changed between the two is a change since.
-    A put needs none of this: it stores what the instance holds, so its attempts tell themselves apart.
+    The first attempt may be the one that was applied: what changed between the two is a change since. Not once the
+    instance was read or answered in between: its values are that item's then, and no change of the application's.
     """
-    pending = state.pending if state is not None and write_id is not None else None
-    return next((write.snapshot for write in pending or () if write.write_id == write_id), snapshot)
+    for write in (state.pending if state is not None else None) or ():
+        if write.write_id == write_id is not None and state is not None and write.planned_on is state.reads:
+            return write.snapshot
+    return snapshot
 
 
 def _held_values(schema: ModelSchema, instance: Any) -> dict[str, Any]:
@@ -291,7 +305,7 @@ class _Before:
         self.schema = schema
         self.values = _held_values(schema, instance)
         self.state = copy.copy(state)
-        self.state.reads = state.reads
+        self.state.reads, self.state.forgotten = state.reads, state.forgotten
         self.snapshots = [(write, write.snapshot) for write in state.pending or ()]
 
     def restore(self, instance: Any, state: ModelState) -> None:
@@ -304,6 +318,7 @@ class _Before:
         before = self.state
         state.stored, state.made, state.repository = before.stored, before.made, before.repository
         state.partial, state.behind, state.reads = before.partial, before.behind, before.reads
+        state.forgotten = before.forgotten
         for write, snapshot in self.snapshots:
             write.snapshot = snapshot
 
@@ -327,6 +342,9 @@ def _and_pending(pending: Sequence[_WritePlan], write: _WritePlan) -> list[_Writ
     (:meth:`Repository._refuse_forgetting`). Only a delete is kept beyond the limit, the latest one, which
     the same delete finds when the item is gone.
     """
+    for earlier in pending:
+        if earlier.settled and write.snapshot is not None:
+            write.repository._carry(write.snapshot, write, earlier, earlier.settled)
     if len(pending) >= _PENDING_WRITES and pending[0].mode == "update":
         if write.mode != "delete":
             return list(pending)
@@ -447,8 +465,8 @@ class _WritePlan:
         self.planned_on: Any = MISSING
         # How many puts of its instance batch writers had queued when it was made (ModelState.puts).
         self.puts: int = 0
-        # The writes that were pending on its instance when a transaction planned it.
-        self.known: list[_WritePlan] = []
+        # The writes that were pending on its instance when it was planned.
+        self.known: list[_WritePlan] | None = None
         # The write was applied: what its call raises now comes after it (a read back, a hook).
         self.written: bool = False
         # The write was applied and its instance is final: what its call raises now is an after_* hook's error.
@@ -471,6 +489,8 @@ class _WritePlan:
         # it was planned from, by which its answer is compared with others that came first.
         self.actions: Sequence[UpdateAction] = ()
         self.base: dict[str, Any] | None = None
+        self.made: Any = None  # ModelState.made with it
+        self.fell: object = None  # ModelState.fell with it
         self.sets_before: dict[str, object] | None = None
         # The instance a write of an instance writes (also a put's or a delete's), on which a
         # transaction cut after it was sent keeps the write pending (ADR 0046).
@@ -479,7 +499,10 @@ class _WritePlan:
         # write that settles it keeps what changed since (ADR 0046). Copied when the write is
         # kept pending (keep_snapshot), or at once for a write of a transaction, whose instance
         # the application may change before the commit.
-        self.snapshot: dict[str, Any] | None = None
+        self.snapshot: _Snapshot | None = None
+        # The attributes that the cut updates which it settled had set, as :meth:`set_by_updates` says: its
+        # instance does not hold them either, once it was cut itself.
+        self.settled: dict[str, bool] = {}
         # The call of the patch() that made this write from the whole item: its values and condition.
         self.patch: tuple[dict[str, Any], Condition | None] | None = None
         # A write alone: the owner's field values when it was called (references, not copies).
@@ -506,7 +529,19 @@ class _WritePlan:
             if name in called and called[name] is not value:
                 value = called[name]
             snapshot[name] = _copied(value)
-        self.snapshot = snapshot
+        self.snapshot = _Snapshot(snapshot, self.base, self.made)
+
+    def set_by_updates(self) -> dict[str, bool]:
+        """The attributes that this update set, and those it settled: whether as a whole, or only a part of it."""
+        actions = self.call[0] if self.mode == "update" and self.call is not None else ()
+        own: dict[str, bool] = {}
+        for action in actions:
+            name = str(action.path.elements[0])
+            own[name] = own.get(name, True) and action.replaces()
+        if self.patch is not None:
+            fields = self.repository.schema.fields
+            own |= {fields[name].attribute: True for name in self.patch[0] if name in fields}
+        return self.settled | own
 
     def is_same(self, write: _WritePlan | None) -> bool:
         """Whether ``write`` is this write, or another attempt of it with its token (they store one write id)."""
@@ -1013,7 +1048,7 @@ class Repository[M]:
         pending = list(state.pending or ()) if state is not None else []
         reads = 0
         while True:
-            held = (state.stored, state.pending, state.reads) if state is not None else (None, None, None)
+            held = (state.stored, state.pending, state.reads, state.fell) if state is not None else (None,) * 4
             item = await self._get_raw(key, consistent=consistent)
             # Another task that shares the instance wrote it meanwhile (answered, or cut): what was read may be
             # older, and older values must not replace what the instance holds. It is read again, unless the instance
@@ -1021,7 +1056,7 @@ class Repository[M]:
             overtaken = state is not None and (
                 state.pending != held[1]
                 or (state.stored != held[0] and state.stored != item)
-                or (state.behind and state.reads is not held[2])
+                or (state.behind and (state.reads is not held[2] or state.fell is not held[3]))
             )
             reads += 1
             if not overtaken or reads >= _REPLANS:
@@ -1076,23 +1111,29 @@ class Repository[M]:
                     return
         self._assign(instance, self._load_written(item, operation, applied=applied), item)
 
-    def _assign_answer(self, instance: M, write: _WritePlan, item: dict[str, Any]) -> None:
+    def _assign_answer(self, instance: M, write: _WritePlan, item: dict[str, Any], *, applied: bool = True) -> None:
         """Sets ``instance`` to the ``item`` that an update of it returned (ADR 0046).
 
         Answers of tasks that share an instance come in any order. A version refuses what is made from the older of
         two items. Without one, an answer that comes after that of another write is taken as it is when it holds
         what changed in the instance since this update was planned: then it is the newer item. Otherwise the
         instance takes over what this update set, and keeps the rest. When both changed one attribute, nothing tells
-        which value is the later one: the instance is behind its item until it is read again.
+        which value is the later one: the instance is behind its item until it is read again. ``applied``: whether
+        this call wrote it, as in :meth:`_assign_written`.
         """
         state = self.schema.state(instance)
         if state is None or self.schema.version_field is not None or not write.actions:
-            self._assign_written(instance, item, "update", applied=bool(write.actions))
+            self._assign_written(instance, item, "update", applied=applied and bool(write.actions))
             return
-        now, base, sets, before = state.stored, write.base, state.sets or {}, write.sets_before or {}
+        now, base, sets, before = state.last, write.base, state.sets or {}, write.sets_before or {}
         mark = object()
         mine = {str(action.path.elements[0]): mark for action in write.actions}
         state.sets = {**sets, **mine}
+        if state.behind and state.fell is not write.fell:
+            # It fell behind since: this item need not hold what the other write left. Nor need that of an
+            # update that is still to be answered hold what this one set.
+            self._fall_behind(instance)
+            return
         if now is not base and now is not None:
             computed = self.schema._computed_attributes
             changed = {
@@ -1109,7 +1150,7 @@ class Repository[M]:
             if changed:
                 kept = {name: value for name, value in now.items() if name not in mine}
                 item = kept | {name: value for name, value in item.items() if name in mine}
-        self._assign_written(instance, item, "update")
+        self._assign_written(instance, item, "update", applied=applied)
 
     def _assign(self, instance: M, source: M, item: dict[str, Any]) -> None:
         adapter = self.schema.adapter
@@ -1683,8 +1724,11 @@ class Repository[M]:
         item: dict[str, Any] | None,
         *,
         planned_on: Any = MISSING,
+        fell: object = None,
     ) -> None:
         """Makes ``instance`` what a write of it left. ``planned_on``: its ``state.reads`` as a put was planned.
+
+        ``fell``: its ``state.fell`` then. One that fell behind since stays so: this write's item is the older one.
 
         One that another task's answer changed since keeps the values and the version of that answer, which belong
         together: with this write's version, a later write would pass the check and undo this one (ADR 0046).
@@ -1698,9 +1742,10 @@ class Repository[M]:
         state = self.schema.state(instance)
         if state is not None:
             state.stored = dict(item) if item is not None else None
+            state.forgotten = None
             state.repository = self
-            if not state.behind or planned_on is MISSING or state.reads == planned_on:
-                state.behind = False  # else it fell behind since this write was planned
+            if planned_on is MISSING or (state.reads is planned_on and state.fell is fell):
+                state.behind = False
 
     def _overtaken(self, instance: M, planned_on: Any) -> bool:
         """Whether another task's read or update gave a versioned instance an item since a put or save was planned."""
@@ -1840,14 +1885,14 @@ class Repository[M]:
         condition: Condition | None,
         *,
         prepared: tuple[dict[str, Any], dict[str, Any], str | None] | None = None,
-        planned_on: Any = MISSING,
+        planned: _WritePlan | None = None,
         standalone: bool = False,
         version_seed: str | None = None,
         write_seed: str | None = None,
         repeat_guard: bool = False,
         hooked: bool = False,
     ) -> _WritePlan:
-        """Plans a put; ``prepared`` (and ``planned_on``, a plan's) plans it again with the item as stored now.
+        """Plans a put; ``prepared`` (of ``planned``) plans it again with the item as stored now.
 
         A ``standalone`` put (not part of a transaction) stores a new write id. A put in a
         transaction stores the id its ``write_seed`` derives from the transaction's token, so that
@@ -1862,7 +1907,7 @@ class Repository[M]:
         edited, added = Unchanged.of(condition, self, state, mode)
         # The instance's values when a put of a transaction was called (copies), for settling it
         # later (ADR 0046); a put alone takes them only if it is kept pending (_WritePlan.keep_snapshot).
-        snapshot = None if standalone else {name: _copied(schema.adapter.get(instance, name)) for name in schema.fields}
+        snapshot = None if standalone else self._copied_values(instance)
         called = schema.values(instance) if standalone else None
         if prepared is None:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
@@ -1870,7 +1915,10 @@ class Repository[M]:
             if not hooked and hooks.has("before_save", type(instance)):
                 await hooks.run("before_save", instance, self._context(mode))
             prepared = self._prepare(instance, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
-            planned_on = state.reads if state is not None else None  # before any other await: with the values it stores
+            # Before any other await: with the values it stores.
+            planned_on, fell = (state.reads, state.fell) if state is not None else (None, None)
+        else:
+            planned_on, fell = (planned.planned_on, planned.fell) if planned is not None else (MISSING, None)
         puts = state.puts if state is not None else 0
         if edited is not None:
             write = self._plan_changes(instance, mode, edited, added, prepared, standalone=standalone)
@@ -1901,6 +1949,7 @@ class Repository[M]:
         write_id = item[WRITE_ID_ATTRIBUTE] if schema.write_ids else None
         if repeat_guard and write_id is not None:
             parts.append(_repeat_guard(write_id))
+        known = list(state.pending or ()) if state is not None else []
         if state is not None and state.pending and schema.write_ids:
             # The condition that fails when an earlier update of the instance (cut after it was
             # sent) was applied and nothing wrote the item since: the put then settles it (in a
@@ -1942,7 +1991,7 @@ class Repository[M]:
 
         async def apply(write: _WritePlan, _: dict[str, Any] | None, read: bool) -> None:
             write.note()
-            self._apply(instance, changes, item, planned_on=planned_on)
+            self._apply(instance, changes, item, planned_on=planned_on, fell=fell)
 
         async def after() -> None:
             if hooks.has("after_save", type(instance)):
@@ -1964,7 +2013,7 @@ class Repository[M]:
             guarded=guarded,
         )
         write.owner, write.puts = instance, puts
-        write.planned_on = planned_on
+        write.planned_on, write.fell, write.known = planned_on, fell, known
         write.call = ((), condition, False)
         write.snapshot = snapshot
         write.called = called
@@ -2032,9 +2081,7 @@ class Repository[M]:
         try:
             await self._execute_replanning(
                 sent,
-                lambda: self._plan_put(
-                    instance, mode, condition, prepared=prepared, planned_on=write.planned_on, standalone=True
-                ),
+                lambda: self._plan_put(instance, mode, condition, prepared=prepared, planned=write, standalone=True),
                 settled=lambda item: self._own_pending(pending, item) is not None,
             )
         except (ConditionalCheckFailedError, TransactionCanceledError) as error:
@@ -2047,6 +2094,8 @@ class Repository[M]:
             assert state is not None
             assert prepared is not None
             assert item is not None
+            if state.behind and state.fell is not write.fell:
+                raise  # it fell behind meanwhile: what the earlier write left is not its item any more
             return await self._settle_by_put(
                 instance, mode, condition, state, pending, earlier, item, prepared[0], write.planned_on, write.puts
             )
@@ -2161,24 +2210,34 @@ class Repository[M]:
         """
         others = [write for write in pending if not write.is_same(earlier)]
         found_item = item
+        # Another task's read or answer gave the instance other values than those that this call was to write.
+        overtaken = state.reads is not planned_on
         if earlier.mode != "update":
             assert earlier.prepared is not None
-            item, changed, _ = earlier.prepared
+            item, managed, _ = earlier.prepared
             same = mode == "create" or (
                 earlier.call is not None and self._same_update(earlier.call, ((), condition, False))
             )
-            if same and (self._same_values(item, written, changed) or self._unchanged_since(instance, earlier)):
+            if same and (
+                self._same_values(item, written, managed)
+                or (not overtaken and self._unchanged_since(instance, earlier))
+            ):
                 self._emit_settled(mode)
-                self._assign_written(instance, item, mode, applied=False)
+                if overtaken and self.schema.version_field is None:
+                    self._fall_behind(instance)  # which of the two items is the newer one, nothing tells
+                else:
+                    self._assign_written(instance, item, mode, applied=False)
                 await self._end_settled(instance, state, others, earlier, puts)
                 return instance
         self._check_settles(instance, earlier, found_item, planned_on)
+        if overtaken and self.schema.version_field is None:
+            self._fall_behind(instance)
+            self._refuse_partial(instance, f"{mode}()")
         before = _Before(self.schema, instance, state)
         # Its item (version and timestamps, which the rewrite plans on), and the fields changed since.
-        snapshot = earlier.snapshot or {}
-        changes = {
-            name: value for name, value in before.values.items() if name in snapshot and _differs(value, snapshot[name])
-        }
+        changed = self._changed_since(instance, state, earlier)
+        self._refuse_mixed(instance, state, earlier, found_item, changed, f"{mode}()")
+        changes = {name: value for name, value in before.values.items() if name in changed}
         self._emit_settled(mode)
         found = "update" if earlier.mode == "update" else mode
         self._assign_written(instance, item, found, applied=False)  # the call's own write comes next
@@ -2205,6 +2264,111 @@ class Repository[M]:
             instance, mode, condition, state, pending, *landed, written, state.reads, state.puts
         )
 
+    def _changed_since(self, instance: M, state: ModelState, earlier: _WritePlan) -> set[str]:
+        """The fields whose values the application assigned since ``earlier`` was called, and it does not store.
+
+        An update stores nothing of what was assigned before it either. When another task's answer, or a read, gave
+        the instance other values since the call, these are no changes of the application's: put on top of what
+        ``earlier`` left, they would take back what it did.
+        """
+        now = self._copied_values(instance)
+        if earlier.planned_on not in (MISSING, state.reads):
+            base = state.last
+            if base is not None or state.forgotten is None:  # never loaded: what it was made with is its own
+                return self._unsaved(_Snapshot(now, base, state.made), earlier if base is None else None)
+        snapshot = earlier.snapshot
+        if snapshot is None:
+            return set()
+        changed = self._since(now, earlier)
+        if earlier.mode == "update":
+            changed |= self._unsaved(snapshot, earlier)
+        return changed
+
+    def _refuse_mixed(
+        self,
+        instance: M,
+        state: ModelState,
+        earlier: _WritePlan,
+        item: dict[str, Any],
+        changed: set[str],
+        operation: str,
+    ) -> None:
+        """Refuses to settle an update that changed a part of a value which the application had changed as well.
+
+        Such as ``user.profile.nickname = "x"`` before ``update(User.profile["city"].set("y"))``, or an assigned
+        number before an ``add()``: the instance shows the one, the item holds the other, and neither is both. With a
+        version, nor one of an instance that was never loaded: what it holds was not made from the item (``item``).
+
+        Raises:
+            ConditionalCheckFailedError: With a version, a ``VersionConflictError``.
+        """
+        snapshot = earlier.snapshot
+        if earlier.mode != "update" or snapshot is None:
+            return
+        own = earlier.set_by_updates()
+        if earlier.planned_on not in (MISSING, state.reads):
+            never_loaded = state.last is None and state.forgotten is None
+            if never_loaded and (mixed := self._unsaved(self._copied_values(instance), only=own)):
+                raise self._mixed(instance, operation, mixed)  # assigned before the update, or since?
+            return
+        parts = {name for name, whole in own.items() if not whole}
+        version = self.schema.version_field
+        # Not when the item holds what the instance did, as one that a cut upsert made of its values.
+        if (
+            version is not None
+            and snapshot.stored is None
+            and self._unsaved(snapshot, earlier) & self._unsaved(_Snapshot(snapshot, item, None), earlier)
+        ):
+            raise self._version_conflict(self._write_key(instance), snapshot.get(version.name), item)
+        if parts and (mixed := self._unsaved(snapshot, only=parts) - changed):
+            raise self._mixed(instance, operation, mixed)
+
+    def _mixed(self, instance: M, operation: str, fields: set[str]) -> ConditionalCheckFailedError:
+        return self._not_sent(
+            instance,
+            operation,
+            f"an earlier update of this instance was applied, and changed a part of {', '.join(sorted(fields))}, "
+            "which had been changed in the instance and was not saved: refresh() the instance, change it again and "
+            "repeat this",
+        )
+
+    def _unsaved(
+        self, held: _Snapshot, update: _WritePlan | None = None, *, only: Container[str] | None = None
+    ) -> set[str]:
+        """The fields whose values in ``held`` the application assigned: they are not those of its stored item.
+
+        Without those that ``update`` set itself, or ``only`` those of these attributes. An instance that was not
+        loaded is compared with what an item without the attributes reads: its other values are the application's.
+        """
+        schema, stored, made = self.schema, held.stored, held.made
+        own = update.set_by_updates() if update is not None else {}
+        read: dict[str, Any] | None = None
+        unsaved: set[str] = set()
+        for name, attribute, encode, spec in schema._encoders:
+            derived = spec.role is not None or spec.template is not None or spec.set_on_writes or spec.from_key
+            if derived or attribute in own or name not in held:
+                continue
+            if only is not None and attribute not in only:
+                continue
+            value = held[name]
+            try:
+                encoded = stored_identity(None if value is None else encode(value))
+                if stored is not None and encoded == stored_identity(stored.get(attribute)):
+                    continue
+                if attribute in made and encoded == stored_identity(made[attribute]):
+                    continue
+                if stored is None:
+                    default = self._after_removal(spec)
+                else:
+                    if read is None:
+                        read = schema.decode_values(stored)
+                    default = read.get(name)
+            except Exception:  # noqa: BLE001, S112 - cannot be compared (codecs raise anything): the item's value stays
+                continue
+            if _differs(value, default):
+                unsaved.add(name)
+        return unsaved
+
     async def _end_settled(
         self, instance: M, state: ModelState, others: list[_WritePlan], earlier: _WritePlan, puts: int
     ) -> None:
@@ -2226,17 +2390,27 @@ class Repository[M]:
             raise
 
     def _stand_on(self, instance: M, pending: Iterable[_WritePlan]) -> None:
-        """``instance`` was read again: only what changes from now on is a change since the ``pending`` writes."""
+        """``instance`` holds what the ``pending`` writes left: what differs from its item is a change since.
+
+        Another task may have assigned a value while the write was in flight, which it did not store.
+        """
+        pending = list(pending)
+        if not pending:
+            return
         values = self._copied_values(instance)
+        if values.stored is not None and (unsaved := self._unsaved(values)):
+            read = self.schema.decode_values(values.stored)
+            values.update((name, read[name]) for name in unsaved if name in read)
         state = self.schema.state(instance)
         for write in pending:
             write.snapshot = values
             write.planned_on = state.reads if state is not None else None
 
-    def _copied_values(self, instance: M) -> dict[str, Any]:
+    def _copied_values(self, instance: M) -> _Snapshot:
         """Deep copies of the instance's field values, by name."""
-        adapter = self.schema.adapter
-        return {name: _copied(adapter.get(instance, name)) for name in self.schema.fields}
+        adapter, state = self.schema.adapter, self.schema.state(instance)
+        stored, made = (state.last, state.made) if state is not None else (None, None)
+        return _Snapshot({name: _copied(adapter.get(instance, name)) for name in self.schema.fields}, stored, made)
 
     def _fall_behind(self, instance: M) -> None:
         """Notes that a write of ``instance`` was applied, and that its item could not be read back.
@@ -2248,7 +2422,7 @@ class Repository[M]:
         """
         state = self.schema.state(instance)
         if state is not None and not state.partial:
-            state.behind = True
+            state.behind, state.fell = True, object()
 
     def _unsettled(
         self,
@@ -2267,24 +2441,48 @@ class Repository[M]:
         The earlier writes stay pending, and so do the settling writes cut after they were sent;
         those were called, as far as settling them later goes, with the instance as it was. Not
         when the settling write was applied and made the instance what it left (it no longer
-        stands on the ``settled`` item): what failed came after.
+        stands on the ``settled`` item): what failed came after. Nor when another task's answer did.
 
         Returns:
             Another pending write that was found stored, as :meth:`_landed` says.
         """
-        if state.stored is not None and state.stored is not settled:
+        if state.last is not None and state.last is not settled:
             return None
         behind = state.behind  # it held the settled item: the settling write was applied, and its item not loaded
         before.restore(instance, state)
         rewrites = [write for write in state.pending or () if write not in pending]
         for rewrite in rewrites:
-            values = {name: _copied(value) for name, value in before.values.items()}
+            copies = {name: _copied(value) for name, value in before.values.items()}
+            values = _Snapshot(copies, before.state.last, before.state.made)
             rewrite.snapshot = next((write.snapshot for write in pending if write.is_same(rewrite)), values)
             rewrite.planned_on = state.reads
+            if earlier is not None:
+                self._carry(self._copied_values(instance), rewrite, earlier, earlier.set_by_updates())
         state.pending = functools.reduce(_and_pending, rewrites, pending)
         if behind:
             self._fall_behind(instance)
         return self._landed(error, pending, earlier)
+
+    def _carry(
+        self, now: Mapping[str, Any], write: _WritePlan, earlier: _WritePlan, attributes: Mapping[str, bool]
+    ) -> None:
+        """Notes on ``write``, cut on top of ``earlier``, which ``attributes`` updates before it had set.
+
+        Other than those that the application assigned between the two, whose values are ``now``: its own changes.
+        """
+        changed = self._since(now, earlier)
+        fields = {spec.attribute: name for name, spec in self.schema.fields.items()}
+        write.settled |= {name: whole for name, whole in attributes.items() if fields.get(name) not in changed}
+
+    def _since(self, now: Mapping[str, Any], earlier: _WritePlan) -> set[str]:
+        """The fields whose values in ``now`` are not those that ``earlier`` was called with."""
+        snapshot = earlier.snapshot or {}
+        version = self.schema.version_field  # another task's write set it: it goes with the item, never on another
+        return {
+            name
+            for name, value in now.items()
+            if name in snapshot and _differs(value, snapshot[name]) and (version is None or name != version.name)
+        }
 
     def _landed(
         self, error: BaseException, pending: list[_WritePlan], earlier: _WritePlan | None
@@ -2328,14 +2526,33 @@ class Repository[M]:
         ``planned_on``, writes the instance's values: they must still be its own.
         """
         version, state = self.schema.version_field, self.schema.state(instance)
+        self._note_unknown(instance, earlier, state)
         if version is None or state is None:
             return
         overtaken = self._overtaken(instance, planned_on)
-        if not overtaken and earlier.planned_on in (MISSING, state.reads):
-            return
         expected = self.schema.adapter.get(instance, version.name)
+        # A put that was answered since the call set another version, and is no read.
+        same = earlier.snapshot is None or earlier.snapshot.get(version.name) == expected
+        if not overtaken and same and earlier.planned_on in (MISSING, state.reads):
+            return
         if overtaken or expected != item.get(version.attribute):
             raise self._version_conflict(self._write_key(instance), expected, item)
+
+    def _note_unknown(self, instance: M, earlier: _WritePlan, state: ModelState | None) -> None:
+        """Notes on ``earlier``, found stored, what cut updates changed that may have been applied before it.
+
+        Those that were pending when it was planned were not: it was sent on the condition that they were not the
+        last write of the item. Of one that another task made at the same time, nothing tells.
+        """
+        pending = (state.pending if state is not None else None) or ()
+        attempts = [earlier, *(write for write in pending if write.is_same(earlier))]  # with one token
+        for write in pending:
+            if write.mode != "update" or write.is_same(earlier):
+                continue
+            if not all(any(write.is_same(one) for one in attempt.known or ()) for attempt in attempts):
+                own = earlier.set_by_updates()
+                unknown = {name: False for name in write.set_by_updates() if name not in own}
+                self._carry(self._copied_values(instance), earlier, write, unknown)
 
     def _may_be_renamed(self, instance: M, pending: list[_WritePlan]) -> bool:
         """Whether a cut write of ``instance`` may have replaced the unique values that it was loaded with.
@@ -2386,9 +2603,11 @@ class Repository[M]:
         if item is None:
             if state is not None:
                 self._fall_behind(instance)
-                state.stored = None
-            return
-        self._assign_written(instance, item, write.mode)
+                state.forget()
+        elif write.mode == "update":  # also here, another task's answer may have come first
+            self._assign_answer(instance, write, item)
+        else:
+            self._assign_written(instance, item, write.mode)
 
     def _emit_settled(self, mode: str) -> None:
         model = self.model_class.__name__
@@ -2471,12 +2690,16 @@ class Repository[M]:
         *,
         puts: int,
         token: str | None = None,
+        refused: _WritePlan | None = None,
+        held: tuple[object, object] | None = None,
     ) -> M:
         """Ends ``earlier`` (an update applied, its answer lost) as if its answer had come.
 
         The same update (actions, condition, upsert) returns the instance as the item it left,
         with that update's ``after_update`` hooks: it is not applied twice. Another update is
         applied on that item, as a new one; until it answers, the instance stays as it was.
+        ``refused`` is the update that found the item, if one was sent: the item is an answer to it. Else ``held``
+        is the ``(state.reads, state.fell)`` of the call.
         """
         others = [write for write in pending if not write.is_same(earlier)]
         call = earlier.call if earlier.mode == "update" else None  # patch() settles a save by one without actions
@@ -2485,11 +2708,17 @@ class Repository[M]:
             self._check_settles(instance, earlier, item)
         self._emit_settled("update")
         before = _Before(self.schema, instance, state)
-        self._assign_written(instance, item, "update", applied=False)
-        settled = state.stored
         if same:
+            if refused is not None:
+                self._assign_answer(instance, refused, item, applied=False)
+            elif held not in (None, (state.reads, state.fell)) and self.schema.version_field is None:
+                self._fall_behind(instance)  # another task's answer may be newer than the item: nothing tells
+            else:
+                self._assign_written(instance, item, "update", applied=False)
             await self._end_settled(instance, state, others, earlier, puts)
             return instance
+        self._assign_written(instance, item, "update", applied=False)
+        settled = state.stored
         _drop_pending(state, [earlier])
         try:
             # Its before_update hooks ran for the update that found the earlier one: one call, one run.
@@ -2625,7 +2854,8 @@ class Repository[M]:
         if not changing and not standalone:
             raise ValueError(_NO_ACTIONS)
         state = schema.state(instance) if instance is not None else None
-        held_reads, held_item, held_sets = (state.reads, state.stored, state.sets) if state is not None else (None,) * 3
+        held_reads, held_item, held_sets = (state.reads, state.last, state.sets) if state is not None else (None,) * 3
+        held_made, held_fell = (state.made, state.fell) if state is not None else (None, None)
         puts = state.puts if state is not None else 0
         if upsert and state is not None and state.partial:  # before any hook
             raise ValueError(
@@ -2638,11 +2868,7 @@ class Repository[M]:
         adapter = schema.adapter
         # In a transaction, copies (a list, set or dict the application changes in place after the
         # call is a change); alone, taken only if the update is kept pending (see _WritePlan.keep_snapshot).
-        snapshot = (
-            {name: _copied(adapter.get(instance, name)) for name in schema.fields}
-            if instance is not None and not standalone
-            else None
-        )
+        snapshot = self._copied_values(instance) if instance is not None and not standalone else None
         called = schema.values(instance) if instance is not None and standalone else None
         hooks = self.client.hooks
         if (
@@ -2920,6 +3146,7 @@ class Repository[M]:
         stale = bool(unique_touched) and loaded is not None and expected is None and user_condition is None
         storing = changing and schema.write_ids and (standalone or write_seed is not None)
         write_id = new_write_id(write_seed) if storing else None
+        cut = list(state.pending or ()) if state is not None else []
         if state is not None and state.pending and instance is not None:
             if repeat_guard:
                 await self._refuse_landed(instance, state.pending, write_id)
@@ -3012,6 +3239,7 @@ class Repository[M]:
             write.new_version = stored_version
             write.owner, write.puts = instance, puts
             write.actions, write.base, write.sets_before = actions_list[: len(actions)], held_item, held_sets
+            write.made, write.fell, write.known = held_made, held_fell, cut
             write.snapshot = _first_snapshot(state, write_id, snapshot)
             write.called = called
         return write
@@ -3248,7 +3476,9 @@ class Repository[M]:
         then) or not wanted (``read=False``). One whose item could not be read is known to be behind it.
         """
         state = self.schema.state(instance)
-        if exact and (state is None or not (state.partial or state.behind)):  # theirs are not the item's
+        # Never on the values of an instance without a stored copy, which may hold changes of the application's, or
+        # this very update once another task read the item: they would pass for the item, by its version.
+        if exact and stored is not None and (state is None or not (state.partial or state.behind)):
             try:
                 return self._updated_locally(stored, instance, actions, rendered)
             except DynamoxyError:
@@ -3264,7 +3494,7 @@ class Repository[M]:
             self._fall_behind(instance)
         finally:  # also when cancelled
             if current is None and state is not None:
-                state.stored = None
+                state.forget()
         return current
 
     def _explain_evaluated(self, stored: Mapping[str, Any], evaluated: Mapping[str, Any]) -> None:
@@ -3314,10 +3544,10 @@ class Repository[M]:
     ) -> M:
         """Changes attributes in place and returns the new state.
 
-        ``target`` is an instance (refreshed in place; its version is checked for versioned
-        models) or a key: a value of the key field (``User.user_id.eq("u1")``), a tuple of them for
-        keys of several fields, a stored key, or a dict of key field values
-        (``{"customer_id": "c1", "order_id": "o1"}``).
+        ``target`` is an instance (refreshed in place, which replaces what was assigned to it and not
+        saved: save it first, or assign afterwards; its version is checked for versioned models) or a
+        key: a value of the key field (``User.user_id.eq("u1")``), a tuple of them for keys of several
+        fields, a stored key, or a dict of key field values (``{"customer_id": "c1", "order_id": "o1"}``).
 
         With ``upsert=True`` a missing item is created. It is completed like a constructed
         instance: untouched fields get their defaults (or the instance's values) with
@@ -3373,12 +3603,13 @@ class Repository[M]:
             state = self.schema.state(own) if own is not None else None
             pending = list(state.pending or ()) if state is not None else []
             puts = state.puts if state is not None else 0
+            held = (state.reads, state.fell) if state is not None else None
             looked = own is not None and self._may_be_renamed(own, pending)
             if looked and own is not None and state is not None:
                 found = await self._look_for_pending("update", own, pending, token)
                 if found is not None:
                     return await self._settle_update(
-                        own, actions, condition, upsert, state, pending, *found, puts=puts, token=token
+                        own, actions, condition, upsert, state, pending, *found, puts=puts, token=token, held=held
                     )
             try:
                 return await self._update_with_token(target, actions, condition, upsert, token, hooked=looked)
@@ -3388,7 +3619,17 @@ class Repository[M]:
                 if earlier is None or own is None or state is None or error.item is None:
                     raise
                 return await self._settle_update(
-                    own, actions, condition, upsert, state, pending, earlier, error.item, puts=puts, token=token
+                    own,
+                    actions,
+                    condition,
+                    upsert,
+                    state,
+                    pending,
+                    earlier,
+                    error.item,
+                    puts=puts,
+                    token=token,
+                    held=held,
                 )
         return await self._update(target, actions, condition, upsert)
 
@@ -3505,6 +3746,8 @@ class Repository[M]:
             self._refuse_forgetting(own, "patch()")
         pending = list(state.pending or ()) if state is not None else []
         held_reads, puts = (state.reads, state.puts) if state is not None else (None, 0)
+        held = (state.last, state.made) if state is not None else (None, None)
+        fell = state.fell if state is not None else None
         version = schema.version_field
         expected = schema.adapter.get(own, version.name) if own is not None and version is not None else None
         called = _held_values(schema, own) if own is not None else {}
@@ -3513,9 +3756,10 @@ class Repository[M]:
         call = (values, condition)
         key = self._write_key(target)
         settled: tuple[_WritePlan, dict[str, Any]] | None = None
+        beneath: _WritePlan | None = None
 
         async def change(item: dict[str, Any]) -> tuple[M, dict[str, Any], dict[str, Any]] | None:
-            nonlocal settled
+            nonlocal settled, beneath
             earlier = self._own_pending(pending, item)
             if earlier is not None:
                 # A write of the instance that was cut left the item so (ADR 0046): this patch, which is then
@@ -3526,6 +3770,7 @@ class Repository[M]:
                     return None
                 assert own is not None
                 self._check_settles(own, earlier, item)
+                beneath = earlier
                 self._emit_settled("patch")
             elif version is not None and expected and item.get(version.attribute) != expected:
                 raise self._version_conflict(key, expected, item)
@@ -3549,13 +3794,16 @@ class Repository[M]:
                 raise failure  # noqa: TRY301 - handled as what it raises itself
         except BaseException:
             if own is not None and state is not None:
-                self._keep_cut_patch(own, state, pending, edit, called, call, held_reads, puts)
+                self._keep_cut_patch(own, state, pending, edit, called, held, call, held_reads, puts, fell, beneath)
             raise
         if edit.gone:
             raise self._not_found(key, None, "does not exist")
         if settled is not None and own is not None and state is not None:
             earlier, stored = settled
+            late = state.fell is not fell
             self._assign_written(own, stored, "patch", applied=False)
+            if late:
+                self._fall_behind(own)
             await self._end_settled(
                 own, state, [write for write in pending if not write.is_same(earlier)], earlier, puts
             )
@@ -3564,6 +3812,7 @@ class Repository[M]:
         if own is None:
             return self._load_written(left, "patch", applied=edit.written)
         assert state is not None
+        late = state.fell is not fell  # another task's write was applied, and nothing tells whether before this one
         if edit.written:
             state.note_write(key, puts)
         try:
@@ -3573,6 +3822,8 @@ class Repository[M]:
                 _drop_pending(state, pending)
                 self._fall_behind(own)
             raise
+        if late:
+            self._fall_behind(own)
         _drop_pending(state, pending)
         return own
 
@@ -3583,22 +3834,29 @@ class Repository[M]:
         pending: list[_WritePlan],
         edit: Edit[M],
         called: dict[str, Any],
+        held: tuple[dict[str, Any] | None, Any],
         call: tuple[dict[str, Any], Condition | None],
         held_reads: object,
         puts: int,
+        fell: object,
+        beneath: _WritePlan | None,
     ) -> None:
         """What a :meth:`patch` that raised leaves of its write on the instance ``own``.
 
+        ``beneath`` is the earlier write that it was made on, which was found stored.
         One that was applied: ``own`` holds the item it left. One whose outcome its caller does not know
         stays pending, as an update does: the same patch again finds it (ADR 0046).
         """
         if edit.written:
+            late = state.fell is not fell
             _drop_pending(state, pending)
             state.note_write(edit.item, puts)
             self._fall_behind(own)
             if edit.left is not None:
                 with contextlib.suppress(Exception):  # the patch's own error is raised
                     self._assign_written(own, edit.left, "patch")
+                if late:  # another task's write was applied meanwhile, as in _patch_whole()
+                    self._fall_behind(own)
         cut = (edit.state.pending if edit.state is not None else None) or ()
         write = next((one for one in reversed(cut) if self.shares_table(one.repository)), None)
         if write is None:
@@ -3617,7 +3875,10 @@ class Repository[M]:
         write.owner, write.after, write.planned_on = own, after, held_reads
         # An update() of an overridden save() is not the whole patch: the same one again is made on its item.
         write.patch = call if write.prepared is not None else None
-        write.snapshot = {name: _copied(value) for name, value in called.items()}
+        write.snapshot = _Snapshot({name: _copied(value) for name, value in called.items()}, *held)
+        write.known = pending
+        if beneath is not None:
+            self._carry(write.snapshot, write, beneath, beneath.set_by_updates())
         state.pending = _and_pending(state.pending or (), write)
         if edit.left is not None:
             self._stand_on(own, state.pending)
@@ -3704,7 +3965,16 @@ class Repository[M]:
                 raise
             assert item is not None
             return await self._settle_update(
-                own, actions, condition, upsert, instance_state, pending, earlier, item, puts=sent[0].puts
+                own,
+                actions,
+                condition,
+                upsert,
+                instance_state,
+                pending,
+                earlier,
+                item,
+                puts=sent[0].puts,
+                refused=sent[-1],
             )
         except BaseException as error:
             self._keep_pending(instance_state, pending, sent[-1], error)
@@ -3901,7 +4171,7 @@ class Repository[M]:
                 state = schema.state(instance)
                 if state is not None:
                     write.note()
-                    state.stored, state.behind = None, False
+                    state.stored, state.forgotten, state.behind = None, None, False
                     state.repository = self  # stays bound
 
         async def after() -> None:
@@ -4695,17 +4965,17 @@ class Repository[M]:
             identity = key_identity(item)
             prepared.pop(identity, None)
             state = self.schema.state(instance)
-            reads, puts = (state.reads, state.puts) if state is not None else (None, 0)
-            prepared[identity] = (instance, item, changes, reads, puts)
+            held, puts = ((state.reads, state.fell), state.puts) if state is not None else ((None, None), 0)
+            prepared[identity] = (instance, item, changes, held, puts)
         if not prepared:
             return
         left, output = await self._batch_write([("put", item) for _, item, *_ in prepared.values()])
         done = [entry for identity, entry in prepared.items() if identity not in left]
-        for instance, item, changes, planned_on, puts in done:
+        for instance, item, changes, (planned_on, fell), puts in done:
             state = self.schema.state(instance)
             if state is not None:
                 state.note_write(item, puts)
-            self._apply(instance, changes, item, planned_on=planned_on)
+            self._apply(instance, changes, item, planned_on=planned_on, fell=fell)
         await self._run_hooks("after_save", [entry[0] for entry in done], "batch_put", left, output)
 
     async def batch_delete(self, targets: Iterable[M | Mapping[str, Any] | Any]) -> None:

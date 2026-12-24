@@ -43,6 +43,7 @@ from dynamoxy.expressions import F
 from tests.conftest import emulator_client, unique_name
 from tests.hostile import FORWARDED, SLOW, Fault, HostileProxy, Outage, Script
 from tests.hostile_workload import (
+    BOARDS,
     SECRET,
     SHEETS,
     Round,
@@ -52,6 +53,7 @@ from tests.hostile_workload import (
     run_histories,
     run_journals,
     run_round,
+    run_shared,
     watch,
 )
 
@@ -322,6 +324,42 @@ def test_histories_of_instances_lose_and_repeat_nothing(
         assert not violations, f"{kind.__name__}(seed={seed!r}, steps=40, rate={rate}): {violations[:3]}"
         capsys.readouterr()  # what dynamoxy logged
     assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100
+
+
+@pytest.mark.timeout(900 if LONG else 180)
+def test_tasks_that_share_instances_lose_and_repeat_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    """Three tasks write the same instances at once, in every way, with calls that are cut and tokens given again."""
+    ended: collections.Counter[str] = collections.Counter()
+
+    async def run(seed: str, rate: float, steps: int) -> list[str]:
+        async with (
+            testing.memory_client(tables=BOARDS, retry=dynamoxy.RetryPolicy.none()) as client,
+            testing.memory_client(store=client.store) as direct,
+        ):
+            result = await run_shared(client, direct, seed=seed, steps=steps, rate=rate)
+            tally = result.tally
+            ended.update(done=tally.done, refused=tally.refused, unknown=tally.unknown, cancelled=tally.cancelled)
+            return result.violations
+
+    for number in range(10_000 if LONG else 400):
+        seed, rate = str(random.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
+        steps = (3, 6, 12)[number // 3 % 3]
+        violations = asyncio.run(run(seed, rate, steps))
+        assert not violations, f"run_shared(seed={seed!r}, steps={steps}, rate={rate}): {violations[:3]}"
+        capsys.readouterr()
+    assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100
+
+
+@pytest.mark.parametrize("seed", range(20 if LONG else 3))
+async def test_tasks_that_share_instances_on_the_emulator(emulator_endpoint: str, prefix: str, seed: int) -> None:
+    """The same with requests that take their time to be answered, by another implementation than the in-memory one."""
+    async with emulator_client(emulator_endpoint, table_prefix=prefix) as direct:
+        await direct.create_tables(*BOARDS)
+        for model in BOARDS:
+            retry = dynamoxy.RetryPolicy.none()
+            async with emulator_client(emulator_endpoint, table_prefix=prefix, retry=retry) as client:
+                result = await run_shared(client, direct, seed=str(seed), steps=8, model=model)
+            assert not result.violations, f"seed {seed} of {model.__name__}: {result.violations[:3]}"
 
 
 # ---- outages --------------------------------------------------------------------------------
