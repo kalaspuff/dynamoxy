@@ -29,7 +29,7 @@ from dynamoxy.repository import (
     projects_attribute,
     projects_every_field,
 )
-from dynamoxy.schema import model_of_prefix, schema_of
+from dynamoxy.schema import schema_of
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -92,6 +92,8 @@ class Collection[M]:
         self.sort_attribute: str | None = next(iter(sorts)) if sorts else None
         self._first = next(iter((*self._repositories.values(), *self._prefixes.values())))
         self.table_name: str = self._first.table_name
+        # The longest first: the first one that starts a sort key is the model's.
+        self._by_prefix = tuple(sorted(self._prefixes.items(), key=lambda entry: -len(entry[0])))
 
     def _repository_of(self, item: dict[str, Any]) -> Repository[Any] | None:
         """The repository of the model an item belongs to, or ``None``."""
@@ -102,15 +104,12 @@ class Collection[M]:
                 if repository is not None or not self._prefixes:
                     return repository
         if self.sort_attribute is not None:
-            model = model_of_prefix(
-                {prefix: repository.model_class for prefix, repository in self._prefixes.items()},
-                item.get(self.sort_attribute),
-            )
-            if model is not None:
-                # A model that is not of the collection may claim the item with a longer prefix.
-                if schema_of(model).other_entity(item) is not None:
-                    return None
-                return next(repository for repository in self._prefixes.values() if repository.model_class is model)
+            value = item.get(self.sort_attribute)
+            if isinstance(value, str):
+                for prefix, repository in self._by_prefix:
+                    if value.startswith(prefix):
+                        # A model that is not of the collection may claim the item with a longer prefix.
+                        return repository if repository.schema.other_entity(item) is None else None
         return None
 
     def _claimed_elsewhere(self) -> bool:
@@ -135,7 +134,10 @@ class Collection[M]:
                     "an index created by dynamoxy 0.3 or later, which projects it)"
                 )
             raise TypeError(f"item of unknown entity {entity!r} in a collection query")  # filtered out; defensive
-        return repository._load(item)
+        # As Repository._load(), without its check of whose item it is: _repository_of() made it.
+        instance: M = repository.schema._decode(item, item, repository)
+        repository._run_after_load(instance)
+        return instance
 
     def _selection(self, schema: ModelSchema, spec: IndexSpec | None, *, query: bool) -> dict[str, Any]:
         """How a read keeps to the collection's items: a filter, or checks on the client.

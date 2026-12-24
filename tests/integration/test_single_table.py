@@ -1262,6 +1262,35 @@ async def test_collections_leave_nested_sort_key_prefixes_to_their_models(client
     assert await only.scan().count() == 2
 
 
+async def test_collections_run_after_load_hooks_and_bind_what_they_read(client: dynamoxy.Client) -> None:
+    class Prefixed(dynamoxy.Model, table="hooked", entity=dynamoxy.SortKeyPrefix("P#")):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+
+    class PrefixedLine(dynamoxy.Model, table="hooked", entity=dynamoxy.SortKeyPrefix("P#LINE#")):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+
+    class Named(dynamoxy.Model, table="hooked-names", entity="named"):
+        pk: Attr[str] = partition_key()
+        sk: Attr[str] = sort_key()
+
+    await client.create_tables(Prefixed, PrefixedLine, Named)
+    loaded: list[tuple[type, str]] = []
+    client.hook("after_load")(lambda item, _: loaded.append((type(item), item.sk)))
+    await client.model(Prefixed).put(Prefixed(pk="p", sk="P#1"))
+    await client.model(PrefixedLine).put(PrefixedLine(pk="p", sk="P#LINE#1"))
+    await client.model(Named).put(Named(pk="p", sk="1"))
+    items = [
+        *await client.collection(Prefixed, PrefixedLine).query(Prefixed.pk.eq("p")).all(),
+        *await client.collection(Named).query(Named.pk.eq("p")).all(),
+    ]
+    assert loaded == [(Prefixed, "P#1"), (PrefixedLine, "P#LINE#1"), (Named, "1")]
+    assert [(type(item), item.sk) for item in items] == loaded
+    for item in items:
+        await item.save()  # through the client that read it
+
+
 async def test_a_model_writes_no_item_that_a_longer_sort_key_prefix_claims(client: dynamoxy.Client) -> None:
     orders = await purchases(client)
     line_key = Purchase.key(Purchase.customer.eq("c"), Purchase.sk.eq("order#line#1"))
