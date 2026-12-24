@@ -375,7 +375,7 @@ def _end_pending(
     left: list[_WritePlan] = []
     for one in state.pending:
         if any(one is write for write in writes):
-            if deleted or not one.may_be_late() or (item or {}).get(WRITE_ID_ATTRIBUTE) == one.write_id:
+            if deleted or not one.may_be_late(item) or (item or {}).get(WRITE_ID_ATTRIBUTE) == one.write_id:
                 continue
             one.late = True
         left.append(one)
@@ -520,14 +520,17 @@ class _WritePlan:
         # The earlier writes of its instance that its call found stored, and on whose item it is made.
         self.found: tuple[_WritePlan, ...] = ()
 
-    def may_be_late(self) -> bool:
-        """Whether its request may be applied after later writes of the item: no version, nor the item, refuses it."""
-        return (
-            self.mode == "update"
-            and self.write_id is not None
-            and self.patch is None
-            and self.repository.schema.version_field is None
-        )
+    def may_be_late(self, item: Mapping[str, Any] | None) -> bool:
+        """Whether its request may still be applied, after another write was, or a read that gave ``item``.
+
+        A version refuses it once the item has another one, which a write gives it, and a read does not.
+        """
+        if self.mode != "update" or self.write_id is None:
+            return False
+        version = self.repository.schema.version_field
+        if version is None:
+            return self.patch is None  # else it is refused when anything changed
+        return item is not None and _same_version(item.get(version.attribute), self.expected)
 
     def is_same(self, write: _WritePlan | None) -> bool:
         """Whether ``write`` is this write, or another attempt of it with its token (they store one write id)."""
@@ -2593,7 +2596,8 @@ class Repository[M]:
     def _answered(state: ModelState, write: _WritePlan) -> None:
         """What is still pending once ``write`` was answered: what was cut since it was planned."""
         _drop_pending(state, [write, *write.found])
-        _end_pending(state, write.known or (), deleted=write.mode == "delete")
+        item = state.stored if write.mode == "update" and write.call is not None and not write.call[0] else None
+        _end_pending(state, write.known or (), item, deleted=write.mode == "delete")  # patch() of nothing: it read
 
     def _fall_behind(self, instance: M) -> None:
         """Notes that a write of ``instance`` was applied, and that its item could not be read back.
