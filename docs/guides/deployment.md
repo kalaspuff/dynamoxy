@@ -154,7 +154,7 @@ Credentials of roles expire, and dynamoxy renews them ([ADR 0063](../adr/0063-cr
   `dynamoxy.credentials`), then at most one a minute while it lasts: `source` (`environment`, `profile`, `web_identity`, `container`
   or `instance`), `error` (which service, and what happened, without anything it answered), `failures` in a row, and
   `expires_in_s`, the seconds until calls start to fail, unless the credentials do not expire. `credentials.recovered` ends it. One warning may be
-  a blip; alert when `int(event.fields["expires_in_s"])` is below 300 (the core's fields are text), or when they keep coming. An idle client loads nothing, so it reports nothing, and an
+  a blip; alert when `int(event.fields["expires_in_s"])` is below 300 (the core's fields are text), when there is no such field, or when they keep coming. An idle client loads nothing, so it reports nothing, and an
   application's first calls that find no credentials raise their `CredentialsError` instead.
 - **When DynamoDB refuses them** (`ExpiredTokenException`, `UnrecognizedClientException`: a revoked session, rotated keys),
   the client loads them again and sends the request once more. So keys that a tool rotates in `~/.aws/credentials` are
