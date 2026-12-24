@@ -109,14 +109,17 @@ impl Environment {
     }
 
     /// What a shell runs before a command, for the command to see this environment instead of `now`: empty
-    /// when they are the same. `None` when it cannot be said on a command line.
+    /// when they are the same. `None` when it cannot be said on a command line, on Windows never: `cmd.exe`
+    /// expands the `%VARIABLES%` of a line before it runs any of it, and has no quotes for every value.
     fn restored_from(&self, now: &Self) -> Option<String> {
         let mut line = String::new();
         for name in OF_A_COMMAND.iter().chain(&SECRETS_OF_A_COMMAND).filter(|name| self.differs(now, name)) {
+            if cfg!(windows) {
+                return None;
+            }
             line.push_str(&match self.0.get(name) {
                 Ok(_) if SECRETS_OF_A_COMMAND.contains(name) => return None,
                 Ok(value) => assignment(name, &value)?,
-                Err(_) if cfg!(windows) => format!("set \"{name}=\"&"),
                 Err(_) => format!("unset {name};"),
             });
         }
@@ -127,11 +130,6 @@ impl Environment {
 /// A shell's assignment of `value` to a variable of the environment, which takes every character as it is.
 /// `None` for a value that cannot be written so.
 fn assignment(name: &str, value: &str) -> Option<String> {
-    if cfg!(windows) {
-        // Nothing quotes for `cmd.exe` in every configuration: only what is a character like any other.
-        let plain = |c: char| c.is_alphanumeric() || r" \/:._-+=,@~()".contains(c);
-        return value.chars().all(plain).then(|| format!("set \"{name}={value}\"&"));
-    }
     // What would end the line of the profile's file, or be a comment there; and what was no text.
     let comment = value.split([' ', '\t']).skip(1).any(|word| word.starts_with(['#', ';']));
     let quoted = || format!("export {name}='{}';", value.replace('\'', r"'\''"));
@@ -429,18 +427,14 @@ mod tests {
         assert!(says("", "[app]\naws_access_key_id = 1\n").await.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_command_gets_the_environment_back() {
-        let name = if cfg!(windows) { "my app" } else { "it's" };
-        let connected = environment(&[("AWS_PROFILE", name), ("HOME", "/a"), ("AWS_REGION", "x")]);
+        let connected = environment(&[("AWS_PROFILE", "it's"), ("HOME", "/a"), ("AWS_REGION", "x")]);
         assert_eq!(connected.restored_from(&connected).as_deref(), Some(""));
         let now = environment(&[("AWS_PROFILE", "b"), ("HOME", "/a"), ("AWS_ACCESS_KEY_ID", "k")]);
         let line = connected.restored_from(&now).unwrap();
-        if cfg!(windows) {
-            assert_eq!(line, r#"set "AWS_PROFILE=my app"&set "AWS_ACCESS_KEY_ID="&"#);
-        } else {
-            assert_eq!(line, r"export AWS_PROFILE='it'\''s';unset AWS_ACCESS_KEY_ID;");
-        }
+        assert_eq!(line, r"export AWS_PROFILE='it'\''s';unset AWS_ACCESS_KEY_ID;");
         // Every other variable that a command may take its identity from comes back.
         for name in OF_A_COMMAND {
             let line = environment(&[(name, "x")]).restored_from(&environment(&[(name, "y")])).unwrap();
@@ -463,9 +457,9 @@ mod tests {
 
     /// What a `credential_process` that prints HOME prints, run as the SDK does: from the profile's file, by
     /// the shell.
+    #[cfg(unix)]
     async fn printed(home: &str) -> Option<String> {
-        let print = if cfg!(windows) { "echo %HOME%" } else { "printf %s \"$HOME\"" };
-        let config = format!("[profile app]\ncredential_process = {print}\n");
+        let config = "[profile app]\ncredential_process = printf %s \"$HOME\"\n".to_owned();
         let mut files = Files { config, credentials: String::new() };
         if !files.restore(&environment(&[("HOME", home)]), &environment(&[("HOME", "/other")])) {
             return None;
@@ -473,9 +467,8 @@ mod tests {
         let set = aws_config::profile::load(&Fs::real(), &environment(&[]).0, &files.files(), Some("app".into())).await;
         let set = set.unwrap();
         let command = set.get_profile("app").unwrap().get("credential_process").unwrap();
-        let mut shell = std::process::Command::new(if cfg!(windows) { "cmd.exe" } else { "sh" });
-        shell.args([if cfg!(windows) { "/C" } else { "-c" }, command]);
-        let output = shell.current_dir(std::env::temp_dir()).output().unwrap();
+        let mut shell = std::process::Command::new("sh");
+        let output = shell.args(["-c", command]).current_dir(std::env::temp_dir()).output().unwrap();
         assert!(output.stderr.is_empty(), "{home:?}: {output:?}");
         Some(String::from_utf8(output.stdout).unwrap())
     }
@@ -540,19 +533,6 @@ mod tests {
             let value: String = (0..fastrand::usize(1..12)).map(|_| *fastrand::choice(&alphabet).unwrap()).collect();
             let printed = printed(&value).await;
             assert!(printed.is_none_or(|printed| printed == value), "{value:?}");
-        }
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn no_value_of_the_environment_runs_anything() {
-        for value in [r"C:\Users\Ada B", "-n", "a=b", "arn:aws:iam::123456789012:role/app"] {
-            assert_eq!(printed(value).await.as_deref().map(str::trim_end), Some(value));
-        }
-        for value in
-            ["\"", "\"&echo ran&\"", "%PATH%", "!PATH!", "^", "a&b", "a|b", "a>b", "/?", "$x", "'", "a\nb", "a #b"]
-        {
-            assert_eq!(printed(value).await, None, "{value:?}");
         }
     }
 

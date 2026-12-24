@@ -168,6 +168,8 @@ Credentials of roles expire, and dynamoxy renews them ([ADR 0063](../adr/0063-cr
   `localhost` never go to the proxy; requests to STS and SSO do, unless `NO_PROXY` names them.
 - **`credential_process`** has 30 seconds. Give the command a timeout of its own: one that hangs blocks no call
   longer than its `timeout`, but it is not killed.
+  It runs in the environment that the client connected in. On Windows, and when a variable that holds a secret changed, that cannot be
+  arranged: after a change of the `AWS_*` variables that select credentials, or of `HOME` or `USERPROFILE`, the client cannot renew.
 
 `CredentialsError` messages say what failed and what to do, and leave out what the source answered or printed.
 

@@ -124,8 +124,15 @@ async def test_two_clients_keep_their_identities_when_the_environment_changes(
                         await client.table(table).get({"id": "a"})
                 dynamodb.revoked.clear()
             wanted = 3 if expires else 1
-            for client, table in ((ada, "a"), (bob, "b")):
-                await use(client, table, lambda table=table: len(set(dynamodb.signed[table])) >= wanted)
+            if source == "files" and sys.platform == "win32":
+                # Their credential_process cannot get its environment back from cmd.exe: nobody else's instead.
+                await asyncio.sleep(2.1)
+                for client, table in ((ada, "a"), (bob, "b")):
+                    with pytest.raises(dynamoxy.CredentialsError, match="ran in another environment"):
+                        await client.table(table).get({"id": "a"})
+            else:
+                for client, table in ((ada, "a"), (bob, "b")):
+                    await use(client, table, lambda table=table: len(set(dynamodb.signed[table])) >= wanted)
     assert (names(dynamodb.signed["a"]), names(dynamodb.signed["b"])) == ({"ada"}, {"bob"})
     # What the application asks for on purpose: a new client is who the environment says now.
     async with connect(dynamodb) as eve:
@@ -245,7 +252,12 @@ async def test_a_command_runs_in_the_environment_that_the_client_connected_in(
     async with connect(dynamodb) as client:
         await client.table("a").get({"id": "a"})
         monkeypatch.setenv("AWS_ROLE_ARN", "eve")
-        await use(client, "a", lambda: len(set(dynamodb.signed["a"])) >= 3)
+        if sys.platform == "win32":  # cmd.exe cannot give it back: refused, as a secret is below
+            await asyncio.sleep(2.1)
+            with pytest.raises(dynamoxy.CredentialsError, match="ran in another environment"):
+                await client.table("a").get({"id": "a"})
+        else:
+            await use(client, "a", lambda: len(set(dynamodb.signed["a"])) >= 3)
         assert names(dynamodb.signed["a"]) == {"ada"}
     # What cannot be given back without showing it in the list of processes: a token.
     monkeypatch.delenv("AWS_ROLE_ARN")
