@@ -297,7 +297,8 @@ class Sequence:
 
     def changed_address(self, kind: str) -> Item:
         """What stays of an instance that was made from no item, once an update of ``kind`` was answered."""
-        return {name: value for name, value in self.since.items() if self.put and name != UPDATES[kind][0]}
+        replaced, whole = UPDATES[kind]  # one that changes a part is refused, but for the one that was cut before
+        return {name: value for name, value in self.since.items() if self.put and not (whole and name == replaced)}
 
     def note_call(self, held: Item, *fields: str) -> None:
         self.called = self.called | {name: held[name] for name in fields}
