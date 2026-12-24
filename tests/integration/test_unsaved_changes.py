@@ -822,3 +822,32 @@ async def test_a_value_set_back_after_a_batch_put_was_cut_is_stored(
     await users.save(user)
     now = await stored(users)
     assert (now.name, now.logins, now.city) == ("Ada", 1 + added, "Oslo" if "update" in then else "")
+
+
+async def test_a_change_does_not_follow_from_an_item_that_a_repeated_token_finds(client: dynamoxy.Client) -> None:
+    """The repeat checks no version, and the item that is read after it is another writer's by then."""
+    await client.create_tables(VersionedProfile)
+    users = client.model(VersionedProfile)
+    user, key, token = await created(users), VersionedProfile.user_id.eq("u1"), uuid.uuid4().hex
+    reads, lost = iter(()), False
+
+    async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal lost
+        if request.operation not in WRITTEN and next(reads, True) is False:
+            raise dynamoxy.InternalServerError("the read failed")
+        response = await call_next(request)
+        if lost and request.operation in WRITTEN:
+            lost = False
+            raise dynamoxy.WriteOutcomeUnknownError("the answer was lost")
+        return response
+
+    client.use(fail)
+    user.name, lost, reads = "Ada", True, iter((True, False))
+    with pytest.raises(dynamoxy.DynamoxyError):
+        await users.update(user, VersionedProfile.logins.add(1), token=token)
+    await users.update(key, VersionedProfile.name.set("Grace"))
+    await users.update(user, VersionedProfile.logins.add(1), token=token)
+    assert (user.name, user.logins) == ("Ada", 1)
+    with pytest.raises(dynamoxy.VersionConflictError, match="name was changed in the instance"):
+        await users.save(user)
+    assert (await stored(users)).name == "Grace"

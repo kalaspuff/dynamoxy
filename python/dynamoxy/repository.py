@@ -243,6 +243,9 @@ def _model_of_class(cls: type[Any]) -> type[Any] | None:
     return None
 
 
+#: Of how many values that its own writes may have left in an item an instance looks for the stored one.
+_OWN_VALUES = 50
+
 #: How many batch puts of an instance are kept whose outcome is not known.
 _BATCH_PUTS = 5
 
@@ -278,7 +281,20 @@ class _Basis:
     An answer goes by it: which changes of the application's its item holds, and whether another item came first.
     """
 
-    __slots__ = ("at", "base", "checked", "fell", "item", "left", "reads", "sets", "settled", "stores", "values")
+    __slots__ = (
+        "actions",
+        "at",
+        "base",
+        "checked",
+        "fell",
+        "item",
+        "left",
+        "reads",
+        "sets",
+        "settled",
+        "stores",
+        "values",
+    )
 
     def __init__(
         self,
@@ -301,6 +317,8 @@ class _Basis:
             self.reads, self.fell, self.base, self.sets = state.reads, state.fell, state.last, state.sets
         #: The attributes that an update sets, and whether it replaces them or changes a part. ``None``: it is a put.
         self.stores: dict[str, bool] | None = stores
+        #: The actions of an update that the application gave, and those that say what a ``patch()`` of the item stores.
+        self.actions: Sequence[UpdateAction] = ()
         #: The item of a put.
         self.item: dict[str, Any] | None = None
         #: What the instance held in the fields that an update sets, or in all of them for a put of a view, and for an
@@ -1152,17 +1170,21 @@ class Repository[M]:
             return
         now, base = state.last, basis.base
         kept = self._kept(instance, basis)
-        behind = False
+        #: Changes that are not of this item: another writer changed the same fields, for one.
+        behind = state.is_astray and bool(kept)
         if schema.version_field is not None:
-            follows = state.reads is basis.reads and (basis.stores is None or basis.checked)
+            # A write with a token that was made before checks nothing, and another writer may have written the item
+            # until a transaction's was read: then it holds another version than the one that this write stored.
+            version = item.get(schema.version_field.attribute)
+            its_own = basis.stores is None or (basis.checked and basis.left in (None, version))
+            follows = state.reads is basis.reads and its_own
             if now is not None and kept and not follows:
                 changed = {schema.fields[name].attribute for name in kept}
                 if state.partial and state.read is not None:
                     changed &= state.read  # nothing is known of the others, which no answer can contradict
-                behind = any(not _same_stored(now, item, attribute) for attribute in changed)
+                behind = behind or any(not _same_stored(now, item, attribute) for attribute in changed)
             elif now is None and kept:  # assigned since a cut put, which need not have made this item
                 behind = not self._is_its_own((*self._pending_bases(state), basis, *basis.settled), item)
-            behind = behind or (state.is_astray and bool(kept))  # they still are
         else:
             mine: Collection[str] = basis.stores or ()
             if basis.settled:
@@ -1200,11 +1222,55 @@ class Repository[M]:
                 if changed:
                     others = {name: value for name, value in now.items() if name not in mine}
                     item = others | {name: value for name, value in item.items() if name in mine}
+            behind = behind or bool(kept and self._contradicted(instance, kept, item, (basis, *basis.settled)))
         self._assign_written(instance, item, operation, applied=applied)
         for name, value in kept.items():
             schema.adapter.set(instance, name, value)
-        if behind:
+        if behind and not kept.keys().isdisjoint(schema.unsaved(instance, item, state.gave())):
             self._fall_behind(instance, astray=True)
+
+    def _contradicted(
+        self, instance: M, names: Iterable[str], item: dict[str, Any], bases: Iterable[_Basis] = ()
+    ) -> set[str]:
+        """The changes ``names`` of ``instance`` that would replace a value of another writer's in ``item``.
+
+        The application never saw that value: it is neither the one that the instance was given last, nor one that its
+        own writes may have stored (the pending ones, and ``bases``), nor the change itself. Without a version nothing
+        else tells it, and a ``save()`` would undo an answered write.
+        """
+        schema = self.schema
+        state = schema.state(instance)
+        assert state is not None
+        base = state.last
+        found = {
+            name
+            for name in names
+            if (base is None or not _same_stored(base, item, schema.fields[name].attribute))
+            and (not state.partial or state.read is None or schema.fields[name].attribute in state.read)
+        }
+        if not found:
+            return found
+        found &= schema.unsaved(instance, item, only={schema.fields[name].attribute for name in found})
+        own = sorted({id(one): one for one in (*self._pending_bases(state), *bases)}.values(), key=lambda one: one.at)
+        return {name for name in found if not self._may_have_stored(own, base, item, schema.fields[name].attribute)}
+
+    def _may_have_stored(
+        self, own: Iterable[_Basis], base: dict[str, Any] | None, item: dict[str, Any], attribute: str
+    ) -> bool:
+        """Whether some of the writes ``own``, made on ``base`` one after another, store what ``item`` holds there.
+
+        Also when nothing is known of the attribute: the instance was never read, and none of them stores it whole.
+        """
+        held = [base] if base is not None else []
+        for one in own:
+            if one.stores is None:
+                held.append(one.item or {})
+            elif attribute in one.stores:
+                actions = [action for action in one.actions if str(action.path.elements[0]) == attribute]
+                for before in held[:_OWN_VALUES] or ([{}] if one.stores[attribute] else []):
+                    with contextlib.suppress(DynamoxyError):  # it does not apply to this one
+                        held.append(self._evaluate(before, actions))
+        return not held or any(_same_stored(one, item, attribute) for one in held)
 
     def _kept(self, instance: M, basis: _Basis, *, address: bool = True) -> dict[str, Any]:
         """The application's changes that a write did not store, by field: they go on top of the item that it left.
@@ -1793,6 +1859,9 @@ class Repository[M]:
                 "(project(..., as_model=True)), and writing it would store defaults for the others: change it "
                 "with update(...), or read the whole item (refresh()) first"
             )
+        if state is not None and state.is_astray and operation != "create()":
+            names = self.schema.unsaved(instance, state.last, state.gave())
+            raise self._not_sent(instance, operation, self._why_astray(names))
         if state is not None and state.behind and operation != "create()":  # which replaces nothing
             raise self._not_sent(
                 instance,
@@ -1803,6 +1872,14 @@ class Repository[M]:
                 "may not hold what is stored, or what was assigned to it: refresh() "
                 "it (with a consistent read, the default), change it again and repeat this",
             )
+
+    @staticmethod
+    def _why_astray(names: Iterable[str]) -> str:
+        return (
+            f"{', '.join(sorted(names))} was changed in the instance and is not saved, and the change was not made "
+            "from the stored item: another writer changed it since, and this would undo that write: refresh() the "
+            "instance, change it again and repeat this"
+        )
 
     def _refuse_forgetting(self, instance: M, operation: str, write_seed: str | None = None) -> None:
         """Refuses a write that would make ``instance`` forget a cut update, were it cut as well (ADR 0046).
@@ -2609,6 +2686,7 @@ class Repository[M]:
 
         Its values may not have been made from what they would replace:
 
+        * Another writer changed a field that the instance changed too, and the item of ``earlier`` holds that value.
         * Another task's answer or read replaced them since the call: it would answer for values that it does not store.
         * The instance was never read, or its item was deleted since, and ``earlier`` is an update: with a version, its
           values were not made from the item, and the item holds a part of a value that the instance holds as well.
@@ -2667,6 +2745,9 @@ class Repository[M]:
         doubtful &= schema.unsaved(instance, item)
         if doubtful:
             raise self._mixed(instance, operation, doubtful, cut=True)
+        theirs = self._contradicted(instance, kept, item, (basis, *basis.settled)) if version is None else None
+        if theirs:
+            raise self._not_sent(instance, operation, self._why_astray(theirs))
 
     @staticmethod
     def _pending_bases(state: ModelState) -> list[_Basis]:
@@ -2675,15 +2756,15 @@ class Repository[M]:
         return bases + [basis for basis in state.batched or () if basis.base is state.last]
 
     def _is_its_own(self, bases: Collection[_Basis], item: dict[str, Any]) -> bool:
-        """Whether a put or an upsert of ``bases`` made ``item``, which an update left: it is that one's but for these.
+        """Whether a put or an upsert of ``bases`` made ``item``, which an update left: with what their updates store.
 
         Any other item may be another writer's.
         """
         schema = self.schema
-        ours = set(schema._computed_attributes)
+        apart = {*schema._computed_attributes, *schema._key_attributes}
         if schema.version_field is not None:
-            ours.add(schema.version_field.attribute)
-        ours.update(name for basis in bases for name in basis.stores or ())
+            apart.add(schema.version_field.attribute)
+        updates = sorted((basis for basis in bases if basis.stores is not None), key=lambda one: one.at)
         for basis in bases:
             made, values = basis.item, basis.values or {}
             if basis.stores is not None:
@@ -2692,9 +2773,12 @@ class Repository[M]:
                 made = {}
                 for name, value in values.items():
                     made |= self._encoded(name, value)
-                made |= {name: value for name, value in item.items() if name in schema._key_attributes}
             assert made is not None
-            if all(_same_stored(made, item, name) for name in made.keys() | item.keys() if name not in ours):
+            if all(
+                _same_stored(made, item, name) or self._may_have_stored(updates, made, item, name)
+                for name in made.keys() | item.keys()
+                if name not in apart
+            ):
                 return True
         return False
 
@@ -3442,7 +3526,7 @@ class Repository[M]:
             basis.checked, basis.left = expected is not None, stored_version
         return write
 
-    def _update_basis(self, instance: M, actions: Iterable[UpdateAction], *, upsert: bool) -> _Basis:
+    def _update_basis(self, instance: M, actions: Sequence[UpdateAction], *, upsert: bool) -> _Basis:
         """What ``instance`` holds as an update of it with ``actions`` is made."""
         schema = self.schema
         attributes, get = schema.attributes, schema.adapter.get
@@ -3454,7 +3538,9 @@ class Repository[M]:
             spec = attributes.get(attribute)
             if spec is not None:
                 values[spec.name] = get(instance, spec.name)
-        return _Basis(schema.state(instance), stores, values)
+        basis = _Basis(schema.state(instance), stores, values)
+        basis.actions = actions
+        return basis
 
     def _read_missing(
         self,
@@ -3982,6 +4068,11 @@ class Repository[M]:
         if own is not None:
             held = {name: schema.adapter.get(own, name) for name in given}
             basis = _Basis(state, {schema.fields[name].attribute: True for name in given}, held, checked=bool(expected))
+            paths = {name: schema._path(schema.fields[name].attribute) for name in given}
+            basis.actions = [
+                path.remove() if given[name].encoded is None else UpdateAction("SET", path, Value(given[name].encoded))
+                for name, path in paths.items()
+            ]
             basis.keep()
         values = {name: _copied(entry.value) for name, entry in given.items()}  # the caller may change its own
         given = {name: Given(entry.shown, values[name], entry.encoded) for name, entry in given.items()}
@@ -4235,7 +4326,7 @@ class Repository[M]:
         if before is not None:
             basis.settled = before.settled  # it was made on their items, which the instance never took
             if before.reads is basis.reads:
-                basis.checked = before.checked
+                basis.checked, basis.left = before.checked, before.left
         return basis
 
     async def _update_once(

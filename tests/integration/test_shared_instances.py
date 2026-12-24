@@ -1332,8 +1332,9 @@ async def test_a_save_after_a_cut_update_does_not_store_an_instance_that_never_s
     assert (tally.views, tally.clicks) == (1, 25)
 
 
+@pytest.mark.parametrize("name", ["Joan", "Grace"])
 async def test_a_repeated_commit_cut_as_it_looks_for_the_first_is_settled_by_the_next_save(
-    client: dynamoxy.Client,
+    client: dynamoxy.Client, name: str
 ) -> None:
     """The first was applied, so the instance is a write behind its item: save() would undo it."""
     await client.create_tables(NamedTally)
@@ -1354,9 +1355,13 @@ async def test_a_repeated_commit_cut_as_it_looks_for_the_first_is_settled_by_the
     await commit(other, "Grace")
     remove = client.use(middleware)
     with pytest.raises(asyncio.CancelledError):
-        await commit(tally, "Joan")  # another request with the token: it reads what the first one left
+        await commit(tally, name)  # it reads what the first one left
     remove()
     tally.name = "Ada L."
+    if name == "Joan":  # another request with the token: the name in the item is none that this instance stored
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="another writer changed it since"):
+            await tallies.save(tally)
+        return
     await tallies.save(tally)
     stored = await tallies.get_or_raise(NamedTally.tally_id.eq("t1"), consistent=True)
     assert (stored.name, stored.clicks) == ("Ada L.", 1)
