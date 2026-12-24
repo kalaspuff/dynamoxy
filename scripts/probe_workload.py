@@ -935,16 +935,18 @@ class Pace:
         self.going: set[asyncio.Task[Any] | None] = set()  # the tasks that are in a step
 
     def used(self) -> float:
-        """The share of the budget for light steps that is spent, and that the steps going on will spend."""
-        meter = self.meter
-        aside, heavy = meter.limit * self.heavy, meter.heavy
-        extra = Budget(
-            max(0.0, heavy.writes - aside.writes),
-            max(0.0, heavy.reads - aside.reads),
-            max(0, heavy.requests - aside.requests),
-            max(0.0, heavy.received - aside.received),
+        """The share of the budget for light steps that is spent, and that the steps going on will spend.
+
+        Heavy calls that cost more than their part, such as a cut one that is charged for all its attempts,
+        make the budget of the light steps smaller for the whole time, rather than stop them until it is made up for.
+        """
+        spent, heavy, limit = (
+            dataclasses.astuple(each) for each in (self.meter.spent, self.meter.heavy, self.meter.limit)
         )
-        used = (meter.spent + heavy * -1 + extra).share_of(meter.limit * (1 - self.heavy))
+        used = 0.0
+        for cost, rare, most in zip(spent, heavy, limit, strict=True):
+            left = most - max(rare, most * self.heavy)
+            used = max(used, (cost - rare) / left if left > 0 else 1.0)
         return used * (1 + len(self.going) / max(self.steps - len(self.going), 1))
 
     async def turn(self) -> bool:
