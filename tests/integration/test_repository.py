@@ -7,10 +7,11 @@ import copy
 import dataclasses
 import enum
 import gc
+import re
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Annotated, Any, ClassVar, Literal, cast
+from typing import Annotated, Any, ClassVar, Literal, cast, override
 
 import pydantic
 import pytest
@@ -2404,3 +2405,66 @@ async def test_planned_writes_are_freed_without_the_garbage_collector() -> None:
         finally:
             gc.enable()
     assert left == []
+
+
+class WholeSeconds(dynamoxy.codecs.DateTimeCodec):
+    """``2026-05-01T12:00:00Z``, as many other services write their times."""
+
+    @override
+    def validate(self, value: Any) -> datetime:
+        return super().validate(value).replace(microsecond=0)
+
+    @override
+    def encode(self, value: datetime) -> str:
+        return str(super().encode(value))[:19] + "Z"
+
+
+type Second = Annotated[datetime, dynamoxy.UseCodec(WholeSeconds())]
+
+
+class Stamped(Model, table="stamped", datetime_format="epoch"):
+    stamp_id: Attr[str] = partition_key()
+    label: Attr[str] = field(default="")
+    made: Attr[Annotated[datetime, dynamoxy.UseCodec(WholeSeconds())]] = dynamoxy.created_at()
+    changed: Attr[Second | None] = updated_at()
+
+
+class PydanticStamped(dynamoxy.PydanticModel, table="pydantic-stamped"):
+    stamp_id: Annotated[str, dynamoxy.PartitionKey()]
+    label: str = ""
+    made: Annotated[datetime | None, dynamoxy.CreatedAt(), dynamoxy.UseCodec(WholeSeconds())] = None
+    changed: Annotated[datetime | None, dynamoxy.UpdatedAt(), dynamoxy.UseCodec(WholeSeconds())] = None
+
+
+@pytest.mark.parametrize("model", [Stamped, PydanticStamped])
+async def test_automatic_timestamps_are_stored_by_the_codec_of_their_annotation(
+    client: dynamoxy.Client, model: Any
+) -> None:
+    # created_at() and updated_at() of native models ignored it, and stored the model's format.
+    await client.create_tables(model)
+    stamps: Any = client.model(model)
+    key = dynamoxy.attr(model.stamp_id).eq("s1")
+    whole = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+
+    async def check(written: Any) -> None:
+        raw = await stamps.table.get({"stamp_id": "s1"}, consistent=True)
+        assert raw is not None
+        assert whole.fullmatch(raw["made"]), raw
+        assert whole.fullmatch(raw["changed"]), raw
+        read = await stamps.get_or_raise(key, consistent=True)
+        assert (written.made, written.changed) == (read.made, read.changed), "the instance holds what a read returns"
+
+    stamp = await stamps.create(model(stamp_id="s1"))
+    await check(stamp)
+    stamp.label = "saved"
+    await stamps.save(stamp)
+    await check(stamp)
+    await check(await stamps.update(stamp, model.label.set("updated")))
+    await check(await stamps.update(key, model.label.set("by key")))
+    await check(await stamps.patch(key, {"label": "patched"}, fields=[model.label]))
+    await stamps.delete(key)
+    await check(await stamps.update(key, model.label.set("upserted"), upsert=True))
+    await stamps.delete(key)
+    async with client.transaction() as tx:
+        tx.create(stamp := model(stamp_id="s1"))
+    await check(stamp)

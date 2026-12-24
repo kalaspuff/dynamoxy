@@ -31,6 +31,9 @@ were read by each other, and both can work on one table while you deploy, or rol
   what you built around it, such as an order of the models that happened to work.
 - **`batch_get()` returns one instance in each place of a key that is given more than once.** They were separate ones: a change made
   through one now shows in the others.
+- **`created_at()` and `updated_at()` of a `dynamoxy.Model` are stored by the codec that their annotation names**, as in
+  `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]`. 0.9.1 ignored it and stored the model's `datetime_format`. Search for `UseCodec` on such fields:
+  remove it to go on as before. Items stored so far are read either way. 0.9.1 reads ISO text of the new writes, but no numbers.
 
 #### Before the deploy of 0.10.0
 
@@ -169,6 +172,8 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   levels deep (`RecursionError`), `Decimal("sNaN")` in an update of an `Any` field (`decimal.InvalidOperation`), a dict for a nested document
   with a member that is no field (`TypeError`), and a cursor given with a key that holds a lone surrogate (`UnicodeEncodeError`). JSON text stored
   too deep for Python to read is an `ItemDecodeError`, so `on_decode_error()` can pass over the item; it was a `RecursionError`.
+- `created_at()` and `updated_at()` of a `dynamoxy.Model` ignored a `dynamoxy.UseCodec` in their annotation without an error, and an instance
+  held microseconds that such a codec had not stored, in pydantic models too.
 - A dict that another thread changes while it is converted is written as it was when its conversion began. Members
   could be left out or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch.
 - A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.

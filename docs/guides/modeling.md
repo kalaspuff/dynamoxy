@@ -284,8 +284,8 @@ class Reading(Base, table="readings"):
 
 - A field can still choose for itself: `created_at(format="epoch_ms")`,
   `field(codec=DateTimeCodec("iso"))` or
-  `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]` (`DateTimeCodec` is in
-  `dynamoxy.codecs`). TTL attributes are always whole epoch seconds: epoch datetimes are rounded down to what they
+  `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]`, also with `created_at()` and `updated_at()` (`DateTimeCodec` is in
+  `dynamoxy.codecs`; a subclass can write [whole seconds](single-table-design.md#values-that-only-the-keys-hold)). TTL attributes are always whole epoch seconds: epoch datetimes are rounded down to what they
   store when validated (native models) or written (pydantic models), so an instance equals the
   item read back.
 - A subclass can choose another format

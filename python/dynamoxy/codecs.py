@@ -1529,6 +1529,19 @@ def _given_codec(codec: Codec[Any], annotation: Any) -> Codec[Any]:
     return _optional(codec) if _allows_none(annotation) else codec
 
 
+def chooses_codec(annotation: Any) -> bool:
+    """Whether the annotation of an attribute has a :class:`UseCodec`, also under ``| None`` or in a type alias."""
+    if isinstance(annotation, typing.TypeAliasType):
+        return chooses_codec(annotation.__value__)
+    origin = typing.get_origin(annotation)
+    if origin is typing.Annotated:
+        base, *metadata = typing.get_args(annotation)
+        return any(isinstance(marker, UseCodec) for marker in metadata) or chooses_codec(base)
+    if origin is typing.Union or origin is types.UnionType:
+        return any(chooses_codec(argument) for argument in typing.get_args(annotation))
+    return False
+
+
 def resolve_codec(annotation: Any, *, where: str = "attribute", datetime_format: DateTimeFormat = "iso") -> Codec[Any]:
     """The codec for a type annotation.
 

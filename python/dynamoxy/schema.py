@@ -55,6 +55,7 @@ from dynamoxy.codecs import (
     _given_codec,
     _is_any,
     _optional,
+    chooses_codec,
     resolve_codec,
 )
 from dynamoxy.constraints import GUARD_PREFIX
@@ -1308,12 +1309,17 @@ class ModelSchema:
         self._key_paths: tuple[Any, ...] | None = None
         self._key_owners_cache: dict[str, tuple[FieldSpec, str]] | None = None  # once the indexes are known
         # Datetimes stored as epoch seconds or milliseconds (TTL attributes): writes round them down
-        # on the instance too, which pydantic models do not do on construction.
+        # on the instance too, which pydantic models do not do on construction. So does a codec of the
+        # application's own with the time that a write gives an automatic field.
         self._epoch_fields: tuple[tuple[str, DateTimeCodec], ...] = tuple(
             (spec.name, codec)
             for spec in self.fields.values()
             for codec in [spec.codec.inner if isinstance(spec.codec, OptionalCodec) else spec.codec]
-            if isinstance(codec, DateTimeCodec) and codec.format in ("epoch", "epoch_ms")
+            if isinstance(codec, DateTimeCodec)
+            and (
+                codec.format in ("epoch", "epoch_ms")
+                or (type(codec) is not DateTimeCodec and spec.auto in ("created_at", "updated_at"))
+            )
         )
         self._key_attributes: tuple[str, ...] = tuple(spec.attribute for spec in self._key_specs)
         self._key_attribute_set: frozenset[str] = frozenset(self._key_attributes)
@@ -3092,7 +3098,7 @@ def make_field(
     template = options.get("template")
     auto = options.get("auto")
     codec = options.get("codec")
-    if codec is None and auto in ("created_at", "updated_at"):
+    if codec is None and auto in ("created_at", "updated_at") and not chooses_codec(annotation):
         codec = DateTimeCodec(datetime_format)
     elif codec is None:
         codec = resolve_codec(annotation, where=where, datetime_format=datetime_format)
