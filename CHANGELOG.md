@@ -37,6 +37,7 @@ were read by each other, and both can work on one table while you deploy, or rol
   remove it to go on as before. A `DateTimeCodec` reads what is stored so far; a codec of your own must read it too, or take it off.
   0.9.1 reads ISO text of the new writes, but no numbers. Remove it where the field is the key of an index and the codec
   makes text of what was a number, or the reverse: DynamoDB refuses such writes. An index of two text forms holds both until all items are written again.
+  Remove it, too, where a key template reads the field (`"N#{created_at}"`): a read by its value would look for a key in the new form.
 
 #### Before the deploy of 0.10.0
 
