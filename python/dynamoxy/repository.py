@@ -412,6 +412,9 @@ def _end_pending(
     One that is not among them stays, also another attempt with the same token: it was cut meanwhile, and only its
     own next call tells what became of it (ADR 0046). An update may still arrive, unless a version refuses it then,
     or ``item`` shows that it did, or the item is ``deleted``: the next put looks for it (``_WritePlan.late``).
+
+    A put may be stored under what was answered. When the instance does not take that item, as it could not be read, what
+    was assigned since the put stays a change (:func:`note_loose`).
     """
     if state.pending is None:
         return
@@ -419,6 +422,8 @@ def _end_pending(
     for one in state.pending:
         if any(one is write for write in writes):
             if deleted or not one.may_be_late(item) or (item or {}).get(WRITE_ID_ATTRIBUTE) == one.write_id:
+                if not deleted and one.basis is not None and one.basis.stores is None:
+                    note_loose(state, one.basis)
                 continue
             one.late = True
         left.append(one)
@@ -427,8 +432,13 @@ def _end_pending(
 
 def _drop_pending(state: ModelState, writes: Sequence[_WritePlan]) -> None:
     """``writes``, and every attempt of them with one token, are done: they were found, or answered."""
-    if state.pending is not None:
-        state.pending = [one for one in state.pending if not any(one.is_same(write) for write in writes)] or None
+    if state.pending is None:
+        return
+    done = [one for one in state.pending if any(one.is_same(write) for write in writes)]
+    state.pending = [one for one in state.pending if one not in done] or None
+    for one in done:
+        if one.basis is not None and one.basis.stores is None:
+            note_loose(state, one.basis)  # as in _end_pending()
 
 
 def _own_write(pending: list[_WritePlan], item: Any) -> _WritePlan | None:

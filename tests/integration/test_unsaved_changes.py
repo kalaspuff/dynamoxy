@@ -949,3 +949,38 @@ async def test_what_an_update_stored_that_was_not_read_back_is_the_instances_own
     await users.save(user)
     now = await stored(users)
     assert (now.name, now.city, now.logins) == ("Ada", "Lund", 7)
+
+
+@pytest.mark.parametrize("name", ["", "Joan"])
+@pytest.mark.parametrize("cut_again", [False, True])
+async def test_what_was_assigned_after_a_cut_save_stays_through_a_commit_that_is_not_read_back(
+    client: dynamoxy.Client, cut_again: bool, name: str
+) -> None:
+    """The commit ends the cut save, whose item the instance never took: what it stored is still not what is shown."""
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user = await created(users)
+    user.name = "Ada"
+    await Cut(client).after(users.save(user))
+    user.name = name  # back to the first value, or to another one
+    reads = iter(())
+
+    async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal reads
+        if request.operation == "TransactWriteItems":
+            await call_next(request)
+            reads = iter((True, False))
+            raise dynamoxy.WriteOutcomeUnknownError("the answer was lost")
+        if next(reads, True):
+            return await call_next(request)
+        raise asyncio.CancelledError if cut_again else dynamoxy.InternalServerError("the read failed")
+
+    client.use(fail)
+    with contextlib.suppress(asyncio.CancelledError):
+        async with client.transaction() as tx:
+            tx.update(user, Profile.logins.add(1))
+    assert user.logins == 0, "it was not read back"
+    await users.update(user, Profile.city.set("Lund"))
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.city, now.logins) == (name, "Lund", 1)

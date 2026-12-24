@@ -86,6 +86,9 @@ ASSIGNMENTS = ("assign", "assign note", "change in place", "set back", "set back
 #: With "+" the call is answered, with "!" it is cut once it was applied, with "-" before it is sent.
 #: "again": the last call, if it was cut, is made once more, and answered.
 STEPS = [*ASSIGNMENTS, "again", *(f"{kind}{end}" for kind in (*UPDATES, "save", "put", "refresh") for end in "+!-")]
+#: With "~" the answer is lost, one read tells that the update was applied, and the next one, for its item, is cut. A
+#: call that needs no more reads is answered.
+STEPS += ["with token~", "in transaction~"]
 
 #: Those of cut calls in a row, for longer sequences.
 CUTS = ("assign", "set back", "again", "save!", "set!", "add!", "add views!")
@@ -97,9 +100,18 @@ class Cut:
     def __init__(self) -> None:
         self.end = "+"
         self.on = WRITES
+        self.reads = -1  # the reads since the write that may pass: it goes below before a write
 
     async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
         cuts = request.operation in self.on
+        if self.end == "~":
+            if cuts:
+                await call_next(request)  # one that is refused is answered
+                self.reads = 1
+                raise dynamoxy.WriteOutcomeUnknownError("the answer was lost")
+            self.reads -= 1
+            if self.reads == -1:
+                raise asyncio.CancelledError
         if cuts and self.end == "-":
             raise asyncio.CancelledError
         response = await call_next(request)
@@ -235,7 +247,8 @@ class Sequence:
                 return
             step = f"{kind}+"
         kind, end, held = step[:-1], step[-1], self.shown()
-        self.last = (kind, value, self.token, end == "!") if end != "+" and kind != "refresh" else None
+        self.last = (kind, value, self.token, end != "-") if end != "+" and kind != "refresh" else None
+        self.cut.reads = -1
         self.cut.end, self.cut.on = end, {"GetItem", "BatchGetItem"} if kind == "refresh" else WRITES
         try:
             await self.call(kind, value)
@@ -254,13 +267,18 @@ class Sequence:
                 assert self.unknown, f"{step} was refused: {refusal}"
             assert self.shown() == held, f"{step} was refused, and changed the instance"
             return
+        except dynamoxy.WriteOutcomeUnknownError:
+            assert end == "~", "only then an answer is lost"
+            answered = False
         finally:
             self.cut.end = "+"
         # (One that was cut before it was sent has not found what an earlier put stored.)
         assert end == "-" or not self.is_mixed(kind), (
             f"{step} was made: the item holds one of two changes, the instance the other"
         )
-        if kind != "refresh" and (answered or end == "!"):
+        if answered:
+            self.last = None
+        if kind != "refresh" and (answered or end in "!~"):
             await self.applied(kind, value)
             self.unknown = True
         if kind in UPDATES:
