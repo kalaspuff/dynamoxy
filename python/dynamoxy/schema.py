@@ -832,8 +832,10 @@ class ModelState:
             or a write answers with its item (ADR 0046).
         reads: Which item of a read or an update the instance became last, a new object each time: a write
             tells by it that another task's answer changed what it was made from (ADR 0046).
-        wrote: What the last answered write of the instance left: its item, or the key of one it deleted, or what a
-            batch writer's flush noted. A put that a batch writer queued earlier would undo it.
+        puts: How many times a batch writer queued a put of the instance.
+        newest: ``(puts, item)``: an answered write of the instance, made when ``puts`` puts were queued, left this item
+            (the key of one it deleted). A flush would undo it with one of those puts.
+        flushed: What the last flush of a batch writer made of the instance, for the writers.
     """
 
     stored: dict[str, Any] | None = None
@@ -845,12 +847,21 @@ class ModelState:
     made: tuple[dict[str, Any], dict[str, Any]] | None = None
     behind: bool = False
     reads: object = None  # copies and pickles start over
-    wrote: Any = None  # as reads
+    puts: int = 0  # as reads, and so are the two below
+    newest: tuple[int, dict[str, Any]] | None = None
+    flushed: Any = None
 
     @property
     def loaded(self) -> bool:
         """Whether the instance was read from or written to DynamoDB."""
         return self.stored is not None
+
+    def note_write(self, item: dict[str, Any], puts: int | None = None) -> None:
+        """A write that left ``item`` was answered, made when ``puts`` puts were queued (all that are queued now)."""
+        if puts is None:
+            puts = self.puts
+        if puts and (self.newest is None or puts >= self.newest[0]):
+            self.newest = (puts, item)
 
     def __copy__(self) -> ModelState:
         return ModelState(self.stored, self.repository, self.partial, made=self.made, behind=self.behind)

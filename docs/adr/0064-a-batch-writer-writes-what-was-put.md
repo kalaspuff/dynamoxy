@@ -27,7 +27,8 @@ instance as it was then: twice the CPU of `batch_put()` (53 µs an item against 
   `UnprocessedItemsError` reports leave it, and neither touches the instance.
 * **A later write of the instance wins.** The old behaviour was better in one case: after `batch.put(user)` and an answered `save(user)`, `update(user, ...)`
   or `delete(user)`, sending what was queued would undo that write. Such a put is left out, as one replaced by a newer
-  put is. An update had replaced the unsaved values of the instance before, too, so nothing more is lost. An instance known to be behind its item is refused
+  put is. What counts is that the write was made after the put, not that it was answered after it: an instance counts its queued puts, and a
+  write remembers the count it was made at. An update had replaced the unsaved values of the instance before, too, so nothing more is lost. An instance known to be behind its item is refused
   at the flush, as before. Another instance's write of the item, or one by key, is replaced: batch writes have no conditions.
 * **Memory.** The queue holds each encoded item: `flush_size` times 400 KB at most. Texts and binary values are shared with the
   instance, so 100 items of 300 KB of text take 0.7 KB more each. A limit in bytes was left out: `flush_size` is one.

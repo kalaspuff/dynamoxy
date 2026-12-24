@@ -284,7 +284,7 @@ class _Before:
         self.schema = schema
         self.values = _held_values(schema, instance)
         self.state = copy.copy(state)
-        self.state.reads, self.state.wrote = state.reads, state.wrote
+        self.state.reads = state.reads
         self.snapshots = [(write, write.snapshot) for write in state.pending or ()]
 
     def restore(self, instance: Any, state: ModelState) -> None:
@@ -297,7 +297,6 @@ class _Before:
         before = self.state
         state.stored, state.made, state.repository = before.stored, before.made, before.repository
         state.partial, state.behind, state.reads = before.partial, before.behind, before.reads
-        state.wrote = before.wrote
         for write, snapshot in self.snapshots:
             write.snapshot = snapshot
 
@@ -1050,9 +1049,6 @@ class Repository[M]:
                         schema.remember_made(instance)
                     return
         self._assign(instance, self._load_written(item, operation, applied=applied), item)
-        state = schema.state(instance)
-        if state is not None:
-            state.wrote = state.stored
 
     def _assign(self, instance: M, source: M, item: dict[str, Any]) -> None:
         adapter = self.schema.adapter
@@ -1627,9 +1623,17 @@ class Repository[M]:
         return state is not None and state.repository is not None and not self.shares_table(state.repository)
 
     def _apply(
-        self, instance: M, changes: Mapping[str, Any], item: dict[str, Any] | None, *, planned_on: Any = MISSING
+        self,
+        instance: M,
+        changes: Mapping[str, Any],
+        item: dict[str, Any] | None,
+        *,
+        planned_on: Any = MISSING,
+        puts: int | None = None,
     ) -> None:
         """Makes ``instance`` what a write of it left. ``planned_on``: its ``state.reads`` as a put was planned.
+
+        ``puts``: its ``state.puts`` then (see :meth:`ModelState.note_write`).
 
         One that another task's answer changed since keeps the values and the version of that answer, which belong
         together: with this write's version, a later write would pass the check and undo this one (ADR 0046).
@@ -1642,12 +1646,10 @@ class Repository[M]:
             adapter.set(instance, name, value)
         state = self.schema.state(instance)
         if state is not None:
-            if item is None:  # deleted
-                with contextlib.suppress(Exception):  # its key may have changed since
-                    state.wrote = self._target_key(instance)
-                state.stored = None
-            else:
-                state.stored = state.wrote = dict(item)
+            if state.puts:
+                with contextlib.suppress(Exception):  # the key of a deleted one may have changed since
+                    state.note_write(item if item is not None else self._target_key(instance), puts)
+            state.stored = dict(item) if item is not None else None
             state.repository = self
             state.behind = False
 
@@ -1820,6 +1822,7 @@ class Repository[M]:
                 await hooks.run("before_save", instance, self._context(mode))
             prepared = self._prepare(instance, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
             planned_on = state.reads if state is not None else None  # before any other await: with the values it stores
+        puts = state.puts if state is not None else 0
         if edited is not None:
             write = self._plan_changes(instance, mode, edited, added, prepared, standalone=standalone)
             write.owner, write.call = instance, ((), condition, False)
@@ -1889,7 +1892,7 @@ class Repository[M]:
             self._plan_guards(plan, old, item, key, schema.unique_fields)
 
         async def apply(_: dict[str, Any] | None, read: bool = True) -> None:
-            self._apply(instance, changes, item, planned_on=planned_on)
+            self._apply(instance, changes, item, planned_on=planned_on, puts=puts)
 
         async def after() -> None:
             if hooks.has("after_save", type(instance)):
@@ -2155,6 +2158,8 @@ class Repository[M]:
         their way, made on the item ``earlier`` left.
         """
         self._stand_on(instance, [*others, earlier])
+        if state.stored is not None:
+            state.note_write(state.stored)
         _drop_pending(state, [earlier])
         try:
             if earlier.after is not None:
@@ -2328,6 +2333,8 @@ class Repository[M]:
                 state.stored = None
             return
         self._assign_written(instance, item, write.mode)
+        if state is not None:
+            state.note_write(item)
 
     def _emit_settled(self, mode: str) -> None:
         model = self.model_class.__name__
@@ -2561,7 +2568,7 @@ class Repository[M]:
         if not changing and not standalone:
             raise ValueError(_NO_ACTIONS)
         state = schema.state(instance) if instance is not None else None
-        held_reads = state.reads if state is not None else None
+        held_reads, puts = (state.reads, state.puts) if state is not None else (None, 0)
         if upsert and state is not None and state.partial:  # before any hook
             raise ValueError(
                 f"{self.model_class.__name__}.update(upsert=True): this instance holds only the fields a projection "
@@ -2912,6 +2919,8 @@ class Repository[M]:
                 )
             if attributes is not None:
                 self._assign_written(instance, attributes, "update", applied=bool(actions_list))
+                if state is not None and changing:
+                    state.note_write(attributes, puts)
 
         async def after() -> None:
             if changing and instance is not None and hooks.has("after_update", type(instance)):
@@ -3814,11 +3823,15 @@ class Repository[M]:
         if old is not None:
             self._plan_guards(plan, old, None, key, schema.unique_fields)
 
+        held = schema.state(instance) if instance is not None else None
+        puts = held.puts if held is not None else 0
+
         async def apply(_: dict[str, Any] | None, read: bool = True) -> None:
             if instance is not None:
                 state = schema.state(instance)
                 if state is not None:
-                    state.stored, state.wrote, state.behind = None, key, False
+                    state.note_write(key, puts)
+                    state.stored, state.behind = None, False
                     state.repository = self  # stays bound
 
         async def after() -> None:
@@ -4594,7 +4607,7 @@ class Repository[M]:
                 "(use create/save or a transaction)"
             )
         # By key: DynamoDB refuses a request that writes one key twice, so the last item wins.
-        prepared: dict[Any, tuple[M, dict[str, Any], dict[str, Any], Any]] = {}
+        prepared: dict[Any, tuple[M, dict[str, Any], dict[str, Any], Any, int]] = {}
         hooks = self.client.hooks
         key_identity = self.schema._key_identity
         items = list(items)
@@ -4607,13 +4620,14 @@ class Repository[M]:
             identity = key_identity(item)
             prepared.pop(identity, None)
             state = self.schema.state(instance)
-            prepared[identity] = (instance, item, changes, state.reads if state is not None else None)
+            reads, puts = (state.reads, state.puts) if state is not None else (None, 0)
+            prepared[identity] = (instance, item, changes, reads, puts)
         if not prepared:
             return
-        left, output = await self._batch_write([("put", item) for _, item, _, _ in prepared.values()])
+        left, output = await self._batch_write([("put", item) for _, item, *_ in prepared.values()])
         done = [entry for identity, entry in prepared.items() if identity not in left]
-        for instance, item, changes, planned_on in done:
-            self._apply(instance, changes, item, planned_on=planned_on)
+        for instance, item, changes, planned_on, puts in done:
+            self._apply(instance, changes, item, planned_on=planned_on, puts=puts)
         await self._run_hooks("after_save", [entry[0] for entry in done], "batch_put", left, output)
 
     async def batch_delete(self, targets: Iterable[M | Mapping[str, Any] | Any]) -> None:
@@ -4638,6 +4652,8 @@ class Repository[M]:
         keys = {key_identity(key): key for key in (self._write_key(target) for target in targets)}
         if not keys:
             return
+        states = [self.schema.state(target) if isinstance(target, self.model_class) else None for target in targets]
+        puts = {id(state): state.puts for state in states if state is not None}
         left, output = await self._batch_write([("delete", key) for key in keys.values()])
         done = [
             target
@@ -4645,7 +4661,7 @@ class Repository[M]:
             if isinstance(target, self.model_class) and key_identity(self._target_key(target)) not in left
         ]
         for target in done:
-            self._apply(target, {}, None)
+            self._apply(target, {}, None, puts=puts.get(id(self.schema.state(target))))
         await self._run_hooks("after_delete", done, "batch_delete", left, output)
 
     async def delete_many(

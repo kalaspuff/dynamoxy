@@ -382,6 +382,7 @@ class DocActor(Actor):
     async def batch_writer(self) -> None:
         docs = [self.doc(number) for number in self.random.sample(range(self.SIZE), 28)]
         flush_size, reused = self.random.choice([10, 100]), self.random.random() < 0.5
+        given: dict[int, int | None] = {}  # a flush that fails ends the block: the rest was never put
 
         async def write() -> None:
             one = Doc(pk=self.pk, sk=0, value=0, text="")
@@ -389,10 +390,11 @@ class DocActor(Actor):
                 for doc in docs:
                     if reused:
                         one.sk, one.value, one.text = doc.sk, doc.value, doc.text
+                    given[doc.sk] = doc.value
                     await writer.put(one if reused else doc)
 
         outcome = await self.call("batch_writer()", write, write=True)
-        self.told_batch("batch_writer()", {doc.sk: doc.value for doc in docs}, outcome)
+        self.told_batch("batch_writer()", given, outcome)
 
     async def get(self) -> None:
         number = self.random.randrange(self.SIZE)

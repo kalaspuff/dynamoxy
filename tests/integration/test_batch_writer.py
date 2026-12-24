@@ -506,6 +506,74 @@ async def test_a_later_write_of_a_reused_instance_does_not_replace_the_put_of_it
     assert sorted(item["sensor"] for item in items) == ["one", "two"]
 
 
+@pytest.mark.parametrize("write", [saved, updated, committed, deleted, batch_deleted, flushed_elsewhere])
+async def test_a_write_made_before_a_put_and_answered_after_it_does_not_replace_it(
+    client: dynamoxy.Client, write: Callable[[Any, Any], Awaitable[None]]
+) -> None:
+    await client.create_tables(PlainReading)
+    readings = client.model(PlainReading)
+    reading = await readings.create(PlainReading(sensor="s", value=1))
+    sent, answer = asyncio.Event(), asyncio.Event()
+
+    async def held(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        sent.set()
+        await answer.wait()
+        return response
+
+    remove = client.use(held)
+    writing = asyncio.ensure_future(write(readings, reading))
+    await sent.wait()
+    batch = client.batch_writer()
+    reading.value = 2
+    await batch.put(reading)
+    answer.set()
+    await writing
+    remove()
+    await batch.flush()
+    assert batch.written == 1
+    assert (await readings.get_or_raise(PlainReading.sensor.eq("s"), consistent=True)).value == 2
+
+
+@pytest.mark.parametrize("first", [0, 1])
+async def test_the_later_of_two_writers_puts_of_one_instance_wins(client: dynamoxy.Client, first: int) -> None:
+    await client.create_tables(PlainReading)
+    reading = PlainReading(sensor="s", value=1)
+    writers = [client.batch_writer(), client.batch_writer()]
+    await writers[0].put(reading)
+    reading.value = 2
+    await writers[1].put(reading)
+    await writers[first].flush()
+    await writers[1 - first].flush()
+    assert writers[1].written == 1
+    stored = await client.model(PlainReading).get_or_raise(PlainReading.sensor.eq("s"), consistent=True)
+    assert stored.value == 2
+
+
+async def test_a_hook_that_rewrites_the_key_leaves_an_item_its_created_at(client: dynamoxy.Client) -> None:
+    await client.create_tables(Reading)
+    seen: list[datetime | None] = []
+
+    def lower(reading: Reading, _: dynamoxy.HookContext) -> None:
+        seen.append(reading.created_at)
+        reading.sensor = reading.sensor.lower()
+
+    client.hooks.add("before_save", lower, Reading)
+    reading = Reading(sensor="S", seq=1)
+    batch = client.batch_writer()
+    created = []
+    for sensor in ("S", "S", "T"):
+        reading.sensor = sensor
+        await batch.put(reading)
+        await batch.flush()
+        created.append(reading.created_at)
+        await asyncio.sleep(0.02)  # longer than a tick of Windows' clock
+    assert created[0] == created[1] != created[2]
+    assert seen[2] is None, "a new item, as the hooks of the first one saw it"
+    times = {item["sensor"]: Reading.from_item(item).created_at for item in await raw(client, Reading)}
+    assert times == {"s": created[0], "t": created[2]}
+
+
 async def test_a_later_write_to_another_table_does_not_replace_a_put() -> None:
     async with (
         testing.memory_client(tables=(PlainReading,)) as client,

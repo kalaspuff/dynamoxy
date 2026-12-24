@@ -63,12 +63,12 @@ class _Write:
         "instance",
         "item",
         "kind",
+        "number",
         "reads",
         "repository",
         "table",
         "values",
         "was",
-        "wrote",
     )
 
     def __init__(self, table: str, kind: str, item: dict[str, Any], identity: Any) -> None:
@@ -82,16 +82,16 @@ class _Write:
         # instance held in those of these fields that the application may assign.
         self.values: dict[str, Any] = {}
         self.held: dict[str, Any] = {}
-        # The instance's state when it was queued: ModelState.reads and ModelState.wrote.
-        self.reads: Any = None
-        self.wrote: Any = None
+        self.reads: Any = None  # ModelState.reads when it was queued
+        self.number = 0  # which put of its instance it is (ModelState.puts), or how many a delete followed
         self.was: Any = None  # a delete's instance as it was then, for its after_delete hook
 
     def of(self, repository: Repository[Any], instance: Any, state: ModelState | None) -> Self:
         """This write as one of ``instance``, whose ``state`` is as it was when the item was made from it."""
         self.repository, self.instance = repository, instance
         if state is not None:
-            self.reads, self.wrote = state.reads, state.wrote
+            state.puts += self.kind == "put"
+            self.reads, self.number = state.reads, state.puts
         return self
 
     @property
@@ -115,17 +115,16 @@ class _Write:
         if self.kind == "put" and state is not None and state.behind and self.is_of_its_instance():
             self.repository._refuse_partial(self.instance, "put()")
 
-    def is_replaced(self, writer: BatchWriter) -> bool:
-        """Whether a later write of the instance itself was answered: what was queued before it would undo that."""
+    def is_replaced(self) -> bool:
+        """Whether a write of the instance itself that was made after this put was answered: this would undo it."""
         state = self.repository.schema.state(self.instance) if self.instance is not None else None
-        if self.kind != "put" or state is None or state.wrote is self.wrote or _flushed_by(state, writer) is not None:
+        if self.kind != "put" or state is None or state.newest is None or state.newest[0] < self.number:
             return False
         if self.repository._elsewhere(state):  # it was written to another table
             return False
-        key = state.wrote.item if isinstance(state.wrote, _Flushed) else state.wrote
-        return self.identity == stored_identity(self.repository.schema.key_values(key))
+        return self.identity == stored_identity(self.repository.schema.key_values(state.newest[1]))
 
-    def finish(self, writer: BatchWriter) -> None:
+    def finish(self) -> None:
         """Makes the instance what the write left, if it is still this item's.
 
         What the application assigned since it was queued stays, as a change that is not saved yet.
@@ -135,26 +134,23 @@ class _Write:
         repository, instance = self.repository, self.instance
         schema = repository.schema
         state = schema.state(instance)
-        before = state.wrote if state is not None else None
+        before: _Flushed | None = state.flushed if state is not None else None
         values = dict(self.values)
-        earlier = before.values if isinstance(before, _Flushed) else {}
+        earlier = before.values if before is not None else {}
         # An instance that was read, or written in another way, keeps its key.
         stored = state.stored if state is not None else None
-        reusable = stored is None or (isinstance(before, _Flushed) and before.reusable and stored is before.item)
+        reusable = stored is None or (before is not None and before.reusable and stored is before.item)
         for name, held in self.held.items():
             value = schema.adapter.get(instance, name)
             if value is not held and value != held and value is not earlier.get(name, MISSING):
                 del values[name]
-        if self.kind == "put":
-            repository._apply(instance, values, self.item, planned_on=self.reads)
+        if self.kind == "put":  # the puts before it are older than this one
+            repository._apply(instance, values, self.item, planned_on=self.reads, puts=self.number - 1)
         else:
-            repository._apply(instance, values, None)
-        if state is not None and (before is self.wrote or isinstance(before, _Flushed)):
-            item = state.stored if self.kind == "put" else self.item
+            repository._apply(instance, values, None, puts=self.number)
+        if state is not None:
             # With what earlier flushes gave it: only the first one of an item sets created_at.
-            state.wrote = _Flushed(writer, item, {**earlier, **values}, reusable=reusable)
-        elif state is not None:
-            state.wrote = before  # a later write of its own, which also replaces what is queued still
+            state.flushed = _Flushed(state.stored, {**earlier, **values}, reusable=reusable)
 
     def written(self) -> Any:
         """The instance that an ``after_*`` hook is given: one of the item written, if the instance was reused since."""
@@ -168,44 +164,59 @@ class _Write:
 
 
 class _Flushed:
-    """What a flush made of an instance (``ModelState.wrote``)."""
+    """What a flush made of an instance (``ModelState.flushed``)."""
 
-    __slots__ = ("item", "reusable", "values", "writer")
+    __slots__ = ("item", "reusable", "values")
 
-    def __init__(self, writer: BatchWriter, item: Any, values: dict[str, Any], *, reusable: bool) -> None:
-        self.writer = writer
-        self.item = item  # the state's stored item then, or the key of a deleted one
+    def __init__(self, item: dict[str, Any] | None, values: dict[str, Any], *, reusable: bool) -> None:
+        self.item = item  # the state's stored item then
         self.values = values
         self.reusable = reusable  # whether only batch writers wrote it, so that it may be put for another item
 
 
-def _flushed_by(state: ModelState, writer: BatchWriter) -> _Flushed | None:
-    wrote = state.wrote
-    return wrote if isinstance(wrote, _Flushed) and wrote.writer is writer else None
+def _is_reused(repository: Repository[Any], instance: Any, flushed: _Flushed) -> bool:
+    """Whether the key of an instance changed since a flush wrote its item."""
+    schema = repository.schema
+    try:
+        return flushed.item is None or schema.addresses(flushed.item, schema.key_of(instance)) is None
+    except Exception:  # noqa: BLE001 - without a key yet, which a before_save hook may make
+        return True
 
 
-def _start_over(repository: Repository[Any], instance: Any) -> None:
+def _start_over(repository: Repository[Any], instance: Any) -> dict[str, Any] | None:
     """Makes an instance that a flush wrote, and whose key changed since, a new one: it is reused for another item.
 
-    It keeps the application's values; the times and the version of the item it held go. An instance that was read,
-    or written in another way, is left as it is: DynamoDB cannot change its key, and the put says so.
+    It keeps the application's values; the times and the version of the item it held go, and are returned. An
+    instance that was read, or written in another way, is left as it is: DynamoDB cannot change its key, and the put
+    says so.
     """
     schema = repository.schema
     state = schema.state(instance)
-    flushed = state.wrote if state is not None else None
-    if state is None or not isinstance(flushed, _Flushed) or not flushed.reusable:
-        return
-    if state.stored is not flushed.item or state.behind:
-        return
-    try:
-        if schema.addresses(flushed.item, schema.key_of(instance)) is not None:
-            return
-    except Exception:  # noqa: BLE001, S110 - without a key yet, which a before_save hook may make
-        pass
+    flushed: _Flushed | None = state.flushed if state is not None else None
+    if state is None or state.stored is None or flushed is None or not flushed.reusable:
+        return None
+    if state.stored is not flushed.item or state.behind or not _is_reused(repository, instance, flushed):
+        return None
     state.stored = None
+    given: dict[str, Any] = {}
     for name in schema._automatic:
-        if schema.adapter.get(instance, name) is flushed.values.get(name, MISSING):
+        value = schema.adapter.get(instance, name)
+        if value is not None and value is flushed.values.get(name):
+            given[name] = value
             schema.adapter.set(instance, name, None)
+    return given
+
+
+def _go_on(repository: Repository[Any], instance: Any, given: dict[str, Any]) -> None:
+    """Undoes :func:`_start_over`, if a ``before_save`` hook gave the instance the key of its former item again."""
+    schema = repository.schema
+    state = schema.state(instance)
+    if state is None or state.stored is not None or _is_reused(repository, instance, state.flushed):
+        return
+    state.stored = state.flushed.item
+    for name, value in given.items():
+        if schema.adapter.get(instance, name) is None:
+            schema.adapter.set(instance, name, value)
 
 
 class BatchWriter:
@@ -279,8 +290,8 @@ class BatchWriter:
                     event.seq = seq
                     await batch.put(event)
 
-        A queued put is left out when a ``save()``, ``put()``, ``update()`` or ``delete()`` of the same instance
-        was answered since: it is older. A write in any other way does not hold it back, as batch writes
+        A queued put is left out when a ``save()``, ``put()``, ``update()`` or ``delete()`` of the same instance,
+        made after it, was answered: it is older. A write in any other way does not hold it back, as batch writes
         have no conditions.
 
         Raises:
@@ -291,11 +302,14 @@ class BatchWriter:
         model = type(item)
         repository = self._repository(model, item)
         repository._refuse_partial(item, "put()")
-        _start_over(repository, item)
+        given = _start_over(repository, item)
         hooks = self.client.hooks
         if hooks.has("before_save", model):
             await hooks.run("before_save", item, repository._context("batch_put"))
-            _start_over(repository, item)  # a hook may make the key
+            if given is None:  # a hook may make the key
+                _start_over(repository, item)
+            else:
+                _go_on(repository, item, given)
         schema = repository.schema
         prepared, values, _ = repository._prepare(item, "batch")
         write = _Write(repository.table_name, "put", prepared, self._identity(schema.key_values(prepared)))
@@ -379,7 +393,7 @@ class BatchWriter:
             live = await self._wait_for_earlier(list(pending), taken)
             writes: dict[_Slot, _Write] = {}  # without those that newer ones replaced
             for slot, write in pending.items():
-                if slot in live and not write.is_replaced(self):
+                if slot in live and not write.is_replaced():
                     failed = slot
                     write.refuse_behind()
                     writes[slot] = write
@@ -413,7 +427,7 @@ class BatchWriter:
             left = {(table, kind, stored_identity(item)) for table, kind, item in unprocessed}
             done = [write for write in done if (write.table, write.kind, stored_identity(write.item)) not in left]
         for write in done:
-            write.finish(self)
+            write.finish()
         errors: list[Exception] = []
         hooks = self.client.hooks
         for write in done:  # every instance is final before the first hook runs
