@@ -102,7 +102,7 @@ DynamoxyError
 | `ResourceInUseError` | no | The table exists already or is being created, updated or deleted |
 | `LimitExceededError` | when operations run at once | `LimitExceededException`. Too many control-plane operations at once (`Only 10 tables can be created, updated, or deleted simultaneously`, the account's 500): retried with throttling's backoff, raised when still refused. Not retried: one online index at a time per table (`Only 1 online index can be created or deleted simultaneously per table`: wait for the index to become active, as `ensure_tables()` does), and quotas (tables per account, 50 tags, throughput decreases a day) |
 | `ItemCollectionSizeLimitExceededError` | no | An item collection of a table with local indexes exceeds 10 GB |
-| `BackupError` | no | A backup or point-in-time recovery operation failed (backup missing, PITR disabled, restore target exists) |
+| `BackupError` | no | A backup or point-in-time recovery operation failed (backup missing, PITR disabled, restore target exists, or a new table's backups not available after five minutes) |
 
 ## Access, transport and lifecycle
 

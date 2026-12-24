@@ -12,7 +12,7 @@ pub const MAX_ITEM_SIZE: usize = 400 * 1024;
 pub const BATCH_GET_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Most data of a partition that one `BatchGetItem` request reads for each [`BATCH_GET_GROUP`] of its
-/// keys (1 MB, and the item that crosses it); the others come back unprocessed.
+/// keys (1 MiB, and the item that reaches it); the others come back unprocessed.
 pub const BATCH_GET_PARTITION_LIMIT: usize = 1024 * 1024;
 
 /// How many keys of a partition share one [`BATCH_GET_PARTITION_LIMIT`]. Not documented: groups of 16

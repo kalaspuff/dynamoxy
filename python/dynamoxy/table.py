@@ -8,13 +8,16 @@ the table itself (create, indexes, TTL, tags, backups). Model tables are usually
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import functools
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from dynamoxy._utils import seconds
 from dynamoxy.errors import (
+    BackupError,
     DynamoxyError,
     LimitExceededError,
     ResourceInUseError,
@@ -32,7 +35,7 @@ from dynamoxy.results import Backup, ContinuousBackups, TableDescription, TimeTo
 from dynamoxy.schema import Projection, Throughput, schema_of
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
     from datetime import datetime, timedelta
 
     from dynamoxy.client import Client
@@ -42,6 +45,11 @@ if TYPE_CHECKING:
 __all__ = ["Billing", "IndexDefinition", "Table", "TableDefinition", "definitions_for"]
 
 type KeyAttribute = tuple[str, Literal["S", "N", "B"]]
+
+#: How long calls wait for DynamoDB to prepare the backups of a new table, and between two tries (seconds).
+_BACKUPS_TIMEOUT = 300.0
+_BACKUPS_DELAY = 0.5
+_BACKUPS_MAX_DELAY = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -996,14 +1004,24 @@ class Table:
         return ContinuousBackups.from_core(output)
 
     async def enable_point_in_time_recovery(self, *, recovery_period_days: int | None = None) -> ContinuousBackups:
-        """Enables point-in-time recovery (1-35 days of history, 35 by default)."""
-        output = await self.client.call(
-            "update_continuous_backups",
-            "UpdateContinuousBackups",
-            table=self.physical_name,
-            table_name=self.physical_name,
-            enabled=True,
-            recovery_period_in_days=recovery_period_days,
+        """Enables point-in-time recovery (1-35 days of history, 35 by default).
+
+        DynamoDB prepares the backups of a new table for a while after the table is active, and refuses this until
+        then: the call waits for that, for up to five minutes.
+
+        Raises:
+            BackupError: The table's backups are still not available after five minutes, or by the end of a
+                :func:`dynamoxy.deadline` block. Nothing was changed: call it again later.
+        """
+        output = await self._once_backups_are_available(
+            lambda: self.client.call(
+                "update_continuous_backups",
+                "UpdateContinuousBackups",
+                table=self.physical_name,
+                table_name=self.physical_name,
+                enabled=True,
+                recovery_period_in_days=recovery_period_days,
+            )
         )
         return ContinuousBackups.from_core(output)
 
@@ -1019,11 +1037,47 @@ class Table:
         return ContinuousBackups.from_core(output)
 
     async def create_backup(self, name: str) -> Backup:
-        """Creates an on-demand backup."""
-        output = await self.client.call(
-            "create_backup", "CreateBackup", table=self.physical_name, table_name=self.physical_name, backup_name=name
+        """Creates an on-demand backup.
+
+        Waits for up to five minutes while DynamoDB prepares the backups of a new table, like
+        :meth:`enable_point_in_time_recovery`.
+
+        Raises:
+            BackupError: The table's backups are still not available after five minutes, or by the end of a
+                :func:`dynamoxy.deadline` block. No backup was created: call it again later.
+        """
+        output = await self._once_backups_are_available(
+            lambda: self.client.call(
+                "create_backup",
+                "CreateBackup",
+                table=self.physical_name,
+                table_name=self.physical_name,
+                backup_name=name,
+            )
         )
         return Backup.from_core({**output, "table_name": self.physical_name})
+
+    async def _once_backups_are_available[T](self, send: Callable[[], Awaitable[T]]) -> T:
+        """``send()``, again while DynamoDB answers that the table's backups are being enabled.
+
+        It does so for a while after a table was created (measured in eu-north-1 on 2026-12-24, docs/parity:
+        "Backups are being enabled for the table: <table>. Please retry later"), which is longer than a call's
+        retries last. The refusal says that nothing was applied, so that also ``CreateBackup`` can be sent again.
+        """
+        from dynamoxy.client import _DEADLINE
+
+        until = time.monotonic() + _BACKUPS_TIMEOUT
+        if (limit := _DEADLINE.get()) is not None:  # a dynamoxy.deadline() block
+            until = min(until, limit[0])
+        delay = _BACKUPS_DELAY
+        while True:
+            try:
+                return await send()
+            except BackupError as error:
+                if error.code != "ContinuousBackupsUnavailableException" or time.monotonic() + delay >= until:
+                    raise
+            await asyncio.sleep(delay)
+            delay = min(delay * 1.5, _BACKUPS_MAX_DELAY)
 
     async def backups(self) -> list[Backup]:
         """The table's backups (all pages)."""
