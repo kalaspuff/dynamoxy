@@ -258,8 +258,14 @@ def _same_stored(one: Mapping[str, Any], other: Mapping[str, Any], name: str) ->
     return name not in one and name not in other
 
 
+#: Types of field values that nothing can change (exact types): a copy of one is the value itself.
+_IMMUTABLE = frozenset({str, int, bool, float, Decimal, bytes, datetime, type(None)})
+
+
 def _copied(value: Any) -> Any:
     """A deep copy of a field's value (the value itself when it cannot be copied)."""
+    if type(value) in _IMMUTABLE:  # deepcopy() makes each datetime anew
+        return value
     try:
         return copy.deepcopy(value)
     except Exception:  # noqa: BLE001 - an application's type that refuses to be copied

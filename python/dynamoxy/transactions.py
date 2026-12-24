@@ -118,10 +118,13 @@ async def transact_get(client: Client, gets: Sequence[Get[Any]]) -> tuple[Any, .
 
 @dataclass(eq=False)
 class _Step:
-    """A registered operation, planned at commit."""
+    """A registered operation, planned at commit.
+
+    ``plan`` is given the transaction: a function that held it would make a cycle, for the garbage collector.
+    """
 
     description: str
-    plan: Callable[[], Awaitable[_WritePlan | list[dict[str, Any]]]]
+    plan: Callable[[Transaction], Awaitable[_WritePlan | list[dict[str, Any]]]]
 
 
 class Transaction:
@@ -176,7 +179,7 @@ class Transaction:
         """
         return f"{self._request_token}#{len(self._steps)}"
 
-    def _add(self, description: str, plan: Callable[[], Awaitable[Any]]) -> Self:
+    def _add(self, description: str, plan: Callable[[Transaction], Awaitable[Any]]) -> Self:
         if self._committed:
             raise RuntimeError("this transaction was committed already; start a new one")
         self._steps.append(_Step(description, plan))
@@ -190,7 +193,7 @@ class Transaction:
         guard = self.token is not None
         return self._add(
             f"create {type(item).__name__}",
-            lambda: repository._plan_put(
+            lambda _: repository._plan_put(
                 item, "create", condition, version_seed=seed, write_seed=write_seed, repeat_guard=guard
             ),
         )
@@ -201,7 +204,7 @@ class Transaction:
         guard = self.token is not None
         return self._add(
             f"put {type(item).__name__}",
-            lambda: repository._plan_put(
+            lambda _: repository._plan_put(
                 item, "put", condition, version_seed=seed, write_seed=write_seed, repeat_guard=guard
             ),
         )
@@ -212,7 +215,7 @@ class Transaction:
         guard = self.token is not None
         return self._add(
             f"save {type(item).__name__}",
-            lambda: repository._plan_put(
+            lambda _: repository._plan_put(
                 item, "save", condition, version_seed=seed, write_seed=write_seed, repeat_guard=guard
             ),
         )
@@ -265,7 +268,7 @@ class Transaction:
         guard = self.token is not None
         return self._add(
             f"update {resolved.__name__}",
-            lambda: repository._plan_update(
+            lambda tx: repository._plan_update(
                 target,
                 actions,
                 condition,
@@ -273,7 +276,7 @@ class Transaction:
                 version_seed=seed,
                 write_seed=write_seed,
                 repeat_guard=guard,
-                hooked=self._hooked,
+                hooked=tx._hooked,
             ),
         )
 
@@ -296,7 +299,7 @@ class Transaction:
         resolved = model or _model_of(target, ())
         repository = self._repository(resolved, target)
         return self._add(
-            f"delete {resolved.__name__}", lambda: repository._plan_delete(target, condition, hooked=self._hooked)
+            f"delete {resolved.__name__}", lambda tx: repository._plan_delete(target, condition, hooked=tx._hooked)
         )
 
     def check[M](self, model: type[M], key: Mapping[str, Any] | Any, condition: Condition[M]) -> Self:
@@ -311,7 +314,7 @@ class Transaction:
         if checked is None:
             raise ValueError("check() needs a condition")
 
-        async def plan() -> list[dict[str, Any]]:
+        async def plan(_: Transaction) -> list[dict[str, Any]]:
             builder = ExpressionBuilder()
             return [
                 {
@@ -353,12 +356,12 @@ class Transaction:
         fields: dict[str, Any],
         condition: Condition | None,
         actions: Sequence[UpdateAction] = (),
-    ) -> Callable[[], Awaitable[list[dict[str, Any]]]]:
-        async def plan() -> list[dict[str, Any]]:
+    ) -> Callable[[Transaction], Awaitable[list[dict[str, Any]]]]:
+        async def plan(tx: Transaction) -> list[dict[str, Any]]:
             builder = ExpressionBuilder()
             operation: dict[str, Any] = {
                 "kind": kind,
-                "table_name": self.client.table_name(table),
+                "table_name": tx.client.table_name(table),
                 **fields,
                 "return_values_on_condition_check_failure": "ALL_OLD",
             }
@@ -535,7 +538,7 @@ class Transaction:
                 f"DynamoDB allows {MAX_OPERATIONS}"
             )
         for index, step in enumerate(self._steps):
-            planned = await step.plan()
+            planned = await step.plan(self)
             if isinstance(planned, list):
                 for operation in planned:
                     operations.append(operation)
@@ -779,6 +782,8 @@ class Transaction:
         second delete of the key needs one check of the two, and DynamoDB allows one operation
         per item.
         """
+        if not any(plan is not None and plan.checks_absence_only for _, plan, _ in owners):
+            return  # most transactions
         written = {
             self._item_identity(operation, plan)
             for operation, (_, plan, _) in zip(operations, owners, strict=True)
