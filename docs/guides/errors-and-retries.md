@@ -394,7 +394,9 @@ cancelled call leaves depends on when it was cut:
   instance**: every instance written is final before the first hook runs; an instance whose
   read was cut forgets its stored copy (its next write reads the item first), and the hooks
   that had not run yet do not run. Its writes stay pending as well, since the call did not say
-  that they were applied: the same `update()` made again is not applied twice.
+  that they were applied: the same `update()` made again is not applied twice. After an `update()` that runs as a
+  transaction of its own, as one of a unique field, an instance that held no `version()` yet (it was made, not read) [has to be refreshed](#an-instance-behind-its-item)
+  before it is saved: it has the new version, and may lack what another writer changed since it was read.
 
 Only a call that was cut leaves a write pending: cancelled, past its deadline, or ended with
 `WriteOutcomeUnknownError`. An error that an `after_*` hook raises says that the write was made:
@@ -433,6 +435,10 @@ that was stored last can be recognized: when both of two `update()` calls were c
 when it is made again. Give each a `token=`, write by key, or put both into one `update()`. An `update()`
 or `refresh()` of one task replaces what another assigned to the instance and did not save yet, and may be answered after that other task's `save()`.
 The next write of an instance with a `version()` is then refused with `VersionConflictError`.
+A `save()`, `put()` or `create()` that was called already, alone or in a transaction, and still waits for a `before_save` hook or for
+the steps before it, is refused then, as it would store nothing of what was replaced: `ConditionalCheckFailedError`, or
+`VersionConflictError` with a `version()`, before anything is sent. The instance refuses to be saved until a `refresh()`: make the change
+again after it. Batch puts do not check this.
 
 Without a version, updates of different attributes at once are safe: `asyncio.gather()` of two `update()` calls and then a `save()` undoes neither,
 in whatever order the answers come. When two updates change the same attribute at once, nothing tells which value is the later one,
@@ -593,7 +599,7 @@ a `save()` or `put()` writes the same values again.
 
 A transaction returns no item, so an update that runs as one reads the item back: an update with a
 token, one of a unique field, one in `client.transaction()` of a model without a version. When the
-update was applied and that read fails (throttled, no permission), or the item does not load, the
+update was applied and that read fails (throttled, no permission; for a model with a `version()`, cancelled), or the item does not load, the
 instance does not hold what is stored, and saving it would take the update back, or another
 writer's change. Until it is read again, every write of the whole item (`save()`, `put()`, a batch
 put, a put or save in a transaction) raises `ConditionalCheckFailedError`, or `VersionConflictError`

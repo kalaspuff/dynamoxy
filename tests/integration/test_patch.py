@@ -35,6 +35,7 @@ from dynamoxy import (
     sort_key,
 )
 from dynamoxy.schema import schema_of
+from tests import loops
 from tests.models import Order, OrderStatus, Player, User
 
 
@@ -1347,7 +1348,7 @@ def test_concurrent_patches_leave_an_item_that_reads(bodies: list[dict[str, Any]
         assert stored.start <= stored.end
         assert not stored.password or stored.password.startswith("hash:")
 
-    asyncio.run(run())
+    loops.run_alone(run())
 
 
 # ---- what the values hold -------------------------------------------------------------------

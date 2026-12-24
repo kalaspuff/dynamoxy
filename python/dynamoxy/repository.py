@@ -136,6 +136,7 @@ from dynamoxy.schema import (
     ModelSchema,
     ModelState,
     _KnownValues,
+    _makes_value,
     invalid_given,
     prefix_of,
     registry_generation,
@@ -266,6 +267,11 @@ def _copied(value: Any) -> Any:
         return value
 
 
+#: What an instance held when a write of the whole of it was called: ``ModelState.reads``, the values by name (not
+#: copies), ``ModelState.last`` and ``ModelState.made``. Taken for each such step of a transaction: a plain tuple.
+type _Held = tuple[object, dict[str, Any], dict[str, Any] | None, Any]
+
+
 class _Snapshot(dict[str, Any]):
     """Copies of an instance's field values, by name, and the stored item and ``ModelState.made`` it had then."""
 
@@ -307,10 +313,25 @@ class _Before:
         self.state = copy.copy(state)
         self.state.reads, self.state.forgotten = state.reads, state.forgotten
         self.snapshots = [(write, write.snapshot) for write in state.pending or ()]
+        self.settled: tuple[object, dict[str, Any] | None, dict[str, Any]] | None = None
+
+    def settle(self, instance: Any, state: ModelState) -> None:
+        """Notes the values that ``instance`` was given, before the call's own write is sent."""
+        self.settled = state.reads, state.last, _held_values(self.schema, instance)
 
     def restore(self, instance: Any, state: ModelState) -> None:
-        """Gives ``instance`` its values and what ``state`` said of them again, but for the pending writes."""
+        """Gives ``instance`` its values and what ``state`` said of them again, but for the pending writes.
+
+        A field that another task assigned since :meth:`settle` keeps that value: it is stored by the next write.
+        Not once another call was answered: what it gave the instance is no assignment.
+        """
+        now = _held_values(self.schema, instance)
+        reads, last, settled = self.settled if self.settled is not None else (MISSING, None, now)
+        if reads is not state.reads or last is not state.last:
+            settled = now
         for name in self.schema.fields:
+            if now.get(name, MISSING) is not settled.get(name, MISSING):
+                continue
             if name in self.values:
                 self.schema.adapter.set(instance, name, self.values[name])
             else:
@@ -1659,8 +1680,9 @@ class Repository[M]:
                 instance,
                 operation,
                 "an earlier write of this instance was applied, and its item could not be read back or did not "
-                "load, or two tasks changed the same attribute through this instance at once, so that the instance "
-                "may not hold what is stored: refresh() "
+                "load, or two tasks changed the same attribute through this instance at once, or another task's answer "
+                "replaced what a save() that waited was called with, so that the instance "
+                "may not hold what is stored, or what was assigned to it: refresh() "
                 "it (with a consistent read, the default), change it again and repeat this",
             )
 
@@ -1687,6 +1709,63 @@ class Repository[M]:
             "keeps no more of them: refresh() it (with a consistent read, the default), which shows what they did, "
             "before you write it again",
         )
+
+    def _held(self, instance: M) -> _Held:
+        """What ``instance`` holds now: the values themselves, not copies."""
+        schema = self.schema
+        state = schema.state(instance)
+        values = dict(instance.__dict__) if schema._dict_backed else schema.values(instance)
+        return (None, values, None, None) if state is None else (state.reads, values, state.last, state.made)
+
+    def _refuse_replaced(self, instance: M, operation: str, held: _Held, edited: Unchanged | None = None) -> None:
+        """Refuses to write ``instance`` when another task's answer replaced what was assigned to it before the call.
+
+        ``held`` is what it held at the call, which waited since: for a ``before_save`` hook, or for the steps of the
+        transaction before this one. The write would be answered though it stores nothing of these values (#505).
+        What a hook or a task assigned since, in place of them, is the application's own. ``edited``: it is the save of
+        a patch() or rewrite(), whose instance is its own: only a hook replaced the values, and nothing is behind.
+
+        Raises:
+            ConditionalCheckFailedError: An assigned value is gone (with a version a ``VersionConflictError``). The
+                instance refuses to be saved until it is read again: the same call made again would lose it too.
+        """
+        state = self.schema.state(instance)
+        if state is None or state.reads is held[0]:
+            return
+        called = _Snapshot(*held[1:])
+        lost = self._unsaved(called)
+        if not lost:
+            return
+        now = _Snapshot(self.schema.values(instance), state.last, state.made)
+        assigned = self._unsaved(now)
+        if self.client.hooks.has("after_load", self.model_class):
+            # What a hook decrypts or masks never is what the item holds: it is compared with what a read gives.
+            read, reads = self._as_read(called.stored), self._as_read(now.stored)
+            lost = {name for name in lost if name not in read or _differs(called[name], read[name])}
+            assigned = {name for name in assigned if name not in reads or _differs(now[name], reads[name])}
+        names = sorted(name for name in lost - assigned if _differs(called[name], now[name]))
+        if not names:
+            return
+        if edited is None:
+            self._fall_behind(instance)
+        else:
+            edited.refused = True
+        raise self._not_sent(
+            instance,
+            operation,
+            "while it waited, an update() or refresh() of this instance (of another task, or of a before_save hook) "
+            f"replaced what was assigned to {', '.join(names)}, so that it would not be stored: refresh() the "
+            "instance, change it again and repeat this",
+        )
+
+    def _as_read(self, item: dict[str, Any] | None) -> dict[str, Any]:
+        """The field values that a read of ``item`` gives, ``after_load`` hooks included (none if it does not load)."""
+        if item is None:
+            return {}
+        try:
+            return self.schema.values(self._load(copy.deepcopy(item)))
+        except Exception:  # noqa: BLE001 - what a hook raises: the values are compared with the item's then
+            return {}
 
     def _not_sent(self, instance: M, operation: str, why: str) -> ConditionalCheckFailedError:
         """The error of a write that is refused before any request, until ``instance`` is read again."""
@@ -1741,7 +1820,18 @@ class Repository[M]:
             adapter.set(instance, name, value)
         state = self.schema.state(instance)
         if state is not None:
+            last = state.last if planned_on is not MISSING and state.reads is not planned_on else None
+            read = state.made[1] if last is not None and state.made is not None and state.made[0] is last else {}
             state.stored = dict(item) if item is not None else None
+            if last is not None and state.stored is not None:
+                # Without a version. The values that the other task's answer or read gave the instance are no
+                # assignments, though this item holds others.
+                taken = {
+                    name: last.get(name)
+                    for name in last.keys() | state.stored
+                    if not _same_stored(last, state.stored, name)
+                }
+                state.made = (state.stored, taken | read)
             state.forgotten = None
             state.repository = self
             if planned_on is MISSING or (state.reads is planned_on and state.fell is fell):
@@ -1913,12 +2003,16 @@ class Repository[M]:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
             self._refuse_forgetting(instance, f"{mode}()", write_seed)
             if not hooked and hooks.has("before_save", type(instance)):
+                held = self._held(instance)
                 await hooks.run("before_save", instance, self._context(mode))
+                self._refuse_replaced(instance, f"{mode}()", held, edited)
             prepared = self._prepare(instance, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
             # Before any other await: with the values it stores.
             planned_on, fell = (state.reads, state.fell) if state is not None else (None, None)
         else:
             planned_on, fell = (planned.planned_on, planned.fell) if planned is not None else (MISSING, None)
+            if planned is not None:
+                called = planned.called  # it stores these: what another task assigned since is a change
         puts = state.puts if state is not None else 0
         if edited is not None:
             write = self._plan_changes(instance, mode, edited, added, prepared, standalone=standalone)
@@ -2244,6 +2338,7 @@ class Repository[M]:
         _drop_pending(state, [earlier])  # not before: an item that does not load leaves the instance as it was
         for name, value in changes.items():
             self.schema.adapter.set(instance, name, value)
+        before.settle(instance, state)
         settled = state.stored
         try:
             if mode == "create":
@@ -2406,6 +2501,21 @@ class Repository[M]:
             write.snapshot = values
             write.planned_on = state.reads if state is not None else None
 
+    def _keep_called(self, first: _WritePlan, again: _WritePlan) -> None:
+        """Gives the update planned ``again`` the values that its call's ``first`` plan was made with.
+
+        What another task assigned to the instance between the two is a change since the call; what its
+        answer or read gave the instance, or its save() stored, is not: that stays the value of the later plan.
+        """
+        if first.called is None or again.called is None:
+            return
+        state = self.schema.state(again.owner)  # as it is now: a save() may have been answered while the plan read
+        if state is None or (state.reads is first.planned_on and state.last is first.base):
+            again.called = first.called
+            return
+        for name in self._unsaved(self._copied_values(again.owner)):
+            again.called[name] = first.called[name]
+
     def _copied_values(self, instance: M) -> _Snapshot:
         """Deep copies of the instance's field values, by name."""
         adapter, state = self.schema.adapter, self.schema.state(instance)
@@ -2452,6 +2562,8 @@ class Repository[M]:
         before.restore(instance, state)
         rewrites = [write for write in state.pending or () if write not in pending]
         for rewrite in rewrites:
+            if any(write is rewrite for write, _ in before.snapshots):
+                continue  # another task's, cut before this call settled anything
             copies = {name: _copied(value) for name, value in before.values.items()}
             values = _Snapshot(copies, before.state.last, before.state.made)
             rewrite.snapshot = next((write.snapshot for write in pending if write.is_same(rewrite)), values)
@@ -2718,6 +2830,7 @@ class Repository[M]:
             await self._end_settled(instance, state, others, earlier, puts)
             return instance
         self._assign_written(instance, item, "update", applied=False)
+        before.settle(instance, state)
         settled = state.stored
         _drop_pending(state, [earlier])
         try:
@@ -3008,6 +3121,9 @@ class Repository[M]:
         # Values the update sets outright, automatic ones (updated_at) included.
         assigned = {**literals, **{name: value for name, value in automatic.items() if value is not MISSING}}
         changed = touched.keys() | automatic.keys()
+        if state is not None and state.stored is not None:  # an upsert fills in what the item lacks
+            filled = (schema.fields[name] for name in completion)
+            changed |= {spec.name for spec in filled if spec.attribute not in state.stored and not spec.from_key}
         # The item and its guards existed when the instance was loaded. Any other upsert may create the item,
         # and renders every unique derived attribute, so that it writes their guards too.
         creates = upsert and not (state is not None and state.loaded)
@@ -3064,7 +3180,8 @@ class Repository[M]:
             known: dict[str, Any] = {}
             # Changed by arithmetic, functions or in nested paths (the version is set: assigned).
             computed = changed - assigned.keys()
-            if any(computed.intersection(spec.template.fields) for spec in derived_specs):  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+            fills = upsert and stored_old is not None  # the fields that the item lacks
+            if fills or any(computed.intersection(spec.template.fields) for spec in derived_specs):  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
                 # The new values of such fields are what the update makes of the item as last read,
                 # evaluated like DynamoDB does (exact for versioned models, whose version is checked).
                 # When the read found no item, the upsert creates it: the actions apply to no item
@@ -3095,6 +3212,24 @@ class Repository[M]:
             known.update(assigned)
             if stored_old is None:
                 known.update(self._key_field_values(key))  # a template may use them; a created item has them
+            else:
+                while storing := self._read_missing(instance, stored_old, actions_list, derived_specs, known, now):
+                    # Changes of the item like those of the caller's actions: a unique value needs its guard,
+                    # and the other attributes that are made of these fields are rendered too.
+                    actions_list.extend(storing.values())
+                    for spec in schema.unique_fields:
+                        if spec.name in storing:
+                            literals[spec.name] = known[spec.name]
+                            unique_touched.append(spec)
+                    for spec in schema._derived:
+                        if (
+                            spec.role is None
+                            and spec not in derived_specs
+                            and not storing.keys().isdisjoint(spec.template.fields)  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+                        ):
+                            derived_specs.append(spec)
+                            if spec.unique:
+                                unique_touched.append(spec)
             for spec in derived_specs:
                 rendered = schema.render_template(spec, known)
                 schema.check_key_values({spec.attribute: rendered})
@@ -3243,6 +3378,63 @@ class Repository[M]:
             write.snapshot = _first_snapshot(state, write_id, snapshot)
             write.called = called
         return write
+
+    def _read_missing(
+        self,
+        instance: M | None,
+        stored: dict[str, Any],
+        actions: Sequence[UpdateAction],
+        derived: Iterable[FieldSpec],
+        known: dict[str, Any],
+        now: Any,
+    ) -> dict[str, UpdateAction]:
+        """Adds to ``known`` what the ``stored`` item reads as in the fields that ``derived`` need and it lacks (#526).
+
+        It was stored before the model had the field, or an update removed the attribute. ``save()`` renders such a
+        default too. ``known`` holds the values of the item after ``actions``, by field.
+
+        Returns:
+            By field, the actions that store the values which another read would make anew (``uuid4``, a function of the
+            application's, ``created_at``): the item would read another one than its key has. A fixed default stays
+            out of the item, as an update stores what its actions name, and is read again from it.
+
+        Raises:
+            ItemDecodeError: The item lacks a required field, and has no value to render.
+            ValidationError: The field refuses the value that its default factory made.
+        """
+        schema = self.schema
+        created_at = schema.created_at_field
+        names = {name for spec in derived if spec.template is not None for name in spec.template.fields}
+        missing = [
+            spec
+            for spec in schema.fields.values()
+            if spec.name in names - known.keys() and (spec is created_at or spec.empty() is MISSING)
+        ]
+        if not missing:  # what reads as None or an empty set has no text in a key
+            return {}
+        read = schema.decode(self._evaluate(stored, actions))
+        state = schema.state(instance) if instance is not None else None
+        made = state.made[1] if state is not None and state.made is not None and state.made[0] is state.stored else {}
+        storing: dict[str, UpdateAction] = {}
+        for spec in missing:
+            if spec is created_at:
+                value = schema.automatic_time(spec, now)
+            elif made.get(spec.attribute) is not None:  # what the instance has shown since it was read
+                value = schema.decode_attributes({spec.attribute: made[spec.attribute]})[spec.name]
+            else:
+                value = schema.adapter.get(read, spec.name)
+            if spec is created_at or _makes_value(spec):
+                try:
+                    value = spec.validate(value)
+                except ValueError as error:
+                    model = self.model_class.__name__
+                    raise validation_error(
+                        f"{model}.{spec.name}: {error}", [FieldError(spec.name, str(error), value)]
+                    ) from None
+                encoded = Value(schema.encode_field(spec, value))
+                storing[spec.name] = UpdateAction("SET", schema._path(spec.attribute), encoded)
+            known[spec.name] = value
+        return storing
 
     def _after_removal(self, spec: FieldSpec) -> Any:
         """What ``spec`` reads back once an update removed its attribute (``None`` when it would not decode).
@@ -3939,6 +4131,12 @@ class Repository[M]:
         instance_state = self.schema.state(own) if own is not None else None
         pending = list(instance_state.pending or ()) if instance_state is not None else []
         write = await self._plan_update(target, actions, condition, upsert, standalone=True, hooked=settling)
+
+        async def replan() -> _WritePlan:
+            planned = await self._plan_update(target, actions, condition, upsert, standalone=True, fresh=True)
+            self._keep_called(sent[0], planned)
+            return planned
+
         if puts is not None:
             write.puts = puts
         sent = [write]
@@ -3952,7 +4150,7 @@ class Repository[M]:
         try:
             write, attributes = await self._execute_replanning(
                 sent,
-                lambda: self._plan_update(target, actions, condition, upsert, standalone=True, fresh=True),
+                replan,
                 refuse=lambda write: upsert and write.stale,
                 settled=lambda item: self._own_pending(pending, item) is not None,
             )
@@ -4017,6 +4215,8 @@ class Repository[M]:
             if attributes is not None and own is not None:
                 await write.apply(attributes)  # no read: it returns at once
                 write.applied = True
+                if self.schema.version_field is not None:  # with it, a save() would undo what others wrote since
+                    self._fall_behind(own)
             raise cancelled
         if attributes is None:
             raise ItemNotFoundError(
@@ -4349,6 +4549,7 @@ class Repository[M]:
         before = _Before(self.schema, target, state)
         self._assign_written(target, item, "delete", applied=False)  # the delete is yet to be sent
         _drop_pending(state, [earlier])
+        before.settle(target, state)
         settled = state.stored
         try:
             if token is not None:
