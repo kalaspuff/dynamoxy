@@ -718,6 +718,9 @@ async def run_partiql(backends: Backends, steps: list[Operation]) -> None:
                 f"ministack: {comparable(ministack)!r} {messages(ministack)}"
             )
             event(f"MiniStack {quirk}")
+        if any(value in ("", b"") for _, key in operation.touches for value in key.values()):
+            # MiniStack may hold an item with an empty key now, which no request reads or deletes.
+            return
         await follow(backends, operation)
 
 
