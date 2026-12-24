@@ -455,9 +455,9 @@ async def test_restores_and_changes_of_a_table_are_waited_for_longer_than_a_new_
         await client.table("copy-3").restore_backup(backup.arn, timeout=timedelta(hours=5))
         assert waits == [("copy-1", 3600.0), ("copy-2", 3600.0), ("copy-3", 18000.0)]
         waits.clear()
-        by_kind = dynamoxy.IndexDefinition(name="by_kind", kind="global", partition_key=("kind", "S"))
-        await table.add_index(by_kind)
-        await table.delete_index("by_kind")
+        by_note = dynamoxy.IndexDefinition(name="by_note", kind="global", partition_key=("note", "S"))
+        await table.add_index(by_note)
+        await table.delete_index("by_note")
         await table.update_settings(deletion_protection=False)
         await client.create_tables(Visit)
         assert waits == [*[("events", 3600.0)] * 3, ("visits", 300.0)]
