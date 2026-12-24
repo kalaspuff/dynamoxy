@@ -19,8 +19,9 @@ from typing import Any
 import pytest
 
 import dynamoxy
+from dynamoxy import testing
 from dynamoxy.expressions import F
-from tests.credential_sources import SECRET, SOURCES, Environment, FakeAws, FakeDynamoDB, running
+from tests.credential_sources import LEAK, SECRET, SOURCES, Environment, FakeAws, FakeDynamoDB, running
 
 ROOT = Path(__file__).parents[2]
 # Windows tries a refused connection to this host again for two seconds: the SDK's connect timeout ends first.
@@ -684,3 +685,86 @@ def test_a_fork_while_a_load_hangs(environment: Environment, aws: FakeAws, dynam
         process.stdin.flush()
         assert process.stdout.read() == "child 0\n"
     assert process.returncode == 0
+
+
+#: The field ``source`` of events, for each of ``SOURCES``.
+SOURCE_NAMES = {
+    "container": "container",
+    "pod-identity": "container",
+    "instance": "instance",
+    "web-identity": "web_identity",
+    "missing-profile": "container",
+    "assumed-role": "profile",
+    "sso": "profile",
+    "process": "profile",
+}
+
+
+@pytest.mark.parametrize("mode", ["leaks", "babbles"])
+@pytest.mark.parametrize("source", SOURCES)
+async def test_a_failed_renewal_is_an_event_without_anything_the_source_said(
+    source: str,
+    mode: str,
+    environment: Environment,
+    aws: FakeAws,
+    dynamodb: FakeDynamoDB,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("DEBUG", logger="dynamoxy")
+    # Half of it is left as the renewal starts. The SDK asks again for up to three seconds after an answer it
+    # cannot read, and the load must have failed before the credentials expire.
+    aws.lifetime = lifetime = 14.0 if mode == "babbles" else 6.0
+    SOURCES[source](environment)
+    script = environment.home / "process.py"
+    works = script.read_text() if script.exists() else ""
+    async with connect(dynamodb) as client:
+        table = client.table("notes")
+        with testing.capture_events(client, "credentials.*") as events:
+
+            async def call_until(kind: str) -> dynamoxy.Event:
+                async with asyncio.timeout(30):
+                    while not events or events[-1].kind != kind:
+                        await table.get({"id": "a"})  # any error fails the test
+                        await asyncio.sleep(0.01)
+                return events[-1]
+
+            await table.get({"id": "a"})
+            aws.mode = mode
+            if works:
+                script.write_text(f"import sys; print({LEAK + SECRET!r}); sys.exit({LEAK + SECRET!r})")
+            failed = await call_until("credentials.renewal_failed")
+            aws.mode = "ok"
+            if works:
+                script.write_text(works)
+            recovered = await call_until("credentials.recovered")
+            assert [event.kind for event in events] == [failed.kind, recovered.kind]
+    assert failed.level == "warning"
+    assert recovered.level == "info"
+    assert set(failed.fields) == {"source", "failures", "expires_in_s", "error"}
+    assert set(recovered.fields) == {"source", "expires_in_s"}
+    assert failed.fields["source"] == recovered.fields["source"] == SOURCE_NAMES[source]
+    assert 0 <= int(failed.fields["expires_in_s"]) <= lifetime / 2 < int(recovered.fields["expires_in_s"]) + 1
+    assert failed.fields["error"]
+    assert failed.fields["error"] in failed.message
+    logged = [record for record in caplog.records if record.name == "dynamoxy.credentials"]
+    assert [record.levelname for record in logged] == ["WARNING", "INFO"]
+    said = f"{events!r} {[str(event) for event in events]} {caplog.text} {[vars(record) for record in caplog.records]}"
+    for secret in (SECRET, LEAK, "AKID", "AKIA", "first", "imds-token", "pod-token-", "web-token-"):
+        assert secret not in said
+
+
+async def test_a_client_whose_logs_and_hooks_want_no_events_renews_all_the_same(
+    environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
+) -> None:
+    aws.lifetime = 8.0
+    environment.use_container()
+    async with connect(dynamodb, logging=dynamoxy.LoggingConfig(enabled=False)) as client:
+        table = client.table("notes")
+        await table.get({"id": "a"})
+        aws.mode = "denied"  # which the SDK does not ask again for by itself
+        await use_until(lambda: aws.requests.count(f"GET /creds?id={SECRET}") >= 2, table)
+        # Who starts to listen in the outage hears of its end only if it was told of it.
+        with testing.capture_events(client, "credentials.*") as events:
+            aws.mode = "ok"
+            await use_until(lambda: dynamodb.distinct >= 2, table)
+        assert not [event for event in events if event.kind == "credentials.renewal_failed"]

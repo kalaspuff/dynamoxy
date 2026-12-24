@@ -374,7 +374,7 @@ mod tests {
             secret_access_key: Some("secret".into()),
             ..Default::default()
         };
-        super::super::AwsBackend::connect(&config).await.unwrap()
+        super::super::AwsBackend::connect(&config, std::sync::Arc::default()).await.unwrap()
     }
 
     /// The outcome of a put through the SDK to `endpoint`.

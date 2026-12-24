@@ -228,6 +228,17 @@ impl Link {
         .find_map(|(mark, link)| marks.contains(&mark).then_some(link))
     }
 
+    /// For fields of events.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Environment => "environment",
+            Self::Profile => "profile",
+            Self::WebIdentity => "web_identity",
+            Self::Container => "container",
+            Self::Instance => "instance",
+        }
+    }
+
     fn describe(self) -> &'static str {
         match self {
             Self::Environment => "the environment variables",
@@ -237,6 +248,11 @@ impl Link {
             Self::Instance => "the EC2 instance metadata service",
         }
     }
+}
+
+/// Which source of the chain `credentials` came from.
+pub fn source_of(credentials: &Credentials) -> &'static str {
+    Link::of(credentials).map_or("unknown", Link::name)
 }
 
 /// What the profile files say about the identity.
@@ -338,7 +354,7 @@ impl Keeper {
     pub fn check(&self, credentials: &Credentials, basis: Basis) -> Result<(), LoadFailure> {
         const MEANT: &str =
             "They are not used, as they may be another identity's: create a new client if they are meant";
-        let refuse = |what: String| Err(LoadFailure { message: format!("{what}. {MEANT}"), transient: true });
+        let refuse = |what: String| Err(LoadFailure::new(format!("{what}. {MEANT}"), true));
         let Basis { described, now, commands, .. } = basis;
         // Without a mark, no provider of the chain: the SDK has another one.
         let Some(link) = Link::of(credentials) else {

@@ -59,6 +59,8 @@ class EventKind(StrEnum):
     TABLE_CREATED = "table.created"
     TABLE_UPDATED = "table.updated"
     TABLE_DELETED = "table.deleted"
+    CREDENTIALS_RENEWAL_FAILED = "credentials.renewal_failed"
+    CREDENTIALS_RECOVERED = "credentials.recovered"
     # Emitted by the Python layer:
     CLIENT_CONNECTED = "client.connected"
     CLIENT_CLOSED = "client.closed"

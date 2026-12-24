@@ -79,6 +79,12 @@ for credentials of the chain. Static `Credentials` stay with the SDK's.
   the list of processes, and a value that a shell or the profile's file could read as more than text (a line
   break) could run something. On Windows every such load is refused: `cmd.exe` expands the variables of a line
   before it runs any of it, and cannot quote every value.
+* **A failed renewal is an event** while calls go on: `credentials.renewal_failed`, for the first failed load and
+  then at most once a minute, whatever the calls and refusals that ask for loads; `credentials.recovered` after the load that ends it.
+  Without usable credentials calls fail and say why, so there is no event then. The cache has the client's event bus:
+  loads belong to no call, so no call could hand their failures up. Its Python side delivers events after each call, as all of
+  the core's; a kind that no log or hook wants is not built. The event leaves out what the
+  error of a call may quote (messages of STS and SSO, problems of a profile file), since logs and alerts reach more people.
 * **A chain for each load**, which reads the files anew, once, so that what is checked is what the SDK uses. Its requests to link-local addresses, the
   IPv6 addresses of the metadata services and this host pass by `HTTP_PROXY` and `HTTPS_PROXY`.
 
@@ -101,7 +107,7 @@ for credentials of the chain. Static `Credentials` stay with the SDK's.
   versions name an `aws_account_id`: nothing else in the file tells.
 * `aws-config` is built with its feature `test-util`, the only way to give its loader an environment.
 * A source can be down for most of the last 15 minutes of its credentials (half of a short lifetime) without
-  any call noticing. Nothing reports a failed load before the credentials expire.
+  any call noticing.
 * A timeout while waiting for credentials is a `CredentialsError` that names the source, where it was a
   `TransportError`.
 * Credentials without an expiry (keys in the environment or a file) are loaded once, and again only

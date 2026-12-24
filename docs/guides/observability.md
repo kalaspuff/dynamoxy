@@ -42,6 +42,7 @@ JSON formatters can emit structured logs.
 | `table` | `created`, `updated`, `deleted` | schema changes made by the application |
 | `operation` | `succeeded` (debug), `failed` | every call, with duration, attempts and capacity |
 | `client` | `connected`, `closed` | lifecycle |
+| `credentials` | `renewal_failed`, `recovered` | the source of the AWS credentials is down, and calls will fail once those in hand expire: [credentials in production](deployment.md#credentials-in-production) |
 | `hook`, `events` | `hook.failed`, `events.dropped` | problems in your hooks or an overloaded event buffer |
 
 ## Hooks
@@ -71,7 +72,7 @@ async def alert(event: dynamoxy.Event) -> None:
     await pager.notify(event.message, event.fields)
 ```
 
-`event.fields` of the events the core emits (`request.*`, `batch.*`, `table.*`) are text (`"attempts":
+`event.fields` of the events the core emits (`request.*`, `batch.*`, `table.*`, `credentials.*`) are text (`"attempts":
 "4"`), those of `operation.*` Python values (`4`). Hooks may be sync or async and match kinds or globs (a typo raises `ValueError`). A failing hook
 never affects the operation; it emits `hook.failed`. Events of a call reach hooks before the call
 returns, however many there are; async hooks run as tasks, at most `Client(hook_tasks=...)`
@@ -84,7 +85,7 @@ closes the client, so they may still use it (an `operation.failed` hook that wri
 item); a hook that calls `close()` itself is not waited for. A `close()` that is cancelled
 (an `asyncio.timeout()` around it, a cancelled shutdown task) stops waiting for them, closes
 the client all the same and raises the cancellation. Hooks of the core's events
-(`request.*`, `batch.*`, `table.*`, and `events.dropped`, and `hook.failed` of their hooks) run in an empty context: whichever call or task delivers them
+(`request.*`, `batch.*`, `table.*`, `credentials.*`, and `events.dropped`, and `hook.failed` of their hooks) run in an empty context: whichever call or task delivers them
 is not the call they are about, so they see none of its context variables (its
 `dynamoxy.use()` scope, `collect()` blocks, the current span). Pass the client to the calls
 such a hook makes. Hooks of the events the Python layer emits (`operation.*`, `client.*`,

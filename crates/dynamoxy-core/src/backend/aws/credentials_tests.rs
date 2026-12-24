@@ -36,6 +36,8 @@ enum Does {
     Unlimited,
     Fails,
     Refuses,
+    /// Refuses, with words of its own.
+    Quotes,
     Hangs,
     Panics,
 }
@@ -95,8 +97,11 @@ impl Source for Fake {
             }
             Does::Expired => Ok(give(true, Some(clock() - MINUTE))),
             Does::Unlimited => Ok(give(true, None)),
-            Does::Fails => Err(LoadFailure { message: "down".into(), transient: true }),
-            Does::Refuses => Err(LoadFailure { message: "refused".into(), transient: false }),
+            Does::Fails => Err(LoadFailure::new("down", true)),
+            Does::Refuses => Err(LoadFailure::new("refused", false)),
+            Does::Quotes => {
+                Err(LoadFailure::new("STS answered 403 AccessDenied: words", true).without_quotes("STS answered 403"))
+            }
             Does::Hangs => std::future::pending().await,
             Does::Panics => panic!("a provider's bug"),
         }
@@ -111,7 +116,9 @@ fn cache(does: Does) -> (Cache, Fake) {
         given: AtomicUsize::new(0),
         running: AtomicUsize::new(0),
     }));
-    (Cache::with_clock(fake.clone(), clock), fake)
+    let events = EventBus::new(1_000);
+    events.set_enabled(EventKind::ALL);
+    (Cache::with_clock(fake.clone(), Arc::new(events), clock), fake)
 }
 
 /// The access key a call signs with, and how long it waited for it.
@@ -155,7 +162,7 @@ fn ok(number: usize) -> Result<String, LoadFailure> {
 }
 
 fn down() -> Result<String, LoadFailure> {
-    Err(LoadFailure { message: "down".into(), transient: true })
+    Err(LoadFailure::new("down", true))
 }
 
 #[test]
@@ -653,4 +660,96 @@ fn calls_of_several_threads_share_the_load_that_ends_as_they_come() {
         twice += usize::from(source.loads() != 1);
     }
     assert_eq!(twice, 0, "of 2000");
+}
+
+/// The events since the last look: their kinds and messages.
+fn events(cache: &Cache) -> Vec<(&'static str, String)> {
+    cache.0.events.drain(1_000).into_iter().map(|event| (event.kind.as_str(), event.message)).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_is_reported_once_a_minute_while_calls_go_on_and_so_is_its_end() {
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    advance(40 * MINUTE).await;
+    assert!(events(&cache).is_empty());
+    source.does(Does::Fails);
+    advance(8 * MINUTE).await;
+    let (keys, _) = use_for(&cache, 10 * MINUTE).await;
+    assert_eq!(keys, [ok(1)]);
+    let outage = cache.0.events.drain(1_000);
+    assert!((8..=11).contains(&outage.len()), "{outage:?}");
+    assert!(source.loads() > 14);
+    let first = &outage[0];
+    assert_eq!(first.kind, EventKind::CredentialsRenewalFailed);
+    let left: Vec<u64> = outage.iter().map(|event| event.fields[1].1.parse().unwrap()).collect();
+    assert!((660..=720).contains(&left[0]) && left.is_sorted_by(|one, next| one >= &(next + 60)), "{left:?}");
+    let said = format!("calls go on with those in hand, which expire in {} s: down", left[0]);
+    assert!(first.message.ends_with(&said), "{first:?}");
+    assert_eq!(first.fields[2], ("failures", "1".to_owned()));
+    assert_eq!(first.fields[3], ("error", "down".to_owned()));
+    // Once they have expired, calls fail and say why: nothing goes on.
+    advance(2 * MINUTE).await;
+    assert_eq!(use_for(&cache, 5 * MINUTE).await.0, [down()]);
+    assert!(events(&cache).is_empty());
+    source.does(Does::Gives(60 * MINUTE, Duration::ZERO));
+    use_for(&cache, 10 * SECOND).await;
+    let end = events(&cache);
+    assert!(matches!(&end[..], [("credentials.recovered", message)] if message.contains("renewed again")), "{end:?}");
+    // What nobody was told of has no end to report, and a renewal that works says nothing.
+    advance(50 * MINUTE).await;
+    use_for(&cache, 10 * SECOND).await;
+    assert!(events(&cache).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_storm_of_refusals_during_an_outage_is_one_report_a_minute() {
+    let (cache, source) = cache(Does::Unlimited);
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Fails);
+    source.loads();
+    let refused = held(&cache);
+    let end = Instant::now() + 5 * MINUTE;
+    while Instant::now() < end {
+        cache.refused(refused);
+        assert_eq!(retry(&cache, refused).await.0, down());
+    }
+    assert!(source.loads() > 100);
+    let said = events(&cache);
+    assert!((5..=6).contains(&said.len()), "{said:?}");
+    assert!(said.iter().all(|(_, message)| message.contains("which DynamoDB refused: down")), "{said:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_never_had_credentials_reports_none_as_going_on() {
+    let (cache, _) = cache(Does::Fails);
+    use_for(&cache, MINUTE).await;
+    assert!(events(&cache).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_credentials_end_no_outage() {
+    let (cache, source) = cache(Does::Gives(10 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Expired);
+    use_for(&cache, 15 * MINUTE).await;
+    let said = events(&cache);
+    assert!(!said.is_empty() && said.iter().all(|(kind, _)| *kind == "credentials.renewal_failed"), "{said:?}");
+    source.does(Does::Gives(60 * MINUTE, Duration::ZERO));
+    use_for(&cache, MINUTE).await;
+    assert_eq!(events(&cache).len(), 1, "the end, once there are good ones");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_load_that_hangs_after_a_failure_reports_no_quote_of_that() {
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    advance(50 * MINUTE).await;
+    source.does(Does::Quotes);
+    use_for(&cache, 2 * SECOND).await;
+    source.does(Does::Hangs);
+    use_for(&cache, 5 * MINUTE).await;
+    let said = events(&cache);
+    assert!(said[0].1.ends_with(": STS answered 403"), "{said:?}");
+    assert!(said.len() > 2 && said[1].1.contains(": not loaded within 30 seconds: the source of"), "{said:?}");
 }

@@ -150,6 +150,12 @@ Credentials of roles expire, and dynamoxy renews them ([ADR 0063](../adr/0063-cr
   load is tried again every few seconds, up to a minute apart. Once they have expired, calls wait, retry like
   any transient failure, and raise a `CredentialsError` that is `.retryable` and names the source. Credentials of
   EC2 instance roles are used past their expiry while the metadata service is down.
+- **You are told before calls fail.** The first failed renewal emits `credentials.renewal_failed` (a warning in the log of
+  `dynamoxy.credentials`), then at most one a minute while it lasts: `source` (`environment`, `profile`, `web_identity`, `container`
+  or `instance`), `error` (which service, and what happened, without anything it answered), `failures` in a row, and
+  `expires_in_s`, the seconds until calls start to fail, unless the credentials do not expire. `credentials.recovered` ends it. One warning may be
+  a blip; alert when `int(event.fields["expires_in_s"])` is below 300 (the core's fields are text), when there is no such field, or when they keep coming. An idle client loads nothing, so it reports nothing, and an
+  application's first calls that find no credentials raise their `CredentialsError` instead.
 - **When DynamoDB refuses them** (`ExpiredTokenException`, `UnrecognizedClientException`: a revoked session, rotated keys),
   the client loads them again and sends the request once more. So keys that a tool rotates in `~/.aws/credentials` are
   picked up without a restart. When their source is down, that call raises its `CredentialsError`, which is `.retryable`,
@@ -283,7 +289,7 @@ replicates between Regions in one of two modes, and each changes what holds:
       [timeouts](errors-and-retries.md#timeouts)), and `dynamoxy.deadline()` bounds the calls
       of a request, rather than `asyncio.timeout()` around them.
 - [ ] Logging of `dynamoxy.*` at `INFO` (or `WARNING`) with structured output; alerts on
-      `request.gave_up` and `operation.failed`.
+      `request.gave_up`, `operation.failed` and `credentials.renewal_failed`.
 - [ ] OpenTelemetry configured, if you use tracing.
 - [ ] Every access pattern served by a key or index (no scans on request paths).
 - [ ] Hot keys spread (write sharding) where traffic concentrates.

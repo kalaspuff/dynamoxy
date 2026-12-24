@@ -171,10 +171,19 @@ impl Exchange {
         trail.refresh = away.map(|asked| Asked { renews: true, ..asked.clone() });
     }
 
-    /// Says what the load is waiting for.
+    /// Says what the load is waiting for, or why it is needed: may quote the failure before.
     pub fn awaited(&self) -> String {
+        self.waiting(true)
+    }
+
+    /// The same without the failure before, for events.
+    pub fn awaited_unquoted(&self) -> String {
+        self.waiting(false)
+    }
+
+    fn waiting(&self, quoting: bool) -> String {
         let trail = self.0.lock();
-        match (&trail.asked, &trail.earlier) {
+        match (&trail.asked, trail.earlier.as_ref().filter(|_| quoting)) {
             (Some(asked @ Asked { answer: Answer::Awaited(since), .. }), _) => {
                 format!("{} has not answered for {:.1} seconds", asked.describe(), since.elapsed().as_secs_f64())
             }
@@ -287,7 +296,7 @@ impl Source for Chain {
         }
         let shared = loader.load().await;
         let Some(provider) = shared.credentials_provider() else {
-            return Err(LoadFailure { message: NONE.into(), transient: false });
+            return Err(LoadFailure::new(NONE, false));
         };
         // A hanging `credential_process` is left running when the load is given up: the SDK does not
         // kill it (aws-config 1.13, `credential_process.rs`: no `kill_on_drop`), and does not tell
@@ -337,7 +346,7 @@ fn is_quotable(code: &str) -> bool {
 /// `credential_process` that failed, a file that cannot be read) counts as transient once the
 /// chain has `worked`.
 fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> LoadFailure {
-    let failure = |message: String, transient: bool| LoadFailure { message, transient };
+    let failure = LoadFailure::new::<String>;
     let texts: Vec<String> = chain(error).map(ToString::to_string).collect();
     let says = |phrase: &str| texts.iter().find(|text| text.contains(phrase));
 
@@ -372,7 +381,8 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
     if let Some(text) = says("ProfileFile provider could not be built: ") {
         let problem = text.rsplit("could not be built: ").next().unwrap_or_default();
         // A tool may be writing the file: transient, if it was fine before.
-        return failure(format!("the AWS profile cannot be used: {}", shortened(problem)), worked);
+        let what = "the AWS profile cannot be used";
+        return failure(format!("{what}: {}", shortened(problem)), worked).without_quotes(what);
     }
     if says("ECS provider").is_some() {
         return failure(
@@ -423,17 +433,20 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
                     || code.contains("TooManyRequests")
                     || code == "IDPCommunicationError";
                 if *status >= 300 {
-                    let mut message = format!("{service} answered {status}");
+                    let answered = format!("{service} answered {status}");
+                    let mut message = answered.clone();
                     if !code.is_empty() {
                         message = format!("{message} {code}");
                     }
                     if is_quotable(&code) && !text.is_empty() {
                         message = format!("{message}: {}", shortened(&text));
                     }
-                    if asked.service == Service::Sso && !transient {
-                        message.push_str(" (the SSO session may have ended: run `aws sso login`)");
-                    }
-                    return failure(message, transient);
+                    let hint = if asked.service == Service::Sso && !transient {
+                        " (the SSO session may have ended: run `aws sso login`)"
+                    } else {
+                        ""
+                    };
+                    return failure(format!("{message}{hint}"), transient).without_quotes(format!("{answered}{hint}"));
                 }
                 if texts.iter().any(|text| text.contains("AssumeRoleUnauthorizedAccess")) {
                     return failure(

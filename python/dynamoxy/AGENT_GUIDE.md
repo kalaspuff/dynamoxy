@@ -1747,7 +1747,9 @@ client = dynamoxy.Client(logging=dynamoxy.LoggingConfig(levels={"operation.*": "
 ```
 
 Useful kinds: `request.retry`, `request.throttled` (field `reasons`: DynamoDB's throttling
-reasons and the table or index each names), `request.gave_up`, `request.slow`,
+reasons and the table or index each names), `credentials.renewal_failed` (alert on it: calls fail in
+`int(event.fields["expires_in_s"])` seconds unless `credentials.recovered` comes; keys that do not expire
+have no such field), `request.gave_up`, `request.slow`,
 `batch.unprocessed`, `batch.incomplete`, `operation.failed`, `hook.failed`, `events.dropped`.
 `request.outcome_unknown` comes before `request.outcome_settled` when a repository then finds the
 write applied: alert on the `WriteOutcomeUnknownError`s that reach your code instead.

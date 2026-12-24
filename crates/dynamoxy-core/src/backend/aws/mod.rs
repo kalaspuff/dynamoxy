@@ -17,6 +17,7 @@ mod sending;
 mod tests;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
@@ -43,6 +44,7 @@ use self::identity::{Environment, Keeper};
 use super::Backend;
 use crate::config::{ClientConfig, endpoint_problem};
 use crate::error::{Error, Result};
+use crate::events::EventBus;
 use crate::types::{
     BackupDescription, BackupDetails, BatchExecuteStatementInput, BatchExecuteStatementOutput, BatchGetItemInput,
     BatchGetItemOutput, BatchStatementError, BatchStatementResponse, BatchWriteItemInput, BatchWriteItemOutput,
@@ -87,12 +89,12 @@ impl AwsBackend {
     ///
     /// Credentials are resolved lazily, on the first request. With an `endpoint_url` and no
     /// region anywhere, `us-east-1` is used (local emulators ignore it).
-    pub async fn connect(config: &ClientConfig) -> Result<Self> {
-        Self::connect_through(config, http_client(config, ProxyConfig::from_env)).await
+    pub async fn connect(config: &ClientConfig, events: Arc<EventBus>) -> Result<Self> {
+        Self::connect_through(config, http_client(config, ProxyConfig::from_env), events).await
     }
 
     /// [`Self::connect`] with the HTTP client that sends the requests.
-    async fn connect_through(config: &ClientConfig, sender: SharedHttpClient) -> Result<Self> {
+    async fn connect_through(config: &ClientConfig, sender: SharedHttpClient, events: Arc<EventBus>) -> Result<Self> {
         // Given here too, so that the loader does not read `AWS_RETRY_MODE` and `AWS_MAX_ATTEMPTS`
         // (or a profile's settings): it panics on values it does not know, such as `legacy`. The
         // DynamoDB client gets its own below, and so does the credential chain.
@@ -127,13 +129,14 @@ impl AwsBackend {
         }
         let shared = loader.load().await;
         let credentials = config.access_key_id.as_ref().zip(config.secret_access_key.as_ref()).is_none().then(|| {
-            Cache::new(Chain {
+            let chain = Chain {
                 environment,
                 identity: Keeper::default(),
                 region: shared.region().cloned(),
                 profile: config.profile.clone(),
                 http: provider_http,
-            })
+            };
+            Cache::new(chain, events)
         });
         let mut builder = aws_sdk_dynamodb::config::Builder::from(&shared)
             .http_client(sender)
