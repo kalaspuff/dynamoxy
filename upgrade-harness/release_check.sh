@@ -16,6 +16,7 @@ upgrade) # 3 min: stored data, tokens, cursors, streams and pickles both ways; r
   ms 4591 4592; python -c "import boto3" 2>/dev/null || true; P=old/bin/python
   ($P $H/part1.py 4591 > p1.log 2>&1; $P $H/sealed.py 4591 > sealed.log 2>&1) & ($P $H/part2.py 4592 > p2.log 2>&1; $P $H/part2b.py 4592 > p2b.log 2>&1) & wait
   echo "part1, lines with a difference: $(grep -cE "differences: [1-9]" p1.log) (0), without: $(grep -cE "differences: 0" p1.log)"; grep -h "DIFF\|Traceback\|Error" p1.log p2.log p2b.log sealed.log | grep -v "sep" | head; tail -n 4 p2.log p2b.log sealed.log
+  export RUN=$RANDOM; $P $H/stamps.py store 4591 >/dev/null 2>&1; new/bin/python $H/stamps.py check 4591 | cut -c1-200   # kept: get by key False until "moved"
   run(){ LOSS=$3 timeout 100 $P $H/roll.py $1 9 $2 $4 $5 > roll$2.out 2>&1; tail -1 roll$2.out; }
   (run 4591 11 0.12; run 4591 12 0.03; run 4591 13 0.12 - rollback) & (run 4592 21 0.12; run 4592 22 0.05; run 4592 23 0.05 - rollback) & wait; echo "each: BAD 0" ;;
 suites) # 7 min: the released version's tests on this commit's wheel; what fails must be an announced change or need the repository
