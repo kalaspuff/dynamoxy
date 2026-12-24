@@ -817,15 +817,15 @@ what you assign afterwards is an unsaved change. A queued put is left out if the
 refused for models with unique attributes (guard items need transactions; `delete_many()` deletes many, section 6). If items stay
 unprocessed after every retry round, or their request failed (a retryable error in every round,
 or one that stops the batch: not retried, or a clock skew error), `UnprocessedItemsError.unprocessed` lists
-them, as `("put", item)` or `("delete", key)` pairs of stored dicts (match them to your data by
-key), and `.error` holds the request's error; only the writes that were made update their
+them, the write whose `put()` raised it too, as `("put", item)` or `("delete", key)` pairs of stored dicts (match them to your data by
+key; one whose answer was lost may be stored), and `.error` holds the request's error, if one failed; only the writes known to be made update their
 instances and run `after_*` hooks. An instance that `batch.put()` refuses (a hook or
 validation raised) is not queued, and the others stay; what a flush's `UnprocessedItemsError` reports is no
 longer queued. A block that raises writes nothing more (also no automatic flush of what other tasks
 queue afterwards); `await batch.flush()` writes what is still queued. After the
 `AfterHookError` of a flush, that flush was written and the rest was not; writing the whole block again is
-safe while nobody else changed the items. Tasks can share a writer: a
-flush waits for an earlier one still sending the same key, so the last write queued wins.
+safe while nobody else changed the items. A flush waits for an earlier one still sending the same key,
+so the last write queued wins; tasks can share a writer.
 
 A put (`put()`, batch puts) replaces the whole item, attributes that other writers set by
 `update()` included (a "processed" flag, a counter): send it only for new items, or with a
@@ -862,7 +862,7 @@ keep the guards consistent; a taken value raises `UniqueConstraintError` (`.fiel
   raises `ConditionalCheckFailedError` instead: `refresh()` the instance and retry. So does an upsert of
   a loaded instance that does not set all its unique values, when the item is gone: `create()` the instance.
 - **Delete many items** (a tenant's members) with `await members.delete_many(instances_or_keys_or_query)`: 50 items with one
-  unique value in a transaction, guards included, each on the conditions of `delete()`; returns how many. One
+  unique value in a transaction, guards included, each on the conditions of `delete()`; returns how many it was given, missing ones too. One
   conflict does not keep the others. `ItemsNotDeletedError` reports what is left: `.failed` (`.target`, `.key`, `.error`), `.deleted`.
   When its `.error` is set, the call stopped early (throttling, network, permission): make it again later. Else the
   items changed (`VersionConflictError`): read them again, then delete those. The same call again is always safe. Never delete
@@ -1084,16 +1084,27 @@ class Order(Model, table="app", entity="Order"):
   `entity=dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
   index key, declared `field(template="plan")`). Collections, `from_item()` and
   `streams.changes()` tell items apart the same way. Keep the old service's timestamp format
-  (`datetime_format="iso_z"` for `2026-05-01T12:00:00.000000Z`).
+  (`datetime_format="iso_z"` for `2026-05-01T12:00:00.000000Z`, a codec as below for whole seconds). Writes add `_wid`, which a service that
+  refuses unknown attributes must not meet: `write_ids=False` leaves it out (section 13 says what is lost).
 - Old items whose keys hold values that no attribute does (`sk = "EVT#<time>#<id>"`, no `time` attribute): declare
   the fields `at: Attr[datetime] = field(from_key=True)` with the usual key templates. They are read from the stored key
-  and never stored; with `write_ids=False` and `SortKeyPrefix` writes keep the old layout exactly. Give them to reads by key
+  and never stored; with `write_ids=False` and `SortKeyPrefix` writes keep the old layout. Give them to reads by key
   and `query()` as usual. Conditions, filters, projections and updates of them raise `ValidationError` (DynamoDB cannot
   see them): use the key, `.where(Event.sk.begins_with("EVT#2026-05"))`. A key in another form than the
   field writes (`12:00:00Z` for `12:00:00.000000+00:00`, `7` for `{n:03d}`) raises `ItemDecodeError`: give the
-  field a `codec=` that writes the stored form. Keys that could be read in two ways raise `TypeError` when the class is defined
+  field a `codec=` that writes the stored form (`codec=Seconds()` below). Keys that could be read in two ways raise `TypeError` when the class is defined
   (`"{a}{b}"`; two values that may hold a separator). `field(from_key="if_missing")` stores the
   fields with every write of a whole item: `rewrite(lambda item: item)` moves a table to stored fields.
+
+  ```python
+  class Seconds(dynamoxy.codecs.DateTimeCodec):  # "2026-05-01T12:00:00Z"
+      def validate(self, value: object) -> datetime:
+          return super().validate(value).replace(microsecond=0)
+
+      def encode(self, value: datetime) -> str:
+          return str(super().encode(value))[:19] + "Z"
+  ```
+
 - A model without an entity takes the table's other items: those no other model claims by its
   entity name, `FieldValue` or `SortKeyPrefix` (a thread's replies, keyed by ids, next to a
   `SortKeyPrefix("header")` row). Its reads by key find no item where another model claims the
