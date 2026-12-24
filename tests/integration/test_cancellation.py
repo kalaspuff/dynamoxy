@@ -179,6 +179,37 @@ async def test_a_cancelled_read_back_of_a_unique_update_leaves_the_instance_upda
     assert (await handles.verify_unique()).ok
 
 
+async def test_a_versioned_instance_whose_read_back_was_cancelled_does_not_undo_what_others_wrote(
+    client: dynamoxy.Client, users: dynamoxy.Repository[User]
+) -> None:
+    """Its version is the stored one, and its other fields are of before the other writer's change."""
+    await users.create(User(user_id="u9", email="a@example.com", name="A"))
+    mine = User(user_id="u9", email="a@example.com", name="A")  # holds no version that the update could check
+    applied = other = False
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal applied, other
+        if applied and request.operation == "GetItem":
+            raise asyncio.CancelledError  # the read back
+        if request.operation != "TransactWriteItems" or other:
+            return await call_next(request)
+        other = True
+        await users.update(User.user_id.eq("u9"), User.name.set("B"))
+        response = await call_next(request)
+        applied = True
+        return response
+
+    remove = client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await users.update(mine, User.email.set("b@example.com"))
+    remove()
+    assert mine.email == "b@example.com"
+    with pytest.raises(dynamoxy.VersionConflictError):
+        await users.save(mine)
+    await users.refresh(mine)
+    assert (mine.email, mine.name) == ("b@example.com", "B")
+
+
 async def test_a_failed_read_back_does_not_fail_an_applied_update_of_a_unique_value() -> None:
     client = testing.memory_client(tables=(User, Handle))
     users, handles = client.model(User), client.model(Handle)
