@@ -259,6 +259,11 @@ def _same_stored(one: Mapping[str, Any], other: Mapping[str, Any], name: str) ->
     return name not in one and name not in other
 
 
+#: What an instance held when a write of the whole of it was called: ``ModelState.reads``, the values by name (not
+#: copies), ``ModelState.last`` and ``ModelState.gave()``. Taken for each such step of a transaction: a plain tuple.
+type _Held = tuple[object, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]
+
+
 class _Basis:
     """What an instance held as a write of it was called, and what that write stores (ADR 0066).
 
@@ -1702,8 +1707,9 @@ class Repository[M]:
                 instance,
                 operation,
                 "an earlier write of this instance was applied, and its item could not be read back or did not "
-                "load, or two tasks changed the same attribute through this instance at once, so that the instance "
-                "may not hold what is stored: refresh() "
+                "load, or two tasks changed the same attribute through this instance at once, or another task's answer "
+                "replaced what a save() that waited was called with, so that the instance "
+                "may not hold what is stored, or what was assigned to it: refresh() "
                 "it (with a consistent read, the default), change it again and repeat this",
             )
 
@@ -1738,6 +1744,51 @@ class Repository[M]:
             return False
         pending = [write for write in state.pending if not write.late]
         return len(pending) >= _PENDING_WRITES and pending[0].mode == "update"
+
+    def _held(self, instance: M) -> _Held:
+        """What ``instance`` holds now: the values themselves, not copies."""
+        schema = self.schema
+        state = schema.state(instance)
+        values = dict(instance.__dict__) if schema._dict_backed else schema.values(instance)
+        return (None, values, None, None) if state is None else (state.reads, values, state.last, state.gave())
+
+    def _refuse_replaced(self, instance: M, operation: str, held: _Held, edited: Unchanged | None = None) -> None:
+        """Refuses to write ``instance`` when another task's answer replaced what was assigned to it before the call.
+
+        ``held`` is what it held at the call, which waited since: for a ``before_save`` hook, or for the steps of the
+        transaction before this one. A ``refresh()`` drops the changes, and an update may set the same field: the write
+        would be answered though it stores nothing of these values. What a hook or a task assigned since, in place of
+        them, is the application's own. ``edited``: it is the save of a patch() or rewrite(), whose instance is its
+        own: only a hook replaced the values, and nothing is behind.
+
+        Raises:
+            ConditionalCheckFailedError: An assigned value is gone (with a version a ``VersionConflictError``). The
+                instance refuses to be saved until it is read again: the same call made again would lose it too.
+        """
+        schema = self.schema
+        state = schema.state(instance)
+        reads, called, item, given = held
+        if state is None or state.reads is reads:
+            return
+        lost = schema.unsaved(called, item, given)
+        if lost:
+            lost -= schema.unsaved(instance, state.last, state.gave())
+        names = sorted(name for name in lost if _differs(called[name], schema.adapter.get(instance, name)))
+        if not names:
+            if edited is not None and state.stored is not None and not state.behind:
+                edited.follow(state.stored)
+            return
+        if edited is None:
+            self._fall_behind(instance)
+        else:
+            edited.refused = True
+        raise self._not_sent(
+            instance,
+            operation,
+            "while it waited, an update() or refresh() of this instance (of another task, or of a before_save hook) "
+            f"replaced what was assigned to {', '.join(names)}, so that it would not be stored: refresh() the "
+            "instance, change it again and repeat this",
+        )
 
     def _not_sent(self, instance: M, operation: str, why: str) -> ConditionalCheckFailedError:
         """The error of a write that is refused before any request, until ``instance`` is read again."""
@@ -1974,7 +2025,9 @@ class Repository[M]:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
             self._refuse_forgetting(instance, f"{mode}()", write_seed)
             if view is None and hooks.has("before_save", type(instance)):
+                held = self._held(instance)
                 await hooks.run("before_save", instance, self._context(mode))
+                self._refuse_replaced(instance, f"{mode}()", held, edited)
             prepared = self._prepare(source, mode, version_seed=version_seed, write_seed=write_seed, edited=edited)
         # Before any other await: with the values it stores. Planned again, it stores these all the same.
         basis = planned.basis if planned is not None else None

@@ -2079,10 +2079,16 @@ class ModelSchema:
 
         An instance holds the objects of its item where they are stored as they are, so that most fields need no
         encoding. A list, set, dict or document is encoded: that alone shows what changed in it in place.
+
+        ``instance`` may also be the values that one held, by field.
         """
-        get: Callable[[str, Any], Any] = (
-            instance.__dict__.get if self._dict_backed else lambda name, _: self.adapter.get(instance, name)
-        )
+        get: Callable[[str, Any], Any]
+        if type(instance) is dict:
+            get = instance.get
+        elif self._dict_backed:
+            get = instance.__dict__.get
+        else:
+            get = lambda name, _: self.adapter.get(instance, name)  # noqa: E731
         stored = item if item is not None else {}
         unsaved: set[str] = set()
         for name, attribute, encode, untyped in self._changeable:

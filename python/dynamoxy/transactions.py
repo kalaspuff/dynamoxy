@@ -122,6 +122,8 @@ class _Step:
 
     description: str
     plan: Callable[[], Awaitable[_WritePlan | list[dict[str, Any]]]]
+    #: Of a create, put or save, which store what the instance holds: its repository, it and the call.
+    whole: tuple[Repository[Any], Any, str] | None = None
 
 
 class Transaction:
@@ -179,10 +181,15 @@ class Transaction:
         """
         return f"{self._request_token}#{len(self._steps)}"
 
-    def _add(self, description: str, plan: Callable[[], Awaitable[Any]]) -> Self:
+    def _add(
+        self,
+        description: str,
+        plan: Callable[[], Awaitable[Any]],
+        whole: tuple[Repository[Any], Any, str] | None = None,
+    ) -> Self:
         if self._committed:
             raise RuntimeError("this transaction was committed already; start a new one")
-        self._steps.append(_Step(description, plan))
+        self._steps.append(_Step(description, plan, whole))
         return self
 
     # ---- model operations -------------------------------------------------------------------
@@ -196,6 +203,7 @@ class Transaction:
             lambda: repository._plan_put(
                 item, "create", condition, version_seed=seed, write_seed=write_seed, repeat_guard=guard
             ),
+            (repository, item, "transaction().create()"),
         )
 
     def put[M: Model | PydanticModel](self, item: M, *, condition: Condition[M] | None = None) -> Self:
@@ -207,6 +215,7 @@ class Transaction:
             lambda: repository._plan_put(
                 item, "put", condition, version_seed=seed, write_seed=write_seed, repeat_guard=guard
             ),
+            (repository, item, "transaction().put()"),
         )
 
     def save[M: Model | PydanticModel](self, item: M, *, condition: Condition[M] | None = None) -> Self:
@@ -218,6 +227,7 @@ class Transaction:
             lambda: repository._plan_put(
                 item, "save", condition, version_seed=seed, write_seed=write_seed, repeat_guard=guard
             ),
+            (repository, item, "transaction().save()"),
         )
 
     # The actions and the condition must be the model's: of the instance, of ``model=``, or (for a
@@ -532,7 +542,15 @@ class Transaction:
                 f"the transaction has {len(self._steps)} steps, each of at least one operation; "
                 f"DynamoDB allows {MAX_OPERATIONS}"
             )
+        # What the instances hold as the commit is called: a step waits for the hooks and reads of those before it.
+        held = [
+            whole[0]._held(whole[1]) if index and (whole := step.whole) is not None else None
+            for index, step in enumerate(self._steps)
+        ]
         for index, step in enumerate(self._steps):
+            if (called := held[index]) is not None and (whole := step.whole) is not None:
+                repository, instance, operation = whole
+                repository._refuse_replaced(instance, operation, called)
             planned = await step.plan()
             if isinstance(planned, list):
                 for operation in planned:

@@ -60,10 +60,20 @@ class Unchanged(Condition):
     For any other write, of a copy or in another table, it is a condition like others.
     """
 
-    __slots__ = ("edit", "item", "loaded", "planned", "state", "unread", "updated_at", "written")
+    __slots__ = ("before", "edit", "item", "loaded", "planned", "refused", "state", "unread", "updated_at", "written")
 
-    def __init__(self, edit: Edit[Any], loaded: Mapping[str, Any], updated_at: Any, *, unread: bool = False) -> None:
+    def __init__(
+        self,
+        edit: Edit[Any],
+        before: dict[str, Any] | None,
+        loaded: Mapping[str, Any],
+        updated_at: Any,
+        *,
+        unread: bool = False,
+    ) -> None:
         self.edit: Edit[Any] = edit
+        #: What the instance says is stored, before the save.
+        self.before: dict[str, Any] | None = before
         self.item: dict[str, Any] = edit.item
         self.state: ModelState | None = edit.state
         #: Attributes that are left as ``item`` has them while they would be stored so (see :meth:`Edit.run`).
@@ -75,6 +85,8 @@ class Unchanged(Condition):
         #: Whether the repository planned the save, and whether that was applied.
         self.planned: bool = False
         self.written: bool = False
+        #: Whether the repository refused the save before anything was sent, as a hook had read the instance again.
+        self.refused: bool = False
 
     @staticmethod
     def of(
@@ -93,6 +105,11 @@ class Unchanged(Condition):
         if not repository.shares_table(same.edit.repository):
             return None, ()
         return same, tuple(part for part in parts if part is not same)
+
+    def follow(self, item: dict[str, Any]) -> None:
+        """A hook wrote or read the item through the instance, which holds ``item`` now: the save is a change of that."""
+        self.before = self.item = self.edit.item = item
+        self.unread = True
 
     def compile(self, builder: ExpressionBuilder) -> str:
         same = unchanged(self.edit.repository.schema, self.item)
@@ -150,7 +167,6 @@ class Edit[M]:
                 return None
             instance, self.item, loaded = made
             self.state = schema.state(instance)
-            before = repository._stored(instance)
             updated_at = schema.updated_at_field if self.keep_updated_at else None
             kept = None if updated_at is None else schema.adapter.get(instance, updated_at.name)
             if updated_at is not None and repository._elsewhere(self.state):
@@ -159,19 +175,21 @@ class Edit[M]:
                         updated_at.name
                     ]
             unread = written_as(schema, self.item) != written_as(schema, item)
-            same = Unchanged(self, loaded, kept, unread=unread)
+            same = Unchanged(self, repository._stored(instance), loaded, kept, unread=unread)
             try:
                 await repository.save(instance, condition=same)
             except BaseException as error:
-                self._note(same, before)
+                self._note(same)
                 if not isinstance(error, Exception):
                     raise
                 if self.written or not isinstance(error, DynamoxyError) or not conflicts(error):
                     return error
+                if same.refused:
+                    return error  # the hook would replace the change again, and make its own writes again
                 failure = error
             else:
-                self._note(same, before)
-                if self.left is None and not (same.planned and repository._stored(instance) is before):
+                self._note(same)
+                if self.left is None and not (same.planned and repository._stored(instance) is same.before):
                     await self._read_what_save_wrote(key)  # an overridden save() wrote in a way of its own
                 return None
             if attempt > 1:
@@ -194,12 +212,15 @@ class Edit[M]:
             item = now
         raise AssertionError("unreachable")
 
-    def _note(self, same: Unchanged, before: dict[str, Any] | None) -> None:
-        """What the instance, whose stored item was ``before`` the save, tells of the writes that were made."""
+    def _note(self, same: Unchanged) -> None:
+        """What the instance tells of the writes that the save made."""
         state = self.state
         assert state is not None
+        if same.refused and not same.written:
+            self.left, self.written = None, False  # what the instance holds was read or written by a hook
+            return
         mine = self.repository.shares_table(state.repository)
-        self.left = state.stored if mine and state.stored is not before and not state.behind else None
+        self.left = state.stored if mine and state.stored is not same.before and not state.behind else None
         self.written = same.written or self.left is not None or (mine and state.behind)
 
     async def _read_what_save_wrote(self, key: dict[str, Any]) -> None:
