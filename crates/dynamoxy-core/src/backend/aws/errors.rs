@@ -107,7 +107,7 @@ fn reason_code(code: Option<&str>) -> String {
 /// SDK's HTTP client (hyper-util's legacy client) reports DNS, TCP connect, TLS handshake and
 /// connect timeout failures, and running out of file descriptors for the socket, as
 /// `legacy::Error`s whose `is_connect()` is true, somewhere in the source chain.
-fn failed_to_connect(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn failed_to_connect(error: &(dyn std::error::Error + 'static)) -> bool {
     std::iter::successors(Some(error), |error| error.source()).any(|error| {
         error
             .downcast_ref::<hyper_util::client::legacy::Error>()
@@ -115,30 +115,88 @@ fn failed_to_connect(error: &(dyn std::error::Error + 'static)) -> bool {
     })
 }
 
-/// What went wrong in a transport failure, in a few words: the innermost error of the chain,
-/// which names the cause (`Connection refused (os error 111)`, `failed to lookup address
-/// information: ...`, `invalid peer certificate: ...`), with what it was doing when the SDK says
-/// so (`dns error`, `tcp connect error`). The SDK's `Debug` dump of the whole chain stays out.
+/// What went wrong in a transport failure, in a few words: what happened to the connection, or the
+/// innermost error of the chain, which names the cause (`Connection refused (os error 111)`), with what
+/// was going on (`DNS lookup failed`, `TLS handshake failed`). A proxy is named as such: the
+/// caller's sentence is about the endpoint. The SDK's `Debug` dump of the whole chain stays out.
 pub(super) fn cause(error: &(dyn std::error::Error + 'static)) -> String {
     let chain: Vec<&(dyn std::error::Error + 'static)> =
         std::iter::successors(Some(error), |error| error.source()).collect();
-    let innermost = chain.last().map(ToString::to_string).unwrap_or_default();
-    let mut stage = None;
-    for error in &chain {
-        let text = error.to_string();
-        if text == "dns error" {
-            stage = Some("DNS lookup failed");
-        } else if text.contains("tls") || text.contains("TLS") || text.contains("certificate") {
-            stage = stage.or(Some("TLS handshake failed"));
+    // The type of what a proxy did is private to hyper-util: these are its texts.
+    let tunnel = chain
+        .iter()
+        .enumerate()
+        .find_map(|(at, error)| error.to_string().strip_prefix("tunnel error: ").map(|text| (at + 1, text.to_owned())));
+    let Some((below, text)) = tunnel else { return happened(&chain, failed_to_connect(error)) };
+    match text.as_str() {
+        // Any status but 200 and 407: a proxy that forbids it, or one that cannot reach it either.
+        "unsuccessful" => "the proxy did not connect to it".to_owned(),
+        "proxy authorization required" => {
+            "the proxy refused the user name and password of its URL, or wants some".to_owned()
         }
-    }
-    match stage {
-        Some(stage) if !innermost.is_empty() => format!("{stage}: {innermost}"),
-        Some(stage) => stage.to_owned(),
-        None if innermost.is_empty() => "the connection failed".to_owned(),
-        None => innermost,
+        "unexpected end of file" => "the proxy closed the connection instead of connecting to it".to_owned(),
+        "failed to create underlying connection" => {
+            format!("the proxy could not be reached: {}", happened(&chain[below..], true))
+        }
+        _ if below < chain.len() => {
+            format!("the connection to the proxy was lost: {}", happened(&chain[below..], false))
+        }
+        _ => format!("the proxy failed: {text}"),
     }
 }
+
+/// What happened to a connection, by the errors of `chain`; while `connecting` or later.
+fn happened(chain: &[&(dyn std::error::Error + 'static)], connecting: bool) -> String {
+    let texts: Vec<String> = chain.iter().map(ToString::to_string).collect();
+    let says = |text: &str| texts.iter().any(|said| said == text);
+    let innermost = texts.last().map(String::as_str).filter(|text| !text.is_empty());
+    let Some(innermost) = innermost else { return "the connection failed".to_owned() };
+    let lost = chain.iter().filter_map(|error| error.downcast_ref()).any(was_lost);
+    if let Some(time) = texts.iter().find_map(|text| text.strip_prefix("HTTP connect timeout occurred after ")) {
+        format!("timed out after {time}")
+    } else if says("dns error") {
+        format!("DNS lookup failed: {innermost}")
+    } else if innermost == "tls handshake eof" {
+        "connection closed during the TLS handshake".to_owned()
+    } else if connecting && lost && !says("tcp connect error") {
+        // Once TCP has connected, the handshake is all that is left of connecting.
+        format!("connection lost during the TLS handshake: {innermost}")
+    } else if says("TLS handshake failed") {
+        format!("TLS handshake failed: {innermost}")
+    } else if CLOSED.iter().any(|text| innermost.starts_with(text)) {
+        "connection closed before the answer was complete".to_owned()
+    } else if OF_TLS.iter().any(|text| innermost.starts_with(text)) {
+        format!("TLS failed: {innermost}")
+    } else {
+        innermost.to_owned()
+    }
+}
+
+/// Whether the other side, or the network, broke the connection. An `io::Error` may wrap another one,
+/// which its chain of sources leaves out.
+fn was_lost(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    matches!(error.kind(), ConnectionReset | ConnectionAborted | BrokenPipe)
+        || error.get_ref().and_then(|inner| inner.downcast_ref()).is_some_and(was_lost)
+}
+
+/// How hyper (before and in the body of an answer) and rustls say that the other side closed the
+/// connection. rustls's goes on with a link to its manual.
+const CLOSED: [&str; 3] = [
+    "connection closed before message completed",
+    "end of file before message length reached",
+    "peer closed connection without sending TLS close_notify",
+];
+
+/// How rustls's errors begin that can come after the handshake, or in one with a proxy.
+const OF_TLS: [&str; 6] = [
+    "received fatal alert",
+    "received corrupt message",
+    "invalid peer certificate",
+    "cannot decrypt peer's message",
+    "peer is incompatible",
+    "peer misbehaved",
+];
 
 /// An answer that did not arrive whole, or is not DynamoDB's: the request may have been applied.
 fn unreadable(operation: &'static str, detail: &str) -> Error {
@@ -243,7 +301,8 @@ where
             let connect = connector.is_some_and(|error| failed_to_connect(error));
             let detail = connector.map_or_else(|| "the connection failed".to_owned(), |error| cause(error));
             let message = if connect {
-                let detail = if failure.is_timeout() { format!("timed out ({detail})") } else { detail };
+                let timed_out = failure.is_timeout() && !detail.starts_with("timed out");
+                let detail = if timed_out { format!("timed out ({detail})") } else { detail };
                 format!("cannot connect to {endpoint}: {detail}")
             } else if failure.is_timeout() {
                 format!("the connection to {endpoint} timed out: {detail}")

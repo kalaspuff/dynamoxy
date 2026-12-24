@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use super::credentials::{LoadFailure, Source};
-use super::errors::cause;
+use super::errors::{cause, failed_to_connect};
 use super::identity::{Basis, Environment, Keeper};
 
 /// The limit of one request to STS or SSO, which the SDK sends up to three times: it has none of
@@ -241,7 +241,10 @@ impl HttpConnector for ProviderConnector {
             let answer = match &result {
                 Ok(response) => Answer::Status(response.status().as_u16()),
                 Err(error) if error.is_timeout() => Answer::Failed("did not answer in time".to_owned()),
-                Err(error) => Answer::Failed(format!("could not be reached: {}", cause(error))),
+                Err(error) if failed_to_connect(error) => {
+                    Answer::Failed(format!("could not be reached: {}", cause(error)))
+                }
+                Err(error) => Answer::Failed(format!("did not answer: {}", cause(error))),
             };
             told(&exchange, answer);
             result

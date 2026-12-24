@@ -176,6 +176,12 @@ SAYS_A_SECRET = f"import sys; sys.stderr.write('{SECRET}'); print('{SECRET}'); s
         ("missing", "ok", False, "profile `nowhere` was not defined"),
         ("container", "down", True, r"the container credentials endpoint at 127\.0\.0\.1:\d+ answered 500"),
         ("container", "denied", False, r"the container credentials endpoint at 127\.0\.0\.1:\d+ answered 403"),
+        (
+            "container",
+            "closes",
+            True,
+            r"endpoint at \S+ did not answer: connection closed before the answer was complete",
+        ),
         ("web-identity", "down", True, r"AWS STS at 127\.0\.0\.1:\d+ answered 500"),
         ("web-identity", "denied", False, "403 AccessDenied: Not authorized to perform sts:AssumeRoleWithWebIdentity"),
         ("assumed-role", "denied", False, "403 AccessDenied: Not authorized to perform sts:AssumeRole"),
