@@ -1736,8 +1736,13 @@ class Repository[M]:
         if not lost:
             return
         now = _Snapshot(self.schema.values(instance), state.last, state.made)
-        lost -= self._unsaved(now)
-        names = sorted(name for name in lost if _differs(called[name], now[name]))
+        assigned = self._unsaved(now)
+        if self.client.hooks.has("after_load", self.model_class):
+            # What a hook decrypts or masks never is what the item holds: it is compared with what a read gives.
+            read, reads = self._as_read(called.stored), self._as_read(now.stored)
+            lost = {name for name in lost if name not in read or _differs(called[name], read[name])}
+            assigned = {name for name in assigned if name not in reads or _differs(now[name], reads[name])}
+        names = sorted(name for name in lost - assigned if _differs(called[name], now[name]))
         if not names:
             return
         if edited is None:
@@ -1751,6 +1756,15 @@ class Repository[M]:
             f"replaced what was assigned to {', '.join(names)}, so that it would not be stored: refresh() the "
             "instance, change it again and repeat this",
         )
+
+    def _as_read(self, item: dict[str, Any] | None) -> dict[str, Any]:
+        """The field values that a read of ``item`` gives, ``after_load`` hooks included (none if it does not load)."""
+        if item is None:
+            return {}
+        try:
+            return self.schema.values(self._load(copy.deepcopy(item)))
+        except Exception:  # noqa: BLE001 - what a hook raises: the values are compared with the item's then
+            return {}
 
     def _not_sent(self, instance: M, operation: str, why: str) -> ConditionalCheckFailedError:
         """The error of a write that is refused before any request, until ``instance`` is read again."""

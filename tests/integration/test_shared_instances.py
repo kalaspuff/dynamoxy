@@ -1465,6 +1465,26 @@ class VersionedWaiting(Waiting, table="shared-versioned-waiting"):
     version: Attr[str] = dynamoxy.version()
 
 
+class Sealed(Model, table="shared-sealed"):
+    """Hooks store ``secret`` reversed: what an instance holds is never what its item does."""
+
+    note_id: Attr[str] = partition_key()
+    secret: Attr[str] = field(default="dlo")
+    log: Attr[list[str]] = field(default_factory=list)
+
+    @dynamoxy.after_load
+    def open(self) -> None:
+        self.secret = self.secret[::-1]
+
+
+class VersionedSealed(Sealed, table="shared-versioned-sealed"):
+    version: Attr[str] = dynamoxy.version()
+
+
+async def seal(instance: Any, _context: Any) -> None:
+    instance.secret = instance.secret[::-1]
+
+
 async def saved_meanwhile(
     client: dynamoxy.Client,
     model: Any,
@@ -1486,6 +1506,10 @@ async def saved_meanwhile(
             hook(note)
 
     client.hook("before_save", model)(wait)
+    if issubclass(model, Sealed):  # it seals after the wait, and a read opens it
+        client.hook("before_save", model)(seal)
+        await notes.refresh(first)
+        await notes.refresh(note)
 
     async def write() -> None:
         if how in ("save", "put"):
@@ -1954,3 +1978,42 @@ async def test_a_patch_or_rewrite_whose_change_its_hook_replaced_is_not_counted_
 def assign_eight(note: Any) -> Any:
     note.mark = 8
     return note
+
+
+async def another_secret(notes: Tallies, note: Any) -> None:
+    await notes.update(note, type(note).secret.set("rehto"), type(note).log.append(["x"]))
+
+
+async def updated_and_assigned_secret(notes: Tallies, note: Any) -> None:
+    await another_update(notes, note)
+    note.secret = "newer"
+
+
+def assign_secret(note: Any) -> None:
+    note.secret = "new"
+
+
+@pytest.mark.parametrize("how", HOW)
+@pytest.mark.parametrize("model", [Sealed, VersionedSealed])
+@pytest.mark.parametrize(
+    ("assign", "other", "secret"),
+    [
+        pytest.param(assign_secret, another_update, None, id="replaced"),
+        pytest.param(assign_secret, another_secret, None, id="replaced by another"),
+        pytest.param(change_nothing, another_update, "old", id="nothing assigned"),
+        pytest.param(change_nothing, another_secret, "other", id="nothing assigned and another stored"),
+        pytest.param(assign_secret, updated_and_assigned_secret, "newer", id="assigned again"),
+    ],
+)
+async def test_a_field_that_hooks_store_in_another_form_is_not_lost_as_a_save_waits(
+    client: dynamoxy.Client, model: Any, how: str, assign: Any, other: Any, secret: str | None
+) -> None:
+    """What an ``after_load`` hook gave a field differs from the item, and is no assignment (``None``: refused)."""
+    notes, _, outcome = await saved_meanwhile(client, model, how, assign, other)
+    if secret is None:
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="replaced what was assigned to secret,"):
+            await outcome()
+        return
+    await outcome()
+    stored = await notes.get_or_raise(model.note_id.eq("b"))
+    assert (stored.secret, stored.log) == (secret, ["x"])
