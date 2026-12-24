@@ -38,7 +38,7 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    never `scan()` on request paths. Give keys as values of fields
    (`users.get(User.user_id.eq("u1"))`, which type checkers check), or of the fields key templates
    use (`orders.get(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`); their text values must
-   not contain the template's separators (`#`). Fields that existing items hold only in their keys are
+   not contain the template's separators (`#`). Put one between any two values. Fields that existing items hold only in their keys are
    declared `field(from_key=True)`: read from the key, not stored, and refused in conditions (section 9). Refused key values raise `ValidationError` before
    any request.
 6. **Queries** (4): `where()` takes one sort key condition, other attributes go in `filter()`;
@@ -67,7 +67,7 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    write was made or refused. Bound its calls with `dynamoxy.deadline()`.
    `ItemDecodeError` (stored data that does not fit) is a 500, and no `ValidationError`.
 9. **Untrusted input** (1, docs/guides/security.md): access from the session, never from a key or
-   cursor; `Client(cursor_secret=...)` seals a web API's cursors; allowlist attribute names; never
+   cursor; `Client(cursor_secret=...)` seals a web API's cursors; allowlist attribute names; cap lists of ids and filters; never
    format request data into `dynamoxy.condition()` or PartiQL text. Never log item contents.
 10. **Streams** (11): read DynamoDB Streams records with
     `dynamoxy.streams.changes(event, Model, client=client)`, never by decoding images by hand,

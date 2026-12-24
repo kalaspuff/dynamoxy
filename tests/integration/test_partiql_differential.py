@@ -669,6 +669,14 @@ QUIRKS: list[tuple[str, str, Case]] = [
         refused_by_ministack(r"Unexpected token after expression", r"ORDER BY [^,]+,"),
     ),
     (
+        "takes no negated key in an OR beside the partition key, also where DynamoDB runs it",
+        CAPTURED + "; beside pk IN [...], a NOT is an open question of docs/parity",
+        # DynamoDB refuses NOT sk = ? beside pk = ? alone: it runs sk <> ?, and a scan with either.
+        refused_by_ministack(
+            r"Filter Expression can only contain non-primary key attributes", r" OR .*(<>|NOT )|(<>|NOT ).* OR "
+        ),
+    ),
+    (
         "takes no OR beside the key of a write",
         CAPTURED,
         refused_by_ministack(r"does not contain a mandatory equality", r" OR "),

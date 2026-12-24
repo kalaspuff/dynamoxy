@@ -751,6 +751,11 @@ async def partiql_rules(probe: Probe) -> None:
         item = {"pk": pk, "sk": sk, "lsk": sk, "n": 1, "tags": {"x"}, "z": "z" * 700}
         await probe.call("put_item", "PutItem", table_name=name, item=item)
 
+    # A negated sort key in an OR: refused beside pk = 'a'. Is it beside an IN?
+    await ask("negated_key_equal", f"SELECT * FROM {here} WHERE pk = 'a' AND (n = 5 OR NOT sk = '1')")
+    await ask("negated_key_in_one", f"SELECT * FROM {here} WHERE pk IN ['a'] AND (n = 5 OR NOT sk = '1')")
+    await ask("negated_key_in_two", f"SELECT * FROM {here} WHERE pk IN ['a', 'b'] AND (n = 5 OR NOT sk = '1')")
+    await ask("negated_key_scan", f"SELECT * FROM {here} WHERE size(pk) > 0 AND (n = 5 OR NOT sk = '1')")
     # The order of the sort key when ORDER BY names the partition key alone.
     await ask("order_by_partition", f"SELECT * FROM {here} WHERE pk = 'a' ORDER BY pk")
     await ask("order_by_partition_ascending", f"SELECT * FROM {here} WHERE pk = 'a' ORDER BY pk ASC")

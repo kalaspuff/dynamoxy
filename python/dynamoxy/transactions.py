@@ -59,6 +59,9 @@ __all__ = ["Get", "Transaction", "transact_get"]
 
 #: Most operations DynamoDB accepts in one transaction.
 MAX_OPERATIONS = 100
+#: Steps that a transaction may plan. Each makes an operation, and only the check of a delete that found
+#: no item is dropped (another step writes its key), so more than two steps for each operation are too many.
+_MAX_STEPS = 2 * MAX_OPERATIONS
 
 
 def check_token(token: str | None) -> str | None:
@@ -526,6 +529,11 @@ class Transaction:
         operations: list[dict[str, Any]] = []
         owners: list[tuple[int, _WritePlan | None, Any]] = []  # per operation: (step, plan, explain)
         plans: list[_WritePlan] = []
+        if len(self._steps) > _MAX_STEPS:  # before the hooks, and the reads that deletes and updates make
+            raise validation_error(
+                f"the transaction has {len(self._steps)} steps, each of at least one operation; "
+                f"DynamoDB allows {MAX_OPERATIONS}"
+            )
         for index, step in enumerate(self._steps):
             planned = await step.plan()
             if isinstance(planned, list):
