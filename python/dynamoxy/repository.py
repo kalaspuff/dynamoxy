@@ -1910,6 +1910,9 @@ class Repository[M]:
                     self._end_changes(instance, basis)
                     self._fall_behind(instance)
                 return  # else it was read since, and holds this very item
+            if state.last is not None and basis.base is not None:
+                self._take_changes(instance, basis, item)
+                return
             given = schema.unsaved(instance, item) - schema.unsaved(instance, state.last, state.gave())
         adapter = schema.adapter
         if view is not None:
@@ -1929,6 +1932,30 @@ class Repository[M]:
                 schema.give(instance, given)
             if basis is None or (not overtaken and state.fell is basis.fell):
                 state.behind = False
+
+    def _take_changes(self, instance: M, basis: _Basis, item: dict[str, Any]) -> None:
+        """Gives ``instance`` what an unversioned put changed, whose answer comes after that of another write.
+
+        That one's item may be the newer one, and the put stored the item that it was made on: it counts as an update
+        of the attributes that it changed. When both changed one, nothing tells which value is the later one.
+        """
+        schema = self.schema
+        state = schema.state(instance)
+        assert state is not None
+        now, base = state.last or {}, basis.base or {}
+        computed = schema._computed_attributes
+        changed = [
+            name for name in base.keys() | item.keys() if name not in computed and not _same_stored(item, base, name)
+        ]
+        behind = any(not _same_stored(now, item, name) and not _same_stored(now, base, name) for name in changed)
+        merged = {name: value for name, value in now.items() if name not in changed}
+        merged |= {name: item[name] for name in changed if name in item}
+        kept, behind = self._kept(instance, basis), behind or state.behind
+        self._assign_written(instance, merged, "save")
+        for name, value in kept.items():
+            schema.adapter.set(instance, name, value)
+        if behind:
+            self._fall_behind(instance)
 
     @staticmethod
     def _guarded(old: Mapping[str, Any], specs: Iterable[FieldSpec]) -> dict[str, Any]:

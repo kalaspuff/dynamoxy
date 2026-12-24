@@ -1913,11 +1913,11 @@ async def test_a_save_answered_after_an_update_is_seen_by_a_call_that_was_applie
     other_answers.set()
     await calling
     remove()
-    # Two updates and the save changed clicks at once: which one is the last, nothing tells.
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError) if other == "update" else contextlib.nullcontext():
-        await tallies.save(tally)
+    # The first save undid the updates that it did not know, and the next one stores all of it.
+    await tallies.save(tally)
     stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
     assert stored.views == 1
+    assert stored.clicks == (2 if other == "update" else 1)
 
 
 async def test_two_calls_that_settle_one_cut_write_leave_a_versioned_instance_the_values_of_its_version(
