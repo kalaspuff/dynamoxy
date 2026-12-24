@@ -327,25 +327,56 @@ def test_histories_of_instances_lose_and_repeat_nothing(
     assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100
 
 
+async def shared(seed: str, steps: int, rate: float, ended: collections.Counter[str]) -> list[str]:
+    """A round of tasks that share instances: what it says was lost, repeated or misreported."""
+    async with (
+        testing.memory_client(tables=BOARDS, retry=dynamoxy.RetryPolicy.none()) as client,
+        testing.memory_client(store=client.store) as direct,
+    ):
+        result = await run_shared(client, direct, seed=seed, steps=steps, rate=rate)
+        tally = result.tally
+        ended.update(done=tally.done, refused=tally.refused, unknown=tally.unknown, cancelled=tally.cancelled)
+        return result.violations
+
+
+#: Rounds that lost a write before ADR 0066, or while it was made. Some do so in a part of their runs only.
+LOST = [
+    pytest.param(
+        "20379005", 4, 0.45, id="a save on an earlier write took a put called before it for its own (version)"
+    ),
+    pytest.param("888756863", 3, 0.45, id="an answer ended a later attempt with the same token"),
+    pytest.param("300053455", 12, 0.1, id="the same, of a transaction"),
+    pytest.param("20225744", 16, 0.45, id="the same, of a transaction that is saved after"),
+    pytest.param("20200952", 16, 0.45, id="an update arrived after a refresh"),
+    pytest.param("905140", 4, 0.25, id="an update arrived after a later call was answered"),
+    pytest.param("500026202", 3, 0.45, id="an update arrived after a patch that wrote nothing (version, put)"),
+    pytest.param("472228185", 6, 0.1, id="an answer replaced what a transaction was to save"),
+    pytest.param("565676993", 12, 0.1, id="the same, of another transaction"),
+    pytest.param("300002872", 12, 0.25, id="a refresh replaced what a transaction was to save"),
+    pytest.param("10000953", 16, 0.45, id="a repeated put, compared with what the instance held since"),
+    pytest.param("20001822", 12, 0.1, id="a repeated save, compared with what the instance held since"),
+    pytest.param("20005744", 6, 0.1, id="a save on an earlier write did not count as an answer"),
+    pytest.param("80001846", 12, 0.25, id="a repeat with a token forgot a write that was stored still"),
+    pytest.param("200002320", 12, 0.45, id="a repeat with a token forgot what an earlier attempt was made on"),
+    pytest.param("500002969", 16, 0.45, id="a put after an update of an item that was deleted and created again"),
+]
+
+
+@pytest.mark.parametrize(("seed", "steps", "rate"), LOST)
+def test_tasks_that_shared_instances_and_lost_a_write_lose_none(seed: str, steps: int, rate: float) -> None:
+    for _ in range(10):
+        assert not loops.run_alone(shared(seed, steps, rate, collections.Counter()))
+
+
 @pytest.mark.timeout(900 if LONG else 180)
 def test_tasks_that_share_instances_lose_and_repeat_nothing(capsys: pytest.CaptureFixture[str]) -> None:
     """Three tasks write the same instances at once, in every way, with calls that are cut and tokens given again."""
     ended: collections.Counter[str] = collections.Counter()
 
-    async def run(seed: str, rate: float, steps: int) -> list[str]:
-        async with (
-            testing.memory_client(tables=BOARDS, retry=dynamoxy.RetryPolicy.none()) as client,
-            testing.memory_client(store=client.store) as direct,
-        ):
-            result = await run_shared(client, direct, seed=seed, steps=steps, rate=rate)
-            tally = result.tally
-            ended.update(done=tally.done, refused=tally.refused, unknown=tally.unknown, cancelled=tally.cancelled)
-            return result.violations
-
     for number in range(10_000 if LONG else 400):
         seed, rate = str(random.randrange(10**9) if LONG else number), (0.1, 0.25, 0.45)[number % 3]
         steps = (3, 6, 12)[number // 3 % 3]
-        violations = loops.run_alone(run(seed, rate, steps))
+        violations = loops.run_alone(shared(seed, steps, rate, ended))
         assert not violations, f"run_shared(seed={seed!r}, steps={steps}, rate={rate}): {violations[:3]}"
         capsys.readouterr()
     assert min(ended[outcome] for outcome in ("done", "refused", "unknown", "cancelled")) > 100
