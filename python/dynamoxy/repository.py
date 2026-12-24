@@ -988,14 +988,15 @@ class Repository[M]:
         key = self.schema.key_values(stored) if stored is not None else self._target_key(instance)
         state = self.schema.state(instance)
         pending = list(state.pending or ()) if state is not None else []
-        overtaken = False
-        for _ in range(_REPLANS):
+        reads = 0
+        while True:
             held = (state.stored, state.reads, state.pending) if state is not None else None
             item = await self._get_raw(key, consistent=consistent)
             # Another task that shares the instance wrote it meanwhile (answered, or cut): what was read may be
             # older, and older values must not replace what the instance holds. It is read again.
             overtaken = state is not None and held != (state.stored, state.reads, state.pending)
-            if not overtaken:
+            reads += 1
+            if not overtaken or reads >= _REPLANS:
                 break
         if item is None or self._not_own(item):
             if consistent and state is not None and len(state.pending or ()) >= _PENDING_WRITES:
