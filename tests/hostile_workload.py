@@ -2014,6 +2014,7 @@ class SharedRound:
                 if not write.applied[number] and not missed:
                     self.problem(f"{write} was answered, and did not change item {number}")
         for holder in write.holders:
+            holder.cut.discard(write.name)  # its task was told
             if holder.mixed:
                 continue
             state = self.repository.schema.state(holder.instance)
@@ -2022,7 +2023,6 @@ class SharedRound:
             if whole and write.kind not in self.WHOLE and not state.behind:
                 self.learn(holder)
             if write.kind in self.UPDATES:
-                holder.cut.discard(write.name)
                 if write.name in self.held(holder):
                     holder.entries.add(write.name)
                 elif call.alone and not state.behind and self.kept(call, holder.number):
