@@ -8,6 +8,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Performance
+
+- `hydrate()` and other calls that compare many keys with a number in them take less time: about 10% less for `hydrate()` of 100 items.
+
 ## [0.10.0] - 2026-12-24
 
 This release is about services that run for a long time and write a lot at once. AWS credentials are renewed ahead of time
