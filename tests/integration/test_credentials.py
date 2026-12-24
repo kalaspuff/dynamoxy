@@ -752,13 +752,13 @@ async def test_a_failed_renewal_is_an_event_without_anything_the_source_said(
 async def test_a_client_whose_logs_and_hooks_want_no_events_renews_all_the_same(
     environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
 ) -> None:
-    aws.lifetime = 4.0
+    aws.lifetime = 8.0
     environment.use_container()
     async with connect(dynamodb, logging=dynamoxy.LoggingConfig(enabled=False)) as client:
         table = client.table("notes")
         await table.get({"id": "a"})
-        aws.mode = "down"
-        await wait_until_calls_see(table, lambda: aws.requests.count(f"GET /creds?id={SECRET}") >= 4)
+        aws.mode = "denied"  # which the SDK does not ask again for by itself
+        await wait_until_calls_see(table, lambda: aws.requests.count(f"GET /creds?id={SECRET}") >= 2)
         # Who starts to listen in the outage hears of its end only if it was told of it.
         with testing.capture_events(client, "credentials.*") as events:
             aws.mode = "ok"
