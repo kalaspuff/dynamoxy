@@ -30,6 +30,10 @@ One rule says what an instance holds after a write:
   document that is changed in place counts too. `dynamoxy.changes()` lists the changes.
 * **A write stores** the whole instance if it is a `create()`, `put()` or `save()`, and the attributes that its actions name if it is an
   `update()` or `patch()`. A field that was assigned again after the call is a change still.
+* **A write that was cut may be stored.** What was assigned after its call is a change therefore, also a value that is the one of the item that the
+  instance was given: the stored item may hold the write's. Of several writes of a field, the last decides (`_Basis.at`). Only a value that is the
+  one the instance held as the write was called is none: nothing tells it from one that was never assigned.
+* **An answer ends the changes that its write stored or replaced**, also when the instance cannot take the item that comes with it.
 
 So an answered `update()` keeps what was assigned to other fields, the instance shows the stored item with it, and the next `save()` stores it.
 The same holds for `patch()`, `update(token=)` and the updates of a transaction. From the rule follows:
@@ -49,9 +53,12 @@ What tells that values belong together, when tasks share an instance:
 
 * With a `version()`, changes go on top of an item only if it follows, by the instance's own writes, from the item that they were made
   on. Otherwise the instance is behind its item (`ModelState.behind`), or the write is a conflict.
+  So it is with what was assigned after a `create()` that was cut, when an update finds an item which is not that one's.
   An instance of a projection holds no version. Its changes go on top unless another writer changed a field that the projection read (`ModelState.read`).
 * Without one, they go on top of any item. The answers of two updates come in any order: the one that holds what the other set is the newer item. If neither
   does, the instance takes over what this update set. If both set one attribute to different values, nothing tells their order, and the instance is behind its item.
+  A put whose answer comes after that of another write counts as an update of the attributes that it changed (`_take_changes`): the rest of its item may be
+  older than what the instance holds, and the next `save()` would take it back.
 * An answer ends the cut writes that its write knew of when it was planned, attempt by attempt: another attempt with the same token that was cut
   meanwhile stays pending. Without a `version()` an update that an answer did not find may still arrive (`_WritePlan.late`), and so it may with
   one after a read, which gives the item no other version. The next put names it in its condition, and is made on its item if it did arrive.
@@ -61,7 +68,7 @@ What tells that values belong together, when tasks share an instance:
   to drop changes, and for an update that sets the same field, while the save waits for a hook or for earlier steps of its transaction. An update of
   other fields no longer drops anything.
 
-`tests/integration/test_every_sequence.py` compares all sequences of three calls on one instance with a plain model of this rule,
+`tests/integration/test_every_sequence.py` compares all sequences of three calls on one instance, and those of five that follow cut calls, with a plain model of this rule,
 `tests/invariants.py` predicts by it, and `run_shared()` in `tests/hostile_workload.py` judges tasks that share instances by their journal.
 
 ## Alternatives
@@ -71,16 +78,19 @@ What tells that values belong together, when tasks share an instance:
 * **Record the fields that are assigned.** It is cheaper than comparing, but does not see a change in place, and hooks assign fields as
   the application does.
 * **Merge a change with an update that changes a part of the same value.** It needs a rule for each action, and a wrong one stores a value that nobody asked for.
+* **Read the item before each write that follows a cut one.** It would settle every doubt, for a request more on each of these calls, and another writer
+  may write between the two.
 * **Go on case by case.** Five rounds of review and soak each found another case.
 
 ## Consequences
 
 * Code that relied on `update()` to drop changes has to call `refresh()`. Code that assigns a value and counts it in the store as well, with
   a different result, gets an error where one of the two was lost before.
+* Two kinds of code store wrong data without an error, and nothing can tell them from code that is right: values put on an instance that were not checked, of which an
+  update stores the allowed ones, and a field masked for display. A later `save()` of the instance stores them. The upgrade notes name both.
 * An update of an instance compares its fields with the item once it is answered. Most hold the item's own objects and take no encoding; lists, sets,
-  maps and documents are encoded. That is about 3 µs, or 6% of an `update()` of an instance on the in-memory backend. Puts and transactions
-  take 2 to 10% fewer instructions than before, as they copy no values any more unless they are cut.
-* A model without a `version()` keeps up to 20 updates that were cut and may still arrive. The puts that follow name their write ids in
-  the condition.
+  maps and documents are compared or encoded. On the in-memory backend, for a model of ten fields with a list and a map, @COST@
+* A model without a `version()` keeps up to 20 updates that were cut and may still arrive, beside the last 20 writes whose outcome is unknown. The puts that
+  follow name their write ids in the condition. Each keeps the values that it was called with and none of the writes before it, about 3 KiB.
 * What no client can tell stays: a cut `put()` that arrives after later writes replaces them, and of two updates at once that were both cut
   and applied, only the later one is recognized.

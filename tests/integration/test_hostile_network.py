@@ -359,6 +359,9 @@ LOST = [
     pytest.param("80001846", 12, 0.25, id="a repeat with a token forgot a write that was stored still"),
     pytest.param("200002320", 12, 0.45, id="a repeat with a token forgot what an earlier attempt was made on"),
     pytest.param("500002969", 16, 0.45, id="a put after an update of an item that was deleted and created again"),
+    pytest.param("1400006437", 16, 0.25, id="a save after a cut create and an update of another's item (version)"),
+    pytest.param("1200030562", 12, 0.45, id="the same, of an instance that was put again"),
+    pytest.param("1300040715", 16, 0.45, id="an update with a token of another's item after a cut create"),
 ]
 
 

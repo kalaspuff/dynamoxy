@@ -645,3 +645,23 @@ async def test_a_number_that_becomes_true_is_a_change(
     now = (await options.get_or_raise(Options.user_id.eq("u1"), consistent=True)).values["dark"]
     value = now[0] if nested else now
     assert (value, isinstance(value, bool)) == (then, isinstance(then, bool))
+
+
+@pytest.mark.parametrize("write", [by_update, by_token, by_transaction])
+async def test_what_a_before_update_hook_assigns_is_stored_by_the_next_save(
+    client: dynamoxy.Client, write: Write
+) -> None:
+    class Stamped(Profile, table="unsaved-stamped-profiles"):
+        @dynamoxy.before_update
+        def stamp(self) -> None:
+            self.city = "from the hook"
+
+    await client.create_tables(Stamped)
+    users = client.model(Stamped)
+    user = await created(users)
+    await write(client, users, user)
+    assert (user.city, (await stored(users)).city) == ("from the hook", "")
+    await users.save(user)
+    assert (await stored(users)).city == "from the hook"
+    await users.update(user, Stamped.city.set("from the update"))
+    assert (user.city, (await stored(users)).city) == ("from the update", "from the update")

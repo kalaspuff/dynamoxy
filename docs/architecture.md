@@ -129,7 +129,8 @@ is the item that it was given last, `ModelState.given` the values that came with
 
 - **`_Basis`** is made as a write is called: the item that the instance holds, and which attributes the write stores (`stores`; `None`: all of them).
 - **`_take()`** gives an instance the item that a write left, or that a later call found, and puts back what `_kept()` says the write did not store. It
-  also decides when the answers of tasks that share the instance leave it behind its item. `_apply()` is the shorter way of a put, whose values the instance holds.
+  also decides when the answers of tasks that share the instance leave it behind its item. `_apply()` is the shorter way of a put, whose values the instance holds. Without a version,
+  `_take_changes()` gives it only what the put changed when another answer came first. An answer whose item is not taken ends the changes that it stored (`_end_changes()`).
 - **`_View`** is what a call writes on when it finds an earlier write of its instance stored: that write's item with the changes on top, in an instance of its own.
   The application's instance is not touched before the call is answered.
 - **`ModelState.pending`** lists the writes whose outcome is unknown, each with its basis. `_end_pending()` ends those that an answered write knew of; an update that may

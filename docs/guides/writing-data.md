@@ -253,6 +253,13 @@ This holds for `update(token=...)` and for the updates of a transaction too. Whe
   (`VersionConflictError` with a `version()`) and names the field: `save()` the instance first, or `refresh()` it to drop your change. Nothing is refused when
   the instance already holds what the update makes of the stored value.
 
+So do not put values on an instance that must not be stored. Two kinds of code did so safely while an update dropped them, and now store them
+with the next `save()` of that instance:
+
+- **Input that is not checked yet**: `user.status = form["status"]` for all fields, then an `update()` of the allowed ones. Use
+  [`patch()` with `fields=`](#partial-updates-from-a-dict), which refuses any other field and assigns nothing.
+- **A value changed for display**: `user.email = "***"`. Change a copy (`user.copy()`), or what you show.
+
 A `refresh()` drops your changes: the instance is the stored item then. An instance that you made yourself and never wrote or read, such as
 `User(user_id="u1", ...)`, has no item to compare with. It is an address for `update()`, whose answer replaces all of it.
 

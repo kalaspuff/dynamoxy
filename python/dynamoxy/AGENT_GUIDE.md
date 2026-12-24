@@ -315,7 +315,7 @@ class Booking(dynamoxy.Model, table="bookings"):
 
 The other hook points are `before_update`, `before_delete` and `after_delete`; all but `after_load` may
 be async. Hooks run in repositories and transactions alike; writes by key run none. `before_update` hooks
-can abort, but the update only writes its actions, so changes they make to the instance are not stored. `after_*`
+can abort, but the update only writes its actions: what they assign to the instance stays in it, and the next `save()` stores it. `after_*`
 hooks run when the write is done: a dynamoxy error of one reaches the caller as `AfterHookError`
 (never `.retryable`; `.error` is the hook's), so don't make the write again; your own exceptions
 pass through. Around a failed `before_*` hook you get the hook's error, and the write was not made.

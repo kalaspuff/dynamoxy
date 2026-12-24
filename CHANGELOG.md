@@ -13,8 +13,17 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - **An `update()` or `patch()` of an instance keeps what you assigned to it and did not save**, in every field that it did not write itself, and the
   next `save()` stores it ([#505](https://github.com/kalaspuff/dynamoxy/issues/505), [ADR 0066](docs/adr/0066-an-instance-is-an-item-and-the-changes-on-top.md)).
   The answer replaced those values before, without an error: `user.name = "Ada"`, `await users.update(user, User.logins.add(1))` and
-  `await users.save(user)` stored no name. The same holds for `update(token=)` and for the updates of a transaction. Two things to look for:
-  - Code that relied on `update()` to drop assigned values has to call `refresh()`, which still does.
+  `await users.save(user)` stored no name. The same holds for `update(token=)` and for the updates of a transaction.
+  **Two kinds of code store wrong data now, without an error.** Look for instances that are given values which must not be stored, then updated, and saved later:
+  - **Unchecked input**: `user.status, user.name = form["status"], form["name"]`, then `users.update(user, User.name.set(user.name))` as only the name may be
+    changed, and a `users.save(user)` for another reason stores `status="admin"`. Use `patch(user, form, fields=[User.name])`,
+    which refuses any other field.
+  - **A field masked for display**: `user.email = "***"`, then an `update()` that counts the visit, and a later `save()` stores the mask. Mask a
+    `user.copy()`, or the response.
+
+  Other code to look for:
+  - Code that relied on `update()` to drop assigned values, or returned the instance as the stored state, has to call `refresh()`, which still drops them.
+  - What a `before_update` hook assigns to the instance is stored by its next `save()`.
   - An action that changes a part of a value that you assigned or changed in place and did not save (`add()`, `append()`, a member of a map) raises
     `ConditionalCheckFailedError`, or `VersionConflictError` with a `version()`, before anything is sent. One of the two changes was lost before.
     `save()` first, or `refresh()`. An action that replaces the value (`set()`, `remove()`, every field of a `patch()`) wins over the assignment, as before.
@@ -23,8 +32,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 - Answered writes that a later call could lose or take back when tasks share an instance and calls are cut
   ([#507](https://github.com/kalaspuff/dynamoxy/issues/507)): a `save()` of a model with a `version()` that was answered and had stored nothing, an
-  attempt with a token that was forgotten once another attempt was answered, and a cut `update()` that a `put()` took back. What an instance holds after a
-  write is one rule now, in place of one for each case.
+  attempt with a token that was forgotten once another attempt was answered, and a cut `update()` that a `put()` took back. Without a `version()`, a
+  `save()` answered after another task's `update()` no longer takes the update out of the instance, so that the next `save()` keeps it. What an instance
+  holds after a write is one rule now, in place of one for each case.
+- A value that is set back to the stored one after a `save()` was cut is stored by the next `save()` after an `update()` too: the item may hold the other one.
 - A `before_save` hook may `update()` another field of the instance during a `patch()` or `rewrite()`.
 
 ## [0.10.0] - Unreleased
