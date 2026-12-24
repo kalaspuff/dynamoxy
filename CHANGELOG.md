@@ -18,7 +18,7 @@ It has breaking changes: read [Upgrading](CHANGELOG.md#upgrading-to-0100) first.
 ### Upgrading to 0.10.0
 
 These notes start from 0.9.1. From 0.8, follow [those of 0.9.0](CHANGELOG.md#upgrading-to-090) first, all but its step 5, which is step 1 here.
-No migration is needed, but for the keys that the next list names last: items, guard items, versions, cursors and pickled instances of 0.9.1 and 0.10.0 are the same and
+No migration is needed: items, guard items, versions, cursors and pickled instances of 0.9.1 and 0.10.0 are the same and
 were read by each other, and both can work on one table while you deploy, or roll back.
 
 #### What changes in 0.10.0 without an error
@@ -41,15 +41,6 @@ were read by each other, and both can work on one table while you deploy, or rol
   - Elsewhere you can take up the codec, once no 0.9.1 process is left, as these read ISO text of the new writes but no numbers. A `DateTimeCodec` reads
     the stored form, and a codec of your own must do so itself, but filters, conditions and index queries match the new form only: rewrite
     the items with `await notes.rewrite(lambda note: note, keep_updated_at=True)`.
-- **Two kinds of values give another key**, so `get()` does not find an item that 0.9.1 stored under the old one. Only a key made of such a field,
-  itself or by a template, is concerned, the table's or an index's:
-  - A `timedelta`, in a process that lowered `decimal.getcontext().prec`. At 6 digits, 400 days and 5 seconds were stored as `34560000`, or as
-    `EVERY#3.45600E+7` by `template="EVERY#{every}"`. They are `34560005` and `EVERY#34560005` now, as in any other process always.
-  - A `Decimal` of a subclass that writes another number than it is, such as a rounded one: by its `__str__` where the field itself is the
-    key, by its `__format__` in a template.
-
-  A process that has neither needs nothing here. Otherwise write such items under their new keys once no 0.9.1 process is left, and delete the
-  old ones. Take the exact values from your own data: the stored field was rounded as the key was, but for a subclass with a `__format__` alone.
 
 #### Before the deploy of 0.10.0
 
@@ -116,9 +107,7 @@ never done: check the stored items before you turn it on, as `unique` needs guar
   `codec=` and `UseCodec`);
 - `unique`, `immutable`, `created_at()`, `updated_at()`, `version()`, `ttl()` and keys in a `Document` or a pydantic model that is nested in an item;
 - `min_length`, `max_length` and `pattern` of a number or time, and constraints, `validators` and `immutable` of a field with a `template`;
-- a codec of a `ttl()` field that does not store epoch seconds, or does not say so with `dynamo_type = "N"`, `created_at()` of a type that is not `datetime`, and `default` with `default_factory`;
-- an `Enum` with two members that are stored alike (`0.1` and `Decimal("0.1")`): give them values that differ. A member whose value is `None` is
-  refused in a field `Kind | None` as it is written.
+- a codec of a `ttl()` field that does not store epoch seconds, or does not say so with `dynamo_type = "N"`, `created_at()` of a type that is not `datetime`, and `default` with `default_factory`.
 
 **7. Declare each table once, if your application creates its tables** (`client.create_tables()`, `ensure_tables()`, `table.create()`). They raise
 `TypeError` where models of one table contradict each other, which can stop a service that calls `ensure_tables()` as it starts. The message names the
@@ -176,8 +165,6 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - **Breaking:** a marker or an option of a field that would have no effect raises `TypeError` instead of being ignored: a `Unique()` inside `| None`, say, left a
   field without its guard items ([what is refused](CHANGELOG.md#before-the-deploy-of-0100),
   [ADR 0065](docs/adr/0065-an-option-works-or-raises.md)).
-- **Breaking:** an `Enum` whose members DynamoDB stores alike (`0.1` and `Decimal("0.1")`, `(1, 2)` and `[1, 2]`) raises `TypeError` when the model is first
-  used, since one member read back as the other. A field `Kind | None` refuses a member whose value is `None`, which read back as no member.
 - **Breaking:** `create_tables()`, `ensure_tables()` and `table.create()` raise `TypeError`, before they send anything, when two keys (of indexes that
   models of one table declare, say) use one attribute with different types, or when two models give one index different `throughput=`. The last one
   won: the table was created with its type, and refused the items of the other model ([what to change](CHANGELOG.md#before-the-deploy-of-0100)).
@@ -240,13 +227,6 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - The in-memory backend answers as DynamoDB did on 2026-12-24: it takes an update whose value comes within a few bytes of 400 KB when the
   item stays under it, counts an expression toward a transaction's 4 MB as its text and its values, lets items of exactly 1 MiB reach the
   limit of a partition in `BatchGetItem`, and leaves the token of a transaction unused when a put gives an index key the wrong type.
-- **The application's `decimal` context no longer changes what is stored or read.** In a process that set `decimal.getcontext().prec = 6`, a `timedelta` was
-  rounded to six digits as it was stored, without an error, and so was one read back, and a time stored as an epoch number with a fraction. So was an amount given to `decrement()`.
-- A `Decimal` of a subclass that writes itself in its own way (rounded, with a currency) is stored as its number. Its text was stored, `Money("1.005")` as `1.00`, say. A key template that reads
-  such a field renders the number too, not what its `__format__` gives ([keys that change](CHANGELOG.md#what-changes-in-0100-without-an-error)).
-- **An `Enum` whose values are floats, tuples or maps can be read.** Members such as `RATE = 0.1` or `PAIR = (1, 2)` were stored, and every read of the item raised
-  `ItemDecodeError`; items stored so can be read now.
-- A `memoryview` that was released raises `ValidationError` as other values that cannot be stored do, instead of `ValueError`.
 - **PartiQL of the in-memory backend follows DynamoDB in what it took, refused or returned otherwise**, so that a test on it finds what fails in production.
   `SELECT m.a` returns the value under `a`, not in a nested `m`. `NOT IN`, `NOT BETWEEN`, `IS STRING` and `RETURNING MODIFIED NEW *` work. `ORDER BY` of the
   partition key alone reads the sort key in descending order. Refused are operands and keys of the wrong type, reversed `BETWEEN` bounds,
