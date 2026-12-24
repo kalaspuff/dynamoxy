@@ -2408,6 +2408,20 @@ class Repository[M]:
             write.snapshot = values
             write.planned_on = state.reads if state is not None else None
 
+    def _keep_called(self, first: _WritePlan, again: _WritePlan) -> None:
+        """Gives the update planned ``again`` the values that its call's ``first`` plan was made with.
+
+        What another task assigned to the instance between the two is a change since the call; what its
+        answer or read gave the instance is not, and stays the value of the later plan.
+        """
+        if first.called is None or again.called is None:
+            return
+        if again.planned_on is first.planned_on:
+            again.called = first.called
+            return
+        for name in self._unsaved(self._copied_values(again.owner)):
+            again.called[name] = first.called[name]
+
     def _copied_values(self, instance: M) -> _Snapshot:
         """Deep copies of the instance's field values, by name."""
         adapter, state = self.schema.adapter, self.schema.state(instance)
@@ -3941,6 +3955,12 @@ class Repository[M]:
         instance_state = self.schema.state(own) if own is not None else None
         pending = list(instance_state.pending or ()) if instance_state is not None else []
         write = await self._plan_update(target, actions, condition, upsert, standalone=True, hooked=settling)
+
+        async def replan() -> _WritePlan:
+            planned = await self._plan_update(target, actions, condition, upsert, standalone=True, fresh=True)
+            self._keep_called(sent[0], planned)
+            return planned
+
         if puts is not None:
             write.puts = puts
         sent = [write]
@@ -3954,7 +3974,7 @@ class Repository[M]:
         try:
             write, attributes = await self._execute_replanning(
                 sent,
-                lambda: self._plan_update(target, actions, condition, upsert, standalone=True, fresh=True),
+                replan,
                 refuse=lambda write: upsert and write.stale,
                 settled=lambda item: self._own_pending(pending, item) is not None,
             )

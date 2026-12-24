@@ -827,6 +827,7 @@ class NamedTally(Model, table="shared-named-tallies"):
     tally_id: Attr[str] = partition_key()
     name: Attr[str] = field(unique=True)
     clicks: Attr[int] = field(default=0)
+    views: Attr[int] = field(default=0)
 
 
 @pytest.mark.parametrize("model", [Tally, RuledTally, VersionedTally])
@@ -1492,3 +1493,39 @@ async def test_a_field_assigned_while_a_put_is_planned_again_is_stored_by_the_ne
     await names.save(held)
     stored = await names.get_or_raise(VersionedName.name_id.eq("n1"), consistent=True)
     assert (stored.views, stored.clicks, stored.name) == (1, 2, "first")
+
+
+@pytest.mark.parametrize("answered", [False, True])
+async def test_a_field_assigned_while_an_update_is_planned_again_is_stored_by_the_next_save(
+    client: dynamoxy.Client, answered: bool
+) -> None:
+    """The update sets that field too; ``answered``: another update of the instance is answered in between."""
+    await client.create_tables(NamedTally)
+    tallies = client.model(NamedTally)
+    held = await tallies.create(NamedTally(tally_id="t1", name="first"))
+    await tallies.update(NamedTally.tally_id.eq("t1"), NamedTally.name.set("second"))  # another application
+    attempts = 0
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal attempts
+        if request.operation != "TransactWriteItems":
+            return await call_next(request)
+        attempts += 1
+        if attempts == 1:
+            try:
+                return await call_next(request)  # refused: the unique value is another one, so it is planned again
+            finally:
+                if answered:
+                    await tallies.update(held, NamedTally.views.set(7))
+                held.clicks = 9  # another task's
+        await call_next(request)
+        raise asyncio.CancelledError  # applied, and cut
+
+    remove = client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(held, NamedTally.name.set("third"), NamedTally.clicks.set(5))
+    remove()
+    assert attempts == 2
+    await tallies.save(held)
+    stored = await tallies.get_or_raise(NamedTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.name, stored.clicks, stored.views) == ("third", 9, 7 if answered else 0)
