@@ -540,6 +540,7 @@ Of PartiQL, `tests/integration/test_partiql_differential.py` leaves these out (i
 | operands of the wrong type, `BETWEEN` bounds reversed or of two types, overlapping paths, an attribute selected twice | refused before anything is read | the condition fails first, or accepted |
 | `pk IN ['a', 'a']`, `sk = 1 OR sk < 5` of one partition, a key compared with a value of another type | refused in a read by key | accepted |
 | the same `IN` in a scan (`... AND size(pk) > 0`) | runs | refused |
+| `pk = ? AND (a = 1 OR sk <> ?)` of a `SELECT` | runs (`NOT sk = ?` there is refused) | refused, as `NOT sk = ?` is |
 | `ORDER BY pk, sk` | sorts by both | refused: takes one key |
 | `ORDER BY` without a `WHERE` clause that names the partition key, or by another attribute | refused | sorts |
 | `ORDER BY pk` alone | each partition in descending order of the sort key | ascending |
