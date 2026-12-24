@@ -15,6 +15,10 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 - A sync event hook that raises `asyncio.CancelledError` no longer fails the call it is told of, which may have been applied.
 - A cancelled call shows in OpenTelemetry's metrics and in `dynamoxy.collect()`, and its span has the `error.type` `CancelledError`: it was left out
   of the first two, and its span read as a success.
+- **Restores and changes of a table are waited for up to an hour**: `restore_backup()` and `restore_to()`, which take a `timeout=` now, `add_index()`,
+  `delete_index()`, `update_settings()`, `ensure_tables()`, and `delete_table()` while a change is in progress. They gave up after 300 seconds with a
+  retryable error, while DynamoDB went on: it took up to 506 seconds to add an index to a table of one item. A restore made again was refused then, as the table exists.
+- Waiting for a table goes on after an outage of some seconds, rather than end with the first `DescribeTable` that fails after its retries.
 
 ### Performance
 
