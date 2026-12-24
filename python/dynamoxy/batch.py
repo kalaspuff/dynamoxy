@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Self, overload
 
 from dynamoxy._utils import MISSING, request_identity, stored_identity
 from dynamoxy.errors import check_item_size, unprocessed_items_error, validation_error
-from dynamoxy.repository import _Basis, note_batched
+from dynamoxy.repository import _Basis, note_loose
 from dynamoxy.schema import _unshared, bound_repository, key_model
 
 if TYPE_CHECKING:
@@ -145,7 +145,7 @@ class _Write:
     def doubt(self) -> None:
         """Notes on the instance that this put may have been applied, if it is still this item's."""
         if self.kind == "put" and self.instance is not None and self.is_of_its_instance():
-            note_batched(self.repository.schema.state(self.instance), self.basis)
+            note_loose(self.repository.schema.state(self.instance), self.basis)
 
     def finish(self) -> None:
         """Makes the instance what the write left, if it is still this item's.

@@ -33,7 +33,7 @@ One rule says what an instance holds after a write:
 * **A write that was cut may be stored.** What was assigned after its call is a change therefore, also a value that is the one of the item that the
   instance was given: the stored item may hold the write's. Of several writes of a field, the last decides (`_Basis.at`). Only a value that is the
   one the instance held as the write was called is none: nothing tells it from one that was never assigned.
-  Batch puts count too (`ModelState.batched`), until the instance gets another item. They check nothing, so that no later write settles them.
+  Batch puts count too, and answered updates whose item could not be read (`ModelState.loose`), until the instance gets another item. No later write settles these.
 * **An answer ends the changes that its write stored or replaced**, also when the instance cannot take the item that comes with it.
 
 So an answered `update()` keeps what was assigned to other fields, the instance shows the stored item with it, and the next `save()` stores it.

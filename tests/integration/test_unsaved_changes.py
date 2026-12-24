@@ -8,6 +8,7 @@ stays in it, and the next ``save()`` stores it (#505, ADR 0066). Sequences of ca
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import gc
 import pickle
@@ -912,3 +913,39 @@ async def test_a_value_that_a_cut_save_stored_on_the_item_of_a_cut_update_is_the
     await users.save(user)
     now = await stored(users)
     assert (now.name, now.city, now.logins) == ("Joan", "Lund", 1)
+
+
+@pytest.mark.parametrize(
+    ("model", "write"), [(Profile, by_token), (Profile, by_transaction), (VersionedProfile, by_token)]
+)
+async def test_what_an_update_stored_that_was_not_read_back_is_the_instances_own(
+    client: dynamoxy.Client, model: type[Profile], write: Write
+) -> None:
+    """The instance shows the old value until another update is answered. A later assignment is saved, not refused."""
+    await client.create_tables(model)
+    users = client.model(model)
+    user = await created(users)
+    reads, lost = iter((True, False)), True
+
+    async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal lost
+        if request.operation not in WRITTEN and next(reads, True) is False:
+            raise dynamoxy.InternalServerError("the read failed")
+        response = await call_next(request)
+        if lost and request.operation in WRITTEN:
+            lost = False
+            raise dynamoxy.WriteOutcomeUnknownError("the answer was lost")
+        return response
+
+    user.name = "Ada"
+    client.use(fail)
+    with contextlib.suppress(dynamoxy.DynamoxyError):  # one read tells that it was applied, and the next one fails
+        await write(client, users, user)
+    assert ((await stored(users)).logins, user.logins) == (3, 0)
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="refresh()"):
+        await users.save(user)
+    user.logins = 7
+    await users.update(user, model.city.set("Lund"))
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.city, now.logins) == ("Ada", "Lund", 7)
