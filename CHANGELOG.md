@@ -59,16 +59,16 @@ works in 0.9.1, so this change can be deployed first. Keys given as a `dict`, an
 
 - `before_save` hooks run in `put()`, and `before_delete` hooks in `delete()`. What they raise comes from there, and the item is not queued; it
   came from the flush. Handlers around the `async with` block still see it.
-- An `after_save` hook gets an instance of the item that was written, which is another object than the one you put when that was put again or
-  changed its key since.
+- An `after_save` hook gets the instance you put, with what you assigned to it after `put()`, although that was not written. Only when its key is another
+  one by then (it was put for another item) does the hook get another object, which holds the item as written.
 
 **3. Check who renews your AWS keys.** An application that writes new keys to `os.environ` (`AWS_ACCESS_KEY_ID`, a session token)
 while it runs creates a new client then: a connected client keeps the environment that it connected in, where 0.9.1 took new keys up within 15 minutes. Keys that a
 tool renews in `~/.aws/credentials`, and roles, container and instance credentials, need no change
 ([guide](docs/guides/deployment.md#credentials-in-production)).
 
-**4. Check key templates that read lists, maps or sets**, in fields annotated `Attr[Any]`, `list[...]`, `dict[...]` or `set[...]`. Few
-applications have one. Their text must not hold the template's separators (`#` in `"ENTRY#{value}"`), as text values must not since 0.9.0: `save()`,
+**4. Check key templates that read lists, maps or sets**, in fields annotated `Attr[Any]`, `JsonValue`, `list[...]`, `tuple[...]`, `dict[...]`,
+`set[...]` or `frozenset[...]`. Few applications have one. Their text must not hold the template's separators (`#` in `"ENTRY#{value}"`), as text values must not since 0.9.0: `save()`,
 `put()`, `create()` and reads by such a value raise `ValidationError`. `refused_values()` in [0.9.0's notes](CHANGELOG.md#before-the-deploy),
 run with 0.10.0, lists the stored ones, which can still be read by queries, updated and deleted. To go on storing them, name the field, which 0.9.1 knows too:
 `KeyTemplate("ENTRY#{value}", allow_separators=["value"])`.
@@ -77,6 +77,8 @@ run with 0.10.0, lists the stored ones, which can still be read by queries, upda
 
 - A call whose time ran out while it waited for credentials raises `CredentialsError`, not `TransportError`. Its `.retryable` is now true
   when the source was slow or down: retry on `.retryable` rather than on the class.
+- A call whose credentials DynamoDB refuses (expired, revoked, rotated) has them loaded again. When their source fails then, it raises
+  `CredentialsError`, where it raised `AccessDeniedError`: catch both. `AccessDeniedError` stays for new credentials that are refused too.
 - Refused values raise `ValidationError` where another exception escaped: a `RecursionError` for JSON nested too deep, a `TypeError` for a dict
   with a member that the nested document does not have, `decimal.InvalidOperation` for `Decimal("sNaN")`, `UnicodeEncodeError` for a lone surrogate
   given with a cursor. Stored JSON too deep to read is an `ItemDecodeError`.
