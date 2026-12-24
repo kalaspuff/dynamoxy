@@ -84,13 +84,15 @@ class Unchanged(Condition):
 
         And the conditions that an overridden ``save()`` added to the one it was given (``condition & other``).
         """
+        if condition is None:  # most writes
+            return None, ()
         parts = condition.parts if isinstance(condition, And) else (condition,)
         same = next((part for part in parts if isinstance(part, Unchanged)), None)
         if same is None or mode == "create" or same.written or state is None or state is not same.state:
             return None, ()
         if not repository.shares_table(same.edit.repository):
             return None, ()
-        return same, tuple(part for part in parts if part is not None and part is not same)
+        return same, tuple(part for part in parts if part is not same)
 
     def compile(self, builder: ExpressionBuilder) -> str:
         same = unchanged(self.edit.repository.schema, self.item)

@@ -340,7 +340,9 @@ def _drop_pending(state: ModelState, writes: Sequence[_WritePlan]) -> None:
     One that is not among them stays: another task that shares the instance was cut meanwhile, and only its
     own next call tells what became of it (ADR 0046).
     """
-    state.pending = [one for one in state.pending or () if not any(one.is_same(write) for write in writes)] or None
+    if state.pending is None:
+        return
+    state.pending = [one for one in state.pending if not any(one.is_same(write) for write in writes)] or None
 
 
 def _own_write(pending: list[_WritePlan], item: Any) -> _WritePlan | None:
@@ -382,7 +384,7 @@ class _WritePlan:
         mode: str,
         key: dict[str, Any],
         expected: Any,
-        apply: Any,
+        apply: Callable[[_WritePlan, dict[str, Any] | None, bool], Awaitable[None]],
         after: Any = None,
         *,
         upsert: bool = False,
@@ -405,7 +407,7 @@ class _WritePlan:
         # it returned; None in a transaction, when an update may read the item back unless not
         # `read`). after(): runs the after_* hooks. Separate, so that a transaction makes every
         # instance final before the first hook (or read-back) can be cancelled or fail.
-        self.apply = apply
+        self._apply = apply  # given the plan: a function that held it would make a cycle, for the garbage collector
         self.after = after
         self.upsert = upsert
         self.instance = instance
@@ -541,6 +543,10 @@ class _WritePlan:
             item is None
             or any(stored_identity(item.get(name)) != stored_identity(value) for name, value in guarded.items())
         )
+
+    def apply(self, attributes: dict[str, Any] | None, read: bool = True) -> Awaitable[None]:
+        """Makes the instance the item that the write left (see ``__init__``)."""
+        return self._apply(self, attributes, read)
 
     def note(self) -> None:
         """Tells its instance that the write was applied: a put that was queued before it would undo it."""
@@ -1867,7 +1873,7 @@ class Repository[M]:
         # The instance's values when a put of a transaction was called (copies), for settling it
         # later (ADR 0046); a put alone takes them only if it is kept pending (_WritePlan.keep_snapshot).
         snapshot = None if standalone else {name: _copied(schema.adapter.get(instance, name)) for name in schema.fields}
-        called = {name: schema.adapter.get(instance, name) for name in schema.fields} if standalone else None
+        called = schema.values(instance) if standalone else None
         if prepared is None:
             self._refuse_partial(instance, f"{mode}()")  # before any hook
             self._refuse_forgetting(instance, f"{mode}()", write_seed)
@@ -1944,7 +1950,7 @@ class Repository[M]:
         if schema.unique_fields:
             self._plan_guards(plan, old, item, key, schema.unique_fields)
 
-        async def apply(_: dict[str, Any] | None, read: bool = True) -> None:
+        async def apply(write: _WritePlan, _: dict[str, Any] | None, read: bool) -> None:
             write.note()
             self._apply(instance, changes, item, planned_on=planned_on)
 
@@ -2120,7 +2126,7 @@ class Repository[M]:
         if writes and schema.unique_fields:
             self._plan_guards(plan, base, item, key, schema.unique_fields)
 
-        async def apply(attributes: dict[str, Any] | None, read: bool = True) -> None:
+        async def apply(_: _WritePlan, attributes: dict[str, Any] | None, read: bool) -> None:
             if not writes:
                 return
             edited.written = True
@@ -2647,11 +2653,7 @@ class Repository[M]:
             if instance is not None and not standalone
             else None
         )
-        called = (
-            {name: adapter.get(instance, name) for name in schema.fields}
-            if instance is not None and standalone
-            else None
-        )
+        called = schema.values(instance) if instance is not None and standalone else None
         hooks = self.client.hooks
         if (
             changing
@@ -2966,7 +2968,7 @@ class Repository[M]:
             }
             self._plan_guards(plan, stored_old or {}, new_values, key, unique_touched)
 
-        async def apply(attributes: dict[str, Any] | None, read: bool = True) -> None:
+        async def apply(write: _WritePlan, attributes: dict[str, Any] | None, read: bool) -> None:
             if instance is None:
                 return
             if changing:
@@ -3901,7 +3903,7 @@ class Repository[M]:
         held = schema.state(instance) if instance is not None else None
         puts = held.puts if held is not None else 0
 
-        async def apply(_: dict[str, Any] | None, read: bool = True) -> None:
+        async def apply(write: _WritePlan, _: dict[str, Any] | None, read: bool) -> None:
             if instance is not None:
                 state = schema.state(instance)
                 if state is not None:

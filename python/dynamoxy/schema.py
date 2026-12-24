@@ -1189,6 +1189,7 @@ class ModelSchema:
         self.model = model
         self.options = options
         self.adapter = adapter
+        self.state: Callable[[Any], ModelState | None] = adapter.state  # the persistence state of an instance
         self.validators = validators
         self.hooks = hooks
         fields = _with_separators(fields)
@@ -1523,9 +1524,9 @@ class ModelSchema:
             ValidationError: The field, and what it keys (never the value).
         """
         owners = self._key_owners()
-        for attribute, value in item.items():
-            if (isinstance(value, (str, bytes)) and not value) and attribute in owners:
-                spec, keyed = owners[attribute]
+        for attribute, (spec, keyed) in owners.items():
+            value = item.get(attribute)
+            if not value and isinstance(value, (str, bytes)):
                 kind = "text" if isinstance(value, str) else "binary value"
                 hint = (
                     "give it a value"
@@ -1664,10 +1665,6 @@ class ModelSchema:
             return {name: stored.get(name) for name in self.fields}
         get = self.adapter.get
         return {name: get(instance, name) for name in self.fields}
-
-    def state(self, instance: Any) -> ModelState | None:
-        """The persistence state of an instance."""
-        return self.adapter.state(instance)
 
     def render_derived(self, values: Mapping[str, Any]) -> dict[str, Any]:
         """Values of derived (templated) fields for ``values``."""
