@@ -187,8 +187,13 @@ class Collection[M]:
 
         Give the partition key (``Order.pk.eq(...)``) or the fields of a model's key template
         (``Order.customer_id.eq("c1")``), as fields of any of the models. The key is made by the model whose
-        field is given when it can make one, as models may have partitions of different forms. ``consistent=True``
-        reads with strong consistency (not on global secondary indexes).
+        field is given, as models may have partitions of different forms, or, when its key needs other fields too, by
+        the first model that can make one. ``consistent=True`` reads with strong consistency (not on global secondary
+        indexes).
+
+        Raises:
+            ValidationError: The model whose field is given refuses the value.
+            ValueError: No model can make a key of the fields given.
         """
         named, owners = self._named_values(values, key_values, index)
         last_error: Exception | None = None
@@ -206,6 +211,8 @@ class Collection[M]:
             try:
                 value = schema._key_value(partition, remaining, [], used)
             except ValidationError as error:
+                if repository.model_class in owners:
+                    raise  # the model whose field was given refuses its value: another model's partition is not meant
                 refused = refused or error  # a value a model refuses: the error to raise if none fits
                 continue
             except ValueError as error:
@@ -252,7 +259,8 @@ class Collection[M]:
             path = value.path if type(value) is KeyValue else None
             if isinstance(path, FieldPath):
                 owner = path.model
-                found = next((model for model in self.models if issubclass(model, owner)), None)
+                heirs = [model for model in self.models if issubclass(model, owner)]
+                found = next((model for model in heirs if model is owner), next(iter(heirs), None))
                 if found is None:
                     names = ", ".join(model.__name__ for model in self.models)
                     raise ValueError(
