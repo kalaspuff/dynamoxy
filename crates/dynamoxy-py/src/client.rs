@@ -1253,8 +1253,7 @@ impl PyCoreClient {
         let request_items = as_dict(request_items)?
             .ok_or_else(|| PyTypeError::new_err("request_items must be a mapping of table name to write requests"))?;
         let mut items = BTreeMap::new();
-        for member in members(&request_items) {
-            let (table, requests) = member?;
+        for (table, requests) in members(&request_items) {
             let table: String = table.extract()?;
             let mut converted = Vec::new();
             for request in requests.try_iter()? {

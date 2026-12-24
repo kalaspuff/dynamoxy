@@ -180,31 +180,30 @@ class Changing(Mapping[str, Any]):
         return 1
 
 
-@pytest.mark.parametrize("change", ["added", "removed"])
-async def test_a_dict_that_changes_while_it_is_converted_is_refused(change: str) -> None:
+@pytest.mark.parametrize("change", ["added", "removed", "moved", "replaced"])
+@pytest.mark.parametrize("size", range(1, 12))  # Python packs a dict's members together at some sizes
+async def test_a_dict_that_changes_while_it_is_converted_is_taken_as_it_was(change: str, size: int) -> None:
     def item() -> dict[str, Any]:
         found: dict[str, Any] = {"note_id": "1", "sk": "1"}
 
         def changed() -> None:
-            if change == "removed":
-                found.pop("z", None)
-            else:
-                found[f"n{len(found)}"] = 1
+            if change in ("removed", "replaced"):
+                del found["n0"]
+            if change in ("added", "replaced"):
+                found["new"] = 1
+            if change == "moved":
+                for name in ("note_id", "n0"):
+                    found[name] = found.pop(name)
 
-        found.update({"m": Changing(changed), "z": 1})
+        found.update({"m": Changing(changed), **{f"n{number}": 1 for number in range(size)}})
         return found
 
-    ways: list[Callable[[dict[str, Any]], object]] = [
-        dynamoxy.to_wire,
-        item_size,
-        lambda value: dynamoxy.to_wire({"nested": [value]}),
-    ]
-    for way in ways:
-        with pytest.raises(dynamoxy.ValidationError, match="changed by another thread"):
-            way(item())
-    # The client copies the item first, and goes on after a refusal of one that is nested.
+    names = {"note_id", "sk", "m", *(f"n{number}" for number in range(size))}
+    assert dynamoxy.to_wire(item()).keys() == names
+    assert dynamoxy.to_wire({"nested": [item()]})["nested"]["L"][0]["M"].keys() == names
+    assert item_size(item()) == item_size(dict.fromkeys(names, 1) | {"note_id": "1", "sk": "1", "m": {"a": 1}})
     table = testing.memory_client(tables=[Note]).table("hostile-notes")
-    with pytest.raises(dynamoxy.ValidationError, match="changed by another thread"):
-        await table.put({"note_id": "1", "sk": "1", "m": item()})
-    await table.put(item())
-    assert await table.get({"note_id": "1", "sk": "1"}) is not None
+    await table.put({"note_id": "1", "sk": "1", "nested": item()})
+    stored = await table.get({"note_id": "1", "sk": "1"})
+    assert stored is not None
+    assert stored["nested"].keys() == names

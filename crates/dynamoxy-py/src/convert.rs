@@ -312,43 +312,17 @@ fn mixed_set(path: &ValuePath<'_>, value: &AttributeValue) -> PyErr {
     ))
 }
 
-/// The members of `dict`, as [`PyDict::iter`] gives them, which panics when the dict changes meanwhile:
-/// converting a value may run Python code, and with it another thread that writes to the dict. That
-/// is an error here, as it is in Python.
-pub fn members<'a, 'py>(
-    dict: &'a Bound<'py, PyDict>,
-) -> impl Iterator<Item = PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> + use<'a, 'py> {
-    let size = dict.len();
-    let mut pairs = Some(dict.iter());
-    let mut left = size;
-    std::iter::from_fn(move || {
-        let current = pairs.as_mut()?;
-        // Not one step more than the dict had members: the iterator panics there if keys were replaced.
-        let next = match (dict.len() == size, left) {
-            (true, 0) => None,
-            (true, _) => current.next(),
-            (false, _) => None,
-        };
-        match next {
-            Some(member) => {
-                left -= 1;
-                Some(Ok(member))
-            }
-            None => {
-                pairs = None;
-                (left > 0 || dict.len() != size).then(|| {
-                    Err(ValidationError::new_err("a dict was changed by another thread while it was converted"))
-                })
-            }
-        }
-    })
+/// The members of `dict` as they are now, taken before any of them is converted: that may run Python code,
+/// and with it another thread that changes the dict, which [`PyDict::iter`] panics on or leaves members
+/// out for.
+pub fn members<'py>(dict: &Bound<'py, PyDict>) -> Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    dict.iter().collect()
 }
 
 /// Converts the members of a map whose values are `depth` levels deep.
 fn dict_to_item(dict: &Bound<'_, PyDict>, path: &ValuePath<'_>, depth: usize) -> PyResult<Item> {
     let mut item = Item::new();
-    for (position, member) in members(dict).enumerate() {
-        let (key, value) = member?;
+    for (position, (key, value)) in members(dict).into_iter().enumerate() {
         let Ok(name) = key.cast::<PyString>() else {
             return Err(ValidationError::new_err(format!(
                 "{path}: attribute names must be str, got {}",
@@ -604,8 +578,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyStrMap {
         let invalid = || PyTypeError::new_err(format!("expected a mapping of str to str, got {}", type_name(&value)));
         let dict = as_dict(&value)?.ok_or_else(invalid)?;
         let mut map = BTreeMap::new();
-        for member in members(&dict) {
-            let (key, element) = member?;
+        for (key, element) in members(&dict) {
             let (Ok(key), Ok(element)) = (key.cast::<PyString>(), element.cast::<PyString>()) else {
                 return Err(invalid());
             };
@@ -627,8 +600,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyValues {
             PyTypeError::new_err("expression_attribute_values must be a mapping of placeholder to value")
         })?;
         let mut values = BTreeMap::new();
-        for member in members(&dict) {
-            let (key, element) = member?;
+        for (key, element) in members(&dict) {
             let key: String = key.extract()?;
             let converted = py_to_av(&element, &key)?;
             values.insert(key, converted);
@@ -1060,8 +1032,7 @@ impl<'py> ToWire<'py> {
         depth: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(self.py);
-        for (position, member) in members(dict).enumerate() {
-            let (key, value) = member?;
+        for (position, (key, value)) in members(dict).into_iter().enumerate() {
             let Ok(name) = key.cast::<PyString>() else {
                 return Err(ValidationError::new_err(format!(
                     "{path}: attribute names must be str, got {}",
@@ -1163,7 +1134,7 @@ fn wire_to_py<'py>(value: &Bound<'py, PyAny>, path: &ValuePath<'_>, depth: usize
     if dict.len() != 1 {
         return Err(invalid());
     }
-    let (kind, inner) = members(&dict).next().ok_or_else(invalid)??;
+    let (kind, inner) = dict.iter().next().ok_or_else(invalid)?;
     let kind = kind.cast_into::<PyString>().map_err(|_| invalid())?;
     let kind = kind.to_cow()?;
     let expected =
@@ -1252,8 +1223,7 @@ fn wire_item<'py>(value: &Bound<'py, PyAny>, path: &ValuePath<'_>, depth: usize)
     let dict =
         as_dict(value)?.ok_or_else(|| ValidationError::new_err(format!("{what} must be a mapping of typed values")))?;
     let out = PyDict::new(value.py());
-    for (position, member) in members(&dict).enumerate() {
-        let (name, value) = member?;
+    for (position, (name, value)) in members(&dict).into_iter().enumerate() {
         let Ok(name) = name.cast::<PyString>() else {
             return Err(ValidationError::new_err(format!(
                 "{what}: attribute names must be str, got {}",

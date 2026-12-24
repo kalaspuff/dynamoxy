@@ -41,8 +41,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   token. A stored number that is no number, and the digits of a `Decimal("NaN123")`, are left out too.
 - Values that raised something else than `ValidationError` raise it: a `JsonValue` or JSON value nested thousands of
   levels deep (`RecursionError`), `Decimal("sNaN")` in an update of an `Any` field (`decimal.InvalidOperation`), a dict for a nested document
-  with a member that is no field (`TypeError`), a cursor given with a key that holds a lone surrogate (`UnicodeEncodeError`), and a dict
-  that another thread changes while it is converted (a `PanicException`, which `except Exception` does not catch).
+  with a member that is no field (`TypeError`), and a cursor given with a key that holds a lone surrogate (`UnicodeEncodeError`).
+- A dict that another thread changes while it is converted is written as it was when its conversion began. The call raised a
+  `PanicException`, which `except Exception` does not catch.
 - JSON text stored too deep for Python to read is an `ItemDecodeError`, so `on_decode_error()` can pass over the item; it was a
   `RecursionError`.
 - A page that ends where it started, which a broken endpoint may answer, is an error instead of an endless read.
