@@ -162,6 +162,14 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   different values, their order is unknown, and the instance is behind its item. `updated_at()`, the write id and rendered
   attributes do not count, as every update sets them. The late answer of a `save()` is not compared: without a version, a save and another write at once are
   two writers, of which the last one wins in the table as well.
+* What an update stores is only what it sets, so when a `put()` or `save()` finds a cut update applied, two kinds of values are put on top of the
+  item it left: those assigned since the update was called, and those assigned before it that differ from the item the instance was
+  read as. (The first version compared with the values at the call only: what was assigned before a cut update was dropped, and `save()`
+  answered as if it had stored it.) What a read or another task's answer gave the instance since is no change of the application's, and
+  is not put on top: it would take back what the update did. Without a version, nothing tells then whether the instance's values or the
+  item found are newer, so the instance is behind its item and the write is refused. For the same reason a call that is cut puts the
+  instance back as it was only while no other task's answer has come. (An answered write was lost in each of these cases before; a soak of
+  tasks that share instances, `run_shared` in `tests/hostile_workload.py`, found them.)
 * "The fields changed since it was called" compare with a deep copy of the instance's fields
   taken when the write is kept pending, not on every call. A write alone keeps references to the
   values it was called with (cheap) and copies, as its call ends, the value it was called with

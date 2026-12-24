@@ -975,3 +975,37 @@ async def test_delete_many_does_not_report_an_item_that_another_task_wrote_meanw
     remove = client.use(middleware)
     assert await tallies.delete_many([tally, NamedTally.tally_id.eq("t2")]) == 2
     assert await tallies.scan().consistent().all() == []
+
+
+@pytest.mark.usefixtures("tables")
+async def test_an_update_cut_after_settling_does_not_take_back_what_was_read_meanwhile(client: dynamoxy.Client) -> None:
+    """The instance got its values from before the call again, and a save() stored them."""
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    committed, reading = False, asyncio.Event()
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal committed
+        if request.operation == "GetItem" and committed and asyncio.current_task() is updating:
+            reading.set()
+            await asyncio.Event().wait()  # until it is cancelled
+        response = await call_next(request)
+        if request.operation == "UpdateItem":
+            raise asyncio.CancelledError
+        committed |= request.operation == "TransactWriteItems"
+        return response
+
+    remove = client.use(middleware)
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, Tally.clicks.add(1))
+    updating = asyncio.ensure_future(tallies.update(tally, Tally.views.add(1), token=uuid.uuid4().hex))
+    await reading.wait()
+    await tallies.refresh(tally)
+    updating.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await updating
+    remove()
+    assert (tally.clicks, tally.views) == (1, 1)
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert (stored.clicks, stored.views) == (1, 1)
