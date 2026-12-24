@@ -23,9 +23,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Build tools, pinned to the versions the dev container uses (update together).
-  MATURIN_VERSION: "1.16.0"
-  ZIG_VERSION: "0.17.1"
+  # Build tools are pinned: maturin and zig by hash in uv.lock (the dependency group `release`), uv by the checksums
+  # that its action holds, and Rust to this version. It overrides rust-toolchain.toml, whose `stable` changes by itself.
+  RUSTUP_TOOLCHAIN: "1.101.0"
   # The AWS SDK's TLS stack (aws-lc-rs) uses prebuilt assembly instead of needing NASM on Windows.
   AWS_LC_SYS_PREBUILT_NASM: "1"
   TAG: ${{ inputs.tag || github.ref_name }}
@@ -75,11 +75,14 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           targets: ${{ matrix.target }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: latest-known # the newest that this commit of the action has a checksum of
+          require-checksums: true
           enable-cache: false # releases restore nothing that other runs saved
-      - run: uvx --from "maturin==$MATURIN_VERSION" --with "ziglang==$ZIG_VERSION" maturin build --locked --profile dist --zig --target ${{ matrix.target }} --compatibility ${{ matrix.compatibility }} --out dist
+      - run: uv run --locked --only-group release maturin build --locked --profile dist --zig --target ${{ matrix.target }} --compatibility ${{ matrix.compatibility }} --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.target }}
@@ -100,11 +103,14 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           targets: ${{ matrix.target }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: latest-known # the newest that this commit of the action has a checksum of
+          require-checksums: true
           enable-cache: false # releases restore nothing that other runs saved
-      - run: uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --target ${{ matrix.target }} --out dist
+      - run: uv run --locked --only-group release maturin build --locked --profile dist --target ${{ matrix.target }} --out dist
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -122,12 +128,14 @@ jobs:
           ref: ${{ needs.verify.outputs.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: latest-known # the newest that this commit of the action has a checksum of
+          require-checksums: true
           enable-cache: false # releases restore nothing that other runs saved
-      # bash, not the Windows default (PowerShell), so that $MATURIN_VERSION reads the env var.
-      - shell: bash
-        run: uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist
+      - run: uv run --locked --only-group release maturin build --locked --profile dist --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-x86_64-pc-windows-msvc
@@ -146,12 +154,14 @@ jobs:
           ref: ${{ needs.verify.outputs.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: latest-known # the newest that this commit of the action has a checksum of
+          require-checksums: true
           enable-cache: false # releases restore nothing that other runs saved
-      # bash, not the Windows default (PowerShell), so that $MATURIN_VERSION reads the env var.
-      - shell: bash
-        run: uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist
+      - run: uv run --locked --only-group release maturin build --locked --profile dist --out dist
       - name: Smoke test
         shell: bash
         run: |
@@ -175,19 +185,24 @@ jobs:
           ref: ${{ needs.verify.outputs.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: latest-known # the newest that this commit of the action has a checksum of
+          require-checksums: true
           enable-cache: false # releases restore nothing that other runs saved
-      - run: uvx --from "maturin==$MATURIN_VERSION" maturin sdist --out dist
+      - run: uv run --locked --only-group release maturin sdist --out dist
+      # Before anything is built from it: that runs a maturin that pip resolves, which must not reach the file.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: dist/*.tar.gz
       - name: Build and smoke-test a wheel from the sdist
         run: |
           uv venv --python 3.12 smoke
           uv pip install --python smoke dist/*.tar.gz
           smoke/bin/python -I scripts/smoke_test.py
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sdist
-          path: dist/*.tar.gz
 
   smoke-test:
     name: Smoke test ${{ matrix.platform.wheel }} (Python ${{ matrix.python }})
@@ -215,6 +230,8 @@ jobs:
           path: dist
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: latest-known # the newest that this commit of the action has a checksum of
+          require-checksums: true
           enable-cache: false # releases restore nothing that other runs saved
       - name: Install the wheel and run the smoke test
         shell: bash
@@ -251,8 +268,8 @@ jobs:
           docker run --rm -v "$PWD:/work:ro" -w /work python:${{ matrix.python }}-alpine
           sh -c 'pip install --quiet --root-user-action=ignore dist/*.whl && python -I scripts/smoke_test.py'
 
-  github-release:
-    name: GitHub release
+  files:
+    name: Files of the release
     needs: [verify, linux, macos, windows, windows-arm, sdist, smoke-test, smoke-test-musl]
     # windows-arm may fail (best effort); everything else must have succeeded.
     if: >-
@@ -260,10 +277,58 @@ jobs:
       && needs.macos.result == 'success' && needs.windows.result == 'success' && needs.sdist.result == 'success'
       && needs.smoke-test.result == 'success' && needs.smoke-test-musl.result == 'success' }}
     runs-on: ubuntu-latest
+    outputs:
+      # The jobs below download the files checked here by this id: no other job can have uploaded them.
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: The tag still points to the commit verified and built
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: bash scripts/release_tag.sh "$TAG" "$SHA"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts # a directory for each: every artifact of this run, so that one too many is noticed
+      - name: Exactly the files that the build jobs make
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: python3 scripts/release_files.py "$VERSION" artifacts dist
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+
+  # Signs the files, in a job of its own: the one that writes the release cannot sign, and this one cannot write.
+  attest:
+    name: Attest the files
+    needs: files
+    if: ${{ !cancelled() && needs.files.result == 'success' }}
+    runs-on: ubuntu-latest
     permissions:
-      contents: write
       id-token: write
       attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.files.outputs.artifact }}
+          path: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+  github-release:
+    name: GitHub release
+    needs: [verify, files, attest]
+    if: ${{ !cancelled() && needs.files.result == 'success' && needs.attest.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -271,23 +336,16 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          artifact-ids: ${{ needs.files.outputs.artifact }}
           path: dist
-          pattern: "{wheel-*,sdist}" # what the build jobs uploaded, nothing else
-          merge-multiple: true
-      - name: The tag still points to the commit verified and built
-        env:
-          SHA: ${{ needs.verify.outputs.sha }}
-        run: |
-          # The commit of an annotated tag is its peeled line (^{}); a lightweight tag has none.
-          now=$(git ls-remote --tags origin "$TAG" "$TAG^{}" | awk -v ref="refs/tags/$TAG" '$2 == ref "^{}" { peeled = $1 } $2 == ref { direct = $1 } END { print (peeled ? peeled : direct) }')
-          if [ "$now" != "$SHA" ]; then echo "::error::tag $TAG moved from $SHA to $now during the release"; exit 1; fi
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/*
       - name: Release notes from CHANGELOG.md
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: python3 scripts/release_notes.py "$VERSION" > RELEASE_NOTES.md
+      - name: The tag still points to the commit verified and built
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: bash scripts/release_tag.sh "$TAG" "$SHA"
       - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ env.TAG }}
@@ -297,7 +355,7 @@ jobs:
 
   pypi:
     name: Publish to PyPI
-    needs: github-release
+    needs: [files, github-release]
     # Set the repository variable PUBLISH_TO_PYPI=true after configuring trusted publishing
     # (workflow release.yml, environment pypi; see .claude/skills/dynamoxy-release).
     if: ${{ !cancelled() && needs.github-release.result == 'success' && vars.PUBLISH_TO_PYPI == 'true' }}
@@ -310,9 +368,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          artifact-ids: ${{ needs.files.outputs.artifact }}
           path: dist
-          pattern: "{wheel-*,sdist}" # what the build jobs uploaded, nothing else
-          merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist

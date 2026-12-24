@@ -16,9 +16,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   UV_LOCKED: "1"
-  # Build tools, pinned to the versions used locally (update together).
-  MATURIN_VERSION: "1.16.0"
-  ZIG_VERSION: "0.17.1"
   MINISTACK_VERSION: "1.6.4"
   # The AWS SDK's TLS stack (aws-lc-rs) uses prebuilt assembly instead of needing NASM on Windows.
   AWS_LC_SYS_PREBUILT_NASM: "1"
@@ -185,16 +182,17 @@ jobs:
         with:
           # A new key: an exact hit is never saved again, and the caches saved before lacked the
           # cross-built crates or were built with other linker paths (see the steps below).
-          key: wheel-release-tools
+          key: wheel-release-group
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Install maturin and zig
         # At a path that stays the same between runs: maturin's zig linker and compiler wrappers
         # are named after the zig command, and a changed linker rebuilds every crate, so uvx's
         # temporary environments made the Rust cache useless.
-        # The tool environment's bin goes on PATH too: maturin runs zig as `python3 -m ziglang`.
+        # The versions and hashes of uv.lock, as the release takes them. The environment's bin goes on
+        # PATH: maturin runs zig as `python3 -m ziglang`.
         run: |
-          uv tool install "maturin==$MATURIN_VERSION" --with "ziglang==$ZIG_VERSION"
-          echo "$(uv tool dir)/maturin/bin" >> "$GITHUB_PATH"
+          uv sync --only-group release
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - run: maturin sdist --out dist
       - name: Cross-build an optimized aarch64 musl wheel with zig (as the release does)
         # The release profile, not the release's fat-LTO dist profile (too slow for every run), so
