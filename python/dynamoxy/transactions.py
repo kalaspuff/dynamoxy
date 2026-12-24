@@ -414,7 +414,11 @@ class Transaction:
                     raise
                 # A repeat of a transaction with this idempotency token that DynamoDB no longer
                 # knows: an item still holds the id the token derived for it (ADR 0046).
-                settled = await self._settled_items(error, plans, read=False)
+                try:
+                    settled = await self._settled_items(error, plans, read=False)
+                except BaseException:  # cut or failed as it looked: the earlier one was applied
+                    self._keep_pending(plans)
+                    raise
             except IdempotentParameterMismatchError as error:
                 if self.token is None:
                     raise
@@ -422,11 +426,11 @@ class Transaction:
                 # loaded since): the earlier one was applied when an item holds its id (ADR 0046).
                 try:
                     settled = await self._settled_items(error, plans, deletes=self._only_deletes(owners, plans))
-                except WriteOutcomeUnknownError:
-                    self._keep_pending(plans)
-                    raise
                 except IdempotentParameterMismatchError:
                     raise token_mismatch(error) from error  # applied and written since, or canceled: nothing tells
+                except BaseException:  # cut or failed as it looked: the earlier one may have been applied
+                    self._keep_pending(plans)
+                    raise
             except WriteOutcomeUnknownError as error:
                 try:
                     if self.token is None:
@@ -471,10 +475,11 @@ class Transaction:
                 since = [
                     write
                     for write in owner_state.pending or ()
-                    if not any(write is one for one in (*plan.known, *kept)) and not write.is_same(plan)
+                    if not any(write is one for one in (*(plan.known or ()), *kept)) and not write.is_same(plan)
                 ]
-                # Its write is applied: what else it was planned with is settled or not stored.
-                owner_state.pending = since or None
+                # Its write is applied: what else it was planned with is settled or not stored. What is kept stays
+                # in the list while the item is read back: another task may make its cut write again meanwhile.
+                owner_state.pending = [*kept, *since] or None
             try:
                 if settled is not None and position in settled:
                     plan.gone = plan.gone or (self._alone and settled[position] is None and plan.unread is None)
@@ -491,8 +496,6 @@ class Transaction:
                 applied.append(plan)
                 if kept:
                     plan.repository._stand_on(plan.owner, kept)
-            if kept and owner_state is not None:  # beside those cut meanwhile
-                owner_state.pending = [*kept, *(owner_state.pending or ())]
         if cancelled is not None:
             # The hooks do not run, and the caller cannot tell that the transaction was applied: the
             # next writes of its instances do (ADR 0046).
@@ -534,7 +537,8 @@ class Transaction:
             # guards): it is only finalized.
             plans.append(planned)
             state = planned.repository.schema.state(planned.owner) if planned.owner is not None else None
-            planned.known = list(state.pending or ()) if state is not None else []
+            if planned.known is None:  # else as it was planned, before what it read
+                planned.known = list(state.pending or ()) if state is not None else []
             for operation, explain in zip(planned.plan.operations, planned.plan.explain, strict=True):
                 operations.append(operation)
                 owners.append((index, planned, explain))
