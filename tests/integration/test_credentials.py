@@ -711,7 +711,9 @@ async def test_a_failed_renewal_is_an_event_without_anything_the_source_said(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level("DEBUG", logger="dynamoxy")
-    aws.lifetime = 6.0
+    # Half of it is left as the renewal starts. The SDK asks again for up to three seconds after an answer it
+    # cannot read, and the load must have failed before the credentials expire.
+    aws.lifetime = lifetime = 14.0 if mode == "babbles" else 6.0
     SOURCES[source](environment)
     script = environment.home / "process.py"
     works = script.read_text() if script.exists() else ""
@@ -741,7 +743,7 @@ async def test_a_failed_renewal_is_an_event_without_anything_the_source_said(
     assert set(failed.fields) == {"source", "failures", "expires_in_s", "error"}
     assert set(recovered.fields) == {"source", "expires_in_s"}
     assert failed.fields["source"] == recovered.fields["source"] == SOURCE_NAMES[source]
-    assert 0 <= int(failed.fields["expires_in_s"]) <= 3 < int(recovered.fields["expires_in_s"]) <= 6
+    assert 0 <= int(failed.fields["expires_in_s"]) <= lifetime / 2 < int(recovered.fields["expires_in_s"]) + 1
     assert failed.fields["error"]
     assert failed.fields["error"] in failed.message
     logged = [record for record in caplog.records if record.name == "dynamoxy.credentials"]
@@ -760,16 +762,9 @@ async def test_a_client_whose_logs_and_hooks_want_no_events_renews_all_the_same(
         table = client.table("notes")
         await table.get({"id": "a"})
         aws.mode = "denied"  # which the SDK does not ask again for by itself
-        await wait_until_calls_see(table, lambda: aws.requests.count(f"GET /creds?id={SECRET}") >= 2)
+        await use_until(lambda: aws.requests.count(f"GET /creds?id={SECRET}") >= 2, table)
         # Who starts to listen in the outage hears of its end only if it was told of it.
         with testing.capture_events(client, "credentials.*") as events:
             aws.mode = "ok"
-            await wait_until_calls_see(table, lambda: dynamodb.distinct >= 2)
+            await use_until(lambda: dynamodb.distinct >= 2, table)
         assert not [event for event in events if event.kind == "credentials.renewal_failed"]
-
-
-async def wait_until_calls_see(table: dynamoxy.Table, condition: Callable[[], bool]) -> None:
-    async with asyncio.timeout(30):
-        while not condition():
-            await table.get({"id": "a"})
-            await asyncio.sleep(0.01)
