@@ -56,7 +56,7 @@ KB = 1024
 #: What a run may cost at most: 0.20 USD at the prices of ``probe_budget.py``.
 BUDGET = Budget(writes=90_000, reads=70_000, requests=5_000, received=600e6)
 #: The size in KB that no item of a table reaches; 4 for the others.
-LARGEST = {"big": 400, "lsi": 400, "expr": 130, "batch": 310, "throttled": 160}
+LARGEST = {"big": 400, "lsi": 400, "expr": 130, "batch": 310, "throttled": 160, "pqr": 410}
 DEFAULT_ENDPOINTS = {"localstack": "http://127.0.0.1:4566"}
 
 
@@ -721,6 +721,130 @@ async def partiql(probe: Probe) -> None:
     )
 
 
+async def partiql_rules(probe: Probe) -> None:
+    """What dynoxide-rs's captures and the differential tests leave open (docs/parity, open questions)."""
+    await probe.table(
+        "pqr",
+        partition_key=("pk", "S"),
+        sort_key=("sk", "S"),
+        indexes=[IndexDefinition("lsi", "local", ("pk", "S"), ("lsk", "S"), projection=Projection.all())],
+    )
+    name = probe.name("pqr")
+    here = f'"{name}"'
+
+    def seen(output: Any) -> Any:
+        units = output["consumed_capacity"]["capacity_units"] if output["consumed_capacity"] else None
+        return {
+            "keys": [item.get("pk", "") + item.get("sk", "") for item in output["items"]],
+            "units": units,
+            "next": output["next_token"] is not None,
+        }
+
+    async def ask(fact: str, text: str, *parameters: Any, **options: Any) -> None:
+        options = {"return_consumed_capacity": "TOTAL"} | options
+        call = probe.call(
+            "execute_statement", "ExecuteStatement", statement=text, parameters=list(parameters) or None, **options
+        )
+        await probe.fact(fact, call, seen)
+
+    for pk, sk in (("a", "1"), ("a", "2"), ("a", "3"), ("b", "1"), ("b", "2")):
+        item = {"pk": pk, "sk": sk, "lsk": sk, "n": 1, "tags": {"x"}, "z": "z" * 700}
+        await probe.call("put_item", "PutItem", table_name=name, item=item)
+
+    # The order of the sort key when ORDER BY names the partition key alone.
+    await ask("order_by_partition", f"SELECT * FROM {here} WHERE pk = 'a' ORDER BY pk")
+    await ask("order_by_partition_ascending", f"SELECT * FROM {here} WHERE pk = 'a' ORDER BY pk ASC")
+    await ask("order_by_partitions", f"SELECT * FROM {here} WHERE pk IN ['a', 'b'] ORDER BY pk ASC")
+    # Keys given an empty value.
+    await ask("empty_key_update", f"UPDATE {here} SET n = 2 WHERE pk = 'a' AND sk = ''")
+    await ask("empty_key_delete", f"DELETE FROM {here} WHERE pk = 'a' AND sk = ''")
+    await ask("empty_key_select", f"SELECT * FROM {here} WHERE pk = 'a' AND sk = ''")
+    delete = f"DELETE FROM {here} WHERE pk = 'a' AND sk = ''"
+    await probe.fact(
+        "empty_key_batch",
+        probe.client.batch_execute([(delete, [])]),
+        lambda rows: [row["error"][:2] if row["error"] else None for row in rows],
+    )
+    await probe.fact("empty_key_transaction", probe.client.execute_transaction([(delete, [])]))
+    # A whole item as a parameter, and parameters inside values outside INSERT.
+    await ask("insert_value_parameter", f"INSERT INTO {here} VALUE ?", {"pk": "i", "sk": "1"})
+    await ask("set_list_of_parameters", f"UPDATE {here} SET l = [?] WHERE pk = 'a' AND sk = '1'", 1)
+    await ask("set_map_of_parameters", f"UPDATE {here} SET m = {{'x': ?}} WHERE pk = 'a' AND sk = '1'", 1)
+    # set_add and set_delete of another type, with a condition that fails.
+    for function in ("set_add", "set_delete"):
+        text = f"UPDATE {here} SET tags = {function}(tags, ?) WHERE pk = 'a' AND sk = '1'"
+        await ask(f"{function}_of_text", text, "y")
+        await ask(f"{function}_of_text_unmet", f"{text} AND n = 9", "y")
+        await ask(f"{function}_of_numbers", text, {1})
+    # Two mistakes in one DELETE: which is named.
+    await ask(
+        "delete_two_mistakes",
+        f"DELETE FROM {here} WHERE pk = 'a' AND sk = '1' AND begins_with(n, 1) RETURNING ALL NEW *",
+    )
+    # What reads cost, of a table of a few partitions, and of keys.
+    await ask("units_scan", f"SELECT * FROM {here}")
+    await ask("units_scan_filter", f"SELECT * FROM {here} WHERE n = 5")
+    await ask("units_keys", f"SELECT * FROM {here} WHERE pk = 'a' AND sk IN ['1', '2', '3', '9']")
+    await ask("units_partitions", f"SELECT * FROM {here} WHERE pk IN ['a', 'b', 'none']")
+    # Whether a NextToken belongs to its statement.
+    page = await probe.call(
+        "execute_statement", "ExecuteStatement", statement=f"SELECT * FROM {here} WHERE pk = 'a'", limit=1
+    )
+    token = page["next_token"]
+    await ask("token_same_statement", f"SELECT * FROM {here} WHERE pk = 'a'", next_token=token)
+    await ask("token_other_limit", f"SELECT * FROM {here} WHERE pk = 'a'", next_token=token, limit=2)
+    await ask("token_other_statement", f"SELECT * FROM {here} WHERE pk = 'b'", next_token=token)
+
+    # Item collections of deletes of missing items, of condition checks, and of several writes of one collection.
+    def collections(output: Any) -> Any:
+        found = output["item_collection_metrics"] or {}
+        entries = [found] if "item_collection_key" in found else found.get(name, [])
+        return sorted(entry["item_collection_key"]["pk"] for entry in entries)
+
+    options = {"return_item_collection_metrics": True}
+    missing = probe.call("delete_item", "DeleteItem", table_name=name, key={"pk": "none", "sk": "1"}, **options)
+    await probe.fact("collections_delete_missing", missing, collections)
+    deletes = [("delete", {"pk": pk, "sk": sk}) for pk, sk in (("a", "8"), ("a", "9"), ("none", "1"))]
+    batch = probe.call("batch_write_item", "BatchWriteItem", request_items={name: deletes}, **options)
+    await probe.fact("collections_batch", batch, collections)
+    actions = [
+        {"kind": "delete", "table_name": name, "key": {"pk": "a", "sk": "9"}},
+        {"kind": "put", "table_name": name, "item": {"pk": "a", "sk": "8"}},
+        {
+            "kind": "condition_check",
+            "table_name": name,
+            "key": {"pk": "b", "sk": "1"},
+            "condition_expression": "attribute_exists(pk)",
+        },
+        {"kind": "delete", "table_name": name, "key": {"pk": "none", "sk": "1"}},
+    ]
+    transaction = probe.call("transact_write_items", "TransactWriteItems", transact_items=actions, **options)
+    await probe.fact("collections_transaction", transaction, collections)
+
+    # What a transaction costs that makes an item with a local index entry smaller (#506).
+    def units(output: Any) -> Any:
+        return [entry["capacity_units"] for entry in output["consumed_capacity"]]
+
+    for fact, size in (("units_grown", 20_000), ("units_shrunk", 0)):
+        put = {"kind": "put", "table_name": name, "item": {"pk": "s", "sk": "1", "lsk": "l", "z": "z" * size}}
+        written = probe.call(
+            "transact_write_items", "TransactWriteItems", transact_items=[put], return_consumed_capacity="TOTAL"
+        )
+        await probe.fact(fact, written, units)
+    # Two mistakes in one PutItem: an item over 400 KB, and redundant parentheses (#506).
+    await probe.fact(
+        "put_two_mistakes",
+        probe.call(
+            "put_item",
+            "PutItem",
+            table_name=name,
+            item={"pk": "t", "sk": "1", "z": "z" * 409_700},
+            condition_expression="((n = :n))",
+            expression_attribute_values={":n": 1},
+        ),
+    )
+
+
 async def table_settings(probe: Probe) -> None:
     table = await probe.table("ttl", partition_key=("pk", "S"))
     await table.enable_time_to_live("expires")
@@ -1252,6 +1376,7 @@ SCENARIOS: dict[str, Callable[[Probe], Awaitable[None]]] = {
     "sizes": sizes,
     "tables": tables,
     "partiql": partiql,
+    "partiql_rules": partiql_rules,
     "table_settings": table_settings,
     "settling": settling,
     "tokens": tokens,

@@ -180,13 +180,10 @@ pub fn batch_write_item(
     for write in prepared.into_iter().filter(|write| !skipped(&write.table)) {
         if input.return_item_collection_metrics
             && let Some(table) = state.tables.get(&write.table)
-            && let Some(metrics) = write
-                .new
-                .as_ref()
-                .or_else(|| table.items.get(&write.key))
-                .and_then(|item| table.item_collection_metrics(item))
+            && table.has_item_collections()
         {
-            output.item_collection_metrics.entry(write.table.clone()).or_default().push(metrics);
+            let reported = output.item_collection_metrics.entry(write.table.clone()).or_default();
+            table.report_item_collection(&write.key, reported);
         }
         apply(state, write, &mut meter, 1.0);
     }

@@ -1,0 +1,553 @@
+//! PartiQL rules of DynamoDB that comparing the backends with generated statements showed missing
+//! (`tests/integration/test_partiql_differential.py`). The answers are DynamoDB's, captured by
+//! dynoxide-rs 5.0.1 in eu-west-2 and us-east-1 between 2026-10-09 and 2026-11-30
+//! (its `tests/partiql_*.rs` and `src/partiql/executor.rs`), unless a test says otherwise.
+
+use std::collections::BTreeMap;
+
+use super::MemoryBackend;
+use crate::backend::Backend;
+use crate::error::Error;
+use crate::types::*;
+use crate::value::{AttributeValue, Item, item};
+
+const NOT_WELL_FORMED: &str = "Statement wasn't well formed, can't be processed: ";
+const UNKEYED: &str = "must specify the primary key in the where clause.";
+const OVERLAPPING: &str = "Overlapping conditions with range keys are not supported in where clause";
+
+fn s(value: &str) -> AttributeValue {
+    AttributeValue::s(value)
+}
+
+fn n(value: i64) -> AttributeValue {
+    AttributeValue::n(value)
+}
+
+/// `items` (`pk` S, `sk` N) with an index `by_status` (`status` S, `sk` N), and three items.
+async fn backend() -> MemoryBackend {
+    let backend = MemoryBackend::default();
+    let definition = |name: &str, kind| AttributeDefinition { name: name.into(), attribute_type: kind };
+    let key = |partition: &str| KeySchema { partition_key: partition.into(), sort_key: Some("sk".into()) };
+    let input = CreateTableInput {
+        table_name: "items".into(),
+        attribute_definitions: vec![
+            definition("pk", ScalarType::S),
+            definition("sk", ScalarType::N),
+            definition("status", ScalarType::S),
+        ],
+        key_schema: key("pk"),
+        local_secondary_indexes: vec![],
+        global_secondary_indexes: vec![GlobalSecondaryIndex {
+            index_name: "by_status".into(),
+            key_schema: key("status"),
+            projection: Projection::all(),
+            provisioned_throughput: None,
+            on_demand_throughput: None,
+        }],
+        billing_mode: BillingMode::PayPerRequest,
+        provisioned_throughput: None,
+        on_demand_throughput: None,
+        stream_specification: None,
+        sse_specification: None,
+        tags: BTreeMap::new(),
+        table_class: None,
+        deletion_protection_enabled: false,
+    };
+    backend.create_table_active(input, None).unwrap();
+    let profile = AttributeValue::M(item([("a", n(1)), ("b", n(2))]));
+    for stored in [
+        item([("pk", s("a")), ("sk", n(1)), ("v", n(1)), ("name", s("Ada")), ("status", s("open"))]),
+        item([("pk", s("a")), ("sk", n(2)), ("v", n(5)), ("other", n(5)), ("m", profile)]),
+        item([("pk", s("b")), ("sk", n(1)), ("l", AttributeValue::L(vec![n(1), n(2), n(3)]))]),
+    ] {
+        backend
+            .put_item(PutItemInput { table_name: "items".into(), item: stored, ..Default::default() })
+            .await
+            .unwrap();
+    }
+    backend
+}
+
+fn message(error: &Error) -> String {
+    error.as_service().map_or_else(|| error.to_string(), |service| service.message.clone())
+}
+
+async fn run(backend: &MemoryBackend, statement: &str, parameters: Vec<AttributeValue>) -> Result<Vec<Item>, String> {
+    let input = ExecuteStatementInput { statement: statement.into(), parameters, ..Default::default() };
+    backend.execute_statement(input).await.map(|output| output.items).map_err(|error| message(&error))
+}
+
+async fn refused(backend: &MemoryBackend, statement: &str) -> String {
+    run(backend, statement, vec![]).await.expect_err(statement)
+}
+
+/// The keys a WHERE clause selects, as `pk` and `sk`.
+async fn found(backend: &MemoryBackend, condition: &str) -> String {
+    let items = run(backend, &format!("SELECT * FROM items WHERE {condition}"), vec![]).await.expect(condition);
+    let mut keys: Vec<String> = items
+        .iter()
+        .map(|item| match (&item["pk"], &item["sk"]) {
+            (AttributeValue::S(pk), AttributeValue::N(sk)) => format!("{pk}{}", sk.as_str()),
+            _ => unreachable!(),
+        })
+        .collect();
+    keys.sort();
+    keys.join(" ")
+}
+
+fn statements(texts: &[&str]) -> Vec<ParameterizedStatement> {
+    texts.iter().map(|text| ParameterizedStatement { statement: (*text).into(), ..Default::default() }).collect()
+}
+
+async fn batch(backend: &MemoryBackend, texts: &[&str]) -> BatchExecuteStatementOutput {
+    let input = BatchExecuteStatementInput {
+        statements: statements(texts),
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+    };
+    backend.batch_execute_statement(input).await.unwrap()
+}
+
+/// The error of a batch's only statement: its code, message and table name.
+async fn batch_error(backend: &MemoryBackend, text: &str) -> (String, String, Option<String>) {
+    let response = batch(backend, &[text]).await.responses.remove(0);
+    let error = response.error.expect(text);
+    (error.code, error.message.unwrap(), response.table_name)
+}
+
+async fn transaction(backend: &MemoryBackend, texts: &[&str]) -> Error {
+    let input = ExecuteTransactionInput { transact_statements: statements(texts), ..Default::default() };
+    backend.execute_transaction(input).await.unwrap_err()
+}
+
+fn reasons(error: &Error) -> Vec<(&str, &str)> {
+    error
+        .as_service()
+        .unwrap()
+        .cancellation_reasons
+        .iter()
+        .map(|reason| (reason.code.as_str(), reason.message.as_deref().unwrap_or_default()))
+        .collect()
+}
+
+#[tokio::test]
+async fn not_may_stand_before_in_and_between() {
+    let backend = backend().await;
+    // `x NOT IN` is `NOT x IN`: an item without the attribute passes.
+    assert_eq!(found(&backend, "v NOT IN [1, 2]").await, "a2 b1");
+    assert_eq!(found(&backend, "v NOT BETWEEN 0 AND 3").await, "a2 b1");
+    assert_eq!(found(&backend, "pk = 'a' AND v NOT IN (5) AND sk = 1").await, "a1");
+    assert!(refused(&backend, "SELECT * FROM items WHERE v NOT = 1").await.starts_with(NOT_WELL_FORMED));
+}
+
+#[tokio::test]
+async fn is_tests_the_types_of_partiql() {
+    let backend = backend().await;
+    let types = AttributeValue::M(item([("t", AttributeValue::Bool(true)), ("u", AttributeValue::Null)]));
+    let bytes = AttributeValue::B(vec![1]);
+    let insert = "INSERT INTO items VALUE {'pk': 't', 'sk': 1, 'x': ?, 'y': ?}";
+    run(&backend, insert, vec![types, bytes]).await.unwrap();
+    for (condition, expected) in [
+        ("name IS STRING", "a1"),
+        ("name IS NOT STRING", "a2 b1 t1"),
+        ("v IS NUMERIC", "a1 a2"),
+        ("l IS LIST", "b1"),
+        ("m IS STRUCT", "a2"),
+        ("m is tuple", "a2"),
+        ("x.t IS BOOL", "t1"),
+        ("x.t IS BOOLEAN", "t1"),
+        ("x.u IS NULL", "t1"),
+        ("y IS BLOB", "t1"),
+        ("v IS NOT MISSING", "a1 a2"),
+    ] {
+        assert_eq!(found(&backend, condition).await, expected, "{condition}");
+    }
+    for word in ["NUMBER", "MAP", "SET", "BINARY"] {
+        assert_eq!(
+            refused(&backend, &format!("SELECT * FROM items WHERE v IS {word}")).await,
+            format!("{NOT_WELL_FORMED}Expected type name")
+        );
+    }
+}
+
+#[tokio::test]
+async fn functions_compare_with_another_attribute() {
+    let backend = backend().await;
+    run(&backend, "INSERT INTO items VALUE {'pk': 'f', 'sk': 2, 'l': [2, 3], 'x': 'fg'}", vec![]).await.unwrap();
+    assert_eq!(found(&backend, "contains(l, sk)").await, "b1 f2");
+    assert_eq!(found(&backend, "begins_with(x, pk)").await, "f2");
+}
+
+#[tokio::test]
+async fn an_update_returns_the_paths_it_changed() {
+    let backend = backend().await;
+    let update = async |clause: &str, returning: &str| {
+        let key = clause.split_once('|').map_or("pk = 'a' AND sk = 2", |(_, key)| key);
+        let clause = clause.split('|').next().unwrap();
+        run(&backend, &format!("UPDATE items {clause} WHERE {key} RETURNING {returning} *"), vec![]).await.unwrap()
+    };
+    let changed = |value: i64| vec![item([("m", AttributeValue::M(item([("a", n(value))])))])];
+    assert_eq!(update("SET m.a = 7", "MODIFIED NEW").await, changed(7));
+    assert_eq!(update("SET m.a = 8", "MODIFIED OLD").await, changed(7));
+    assert_eq!(update("REMOVE other", "MODIFIED OLD").await, [item([("other", n(5))])]);
+    assert!(update("REMOVE v", "MODIFIED NEW").await.is_empty(), "nothing left to return is no row");
+    assert!(update("SET added = 1", "MODIFIED OLD").await.is_empty());
+    let list = |values: Vec<AttributeValue>| [item([("l", AttributeValue::L(values))])];
+    assert_eq!(update("SET l[2] = 9 SET l[0] = 8|pk = 'b' AND sk = 1", "MODIFIED NEW").await, list(vec![n(8), n(9)]));
+    for variant in ["ALL NEW", "MODIFIED OLD", "MODIFIED NEW"] {
+        assert_eq!(
+            refused(&backend, &format!("DELETE FROM items WHERE pk = 'a' AND sk = 1 RETURNING {variant} *")).await,
+            format!(
+                "Invalid returning clause: RETURNING {variant} *. Only RETURNING ALL OLD * is allowed in DELETE statements."
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn operands_and_paths_are_checked_before_the_table_is_looked_up() {
+    let backend = backend().await;
+    let operator = |operator: &str, kind: &str| {
+        format!(
+            "Incorrect operand type for operator or function; operator or function: {operator}, operand type: {kind}"
+        )
+    };
+    for (condition, expected) in [
+        ("v > NULL", operator(">", "NULL")),
+        ("v <= [1]", operator("<=", "L")),
+        ("v < TRUE", operator("<", "BOOL")),
+        ("v BETWEEN NULL AND NULL", operator("BETWEEN", "NULL")),
+        ("begins_with(name, 1)", operator("begins_with", "N")),
+    ] {
+        for table in ["items", "missing"] {
+            let statement = format!("SELECT * FROM {table} WHERE pk = 'a' AND {condition}");
+            assert_eq!(refused(&backend, &statement).await, expected, "{statement}");
+        }
+        let statement = format!("DELETE FROM items WHERE pk = 'a' AND sk = 1 AND {condition}");
+        assert_eq!(refused(&backend, &statement).await, expected, "{statement}");
+    }
+    let error = refused(&backend, "SELECT * FROM items WHERE v BETWEEN 5 AND 1").await;
+    assert!(
+        error.starts_with("The BETWEEN operator requires upper bound to be greater than or equal to lower bound"),
+        "{error}"
+    );
+    let error = refused(&backend, "SELECT * FROM items WHERE attribute_type(v, 'X')").await;
+    assert!(error.starts_with("Invalid attribute type name found"), "{error}");
+    let error = refused(&backend, "SELECT * FROM items WHERE v BETWEEN 1 AND 'x'").await;
+    assert!(error.starts_with("The BETWEEN operator requires same data type for lower and upper bounds"), "{error}");
+}
+
+#[tokio::test]
+async fn a_select_returns_a_path_under_its_last_name() {
+    let backend = backend().await;
+    let select =
+        async |paths: &str, key: &str| run(&backend, &format!("SELECT {paths} FROM items WHERE {key}"), vec![]).await;
+    assert_eq!(
+        select("m.a, m.b, sk", "pk = 'a' AND sk = 2").await.unwrap(),
+        [item([("a", n(1)), ("b", n(2)), ("sk", n(2))])]
+    );
+    assert_eq!(select("l[0], l[2]", "pk = 'b'").await.unwrap(), [item([("l[0]", n(1)), ("l[2]", n(3))])]);
+    assert_eq!(select("m.a, zz", "pk = 'b'").await.unwrap(), [Item::new()], "a row for each item");
+    // So no two paths may have one name.
+    assert_eq!(select("m.a, other.a", "pk = 'a'").await.unwrap_err(), "Duplicate identifiers in select clause: a");
+    assert_eq!(select("v, v", "pk = 'a'").await.unwrap_err(), "Duplicate identifiers in select clause: v");
+}
+
+#[tokio::test]
+async fn overlapping_paths_name_the_later_one_first() {
+    let backend = backend().await;
+    let overlap = "Two document paths overlap with each other; must remove or rewrite one of these paths; path one: ";
+    for (statement, paths) in [
+        ("SELECT m, m.a FROM items WHERE pk = 'a'", "[m, a], path two: [m]"),
+        ("SELECT m.a, m FROM items", "[m], path two: [m, a]"),
+        ("UPDATE items SET m = 1 REMOVE m.a WHERE pk = 'a' AND sk = 2 AND v = 9", "[m, a], path two: [m]"),
+        ("UPDATE items SET v = 1 SET v = 2 WHERE pk = 'missing' AND sk = 2", "[v], path two: [v]"),
+    ] {
+        assert_eq!(refused(&backend, statement).await, format!("{overlap}{paths}"), "{statement}");
+    }
+    // In a transaction it is the statement's reason, and in a batch its error without a table.
+    let statement = "UPDATE items SET v = 1 REMOVE v WHERE pk = 'a' AND sk = 2";
+    let message = format!("{overlap}[v], path two: [v]");
+    assert_eq!(reasons(&transaction(&backend, &[statement]).await), [("ValidationError", message.as_str())]);
+    assert_eq!(batch_error(&backend, statement).await, ("ValidationError".into(), message, None));
+    // The key comes first.
+    assert_eq!(
+        refused(&backend, "UPDATE items SET v = 1 REMOVE v WHERE pk = 'a'").await,
+        "Where clause does not contain a mandatory equality on all key attributes"
+    );
+}
+
+#[tokio::test]
+async fn update_operands_are_checked_for_an_item_that_meets_the_condition() {
+    let backend = backend().await;
+    let error = |operator: &str, kind: &str| {
+        format!(
+            "Incorrect operand type for operator or function; operator or function: {operator}, operand type: {kind}"
+        )
+    };
+    for (set, expected) in [
+        ("SET v = v + 's'", error("+", "S")),
+        ("SET v = v - TRUE", error("-", "BOOL")),
+        ("SET v = list_append(v, 1)", error("list_append", "N")),
+    ] {
+        let update = async |key: &str| refused(&backend, &format!("UPDATE items {set} WHERE {key}")).await;
+        assert_eq!(update("pk = 'a' AND sk = 1").await, expected);
+        assert_eq!(update("pk = 'a' AND sk = 1 AND v = 9").await, "The conditional request failed");
+        assert_eq!(update("pk = 'missing' AND sk = 1").await, "The conditional request failed");
+    }
+}
+
+#[tokio::test]
+async fn a_read_by_key_compares_no_key_with_an_attribute() {
+    let backend = backend().await;
+    let error = |name: &str| {
+        format!("Filter Expression can only contain non-primary key attributes: Primary key attribute: {name}")
+    };
+    for (condition, name) in [("sk = v", "sk"), ("v < sk", "sk"), ("sk BETWEEN 0 AND v", "sk"), ("pk = name", "pk")] {
+        let statement = format!("SELECT * FROM items WHERE pk = 'a' AND {condition}");
+        assert_eq!(refused(&backend, &statement).await, error(name), "{statement}");
+    }
+    assert_eq!(found(&backend, "pk = 'a' AND NOT sk = v").await, "a2");
+    assert_eq!(found(&backend, "sk = v").await, "a1", "a scan");
+}
+
+#[tokio::test]
+async fn a_select_names_its_keys_with_values_of_their_types() {
+    let backend = backend().await;
+    let schema =
+        |name: &str| format!("Key attribute's data type should match its data type in table's schema: Key {name}");
+    for (condition, expected) in [
+        ("pk = TRUE", "Key value must be of type S, N, or B. Key name: pk, Key type: BOOL".to_owned()),
+        ("pk = 1", schema("pk")),
+        ("pk IN ['a', 1]", schema("pk")),
+        ("pk = 'a' AND sk = '1'", schema("sk")),
+        ("pk = 'a' AND sk > 'x'", schema("sk")),
+    ] {
+        assert_eq!(refused(&backend, &format!("SELECT * FROM items WHERE {condition}")).await, expected, "{condition}");
+    }
+    assert_eq!(refused(&backend, "SELECT * FROM items.by_status WHERE status = 1").await, schema("status"));
+    // A scan compares, and finds nothing.
+    assert_eq!(found(&backend, "sk = '1'").await, "");
+}
+
+#[tokio::test]
+async fn a_select_reads_no_key_twice() {
+    let backend = backend().await;
+    for condition in [
+        "pk IN ['a', 'a']",
+        "pk = 'a' AND sk IN [1, 1.0]",
+        "pk = 'a' OR pk = 'a'",
+        "pk = 'a' OR (pk = 'a' AND sk = 1)",
+        "(pk = 'a' AND sk <= 1) OR (pk = 'a' AND sk >= 1)",
+        "pk = 'a' AND (sk = 1 OR sk BETWEEN 0 AND 3)",
+        "pk IN ['a', 'b'] OR pk = 'b'",
+        // Neither gives the sort key a range of its own.
+        "pk = 'a' AND (contains(sk, 1) OR sk = 1)",
+        "pk = 'a' AND (sk = v OR sk = 1)",
+    ] {
+        assert_eq!(
+            refused(&backend, &format!("SELECT * FROM items WHERE {condition}")).await,
+            OVERLAPPING,
+            "{condition}"
+        );
+    }
+    for (condition, expected) in [
+        ("(pk = 'a' AND sk < 2) OR (pk = 'a' AND sk >= 2)", "a1 a2"),
+        ("pk = 'a' OR pk = 'b'", "a1 a2 b1"),
+        ("pk = 'a' AND pk IN ['a', 'b'] OR pk = 'b'", "a1 a2 b1"),
+        ("pk = 'a' AND (v = 1 OR v = 5)", "a1 a2"),
+        ("pk = 'a' AND sk = 1 AND (size(pk) = 1 OR v = 5)", "a1"),
+        // A clause that reads every item, or filters keys, is not checked.
+        ("pk = 'a' OR pk = 'a' OR v = 1", "a1 a2"),
+        ("pk = 'a' AND sk >= 1 AND sk <= 1 OR pk = 'a' AND sk = 1", "a1"),
+        ("pk = 'a' AND sk <> 1 OR pk = 'a'", "a1 a2"),
+        ("(pk = 'a' OR pk = 'a') AND pk <> 'b'", "a1 a2"),
+    ] {
+        assert_eq!(found(&backend, condition).await, expected, "{condition}");
+    }
+}
+
+#[tokio::test]
+async fn a_select_by_key_takes_no_negated_key_beside_a_filter() {
+    let backend = backend().await;
+    let error = |name: &str| {
+        format!("Filter Expression can only contain non-primary key attributes: Primary key attribute: {name}")
+    };
+    for condition in ["pk = 'a' AND (v = 1 OR sk NOT IN [1])", "pk = 'a' AND (v = 1 OR NOT sk = 2)"] {
+        assert_eq!(
+            refused(&backend, &format!("SELECT * FROM items WHERE {condition}")).await,
+            error("sk"),
+            "{condition}"
+        );
+    }
+    assert_eq!(found(&backend, "pk = 'a' AND (v = 1 OR sk <> 1)").await, "a1 a2");
+    assert_eq!(found(&backend, "pk = 'a' AND sk NOT IN [1]").await, "a2");
+    assert_eq!(found(&backend, "v = 1 OR sk NOT IN [1]").await, "a1 a2", "a scan filters any attribute");
+}
+
+#[tokio::test]
+async fn a_batch_reads_by_the_primary_key_alone() {
+    let backend = backend().await;
+    let output = batch(&backend, &["SELECT v FROM items WHERE pk IN ['a'] AND 1 = sk AND sk = 1"]).await;
+    assert_eq!(output.responses[0].item, Some(item([("v", n(1))])));
+    for text in [
+        "SELECT * FROM items WHERE pk = 'a'",
+        "SELECT * FROM items WHERE pk = 'a' AND sk = 1 AND v = 1",
+        "SELECT * FROM items WHERE pk = 'a' AND sk = 1 AND sk = 2",
+        "SELECT * FROM items WHERE pk IN ['a', 'b'] AND sk = 1",
+        "SELECT * FROM items.by_status WHERE status = 'open' AND sk = 1",
+    ] {
+        let unkeyed = format!("Select statements within BatchExecuteStatement {UNKEYED}");
+        assert_eq!(batch_error(&backend, text).await, ("ValidationError".into(), unkeyed, None), "{text}");
+        let error = message(&transaction(&backend, &["SELECT * FROM items WHERE pk = 'b' AND sk = 1", text]).await);
+        let expected = if text.contains("by_status") {
+            "Reads on indices are not supported within transactions.".to_owned()
+        } else {
+            format!("Select statements within ExecuteTransaction {UNKEYED}")
+        };
+        assert_eq!(error, format!("Validation failed in TransactStatements[1]: {expected}"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_names_the_table_of_what_the_table_refused() {
+    let backend = backend().await;
+    let table = Some("items".to_owned());
+    let mismatch = "Key attribute's data type should match its data type in table's schema: Key pk";
+    for (text, code, expected) in [
+        ("SELECT * FROM items WHERE pk = 'a' AND", "ValidationError", None),
+        ("UPDATE items SET v = 1 WHERE pk = 'a'", "ValidationError", None),
+        ("UPDATE items SET v = 1 WHERE pk = 'a' AND sk = 1 AND v > NULL", "ValidationError", None),
+        ("UPDATE items SET v = 1 WHERE pk = 'a' AND sk = 1 AND v = 9", "ConditionalCheckFailed", table.clone()),
+        ("INSERT INTO items VALUE {'pk': 'a', 'sk': 1}", "DuplicateItem", table.clone()),
+        ("UPDATE items SET sk = 2 WHERE pk = 'a' AND sk = 1", "ValidationError", table.clone()),
+        ("UPDATE items SET name.first = 2 WHERE pk = 'a' AND sk = 1", "ValidationError", table.clone()),
+        ("DELETE FROM missing WHERE pk = 'a'", "ResourceNotFound", Some("missing".to_owned())),
+    ] {
+        let error = batch_error(&backend, text).await;
+        assert_eq!((error.0.as_str(), error.2), (code, expected), "{text}: {}", error.1);
+    }
+    assert_eq!(batch_error(&backend, "UPDATE items SET v = 1 WHERE pk = 1 AND sk = 1").await.1, mismatch);
+    // A failed statement is charged the write it tried, when another one of its batch ran.
+    let failing = "UPDATE items SET v = 1 WHERE pk = 'a' AND sk = 1 AND v = 9";
+    assert!(batch(&backend, &[failing]).await.consumed_capacity.is_empty());
+    let output = batch(&backend, &[failing, "INSERT INTO items VALUE {'pk': 'new', 'sk': 1}"]).await;
+    assert_eq!(output.consumed_capacity[0].capacity_units, 2.0);
+}
+
+#[tokio::test]
+async fn a_transaction_says_which_statement_it_refuses() {
+    let backend = backend().await;
+    let read = "SELECT * FROM items WHERE pk = 'a' AND sk = 1";
+    let error = message(&transaction(&backend, &[read, "SELECT * FORM items"]).await);
+    assert!(error.starts_with(&format!("Validation failed in TransactStatements[1]: {NOT_WELL_FORMED}")), "{error}");
+    let error = message(&transaction(&backend, &["DELETE FROM items WHERE pk = 'a' AND sk = 1 AND v > NULL"]).await);
+    assert_eq!(
+        error,
+        "Validation failed in TransactStatements[0]: Incorrect operand type for operator or function; operator or function: >, operand type: NULL"
+    );
+}
+
+#[tokio::test]
+async fn a_key_of_another_type_cancels_a_transaction() {
+    let backend = backend().await;
+    let mismatch = ("ValidationError", "The provided key element does not match the schema");
+    for (text, other) in [
+        ("SELECT * FROM items WHERE pk = 1 AND sk = 1", "SELECT * FROM items WHERE pk = 'a' AND sk = 1"),
+        ("UPDATE items SET v = 1 WHERE pk = 'a' AND sk = 'x'", "DELETE FROM items WHERE pk = 'a' AND sk = 1 AND v = 9"),
+        ("DELETE FROM items WHERE pk = 'a' AND sk = 'x'", "DELETE FROM items WHERE pk = 'a' AND sk = 1"),
+    ] {
+        // The keys are checked before any condition: the other statements have no reason.
+        assert_eq!(reasons(&transaction(&backend, &[other, text]).await), [("None", ""), mismatch], "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_delete_of_a_missing_item_fails_its_condition_when_the_transaction_is_cancelled() {
+    let backend = backend().await;
+    let missing = "DELETE FROM items WHERE pk = 'zz' AND sk = 1 AND v = 1";
+    let input = ExecuteTransactionInput { transact_statements: statements(&[missing]), ..Default::default() };
+    backend.execute_transaction(input).await.expect("deletes nothing by itself");
+    let failing = "UPDATE items SET v = 1 WHERE pk = 'a' AND sk = 1 AND v = 9";
+    let failed = ("ConditionalCheckFailed", "The conditional request failed");
+    let without = "DELETE FROM items WHERE pk = 'yy' AND sk = 1";
+    assert_eq!(reasons(&transaction(&backend, &[missing, failing, without]).await), [failed, failed, ("None", "")]);
+}
+
+#[tokio::test]
+async fn a_statement_over_8192_characters_refuses_its_batch_or_transaction() {
+    let backend = backend().await;
+    let long = format!("SELECT * FROM items WHERE pk = 'a' AND sk = 1{}", " ".repeat(8_192));
+    let input = BatchExecuteStatementInput {
+        statements: statements(&["SELECT * FROM items WHERE pk = 'b' AND sk = 1", &long]),
+        ..Default::default()
+    };
+    let error = message(&backend.batch_execute_statement(input).await.unwrap_err());
+    assert!(error.contains("at 'statements.2.member.statement' failed to satisfy constraint"), "{error}");
+    let error = message(&transaction(&backend, &[&long]).await);
+    assert!(error.contains("at 'transactStatements.1.member.statement' failed to satisfy constraint"), "{error}");
+    assert!(error.ends_with("Member must have length less than or equal to 8192"), "{error}");
+}
+
+#[tokio::test]
+async fn parameters_stand_for_whole_attributes_only() {
+    let backend = backend().await;
+    let refused = async |text: &str, count: usize| run(&backend, text, vec![s("x"); count]).await.expect_err(text);
+    assert_eq!(
+        refused("INSERT INTO items VALUE {'pk': ?, 'sk': 9, 'm': {'a': ?}}", 2).await,
+        "Unsupported data type: Parameter under key root.a at 1:55:1"
+    );
+    let bag = "Unsupported data type in Bag. DynamoDB only supports either numbers or strings in bags";
+    assert_eq!(refused("SELECT * FROM items WHERE tags = <<?>>", 1).await, format!("{bag} at 1:36:1"));
+    assert_eq!(
+        refused("SELECT * FROM items WHERE tags = <<'a', ?>>", 1).await,
+        "Unsupported data type: Parameter under key root at 1:41:1"
+    );
+    run(&backend, "INSERT INTO items VALUE {'pk': ?, 'sk': 9, 'm': ?}", vec![s("z"), s("m")]).await.unwrap();
+}
+
+#[tokio::test]
+async fn limit_and_capacity_count_the_keys_a_read_names() {
+    let backend = backend().await;
+    let large = "x".repeat(8_000);
+    let insert = format!("INSERT INTO items VALUE {{'pk': 'a', 'sk': 0, 'z': '{large}'}}");
+    run(&backend, &insert, vec![]).await.unwrap();
+    let page = async |condition: &str, limit: Option<u32>, next_token: Option<String>| {
+        let input = ExecuteStatementInput {
+            statement: format!("SELECT sk FROM items {condition}"),
+            limit,
+            next_token,
+            return_consumed_capacity: ReturnConsumedCapacity::Total,
+            ..Default::default()
+        };
+        backend.execute_statement(input).await.unwrap()
+    };
+    // The 8 KB item before it is neither charged nor counted by Limit.
+    let output = page("WHERE pk = 'a' AND sk = 1", Some(1), None).await;
+    assert_eq!((output.items.as_slice(), output.next_token), ([item([("sk", n(1))])].as_slice(), None));
+    assert_eq!(output.consumed_capacity.unwrap().capacity_units, 0.5);
+    let output = batch(&backend, &["SELECT sk FROM items WHERE pk = 'a' AND sk = 1"]).await;
+    assert_eq!(output.consumed_capacity[0].capacity_units, 0.5);
+    // Limit ends a page of any other read with a token, for an empty last page.
+    for (condition, more) in [
+        ("WHERE pk = 'a' AND sk BETWEEN 1 AND 2", false),
+        ("WHERE pk = 'a' AND sk <= 1", false),
+        ("WHERE pk = 'a' AND sk > 0", true),
+        ("WHERE pk = 'a' AND sk IN [1, 2]", true),
+        ("WHERE pk = 'a' AND sk IN [1, 2] ORDER BY sk DESC", true),
+        ("WHERE pk = 'b' OR (pk = 'a' AND sk = 1)", true),
+    ] {
+        let first = page(condition, Some(2), None).await;
+        assert_eq!((first.items.len(), first.next_token.is_some()), (2, more), "{condition}");
+        if more {
+            let last = page(condition, Some(2), first.next_token).await;
+            assert_eq!((last.items.len(), last.next_token), (0, None), "{condition}");
+        }
+    }
+    // A DELETE of a missing item costs a write, in a transaction too.
+    let input = ExecuteTransactionInput {
+        transact_statements: statements(&["DELETE FROM items WHERE pk = 'zz' AND sk = 1"]),
+        return_consumed_capacity: ReturnConsumedCapacity::Total,
+        ..Default::default()
+    };
+    assert_eq!(backend.execute_transaction(input).await.unwrap().consumed_capacity[0].capacity_units, 2.0);
+}

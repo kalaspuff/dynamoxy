@@ -1679,8 +1679,9 @@ async fn partiql_transactions_refuse_two_statements_on_one_item() {
 
 #[tokio::test]
 async fn partiql_order_by_runs_one_query_per_partition_key_value() {
-    // The rules and messages of DynamoDB (and DynamoDB Local): the WHERE clause names the
-    // partition key values, ORDER BY names key attributes of the table or index.
+    // The rules and messages of DynamoDB, captured by dynoxide-rs in eu-west-2 and us-east-1 on
+    // 2026-10-09 (tests/partiql_number_literals.rs): the WHERE clause names the partition key
+    // values, ORDER BY names key attributes of the table or index.
     let backend = backend_with_table().await;
     for pk in ["a", "b", "c"] {
         for sk in 1..=3 {
@@ -1715,6 +1716,10 @@ async fn partiql_order_by_runs_one_query_per_partition_key_value() {
             vec!["a3", "a2", "a1", "b3", "b2", "b1"],
         ),
         ("SELECT * FROM items WHERE pk IN ['a'] ORDER BY sk DESC", vec!["a3", "a2", "a1"]),
+        // Without the sort key, each partition is read descending, whichever way it is written.
+        ("SELECT * FROM items WHERE pk = 'a' ORDER BY pk", vec!["a3", "a2", "a1"]),
+        ("SELECT * FROM items WHERE pk IN ['b', 'a'] ORDER BY pk ASC", vec!["a3", "a2", "a1", "b3", "b2", "b1"]),
+        ("SELECT * FROM items WHERE pk IN ['a', 'b'] ORDER BY pk DESC", vec!["b3", "b2", "b1", "a3", "a2", "a1"]),
         ("SELECT * FROM items.\"by_rank\" WHERE pk = 'a' ORDER BY rank", vec!["a3", "a2", "a1"]),
     ] {
         let output = backend.execute_statement(input(statement, None, None)).await.unwrap();
@@ -1748,11 +1753,20 @@ async fn partiql_order_by_runs_one_query_per_partition_key_value() {
     for (statement, expected) in [
         ("SELECT * FROM items ORDER BY sk", "Must have WHERE clause in the statement when using ORDER BY clause."),
         (
-            "SELECT * FROM items WHERE x = 1 ORDER BY x",
+            "SELECT * FROM items WHERE x = 1 ORDER BY sk",
             "Must have at least one non-optional hash key condition in WHERE clause when using ORDER BY clause.",
         ),
         (
             "SELECT * FROM items WHERE pk = 'a' OR x = 1 ORDER BY sk",
+            "Must have at least one non-optional hash key condition in WHERE clause when using ORDER BY clause.",
+        ),
+        // Another condition on the partition key, or a NOT around it, makes the read a scan.
+        (
+            "SELECT * FROM items WHERE pk = 'a' AND pk <> 'b' ORDER BY sk",
+            "Must have at least one non-optional hash key condition in WHERE clause when using ORDER BY clause.",
+        ),
+        (
+            "SELECT * FROM items WHERE NOT NOT pk = 'a' ORDER BY sk",
             "Must have at least one non-optional hash key condition in WHERE clause when using ORDER BY clause.",
         ),
         (
@@ -1761,11 +1775,11 @@ async fn partiql_order_by_runs_one_query_per_partition_key_value() {
         ),
         (
             "SELECT * FROM items WHERE pk = 'a' ORDER BY x",
-            "Variable reference x in ORDER BY clause must be part of the primary key",
+            "Attribute x in ORDER BY clause must be part of the primary key",
         ),
         (
             "SELECT * FROM items.\"by_rank\" WHERE pk = 'a' ORDER BY sk",
-            "Variable reference sk in ORDER BY clause must be part of the primary key",
+            "Attribute sk in ORDER BY clause must be part of the primary key",
         ),
         (
             "SELECT * FROM items WHERE pk = 'a' OR pk = 'b' ORDER BY sk",
@@ -1897,6 +1911,11 @@ async fn partiql_selects_of_an_index_refuse_attributes_it_does_not_hold() {
         |text: &str| backend.execute_statement(ExecuteStatementInput { statement: text.into(), ..Default::default() });
     for (statement, expected) in [
         (
+            // Keyed beside an OR of other conditions too (dynoxide-rs, eu-west-2, 2026-10-23).
+            "SELECT * FROM items.\"by_status\" WHERE status = 'odd' AND (secret = 's' OR rank = 1)",
+            "Secondary index by_status does not project one or more filter attributes: [secret, rank]",
+        ),
+        (
             "SELECT secret, sk, rank FROM items.\"by_status\" WHERE status = 'odd'",
             "Global secondary index by_status does not project [secret, rank]",
         ),
@@ -1921,7 +1940,7 @@ async fn partiql_selects_of_an_index_refuse_attributes_it_does_not_hold() {
         // Scans: the filter reads the entries, which do not hold the attribute.
         ("SELECT * FROM items.\"by_status\" WHERE secret = 'not projected'", 0),
         ("SELECT * FROM items.\"by_rank\" WHERE pk = 'p' OR name = 'item 1'", 10),
-        ("SELECT * FROM items.\"by_status\" WHERE status = 'odd' AND (sk = 1 OR name = 'item 3')", 2),
+        ("SELECT * FROM items.\"by_status\" WHERE status = 'odd' OR secret = 's'", 5),
         // What the index holds, and a local index's projection, which it fetches.
         ("SELECT name, sk FROM items.\"by_status\" WHERE status = 'odd' AND name <> 'item 1'", 4),
         ("SELECT secret FROM items.\"by_rank\" WHERE pk = 'p' AND rank > 95", 4),
@@ -2341,7 +2360,10 @@ async fn queries_and_scans_match_a_reference_model() {
         let partition_name = if index == Some("by_group") { "group" } else { "pk" };
         let choices: &[&str] =
             if partition_name == "group" { &["g1", "g2", "g3"] } else { &["a", "b", "c", "d", "e", "f"] };
-        let named: Vec<&str> = (0..rng.usize(0..4)).map(|_| choices[rng.usize(0..choices.len())]).collect();
+        // Each value once: DynamoDB refuses a list that repeats one.
+        let mut named = choices.to_vec();
+        rng.shuffle(&mut named);
+        named.truncate(rng.usize(0..4));
         let limit = if rng.bool() { None } else { Some(rng.u32(1..40)) };
         let mut expected: Vec<(StoredKey, StoredKey, &Item)> = items
             .iter()

@@ -684,9 +684,12 @@ fn settle_statement(result: &Result<ExecuteStatementOutput>, old_values: OldValu
         }
         // As for an update (`settle_item_update`).
         Err(error) if error.kind() == Some(ErrorKind::Validation) => Some(Unsettled::NoAnswer(reason(error))),
-        Ok(output) if old_values == OldValues::Present && !output.items.is_empty() => {
+        Ok(output)
+            if matches!(old_values, OldValues::Present | OldValues::PresentOrRemoved) && !output.items.is_empty() =>
+        {
             Some(Unsettled::OldValues(output.items.first().cloned()))
         }
+        Ok(_) if old_values == OldValues::PresentOrRemoved => Some(Unsettled::Removed),
         Ok(output) if old_values == OldValues::Absent && output.items.is_empty() => Some(Unsettled::Deleted),
         _ => settle_write(result, old_values),
     }
@@ -1635,11 +1638,12 @@ impl Client {
     pub async fn execute_statement(&self, input: ExecuteStatementInput) -> Call<ExecuteStatementOutput> {
         let safety = match partiql::effect(&input.statement, &input.parameters) {
             Effect::Read => Safety::resendable(),
-            Effect::Resendable { returns_old, delete } => {
-                let old_values = match (returns_old, delete) {
-                    (false, _) => OldValues::Trusted,
-                    (true, false) => OldValues::Present,
-                    (true, true) => OldValues::Absent,
+            Effect::Resendable { returns_old, delete, removes } => {
+                let old_values = match (returns_old, delete, removes) {
+                    (false, ..) => OldValues::Trusted,
+                    (true, true, _) => OldValues::Absent,
+                    (true, false, true) => OldValues::PresentOrRemoved,
+                    (true, false, false) => OldValues::Present,
                 };
                 Safety {
                     resend: true,
