@@ -21,6 +21,9 @@ mod admin;
 mod batch;
 mod items;
 pub(crate) mod partiql;
+mod partiql_checks;
+#[cfg(test)]
+mod partiql_tests;
 mod query;
 mod table;
 #[cfg(test)]

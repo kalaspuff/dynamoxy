@@ -475,6 +475,29 @@ own, so that it returns 56 of the 60 items, those of 16 MB; DynamoDB's 22 fit th
 partition if the 60 keys share a few of those, which depends on their hashes. Don't count on `BatchGetItem` to return more than
 1 MB. And of two tables with a mistake it always names that of the first by name.
 
+### PartiQL, compared by generated statements
+
+`tests/integration/test_partiql_differential.py` runs generated `ExecuteStatement`, `BatchExecuteStatement` and `ExecuteTransaction`
+requests on the in-memory backend and MiniStack. On 2026-12-24 the same requests also went to dynoxide-rs 5.0.1, whose PartiQL follows what its
+author captured from DynamoDB in eu-west-2 and us-east-1 from August to November 2026 (its `src/partiql/executor.rs` and `tests/partiql_*.rs` give
+the date of each). Where MiniStack disagrees with those captures, the captures decide. The in-memory backend follows them since, and
+`crates/dynamoxy-core/src/backend/memory/partiql_tests.rs` has a test of each rule:
+
+| Statement | DynamoDB |
+| --- | --- |
+| `SELECT m.a, l[0]` | the values under `a` and `l[0]`, not nested in `m`; two paths with one name are refused: `Duplicate identifiers in select clause` |
+| `NOT IN`, `NOT BETWEEN`, `IS STRING` and other types, `begins_with(a, b)` of two attributes | evaluated |
+| `RETURNING MODIFIED OLD *`, `MODIFIED NEW *` | the paths that the update names |
+| `ORDER BY pk` | each partition in descending order of the sort key, also with `ASC` |
+| a read by key that names a key twice (`pk IN ['a', 'a']`, an `OR` of overlapping ranges of `sk`), or a negated key beside a filter | `Overlapping conditions with range keys are not supported in where clause` and others |
+| a key compared with a value of another type | `Key attribute's data type should match its data type in table's schema: Key sk` |
+| an index read by its key, with an `OR` of attributes that the index does not hold | refused, as without the `OR` |
+| wrong operands, reversed `BETWEEN` bounds, overlapping paths | refused before the table is looked up, or read |
+| `Limit` of a read by key | counts the keys that are read, before the other conditions |
+| a transaction with a key of the wrong type | cancelled, with a `ValidationError` reason; other mistakes refuse it whole: `Validation failed in TransactStatements[0]: ...` |
+| a transaction's `DELETE` of a missing item | the reason `ConditionalCheckFailed` when it is cancelled for another; two units when it is not |
+| a statement of more than 8,192 characters | the whole batch or transaction is refused |
+
 ### MiniStack's differences
 
 MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out (its `QUIRKS`):
@@ -494,15 +517,38 @@ MiniStack 1.6.4 differs from DynamoDB in these cases, which the test leaves out 
 | `REMOVE q.x SET c = :one` of an item that does not exist | refused for the document path (round 7) | creates the item |
 | `SET pk = :v` with a failing condition | refused for the key (round 6) | the condition fails first |
 | a transaction with an action that fails validation and another whose condition fails | reasons `[ValidationError, ConditionalCheckFailed]` or `[ValidationError, None]` (rounds 6 and 7, below) | `[ValidationError, None]` |
-| `size(n)` of a number in a condition or filter (`size(n) >= :zero`) | no value: the comparison is false (round 6) | a size: true |
+| `size(n)` of a number, a boolean or `NULL` in a condition or filter (`size(n) >= :zero`) | no value: the comparison is false (a number in round 6; the Developer Guide names no size of the others) | a size: true |
 | arithmetic beyond 38 significant digits (also with a key attribute of an item the update creates: `1E+125 + sk`) | refused (rounds 6 and 7) | stored |
 | `contains(b, :v)` of a binary value in a binary attribute that holds it (`b'\x01'` in `b'\x01\x02'`, or `b''`) | true (round 7) | false |
+| another request with the `ClientRequestToken` of a cancelled transaction | `IdempotentParameterMismatchException` (round 7) | evaluated |
+| `BETWEEN` with bounds of two types | refused (captured by dynoxide-rs, 2026-11-29) | false |
+| the item collections of a transaction's condition checks, of several actions in one, of a delete that finds no item | not measured (below) | reported, once for each action, left out |
 | a query filter on a key attribute, `<>` in a key condition, a key condition value of another type, an unknown `attribute_type` name, `BETWEEN` bounds in the wrong order | refused (round 7) | accepted |
 | items over 400 KB with their local index entries (each entry the attributes it holds, so 409,552 bytes with a 50-byte `INCLUDE` entry are too many) | refused (round 1) | accepted |
 | a map member with an empty name; a table key over its size limit in a transaction | refused (round 8) | accepted |
 | a `BatchGetItem` of more than 1 MB of one partition | some keys unprocessed (round 8) | returns everything |
 | `ConsumedCapacity` of `TransactWriteItems` and others | returned (API reference) | left out |
 | the capacity of a transaction's update of a missing item that only removes (nothing stored by either) | two write units (round 7) | none |
+
+Of PartiQL, `tests/integration/test_partiql_differential.py` leaves these out (its own `QUIRKS`; sources in
+[PartiQL](#partiql-compared-by-generated-statements)):
+
+| Statement | DynamoDB | MiniStack 1.6.4 |
+| --- | --- | --- |
+| reads and writes in one `BatchExecuteStatement` or `ExecuteTransaction`; an item named twice in one | refused | runs them |
+| a `SELECT` in a transaction or batch that asks more than the primary key | refused | runs it |
+| operands of the wrong type, `BETWEEN` bounds reversed or of two types, overlapping paths, an attribute selected twice | refused before anything is read | the condition fails first, or accepted |
+| `pk IN ['a', 'a']`, `sk = 1 OR sk < 5` of one partition, a key compared with a value of another type | refused in a read by key | accepted |
+| the same `IN` in a scan (`... AND size(pk) > 0`) | runs | refused |
+| `ORDER BY pk, sk` | sorts by both | refused: takes one key |
+| `ORDER BY` without a `WHERE` clause that names the partition key, or by another attribute | refused | sorts |
+| `ORDER BY pk` alone | each partition in descending order of the sort key | ascending |
+| `INSERT` of a value of the wrong type for an index key | refused | the item exists first, or stored |
+| `WHERE pk = ? AND sk = ? AND (a = 1 OR b = 2)` of an `UPDATE` or `DELETE` | runs | refused: no equality on the key |
+| a missing attribute `IS NULL`, compared with another, or its `size()` | none of it | equal, `NULL`, a size |
+| an index's nested attribute selected (`gs.x`), which the index holds | runs | refused |
+| number literals (`12345678901234567890.123`) | 38 digits | rounded to floating point |
+| `ConsumedCapacity` and the reasons of other statements of a cancelled transaction | returned | left out, or counted otherwise |
 
 ### Open questions
 
@@ -520,6 +566,26 @@ on AWS (`restore`, `tokens` and `sizes`), where it can:
   and before the condition is evaluated. The in-memory backend does both;
 - how long DynamoDB takes to have backups of a new table. `enable_point_in_time_recovery()` and `create_backup()` wait for
   up to five minutes.
+
+The differential tests left these, which the scenario `partiql_rules` of `scripts/probe_backends.py` asks in the same run. The tests accept
+either answer until then:
+
+- which mistake DynamoDB names of a `PutItem` that has two, an item over 400 KB and `((a = :v))`: the in-memory backend names the
+  parentheses, MiniStack the size (`put_two_mistakes`);
+- what a transaction costs that makes an item with a local index entry smaller: 41 units in the in-memory backend and 60 in MiniStack and
+  dynoxide-rs for one of 20 KB (`units_grown`, `units_shrunk`);
+- which item collections a transaction reports: the in-memory backend each one that it writes to, once, also of a delete that finds no
+  item, and none of a `ConditionCheck` (`collections_*`);
+- an empty string as a key in the `WHERE` clause of a PartiQL `UPDATE` or `DELETE`, alone, in a batch and in a transaction: refused in the in-memory backend, no
+  item in MiniStack and dynoxide-rs (`empty_key_*`);
+- `INSERT INTO t VALUE ?` with a whole item, and parameters in a list or map outside `INSERT` (`SET l = [?]`), which the in-memory backend takes
+  (`insert_value_parameter`, `set_list_of_parameters`, `set_map_of_parameters`);
+- `set_add(tags, ?)` with a string, beside a condition that fails: refused in the in-memory backend, whose condition fails elsewhere (`set_*_unmet`);
+- what a PartiQL scan of a small table, and a read of several keys or partitions, cost: 0.5 units in the in-memory backend, 1.5 to 2 elsewhere
+  (`units_scan`, `units_keys`, `units_partitions`);
+- the order of `ORDER BY pk`, which only dynoxide-rs's captures show (`order_by_*`), and whether a `NextToken` can be given to another statement
+  (`token_*`);
+- which of two mistakes a `DELETE` with `RETURNING ALL NEW *` and a wrong operand names (`delete_two_mistakes`).
 
 ### What no probe settles
 

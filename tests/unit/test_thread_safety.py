@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import sys
 import threading
-from typing import Any
+from collections.abc import Iterator
+from typing import Annotated, Any
+
+import pytest
 
 import dynamoxy
 from dynamoxy import Attr, Model, events, partition_key, sort_key, testing
@@ -117,3 +121,128 @@ async def test_a_model_without_an_entity_reads_beside_more_than_100_entity_model
         "Many149",
     ]
     assert len(await collection.scan().all()) == 3
+
+
+@pytest.fixture
+def eager_threads() -> Iterator[None]:
+    """Threads take turns after every few instructions, as they may at any time."""
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    yield
+    sys.setswitchinterval(interval)
+
+
+def test_a_class_that_changes_while_its_schema_is_built_is_read_again(monkeypatch: Any) -> None:
+    # Without a GIL, another thread's first use can do so in the middle of typing.get_type_hints().
+    class User(Model, table="thread-safety-again"):
+        pk: Attr[str] = partition_key()
+
+    build = User.__dict__.get("__dynamoxy_build_schema__") or User.__dynamoxy_build_schema__
+    failures = [RuntimeError("dictionary changed size during iteration")] * 2
+
+    def fail_first() -> Any:
+        if failures:
+            raise failures.pop()
+        return build()
+
+    monkeypatch.setattr(User, "__dynamoxy_build_schema__", fail_first)
+    assert schema_of(User).fields.keys() == {"pk"}
+
+    class Wrong(Model, table="thread-safety-wrong"):
+        pk: Attr[str] = partition_key()
+
+    def fail() -> Any:
+        raise RuntimeError("the application's own")
+
+    monkeypatch.setattr(Wrong, "__dynamoxy_build_schema__", fail)
+    with pytest.raises(RuntimeError, match="the application's own"):
+        schema_of(Wrong)
+
+
+def new_model() -> type[Any]:
+    class User(Model, table="thread-safety-new"):
+        pk: Attr[str] = partition_key()
+        email: Attr[str]
+        by_email = dynamoxy.GlobalIndex("by_email", partition_key="email")
+
+        @dynamoxy.before_save
+        def lower(self) -> None:
+            self.email = self.email.lower()
+
+    return User
+
+
+def new_pydantic_model() -> type[Any]:
+    class User(dynamoxy.PydanticModel, table="thread-safety-new"):
+        pk: Annotated[str, dynamoxy.PartitionKey()]
+        email: str
+        by_email = dynamoxy.GlobalIndex("by_email", partition_key="email")
+
+    return User
+
+
+@pytest.mark.parametrize("declare", [new_model, new_pydantic_model])
+def test_threads_that_use_a_new_model_at_once_share_one_schema(eager_threads: None, declare: Any) -> None:
+    for _ in range(60):
+        model = declare()
+        found: list[Any] = []
+        start = threading.Barrier(6)
+
+        def use(model: type[Any] = model, found: list[Any] = found, start: threading.Barrier = start) -> None:
+            start.wait()
+            try:
+                found.append(schema_of(model))
+            except Exception as error:  # "dictionary changed size during iteration"
+                found.append(error)
+
+        threads = [threading.Thread(target=use) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert found == [schema_of(model)] * 6
+
+
+async def test_values_that_another_thread_changes_while_they_are_written_are_stored_whole() -> None:
+    # Without a GIL (PYTHON_GIL=0 on a free-threaded build) this raised a PanicException.
+    client = testing.memory_client()
+    table = client.table("thread-safety-values")
+    await table.create(partition_key=("pk", "S"))
+    members: dict[str, Any] = {"a": 1}
+    elements: list[int] = [1]
+    names: set[str] = {"x"}
+    ring = list(range(40))
+    done = threading.Event()
+
+    def change() -> None:
+        number = 0
+        while not done.is_set():
+            number += 1
+            members[f"k{number % 50}"] = number
+            members.pop(f"k{number * 7 % 50}", None)
+            elements.append(number)
+            del elements[:-30]
+            names.add(str(number % 40))
+            names.discard(str(number % 39))
+            ring.append(ring.pop(0))
+
+    changing = threading.Thread(target=change)
+    changing.start()
+    try:
+        for _ in range(300):
+            await table.put({"pk": "p", "members": members, "elements": elements, "names": names, "ring": ring})
+            stored = await table.get({"pk": "p"})
+            assert stored is not None
+            first = stored["ring"][0]
+            # 39 elements between the pop and the append
+            assert stored["ring"] == [(first + index) % 40 for index in range(len(stored["ring"]))]
+            assert len(stored["ring"]) in (39, 40)
+    finally:
+        done.set()
+        changing.join()
+    stored = await table.get({"pk": "p"})
+    assert stored is not None
+    assert stored["members"]["a"] == 1
+    assert "x" in stored["names"]
+    assert len(stored["elements"]) in (0, 30, 31)
+    await client.close()

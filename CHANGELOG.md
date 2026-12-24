@@ -216,8 +216,6 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - The in-memory backend answers as DynamoDB did on 2026-12-24: it takes an update whose value comes within a few bytes of 400 KB when the
   item stays under it, counts an expression toward a transaction's 4 MB as its text and its values, lets items of exactly 1 MiB reach the
   limit of a partition in `BatchGetItem`, and leaves the token of a transaction unused when a put gives an index key the wrong type.
-- A dict that another thread changes while it is converted is written as it was when its conversion began. Members
-  could be left out or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch.
 - **The application's `decimal` context no longer changes what is stored or read.** In a process that set `decimal.getcontext().prec = 6`, a `timedelta` was
   rounded to six digits as it was stored, without an error, and so was one read back, and a time stored as an epoch number with a fraction. So was an amount given to `decrement()`.
 - A `Decimal` of a subclass that writes itself in its own way (rounded, with a currency) is stored as its number. Its text was stored, `Money("1.005")` as `1.00`, say. A key template that reads
@@ -225,6 +223,20 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
 - **An `Enum` whose values are floats, tuples or maps can be read.** Members such as `RATE = 0.1` or `PAIR = (1, 2)` were stored, and every read of the item raised
   `ItemDecodeError`; items stored so can be read now.
 - A `memoryview` that was released raises `ValidationError` as other values that cannot be stored do, instead of `ValueError`.
+- **PartiQL of the in-memory backend follows DynamoDB in what it took, refused or returned otherwise**, so that a test on it finds what fails in production.
+  `SELECT m.a` returns the value under `a`, not in a nested `m`. `NOT IN`, `NOT BETWEEN`, `IS STRING` and `RETURNING MODIFIED NEW *` work. `ORDER BY` of the
+  partition key alone reads the sort key in descending order. Refused are operands and keys of the wrong type, reversed `BETWEEN` bounds,
+  reads that name a key twice (`pk IN ['a', 'a']`), overlapping paths, a `SELECT` in a batch or transaction that asks more than the primary key, and statements over 8,192
+  characters. `Limit` counts the items read by their keys, and cancelled transactions give DynamoDB's reasons
+  ([the rules](docs/parity/README.md#partiql-compared-by-generated-statements)). As dynamoxy now knows these forms, a client of DynamoDB too sends
+  an idempotent `UPDATE` with one of them again after a lost answer, where it raised `WriteOutcomeUnknownError`.
+- The in-memory backend refuses `BETWEEN` with bounds of two types in every expression, as DynamoDB does, and reports the item collection of a delete
+  that finds no item, and each collection once.
+- The first use of a model by several threads at once no longer fails with `RuntimeError: dictionary changed size during iteration`, on ordinary
+  Python as on free-threaded builds.
+- A dict, set or list given to `client.table()` that another thread changes while it is converted is written as it was at one moment. Members
+  could be left out, repeated or mixed up without an error, or the call raised a `PanicException`, which `except Exception` does not catch. This
+  holds without a GIL too.
 - **`sys.exit()` in a signal handler ends the process also when it is raised while dynamoxy answers calls.** What a handler raises in the moment the event
   loop schedules the caller of a finished call was swallowed, and the process went on. asyncio itself lets it end the loop, and so does dynamoxy now. An internal
   error while one call's result is built no longer leaves the calls that finished with it without an answer.
