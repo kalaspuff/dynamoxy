@@ -590,13 +590,24 @@ def purge_expired(target: Client | MemoryStore, at: datetime | float | None = No
     models do. Like DynamoDB, it leaves items whose TTL is more than five years before ``at``
     (``0``, or a date decades ago): those are never considered for expiry. Returns how many were
     deleted.
+
+    Raises:
+        ValueError: ``at`` is a naive ``datetime``.
     """
     store = _store(target)
     if at is None:
         moment = None if store.time_controlled else time.time()
     else:
-        moment = at.timestamp() if isinstance(at, datetime) else at
+        moment = _timestamp(at, "purge_expired") if isinstance(at, datetime) else at
     return store.purge_expired(moment)
+
+
+def _timestamp(at: datetime, function: str) -> float:
+    if at.utcoffset() is None:
+        raise ValueError(
+            f"{function}: naive datetimes are ambiguous; use timezone-aware values such as datetime.now(UTC)"
+        )
+    return at.timestamp()
 
 
 def set_time(target: Client | MemoryStore, at: datetime | float | None) -> None:
@@ -618,11 +629,7 @@ def set_time(target: Client | MemoryStore, at: datetime | float | None) -> None:
         ValueError: ``at`` is a naive ``datetime``.
     """
     if isinstance(at, datetime):
-        if at.tzinfo is None:
-            raise ValueError(
-                "set_time: naive datetimes are ambiguous; use timezone-aware values such as datetime.now(UTC)"
-            )
-        at = at.timestamp()
+        at = _timestamp(at, "set_time")
     _store(target).set_time(at)
 
 

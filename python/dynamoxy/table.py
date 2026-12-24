@@ -204,8 +204,8 @@ def definitions_for(models: Iterable[type[Any]]) -> list[TableDefinition]:
     """Table definitions for models; models sharing a table are merged.
 
     Raises:
-        TypeError: Models of one table disagree about keys, an index or the TTL attribute, or a
-            model has no table.
+        TypeError: Models of one table disagree about keys, the type of an attribute that keys use, an
+            index or the TTL attribute, or a model has no table.
     """
     by_table: dict[str, list[type[Any]]] = {}
     for model in models:
@@ -265,22 +265,24 @@ def definitions_for(models: Iterable[type[Any]]) -> list[TableDefinition]:
                         merged = tuple(dict.fromkeys(existing.projection.attributes + definition.projection.attributes))
                         projection = Projection("INCLUDE", merged) if merged else Projection.keys_only()
                     definition = dataclasses.replace(definition, projection=projection)
-                if existing is not None and definition.throughput is None:
-                    definition = dataclasses.replace(definition, throughput=existing.throughput)
+                if existing is not None:
+                    what = f"the throughput of index {spec.name!r}"
+                    throughput = _merge(table, existing.throughput, definition.throughput, what, members)
+                    definition = dataclasses.replace(definition, throughput=throughput)
                 indexes[spec.name] = definition
             if schema.ttl_field is not None:
                 ttl = _merge(table, ttl, schema.ttl_field.attribute, "the TTL attribute", members)
         assert partition is not None
-        definitions.append(
-            TableDefinition(
-                name=table,
-                partition_key=partition,
-                sort_key=sort,
-                indexes=tuple(indexes.values()),
-                ttl_attribute=ttl,
-                models=tuple(members),
-            )
+        definition = TableDefinition(
+            name=table,
+            partition_key=partition,
+            sort_key=sort,
+            indexes=tuple(indexes.values()),
+            ttl_attribute=ttl,
+            models=tuple(members),
         )
+        definition.attribute_definitions()  # raises before anything is sent for any of the tables
+        definitions.append(definition)
     return definitions
 
 

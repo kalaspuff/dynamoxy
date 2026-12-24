@@ -856,6 +856,13 @@ class Forecast(Model, table="measures"):
     by_place = GlobalIndex(partition_key=place)
 
 
+class Scaled(Model, table="measures"):
+    measure_id: Attr[str] = partition_key()
+    place: Attr[str] = field(default="")
+
+    by_place = GlobalIndex(partition_key=place, throughput=dynamoxy.Throughput(40, 20))
+
+
 class Station(Model, table="measures"):
     measure_id: Attr[str] = partition_key()
     place: Attr[int] = field(default=0)
@@ -866,8 +873,17 @@ class Station(Model, table="measures"):
 async def test_an_attribute_that_two_keys_store_as_different_types_is_refused(client: dynamoxy.Client) -> None:
     """The table was created with the type of the last one, and then refused the items of the other model."""
     with pytest.raises(TypeError, match="use the attribute 'place' as S and as N: a key attribute has one type"):
-        await client.create_tables(Measure, Station)
+        await client.create_tables(Event, Measure, Station)
     assert not await client.table("measures").exists()
+    assert not await client.table("events").exists(), "no other table was created first"
+
+
+async def test_an_attribute_of_two_types_is_refused_before_an_index_is_added(client: dynamoxy.Client) -> None:
+    """The first of the two indexes was added, and the table then refused the items of the other model."""
+    await client.table("measures").create(partition_key=("measure_id", "S"))
+    with pytest.raises(TypeError, match="use the attribute 'place' as S and as N"):
+        await client.ensure_tables(Measure, Station)
+    assert (await client.table("measures").describe()).indexes == {}
 
 
 @pytest.mark.parametrize("models", [(Measure, Forecast), (Forecast, Measure)])
@@ -876,3 +892,9 @@ def test_the_capacity_of_an_index_that_models_share_does_not_depend_on_their_ord
 ) -> None:
     (definition,) = definitions_for(models)
     assert [index.throughput for index in definition.indexes] == [dynamoxy.Throughput(4, 2)]
+
+
+@pytest.mark.parametrize("models", [(Measure, Scaled), (Scaled, Measure)])
+def test_models_that_give_an_index_different_capacities_are_refused(models: tuple[type[Any], ...]) -> None:
+    with pytest.raises(TypeError, match="disagree about the throughput of index 'by_place'"):
+        definitions_for(models)
