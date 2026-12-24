@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any, Generic, Literal, Never, Protocol, TypeVar, overload, override
 
+from dynamoxy._utils import negated
 from dynamoxy.errors import ValidationError
 
 if TYPE_CHECKING:
@@ -477,7 +478,7 @@ class Path(Operand, Generic[_T, _O]):  # noqa: UP046 - _O has a default (see the
 
     def _amount(self, amount: Any, *, negate: bool) -> Operand:
         """The value ``increment()`` (``negate=False``) or ``decrement()`` adds."""
-        return Value(-amount if negate else amount)
+        return Value(negated(amount) if negate else amount)
 
     def __add__(self, other: Any) -> Operand:
         return Arithmetic(self, "+", self._value(other))
