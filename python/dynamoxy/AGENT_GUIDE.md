@@ -25,8 +25,7 @@ optimistic locking · transactions · single-table design · tables · the dict-
    default client is set (section 4, "A default client").
 3. **Pick the write that states your intent.** `create()` fails if the key exists, `save()`
    checks the version (optimistic locking), `put()` overwrites, and `update()` changes attributes
-   in place without reading. Prefer `update()` with atomic actions (`User.visits.add(1)`) over
-   read-modify-write.
+   in place without reading. Prefer `update()` with atomic actions (`User.visits.add(1)`) to reading first.
 4. **Model access patterns, not tables.** Every query needs a partition key value. Add a
    `GlobalIndex` for each additional lookup (`by_email`, `by_status`). Never use `scan()` on hot
    paths.
@@ -50,8 +49,7 @@ optimistic locking · transactions · single-table design · tables · the dict-
    them). A `unique=True` value is stored in its guard item's key (section 6), which exports,
    backups and streams carry.
 10. **Test with `dynamoxy.testing.memory_client()`.** It is an in-memory DynamoDB with the same
-    semantics (expressions, conditions, indexes, transactions, limits), so tests need no AWS
-    account, Docker or emulator (section 16).
+    semantics: tests need no AWS account or emulator (section 16).
 
 ## 2. A complete program
 
@@ -943,7 +941,7 @@ async with client.transaction() as tx:  # commits when the block ends without an
 ```
 
 Model operations behave exactly like their repository counterparts (validation, hooks, versions,
-timestamps, unique guards, derived keys). Updated instances are refreshed after the commit.
+timestamps, unique guards, derived keys). Saved and updated instances hold what is stored after the commit.
 A transaction is all-or-nothing and costs twice the capacity of the same writes. Limits: 100
 operations (guard items count), 4 MB, and one operation per item (guard items included: two
 steps that take or free one unique value raise `ValidationError` before the commit).
@@ -1084,8 +1082,8 @@ class Order(Model, table="app", entity="Order"):
   `entity=dynamoxy.FieldValue("record_type", "plan")` (an attribute of their own: reads filter on it, writes store it; it may be a field such as an
   index key, declared `field(template="plan")`). Collections, `from_item()` and
   `streams.changes()` tell items apart the same way. Keep the old service's timestamp format
-  (`datetime_format="iso_z"` for `2026-05-01T12:00:00.000000Z`, a codec as below for whole seconds). Writes add `_wid`, which a service that
-  refuses unknown attributes must not meet: `write_ids=False` leaves it out (section 13 says what is lost).
+  (`datetime_format="iso_z"` for `2026-05-01T12:00:00.000000Z`, a codec as below for whole seconds). Writes add `_wid`: where the old service
+  refuses unknown attributes, or a job run again must write equal items, declare the model with `write_ids=False` (costs: section 13).
 - Old items whose keys hold values that no attribute does (`sk = "EVT#<time>#<id>"`, no `time` attribute): declare
   the fields `at: Attr[datetime] = field(from_key=True)` with the usual key templates. They are read from the stored key
   and never stored; with `write_ids=False` and `SortKeyPrefix` writes keep the old layout. Give them to reads by key
@@ -1281,18 +1279,6 @@ class SignupService:
 Build repositories once from the shared client: `UserRepository(client)`. Instances read
 through a repository subclass write through it too (`await user.save()` calls
 `UserRepository.save`), so overrides for auditing or tenant checks apply to them.
-
-### Unit of work
-
-Collect the writes of one business operation in a transaction, and let the repositories plan
-them:
-
-```python
-async def place_order(client: dynamoxy.Client, order: Order, account: Account) -> None:
-    async with client.transaction() as tx:
-        tx.create(order)
-        tx.update(account, Account.balance.add(-order.total), condition=Account.balance >= order.total)
-```
 
 ### Web applications (FastAPI or similar)
 
@@ -1645,20 +1631,13 @@ that assigns the field again (`user.email = user.email`): reads do not run `fiel
 
 ### Credentials and region
 
-Without `credentials=`, the AWS SDK's default credential chain is used; the first source that
-provides credentials wins:
-
-1. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`) in the environment
-   (AWS Lambda provides its role this way).
-2. `~/.aws/credentials` and `~/.aws/config` for `profile=`, else `AWS_PROFILE`, else `default`
-   (SSO, `credential_process` and assume-role profiles work).
-3. Web identity: `AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN` (EKS IRSA).
-4. Container credentials (ECS task roles, EKS Pod Identity).
-5. EC2 instance metadata (instance profiles).
+Without `credentials=`, the first source of the AWS chain that has any wins: keys in the environment (AWS Lambda's role
+too); the profile of `profile=`, `AWS_PROFILE` or `default` in `~/.aws` (SSO, `credential_process`, assumed roles); web identity (EKS IRSA);
+the container's (ECS task roles, EKS Pod Identity); the EC2 instance's.
 
 - `credentials=dynamoxy.Credentials(...)` replaces the chain entirely; reserve it for emulators
   and tests (`Credentials("test", "test")`), prefer roles in deployments.
-- `profile=` only picks the profile of step 2: environment keys still win over it.
+- Keys in the environment win over `profile=` too.
 - Credentials are resolved on the first request; missing credentials raise `CredentialsError`
   there, not when the client is created.
 - Expiring credentials are renewed about 15 minutes ahead (halfway for shorter lifetimes) without holding up
@@ -1762,7 +1741,7 @@ client = dynamoxy.Client(logging=dynamoxy.LoggingConfig(levels={"operation.*": "
 Useful kinds: `request.retry`, `request.throttled` (field `reasons`: DynamoDB's throttling
 reasons and the table or index each names), `credentials.renewal_failed` (alert on it: calls fail in
 `int(event.fields["expires_in_s"])` seconds unless `credentials.recovered` comes; keys that do not expire
-have no such field. It comes at once and then at most once a minute, so count down yourself, and only while calls are made: read
+have no such field. It comes at once, then at most once a minute: count down yourself. It comes only while calls are made: read
 something on a timer), `request.gave_up`, `request.slow`,
 `batch.unprocessed`, `batch.incomplete`, `operation.failed`, `hook.failed`, `events.dropped`.
 `request.outcome_unknown` comes before `request.outcome_settled` when a repository then finds the
@@ -1905,8 +1884,8 @@ await test_signup(testing.memory_client(store=testing.snapshot(memory)))
   recovery and, while it is set, `created_at()`/`updated_at()` read it.
   `testing.set_time(client, None)` returns to the system clock.
 - `testing.capture_events(client, "request.*")`: collects events in a block.
-- No fault makes AWS credentials fail. Give a hook of `credentials.*` an event of your own
-  (`dynamoxy.Event(dynamoxy.EventKind.CREDENTIALS_RENEWAL_FAILED, "...", {"expires_in_s": "240"})`), and test a `CredentialsError` with a middleware that raises it.
+- No fault makes AWS credentials fail: call a hook of `credentials.*` with
+  `dynamoxy.Event(dynamoxy.EventKind.CREDENTIALS_RENEWAL_FAILED, "...", {"expires_in_s": "240"})`, and raise `CredentialsError` in a middleware.
 - Emulators: `Client(endpoint_url=..., region="us-east-1", credentials=dynamoxy.Credentials("test", "test"))`.
 
 ## 17. Deployment, permissions and limits
