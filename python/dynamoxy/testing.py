@@ -466,12 +466,9 @@ def _error_code(error: str | None) -> str | None:
 def _table_name(caller: str, target: Client | MemoryStore, table: str | type[Any]) -> str:
     """The physical name of ``table`` (a name or a model class) in ``target``, checked for typical mistakes."""
     if isinstance(table, type):
-        from dynamoxy.table import definitions_for
+        from dynamoxy.table import models_by_table
 
-        definitions = definitions_for((table,))
-        if not definitions:
-            raise TypeError(f"{caller}: table takes a table name or a model class, not {table.__name__}")
-        logical = definitions[0].name
+        (logical,) = models_by_table((table,))
         return target.table(logical).physical_name if isinstance(target, Client) else logical
     if not isinstance(table, str):
         raise TypeError(f"{caller}: table takes a table name or a model class, not {type(table).__name__}")

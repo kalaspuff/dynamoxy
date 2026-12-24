@@ -200,12 +200,11 @@ def create_table_params(
     return params
 
 
-def definitions_for(models: Iterable[type[Any]]) -> list[TableDefinition]:
-    """Table definitions for models; models sharing a table are merged.
+def models_by_table(models: Iterable[type[Any]]) -> dict[str, list[type[Any]]]:
+    """The models of each table, by its logical name, whether or not they agree on how it is defined.
 
     Raises:
-        TypeError: Models of one table disagree about keys, the type of an attribute that keys use, an
-            index or the TTL attribute, or a model has no table.
+        TypeError: A model has no table.
     """
     by_table: dict[str, list[type[Any]]] = {}
     for model in models:
@@ -213,8 +212,18 @@ def definitions_for(models: Iterable[type[Any]]) -> list[TableDefinition]:
         if not schema.is_table or schema.table is None:
             raise TypeError(f"{model.__name__} has no table; declare it with class {model.__name__}(..., table='name')")
         by_table.setdefault(schema.table, []).append(model)
+    return by_table
+
+
+def definitions_for(models: Iterable[type[Any]]) -> list[TableDefinition]:
+    """Table definitions for models; models sharing a table are merged.
+
+    Raises:
+        TypeError: Models of one table disagree about keys, the type of an attribute that keys use, an
+            index or the TTL attribute, or a model has no table.
+    """
     definitions = []
-    for table, members in by_table.items():
+    for table, members in models_by_table(models).items():
         partition: KeyAttribute | None = None
         sort: KeyAttribute | None = None
         sort_seen = False

@@ -898,3 +898,10 @@ def test_the_capacity_of_an_index_that_models_share_does_not_depend_on_their_ord
 def test_models_that_give_an_index_different_capacities_are_refused(models: tuple[type[Any], ...]) -> None:
     with pytest.raises(TypeError, match="disagree about the throughput of index 'by_place'"):
         definitions_for(models)
+
+
+async def test_the_table_of_models_that_disagree_can_be_deleted(client: dynamoxy.Client) -> None:
+    await client.create_tables(Event, Measure)
+    await client.delete_tables(Event, Measure, Scaled, Station)
+    assert not await client.table("measures").exists()
+    assert not await client.table("events").exists()
