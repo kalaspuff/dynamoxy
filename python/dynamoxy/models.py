@@ -654,7 +654,7 @@ def _unwrap_attr(annotation: Any) -> Any:
 def _class_values(cls: type[Any]) -> list[Any]:
     values: dict[str, Any] = {}
     for klass in reversed(cls.__mro__):
-        values.update(vars(klass))
+        values.update(vars(klass).copy())  # at once: another thread may store the schema meanwhile
     return list(values.values())
 
 

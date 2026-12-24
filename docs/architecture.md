@@ -340,7 +340,9 @@ These are relied upon across layers; tests cover each of them.
   for them where a loop is about to end (a Lambda invocation).
   The process-wide registries (models by table, entity claims) and the caches of event routes
   and lifecycle hooks are read without a lock from any thread: writers take a lock, and a cache
-  stores what it computed only when no hook was added or model declared meanwhile.
+  stores what it computed only when no hook was added or model declared meanwhile. Threads that use
+  a model first at once each build its schema, without a lock, and all go on with the one that is
+  stored first.
 
 ## Extension points
 
