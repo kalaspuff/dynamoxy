@@ -1218,7 +1218,7 @@ class Repository[M]:
         maybe = [one.basis for one in state.pending or () if one.basis is not None and id(one.basis) not in known]
         maybe = [one for one in maybe if one.base is last]  # else what the item gave the instance since is newer
         address = address and last is None and all(one.stores is not None for one in stored)
-        if address and not maybe:
+        if address and all(one.stores is not None for one in maybe):
             return {}
         unsaved = schema.unsaved(instance, last, state.gave())
         kept = set() if address else set(unsaved)

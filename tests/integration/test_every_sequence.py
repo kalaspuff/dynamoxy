@@ -68,7 +68,8 @@ UPDATES = {
     "with token": ("views", False),
     "in transaction": ("views", False),
 }
-ASSIGNMENTS = ("assign", "assign note", "change in place")
+#: "set back": to the value that the instance began with, which is a change if it held another one since.
+ASSIGNMENTS = ("assign", "assign note", "change in place", "set back", "set back in place")
 #: With "+" the call is answered, with "!" it is cut once it was applied, with "-" before it is sent.
 #: "again": the last call, if it was cut, is made once more, and answered.
 STEPS = [*ASSIGNMENTS, "again", *(f"{kind}{end}" for kind in (*UPDATES, "save", "put", "refresh") for end in "+!-")]
@@ -102,8 +103,13 @@ class Sequence:
         self.sheet: Any = None
         self.item: Item = {}
         self.assigned: Item = {}  # and not stored
+        self.first: Item = {}  # what the instance began with
+        self.called: Item = {}  # what it held when the last write that may have stored a field was called
         #: Assigned before a cut update changed a part of the value: neither is both, so a save() must be refused.
         self.mixed: set[str] = set()
+        #: Of an instance that was never loaded: what was assigned since a put that was cut, which may have stored the
+        #: rest. ``None``: there was none, and the instance is an address for an update.
+        self.since: Item | None = None
         self.seen = True  # the instance was made from the item, or a write of it told it about the item
         self.told = True  # whether the instance knows every update that was applied
         self.unknown = False  # whether the last write that was applied was cut
@@ -113,6 +119,10 @@ class Sequence:
         self.token = ""
 
     async def begin(self, start: str) -> None:
+        await self.start(start)
+        self.first = self.called = self.shown()
+
+    async def start(self, start: str) -> None:
         names = {"name": self.sheet_id} if "name" in self.model.__annotations__ else {}
         new = self.model(sheet_id=self.sheet_id, clicks=5, tags=[9], **names)
         if start == "created":
@@ -131,12 +141,25 @@ class Sequence:
         return {name: getattr(sheet, name) for name in FIELDS}
 
     def assign(self, kind: str, value: int) -> None:
-        name = {"assign": "clicks", "assign note": "note", "change in place": "tags"}[kind]
-        if name == "tags":
+        name = {"assign": "clicks", "assign note": "note", "set back": "clicks"}.get(kind, "tags")
+        if kind.startswith("set back"):
+            if self.shown()[name] == self.first[name]:
+                return  # it holds that value: nobody can tell that it was assigned again
+            if name == "tags":
+                self.sheet.tags[:] = self.first[name]
+            else:
+                setattr(self.sheet, name, self.first[name])
+            if self.seen and self.called[name] == self.first[name]:  # as if it had never been assigned
+                self.assigned.pop(name, None)
+                self.mixed.discard(name)
+                return
+        elif name == "tags":
             self.sheet.tags.append(value)
         else:
             setattr(self.sheet, name, value if name == "clicks" else f"note {value}")
         self.assigned[name] = copy.copy(getattr(self.sheet, name))
+        if self.since is not None:
+            self.since[name] = self.assigned[name]
         self.mixed.discard(name)
 
     async def call(self, kind: str, value: int) -> None:
@@ -211,14 +234,21 @@ class Sequence:
         assert end == "-" or not self.is_mixed(kind), (
             f"{step} was made: the item holds one of two changes, the instance the other"
         )
+        if kind in UPDATES:
+            self.called = self.called | {UPDATES[kind][0]: held[UPDATES[kind][0]]}
+        elif kind != "refresh":
+            self.called, self.since = held, {}
         if kind != "refresh" and (answered or end == "!"):
             await self.applied(kind, value)
             self.unknown = True
         if not answered:
             assert self.shown() == held, f"{step} was cut, and changed the instance"
             return
-        if kind == "refresh" or not self.seen:  # an update of an instance that was made from no item: an address
+        self.called = self.shown()
+        if kind == "refresh":
             self.assigned = {}
+        elif not self.seen:
+            self.assigned = self.changed_address(kind)
         self.mixed, self.seen, self.told, self.unknown = set(), True, True, False
         assert self.shown() == self.item | self.assigned, f"the instance does not show the item after {step}"
 
@@ -231,9 +261,14 @@ class Sequence:
         if whole:  # this call came later than what was assigned
             self.assigned.pop(name, None)
         if not self.seen:
-            self.assigned = {}
+            self.assigned = self.changed_address(kind)
         self.mixed, self.seen, self.told, self.unknown = set(), True, True, False
+        self.called = self.shown()
         assert self.shown() == self.item | self.assigned, f"the instance does not show the item after {kind} again"
+
+    def changed_address(self, kind: str) -> Item:
+        """What stays of an instance that was made from no item, once an update of ``kind`` was answered."""
+        return {name: value for name, value in (self.since or {}).items() if name != UPDATES[kind][0]}
 
     def shown(self) -> Item:
         return {name: copy.copy(getattr(self.sheet, name)) for name in FIELDS}
@@ -241,14 +276,15 @@ class Sequence:
     def is_mixed(self, kind: str) -> bool:
         """Whether an update of ``kind`` changes a part of what the application changed too: neither would be both."""
         name, whole = UPDATES.get(kind, ("", True))
-        return not whole and self.seen and name in self.assigned
+        return not whole and self.seen and name in self.assigned and self.assigned[name] != self.item[name]
 
     async def applied(self, kind: str, value: int) -> None:
         now = await self.stored()
         if kind in UPDATES:
             assert now == self.changed(kind, value)
-            self.item, self.told = now, False
             name, whole = UPDATES[kind]
+            whole = whole or self.assigned.get(name) == self.item[name]  # set back to what the item holds: no change
+            self.item, self.told = now, False
             if name in self.assigned:
                 if whole:  # the update came later
                     del self.assigned[name]
