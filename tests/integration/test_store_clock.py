@@ -77,6 +77,12 @@ async def test_transaction_tokens_last_ten_minutes_of_the_store_clock() -> None:
         assert (await client.table("counters").get({"pk": "c"}) or {})["hits"] == 2, "a new transaction"
 
 
+def test_purge_expired_refuses_naive_datetimes() -> None:
+    """It was read as the process's local time, and purged items hours early or late."""
+    with pytest.raises(ValueError, match="purge_expired: naive datetimes are ambiguous"):
+        testing.purge_expired(testing.MemoryStore(), at=datetime(2026, 1, 1))
+
+
 def test_set_time_refuses_naive_datetimes_and_nonsense() -> None:
     store = dynamoxy.MemoryStore()
     with pytest.raises(ValueError, match="naive datetimes"):
