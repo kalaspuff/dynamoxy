@@ -1208,10 +1208,43 @@ async def test_a_save_after_two_updates_at_once_that_were_cut_replaces_neither(
     with pytest.raises(asyncio.CancelledError):
         await waiting
     remove()
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="changed a part of clicks"):
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="and changed clicks"):
         await tallies.save(tally)
     await tallies.refresh(tally)
     assert (tally.views, tally.clicks) == (1, 3)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_put_undoes_no_cut_update_of_an_item_that_was_deleted_and_created_again(
+    client: dynamoxy.Client,
+) -> None:
+    """What the instance holds came from the item before: ``run_shared("500002969", steps=16, rate=0.45)`` of #505."""
+    tallies = client.model(Tally)
+    tally = await tallies.create(Tally(tally_id="t1"))
+    planned, go = asyncio.Event(), asyncio.Event()
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        if asyncio.current_task() is not waiting:
+            return await call_next(request)
+        planned.set()
+        await go.wait()
+        await call_next(request)
+        raise asyncio.CancelledError
+
+    remove = client.use(middleware)
+    waiting = asyncio.ensure_future(tallies.update(tally, Tally.clicks.add(1)))
+    await asyncio.wait_for(planned.wait(), 10)
+    await tallies.update(tally, Tally.clicks.add(5))
+    await tallies.delete(tally)
+    await tallies.create(Tally(tally_id="t1"))  # another instance
+    go.set()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    remove()
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="and changed clicks"):
+        await tallies.put(tally)
+    stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
+    assert stored.clicks == 1
 
 
 @pytest.mark.usefixtures("tables")
@@ -1268,7 +1301,7 @@ async def test_what_an_instance_held_while_a_call_settled_is_no_change_of_the_ap
         await writing
     remove()
     if clicks:
-        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="changed a part of clicks"):
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="and changed clicks"):
             await tallies.save(tally)
     else:
         await tallies.save(tally)

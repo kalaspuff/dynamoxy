@@ -2477,8 +2477,8 @@ class Repository[M]:
         Its values may not have been made from what they would replace:
 
         * Another task's answer or read replaced them since the call: it would answer for values that it does not store.
-        * The instance was never read, and ``earlier`` is an update: with a version, its values were not made from the
-          item, and the item holds a part of a value that the instance holds as well.
+        * The instance was never read, or its item was deleted since, and ``earlier`` is an update: with a version, its
+          values were not made from the item, and the item holds a part of a value that the instance holds as well.
         * Another update was cut as well, and nothing tells whether it was applied before ``earlier``: a value that was
           assigned before it, and that it sets too, may be the older one.
 
@@ -2507,6 +2507,8 @@ class Repository[M]:
             for one in itertools.takewhile(lambda one: one.stores is not None, (basis, *basis.settled)):
                 whole = {**(one.stores or {}), **whole}
             doubtful = {name for name in unsaved - kept.keys() if not whole.get(schema.fields[name].attribute, True)}
+            if basis.base is not None:  # the instance was given values since, and its item was deleted
+                doubtful |= {name for name in unsaved if schema.fields[name].attribute in whole}
         if version is None or not basis.checked:
             attempts = [earlier, *(one for one in state.pending or () if one.is_same(earlier))]
             for write in state.pending or ():
@@ -2558,7 +2560,7 @@ class Repository[M]:
         names = ", ".join(sorted(fields))
         if applied:
             why = (
-                f"an earlier update of this instance was applied, and changed a part of {names}, which had been "
+                f"an earlier update of this instance was applied, and changed {names}, which had been "
                 "changed in the instance and was not saved: refresh() the instance, change it again and repeat this"
             )
         else:
