@@ -54,11 +54,17 @@ The same holds for `patch()`, `update(token=)` and the updates of a transaction.
 What tells that values belong together, when tasks share an instance:
 
 * With a `version()`, changes go on top of an item only if it follows, by the instance's own writes, from the item that they were made
-  on. Otherwise the instance is behind its item (`ModelState.behind`), or the write is a conflict.
+  on. It does when it holds the version that this very write stored: a token used before checks nothing, and a transaction's item may be read after another writer's.
+  Otherwise the instance is behind its item (`ModelState.behind`), or the write is a conflict.
   So it is with what was assigned after a `create()` that was cut, when an update finds an item which is not that one's.
   It stays behind through later updates until none of these changes is left, or it is read again.
   An instance of a projection holds no version. Its changes go on top unless another writer changed a field that the projection read (`ModelState.read`).
-* Without one, they go on top of any item. The answers of two updates come in any order: the one that holds what the other set is the newer item. If neither
+* Without one, nothing checks that no other writer came between. A change goes on top of the item unless it would undo what another writer stored in the same field
+  (`_contradicted()`): the item's value is then neither the one that the instance was given last, nor one that its own cut writes may have left, nor the change itself. The change stays in the
+  instance, `dynamoxy.changes()` shows it, and the instance is behind its item: a `save()` or `put()` is refused until the change is replaced by an update, or the instance read again.
+  Before this ADR such an update dropped the change without an error, and the `save()` kept the other writer's value by that. A `save()` with no write of the
+  instance since its read replaces what others stored, as ever: only a `version()` or a condition prevents that.
+* The answers of two updates without a version come in any order: the one that holds what the other set is the newer item. If neither
   does, the instance takes over what this update set. If both set one attribute to different values, nothing tells their order, and the instance is behind its item.
   A put whose answer comes after that of another write counts as an update of the attributes that it changed (`_take_changes`): the rest of its item may be
   older than what the instance holds, and the next `save()` would take it back.

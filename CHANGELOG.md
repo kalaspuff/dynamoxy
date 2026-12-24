@@ -27,6 +27,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   - An action that changes a part of a value that you assigned or changed in place and did not save (`add()`, `append()`, a member of a map) raises
     `ConditionalCheckFailedError`, or `VersionConflictError` with a `version()`, before anything is sent. One of the two changes was lost before.
     `save()` first, or `refresh()`. An action that replaces the value (`set()`, `remove()`, every field of a `patch()`) wins over the assignment, as before.
+  - A `save()` or `put()` raises `ConditionalCheckFailedError` (`VersionConflictError` with a `version()`) when it would undo what another writer changed in a field that
+    you had assigned: `user.name = "Ada"`, another process stores the name `"Grace"`, then `users.update(user, User.logins.add(1))` and `users.save(user)`. The `save()` stored the instance
+    without your name before. `refresh()` it, change it again and repeat the `save()`, or set the field with an `update()`.
 
 ### Fixed
 
@@ -37,21 +40,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   holds after a write is one rule now, in place of one for each case.
 - A value that is set back to the stored one after a `save()`, `batch_put()` or the flush of a batch writer was cut is stored by the next `save()` after an `update()` too: the item may hold the other one.
 - A `before_save` hook may `update()` another field of the instance during a `patch()` or `rewrite()`.
-- **An `update()` of an item that lacks a field with a default no longer deletes the derived attributes made of that field**
-  ([#526](https://github.com/kalaspuff/dynamoxy/issues/526)). When a field with a default is added to a model whose template uses it, the items stored before lack it, as do those
-  from which `remove()` took it. An `update()`, `patch()` or update in a transaction of another field of the template then removed the derived attribute without an error: an index on it lost the item,
-  and the value of a `unique` one was free for others. 0.9.1 has this. The template now gets what the item reads as, as in `save()`:
-  - A fixed default is rendered, and is not stored in its own field.
-  - A default that each read makes anew (`uuid4`, a function of yours) is stored with the attributes that are made of it, and with its guard item when it is `unique`. So is a missing `created_at()`.
-  - When the item lacks a required field of the template, `ItemDecodeError` is raised and nothing is written.
-  - An upsert of a loaded instance that fills in such a field renders the derived attributes of it.
 
-  **Look for damaged items if you added such a field.** They lack the derived attribute and, for a `unique` one, its guard item. `verify_unique()` does not report them, as no value is left to compare. A scan finds them:
-  `await users.scan().filter(User.label.not_exists()).all()` (a template with a field that is `None` leaves the attribute out rightly). Once no process of an
-  older version is left, `await users.rewrite(lambda user: user)` or a `save()` of the item writes both again. It raises `UniqueConstraintError` for an item
-  whose value another one has taken since: `on_error=` collects those, and you decide which item keeps it.
+### Performance
 
-## [0.10.0] - Unreleased
+- Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, 37% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).
+
+## [0.10.0] - 2026-12-24
 
 This release is about services that run for a long time and write a lot at once. AWS credentials are renewed ahead of time
 and never change who a client is, batch writers write what they were given, and a `save()` after a call that was cut, or beside another
@@ -192,6 +186,14 @@ Processes of both versions may read and write the same items, and a rollback nee
 Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls below 300: calls start to fail when it reaches zero
 ([guide](docs/guides/deployment.md#credentials-in-production)).
 
+**Look for damaged items if you ever added a field with a default to a model whose template uses it**, or removed such a field from items with `remove()`. An `update()` by 0.9.1 of an
+item without that field deleted the attribute made by the template (`label` in this example), and its guard item when it is `unique`. Do this once no process of an older version is left, as those go on doing so:
+
+1. Find them with a scan: `await users.scan().filter(User.label.not_exists()).all()`. A template with a field that is `None` leaves the attribute out rightly.
+   `verify_unique()` does not report damaged items, as no value is left to compare.
+2. Write the attribute and its guard again with `await users.rewrite(lambda user: user)`, or a `save()` of each item. An item whose `unique` value another one has taken since
+   raises `UniqueConstraintError`: `on_error=` of `rewrite()` collects those, and you decide which item keeps the value.
+
 ### Added
 
 - **Many items of a model with `unique` fields can be deleted in one call.** `users.delete_many(instances, keys or a query)`
@@ -251,6 +253,14 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   SDK's error, which could hold the output of a `credential_process` or the URL of the container endpoint.
 - With a `profile=` or `AWS_PROFILE` that does not exist, on a host with a role, the role's credentials were loaded
   once and never renewed. Requests to the container and instance metadata endpoints no longer go to the proxy of `HTTP_PROXY`.
+- **An `update()` of an item that lacks a field with a default no longer deletes the derived attributes made of that field.** When a field with a default is added to a model whose template
+  uses it, the items stored before lack it, as do those from which `remove()` took it. An `update()`, `patch()` or update in a transaction of another field of the template then removed the
+  derived attribute without an error: an index on it lost the item, and the value of a `unique` one was free for others. The template now gets what the item reads as, as in `save()`
+  ([#526](https://github.com/kalaspuff/dynamoxy/issues/526)). Items that 0.9.1 damaged stay so until you [repair them](CHANGELOG.md#after-the-deploy-of-0100).
+  - A fixed default is rendered, and is not stored in its own field.
+  - A default that each read makes anew (`uuid4`, a function of yours) is stored with the attributes that are made of it, and with its guard item when it is `unique`. So is a missing `created_at()`.
+  - When the item lacks a required field of the template, `ItemDecodeError` is raised and nothing is written.
+  - An upsert of a loaded instance that fills in such a field renders the derived attributes of it.
 - **A `save()` or `put()` after an `update()` that was cut stores what you had assigned before that update.** When the cut update turned out to be applied,
   the assignments made before it were dropped without an error: `user.name = "Ada"`, an `update()` of another field that timed out, and `save()` answered as if
   it had stored the name. The same held for a cut `patch()`, `update(token=)` or transaction. Where the update changed a part of what you had assigned (a
@@ -275,7 +285,7 @@ Alert on the event `credentials.renewal_failed` when its `expires_in_s` falls be
   a model without a `version()`. Without one, a `patch()` that writes the whole item (as in a model with a validator) and is made a second time, or a transaction with
   `tx.save()` or `tx.put()` repeated with its `token=` after DynamoDB forgot it, can also undo an update that another task made meanwhile (#507). So give each task an instance of its own, declare a `version()`, and `refresh()` the instance after a call that was cut.
 - **An `update()` of a unique or derived value that is cancelled as it reads the item back no longer lets the instance undo what others wrote.** An instance of a model with a `version()`
-  that held none, as one that was made rather than read, had the new version then and its other fields of before. Its `save()` raises `VersionConflictError` now until a `refresh()`.
+  that held none, as one that was made rather than read, had the new version then and its other fields of before. Its `save()` and `put()` raise `VersionConflictError` now until a `refresh()`.
 - **An instance that `client.batch_writer()` is given for several items is written for each of them.** It was written under its last key
   each time, and items were missing without an error when the writes were in different requests. Lists and maps in an item given to
   `put_item()` are written as they were then, too.

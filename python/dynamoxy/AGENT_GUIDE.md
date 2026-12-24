@@ -715,7 +715,8 @@ the item reads back the default; fields without one refuse it. Numbers are check
 with the stored result. What was assigned to other fields and not saved stays on top (`user.name = "x"` before
 `users.update(user, User.visits.add(1))`: the item gets the visit, and the next `users.save(user)` the name). Of a field that was assigned
 too, `set()`, `remove()` and `patch()` win, and `add()`, `append()` or a nested path raise `ConditionalCheckFailedError`
-(`VersionConflictError` with a version) before anything is sent: save first, or `refresh()`, which drops unsaved changes. Updates re-render templated attributes whose fields change, `updated_at` and
+(`VersionConflictError` with a version) before anything is sent: save first, or `refresh()`, which drops unsaved changes. When another writer changed the assigned field meanwhile, the next `save()` or `put()` raises the same error rather than undo it:
+`refresh()`, change again, save. Updates re-render templated attributes whose fields change, `updated_at` and
 `version` included. Key, derived (templated) and immutable attributes cannot be updated, nor the
 fields a key template uses. Keys can be stored keys or field values
 (`devices.update({"device_id": uuid}, ...)`).
@@ -1689,7 +1690,7 @@ DynamoxyError
 | `ItemAlreadyExistsError` | `create()` of an existing key | Conflict; choose another key |
 | `VersionConflictError` | `save()`/`update()`/`delete()` of a stale instance | Reload, re-apply, retry |
 | `UniqueConstraintError` | A unique value is taken (`.field`, `.value`) | Conflict; ask for another value |
-| `ConditionalCheckFailedError` | Your `condition=` failed (`.item` is the stored item), or an earlier write of the instance was applied and could not be read back or loaded (the message says `refresh()`; it can follow an `update()` of a unique field or a commit that returned normally, or two `update()` calls at once that changed the same attribute through one instance without a `version()`, and takes a consistent read, so `GetItem` permission) | Business rule violated |
+| `ConditionalCheckFailedError` | Your `condition=` failed (`.item` is the stored item), or an earlier write of the instance was applied and could not be read back or loaded (the message says `refresh()`; it can follow an `update()` of a unique field or a commit that returned normally, or two `update()` calls at once that changed the same attribute through one instance without a `version()`, and takes a consistent read, so `GetItem` permission), or an unsaved change of the instance would undo what another writer stored in that field (`refresh()`, change again) | Business rule violated |
 | `TransactionCanceledError` | A transaction was canceled; see `.cancellation_reasons`, `.errors` | Inspect reasons. When those that `.failed` have the code `ConditionalCheckFailed` (of a condition on what you read) or `TransactionConflict`, another writer was first: read again and decide again. `.retryable` is true only without failed conditions |
 | `TransactionConflictError` | A single write met a transaction on its item (retried first). A transaction that meets another one raises `TransactionCanceledError` with the reason `TransactionConflict` | Retry later (503). Bursts on one item: `RetryPolicy(max_attempts=8, total_timeout=...)`; more writes than one item takes: a conditional `update()` instead of a transaction, or split the item |
 | `ThrottlingError` | Throughput exceeded after every retry; `.reasons` (`ThrottlingReason`: `.reason` such as `TableWriteKeyRangeThroughputExceeded`, `.resource` the table or index ARN) says which limit | Back off; a `KeyRange` reason is a hot partition key (spread the keys), others need more capacity |

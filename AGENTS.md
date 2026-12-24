@@ -34,10 +34,10 @@ examples/                        Runnable examples (executed by tests/integratio
 docs/                            Guides, reference (configuration/errors checked, events generated), ADRs
 skills/dynamoxy/SKILL.md         Skill for agents of applications using dynamoxy (copy into a project)
 .claude/skills/                  Skills for agents developing dynamoxy (this repository)
-scripts/                         check_consistency.py, check_typing.py, doc_examples.py, doc_api_names.py, generate_reference.py, release.py, release_notes.py, smoke_test.py, benchmark.py, fuzz_seeds.py,
+scripts/                         check_consistency.py, check_typing.py, doc_examples.py, doc_api_names.py, generate_reference.py, release.py, release_notes.py, smoke_test.py, benchmark.py, count_instructions.py, fuzz_seeds.py,
                                  probe_dynamodb.sh and probe_backends.py (DynamoDB's answers, docs/parity),
                                  probe_aws.py (a workload on DynamoDB that checks its results; probe_workload.py, probe_ledger.py, probe_budget.py)
-.github/workflows/               ci.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml, fuzz.yml, audit.yml
+.github/workflows/               ci.yml, cost.yml, pr-title.yml, prepare-release.yml, tag-release.yml, release.yml, fuzz.yml, audit.yml
 ```
 
 ## Setup and commands
@@ -63,6 +63,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`) and [uv](https://docs.ast
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
 | Fuzz the expression, PartiQL and number parsers (nightly, cargo-fuzz) | `make fuzz` (`FUZZ_TARGETS=expr FUZZ_SECONDS=600`) |
 | Measure the README's performance numbers | `uv run --with aiobotocore python scripts/benchmark.py` |
+| Count the instructions of common calls (Linux, needs valgrind; `check <other>/python` compares with another version, as CI does) | `uv run python scripts/count_instructions.py measure` |
 | Measure the Rust CPU per AWS call, by layer (Linux; `-- instructions` needs valgrind) | `cargo bench -p dynamoxy-core --bench aws_adapter` |
 | Lint GitHub workflows | `uvx --from actionlint-py==1.7.12.25 actionlint` (part of `make lint`) |
 
