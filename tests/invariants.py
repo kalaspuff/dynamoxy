@@ -7,8 +7,8 @@ where it should fail, fails where it should succeed (or with another error), or 
 different from the reference is a violation. A failed write must leave the table and its instances
 as they were.
 
-Each machine runs on the in-memory backend with an event loop of its own (an ``asyncio.Runner``),
-and can make the next operation meet
+Each machine runs on the in-memory backend with a client and a context of its own (on one event loop,
+see ``tests/loops.py``), and can make the next operation meet
 
 * a race: another writer's write right after the first read the operation plans with (a
   middleware, as tests/integration/test_unique.py does by hand). The operation may then fail as
@@ -39,6 +39,7 @@ tests/conftest.py, with ``HYPOTHESIS_MAX_EXAMPLES`` examples, 2000 by default) r
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
 import os
 import time
@@ -54,6 +55,7 @@ import dynamoxy
 from dynamoxy import PydanticModel, _deleting, testing
 from dynamoxy.repository import _PENDING_WRITES
 from dynamoxy.schema import schema_of
+from tests import loops
 
 LONG = os.environ.get("HYPOTHESIS_PROFILE") == "long"
 
@@ -338,7 +340,7 @@ class InvariantMachine(RuleBasedStateMachine):
 
     def __init__(self) -> None:
         super().__init__()
-        self.runner = asyncio.Runner()
+        self.context = contextvars.copy_context()
         self.client = testing.memory_client(
             tables=self.tables,
             timeout=0.05,
@@ -374,15 +376,15 @@ class InvariantMachine(RuleBasedStateMachine):
 
     def teardown(self) -> None:
         try:
-            self.runner.run(self.client.close())
+            self.run(self.client.close())
         finally:
-            self.runner.close()
+            loops.end_tasks()
 
     def run[T](self, awaitable: Awaitable[T]) -> T:
         async def wrapped() -> T:
             return await awaitable
 
-        return self.runner.run(wrapped())
+        return loops.run(wrapped(), context=self.context)
 
     async def scoped[T](self, awaitable: Awaitable[T]) -> T:
         """Awaits with the client as the current one (``dynamoxy.use``), for calls that pass none."""
