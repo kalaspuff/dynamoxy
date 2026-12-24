@@ -42,6 +42,7 @@ JSON formatters can emit structured logs.
 | `table` | `created`, `updated`, `deleted` | schema changes made by the application |
 | `operation` | `succeeded` (debug), `failed` | every call, with duration, attempts and capacity |
 | `client` | `connected`, `closed` | lifecycle |
+| `credentials` | `renewal_failed`, `recovered` | the source of the AWS credentials is down, and calls will fail once those in hand expire: [credentials in production](deployment.md#credentials-in-production) |
 | `hook`, `events` | `hook.failed`, `events.dropped` | problems in your hooks or an overloaded event buffer |
 
 ## Hooks

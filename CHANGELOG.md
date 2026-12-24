@@ -23,6 +23,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   same call again is safe, also after a lost answer or a cancellation. `batch_delete()` still refuses such models, and its error
   names the new method ([guide](docs/guides/constraints-and-concurrency.md#unique-values),
   [recipe for an item collection](docs/guides/single-table-design.md#deleting-an-item-collection), #282).
+- **An event says that the AWS credentials cannot be renewed, before calls fail.** `credentials.renewal_failed` (a warning, with
+  the source, what happened and the seconds until the expiry) comes with the first failure and then at most once a minute, and
+  `credentials.recovered` when the source is back ([guide](docs/guides/deployment.md#credentials-in-production), #478).
 
 ### Changed
 

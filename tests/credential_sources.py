@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any
 
 SECRET = "wJalrXUtnFEMI-never-show-me"
+#: What a source may say besides: an access key id. Not for events, though an error may quote STS.
+LEAK = "AKIDLEAKED"
 
 
 def _iso(at: float) -> str:
@@ -128,7 +130,8 @@ class FakeAws(Server):
     """Every service that hands out credentials.
 
     ``mode`` is what it does: ``"ok"``, ``"down"`` (500), ``"throttled"`` (429), ``"no refresh"`` (500, of the
-    SSO token service only), ``"denied"`` (403), ``"closes"`` (the connection, without an answer) or ``"hang"``
+    SSO token service only), ``"denied"`` (403), ``"leaks"`` (403, with secrets in each field of the
+    error), ``"babbles"`` (200, with no credentials), ``"closes"`` (the connection, without an answer) or ``"hang"``
     (no answer until ``mode`` changes). ``token`` is the only one it takes, when set: ``rotate`` is called after
     each load to make the next.
     """
@@ -169,6 +172,14 @@ class FakeAws(Server):
                     return None
             if self.mode == "closes":
                 return None
+            if self.mode == "babbles":
+                return 200, f"{LEAK} {SECRET}".encode()
+            if self.mode == "leaks" and "Action=" in body.decode(errors="replace"):
+                error = f"<Type>Sender</Type><Code>AccessDenied</Code><Message>{LEAK} {SECRET}</Message>"
+                return 403, f"<ErrorResponse><Error>{error}</Error></ErrorResponse>".encode()
+            if self.mode == "leaks":
+                names = ("__type", "code", "Code", "message", "error", "error_description")
+                return 403, json.dumps(dict.fromkeys(names, f"{LEAK} {SECRET}")).encode()
             if self.mode == "down":
                 return 500, f"it broke {SECRET}".encode()
             if self.mode == "throttled":

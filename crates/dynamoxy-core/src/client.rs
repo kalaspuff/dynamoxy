@@ -353,7 +353,7 @@ struct Inner {
     backend: Arc<dyn Backend>,
     memory: Option<MemoryBackend>,
     config: ClientConfig,
-    events: EventBus,
+    events: Arc<EventBus>,
     metrics: Metrics,
     closed: AtomicBool,
     /// The retry budget (`retry.budget`), shared by every call of the client.
@@ -900,12 +900,17 @@ fn deleted(table_name: &str) -> TableDescription {
 impl Client {
     /// Creates a client on top of `backend` (validating `config` first).
     pub fn with_backend(backend: Arc<dyn Backend>, config: ClientConfig) -> Result<Self> {
-        Self::build(backend, None, config)
+        let events = Arc::new(EventBus::new(config.event_capacity));
+        Self::build(backend, None, config, events)
     }
 
-    fn build(backend: Arc<dyn Backend>, memory: Option<MemoryBackend>, config: ClientConfig) -> Result<Self> {
+    fn build(
+        backend: Arc<dyn Backend>,
+        memory: Option<MemoryBackend>,
+        config: ClientConfig,
+        events: Arc<EventBus>,
+    ) -> Result<Self> {
         config.validate()?;
-        let events = EventBus::new(config.event_capacity);
         Ok(Self {
             inner: Arc::new(Inner {
                 backend,
@@ -923,14 +928,17 @@ impl Client {
     /// A client backed by an in-memory DynamoDB (`memory`, or a new one).
     pub fn memory(config: ClientConfig, memory: Option<MemoryBackend>) -> Result<Self> {
         let memory = memory.unwrap_or_default();
-        Self::build(Arc::new(memory.clone()), Some(memory), config)
+        let events = Arc::new(EventBus::new(config.event_capacity));
+        Self::build(Arc::new(memory.clone()), Some(memory), config, events)
     }
 
     /// Connects to DynamoDB (or `endpoint_url`) through the AWS SDK.
     pub async fn connect(config: ClientConfig) -> Result<Self> {
         config.validate()?;
-        let backend = AwsBackend::connect(&config).await?;
-        Self::build(Arc::new(backend), None, config)
+        // The backend's own: it renews credentials in no call that could report it.
+        let events = Arc::new(EventBus::new(config.event_capacity));
+        let backend = AwsBackend::connect(&config, Arc::clone(&events)).await?;
+        Self::build(Arc::new(backend), None, config, events)
     }
 
     /// `"memory"` or `"aws"`.

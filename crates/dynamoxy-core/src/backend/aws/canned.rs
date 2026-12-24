@@ -34,7 +34,8 @@ impl Canned {
             secret_access_key: Some("secret".into()),
             ..Default::default()
         };
-        let backend = AwsBackend::connect_through(&config, SharedHttpClient::new(canned.clone())).await.unwrap();
+        let backend =
+            AwsBackend::connect_through(&config, SharedHttpClient::new(canned.clone()), Arc::default()).await.unwrap();
         (backend, canned)
     }
 

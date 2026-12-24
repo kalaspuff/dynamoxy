@@ -35,7 +35,9 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use super::credential_source::Exchange;
+use super::identity::source_of;
 use crate::backend::{Attempt, Signed};
+use crate::events::{Event, EventBus, EventKind};
 
 /// The longest that credentials are loaded ahead of their expiry.
 const LEAD: Duration = Duration::from_secs(15 * 60);
@@ -56,6 +58,8 @@ const REFUSED_REST: Duration = Duration::from_secs(10);
 /// most likely be refused too, so a short wait saves them a request; but DynamoDB decides, and the source
 /// may be away.
 const GRACE: Duration = Duration::from_secs(2);
+/// The least time between two events about one outage of the source.
+const REPORT_REST: Duration = Duration::from_secs(60);
 /// Without a load for a refusal for this long, the next one is the first again.
 const REFUSED_CALM: Duration = Duration::from_secs(2 * 60);
 
@@ -67,6 +71,21 @@ pub struct LoadFailure {
     pub message: String,
     /// Whether a later load may succeed with nothing changed.
     pub transient: bool,
+    /// The message without what it quotes of an answer or a file, when it does: for events, which go to more
+    /// places than the error of a call.
+    unquoted: Option<String>,
+}
+
+impl LoadFailure {
+    /// A failure whose message quotes nothing.
+    pub fn new<M: Into<String>>(message: M, transient: bool) -> Self {
+        Self { message: message.into(), transient, unquoted: None }
+    }
+
+    /// Says what the message is without its quotes.
+    pub fn without_quotes(self, unquoted: impl Into<String>) -> Self {
+        Self { unquoted: Some(unquoted.into()), ..self }
+    }
 }
 
 impl fmt::Display for LoadFailure {
@@ -103,6 +122,8 @@ struct Held {
     /// Tells them from the client's others: a refusal says which ones it is about.
     signed: Signed,
     key: (String, Option<String>),
+    /// Which source of the chain gave them.
+    source: &'static str,
     /// Until when they are used without waiting for others (`None`: they do not expire).
     until: Option<SystemTime>,
     /// From when on others are loaded.
@@ -117,6 +138,13 @@ struct Held {
 impl Held {
     fn expired(&self, now: SystemTime) -> bool {
         self.until.is_some_and(|until| now >= until)
+    }
+
+    /// Seconds until they expire (0: they have); `None` when they never do.
+    fn expires_in(&self, now: SystemTime) -> Option<u64> {
+        // Those that came expired have no `until`, but a time to ask again.
+        self.refresh
+            .map(|_| self.until.and_then(|until| until.duration_since(now).ok()).map_or(0, |left| left.as_secs()))
     }
 }
 
@@ -151,6 +179,8 @@ struct State {
     reloaded: Option<Instant>,
     /// The last ones held.
     signed: Signed,
+    /// When the outage that lasts was last reported with an event.
+    reported: Option<Instant>,
 }
 
 /// What a call needs before it can sign its request.
@@ -165,7 +195,17 @@ enum Need {
 impl Default for State {
     fn default() -> Self {
         let signed = Signed { number: 0, load: 0 };
-        Self { held: None, load: None, failures: 0, failure: None, ended: None, reloads: 0, reloaded: None, signed }
+        Self {
+            held: None,
+            load: None,
+            failures: 0,
+            failure: None,
+            ended: None,
+            reloads: 0,
+            reloaded: None,
+            signed,
+            reported: None,
+        }
     }
 }
 
@@ -211,6 +251,51 @@ impl State {
         rest.saturating_sub(ended.elapsed())
     }
 
+    /// Ends the load that runs with what it `loaded`, and says what there is to report of it.
+    fn end(
+        &mut self,
+        loaded: Result<Credentials, LoadFailure>,
+        now: SystemTime,
+    ) -> (Result<(), LoadFailure>, Option<Report>) {
+        self.load = None;
+        self.ended = Some(Instant::now());
+        let outcome = loaded.and_then(|credentials| self.hold(credentials, now));
+        self.failure = outcome.as_ref().err().map(|failure| failure.message.clone());
+        let mut refused = false;
+        let kind = if outcome.is_ok() {
+            self.reported.take().map(|_| EventKind::CredentialsRecovered)
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            // DynamoDB decides again. The source had no say about the refusal, so the next one is worth a
+            // load, too.
+            refused = self.held.as_mut().is_some_and(|held| std::mem::take(&mut held.refused));
+            if refused {
+                self.reloaded = None;
+            }
+            // Calls without usable credentials fail, and say why themselves.
+            let due = self.reported.is_none_or(|reported| reported.elapsed() >= REPORT_REST);
+            (due && self.usable(now, None)).then(|| {
+                self.reported = Some(Instant::now());
+                EventKind::CredentialsRenewalFailed
+            })
+        };
+        let report = kind.zip(self.held.as_ref()).map(|(kind, held)| Report {
+            kind,
+            source: held.source,
+            failures: self.failures,
+            expires_in: held.expires_in(now),
+            error: outcome
+                .as_ref()
+                .err()
+                .map_or_else(String::new, |failure| failure.unquoted.as_ref().unwrap_or(&failure.message).clone()),
+            refused,
+        });
+        if outcome.is_ok() {
+            self.failures = 0;
+        }
+        (outcome, report)
+    }
+
     /// Takes the credentials of a load that succeeded. Not expired ones while those in hand are valid:
     /// the source has nothing better yet. ("Valid" by the same clock, so one that is ahead refuses none:
     /// the ones in hand had expired by it, too.)
@@ -219,7 +304,7 @@ impl State {
         let valid = |held: &Held| !held.refused && held.until.is_some_and(|until| now < until);
         if expired && self.held.as_ref().is_some_and(valid) {
             let message = "the source handed out credentials that have expired already".to_owned();
-            return Err(LoadFailure { message, transient: true });
+            return Err(LoadFailure::new(message, true));
         }
         let key = (credentials.access_key_id().to_owned(), credentials.session_token().map(str::to_owned));
         let same = self.held.as_ref().is_some_and(|held| held.key == key);
@@ -236,6 +321,7 @@ impl State {
         self.signed.load += 1;
         self.signed.number += u64::from(!same);
         self.held = Some(Held {
+            source: source_of(&credentials),
             identity: credentials.into(),
             signed: self.signed,
             key,
@@ -248,9 +334,47 @@ impl State {
     }
 }
 
+/// What a client tells of the source of its credentials.
+struct Report {
+    kind: EventKind,
+    source: &'static str,
+    failures: u32,
+    expires_in: Option<u64>,
+    /// Why the load failed.
+    error: String,
+    /// DynamoDB refused the credentials in hand.
+    refused: bool,
+}
+
+impl Report {
+    fn event(self) -> Event {
+        let Self { kind, source, failures, expires_in, error, refused } = self;
+        let message = if kind == EventKind::CredentialsRecovered {
+            format!("the AWS credentials were renewed again (failed loads before: {failures})")
+        } else {
+            let in_hand = match expires_in {
+                _ if refused => "which DynamoDB refused".to_owned(),
+                None => "which do not expire".to_owned(),
+                Some(0) => "which have expired".to_owned(),
+                Some(seconds) => format!("which expire in {seconds} s"),
+            };
+            format!("the AWS credentials could not be renewed; calls go on with those in hand, {in_hand}: {error}")
+        };
+        let mut event = Event::new(kind, message).field("source", source).field("failures", failures);
+        if let Some(seconds) = expires_in {
+            event = event.field("expires_in_s", seconds);
+        }
+        if kind == EventKind::CredentialsRenewalFailed {
+            event = event.field("error", error);
+        }
+        event
+    }
+}
+
 #[derive(Debug)]
 struct Shared {
     source: Arc<dyn Source>,
+    events: Arc<EventBus>,
     /// The host's clock, or a test's.
     now: fn() -> SystemTime,
     state: Mutex<State>,
@@ -287,28 +411,21 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let interrupted = || LoadFailure { message: "loading them was interrupted".into(), transient: true };
+        let interrupted = || LoadFailure::new("loading them was interrupted", true);
         let mut outcome = Err(interrupted());
-        if let Some(shared) = self.shared.upgrade() {
+        let mut report = None;
+        let shared = self.shared.upgrade();
+        if let Some(shared) = &shared {
             let mut state = shared.state.lock();
             // Not a load that was given up for another.
             if state.load.as_ref().is_some_and(|load| Arc::ptr_eq(load, &self.load)) {
-                state.load = None;
-                state.ended = Some(Instant::now());
                 let loaded = self.outcome.take().unwrap_or_else(|| Err(interrupted()));
-                outcome = loaded.and_then(|credentials| state.hold(credentials, (shared.now)()));
-                state.failure = outcome.as_ref().err().map(|failure| failure.message.clone());
-                if outcome.is_ok() {
-                    state.failures = 0;
-                } else {
-                    state.failures = state.failures.saturating_add(1);
-                    // DynamoDB decides again. The source had no say about the refusal, so the next
-                    // one is worth a load, too.
-                    if state.held.as_mut().is_some_and(|held| std::mem::take(&mut held.refused)) {
-                        state.reloaded = None;
-                    }
-                }
+                (outcome, report) = state.end(loaded, (shared.now)());
             }
+        }
+        // Before the calls that wait go on, so that theirs is the first to deliver it.
+        if let (Some(shared), Some(report)) = (shared, report) {
+            shared.events.emit(report.kind, || report.event());
         }
         self.load.outcome.send_replace(Some(outcome));
     }
@@ -328,13 +445,19 @@ struct Waited {
 pub struct Cache(Arc<Shared>);
 
 impl Cache {
-    /// Credentials of `source`.
-    pub fn new(source: impl Source + 'static) -> Self {
-        Self::with_clock(source, SystemTime::now)
+    /// Credentials of `source`. `events` are told when renewing them fails while calls go on.
+    pub fn new(source: impl Source + 'static, events: Arc<EventBus>) -> Self {
+        Self::with_clock(source, events, SystemTime::now)
     }
 
-    fn with_clock(source: impl Source + 'static, now: fn() -> SystemTime) -> Self {
-        Self(Arc::new(Shared { source: Arc::new(source), now, state: Mutex::default(), pid: std::process::id() }))
+    fn with_clock(source: impl Source + 'static, events: Arc<EventBus>, now: fn() -> SystemTime) -> Self {
+        Self(Arc::new(Shared {
+            source: Arc::new(source),
+            events,
+            now,
+            state: Mutex::default(),
+            pid: std::process::id(),
+        }))
     }
 
     /// DynamoDB refused `credentials`. Whether to send the request again: the
@@ -371,7 +494,7 @@ impl Cache {
             let outcome = tokio::time::timeout(LOAD_TIMEOUT, source.load(&exchange, worked)).await;
             running.end(outcome.unwrap_or_else(|_| {
                 let message = format!("not loaded within {} seconds: {}", LOAD_TIMEOUT.as_secs(), exchange.awaited());
-                Err(LoadFailure { message, transient: true })
+                Err(LoadFailure::new(message, true))
             }));
         });
         let _ = load.task.set(task.abort_handle());
