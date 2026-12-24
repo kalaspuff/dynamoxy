@@ -2914,8 +2914,7 @@ class Repository[M]:
         self._end_changes(instance, basis)
         self._fall_behind(instance)
         basis = copy.copy(basis)
-        now = functools.partial(self.schema.adapter.get, instance)
-        basis.values = {name: _copied(now(name)) for name in basis.values or ()}
+        basis.keep()
         note_loose(self.schema.state(instance), basis)
 
     def _own_pending(self, pending: list[_WritePlan], item: Any) -> _WritePlan | None:

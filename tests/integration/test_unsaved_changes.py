@@ -984,3 +984,33 @@ async def test_what_was_assigned_after_a_cut_save_stays_through_a_commit_that_is
     await users.save(user)
     now = await stored(users)
     assert (now.name, now.city, now.logins) == (name, "Lund", 1)
+
+
+async def test_an_update_that_was_not_read_back_replaced_what_was_assigned_before_it(client: dynamoxy.Client) -> None:
+    """The instance shows the assigned values until the item is known: only what changes from then on is a change."""
+    await client.create_tables(Profile)
+    users = client.model(Profile)
+    user = await created(users)
+    failing = reads = 0
+
+    async def fail(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal reads
+        reads += request.operation not in WRITTEN
+        if failing and reads == 2:
+            raise dynamoxy.InternalServerError("the read failed")
+        response = await call_next(request)
+        if failing and request.operation in WRITTEN:
+            raise dynamoxy.WriteOutcomeUnknownError("the answer was lost")
+        return response
+
+    client.use(fail)
+    user.name, user.tags, failing = "Ada", {"a"}, 1
+    async with client.transaction() as tx:
+        tx.update(user, Profile.name.set("Grace"), Profile.tags.set({"b"}))
+    failing = 0
+    user.tags.add("c")  # in place
+    await users.update(user, Profile.city.set("Lund"))
+    assert (user.name, user.city, user.tags) == ("Grace", "Lund", {"a", "c"})
+    await users.save(user)
+    now = await stored(users)
+    assert (now.name, now.tags) == ("Grace", {"a", "c"})
