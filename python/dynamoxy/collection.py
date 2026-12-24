@@ -247,10 +247,10 @@ class Collection[M]:
         if not values:
             if key_values:
                 schema, spec = self._index_spec(index)
-                schema.warn_untyped_key((), "collection query", spec)
-            return key_values, set()
+                schema.refuse_untyped_key((), "collection query", spec)
+            return {}, set()
         if key_values:
-            raise TypeError("collection query: give the key as values of fields or as keyword arguments, not both")
+            raise TypeError("collection query: give the key as values of fields only")
         named: dict[str, Any] = {}
         owners: set[type[Any]] = set()
         for value in values:

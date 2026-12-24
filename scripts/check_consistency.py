@@ -21,7 +21,6 @@ from typing import Any
 import dynamoxy
 from dynamoxy import _core, errors
 from dynamoxy.events import PYTHON_EVENT_KINDS, EventKind
-from dynamoxy.schema import ModelSchema
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -337,10 +336,7 @@ def lock_files_have_the_version() -> Iterator[str]:
 
 #: Deprecated APIs: (owner, attribute) and the version that removes them. From that version on,
 #: this check fails until the API (and its entry) is gone, so a promised removal is not forgotten.
-DEPRECATED: dict[str, tuple[Any, str, str]] = {
-    # ADR 0047. Remove what calls it too: **key_values and the plain values of reads by key.
-    "reads by key with plain values or keyword arguments": (ModelSchema, "warn_untyped_key", "0.10.0"),
-}
+DEPRECATED: dict[str, tuple[Any, str, str]] = {}
 
 
 def version_tuple(version: str) -> tuple[int, ...]:

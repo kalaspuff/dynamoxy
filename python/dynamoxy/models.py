@@ -825,7 +825,7 @@ class _Persistence:
 
         The key is given as for ``Repository.get``: a value for each key field, or for each field
         their templates use (``User.user_id.eq("u1")``), or one stored key (``{"user_id": "Ada"}``,
-        used as it is). Plain values and keyword arguments (``User.get("u1")``) are deprecated.
+        used as it is).
         ``consistent=True`` reads with strong consistency. The instance returned is bound to
         ``client.model(Model)``, so its
         ``save()``, ``update()``, ``delete()``, ... work.
@@ -1014,7 +1014,7 @@ class _Persistence:
 
         ``values`` give the partition (and sort) key as values of fields
         (``Order.customer_id.eq("c1")``); ``key`` gives them as stored, by attribute name, used as
-        they are (see ``Repository.query``). Keyword arguments (``customer_id="c1"``) are deprecated.
+        they are (see ``Repository.query``).
 
         It returns the immutable :class:`dynamoxy.Query` of ``Repository.query``, and reads
         nothing yet: refine it with ``where()``, ``filter()``, ``descending()``, ``limit()``, ...
@@ -1606,8 +1606,7 @@ class Model(Document, _Persistence):
         """A stored primary key: ``User.key(User.user_id.eq("u1"))``.
 
         Give a value for each key field, or for each field their templates use
-        (``Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))``). Plain values and
-        keyword arguments (``User.key("u1")``) are deprecated.
+        (``Order.key(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))``).
 
         Raises:
             ValueError: Arguments are missing or unexpected.

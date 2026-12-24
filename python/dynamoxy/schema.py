@@ -16,18 +16,15 @@ import dataclasses
 import enum
 import functools
 import operator
-import os
 import re
 import string
 import sys
 import threading
 import typing
-import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from pathlib import Path as FilePath
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, override
 from uuid import UUID
 
@@ -2539,20 +2536,24 @@ class ModelSchema:
         return next((spec.name for spec in self.fields.values() if spec.attribute == name), name)
 
     def read_key(self, args: tuple[Any, ...], kwargs: Mapping[str, Any], method: str) -> dict[str, Any]:
-        """:meth:`key_from` for the arguments of ``method``, warning about the untyped forms."""
+        """:meth:`key_from` for the arguments of ``method``, which takes values of fields only.
+
+        Raises:
+            TypeError: An argument is a plain value, a keyword argument or a condition.
+        """
         if args and type(args[0]) is KeyValue:
             return self._key_from_fields(args, kwargs, method)
         if args or kwargs:
-            self.warn_untyped_key(args, method)
-        return self.key_from(args, kwargs)
+            self.refuse_untyped_key(args, method)
+        return self.key_from((), {})  # names the values that the key needs
 
-    def warn_untyped_key(self, args: Iterable[Any], method: str, index: IndexSpec | None = None) -> None:
-        """Warns that ``method`` got its key as plain values or keyword arguments, deprecated in 0.9.
+    def refuse_untyped_key(self, args: Iterable[Any], method: str, index: IndexSpec | None = None) -> typing.NoReturn:
+        """Refuses a key that ``method`` got as plain values or keyword arguments, naming the form it takes.
 
         The message shows the key of ``index``, or the table's.
 
         Raises:
-            TypeError: One of ``args`` is a condition (``User.user_id == "u1"``).
+            TypeError: Always; the message is another one for a condition (``User.user_id == "u1"``).
         """
         for value in args:
             self.refuse_condition(value, method)
@@ -2568,12 +2569,9 @@ class ModelSchema:
         ]
         shape = ", ".join(self.key_argument(name) for name in dict.fromkeys(fields))
         whose = "the table's key" if index is None else f"the key of index {index.name!r}"
-        warnings.warn(
-            f"{self.model.__name__}: {method}() takes its key as values of fields, which type checkers check "
-            f"({whose}: {shape}); plain values and keyword arguments will be removed in dynamoxy 0.10",
-            DeprecationWarning,
-            stacklevel=2,
-            skip_file_prefixes=(_PACKAGE,),
+        raise TypeError(
+            f"{self.model.__name__}: {method}() takes its key as values of fields ({whose}: {shape}), "
+            "not as plain values or keyword arguments"
         )
 
     def refuse_condition(self, value: Any, method: str | None = None) -> None:
@@ -2632,10 +2630,6 @@ def key_model(target: Any) -> type[Any] | None:
 
 #: How reads by key are called, for the messages of calls that mix the forms.
 _ONE_SHAPE = "the key is given as values of its fields only, each made by eq() on the model's attribute"
-
-#: Where this package's code is: deprecation warnings point at the first caller outside it.
-#: With the separator: prefixes match as text, and ``dynamoxy_fastapi/`` is not this package.
-_PACKAGE = f"{FilePath(__file__).parent}{os.sep}"
 
 #: Key value types whose ``==`` agrees with :func:`stored_identity` (exact types: not ``bool``, ``float``).
 _PLAIN_KEY_TYPES = frozenset({str, bytes, int, Decimal})

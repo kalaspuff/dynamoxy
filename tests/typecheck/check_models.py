@@ -659,7 +659,7 @@ async def key_values(client: dynamoxy.Client, ada: User) -> None:
     Get(Reading, User.user_id.eq("d1"))  # type: ignore[misc]
     # A condition is no key value.
     await Reading.get(client, Reading.device == "d1", seq)  # type: ignore[call-overload]
-    # The deprecated forms, which cannot be checked: plain values and keyword arguments.
+    # Plain values and keyword arguments.
     await Reading.get(client, "d1", 1)  # type: ignore[call-overload]
     await Reading.get(client, device, bogus=True)  # type: ignore[call-overload]
     await Reading.get_or_raise(device="d1", seq=1)  # type: ignore[call-overload]

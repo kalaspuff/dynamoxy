@@ -153,33 +153,31 @@ async def test_any_mapping_is_a_stored_key(app: dynamoxy.Client) -> None:
     assert created.user_id == "u9"
 
 
-async def test_the_deprecated_forms_read_the_same_items(app: dynamoxy.Client) -> None:
+async def test_plain_values_keyword_arguments_and_conditions_are_no_keys(app: dynamoxy.Client) -> None:
     model: Any = Event
     events: Any = app.model(Event)
     view: Any = app.collection(Customer, Order)
-
-    async def seqs(query: Any) -> list[int]:
-        return [event.seq for event in await query.all()]
-
-    with pytest.warns(DeprecationWarning, match=r"get\(\) takes its key as values of fields") as warned:
-        assert (await model.get(app, "s", 1)).seq == 1
-    assert [warning.filename for warning in warned] == [__file__]
-    with pytest.warns(DeprecationWarning, match=r"get_or_raise\(\)"):
-        assert (await events.get_or_raise(stream="s", seq=1)).seq == 1
-    with pytest.warns(DeprecationWarning, match=r"exists\(\)"):
-        assert await model.exists(app, "s", seq=1)
-    with pytest.warns(DeprecationWarning, match=r"batch_get\(\)") as warned:
-        assert [event.seq for event in await model.batch_get(app, [("s", 2), ("s", 1)])] == [2, 1]
-    assert len(warned) == 1, "one warning for the call"
-    with pytest.warns(DeprecationWarning, match=r"query\(\)"):
-        assert await seqs(model.query(app, stream="s")) == [1, 2, 3]
-    with pytest.warns(DeprecationWarning, match=r"\(the key of index 'by_kind': Event\.kind\.eq\(\.\.\.\)"):
-        assert await events.count(index="by_kind", kind="odd") == 2
-    with pytest.warns(DeprecationWarning, match=r"collection query\(\) .*\(the table's key: Customer\.customer_id"):
-        assert len(await view.query(customer_id="c1").all()) == 2
+    with dynamoxy.collect() as collected:
+        with pytest.raises(TypeError, match=r"^Event: get\(\) takes its key as values of fields \(the table's"):
+            await model.get(app, "s", 1)
+        with pytest.raises(TypeError, match=r"get_or_raise\(\) takes"):
+            await events.get_or_raise(stream="s", seq=1)
+        with pytest.raises(TypeError, match=r"exists\(\) takes"):
+            await model.exists(app, "s", seq=1)
+        for keys in ([("s", 2)], ["s"], [Event.key(Event.stream.eq("s"), Event.seq.eq(1)), ("s", 2)]):
+            with pytest.raises(TypeError, match=r"batch_get\(\) takes"):
+                await model.batch_get(app, keys)
+        for arguments in ({"stream": "s"}, {"key": "s"}):  # key= takes the stored key, a mapping
+            with pytest.raises(TypeError, match=r"query\(\) takes its key"):
+                model.query(app, **arguments)
+        with pytest.raises(TypeError, match=r"\(the key of index 'by_kind': Event\.kind\.eq\(\.\.\.\)"):
+            await events.count(index="by_kind", kind="odd")
+        with pytest.raises(TypeError, match=r"collection query\(\) .*\(the table's key: Customer\.customer_id"):
+            view.query(customer_id="c1")
+    assert collected.records == []
     with pytest.raises(TypeError, match="as values of fields only"):
         events.query(Event.stream.eq("s"), seq=1)
-    with pytest.raises(TypeError, match="not both"):
+    with pytest.raises(TypeError, match="as values of fields only"):
         view.query(Order.customer_id.eq("c1"), order_id="o1")
     with pytest.raises(TypeError, match="not conditions"):
         await model.batch_get(app, [Event.stream == "s"])
