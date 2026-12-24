@@ -8,7 +8,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
-## [0.10.0] - Unreleased
+## [0.10.0] - 2026-12-24
 
 This release is about services that run for a long time and write a lot at once. AWS credentials are renewed ahead of time
 and never change who a client is, batch writers write what they were given, and a `save()` after a call that was cut, or beside another
