@@ -409,6 +409,30 @@
       }
     },
     "sizes": {
+      "batch_too_large_then_twice": {
+        "code": "ValidationException",
+        "error": "ItemTooLargeError",
+        "message": "Item size has exceeded the maximum allowed size"
+      },
+      "batch_twice_in_big_too_large_in_lsi": [
+        {
+          "code": "ValidationException",
+          "error": "ValidationError",
+          "message": "Provided list of item keys contains duplicates"
+        }
+      ],
+      "batch_twice_in_lsi_too_large_in_big": [
+        {
+          "code": "ValidationException",
+          "error": "ItemTooLargeError",
+          "message": "Item size has exceeded the maximum allowed size"
+        }
+      ],
+      "batch_twice_then_too_large": {
+        "code": "ValidationException",
+        "error": "ValidationError",
+        "message": "Provided list of item keys contains duplicates"
+      },
       "local_index_put_204800": {
         "ok": true
       },
