@@ -219,6 +219,13 @@ def number_out_of_range(value: Decimal) -> str | None:
     return "outside DynamoDB's number range (magnitudes from 1E-130 to 9.9999999999999999999999999999999999999E+125)"
 
 
+def negated(number: float | Decimal) -> float | Decimal:
+    """``-number``, exact: ``-`` rounds a ``Decimal`` to the application's decimal context."""
+    if isinstance(number, Decimal) and number:
+        return number.copy_negate()
+    return -number
+
+
 def number_text(value: float | Decimal) -> str:
     """The text DynamoDB stores a number as: no exponent, no trailing fractional zeros, ``0`` for zero.
 
@@ -237,7 +244,7 @@ def number_text(value: float | Decimal) -> str:
     problem = number_out_of_range(value) if value.is_finite() else "not a finite number"
     if problem is not None:
         raise ValueError(f"DynamoDB cannot store this number: {problem}")
-    text = format(value, "f")
+    text = Decimal.__format__(value, "f")  # a subclass's own format is not the number
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return "0" if text in ("-0", "") else text

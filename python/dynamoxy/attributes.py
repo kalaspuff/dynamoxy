@@ -25,7 +25,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, overload, override
 
-from dynamoxy._utils import MISSING
+from dynamoxy._utils import MISSING, negated
 from dynamoxy.errors import FieldError, ValidationError, validation_error
 from dynamoxy.expressions import _O, _T, Function, Operand, Path, Value, is_field_step
 
@@ -160,7 +160,7 @@ class FieldPath(Path[_T, _O]):
         if isinstance(encoded, bool) or not isinstance(encoded, (int, float, Decimal)):
             problem = f"expected a number, got {type(amount).__name__}"
             raise validation_error(f"{where}: {problem}", [FieldError(self._name, problem, amount)])
-        return Value(-encoded if negate else encoded)
+        return Value(negated(encoded) if negate else encoded)
 
     def __getitem__(self, key: str | int) -> Path[Any, _O]:
         codec = self.spec.codec
