@@ -157,6 +157,19 @@ async def test_a_budget_is_spread_over_the_time_of_a_job() -> None:
     assert len([at for at in spent if at < 0.25]) < 70, "half of the time has half of the budget"
 
 
+async def test_heavy_calls_do_not_make_the_others_wait() -> None:
+    budget, workload = script("probe_budget"), script("probe_workload")
+    async with memory_client(logging=None) as client:
+        meter = budget.Meter(client, budget.Budget(writes=1000, reads=100, requests=100, received=100))
+        pace = workload.Pace(meter, 100.0, heavy=0.3)
+        meter.spent = meter.heavy = budget.Budget(writes=300)
+        assert pace.used() == 0
+        meter.spent = meter.heavy = budget.Budget(writes=600)  # more than their part
+        assert pace.used() == 0
+        meter.spent += budget.Budget(writes=100)
+        assert pace.used() == pytest.approx(100 / 400), "less is left for the others"
+
+
 def test_a_process_that_worked_too_little_is_a_finding(tmp_path: Path) -> None:
     probe = script("probe_aws")
     arguments = argparse.Namespace(target="memory", region=None, endpoint=None, out=tmp_path, seed="1", limit=1.0)

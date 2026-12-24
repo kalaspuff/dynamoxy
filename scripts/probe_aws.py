@@ -64,7 +64,7 @@ SHARES: dict[str, tuple[int, Budget]] = {
     "contend": (3, Budget(35_000, 30_000, 30_000, 90e6)),
     "tunnel": (2, Budget(20_000, 20_000, 20_000, 90e6)),
     "killed": (8, Budget(5_000, 5_000, 6_000, 25e6)),
-    "slow": (1, Budget(5_000, 5_000, 10_000, 10e6)),
+    "slow": (1, Budget(12_000, 5_000, 10_000, 15e6)),
     "network": (1, Budget(30_000, 40_000, 40_000, 120e6)),
     "latency": (1, Budget(25_000, 25_000, 30_000, 110e6)),
     "connections": (1, Budget(6_000, 6_000, 8_000, 20e6)),
