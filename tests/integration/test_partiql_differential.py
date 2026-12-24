@@ -554,7 +554,8 @@ QUIRKS: list[tuple[str, str, Case]] = [
         "reads overlapping keys and conditions beside a sort key's one",
         CAPTURED,
         refused_by_memory(
-            r"Overlapping conditions with range keys|Key attribute's data type should match|Key value must be of type"
+            r"Overlapping conditions with range keys|Multiple conditions on same key|"
+            r"Key attribute's data type should match|Key value must be of type"
         ),
     ),
     (
