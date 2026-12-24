@@ -856,10 +856,8 @@ class ModelState:
         """Whether the instance was read from or written to DynamoDB."""
         return self.stored is not None
 
-    def note_write(self, item: dict[str, Any], puts: int | None = None) -> None:
-        """A write that left ``item`` was answered, made when ``puts`` puts were queued (all that are queued now)."""
-        if puts is None:
-            puts = self.puts
+    def note_write(self, item: dict[str, Any], puts: int) -> None:
+        """A write that left ``item`` (its key will do) was applied, made when ``puts`` puts were queued."""
         if puts and (self.newest is None or puts >= self.newest[0]):
             self.newest = (puts, item)
 

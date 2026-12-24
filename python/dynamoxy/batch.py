@@ -144,10 +144,12 @@ class _Write:
             value = schema.adapter.get(instance, name)
             if value is not held and value != held and value is not earlier.get(name, MISSING):
                 del values[name]
-        if self.kind == "put":  # the puts before it are older than this one
-            repository._apply(instance, values, self.item, planned_on=self.reads, puts=self.number - 1)
+        if state is not None:
+            state.note_write(self.item, self.number - (self.kind == "put"))  # the puts before it are older
+        if self.kind == "put":
+            repository._apply(instance, values, self.item, planned_on=self.reads)
         else:
-            repository._apply(instance, values, None, puts=self.number)
+            repository._apply(instance, values, None)
         if state is not None:
             # With what earlier flushes gave it: only the first one of an item sets created_at.
             state.flushed = _Flushed(state.stored, {**earlier, **values}, reusable=reusable)
@@ -393,10 +395,11 @@ class BatchWriter:
             live = await self._wait_for_earlier(list(pending), taken)
             writes: dict[_Slot, _Write] = {}  # without those that newer ones replaced
             for slot, write in pending.items():
-                if slot in live and not write.is_replaced():
+                if slot in live:
                     failed = slot
                     write.refuse_behind()
-                    writes[slot] = write
+                    if not write.is_replaced():
+                        writes[slot] = write
         except BaseException as error:
             # Nothing was sent: the writes stay queued, but for the one that the exception reports.
             self._requeue(pending, taken, without=failed if isinstance(error, Exception) else None)

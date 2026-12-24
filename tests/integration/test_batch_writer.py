@@ -289,6 +289,13 @@ class PlainReading(Model, table="batch-writer-plain"):
     clicks: Attr[int] = field(default=0)
 
 
+class LabelledReading(Model, table="batch-writer-labelled"):
+    sensor: Attr[str] = partition_key()
+    site: Attr[str] = field()
+    room: Attr[str] = field()
+    label: Attr[str] = field(template="{site}#{room}")
+
+
 class PydanticReading(dynamoxy.PydanticModel, table="batch-writer-pydantic"):
     sensor: Annotated[str, dynamoxy.PartitionKey()]
     seq: Annotated[int, dynamoxy.SortKey()]
@@ -489,6 +496,83 @@ async def test_a_queued_put_does_not_undo_a_later_write_of_its_instance(
     if left is not None:
         reading.value = 3
         await readings.save(reading)
+
+
+class RuledReading(Model, table="batch-writer-ruled"):
+    """Its ``patch()`` writes the whole item, for the hook."""
+
+    sensor: Attr[str] = partition_key()
+    value: Attr[int] = field(default=0)
+
+    @dynamoxy.before_save
+    def on_before_save(self) -> None:
+        self.sensor = self.sensor.lower()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_queued_put_does_not_undo_a_later_patch_of_the_whole_item(client: dynamoxy.Client, fails: bool) -> None:
+    await client.create_tables(RuledReading)
+    readings = client.model(RuledReading)
+    reading = await readings.create(RuledReading(sensor="s", value=1))
+    batch = client.batch_writer()
+    await batch.put(reading)
+
+    def fail(_: RuledReading, __: dynamoxy.HookContext) -> None:
+        raise RuntimeError("after_save")
+
+    if fails:
+        client.hooks.add("after_save", fail, RuledReading)
+        with pytest.raises(RuntimeError, match="after_save"):
+            await readings.patch(reading, {"value": 2}, fields=["value"])
+    else:
+        await readings.patch(reading, {"value": 2}, fields=["value"])
+    await batch.flush()
+    assert (await readings.get_or_raise(RuledReading.sensor.eq("s"), consistent=True)).value == 2
+
+
+async def test_a_queued_put_does_not_undo_a_later_update_whose_item_did_not_load(client: dynamoxy.Client) -> None:
+    await client.create_tables(PlainReading)
+    readings = client.model(PlainReading)
+    reading = await readings.create(PlainReading(sensor="s", value=1))
+    batch = client.batch_writer()
+    await batch.put(reading)
+    broken = True
+
+    def fail(_: PlainReading, __: dynamoxy.HookContext) -> None:
+        if broken:
+            raise RuntimeError("after_load")
+
+    client.hooks.add("after_load", fail, PlainReading)
+    with pytest.raises(RuntimeError, match="after_load"):
+        await readings.update(reading, PlainReading.clicks.add(1))
+    broken = False
+    await readings.refresh(reading)
+    await batch.flush()
+    assert (await readings.get_or_raise(PlainReading.sensor.eq("s"), consistent=True)).clicks == 1
+
+
+async def test_a_put_queued_while_an_update_is_planned_again_is_written(client: dynamoxy.Client) -> None:
+    """The put was made after the update was called, whichever of its requests is the one that is stored."""
+    await client.create_tables(LabelledReading)
+    readings = client.model(LabelledReading)
+    reading = await readings.create(LabelledReading(sensor="s", site="a", room="1"))
+    batch = client.batch_writer()
+    sent = 0
+
+    async def meanwhile(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal sent
+        if request.operation == "UpdateItem":
+            sent += 1
+            if sent == 1:
+                await readings.table.update({"sensor": "s"}, dynamoxy.F("site").set("b"))
+                await batch.put(reading)
+        return await call_next(request)
+
+    client.use(meanwhile)
+    await readings.update(reading, LabelledReading.room.set("2"))
+    assert sent == 3, "the update was planned again after the other writer's"
+    await batch.flush()
+    assert batch.written == 1
 
 
 async def test_a_later_write_of_a_reused_instance_does_not_replace_the_put_of_its_former_item(

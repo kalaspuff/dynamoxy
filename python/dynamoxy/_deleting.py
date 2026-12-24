@@ -417,6 +417,7 @@ class DeleteMany:
         job.write = earlier
         _drop_pending(job.state, job.known)
         self._repository._emit_settled("delete")
+        earlier.puts = job.state.puts
         await earlier.apply(None)
         await self._applied([job])
 
@@ -425,6 +426,9 @@ class DeleteMany:
         for job in jobs:
             job.deleted, job.error = True, None
             for other in job.others:
+                state = self._repository.schema.state(other)
+                if state is not None:
+                    state.note_write(job.key, state.puts)
                 self._repository._apply(other, {}, None)
         for _, write in _writes(jobs):
             after, write.after = write.after, None  # once, also when the call is made again
