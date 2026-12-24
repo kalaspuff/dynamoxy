@@ -715,14 +715,8 @@ class FieldSpec:
         return self.auto in _SET_ON_WRITES
 
     def text_limits(self) -> Constraints:
-        """The constraints that hold for every value written, as the field itself declares them.
-
-        None with validators, which may change a value after it was checked.
-        """
-        if self.validators:
-            return Constraints()
-        declared: Callable[[], Constraints] | None = getattr(self.outside_validator, "limits", None)
-        return self.constraints if declared is None else declared()
+        """The constraints that writes hold every value to: none with validators, which may change it afterwards."""
+        return Constraints() if self.validators else self.constraints
 
     @property
     def settable_in_init(self) -> bool:
@@ -1365,7 +1359,7 @@ class ModelSchema:
             if template is None or template.allow_ambiguous:
                 continue
             found = collision(template, self.fields)
-            if found is None:
+            if found is None or self._hold_to_limits(template):
                 continue
             example = ""
             if found.text is not None:
@@ -1382,6 +1376,23 @@ class ModelSchema:
                 f"digit, such as '#') {where}. If stored items have keys of this form, which a separator would change, "
                 f"keep it with template={keep!r}, and make sure in your code that no two items get one key"
             )
+
+    def _hold_to_limits(self, template: KeyTemplate) -> bool:
+        """Whether the constraints that pydantic checks tell the values of ``template`` apart: writes check them then.
+
+        Pydantic does not check what ``model_copy(update=...)`` and ``model_construct()`` put into an instance.
+        """
+        limits = {
+            name: limit()
+            for name in template.fields
+            if (limit := getattr(self.fields[name].outside_validator, "limits", None)) is not None
+        }
+        held = {name: dataclasses.replace(self.fields[name], constraints=limit) for name, limit in limits.items()}
+        if not held or collision(template, {**self.fields, **held}) is not None:
+            return False
+        for name, limit in limits.items():
+            self.fields[name].constraints = limit
+        return True
 
     def _plan(self, fields: list[FieldSpec]) -> None:
         """Precomputes what every validation, encoding and decoding does (fields never change)."""

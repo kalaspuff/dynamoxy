@@ -294,6 +294,57 @@ def test_pydantic_constraints_count_where_pydantic_holds_values_to_them() -> Non
     refused(Annotated[digits, pydantic.AfterValidator(lambda value: f"U{value}")])
 
 
+def test_writes_hold_pydantic_models_to_the_constraints_that_a_key_relies_on() -> None:
+    class Member(PydanticModel, table="ambiguous-keys"):
+        pk: Annotated[str, dynamoxy.PartitionKey(template="T{tenant}U{user}")] = ""
+        tenant: Annotated[str, pydantic.Field(pattern="^[0-9]+$")]
+        user: str
+
+    class Separated(PydanticModel, table="ambiguous-keys"):
+        pk: Annotated[str, dynamoxy.PartitionKey(template="T#{tenant}#{user}")] = ""
+        tenant: Annotated[str, pydantic.Field(pattern="^[0-9]+$")]
+        user: str
+
+    first = Member(tenant="1", user="2U3")
+    schema_of(Member).validate(first)
+    for other in (
+        first.model_copy(update={"tenant": "1U2", "user": "3"}),
+        Member.model_construct(tenant="1U2", user="3"),
+    ):
+        with pytest.raises(dynamoxy.ValidationError, match=r"tenant.*must match the pattern"):
+            schema_of(Member).validate(other)
+    # The key does not need it here: what pydantic was told not to check stays unchecked.
+    schema_of(Separated).validate(Separated.model_construct(tenant="x", user="3"))
+
+
+def test_flags_write_no_sign_unless_a_member_has_one() -> None:
+    class Signed(enum.IntFlag):
+        BELOW = -4
+        ONE = 1
+
+    template = KeyTemplate("{a}-{b}", allow_separators=["a"])
+    assert define(template, a=str, b=Rights)
+    if any(member.value < 0 for member in Signed.__members__.values()):  # Python 3.15 makes it 0
+        with pytest.raises(TypeError, match="the same key"):
+            define(template, a=str, b=Signed)
+
+
+@pytest.mark.parametrize(
+    "of",
+    [
+        (float, {"ge": 100}),
+        (Decimal, {"le": -100}),
+        (str, {"min_length": 65, "max_length": 70}),
+        (str, {"pattern": "([a-z]{1,40}[0-9]{1,40}){2,20}"}),
+    ],
+)
+def test_an_error_shows_no_values_that_the_fields_refuse(of: Declared) -> None:
+    with pytest.raises(TypeError, match=r"can give two items the same key\. Put"):
+        define("{a}{b}", a=of, b=str)
+    with pytest.raises(TypeError, match=r"the same key: '111' is that of"):
+        define("{a}{b}", a=(str, {"max_length": 100}), b=str)
+
+
 # ---- the proof --------------------------------------------------------------------------------
 
 ALPHABET = "1U0-.a"
@@ -340,6 +391,8 @@ KINDS: list[tuple[Any, dict[str, Any], list[str], list[Any]]] = [
     (Annotated[datetime, UseCodec(DateTimeCodec("epoch"))], {}, ["", "%H"], TIMES),
     (date, {}, ["", "%Y%m", "%d", "%y", "%z"], [value.date() for value in TIMES]),
     (UUID, {}, [""], [UUID(int=0), UUID(int=1), UUID(int=0x11 << 120), UUID(int=0x1 << 120)]),
+    (Rights, {}, [""], [Rights(value) for value in range(16)]),
+    (Decimal, {"ge": 10}, ["", ".1f"], [Decimal(number) / 10 for number in NUMBERS]),
     (Any, {}, [""], [*TEXTS, *NUMBERS, 1.1, Decimal("1.1"), True]),
     (int | str, {}, [""], [*TEXTS, *NUMBERS]),
     (int | float, {}, [""], [*NUMBERS, 0.1, 1.1, 11.0, 1e16, 1.1e-7]),
@@ -390,6 +443,8 @@ def value_of(text: str, spec: str, candidates: list[Any], codec: Codec[Any]) -> 
     if spec.startswith("%"):
         for form, whole in (("%Y%m%d", text + "01"), ("%Y-%m-%d", text + "-01"), ("%d%H", text), (spec, text)):
             try:
+                if "%y" not in form.lower():  # a day without a year is deprecated
+                    whole, form = f"{whole} 2000", f"{form} %Y"
                 found.append(moment := datetime.strptime(whole, form).replace(tzinfo=UTC))
                 found.append(moment.date())
             except ValueError:
@@ -408,8 +463,14 @@ def test_a_template_is_refused_exactly_when_two_sets_of_values_have_one_key(
     schema = schema_of(model)
     codecs = schema.codecs
 
+    def text_of(name: str, spec: str, value: Any) -> str | None:
+        try:
+            return template.text(name, value, codecs[name], spec)
+        except ValueError:  # Windows formats no year before 1900 with %y: such a value has no key
+            return None
+
     def texts(values: dict[str, Any]) -> tuple[str | None, ...]:
-        return tuple(template.text(name, values[name], codecs[name], spec) for name, spec in template.placeholders)
+        return tuple(text_of(name, spec, values[name]) for name, spec in template.placeholders)
 
     found = collision(template, schema.fields)
     if found is None:
@@ -418,8 +479,9 @@ def test_a_template_is_refused_exactly_when_two_sets_of_values_have_one_key(
         seen: dict[str, tuple[str | None, ...]] = {}
         for one in itertools.product(*values.values()):
             chosen = dict(zip(values, one, strict=True))
-            key = template.render(chosen, codecs)
-            if key is not None:
+            if None not in texts(chosen):
+                key = template.render(chosen, codecs)
+                assert key is not None
                 assert seen.setdefault(key, texts(chosen)) == texts(chosen), (template, fields, key)
     elif found.text is not None:
         assert found.values[0] != found.values[1]
@@ -428,7 +490,7 @@ def test_a_template_is_refused_exactly_when_two_sets_of_values_have_one_key(
             for name, spec in template.placeholders:
                 text = given_texts[name]
                 values_of = valid(model, name, value_of(text, spec, candidates[name], codecs[name]))
-                rendered = {template.text(name, value, codecs[name], spec) for value in values_of}
+                rendered = {text_of(name, spec, value) for value in values_of}
                 assert text in rendered, (template, fields, found)
 
 

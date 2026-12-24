@@ -351,6 +351,8 @@ def _wholes(low: int | None, high: int | None, width: int = 0, base: str = "d") 
 
 def _fractions(limits: Constraints, *, exponent: bool = False) -> _Language:
     """Numbers as DynamoDB writes them, or (``exponent``) as ``str()`` of a ``float`` does."""
+    # Of the bounds, only the sign counts.
+    bounded = (limits.gt, limits.le, limits.lt) != (None, None, None) or limits.ge not in (None, 0)
     from_one = _run(_NOT_ZERO, 1, 1) + _run(_DIGIT)
     point = _words(".") + _run(_DIGIT) + _run(_NOT_ZERO, 1, 1)
     if exponent:  # 1.0, 1.5e-07, 1e+16: never a whole number alone
@@ -363,9 +365,12 @@ def _fractions(limits: Constraints, *, exponent: bool = False) -> _Language:
         texts = (from_one + point.optional()) | (_words("0") + point)
         zero = _words("0")
     if not _is_positive(limits, zero=True):
-        return (_words(("-", "")) + texts) | zero
-    # The float -0.0 is not below 0, and is written with its sign.
-    return texts | (_words(("-0.0",)) if exponent and not _is_positive(limits, zero=False) else zero)
+        texts = (_words(("-", "")) + texts) | zero
+    elif exponent and not _is_positive(limits, zero=False):  # -0.0 is not below 0, and is written with its sign
+        texts |= _words(("-0.0",))
+    else:
+        texts |= zero
+    return replace(texts, exact=not bounded)
 
 
 def _is_positive(limits: Constraints, *, zero: bool) -> bool:
@@ -413,7 +418,8 @@ def _formatted_text(spec: str, limits: Constraints, refused: str) -> _Language:
     chars = _all_but(refused)
     if width > least:
         chars |= _chars(match["fill"] or ("0" if match["zero"] else " "))
-    return replace(_run(chars, max(least, width), None if most is None else max(most, width)), exact=not width)
+    texts = _run(chars, max(least, width), None if most is None else max(most, width))
+    return replace(texts, exact=not width and limits.pattern is None and least <= _COUNTED)
 
 
 #: What ``strftime`` writes in every locale, for the years from 1000 on: some platforms write fewer digits before.
@@ -473,12 +479,15 @@ def _unknown(refused: str) -> _Language:
 
 
 def _text(limits: Constraints, refused: str) -> _Language:
-    lengths = _run(_all_but(refused), max(limits.min_length or 0, 0), limits.max_length)
+    least, most = max(limits.min_length or 0, 0), limits.max_length
+    lengths = _run(_all_but(refused), least, most)
+    if least > (_LONGEST if least == most else _COUNTED):  # counted as shorter ones too
+        lengths = replace(lengths, exact=False)
     if limits.pattern is not None:
         try:
             return _of_pattern(limits.pattern) & lengths
         except _TooLargeError:
-            pass
+            return replace(lengths, exact=False)
     return lengths
 
 
@@ -492,7 +501,8 @@ def _texts(codec: Codec[Any], spec: str, limits: Constraints, refused: str) -> _
     kind = type(codec)
     if isinstance(codec, EnumCodec) and kind is EnumCodec:
         if issubclass(codec.enum_type, enum.Flag):  # its values may be combined
-            return _wholes(None, None) if not spec else _anything()
+            signed = any(member.value < 0 for member in codec.enum_type.__members__.values())
+            return _wholes(None if signed else 0, None) if not spec else _anything()
         return _members(codec.enum_type, spec, codec)
     if isinstance(codec, LiteralCodec) and kind is LiteralCodec:
         return _members(codec.values, spec, codec)
@@ -756,6 +766,11 @@ def collision(template: KeyTemplate, fields: Mapping[str, FieldSpec]) -> Collisi
         if len(set(template.fields)) == len(placeholders):
             if not all(parts[part].exact for part in values):
                 return Collision()  # a month's name, say, which the example would get wrong
+            longest = {name: fields[name].text_limits().max_length for name in template.fields}
+            for part, (name, spec) in values.items():
+                most = longest[name]
+                if not spec and most is not None and max(len(reading[part]) for reading in readings) > most:
+                    return Collision()  # longer texts than are counted
             texts = [{name: reading[part] for part, (name, _) in values.items()} for reading in readings]
             cut = next(part for part in values if readings[0][part] != readings[1][part])
             names = list(template.fields)
