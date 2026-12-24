@@ -625,7 +625,7 @@ class Writer:
                 return
             self.known.add(customer)
         op = self.op()
-        roomy = self.crew.meter.spent.share_of(self.crew.meter.limit) < 0.6  # it sets a lot aside
+        roomy = self.crew.pace.ahead()  # it sets a lot aside, and is charged for that when it is cut
         many = self.crew.bulk_size if roomy and self.random.random() < self.crew.bulk else 1
         names = [f"{op}-{number}" for number in range(many)]
         orders = [Order(customer=customer, order=name, status=op, n=1, log=[op]) for name in names]
@@ -958,6 +958,11 @@ class Pace:
             cost - old + ahead * cost < quota or cost == old == 0
             for cost, old, quota in zip(spent, before, self._quota, strict=True)
         )
+
+    def ahead(self) -> bool:
+        """Whether less was spent than the time that passed allows, and enough is left for an expensive call."""
+        passed = (time.monotonic() - self.started) / self.seconds
+        return self.meter.spent.share_of(self.meter.limit) < min(0.6, passed + 0.05)
 
     async def turn(self) -> bool:
         """Waits until the budget has something for a step of this task; whether there is time for one."""
