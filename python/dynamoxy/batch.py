@@ -105,6 +105,22 @@ class _Write:
         try:
             return self.identity == stored_identity(self.repository._target_key(self.instance))
         except Exception:  # noqa: BLE001 - no key, or not the one of the item it was loaded from
+            return self._makes_its_key()
+
+    def _makes_its_key(self) -> bool:
+        """Whether the instance has no key yet, and gets it from this put: one made of ``created_at()``.
+
+        Each put of such an instance is another item until then, and the instance is the last one's.
+        """
+        schema = self.repository.schema
+        state = schema.state(self.instance)
+        if self.kind != "put" or state is None or state.stored is not None or state.puts != self.number:
+            return False
+        values = schema.values(self.instance)
+        given = {name: self.values[name] for name, held in self.held.items() if held is None and not values.get(name)}
+        try:
+            return bool(given) and self.identity == stored_identity(schema._key_from_values({**values, **given}))
+        except Exception:  # noqa: BLE001 - no key all the same
             return False
 
     def refuse_behind(self) -> None:

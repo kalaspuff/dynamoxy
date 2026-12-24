@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, override
 from uuid import UUID
 
 from dynamoxy import _core
+from dynamoxy._declarations import check_effects
 from dynamoxy._keyparsing import KeyFormError, KeyParser, reader, refusal
 from dynamoxy._utils import MISSING, count, number_text, stored_identity, strings
 from dynamoxy.attributes import FieldPath
@@ -55,6 +56,7 @@ from dynamoxy.codecs import (
     _given_codec,
     _is_any,
     _optional,
+    chosen_codecs,
     resolve_codec,
 )
 from dynamoxy.constraints import GUARD_PREFIX
@@ -1448,6 +1450,13 @@ class ModelSchema:
         self._settable: frozenset[str] = frozenset(spec.name for spec in fields if spec.settable_in_init)
         self._dict_backed: bool = bool(getattr(self.adapter, "dict_backed", False))
         self._paths: dict[str, Path[Any]] = {}
+
+    def automatic_time(self, spec: FieldSpec, now: datetime) -> datetime:
+        """``now`` as a read of the item returns it from ``spec``, a ``created_at()`` or ``updated_at()`` field."""
+        codec = spec.codec.inner if isinstance(spec.codec, OptionalCodec) else spec.codec
+        now = codec.validate(now)  # whole units of an epoch format
+        # A codec of the application's own may store less than its validate() keeps.
+        return now if type(codec) is DateTimeCodec else codec.decode(codec.encode(now))
 
     def _path(self, attribute: str) -> Path[Any]:
         """The expression path of a top-level attribute (paths are immutable: one per attribute)."""
@@ -3107,15 +3116,26 @@ def make_field(
     where = f"{model.__name__}.{name}"
     template = options.get("template")
     auto = options.get("auto")
-    codec = options.get("codec")
-    if codec is None and auto in ("created_at", "updated_at"):
+    given = options.get("codec")  # codec=, a pydantic UseCodec marker, created_at(format=...)
+    chosen = chosen_codecs(annotation)
+    if any(codec is not (given or chosen[0]) for codec in chosen):
+        raise TypeError(
+            f"{where}: is given two codecs, and only one can store its values: keep one of UseCodec(...), codec= and "
+            "the format= of created_at() or updated_at()"
+        )
+    timestamp = auto if auto in ("created_at", "updated_at") else None
+    if timestamp is not None and not chosen and (given is None or isinstance(given, DateTimeCodec)):
+        _check_timestamp(annotation, where, timestamp)
+    if given is not None:
+        codec = _given_codec(given, annotation)
+    elif timestamp is not None and not chosen:
         codec = DateTimeCodec(datetime_format)
-    elif codec is None:
+    else:
         codec = resolve_codec(annotation, where=where, datetime_format=datetime_format)
-    else:  # the field's own: codec=, a pydantic UseCodec marker, created_at(format=...)
-        codec = _given_codec(codec, annotation)
-    if auto == "ttl" and options.get("codec") is None:
-        codec = _ttl_codec(codec, where)
+        if timestamp is not None and datetime_format in ("epoch", "epoch_ms"):
+            codec = _reading_numbers(codec, datetime_format, where, timestamp)
+    if auto == "ttl":
+        codec = _ttl_codec(codec, where, chosen=bool(chosen) or given is not None)
     if auto == "version":
         _check_version_codec(codec, where)
     if auto in _SET_ON_WRITES or template is not None:
@@ -3125,7 +3145,7 @@ def make_field(
     attribute = options.get("attribute_name") or name
     if not isinstance(attribute, str):
         raise TypeError(f"{where}: attribute_name must be a str, got {type(attribute).__name__}")
-    return FieldSpec(
+    spec = FieldSpec(
         name=name,
         # The plain text of a str subclass: the generated decoder writes names into its source.
         attribute=str.__str__(attribute),
@@ -3155,6 +3175,8 @@ def make_field(
         path=path,
         from_key=_from_key(options.get("from_key", False), where),
     )
+    check_effects(spec, where)
+    return spec
 
 
 def _from_key(value: Any, where: str) -> FromKeyMode:
@@ -3175,15 +3197,55 @@ def _check_version_codec(codec: Codec[Any], where: str) -> None:
         )
 
 
-def _ttl_codec(codec: Codec[Any], where: str) -> Codec[Any]:
+def _check_timestamp(annotation: Any, where: str, auto: str) -> None:
+    """Refuses a timestamp whose annotation is another type: its value is a ``datetime``."""
+    try:
+        codec = resolve_codec(annotation, where=where)
+    except TypeError:  # a type of datetimes that dynamoxy does not know (pydantic's AwareDatetime)
+        return
+    inner = codec.inner if isinstance(codec, OptionalCodec) else codec
+    if not isinstance(inner, (DateTimeCodec, AnyCodec)):
+        raise TypeError(
+            f"{where}: {auto}() holds the time of a write, a datetime: declare it as Attr[datetime] "
+            f"(Annotated[datetime | None, ...] in pydantic models), not {codec.describe()}"
+        )
+
+
+def _reading_numbers(codec: Codec[Any], stored: DateTimeFormat, where: str, auto: str) -> Codec[Any]:
+    """The codec that a timestamp's annotation names, which also reads what 0.9.1 stored: it ignored that codec.
+
+    Raises:
+        TypeError: The numbers of the two could not be told apart.
+    """
+    inner = codec.inner if isinstance(codec, OptionalCodec) else codec
+    if not isinstance(inner, DateTimeCodec) or inner.format == stored:
+        return codec
+    if inner.format in ("epoch", "epoch_ms"):
+        raise TypeError(
+            f"{where}: its codec stores {inner.format!r}, and dynamoxy 0.9.1 ignored it and stored the model's "
+            f"{stored!r}, which would read as another time: remove the codec, or for a table without such items write "
+            f"{auto}(format={inner.format!r}) (CreatedAt and UpdatedAt take it too)"
+        )
+    reading = inner._reading(stored)
+    return OptionalCodec(reading) if isinstance(codec, OptionalCodec) else reading
+
+
+def _ttl_codec(codec: Codec[Any], where: str, *, chosen: bool) -> Codec[Any]:
     """TTL attributes are epoch seconds: ``datetime`` fields switch to the epoch format.
 
-    The field can be ``None`` (no expiry) only when its annotation says so, as with other fields.
+    The field can be ``None`` (no expiry) only when its annotation says so, as with other fields. A codec that the
+    field chooses stays, and must store such numbers.
     """
-    from dynamoxy.codecs import DateTimeCodec
-
     optional = isinstance(codec, OptionalCodec)
     inner = codec.inner if optional else codec
+    if chosen:
+        if (isinstance(inner, DateTimeCodec) and inner.format != "epoch") or inner.dynamo_type != "N":
+            raise TypeError(
+                f"{where}: DynamoDB expires items by epoch seconds only, which the codec of this TTL field does not "
+                'store: remove it (a datetime is stored as epoch seconds), or use DateTimeCodec("epoch"). A codec of '
+                'your own that stores them says dynamo_type = "N"'
+            )
+        return codec
     if isinstance(inner, DateTimeCodec):
         epoch = DateTimeCodec("epoch")
         return OptionalCodec(epoch) if optional else epoch

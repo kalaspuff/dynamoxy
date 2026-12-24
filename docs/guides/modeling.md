@@ -146,6 +146,10 @@ taking what the one before returned: a validator that normalizes (`str.strip`) r
 whole item checks the constraints on what the validators returned: with `min_length=1`, a name `" "`
 stripped to `""` passes the constructor and `update()`, and `put()`, `create()` and `save()` refuse it.
 
+An option that would have no effect raises `TypeError` when the model is first used, rather than being ignored: `max_length=` of a number,
+constraints of a field with a `template=` (give them to the fields it reads), a second codec, and `unique=True`, `immutable=True`, `version()`
+or `created_at()` in a `Document`, which only the fields of an item can be.
+
 Numbers are stored as DynamoDB normalizes them: `Decimal("1.50")` reads back as `Decimal("1.5")`
 and `Decimal("2.000")` as `Decimal("2")`, equal values but not the same text. Where the exponent
 matters (prices in an API's JSON), quantize in a property or the API's response model: validators
@@ -284,8 +288,8 @@ class Reading(Base, table="readings"):
 
 - A field can still choose for itself: `created_at(format="epoch_ms")`,
   `field(codec=DateTimeCodec("iso"))` or
-  `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]` (`DateTimeCodec` is in
-  `dynamoxy.codecs`). TTL attributes are always whole epoch seconds: epoch datetimes are rounded down to what they
+  `Attr[Annotated[datetime, dynamoxy.UseCodec(DateTimeCodec("iso_z"))]]`, also with `created_at()` and `updated_at()` (`DateTimeCodec` is in
+  `dynamoxy.codecs`; a subclass can write [whole seconds](single-table-design.md#values-that-only-the-keys-hold)). TTL attributes are always whole epoch seconds: epoch datetimes are rounded down to what they
   store when validated (native models) or written (pydantic models), so an instance equals the
   item read back.
 - A subclass can choose another format
