@@ -653,6 +653,11 @@ QUIRKS: list[tuple[str, str, Case]] = [
         refused_by_memory(r"Item size (to update )?has exceeded the maximum allowed size"),
     ),
     (
+        "stores the result of arithmetic beyond 38 significant digits or DynamoDB's range",
+        "DynamoDB refuses it (docs/parity, rounds 6 and 7)",
+        refused_by_memory(r"Number (overflow|underflow)|more than 38 significant digits"),
+    ),
+    (
         "sorts by one key, without the rules of ORDER BY",
         CAPTURED,
         refused_by_memory(r"ORDER BY clause"),
