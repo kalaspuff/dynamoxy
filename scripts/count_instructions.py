@@ -274,12 +274,15 @@ NOT_COMPARED = re.compile(r"^Costs-more: not compared(?= |$)", re.MULTILINE)
 
 
 def compare(before: Mapping[str, Mapping[str, float]], after: Costs, messages: str = "") -> tuple[str, list[str]]:
-    """A Markdown table of both versions, and what costs more than it may (with what the commit ``messages`` accept)."""
+    """A Markdown table of both versions, and what costs more than it may (with what the commit ``messages`` accept).
+
+    ``messages`` are the newest first, as ``git log`` prints them: of two lines for a call, the newer one counts.
+    """
     share: dict[str, float] = {}
     objects: dict[str, float] = {}
     for match in ACCEPTED.finditer(messages):
         kind, value = (share, match["percent"]) if match["percent"] is not None else (objects, match["objects"])
-        kind[match["name"]] = float(value)
+        kind.setdefault(match["name"], float(value))
     rows = ["| call | before | after | change |", "| --- | ---: | ---: | ---: |"]
     problems: list[str] = []
     for name, cost in after.items():

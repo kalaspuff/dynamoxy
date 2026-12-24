@@ -380,6 +380,17 @@ def test_a_cost_is_accepted_for_its_call_and_up_to_its_limit_only(message: str) 
     assert len(problems) == 1
 
 
+def test_the_newest_line_that_accepts_a_cost_counts() -> None:
+    compare = load("count_instructions").compare
+    before, after = {"get()": cost(100_000)}, {"get()": cost(108_000, garbage=5)}
+    raised = "Costs-more: get() +9%\nCosts-more: get() leaves 5 objects"
+    first = "Costs-more: get() +5%\nCosts-more: get() leaves 2 objects"
+    assert (
+        compare(before, after, f"fix: newer\n\n{raised}\n\nfeat: older\n\n{first}")[1] == []
+    )  # as git log prints them
+    assert len(compare(before, after, f"fix: newer\n\n{first}\n\nfeat: older\n\n{raised}")[1]) == 2
+
+
 def test_objects_that_a_call_left_before_are_no_problem() -> None:
     compare = load("count_instructions").compare
     assert compare({"tx": cost(100, 33)}, {"tx": cost(100, 33.2)})[1] == []
