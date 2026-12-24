@@ -327,17 +327,24 @@ impl Cache {
     }
 
     /// The load to wait for: the one that runs, or a new one. The second value says that it ran
-    /// already.
-    fn join(&self, waited: bool) -> (Arc<Load>, bool) {
+    /// already. `None` when no load is needed any more: another call's may have ended since this one
+    /// looked at the state ([`Self::at_hand`]), which is why it is looked at again under the lock
+    /// that the new load is started with.
+    fn join(&self, waited: bool) -> Option<(Arc<Load>, bool)> {
         let now = (self.0.now)();
         let mut state = self.0.state.lock();
+        match state.need(now) {
+            Need::Credentials if waited => {}
+            Need::Refresh if !waited => {}
+            _ => return None,
+        }
         // A load ends within `LOAD_TIMEOUT` unless the process was frozen with it (AWS Lambda between
         // two invocations): its connection is dead, so it is given up.
         let lost =
             |load: &Load| now.duration_since(load.started).is_ok_and(|age| age > LOAD_TIMEOUT + 2 * MAX_REST_WITHOUT);
         let given_up = state.load.take_if(|load| lost(load));
         if let Some(load) = &state.load {
-            return (Arc::clone(load), true);
+            return Some((Arc::clone(load), true));
         }
         let load = Arc::new(Load {
             outcome: watch::Sender::new(None),
@@ -354,7 +361,7 @@ impl Cache {
             task.abort();
         }
         self.start(&load, rest, worked);
-        (load, false)
+        Some((load, false))
     }
 
     /// The credentials in hand, when a call can go on with them at once.
@@ -383,7 +390,7 @@ impl Cache {
             if let Some(identity) = self.at_hand() {
                 return Ok(identity);
             }
-            let (load, joined) = self.join(true);
+            let Some((load, joined)) = self.join(true) else { continue };
             let exchange = load.exchange.clone();
             Attempt::waits_for_credentials(move || exchange.awaited());
             let mut outcome = load.outcome.subscribe();

@@ -458,3 +458,62 @@ async fn debug_output_holds_no_secret() {
     assert!(shown.contains("Held"), "{shown}");
     assert!(!shown.contains("token-1") && !shown.contains("\"secret\""), "{shown}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_call_starts_no_load_when_another_ended_since_it_looked() {
+    // Between `at_hand()` and `join()` a call holds no lock: with other threads, a load may end there.
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, SECOND));
+    assert!(cache.at_hand().is_none());
+    assert_eq!(call(&cache).await.0, ok(1));
+    assert!(cache.join(true).is_none(), "the first credentials came");
+    // The same after a refusal, whose load brought others.
+    let first = number(&cache);
+    assert!(cache.refused(first) && cache.at_hand().is_none());
+    assert_eq!(call(&cache).await.0, ok(2));
+    assert!(cache.join(true).is_none(), "the refused ones were replaced");
+    assert!(cache.refused(first), "a refusal of the old ones that comes late");
+    assert_eq!(call(&cache).await, (ok(2), Duration::ZERO));
+    // And in the background: two calls see that the time has come, and one load is over at once.
+    source.does(Does::Gives(60 * MINUTE, Duration::ZERO));
+    advance(50 * MINUTE).await;
+    assert_eq!(call(&cache).await.0, ok(2));
+    assert!(cache.join(false).is_none(), "they were renewed");
+    sleep(SECOND).await;
+    assert_eq!((call(&cache).await.0, source.loads()), (ok(3), 3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_while_credentials_are_renewed_waits_for_that_load() {
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, SECOND));
+    assert_eq!(call(&cache).await.0, ok(1));
+    advance(50 * MINUTE).await;
+    assert_eq!(call(&cache).await, (ok(1), Duration::ZERO), "a load runs in the background");
+    let first = number(&cache);
+    assert!(cache.refused(first) && cache.refused(first));
+    assert_eq!(call(&cache).await.0, ok(2));
+    assert!(cache.refused(first), "late, of credentials already replaced");
+    assert_eq!((call(&cache).await, source.loads()), ((ok(2), Duration::ZERO), 2));
+}
+
+// The same race with real threads, which lost it about once in 1,000 clients.
+#[test]
+fn calls_of_several_threads_share_the_load_that_ends_as_they_come() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_time().build().unwrap();
+    let mut twice = 0;
+    for _ in 0..2_000 {
+        let (cache, source) = cache(Does::Unlimited);
+        runtime.block_on(async {
+            let calls: Vec<_> = (0..8)
+                .map(|_| {
+                    let cache = cache.clone();
+                    tokio::spawn(async move { cache.awaited().await.is_ok() })
+                })
+                .collect();
+            for call in calls {
+                assert!(call.await.unwrap());
+            }
+        });
+        twice += usize::from(source.loads() != 1);
+    }
+    assert_eq!(twice, 0, "of 2000");
+}
