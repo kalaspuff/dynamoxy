@@ -29,7 +29,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, overload, override
 
 from dynamoxy import _core
-from dynamoxy._utils import maybe_await, number_text, request_identity, stored_identity
+from dynamoxy._utils import cancel_unneeded, maybe_await, number_text, request_identity, stored_identity
 from dynamoxy.errors import (
     DynamoxyError,
     FieldError,
@@ -1465,7 +1465,7 @@ class _Reader[T]:
         finally:
             stopping = True
             for task in tasks:
-                task.cancel()
+                cancel_unneeded(task)
             await asyncio.gather(*tasks, return_exceptions=True)
             # The other segments filled the limit after a segment met an error or a cancellation
             # that is not this reader's: raise it rather than drop it, as a read without
@@ -1549,7 +1549,7 @@ class _Reader[T]:
                 await asyncio.gather(*counters)  # the first error itself, as iterating raises it
             finally:
                 for task in counters:
-                    task.cancel()
+                    cancel_unneeded(task)
                 await asyncio.gather(*counters, return_exceptions=True)
             return min(total, self._limit) if self._limit is not None else total
         checks = self._counted_checks()
@@ -1672,7 +1672,7 @@ class _ReadAhead:
     async def close(self) -> None:
         """Cancels the requests ahead."""
         self._closing = True
-        self._task.cancel()
+        cancel_unneeded(self._task)
         await asyncio.gather(self._task, return_exceptions=True)
 
 

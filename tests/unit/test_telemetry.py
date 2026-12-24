@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -238,6 +240,38 @@ async def test_a_cancelled_call_does_not_read_as_a_success(otel: Telemetry) -> N
     (record,) = usage.records
     assert (record.operation, record.model, record.error, record.attempts) == ("GetItem", "User", "CancelledError", 1)
     assert events == [], "nobody is alerted because a caller went away"
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_requests_that_a_read_no_longer_needs_are_no_errors(otel: Telemetry, cancelled: bool) -> None:
+    """A read that has its items cancels its requests ahead; one that is cancelled itself reports them."""
+    events = otel.client.model(Event)
+    for number in range(200):
+        await events.put(Event(stream=hashlib.sha256(bytes([number])).hexdigest(), seq=1, kind="a"))
+    otel.spans.clear()
+
+    async def stops_early() -> None:
+        async with contextlib.aclosing(aiter(events.scan().page_size(1).prefetch(1))) as items:
+            async for _ in items:
+                await asyncio.sleep(0.05)  # the next page is requested meanwhile
+                break
+
+    async def has_its_limit() -> None:
+        assert len(await events.scan().segments(2).limit(1).all()) == 1
+
+    for read in (stops_early, has_its_limit):
+        testing.clear_faults(otel.client)
+        testing.inject_fault(otel.client, operation="Scan", latency=30, after=0 if cancelled else 1, times=None)
+        with dynamoxy.collect() as usage:
+            if cancelled:
+                with pytest.raises(TimeoutError):
+                    async with asyncio.timeout(0.05):
+                        await read()
+            else:
+                async with asyncio.timeout(5):
+                    await read()
+        assert (usage.errors > 0) is cancelled
+    assert any("error.type" in (span.attributes or {}) for span in otel.finished()) is cancelled
 
 
 async def test_a_cancelled_call_is_collected_without_opentelemetry() -> None:

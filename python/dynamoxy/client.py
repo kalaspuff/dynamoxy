@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload
 from dynamoxy import _core, _utils
 from dynamoxy._core import CoreClient, MemoryStore
 from dynamoxy._tokens import UsedUpTokens
-from dynamoxy._utils import LoopLocal, count, report_failure, request_identity, seconds
+from dynamoxy._utils import LoopLocal, count, report_failure, request_identity, seconds, was_unneeded
 from dynamoxy.errors import (
     AccessDeniedError,
     DynamoxyError,
@@ -843,7 +843,8 @@ class Client:
                 self._failed(core, operation, table, model, started, error)
                 raise
             except asyncio.CancelledError as error:
-                self._record(functools.partial(_failure_record, operation, table, model, started, error))
+                if not was_unneeded(error):
+                    self._record(functools.partial(_failure_record, operation, table, model, started, error))
                 raise
             self._name_batch_error(output, operation, table, model, params)
             incomplete = _incomplete(method, output, stats)
@@ -878,8 +879,9 @@ class Client:
                     self._failed(core, operation, table, model, started, error)
                     raise
                 except asyncio.CancelledError as error:
-                    self._recorder.cancel_span(span, error)
-                    self._record(functools.partial(_failure_record, operation, table, model, started, error))
+                    if not was_unneeded(error):
+                        self._recorder.cancel_span(span, error)
+                        self._record(functools.partial(_failure_record, operation, table, model, started, error))
                     raise
                 self._name_batch_error(output, operation, table, model, params)
                 incomplete = _incomplete(method, output, stats)

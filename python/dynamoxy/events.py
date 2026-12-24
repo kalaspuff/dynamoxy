@@ -466,8 +466,9 @@ class EventDispatcher:
             level=self.level(EventKind.HOOK_FAILED),
         )
         self._log(failure, exc_info=error)
+        running = () if isolated else _RUNNING_HOOKS.get()  # as in dispatch_event()
         for pattern, other in list(self._hooks):
-            if other is not hook and fnmatch.fnmatchcase(failure.kind.value, pattern):
+            if other != hook and other not in running and fnmatch.fnmatchcase(failure.kind.value, pattern):
                 context = contextvars.Context() if isolated else None  # as the failed hook's event
                 try:
                     self._call(other, failure, context)
