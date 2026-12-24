@@ -127,7 +127,7 @@ class FakeDynamoDB(Server):
 class FakeAws(Server):
     """Every service that hands out credentials.
 
-    ``mode`` is what it does: ``"ok"``, ``"down"`` (500), ``"denied"`` (403) or ``"hang"`` (no answer until
+    ``mode`` is what it does: ``"ok"``, ``"down"`` (500), ``"throttled"`` (429), ``"no refresh"`` (500, of the SSO token service only), ``"denied"`` (403) or ``"hang"`` (no answer until
     ``mode`` changes). ``token`` is the only one it takes, when set: ``rotate`` is called after each load to
     make the next.
     """
@@ -168,6 +168,8 @@ class FakeAws(Server):
                     return None
             if self.mode == "down":
                 return 500, f"it broke {SECRET}".encode()
+            if self.mode == "throttled":
+                return 429, f"slow down {SECRET}".encode()
             return self._respond(request, body)
         finally:
             with self._lock:
@@ -186,6 +188,10 @@ class FakeAws(Server):
             role = {"accessKeyId": key, "secretAccessKey": SECRET, "sessionToken": "t", "expiration": int(expiry * 1e3)}
             return 200, json.dumps({"roleCredentials": role}).encode()
         if path.path == "/token":
+            if self.mode == "no refresh":
+                return 500, f"it broke {SECRET}".encode()
+            if self.mode == "denied":
+                return 400, b'{"error": "invalid_grant", "error_description": "Invalid refresh token provided"}'
             self.token = "renewed"
             return 200, json.dumps({"accessToken": self.token, "expiresIn": 3600, "refreshToken": "r2"}).encode()
         if request.command == "POST":
@@ -276,7 +282,7 @@ class Environment:
         )
         self.setenv("AWS_PROFILE", "app")
 
-    def use_sso(self) -> None:
+    def use_sso(self, token_expires_in: float = 60) -> None:
         """An SSO session whose access token expires soon, so it is renewed as well."""
         self.config(
             "[profile app]\nsso_session = corp\nsso_account_id = 123456789012\nsso_role_name = app\n"
@@ -286,7 +292,7 @@ class Environment:
         now = time.time()
         token = {
             "accessToken": "first",
-            "expiresAt": _iso(now + 60),
+            "expiresAt": _iso(now + token_expires_in),
             "refreshToken": "r1",
             "clientId": "client",
             "clientSecret": SECRET,

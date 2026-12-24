@@ -111,6 +111,16 @@ struct Asked {
     answer: Answer,
 }
 
+impl Answer {
+    /// Whether another load may be answered better: the service was away, or busy.
+    fn passes(&self) -> bool {
+        match self {
+            Self::Awaited(_) | Self::Failed(_) => true,
+            Self::Status(status) => *status >= 500 || matches!(status, 408 | 429),
+        }
+    }
+}
+
 impl Asked {
     fn describe(&self) -> String {
         format!("{} at {}", self.service.describe(), self.host)
@@ -125,6 +135,9 @@ pub struct Exchange(Arc<Mutex<Trail>>);
 #[derive(Debug, Default)]
 struct Trail {
     asked: Option<Asked>,
+    /// The request for a new SSO access token, when its service was away. The SDK then goes on with the
+    /// expired one, which is refused as if the session had ended.
+    refresh: Option<Asked>,
     /// Why the load before this one failed.
     earlier: Option<String>,
 }
@@ -132,15 +145,24 @@ struct Trail {
 impl Exchange {
     /// Of a load that follows one that failed for `earlier`.
     pub fn after(earlier: Option<String>) -> Self {
-        Self(Arc::new(Mutex::new(Trail { asked: None, earlier })))
+        Self(Arc::new(Mutex::new(Trail { earlier, ..Trail::default() })))
     }
 
+    /// The request that a failed load is explained with: the last one, or the one that made it fail.
     fn asked(&self) -> Option<Asked> {
-        self.0.lock().asked.clone()
+        let trail = self.0.lock();
+        let refused = trail.asked.as_ref().is_some_and(|asked| !asked.answer.passes());
+        trail.refresh.as_ref().filter(|_| refused).or(trail.asked.as_ref()).cloned()
     }
 
     fn set(&self, service: Service, host: &str, answer: Answer) {
         self.0.lock().asked = Some(Asked { service, host: host.to_owned(), answer });
+    }
+
+    /// The last request asked for an SSO access token.
+    fn refreshed(&self) {
+        let mut trail = self.0.lock();
+        trail.refresh = trail.asked.clone().filter(|asked| asked.answer.passes());
     }
 
     /// Says what the load is waiting for.
@@ -195,6 +217,7 @@ struct ProviderConnector {
 impl HttpConnector for ProviderConnector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let service = Service::of(&request);
+        let refresh = service == Service::Sso && path_of(request.uri()) == "/token";
         let host = authority_of(request.uri()).to_owned();
         let client = if is_local(request.uri()) { &self.http.direct } else { &self.http.proxied };
         let connector = client.http_connector(&self.settings, &self.components);
@@ -208,6 +231,9 @@ impl HttpConnector for ProviderConnector {
                 Err(error) => Answer::Failed(format!("could not be reached: {}", cause(error))),
             };
             exchange.set(service, &host, answer);
+            if refresh {
+                exchange.refreshed();
+            }
             result
         })
     }
@@ -316,8 +342,9 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
         }
         return failure(message, worked);
     }
+    let away = asked.is_some_and(|asked| asked.answer.passes());
     // Without an sso-session, a missing token is only a file that cannot be read, named by its path.
-    if says("SSO token").is_some() || says(".aws/sso/cache").is_some() {
+    if !away && (says("SSO token").is_some() || says(".aws/sso/cache").is_some()) {
         return failure(
             "the SSO session of the profile has expired, or there is none: run `aws sso login`".into(),
             false,
@@ -377,8 +404,7 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
             Answer::Failed(what) => return failure(format!("{service} {what}"), true),
             Answer::Status(status) => {
                 let (code, text) = answered(error).unwrap_or_default();
-                let transient = *status >= 500
-                    || matches!(status, 408 | 429)
+                let transient = asked.answer.passes()
                     || code.contains("Throttl")
                     || code.contains("TooManyRequests")
                     || code == "IDPCommunicationError";

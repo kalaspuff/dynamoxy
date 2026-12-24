@@ -1142,6 +1142,7 @@ impl Client {
         let mut skew_retried = false;
         // Whether an attempt was retried with credentials loaded anew (only one is).
         let mut credentials_renewed = false;
+        let mut refused = None;
         let result = loop {
             // Calls in progress finish their retries after `close()`; new calls are refused.
             if attempts == 0 && !safety.lookup && self.is_closed() && !is_admitted() {
@@ -1218,7 +1219,7 @@ impl Client {
             let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
             let timeout = left.map_or(config.timeout(), |left| left.min(config.timeout()));
             attempts += 1;
-            let progress = Attempt::default();
+            let progress = Attempt::after(refused);
             let result = tokio::time::timeout(timeout, progress.run(attempt())).await;
             drop(slot);
             let result = match result {
@@ -1274,6 +1275,9 @@ impl Client {
             let renews = error.renews_credentials();
             if renews && std::mem::replace(&mut credentials_renewed, true) {
                 break Err(error.with_credentials_refused_again());
+            }
+            if renews {
+                refused = progress.credentials();
             }
             // Also on the last attempt: one that may have been applied leaves the outcome unknown
             // whether or not attempts are left.

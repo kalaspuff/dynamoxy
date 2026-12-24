@@ -15,7 +15,8 @@
 //! * All calls share one load. It belongs to none of them: one that is cancelled or times out leaves
 //!   it running for the others.
 //! * Credentials that DynamoDB refuses are loaded again, at once the first time; when it refuses what
-//!   came too, after a rest that grows from [`REFUSED_REST`] to [`MAX_REST`].
+//!   came too, after a rest that grows from [`REFUSED_REST`] to [`MAX_REST`]. A call that was refused
+//!   waits for that, and fails with it; the others wait for [`GRACE`] at most.
 
 use std::fmt;
 use std::sync::{Arc, OnceLock, Weak};
@@ -34,7 +35,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use super::credential_source::Exchange;
-use crate::backend::Attempt;
+use crate::backend::{Attempt, Signed};
 
 /// The longest that credentials are loaded ahead of their expiry.
 const LEAD: Duration = Duration::from_secs(15 * 60);
@@ -51,6 +52,10 @@ const EXPIRED_REST: Duration = Duration::from_secs(10);
 /// [`MAX_REST`]. Also when the source hands out others each time, as STS does: DynamoDB may refuse
 /// them all (those of a region that the account has not enabled).
 const REFUSED_REST: Duration = Duration::from_secs(10);
+/// How long calls that were not refused wait for the load that replaces refused credentials. Theirs would
+/// most likely be refused too, so a short wait saves them a request; but DynamoDB decides, and the source
+/// may be away.
+const GRACE: Duration = Duration::from_secs(2);
 /// Without a load for a refusal for this long, the next one is the first again.
 const REFUSED_CALM: Duration = Duration::from_secs(2 * 60);
 
@@ -95,8 +100,8 @@ fn backoff(first: Duration, failures: u32) -> Duration {
 /// Credentials in hand.
 struct Held {
     identity: Identity,
-    /// Counts the credentials of a client: a refusal tells which ones it is about.
-    number: u64,
+    /// Tells them from the client's others: a refusal says which ones it is about.
+    signed: Signed,
     key: (String, Option<String>),
     /// Until when they are used without waiting for others (`None`: they do not expire).
     until: Option<SystemTime>,
@@ -109,10 +114,16 @@ struct Held {
     refused: bool,
 }
 
+impl Held {
+    fn expired(&self, now: SystemTime) -> bool {
+        self.until.is_some_and(|until| now >= until)
+    }
+}
+
 impl fmt::Debug for Held {
     // Not the key, which holds the session token.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Held").field("number", &self.number).field("until", &self.until).finish_non_exhaustive()
+        f.debug_struct("Held").field("signed", &self.signed).field("until", &self.until).finish_non_exhaustive()
     }
 }
 
@@ -121,11 +132,12 @@ impl fmt::Debug for Held {
 struct Load {
     outcome: watch::Sender<Option<Result<(), LoadFailure>>>,
     started: SystemTime,
+    begun: Instant,
     exchange: Exchange,
     task: OnceLock<AbortHandle>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct State {
     held: Option<Held>,
     load: Option<Arc<Load>>,
@@ -137,8 +149,8 @@ struct State {
     /// Loads in a row because DynamoDB refused the credentials, and when the last one was asked for.
     reloads: u32,
     reloaded: Option<Instant>,
-    /// Credentials seen so far.
-    numbers: u64,
+    /// The last ones held.
+    signed: Signed,
 }
 
 /// What a call needs before it can sign its request.
@@ -150,10 +162,31 @@ enum Need {
     Credentials,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        let signed = Signed { number: 0, load: 0 };
+        Self { held: None, load: None, failures: 0, failure: None, ended: None, reloads: 0, reloaded: None, signed }
+    }
+}
+
 impl State {
-    fn need(&self, now: SystemTime) -> Need {
+    /// Whether a call can sign with the credentials in hand. `refused` are those that DynamoDB refused
+    /// for it.
+    fn usable(&self, now: SystemTime, refused: Option<Signed>) -> bool {
+        self.held.as_ref().is_some_and(|held| {
+            refused != Some(held.signed) && (!held.expired(now) || (held.outlast && self.failures > 0))
+        })
+    }
+
+    /// Whether calls that were not refused wait for the load for those that were: not for long, and not
+    /// for a source that failed.
+    fn in_grace(&self) -> bool {
+        self.failures == 0 && self.load.as_ref().is_none_or(|load| load.begun.elapsed() < GRACE)
+    }
+
+    fn need(&self, now: SystemTime, refused: Option<Signed>) -> Need {
         let Some(held) = &self.held else { return Need::Credentials };
-        if held.refused || (held.until.is_some_and(|until| now >= until) && !(held.outlast && self.failures > 0)) {
+        if !self.usable(now, refused) || (held.refused && self.in_grace()) {
             Need::Credentials
         } else if held.refresh.is_some_and(|refresh| now >= refresh) && self.rest(now, false).is_zero() {
             Need::Refresh
@@ -176,8 +209,16 @@ impl State {
         rest.saturating_sub(ended.elapsed())
     }
 
-    /// Takes the credentials of a load that succeeded.
-    fn hold(&mut self, credentials: Credentials, now: SystemTime) {
+    /// Takes the credentials of a load that succeeded. Not expired ones while those in hand are valid:
+    /// the source has nothing better yet. ("Valid" by the same clock, so one that is ahead refuses none:
+    /// the ones in hand had expired by it, too.)
+    fn hold(&mut self, credentials: Credentials, now: SystemTime) -> Result<(), LoadFailure> {
+        let expired = credentials.expiry().is_some_and(|expiry| expiry <= now);
+        let valid = |held: &Held| !held.refused && held.until.is_some_and(|until| now < until);
+        if expired && self.held.as_ref().is_some_and(valid) {
+            let message = "the source handed out credentials that have expired already".to_owned();
+            return Err(LoadFailure { message, transient: true });
+        }
         let key = (credentials.access_key_id().to_owned(), credentials.session_token().map(str::to_owned));
         let same = self.held.as_ref().is_some_and(|held| held.key == key);
         let (until, refresh) = match credentials.expiry() {
@@ -190,18 +231,18 @@ impl State {
         };
         let features = credentials.get_property::<Vec<AwsCredentialFeature>>();
         let outlast = features.is_some_and(|features| features.contains(&AwsCredentialFeature::CredentialsImds));
-        if !same {
-            self.numbers += 1;
-        }
+        self.signed.load += 1;
+        self.signed.number += u64::from(!same);
         self.held = Some(Held {
             identity: credentials.into(),
-            number: self.numbers,
+            signed: self.signed,
             key,
             until,
             refresh,
             outlast,
             refused: false,
         });
+        Ok(())
     }
 }
 
@@ -245,31 +286,39 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         let interrupted = || LoadFailure { message: "loading them was interrupted".into(), transient: true };
-        let mut outcome = self.outcome.take().unwrap_or_else(|| Err(interrupted()));
-        let mut credentials = outcome.as_ref().ok().cloned();
-        let failure = outcome.as_ref().err().map(|failure| failure.message.clone());
+        let mut outcome = Err(interrupted());
         if let Some(shared) = self.shared.upgrade() {
             let mut state = shared.state.lock();
             // Not a load that was given up for another.
             if state.load.as_ref().is_some_and(|load| Arc::ptr_eq(load, &self.load)) {
                 state.load = None;
                 state.ended = Some(Instant::now());
-                state.failure = failure;
-                if let Some(credentials) = credentials.take() {
+                let loaded = self.outcome.take().unwrap_or_else(|| Err(interrupted()));
+                outcome = loaded.and_then(|credentials| state.hold(credentials, (shared.now)()));
+                state.failure = outcome.as_ref().err().map(|failure| failure.message.clone());
+                if outcome.is_ok() {
                     state.failures = 0;
-                    state.hold(credentials, (shared.now)());
                 } else {
                     state.failures = state.failures.saturating_add(1);
-                    if let Some(held) = &mut state.held {
-                        held.refused = false;
+                    // DynamoDB decides again. The source had no say about the refusal, so the next
+                    // one is worth a load, too.
+                    if state.held.as_mut().is_some_and(|held| std::mem::take(&mut held.refused)) {
+                        state.reloaded = None;
                     }
                 }
-            } else {
-                outcome = Err(interrupted());
             }
         }
-        self.load.outcome.send_replace(Some(outcome.map(drop)));
+        self.load.outcome.send_replace(Some(outcome));
     }
+}
+
+/// What a call waits for.
+struct Waited {
+    load: Arc<Load>,
+    /// Whether it ran before the call came.
+    joined: bool,
+    /// Whether the call can go on with the credentials in hand, and only waits as others are likely better.
+    usable: bool,
 }
 
 /// The credentials of a client's requests. Cheap to clone.
@@ -286,14 +335,14 @@ impl Cache {
         Self(Arc::new(Shared { source: Arc::new(source), now, state: Mutex::default(), pid: std::process::id() }))
     }
 
-    /// DynamoDB refused the credentials numbered `number`. Whether to send the request again: the
+    /// DynamoDB refused `credentials`. Whether to send the request again: the
     /// next attempt gets others, or waits until these were loaded again. Not while that rests,
     /// since the last load for a refusal did not help.
-    pub fn refused(&self, number: u64) -> bool {
+    pub fn refused(&self, credentials: Signed) -> bool {
         let mut state = self.0.state.lock();
         let State { held, reloads, reloaded, .. } = &mut *state;
         let Some(held) = held else { return true };
-        if held.number != number || held.refused {
+        if held.signed.number != credentials.number || held.refused {
             return true;
         }
         let since = reloaded.map_or(REFUSED_CALM, |reloaded| reloaded.elapsed());
@@ -329,11 +378,12 @@ impl Cache {
     /// The load to wait for: the one that runs, or a new one. The second value says that it ran
     /// already. `None` when no load is needed any more: another call's may have ended since this one
     /// looked at the state ([`Self::at_hand`]), which is why it is looked at again under the lock
-    /// that the new load is started with.
-    fn join(&self, waited: bool) -> Option<(Arc<Load>, bool)> {
+    /// that the new load is started with. `refused` are the credentials that DynamoDB refused for the
+    /// call.
+    fn join(&self, waited: bool, refused: Option<Signed>) -> Option<Waited> {
         let now = (self.0.now)();
         let mut state = self.0.state.lock();
-        match state.need(now) {
+        match state.need(now, refused) {
             Need::Credentials if waited => {}
             Need::Refresh if !waited => {}
             _ => return None,
@@ -343,17 +393,19 @@ impl Cache {
         let lost =
             |load: &Load| now.duration_since(load.started).is_ok_and(|age| age > LOAD_TIMEOUT + 2 * MAX_REST_WITHOUT);
         let given_up = state.load.take_if(|load| lost(load));
+        let usable = state.usable(now, refused);
         if let Some(load) = &state.load {
-            return Some((Arc::clone(load), true));
+            return Some(Waited { load: Arc::clone(load), joined: true, usable });
         }
         let load = Arc::new(Load {
             outcome: watch::Sender::new(None),
             started: now,
+            begun: Instant::now(),
             exchange: Exchange::after(state.failure.take()),
             task: OnceLock::new(),
         });
         let rest = state.rest(now, waited);
-        let worked = state.numbers > 0;
+        let worked = state.signed.load > 0;
         state.load = Some(Arc::clone(&load));
         // Without the lock: a runtime that is shutting down drops the task, and ends the load, here.
         drop(state);
@@ -361,24 +413,25 @@ impl Cache {
             task.abort();
         }
         self.start(&load, rest, worked);
-        Some((load, false))
+        Some(Waited { load, joined: false, usable })
     }
 
     /// The credentials in hand, when a call can go on with them at once.
     fn at_hand(&self) -> Option<Identity> {
         let now = (self.0.now)();
+        let refused = Attempt::refused();
         let state = self.0.state.lock();
-        let need = state.need(now);
+        let need = state.need(now, refused);
         let held = state.held.as_ref()?;
         if matches!(need, Need::Credentials) {
             return None;
         }
         let identity = held.identity.clone();
-        Attempt::signs_with(held.number);
+        Attempt::signs_with(held.signed);
         let refresh = matches!(need, Need::Refresh) && state.load.is_none();
         drop(state);
         if refresh {
-            self.join(false);
+            self.join(false, refused);
         }
         Some(identity)
     }
@@ -390,14 +443,20 @@ impl Cache {
             if let Some(identity) = self.at_hand() {
                 return Ok(identity);
             }
-            let Some((load, joined)) = self.join(true) else { continue };
+            let Some(Waited { load, joined, usable }) = self.join(true, Attempt::refused()) else { continue };
             let exchange = load.exchange.clone();
             Attempt::waits_for_credentials(move || exchange.awaited());
             let mut outcome = load.outcome.subscribe();
+            let ended = outcome.wait_for(Option::is_some);
+            // Only the grace, when there are some that the call can go on with.
+            let ended = if usable {
+                let Ok(ended) = tokio::time::timeout_at(load.begun + GRACE, ended).await else { continue };
+                ended
+            } else {
+                ended.await
+            };
             // The load has the sender, and always sends.
-            let outcome =
-                outcome.wait_for(Option::is_some).await.map_or(Ok(()), |outcome| outcome.clone().unwrap_or(Ok(())));
-            let Err(failure) = outcome else { continue };
+            let Err(failure) = ended.map_or(Ok(()), |outcome| outcome.clone().unwrap_or(Ok(()))) else { continue };
             if let Some(identity) = self.at_hand() {
                 return Ok(identity);
             }

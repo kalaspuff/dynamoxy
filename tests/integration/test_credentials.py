@@ -249,6 +249,89 @@ async def test_failures_say_what_to_do_and_no_secret(
         assert dynamodb.requests == ["DynamoDB_20120810.PutItem"]
 
 
+async def test_an_outage_of_sso_is_no_ended_session(
+    environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
+) -> None:
+    # The access token in the cache has expired, and its refresh token would give another.
+    environment.use_sso(token_expires_in=-60)
+    aws.token = "renewed"
+    async with connect(dynamodb) as client:
+        # Without another access token, the SDK sends the expired one, which is refused.
+        for mode, status in (("no refresh", 500), ("down", 500), ("throttled", 429)):
+            aws.mode = mode
+            with pytest.raises(dynamoxy.CredentialsError, match=rf"\(SSO\) at .* answered {status}") as caught:
+                await client.table("notes").get({"id": "a"})
+            assert caught.value.retryable
+            assert "aws sso login" not in str(caught.value)
+        aws.mode = "denied"  # the refresh token has expired as well
+        with pytest.raises(dynamoxy.CredentialsError, match="run `aws sso login`") as caught:
+            await client.table("notes").get({"id": "a"})
+        assert not caught.value.retryable
+        aws.mode = "ok"
+        await client.table("notes").get({"id": "a"})
+
+
+@pytest.mark.parametrize("mode", ["down", "hang"])
+async def test_a_call_with_refused_credentials_says_that_their_source_is_away(
+    mode: str, environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
+) -> None:
+    environment.use_container()
+    async with connect(dynamodb, attempts=3, timeout=2.0) as client:
+        table = client.table("notes")
+        await table.get({"id": "a"})
+        dynamodb.revoked.update(dynamodb.keys)
+        dynamodb.requests.clear()
+        aws.mode = mode
+        with pytest.raises(dynamoxy.CredentialsError, match="container credentials endpoint") as caught:
+            await table.update({"id": "a"}, F("n").add(1))
+        assert caught.value.retryable
+        assert len(dynamodb.requests) == 1, "the refused keys are not sent again"
+        aws.mode = "ok"
+        await table.update({"id": "a"}, F("n").add(1))
+
+
+async def test_a_call_that_was_not_refused_does_not_wait_for_a_source_that_hangs(
+    environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
+) -> None:
+    environment.use_container()
+    async with connect(dynamodb, attempts=2, timeout=10.0) as client:
+        table = client.table("notes")
+        await table.get({"id": "a"})
+        aws.mode = "hang"
+        dynamodb.revoked.update(dynamodb.keys)
+        refused = asyncio.create_task(table.get({"id": "a"}))
+        await wait_until(lambda: len(aws.requests) == 2)
+        dynamodb.revoked.clear()  # it was a mistake of the moment
+        async with asyncio.timeout(5):
+            await table.get({"id": "a"})
+        assert not refused.done()
+        aws.mode = "ok"
+        await refused
+    assert dynamodb.distinct == 2
+
+
+async def test_expired_credentials_do_not_replace_valid_ones(
+    environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
+) -> None:
+    aws.lifetime = 4.0
+    environment.use_container()
+    async with connect(dynamodb) as client:
+        table = client.table("notes")
+        await table.get({"id": "a"})
+        aws.lifetime = -60.0
+        await use_until(lambda: aws.loads >= 3, table)
+        assert not dynamodb.refused
+        aws.lifetime = 3600
+        await use_until(lambda: dynamodb.distinct == 2, table)
+
+
+async def use_until(condition: Callable[[], bool], table: dynamoxy.Table) -> None:
+    async with asyncio.timeout(30):
+        while not condition():
+            await table.get({"id": "a"})  # any error fails the test
+            await asyncio.sleep(0.01)
+
+
 async def test_a_call_tries_again_while_the_source_recovers(
     environment: Environment, aws: FakeAws, dynamodb: FakeDynamoDB
 ) -> None:

@@ -45,8 +45,19 @@ struct Progress {
     sent: Option<Probe>,
     /// While the attempt waits for credentials: says which source has not answered.
     waiting: Option<Box<dyn Fn() -> String + Send>>,
-    /// Which credentials of the client signed the request ([`aws`] counts them).
-    credentials: Option<u64>,
+    /// Which credentials of the client signed the request.
+    credentials: Option<Signed>,
+    /// Those that DynamoDB refused for an earlier attempt of the call: it does not sign with them again.
+    refused: Option<Signed>,
+}
+
+/// Credentials of a client, as [`aws`] counts them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Signed {
+    /// Counts the ones that differ.
+    pub(crate) number: u64,
+    /// Counts the loads that gave credentials: a source may give the same ones again.
+    pub(crate) load: u64,
 }
 
 /// One attempt of a request, as far as its backend tells what became of it: when the
@@ -56,6 +67,11 @@ struct Progress {
 pub(crate) struct Attempt(Arc<Mutex<Progress>>);
 
 impl Attempt {
+    /// The next attempt of a call, after DynamoDB refused `refused`.
+    pub(crate) fn after(refused: Option<Signed>) -> Self {
+        Self(Arc::new(Mutex::new(Progress { refused, ..Progress::default() })))
+    }
+
     /// Runs `attempt`, whose backend calls [`Self::sending`].
     pub(crate) async fn run<F: Future>(&self, attempt: F) -> F::Output {
         ATTEMPT.scope(self.clone(), attempt).await
@@ -74,8 +90,8 @@ impl Attempt {
         let _ = ATTEMPT.try_with(|attempt| attempt.0.lock().waiting = Some(Box::new(source)));
     }
 
-    /// For backends: the attempt has its credentials, the ones numbered `credentials`.
-    pub(crate) fn signs_with(credentials: u64) {
+    /// For backends: the attempt has its credentials.
+    pub(crate) fn signs_with(credentials: Signed) {
         let _ = ATTEMPT.try_with(|attempt| {
             let mut progress = attempt.0.lock();
             progress.waiting = None;
@@ -83,9 +99,19 @@ impl Attempt {
         });
     }
 
-    /// For backends: the number of the credentials that this task's attempt was signed with.
-    pub(crate) fn signed_with() -> Option<u64> {
+    /// For backends: the credentials that this task's attempt was signed with.
+    pub(crate) fn signed_with() -> Option<Signed> {
         ATTEMPT.try_with(|attempt| attempt.0.lock().credentials).ok().flatten()
+    }
+
+    /// For backends: the credentials that were refused for the call of this task.
+    pub(crate) fn refused() -> Option<Signed> {
+        ATTEMPT.try_with(|attempt| attempt.0.lock().refused).ok().flatten()
+    }
+
+    /// The credentials that the attempt was signed with.
+    pub(crate) fn credentials(&self) -> Option<Signed> {
+        self.0.lock().credentials
     }
 
     /// What the attempt waits for, when it is its credentials.
