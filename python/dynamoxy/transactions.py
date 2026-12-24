@@ -716,11 +716,8 @@ class Transaction:
             if state is not None:
                 plan.keep_snapshot()
                 state.pending = _and_pending(state.pending or (), plan)
-                if any(plan is one for one in applied):
-                    if state.stored is not None:
-                        plan.repository._stand_on(owner, state.pending)
-                elif not plan.written and plan.repository._overtaken(owner, plan.planned_on):
-                    plan.repository._fall_behind(owner)
+                if any(plan is one for one in applied) and state.stored is not None:
+                    plan.repository._stand_on(owner, state.pending)
 
     def _check_items_once(
         self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]

@@ -79,6 +79,7 @@ from dynamoxy.expressions import Arithmetic, Condition, IfNotExists, KeyValue, L
 from dynamoxy.schema import (
     _SHARED_DEFAULTS,
     LIBRARY_BASES,
+    READS,
     FieldValue,
     ModelOptions,
     ModelSchema,
@@ -238,7 +239,7 @@ class NativeAdapter:
             attributes[_STATE] = ModelState(stored, repository)
         else:
             state.stored = stored
-            state.reads += 1
+            state.reads = next(READS)
             state.repository = repository
             state.partial, state.behind = None, False
 

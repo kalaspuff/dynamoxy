@@ -175,10 +175,12 @@ async def test_a_refresh_that_read_before_a_write_does_not_take_the_writes_versi
     remove()
 
     tally.views = 1
-    with pytest.raises(dynamoxy.VersionConflictError):
-        await tallies.save(tally)
-    await tallies.refresh(tally)
-    assert (tally.clicks, tally.views) == (1, 0)
+    kept = write in (saved, saved_in_a_transaction)  # as pending: a refresh() that is not answered yet reads again
+    if how != "cut before the refresh is answered" or not kept:
+        with pytest.raises(dynamoxy.VersionConflictError):
+            await tallies.save(tally)
+        await tallies.refresh(tally)
+        assert (tally.clicks, tally.views) == (1, 0)
     tally.views = 1
     await tallies.save(tally)
 
@@ -279,6 +281,122 @@ async def test_puts_that_overlap_leave_an_instance_that_can_be_saved(
     assert (stored.clicks, stored.views) == (2, 1)
 
 
+@pytest.mark.usefixtures("tables")
+async def test_a_refresh_answered_after_other_tasks_writes_does_not_bring_older_values(client: dynamoxy.Client) -> None:
+    tallies = client.model(VersionedTally)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    has_read, late = asyncio.Event(), asyncio.Event()
+    cut = False
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if request.operation == "GetItem":
+            has_read.set()
+            await late.wait()
+        elif cut:
+            raise asyncio.CancelledError
+        return response
+
+    client.use(middleware)
+    refreshing = asyncio.ensure_future(tallies.refresh(tally))
+    await has_read.wait()
+    await tallies.patch(tally, {"views": tally.views + 1}, fields=[VersionedTally.views])
+    cut = True
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, VersionedTally.clicks.add(1))
+    cut = False
+    late.set()
+    await refreshing
+    assert (tally.views, tally.clicks) == (1, 1)
+    await tallies.patch(tally, {"views": tally.views + 1}, fields=[VersionedTally.views])
+    stored = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (2, 1)
+
+
+@pytest.mark.usefixtures("tables")
+@pytest.mark.parametrize("late", [by_update, by_transaction])
+async def test_an_update_answered_after_another_tasks_cut_save_does_not_undo_it(
+    client: dynamoxy.Client, late: Write
+) -> None:
+    """The instance holds the older item then: the save() made again is refused, and does not store that."""
+    tallies = client.model(VersionedTally)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+
+    async def refreshed_and_saved() -> None:
+        await tallies.refresh(tally)
+        tally.clicks = 1
+        await tallies.save(tally)
+
+    applied, answer = asyncio.Event(), asyncio.Event()
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        nonlocal older
+        response = await call_next(request)
+        if asyncio.current_task() is updating and request.operation != "GetItem":
+            applied.set()
+            await answer.wait()
+        elif request.operation == "PutItem":
+            raise asyncio.CancelledError
+        elif request.operation == "GetItem" and asyncio.current_task() is updating:
+            return older  # what a transaction reads back may be as old
+        elif request.operation == "GetItem":
+            older = response
+        return response
+
+    older: Any = None
+    remove = client.use(middleware)
+    updating = asyncio.ensure_future(late(client, tallies, tally))
+    await applied.wait()
+    with pytest.raises(asyncio.CancelledError):
+        await refreshed_and_saved()
+    answer.set()
+    await updating
+    remove()
+    assert (tally.views, tally.clicks) == (1, 0)
+
+    for _ in range(2):
+        with pytest.raises(dynamoxy.VersionConflictError):
+            await tallies.save(tally)
+    await tallies.refresh(tally)
+    assert (tally.views, tally.clicks) == (1, 1)
+
+
+@pytest.mark.usefixtures("tables")
+async def test_a_save_after_a_refresh_stores_what_was_assigned_when_another_task_was_cut_before_it(
+    client: dynamoxy.Client,
+) -> None:
+    """The cut update was planned while the instance had that value already, which the refresh() took back."""
+    tallies = client.model(VersionedTally)
+    tally = await tallies.create(VersionedTally(tally_id="t1"))
+    has_read, go_on = asyncio.Event(), asyncio.Event()
+    cut = True
+
+    async def middleware(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if request.operation == "GetItem" and not go_on.is_set():
+            has_read.set()
+            await go_on.wait()
+        elif request.operation == "UpdateItem" and cut:
+            raise asyncio.CancelledError
+        return response
+
+    remove = client.use(middleware)
+    tally.views = 1
+    refreshing = asyncio.ensure_future(tallies.refresh(tally))
+    await has_read.wait()
+    with pytest.raises(asyncio.CancelledError):
+        await tallies.update(tally, VersionedTally.clicks.add(1))
+    cut = False
+    go_on.set()
+    await refreshing
+    remove()
+    assert (tally.views, tally.clicks) == (0, 1)
+    tally.views = 1
+    await tallies.save(tally)
+    stored = await tallies.get_or_raise(VersionedTally.tally_id.eq("t1"), consistent=True)
+    assert (stored.views, stored.clicks) == (1, 1)
+
+
 async def test_a_put_planned_again_after_a_refresh_does_not_give_its_version_to_what_was_read() -> None:
     class Named(VersionedTally, table="shared-named-tallies"):
         name: Attr[str] = field(unique=True)
@@ -331,11 +449,14 @@ async def test_no_answered_write_of_a_shared_versioned_instance_is_undone(block:
 
         async def count(tallies: Tallies, tally: Any, name: str, chance: random.Random = chance) -> None:
             for _ in range(3):
-                kind = chance.choice(["save", "update", "transaction"])
+                kind = chance.choice(["save", "update", "transaction", "patch"])
                 while True:
                     try:
                         if kind == "update":
                             await tallies.update(tally, getattr(VersionedTally, name).add(1))
+                        elif kind == "patch":
+                            field_path = getattr(VersionedTally, name)
+                            await tallies.patch(tally, {name: getattr(tally, name) + 1}, fields=[field_path])
                         elif kind == "transaction":
                             async with tallies.client.transaction() as tx:
                                 tx.update(tally, getattr(VersionedTally, name).add(1))

@@ -37,9 +37,9 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 ### Fixed
 
 - **A cut write is no longer forgotten when another task that shares its instance is answered.** Of two `update()` calls of one instance at
-  once, the one that was cancelled after it was applied was applied again when it was made again. A `refresh()` that read before another task's `save()`
-  of a versioned instance no longer passes the values from before that save off as the version it stored: the next `save()`
-  raises `VersionConflictError` instead of storing them.
+  once, the one that was cancelled after it was applied was applied again when it was made again. The answer of a `refresh()` or `update()` that comes after another task's `save()`
+  of a versioned instance no longer passes the values from before that save off as the version it stored: the next write
+  raises `VersionConflictError` instead of undoing it. `refresh()` reads the item again when another task wrote the instance meanwhile.
 - **`client.batch_writer()` refuses an instance whose key changed since it was queued**, with a `ValidationError`. An instance reused for
   several items was written under its last key each time, and an item was missing without an error when the writes were in different requests.
 - A write that was planned again because another writer changed a unique value, and whose `after_*` hook then failed, stayed

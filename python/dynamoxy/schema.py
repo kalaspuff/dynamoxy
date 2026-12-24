@@ -15,6 +15,7 @@ import copy
 import dataclasses
 import enum
 import functools
+import itertools
 import operator
 import os
 import re
@@ -806,6 +807,10 @@ class IndexSpec:
     throughput: Throughput | None = None
 
 
+#: Numbers the items that instances become by a read or an update (:attr:`ModelState.reads`).
+READS = itertools.count(1)
+
+
 @dataclass(slots=True)
 class ModelState:
     """What dynamoxy knows about an instance's stored copy, and where it is stored.
@@ -830,8 +835,8 @@ class ModelState:
         behind: Whether a write of the instance is known to have been applied, and its item could not
             be read back or did not load: the instance refuses the writes of the whole item until it is read again
             or a write answers with its item (ADR 0046).
-        reads: How many times the instance became an item that a read or an update answered: a put or save in
-            flight tells by it that the values may be older than what it stores (ADR 0046).
+        reads: Which item of a read or an update the instance became last, a number of :data:`READS`: a write
+            tells by it that another task's answer changed what it was made from (ADR 0046).
     """
 
     stored: dict[str, Any] | None = None
