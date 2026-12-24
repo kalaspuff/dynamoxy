@@ -4106,17 +4106,21 @@ class Repository[M]:
     def _basis_of_same(self, basis: _Basis, earlier: _WritePlan) -> _Basis:
         """``basis`` of an update that finds the ``earlier`` one stored, which was the same: it answers for that.
 
-        A value that both changed a part of was changed in the instance since, if at all, as an update refuses one that
-        was changed before: the change stays.
+        A value that both changed a part of is a change if it was changed since the earlier call. Until then it was the
+        item's, or an update of a part of it would have been refused.
         """
         fields, stores = self.schema.fields, basis.stores or {}
-        basis = copy.copy(basis)
-        values = basis.values or {}
-        basis.values = {name: value for name, value in values.items() if stores.get(fields[name].attribute, True)}
-        if earlier.basis is not None:
-            basis.settled = earlier.basis.settled  # it was made on their items, which the instance never took
-            if earlier.basis.reads is basis.reads:
-                basis.checked = earlier.basis.checked
+        basis, before = copy.copy(basis), earlier.basis
+        then = before.values or {} if before is not None else {}
+        basis.values = {
+            name: value
+            for name, value in (basis.values or {}).items()
+            if stores.get(fields[name].attribute, True) or (name in then and not _differs(value, then[name]))
+        }
+        if before is not None:
+            basis.settled = before.settled  # it was made on their items, which the instance never took
+            if before.reads is basis.reads:
+                basis.checked = before.checked
         return basis
 
     async def _update_once(
