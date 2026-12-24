@@ -1208,7 +1208,7 @@ async def test_a_save_after_two_updates_at_once_that_were_cut_replaces_neither(
     with pytest.raises(asyncio.CancelledError):
         await waiting
     remove()
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="and changed clicks"):
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="may have changed clicks"):
         await tallies.save(tally)
     await tallies.refresh(tally)
     assert (tally.views, tally.clicks) == (1, 3)
@@ -1241,7 +1241,7 @@ async def test_a_put_undoes_no_cut_update_of_an_item_that_was_deleted_and_create
     with pytest.raises(asyncio.CancelledError):
         await waiting
     remove()
-    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="and changed clicks"):
+    with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="may have changed clicks"):
         await tallies.put(tally)
     stored = await tallies.get_or_raise(Tally.tally_id.eq("t1"), consistent=True)
     assert stored.clicks == 1
@@ -1301,7 +1301,7 @@ async def test_what_an_instance_held_while_a_call_settled_is_no_change_of_the_ap
         await writing
     remove()
     if clicks:
-        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="and changed clicks"):
+        with pytest.raises(dynamoxy.ConditionalCheckFailedError, match="may have changed clicks"):
             await tallies.save(tally)
     else:
         await tallies.save(tally)

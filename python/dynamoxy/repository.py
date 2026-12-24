@@ -2576,7 +2576,11 @@ class Repository[M]:
         doubtful: set[str] = set()
         if state.last is None:
             unsaved = schema.unsaved(instance, None)
-            if version is not None and schema.unsaved(instance, item) & kept.keys():
+            if (
+                version is not None
+                and schema.unsaved(instance, item) & kept.keys()
+                and not self._is_its_own(state.pending or (), item)
+            ):
                 raise self._version_conflict(self._write_key(instance), None, item)
             whole: dict[str, bool] = {}  # by attribute: whether the last update that sets it replaced the value
             for one in itertools.takewhile(lambda one: one.stores is not None, (basis, *basis.settled)):
@@ -2592,12 +2596,41 @@ class Repository[M]:
                 if all(write.write_id in attempt.knew for attempt in attempts):
                     continue  # it was not the last write of the item when `earlier` was applied
                 then = write.basis.values or {}
-                doubtful |= {
+                older = {
                     name for name in kept.keys() & self._stores(write.basis) if not _differs(kept[name], then[name])
                 }
+                if older and write.call is not None:
+                    with contextlib.suppress(DynamoxyError):  # unless it stores that very value, as of changes()
+                        older &= schema.unsaved(instance, self._evaluate(state.last or {}, write.call[0]))
+                doubtful |= older
         doubtful &= schema.unsaved(instance, item)
         if doubtful:
-            raise self._mixed(instance, operation, doubtful, "was applied, and")
+            raise self._mixed(instance, operation, doubtful, cut=True)
+
+    def _is_its_own(self, pending: Iterable[_WritePlan], item: dict[str, Any]) -> bool:
+        """Whether a pending put or upsert made ``item``, which a pending update left: it is that one's but for updates.
+
+        Any other item may be another writer's.
+        """
+        schema = self.schema
+        bases = [write.basis for write in pending if write.basis is not None]
+        ours = set(schema._computed_attributes)
+        if schema.version_field is not None:
+            ours.add(schema.version_field.attribute)
+        ours.update(name for basis in bases for name in basis.stores or ())
+        for basis in bases:
+            made, values = basis.item, basis.values or {}
+            if basis.stores is not None:
+                if any(name not in values for name, *_ in schema._changeable):
+                    continue  # no upsert
+                made = {}
+                for name, value in values.items():
+                    made |= self._encoded(name, value)
+                made |= {name: value for name, value in item.items() if name in schema._key_attributes}
+            assert made is not None
+            if all(_same_stored(made, item, name) for name in made.keys() | item.keys() if name not in ours):
+                return True
+        return False
 
     async def _refuse_mixed(
         self,
@@ -2629,10 +2662,8 @@ class Repository[M]:
             return
         schema = self.schema
         unsaved = schema.unsaved(source, stored, state.gave(), only=parts)
-        reassigned: set[str] = set()
         if view is None and state.pending:
-            reassigned = {name for name in self._reassigned(instance) if schema.fields[name].attribute in parts}
-            unsaved |= reassigned
+            unsaved |= {name for name in self._reassigned(instance) if schema.fields[name].attribute in parts}
         if unsaved:
             with contextlib.suppress(DynamoxyError):  # it does not apply to the item: DynamoDB says why, if it does
                 unsaved &= schema.unsaved(source, self._evaluate(stored, actions), only=parts)
@@ -2644,17 +2675,20 @@ class Repository[M]:
             item = await self._get_raw(key)
             if self._found_pending(instance, item, view) is not None:
                 raise self._landed(key, item)
-            unsaved -= reassigned - schema.unsaved(instance, item)  # the item holds the value that it was set back to
+            unsaved &= schema.unsaved(instance, item, only=parts)  # else a cut write stored that very value
             if not unsaved:
                 return
-        raise self._mixed(instance, "update()", unsaved, "")
+        raise self._mixed(instance, "update()", unsaved)
 
-    def _mixed(self, instance: M, operation: str, fields: set[str], applied: str) -> ConditionalCheckFailedError:
+    def _mixed(
+        self, instance: M, operation: str, fields: set[str], *, cut: bool = False
+    ) -> ConditionalCheckFailedError:
         names = ", ".join(sorted(fields))
-        if applied:
+        if cut:
             why = (
-                f"an earlier update of this instance was applied, and changed {names}, which had been "
-                "changed in the instance and was not saved: refresh() the instance, change it again and repeat this"
+                f"an update of this instance that was cut after it was sent may have changed {names}, which was "
+                "changed in the instance too and is not saved, and nothing tells which value is the later one: "
+                "refresh() the instance, change it again and repeat this"
             )
         else:
             why = (
