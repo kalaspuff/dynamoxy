@@ -580,6 +580,21 @@ async fn a_call_starts_no_load_when_another_ended_since_it_looked() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_load_that_failed_since_a_call_looked_is_not_followed_by_another_at_once() {
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Fails);
+    advance(50 * MINUTE).await;
+    // Two calls see that the time has come, and the load of the first is over before the second asks.
+    assert_eq!(call(&cache).await.0, ok(1));
+    sleep(Duration::from_millis(1)).await;
+    assert!(cache.join(false, None).is_none(), "the source rests first");
+    assert_eq!(source.loads(), 2);
+    // A load that waits in the background would hold up a call that needs credentials.
+    assert!(cache.0.state.lock().load.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_refusal_while_credentials_are_renewed_waits_for_that_load() {
     let (cache, source) = cache(Does::Gives(60 * MINUTE, SECOND));
     assert_eq!(call(&cache).await.0, ok(1));

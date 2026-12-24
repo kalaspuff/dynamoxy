@@ -63,7 +63,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
   the credentials were still valid. They are now renewed 15 minutes ahead (halfway for shorter lifetimes) without holding up
   any call, and a failure reaches calls only once they have expired ([guide](docs/guides/deployment.md#credentials-in-production)).
 - Credentials that DynamoDB refuses (a revoked session, rotated keys) are loaded again and the request is sent once more. They
-  were used until they expired.
+  were used until they expired. When others cannot be loaded, the refused call raises `CredentialsError`, and the other calls go on.
 - With a `profile=` or `AWS_PROFILE` that does not exist, on a host with a role, the role's credentials were loaded
   once and never renewed.
 - Requests to the container and instance metadata endpoints no longer go to the proxy of `HTTP_PROXY`.
