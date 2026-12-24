@@ -433,6 +433,8 @@ class _WritePlan:
         # guard conditions require still, as read or loaded: a failure that returns an item with
         # others, or none, means that another writer changed or deleted the item since.
         self.guarded = guarded
+        # The item that the instance of a put or save held when it was planned (Repository._overtaken).
+        self.planned_on: Any = MISSING
         # The writes that were pending on its instance when a transaction planned it.
         self.known: list[_WritePlan] = []
         # The write was applied: what its call raises now comes after it (a read back, a hook).
@@ -996,6 +998,8 @@ class Repository[M]:
             # The instance holds the item as stored now, whatever its pending writes did (ADR 0046);
             # an eventually consistent read may predate them, and so may this one a write cut since.
             _drop_pending(state, pending)
+            if state.pending and self.schema.version_field is not None:
+                self._fall_behind(instance)  # nor may a save() settle that write and store what was read before it
         elif behind:
             self._fall_behind(instance)
         return instance
@@ -1588,15 +1592,33 @@ class Repository[M]:
         """Whether an instance was read or written last in another table (an unbound one was not)."""
         return state is not None and state.repository is not None and not self.shares_table(state.repository)
 
-    def _apply(self, instance: M, changes: Mapping[str, Any], item: dict[str, Any] | None) -> None:
+    def _apply(
+        self, instance: M, changes: Mapping[str, Any], item: dict[str, Any] | None, *, planned_on: Any = MISSING
+    ) -> None:
+        """Makes ``instance`` what a write of it left. ``planned_on``: its stored item as a put or save was planned."""
         adapter = self.schema.adapter
+        overtaken = self._overtaken(instance, planned_on)
         for name, value in changes.items():
             adapter.set(instance, name, value)
         state = self.schema.state(instance)
         if state is not None:
             state.stored = dict(item) if item is not None else None
             state.repository = self
-            state.behind = False
+            state.behind = overtaken
+
+    def _overtaken(self, instance: M, planned_on: Any) -> bool:
+        """Whether another task read a versioned instance again since a put or save was planned on ``planned_on``.
+
+        What it read may be older than that write. It must not pass the check of the version that the write
+        stores, so the instance is behind its item (ADR 0046).
+        """
+        state = self.schema.state(instance)
+        return (
+            planned_on is not MISSING
+            and self.schema.version_field is not None
+            and state is not None
+            and state.stored is not planned_on
+        )
 
     @staticmethod
     def _guarded(old: Mapping[str, Any], specs: Iterable[FieldSpec]) -> dict[str, Any]:
@@ -1825,12 +1847,7 @@ class Repository[M]:
         planned_on = state.stored if state is not None else None
 
         async def apply(_: dict[str, Any] | None, read: bool = True) -> None:
-            overtaken = state is not None and state.stored is not planned_on
-            self._apply(instance, changes, item)
-            if overtaken and schema.version_field is not None:
-                # Another task refreshed the instance while this write was in flight: the values it read may be
-                # older than this write, and must not pass the check of the version it stored (ADR 0046).
-                self._fall_behind(instance)
+            self._apply(instance, changes, item, planned_on=planned_on)
 
         async def after() -> None:
             if hooks.has("after_save", type(instance)):
@@ -1852,6 +1869,7 @@ class Repository[M]:
             guarded=guarded,
         )
         write.owner = instance
+        write.planned_on = planned_on
         write.call = ((), condition, False)
         write.snapshot = snapshot
         write.called = called
@@ -2232,8 +2250,6 @@ class Repository[M]:
         """
         instance = write.owner
         state = self.schema.state(instance) if instance is not None else None
-        if state is not None:
-            state.pending = None
         if item is None:
             if state is not None:
                 self._fall_behind(instance)
@@ -2285,6 +2301,8 @@ class Repository[M]:
             state.pending = _and_pending(state.pending or (), write)  # not `pending`: another task's may have come
             if write.applied:  # the instance holds what it left
                 write.repository._stand_on(write.owner, state.pending)
+            elif write.repository._overtaken(write.owner, write.planned_on):
+                write.repository._fall_behind(write.owner)
 
     def _own_update(self, pending: list[_WritePlan], item: Any) -> _WritePlan | None:
         """The earlier update of ``pending`` that left ``item`` stored (its write id and version), if any."""
@@ -4495,7 +4513,7 @@ class Repository[M]:
                 "(use create/save or a transaction)"
             )
         # By key: DynamoDB refuses a request that writes one key twice, so the last item wins.
-        prepared: dict[Any, tuple[M, dict[str, Any], dict[str, Any]]] = {}
+        prepared: dict[Any, tuple[M, dict[str, Any], dict[str, Any], Any]] = {}
         hooks = self.client.hooks
         key_identity = self.schema._key_identity
         items = list(items)
@@ -4507,14 +4525,15 @@ class Repository[M]:
             item, changes, _ = self._prepare(instance, "batch")
             identity = key_identity(item)
             prepared.pop(identity, None)
-            prepared[identity] = (instance, item, changes)
+            state = self.schema.state(instance)
+            prepared[identity] = (instance, item, changes, state.stored if state is not None else None)
         if not prepared:
             return
-        left, output = await self._batch_write([("put", item) for _, item, _ in prepared.values()])
+        left, output = await self._batch_write([("put", item) for _, item, _, _ in prepared.values()])
         done = [entry for identity, entry in prepared.items() if identity not in left]
-        for instance, item, changes in done:
-            self._apply(instance, changes, item)
-        await self._run_hooks("after_save", [instance for instance, _, _ in done], "batch_put", left, output)
+        for instance, item, changes, planned_on in done:
+            self._apply(instance, changes, item, planned_on=planned_on)
+        await self._run_hooks("after_save", [entry[0] for entry in done], "batch_put", left, output)
 
     async def batch_delete(self, targets: Iterable[M | Mapping[str, Any] | Any]) -> None:
         """Deletes many items by instance or key (managed ``BatchWriteItem``; not atomic).

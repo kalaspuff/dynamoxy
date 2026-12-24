@@ -474,7 +474,8 @@ class Transaction:
                     for write in owner_state.pending or ()
                     if not any(write is one for one in (*plan.known, *kept)) and not write.is_same(plan)
                 ]
-                owner_state.pending = None  # its write is applied: what else was pending is settled or not stored
+                # Its write is applied: what else it was planned with is settled or not stored.
+                owner_state.pending = since or None
             try:
                 if settled is not None and position in settled:
                     plan.gone = plan.gone or (self._alone and settled[position] is None and plan.unread is None)
@@ -491,8 +492,8 @@ class Transaction:
                 applied.append(plan)
                 if kept:
                     plan.repository._stand_on(plan.owner, kept)
-            if (kept or since) and owner_state is not None:
-                owner_state.pending = [*kept, *since]
+            if kept and owner_state is not None:  # beside those cut meanwhile
+                owner_state.pending = [*kept, *(owner_state.pending or ())]
         if cancelled is not None:
             # The hooks do not run, and the caller cannot tell that the transaction was applied: the
             # next writes of its instances do (ADR 0046).
@@ -715,8 +716,11 @@ class Transaction:
             if state is not None:
                 plan.keep_snapshot()
                 state.pending = _and_pending(state.pending or (), plan)
-                if any(plan is one for one in applied) and state.stored is not None:
-                    plan.repository._stand_on(owner, state.pending)
+                if any(plan is one for one in applied):
+                    if state.stored is not None:
+                        plan.repository._stand_on(owner, state.pending)
+                elif not plan.written and plan.repository._overtaken(owner, plan.planned_on):
+                    plan.repository._fall_behind(owner)
 
     def _check_items_once(
         self, operations: list[dict[str, Any]], owners: list[tuple[int, _WritePlan | None, Any]]

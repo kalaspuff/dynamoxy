@@ -306,5 +306,24 @@ async def test_a_key_that_a_hook_makes_is_written_by_a_flush_made_again() -> Non
         assert [item["seq"] for item in testing.items(client, Event)] == [7]
 
 
+async def test_a_flush_cut_in_a_hook_that_made_a_key_keeps_its_write() -> None:
+    async with testing.memory_client(tables=(Event,)) as client:
+        slow = True
+
+        async def number(event: Event, _: dynamoxy.HookContext) -> None:
+            event.seq = event.seq or 7
+            if slow:
+                raise asyncio.CancelledError
+
+        client.hooks.add("before_save", number, Event)
+        batch = client.batch_writer()
+        await batch.put(Event(stream="s", seq=0, kind="k"))
+        with pytest.raises(asyncio.CancelledError):
+            await batch.flush()
+        slow = False
+        await batch.flush()
+        assert [item["seq"] for item in testing.items(client, Event)] == [7]
+
+
 async def _cancelled(_: dynamoxy.Request, __: dynamoxy.CallNext) -> dynamoxy.Response:
     raise asyncio.CancelledError
