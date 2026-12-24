@@ -175,6 +175,11 @@ the instance's pending writes of ADR 0044 extended to transactions and to writes
   item found are newer, so the instance is behind its item and the write is refused. For the same reason a call that is cut puts the
   instance back as it was only while no other task's answer has come. (An answered write was lost in each of these cases before; a soak of
   tasks that share instances, `run_shared` in `tests/hostile_workload.py`, found them.)
+* A put of an instance (`create()`, `put()`, `save()`, alone or in a transaction) stores what the instance holds once its item is
+  prepared, which is after its `before_save` hooks and the steps before it. When another task's answer or read replaced meanwhile what
+  the application had assigned before the call, the put is refused before anything is sent, and the instance is behind its item: the put was answered before,
+  and stored nothing of the assignment. A value that a hook or a task assigned since is stored. An update still replaces what is assigned and not
+  being saved ([#505](https://github.com/kalaspuff/dynamoxy/issues/505)).
 * A cut write carries what the cut updates before it had set (`_WritePlan.settled`): the item shows only the last write, and a `save()`
   that settles that one must not take the values that the instance still holds from before the others for changes. Whether an update that another
   task made at the same time came before the last one, nothing tells, unless it was pending already when that one was planned: a `save()` that would

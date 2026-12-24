@@ -4,7 +4,7 @@ members = ["crates/dynamoxy-core", "crates/dynamoxy-py"]
 
 # The single version of the project: the Python package takes it from the binding crate.
 [workspace.package]
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -13,7 +13,7 @@ homepage = "https://github.com/kalaspuff/dynamoxy"
 authors = ["Carl Oscar Aaro <hello@carloscar.com>"]
 
 [workspace.dependencies]
-dynamoxy-core = { path = "crates/dynamoxy-core", version = "0.9.1" }
+dynamoxy-core = { path = "crates/dynamoxy-core", version = "0.10.0" }
 async-trait = "0.1"
 # Sealed cursors (AES-256-GCM-SIV). The AWS SDK's rustls builds aws-lc-rs with these features
 # already, so this adds no crate to the build.
