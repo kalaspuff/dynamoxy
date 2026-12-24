@@ -136,6 +136,7 @@ from dynamoxy.schema import (
     ModelSchema,
     ModelState,
     _KnownValues,
+    _makes_value,
     invalid_given,
     prefix_of,
     registry_generation,
@@ -3120,6 +3121,9 @@ class Repository[M]:
         # Values the update sets outright, automatic ones (updated_at) included.
         assigned = {**literals, **{name: value for name, value in automatic.items() if value is not MISSING}}
         changed = touched.keys() | automatic.keys()
+        if state is not None and state.stored is not None:  # an upsert fills in what the item lacks
+            filled = (schema.fields[name] for name in completion)
+            changed |= {spec.name for spec in filled if spec.attribute not in state.stored and not spec.from_key}
         # The item and its guards existed when the instance was loaded. Any other upsert may create the item,
         # and renders every unique derived attribute, so that it writes their guards too.
         creates = upsert and not (state is not None and state.loaded)
@@ -3176,7 +3180,8 @@ class Repository[M]:
             known: dict[str, Any] = {}
             # Changed by arithmetic, functions or in nested paths (the version is set: assigned).
             computed = changed - assigned.keys()
-            if any(computed.intersection(spec.template.fields) for spec in derived_specs):  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+            fills = upsert and stored_old is not None  # the fields that the item lacks
+            if fills or any(computed.intersection(spec.template.fields) for spec in derived_specs):  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
                 # The new values of such fields are what the update makes of the item as last read,
                 # evaluated like DynamoDB does (exact for versioned models, whose version is checked).
                 # When the read found no item, the upsert creates it: the actions apply to no item
@@ -3207,6 +3212,24 @@ class Repository[M]:
             known.update(assigned)
             if stored_old is None:
                 known.update(self._key_field_values(key))  # a template may use them; a created item has them
+            else:
+                while storing := self._read_missing(instance, stored_old, actions_list, derived_specs, known, now):
+                    # Changes of the item like those of the caller's actions: a unique value needs its guard,
+                    # and the other attributes that are made of these fields are rendered too.
+                    actions_list.extend(storing.values())
+                    for spec in schema.unique_fields:
+                        if spec.name in storing:
+                            literals[spec.name] = known[spec.name]
+                            unique_touched.append(spec)
+                    for spec in schema._derived:
+                        if (
+                            spec.role is None
+                            and spec not in derived_specs
+                            and not storing.keys().isdisjoint(spec.template.fields)  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+                        ):
+                            derived_specs.append(spec)
+                            if spec.unique:
+                                unique_touched.append(spec)
             for spec in derived_specs:
                 rendered = schema.render_template(spec, known)
                 schema.check_key_values({spec.attribute: rendered})
@@ -3355,6 +3378,63 @@ class Repository[M]:
             write.snapshot = _first_snapshot(state, write_id, snapshot)
             write.called = called
         return write
+
+    def _read_missing(
+        self,
+        instance: M | None,
+        stored: dict[str, Any],
+        actions: Sequence[UpdateAction],
+        derived: Iterable[FieldSpec],
+        known: dict[str, Any],
+        now: Any,
+    ) -> dict[str, UpdateAction]:
+        """Adds to ``known`` what the ``stored`` item reads as in the fields that ``derived`` need and it lacks (#526).
+
+        It was stored before the model had the field, or an update removed the attribute. ``save()`` renders such a
+        default too. ``known`` holds the values of the item after ``actions``, by field.
+
+        Returns:
+            By field, the actions that store the values which another read would make anew (``uuid4``, a function of the
+            application's, ``created_at``): the item would read another one than its key has. A fixed default stays
+            out of the item, as an update stores what its actions name, and is read again from it.
+
+        Raises:
+            ItemDecodeError: The item lacks a required field, and has no value to render.
+            ValidationError: The field refuses the value that its default factory made.
+        """
+        schema = self.schema
+        created_at = schema.created_at_field
+        names = {name for spec in derived if spec.template is not None for name in spec.template.fields}
+        missing = [
+            spec
+            for spec in schema.fields.values()
+            if spec.name in names - known.keys() and (spec is created_at or spec.empty() is MISSING)
+        ]
+        if not missing:  # what reads as None or an empty set has no text in a key
+            return {}
+        read = schema.decode(self._evaluate(stored, actions))
+        state = schema.state(instance) if instance is not None else None
+        made = state.made[1] if state is not None and state.made is not None and state.made[0] is state.stored else {}
+        storing: dict[str, UpdateAction] = {}
+        for spec in missing:
+            if spec is created_at:
+                value = schema.automatic_time(spec, now)
+            elif made.get(spec.attribute) is not None:  # what the instance has shown since it was read
+                value = schema.decode_attributes({spec.attribute: made[spec.attribute]})[spec.name]
+            else:
+                value = schema.adapter.get(read, spec.name)
+            if spec is created_at or _makes_value(spec):
+                try:
+                    value = spec.validate(value)
+                except ValueError as error:
+                    model = self.model_class.__name__
+                    raise validation_error(
+                        f"{model}.{spec.name}: {error}", [FieldError(spec.name, str(error), value)]
+                    ) from None
+                encoded = Value(schema.encode_field(spec, value))
+                storing[spec.name] = UpdateAction("SET", schema._path(spec.attribute), encoded)
+            known[spec.name] = value
+        return storing
 
     def _after_removal(self, spec: FieldSpec) -> Any:
         """What ``spec`` reads back once an update removed its attribute (``None`` when it would not decode).
