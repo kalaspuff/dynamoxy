@@ -31,7 +31,7 @@ from typing import Any
 import dynamoxy
 from dynamoxy import Attr, Model, field, partition_key, sort_key, version
 from dynamoxy.repository import _PENDING_WRITES
-from tests.hostile import HostileProxy
+from tests.hostile import HostileProxy, HostileTunnel
 
 #: Part of every key and text the workload stores: no error or event may quote it.
 SECRET = "s3cr3t"
@@ -275,10 +275,14 @@ class Actor:
         if isinstance(error, dynamoxy.ServiceError) and not error.message:
             self.problem(f"{what}: an error without a cause: {type(error).__name__}: {error}")
 
-    async def run(self, operations: int, until: float | None) -> None:
-        """``operations`` steps, or steps until ``until`` (``time.monotonic()``)."""
+    async def run(
+        self, operations: int, until: float | None, pace: Callable[[], Awaitable[bool]] | None = None
+    ) -> None:
+        """``operations`` steps, or steps until ``until`` (``time.monotonic()``) or ``pace`` says that it is over."""
         done = 0
         while done < operations if until is None else time.monotonic() < until:
+            if pace is not None and not await pace():
+                return
             await self.step()
             done += 1
 
@@ -1484,7 +1488,13 @@ def watch(client: dynamoxy.Client, violations: Violations) -> None:
 
 
 def _actors(
-    clients: list[dynamoxy.Client], thread: int, groups: int, seed: str, shared: Shared, result: Round
+    clients: list[dynamoxy.Client],
+    thread: int,
+    groups: int,
+    seed: str,
+    shared: Shared,
+    result: Round,
+    landing: float,
 ) -> list[Actor]:
     actors: list[Actor] = []
     for number in range(groups):
@@ -1493,13 +1503,13 @@ def _actors(
         name = f"t{thread}-{number}"
         actors += [DocActor(f"doc-{name}", *rest), MemberActor(f"member-{name}", *rest)]
         actors += [CounterActor(f"counter-{name}", *rest, shared=shared), ReaderActor(f"reader-{name}", *rest)]
-        actors += [SheetActor(f"sheet-{name}", *rest, wait=lambda: asyncio.sleep(0.05))]
+        actors += [SheetActor(f"sheet-{name}", *rest, wait=lambda: asyncio.sleep(landing))]
         actors += [NoteActor(f"note-{name}", *rest, shared=shared, rewrites=thread == number == 0)]
     return actors
 
 
 def run_round(
-    proxy: HostileProxy,
+    proxy: HostileProxy | HostileTunnel,
     direct: ClientFactory,
     clients: list[dynamoxy.Client],
     *,
@@ -1509,12 +1519,16 @@ def run_round(
     operations: int = 12,
     seconds: float | None = None,
     during: Callable[[], None] | None = None,
+    landing: float = 0.05,
+    pace: Callable[[], Awaitable[bool]] | None = None,
 ) -> Round:
     """Runs the workload through ``proxy`` and checks the tables, read with ``direct()``.
 
     Every thread runs an event loop with ``groups`` actors of each kind on the shared ``clients``,
     for ``operations`` steps each, or for ``seconds``. ``during`` runs in the calling thread
-    meanwhile (outages). The tables must be new ones (:func:`prepare`).
+    meanwhile (outages). ``landing`` is how long a request whose client is gone may still be on its
+    way, in seconds. ``pace`` is awaited before each step, and ends its actor when it returns False.
+    The tables must be new ones (:func:`prepare`).
     """
     result = Round(Violations(), Tally())
     shared = Shared()
@@ -1522,12 +1536,12 @@ def run_round(
 
     def thread(index: int) -> None:
         async def main() -> None:
-            actors = _actors(clients, index, groups, seed, shared, result)
+            actors = _actors(clients, index, groups, seed, shared, result, landing)
             everyone.extend(actors)
             until = None if seconds is None else time.monotonic() + seconds
             async with asyncio.TaskGroup() as group:
                 for actor in actors:
-                    group.create_task(actor.run(operations, until))
+                    group.create_task(actor.run(operations, until, pace))
             await asyncio.sleep(0.05)
             for task in asyncio.all_tasks() - {asyncio.current_task()}:
                 result.violations.add(f"thread {index} left the task {task!r}")

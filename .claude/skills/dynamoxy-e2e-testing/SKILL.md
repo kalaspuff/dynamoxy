@@ -34,3 +34,6 @@ description: Run and debug dynamoxy's end-to-end tests against MiniStack (the pi
    writes dynamoxy's behaviour on a target as facts, and `compare` lists what differs from
    another run (DynamoDB's, when a maintainer has run it). Add a scenario there for a new
    question; `docs/parity/README.md` shows the commands.
+9. **Checking what is stored**: `scripts/probe_aws.py run --target ministack --endpoint <url> --fast --workload 20
+   --steady 5` runs many writers with cut connections and killed processes and compares the tables with their
+   journal (half a minute; `--target memory` needs no emulator). Run it after a change to how writes are planned or settled.

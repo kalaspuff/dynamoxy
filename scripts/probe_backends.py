@@ -1,7 +1,7 @@
 """Probes dynamoxy on one backend, and compares the facts of two runs.
 
 The in-memory backend models DynamoDB, and the end-to-end tests run on emulators; this checks all
-of them against DynamoDB itself. ``run`` performs about thirty scenarios through dynamoxy (models,
+of them against DynamoDB itself. ``run`` performs about fifty scenarios through dynamoxy (models,
 tables, transactions, PartiQL and native calls) on a target and writes what happened as facts:
 outcomes, exception classes, error codes and messages, cancellation reasons, sizes and counts.
 ``compare`` lists every fact that differs between two runs, the first one usually DynamoDB's.
@@ -14,9 +14,12 @@ outcomes, exception classes, error codes and messages, cancellation reasons, siz
     uv run python scripts/probe_backends.py iam-policy --account <account-id>
     uv run python scripts/probe_backends.py cleanup --target aws --region eu-north-1
 
+``scripts/probe_aws.py`` runs these scenarios on AWS together with a workload that checks its results.
+
 Every table is named ``dynamoxy-probe-<random>-<name>`` and deleted at the end (``cleanup``
 deletes what an interrupted run left). A run on AWS takes about 15 minutes, most of it waiting for
-global indexes and billing switches, and costs cents: it writes about 25 MB. The facts hold no
+global indexes, billing switches and the ten minutes of an idempotency token (``--fast`` leaves those
+scenarios out), and costs cents, held to a budget (``scripts/probe_budget.py``). The facts hold no
 account ids, credentials or request ids; table names appear without the random prefix.
 """
 
@@ -24,24 +27,36 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import re
 import secrets
 import sys
+import time
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO
+
+if str(Path(__file__).resolve().parent) not in sys.path:  # when a test loads the script
+    sys.path.append(str(Path(__file__).resolve().parent))
+
+from probe_budget import Budget, BudgetError, Meter
 
 import dynamoxy
-from dynamoxy import Attr, Model, field, partition_key, testing
+from dynamoxy import Attr, Model, field, partition_key, sort_key, testing
 from dynamoxy.table import IndexDefinition, Projection
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable
 
 PREFIX = "dynamoxy-probe-"
 WAIT = 1500  # seconds: DynamoDB took up to 506 s to backfill a global index of one item
 KB = 1024
+#: What a run may cost at most: 0.20 USD at the prices of ``probe_budget.py``.
+BUDGET = Budget(writes=90_000, reads=70_000, requests=5_000, received=600e6)
+#: The size in KB that no item of a table reaches; 4 for the others.
+LARGEST = {"big": 400, "lsi": 400, "expr": 130, "batch": 310, "throttled": 160}
 DEFAULT_ENDPOINTS = {"localstack": "http://127.0.0.1:4566"}
 
 
@@ -69,13 +84,49 @@ class Wallet(Model, table="wallets"):
 
 
 class Probe:
-    """One run: the client, the facts it collects, and helpers for native calls."""
+    """One scenario of a run: the client, the facts it collects, and helpers for native calls."""
 
-    def __init__(self, client: dynamoxy.Client, prefix: str) -> None:
+    def __init__(
+        self,
+        client: dynamoxy.Client,
+        prefix: str,
+        facts: dict[str, dict[str, Any]] | None = None,
+        scenario: str = "",
+        *,
+        target: str = "memory",
+        another: Callable[..., dynamoxy.Client] | None = None,
+    ) -> None:
         self.client = client
         self.prefix = prefix
-        self.facts: dict[str, dict[str, Any]] = {}
-        self.scenario = ""
+        self.facts: dict[str, dict[str, Any]] = {} if facts is None else facts
+        self.scenario = scenario
+        self.target = target
+        self._another = another
+        self._opened: list[dynamoxy.Client] = []
+
+    def of(self, scenario: str) -> Probe:
+        """The probe of one scenario, so that several run at once."""
+        self.facts[scenario] = {}
+        return Probe(self.client, self.prefix, self.facts, scenario, target=self.target, another=self._another)
+
+    def another(self, **options: Any) -> dynamoxy.Client:
+        """Another client of the same tables, with other options."""
+        assert self._another is not None
+        client = self._another(**options)
+        self._opened.append(client)
+        return client
+
+    async def close(self) -> None:
+        for client in self._opened:
+            await client.close()
+
+    async def sleep(self, seconds: float) -> None:
+        """Waits; the in-memory backend's clock is set forward instead."""
+        if self.target == "memory":
+            testing.advance_time(self.client, seconds)
+            await asyncio.sleep(0)
+        else:
+            await asyncio.sleep(seconds)
 
     def name(self, logical: str) -> str:
         return self.client.table_name(logical)
@@ -670,6 +721,463 @@ async def table_settings(probe: Probe) -> None:
     probe.note("capacity_get", read["consumed_capacity"]["capacity_units"] if read["consumed_capacity"] else None)
 
 
+# ---- what came after 0.4.0 ---------------------------------------------------------------------
+
+
+class Ticket(Model, table="tickets"):
+    """Versioned, with a unique code."""
+
+    ticket_id: Attr[str] = partition_key()
+    code: Attr[str] = field(unique=True)
+    note: Attr[str] = field(default="")
+    version: Attr[str] = dynamoxy.version()
+
+
+class Session(Model, table="sessions"):
+    session_id: Attr[str] = partition_key()
+    expires_at: Attr[datetime] = dynamoxy.ttl()
+
+
+class Tenant(Model, table="shared", entity="Tenant"):
+    pk: Attr[str] = partition_key(template="T#{tenant}")
+    sk: Attr[str] = sort_key(template="PROFILE")
+    tenant: Attr[str]
+
+
+class Invoice(Model, table="shared", entity="Invoice"):
+    """Its number is stored in its key only."""
+
+    pk: Attr[str] = partition_key(template="T#{tenant}")
+    sk: Attr[str] = sort_key(template="I#{number}")
+    tenant: Attr[str]
+    number: Attr[str] = field(from_key=True)
+    status: Attr[str] = field(default="open")
+
+    by_status = dynamoxy.GlobalIndex("by-status", partition_key=status)
+
+
+class Lose:
+    """A middleware that takes the answer of the next request of ``operation``, after it was applied."""
+
+    def __init__(self, client: dynamoxy.Client) -> None:
+        self.operation = ""
+        self.how: type[BaseException] = asyncio.CancelledError
+        client.use(self)
+
+    async def __call__(self, request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+        response = await call_next(request)
+        if request.operation == self.operation:
+            self.operation = ""
+            if self.how is asyncio.CancelledError:
+                raise asyncio.CancelledError
+            raise dynamoxy.WriteOutcomeUnknownError("the answer was lost")
+        return response
+
+
+async def settling(probe: Probe) -> None:
+    """ADR 0036, 0044, 0046: a write whose answer is lost, and the same call made again after a cut one."""
+    await probe.client.ensure_tables(Wallet, Ticket)
+    client = probe.another()
+    lose = Lose(client)
+    wallets, tickets = client.model(Wallet), client.model(Ticket)
+
+    once = uuid.uuid4().hex[:12]  # DynamoDB remembers a token for ten minutes, also for another run's tables
+
+    async def held(key: str) -> Any:
+        item = await wallets.get(Wallet.wallet_id.eq(key), consistent=True)
+        return None if item is None else item.balance
+
+    async def token_update(key: str) -> Any:
+        return await wallets.update(Wallet.wallet_id.eq(key), Wallet.balance.add(1), token=f"{once}-{key}")
+
+    for how, label in ((dynamoxy.WriteOutcomeUnknownError, "lost"), (asyncio.CancelledError, "cut")):
+        for kind, operation in (
+            ("create", "PutItem"),
+            ("save", "PutItem"),
+            ("update", "UpdateItem"),
+            ("update_token", "TransactWriteItems"),
+            ("transaction", "TransactWriteItems"),
+            ("delete", "DeleteItem"),
+        ):
+            key = f"{label}-{kind}"
+            wallet = Wallet(wallet_id=key, balance=1)
+            if kind != "create":
+                await wallets.create(wallet)
+                wallet.balance = 2 if kind == "save" else 1
+
+            async def make(kind: str = kind, key: str = key, wallet: Wallet = wallet) -> None:
+                match kind:
+                    case "create":
+                        await wallets.create(wallet)
+                    case "save":
+                        await wallets.save(wallet)
+                    case "update":
+                        await wallets.update(wallet, Wallet.balance.add(1))
+                    case "update_token":
+                        await token_update(key)
+                    case "transaction":
+                        async with client.transaction() as tx:
+                            tx.update(wallet, Wallet.balance.add(1))
+                    case _:
+                        await wallets.delete(wallet)
+
+            lose.operation, lose.how = operation, how
+            if label == "cut":
+                try:
+                    await make()
+                except asyncio.CancelledError:
+                    pass
+                else:
+                    probe.note(f"{key}_was_not_cut", True)
+                if kind == "transaction":  # settled by the instance's next write alone
+                    await probe.fact(f"{key}_then_save", wallets.save(wallet))
+                else:
+                    await probe.fact(f"{key}_again", make())
+            else:
+                await probe.fact(key, make())
+            probe.note(f"{key}_holds", await held(key))
+    # Writes with guard items are transactions.
+    ticket = Ticket(ticket_id="t1", code="c1")
+    lose.operation, lose.how = "TransactWriteItems", asyncio.CancelledError
+    try:
+        await tickets.create(ticket)
+    except asyncio.CancelledError:
+        await probe.fact("cut_unique_create_again", tickets.create(ticket))
+    ticket.code = "c2"
+    lose.operation = "TransactWriteItems"
+    try:
+        await tickets.save(ticket)
+    except asyncio.CancelledError:
+        ticket.note = "changed since"
+        await probe.fact("cut_unique_save_then_another", tickets.save(ticket))
+    report = await tickets.verify_unique()
+    probe.note("unique_after_cut_writes", [report.ok, report.items, report.guards])
+
+
+async def tokens(probe: Probe) -> None:
+    """ADR 0056: what a used token says, and what uses one up."""
+    await probe.client.ensure_tables(Wallet)
+    client = probe.client
+    wallets = client.model(Wallet)
+    table = await probe.table(
+        "tokens", partition_key=("pk", "S"), indexes=[IndexDefinition("gsi", "global", ("gk", "S"))]
+    )
+    name = table.physical_name
+    await wallets.create(Wallet(wallet_id="k1"))
+    key = Wallet.wallet_id.eq("k1")
+    applied, rejected, used = (uuid.uuid4().hex for _ in range(3))
+    await wallets.update(key, Wallet.balance.add(5), token=applied)
+    await probe.fact("another_write_after_applied", wallets.update(key, Wallet.balance.add(7), token=applied))
+    refused = wallets.update(key, Wallet.balance.add(-50), condition=Wallet.balance >= 50, token=rejected)
+    await probe.fact("refused", refused)
+    await probe.fact("another_write_after_refused", wallets.update(key, Wallet.balance.add(1), token=rejected))
+    stale = await wallets.get_or_raise(key, consistent=True)
+    await wallets.update(key, Wallet.balance.add(1))
+    await probe.fact("stale_instance", wallets.update(stale, Wallet.balance.add(1), token=used))
+    fresh = await wallets.get_or_raise(key, consistent=True)
+    await probe.fact("fresh_instance_same_token", wallets.update(fresh, Wallet.balance.add(1), token=used))
+    probe.note("balance", (await wallets.get_or_raise(key, consistent=True)).balance)
+
+    # Open after round 8: a cancellation with a ValidationError reason that is not about the table's key.
+    def put(item: dict[str, Any]) -> list[dict[str, Any]]:
+        return [{"kind": "put", "table_name": name, "item": item}]
+
+    await probe.call("put_item", "PutItem", table_name=name, item={"pk": "text", "a": "x"})
+    operand = {
+        "kind": "update",
+        "table_name": name,
+        "key": {"pk": "text"},
+        "update_expression": "SET c = a + :one",
+        "expression_attribute_values": {":one": 1},
+    }
+    for label, items in (("index_key", put({"pk": "n", "gk": 1})), ("operand", [operand])):
+        token = uuid.uuid4().hex
+        for step, sent in (("", items), ("_then_another", put({"pk": label})), ("_then_the_first", items)):
+            await probe.fact(
+                f"reason_{label}{step}",
+                probe.call(
+                    "transact_write_items", "TransactWriteItems", transact_items=sent, client_request_token=token
+                ),
+            )
+
+
+async def tokens_by_the_clock(probe: Probe) -> None:
+    """Open after round 8: whether another request that is refused for its token starts the ten minutes anew."""
+    table = await probe.table("clock", partition_key=("pk", "S"))
+    name = table.physical_name
+
+    async def send(label: str, token: str, pk: str, *, holds: bool = True) -> None:
+        item = {"kind": "put", "table_name": name, "item": {"pk": pk}}
+        if not holds:
+            item["condition_expression"] = "attribute_exists(pk)"
+        await probe.fact(
+            label,
+            probe.call("transact_write_items", "TransactWriteItems", transact_items=[item], client_request_token=token),
+        )
+
+    asked, alone = uuid.uuid4().hex, uuid.uuid4().hex
+    await send("asked_refused_at_0s", asked, "a", holds=False)
+    await send("alone_refused_at_0s", alone, "b", holds=False)
+    await probe.sleep(300)
+    await send("asked_another_at_300s", asked, "a2")
+    await probe.sleep(390)
+    await send("asked_another_at_690s", asked, "a3")
+    await send("alone_another_at_690s", alone, "b3")
+
+
+async def throttled_token(probe: Probe) -> None:
+    """Open after round 8: whether a transaction cancelled for throttling keeps its token."""
+    if probe.target != "aws":
+        return  # nothing else throttles a table
+    table = probe.client.table("throttled")
+    await table.create(partition_key=("pk", "S"), billing=dynamoxy.Billing.provisioned(1, 1))
+    client = probe.another(retry=dynamoxy.RetryPolicy.none())
+    name = table.physical_name
+
+    async def send(token: str, pk: str) -> str:
+        item = {"kind": "put", "table_name": name, "item": {"pk": pk}}
+        try:
+            await client.call(
+                "transact_write_items", "TransactWriteItems", transact_items=[item], client_request_token=token
+            )
+        except dynamoxy.TransactionCanceledError as error:
+            return "cancelled: " + ",".join(reason.code for reason in error.cancellation_reasons)
+        except dynamoxy.DynamoxyError as error:
+            return type(error).__name__
+        return "taken"
+
+    for _ in range(6):
+        for number in range(30):  # 150 write units each, of the 300 or so that a new table has saved up
+            try:
+                await client.table("throttled").put({"pk": f"fill{number % 3}", "fill": "f" * 150 * KB})
+            except dynamoxy.ThrottlingError as error:
+                probe.note("put", [error.code, sorted(reason.reason for reason in error.reasons)])
+                break
+        token = uuid.uuid4().hex
+        first = await send(token, "first")
+        if first != "taken":
+            break
+    probe.note("transaction", first)
+    outcomes = []
+    for _ in range(90):
+        outcomes.append(await send(token, "another"))
+        if not outcomes[-1].startswith("cancelled") and outcomes[-1] != "ThrottlingError":
+            break
+        await asyncio.sleep(2)
+    probe.note("another_request_with_its_token", list(dict.fromkeys(outcomes)))
+
+
+async def batch_get(probe: Probe) -> None:
+    """Open after round 8: what the keys cost that are left for 16 MB, and whether 1 MiB is over the 1 MB."""
+    table = await probe.table("batch", partition_key=("pk", "S"), sort_key=("sk", "S"))
+    name = table.physical_name
+    gate = asyncio.Semaphore(4)
+
+    async def put(item: dict[str, Any]) -> None:
+        async with gate:
+            await probe.call("put_item", "PutItem", table_name=name, item=item)
+
+    async def ask(keys: list[dict[str, str]], **options: str) -> tuple[int, int, float | None]:
+        output = await probe.call(
+            "batch_get_item",
+            "BatchGetItem",
+            request_items={name: {"keys": keys, **options}},
+            return_consumed_capacity="TOTAL",
+        )
+        left = output["unprocessed_keys"].get(name, {"keys": []})["keys"]
+        capacity = output["consumed_capacity"]
+        found = len(output["responses"].get(name, ()))
+        return found, len(left), capacity[0]["capacity_units"] if capacity else None
+
+    wide = [{"pk": f"wide{number:02}", "sk": "0"} for number in range(60)]
+    await asyncio.gather(*(put({**key, "fill": "w" * 300_000}) for key in wide))
+    probe.note("60_items_of_300_kb", dict(zip(("found", "left", "units"), await ask(wide), strict=True)))
+    # Four items that come to so many bytes together, and a small one: which is read last is arbitrary, so ask often.
+    for label, extra in (("1_mib_less_1", -1), ("1_mib", 0), ("1_mib_and_1", 1)):
+        size = 1_048_576 // 4 - len("pk") - len(label) - len("sk") - len("b0") - len("fill")
+        keys = [{"pk": label, "sk": f"b{number}"} for number in range(4)]
+        fills = [size + (extra if number == 0 else 0) for number in range(4)]
+        await asyncio.gather(*(put({**key, "fill": "m" * fill}) for key, fill in zip(keys, fills, strict=True)))
+        keys.append({"pk": label, "sk": "small"})
+        await put(keys[-1])
+        found = [(await ask(keys, projection_expression="pk, sk"))[0] for _ in range(30)]
+        probe.note(f"{label}_and_a_small_item", {"found_at_least": min(found)})
+
+
+async def restore(probe: Probe) -> None:
+    """Open after round 8: which writes a restore to a time after the latest restorable one holds."""
+    table = await probe.table("recovery", partition_key=("pk", "S"))
+    await table.put({"pk": "before", "at": 0})
+    await table.enable_point_in_time_recovery()
+    written = []
+    for number in range(12):
+        await probe.sleep(10)
+        await table.put({"pk": f"w{number:02}", "at": number})
+        written.append(f"w{number:02}")
+    await probe.sleep(2)
+    at = testing.store_time(probe.client) if probe.target == "memory" else datetime.now(UTC)
+    recovery = await table.continuous_backups()
+    latest = recovery.latest_restorable
+    probe.note("latest_restorable_is_behind", latest is None or latest < at - timedelta(seconds=60))
+    restored = await probe.fact("restore_to_now", table.restore_to("recovered", at=at, wait=False))
+    if restored is None:
+        return
+    target = probe.client.table("recovered")
+    await target.wait_until_active(timeout=WAIT)
+    found = {item["pk"] for item in await target.scan(consistent=True).all()}
+    probe.note("holds_the_item_from_before", "before" in found)
+    probe.note("writes_of_two_minutes_missing", [key for key in written if key not in found])
+
+
+async def edits(probe: Probe) -> None:
+    """ADR 0049, 0050, 0057: patch(), changes() and rewrite(), with another writer in between."""
+    await probe.client.ensure_tables(Player, Wallet)
+    players, wallets = probe.client.model(Player), probe.client.model(Wallet)
+    await players.create(Player(player_id="e1", name="Ada"))
+    key = Player.player_id.eq("e1")
+    await probe.fact("patch", players.patch(key, {"name": "Eva"}, fields=("name",)), lambda item: item.name)
+    await probe.fact(
+        "patch_condition", players.patch(key, {"name": "x"}, fields=("name",), condition=Player.name == "other")
+    )
+    await probe.fact("patch_missing", players.patch(Player.player_id.eq("none"), {"name": "x"}, fields=("name",)))
+    held = await players.get_or_raise(key, consistent=True)
+    await players.table.update({"player_id": "e1"}, dynamoxy.F("theirs").set(1))
+    held.name = "Ida"
+    await probe.fact("changes", players.update(held, *dynamoxy.changes(held)), lambda item: item.name)
+    stored = await players.table.get({"player_id": "e1"}, consistent=True)
+    probe.note("changes_keeps_theirs", stored is not None and stored.get("theirs") == 1)
+
+    for number in range(30):
+        await wallets.create(Wallet(wallet_id=f"r{number:02}", balance=number))
+    met: set[str] = set()
+
+    async def transform(wallet: Wallet) -> Wallet | None:
+        if not wallet.wallet_id.startswith("r") or wallet.balance >= 1000:
+            return None
+        if wallet.wallet_id in ("r03", "r04") and wallet.wallet_id not in met:
+            met.add(wallet.wallet_id)  # another writer changes the item after it was read
+            await wallets.update(Wallet.wallet_id.eq(wallet.wallet_id), Wallet.balance.add(100))
+        wallet.balance += 1000
+        return wallet
+
+    result = await probe.fact(
+        "rewrite", wallets.rewrite(transform, segments=4, consistent=True), lambda done: [done.written, done.failed]
+    )
+    if result is not None:
+        rows = await wallets.scan(consistent=True).filter(Wallet.balance >= 1000).all()
+        probe.note("rewritten", [len(rows), sum(row.balance for row in rows)])
+
+
+async def delete_many(probe: Probe) -> None:
+    """ADR 0062: 60 items with their guard items, one of them changed since it was read."""
+    await probe.client.ensure_tables(Ticket)
+    tickets = probe.client.model(Ticket)
+    items = [Ticket(ticket_id=f"d{number:02}", code=f"d{number:02}") for number in range(60)]
+    for item in items:
+        await tickets.create(item)
+    await tickets.update(Ticket.ticket_id.eq("d07"), Ticket.note.set("changed"))
+    try:
+        await tickets.delete_many(items)
+    except dynamoxy.ItemsNotDeletedError as error:
+        left = [[failed.key["ticket_id"], type(failed.error).__name__] for failed in error.failed]
+        probe.note("left", {"deleted": error.deleted, "failed": left, "stopped": error.error is not None})
+    await probe.fact("by_key", tickets.delete_many([Ticket.ticket_id.eq("d07"), Ticket.ticket_id.eq("none")]), int)
+    keys = {f"d{number:02}" for number in range(60)}
+    stored = await tickets.table.scan(consistent=True).all()
+    mine = [item for item in stored if any(str(value).rpartition("#")[2] in keys for value in item.values())]
+    probe.note("items_and_guards_left", len(mine))
+    report = await tickets.verify_unique()
+    probe.note("unique", report.ok)
+
+
+async def cursors(probe: Probe) -> None:
+    """Sealed and plain cursors of the table, both kinds of index, and segments."""
+    indexes = [
+        IndexDefinition("lsi", "local", ("pk", "S"), ("lsk", "S")),
+        IndexDefinition("gsi", "global", ("gk", "S"), ("sk", "S")),
+    ]
+    await probe.table("pages", partition_key=("pk", "S"), sort_key=("sk", "S"), indexes=indexes)
+    sealed = probe.another(cursor_secret="a secret of the probe, 32 bytes or more")
+    rows = [{"pk": pk, "sk": f"{number:02}", "lsk": f"{99 - number}", "gk": "g"} for pk in "ab" for number in range(25)]
+    await probe.client.table("pages").batch_write(puts=rows)
+    for _ in range(100):  # the global index follows the table
+        if (await probe.client.table("pages").query(dynamoxy.F("gk") == "g", index="gsi").count()) == 50:
+            break
+        await asyncio.sleep(0.2)
+    for label, client in (("plain", probe.client), ("sealed", sealed)):
+        table = client.table("pages")
+        reads = {
+            "table": table.query(dynamoxy.F("pk") == "a"),
+            "local": table.query(dynamoxy.F("pk") == "a", index="lsi"),
+            "global": table.query(dynamoxy.F("gk") == "g", index="gsi"),
+            "scan": table.scan(),
+            "segment": table.scan().segment(0, 2),
+        }
+        for name, query in reads.items():
+            found, pages, cursor = [], 0, None
+            while pages < 60:
+                page = await query.page_size(7).after(cursor).page()
+                found += [(item["pk"], item["sk"]) for item in page.items]
+                pages, cursor = pages + 1, page.cursor
+                if cursor is None:
+                    break
+            fact: dict[str, Any] = {"once": len(set(found)) == len(found)}
+            if name != "segment":  # which items a segment holds differs
+                fact["found"] = len(found)
+            probe.note(f"{label}_{name}", fact)
+        first = (await reads["table"].page_size(7).page()).cursor
+        other = table.query(dynamoxy.F("pk") == "b").page_size(7)
+
+        async def page(query: Any = other, cursor: str | None = first) -> None:
+            await query.after(cursor).page()
+
+        await probe.fact(f"{label}_of_another_partition", page())
+        part = (await table.scan().segment(0, 2).page_size(3).page()).cursor
+        await probe.fact(f"{label}_of_another_segment", page(table.scan().segment(1, 2), part))
+    everything = await probe.client.table("pages").scan(consistent=True).segments(5).all()
+    probe.note("scan_of_5_segments", len({(item["pk"], item["sk"]) for item in everything}))
+    probe.note("scan_of_5_segments_items", len(everything))
+
+
+async def time_to_live(probe: Probe) -> None:
+    await probe.client.ensure_tables(Session)
+    table = probe.client.model(Session).table
+    setting = await table.time_to_live()
+    probe.note("after_ensure_tables", [setting.status, setting.attribute])
+    await probe.fact("ensure_tables_again", probe.client.ensure_tables(Session), list)
+    await probe.fact("disabled_at_once", table.disable_time_to_live(), lambda now: now.status)
+    await probe.fact("enabled_for_another_attribute", table.enable_time_to_live("other"))
+    soon = datetime.now(UTC) + timedelta(days=30)
+    await Session.create(probe.client, session_id="s1", expires_at=soon)
+    stored = await table.get({"session_id": "s1"}, consistent=True)
+    probe.note("stored_as_whole_seconds", stored is not None and stored["expires_at"] == int(soon.timestamp()))
+
+
+async def single_table(probe: Probe) -> None:
+    """Collections, fields that are stored in a key only (ADR 0061), hydrated index entries."""
+    await probe.client.ensure_tables(Tenant, Invoice)
+    client = probe.client
+    await Tenant.create(client, tenant="t1")
+    for number in range(3):
+        await Invoice.create(client, tenant="t1", number=f"{number:03}")
+    found = await client.collection(Tenant, Invoice).query(Tenant.tenant.eq("t1"), consistent=True).all()
+    probe.note("collection", [type(item).__name__ for item in found])
+    invoices = client.model(Invoice)
+    where = (Invoice.tenant.eq("t1"), Invoice.number.eq("001"))
+    await probe.fact("update", invoices.update(where, Invoice.status.set("paid")), lambda item: item.number)
+    await probe.fact(
+        "transact_get",
+        client.transact_get(dynamoxy.Get(Tenant, Tenant.tenant.eq("t1")), dynamoxy.Get(Invoice, *where)),
+        lambda pair: [type(item).__name__ for item in pair],
+    )
+    for _ in range(100):
+        paid = await invoices.query(Invoice.status.eq("paid"), index=Invoice.by_status).hydrate().all()
+        if paid:
+            break
+        await asyncio.sleep(0.2)
+    probe.note("from_the_index", [item.number for item in paid])
+
+
 SCENARIOS: dict[str, Callable[[Probe], Awaitable[None]]] = {
     "versions": versions,
     "constraints": constraints,
@@ -680,20 +1188,65 @@ SCENARIOS: dict[str, Callable[[Probe], Awaitable[None]]] = {
     "tables": tables,
     "partiql": partiql,
     "table_settings": table_settings,
+    "settling": settling,
+    "tokens": tokens,
+    "tokens_by_the_clock": tokens_by_the_clock,
+    "throttled_token": throttled_token,
+    "batch_get": batch_get,
+    "restore": restore,
+    "edits": edits,
+    "delete_many": delete_many,
+    "cursors": cursors,
+    "time_to_live": time_to_live,
+    "single_table": single_table,
 }
+
+#: Scenarios that wait for most of their time, and run beside the others.
+WAITING = ("tables", "tokens_by_the_clock", "throttled_token", "restore")
 
 
 # ---- commands --------------------------------------------------------------------------------
 
 
-def make_client(target: str, prefix: str, args: argparse.Namespace) -> dynamoxy.Client:
+def say(text: str, *, to: TextIO | None = None) -> None:
+    """Prints to stderr, or ``to``; nothing when nobody reads it any longer, so that a run still tidies up.
+
+    A closed terminal, or a pipe whose reader ended, raises ``OSError``.
+    """
+    with contextlib.suppress(OSError):
+        print(text, file=to or sys.stderr, flush=True)
+
+
+async def patient(request: dynamoxy.Request, call_next: dynamoxy.CallNext) -> dynamoxy.Response:
+    """Makes a call again that is throttled in all its attempts: a new on-demand table does that to large writes.
+
+    Eleven items of 390 KB at once are enough. Rather than more attempts of the client, since a budget
+    (:class:`Meter`) sets aside what all of them could cost, and a call of 8,600 write units has four.
+    """
+    for wait in (5, 10, 20, 30):
+        try:
+            return await call_next(request)
+        except dynamoxy.ThrottlingError:
+            pass
+        except dynamoxy.TransactionCanceledError as error:
+            if not {"ThrottlingError", "ProvisionedThroughputExceeded"} & {
+                each.code for each in error.cancellation_reasons
+            }:
+                raise
+        await asyncio.sleep(wait)
+    return await call_next(request)
+
+
+def make_client(target: str, prefix: str, args: argparse.Namespace, **options: Any) -> dynamoxy.Client:
     if target == "memory":
-        return testing.memory_client(table_prefix=prefix)
+        return testing.memory_client(table_prefix=prefix, **options)
     if target == "aws":
-        # A new on-demand table throttles bursts of large writes (eleven 390 KB items at once):
-        # more attempts, longer backoff.
-        retry = dynamoxy.RetryPolicy(max_attempts=12, base_delay=0.5, max_delay=20)
-        return dynamoxy.Client(region=args.region, table_prefix=prefix, retry=retry)
+        retry = options.pop("retry", None)
+        policy = retry or dynamoxy.RetryPolicy(base_delay=0.5, max_delay=20)
+        client = dynamoxy.Client(region=args.region, table_prefix=prefix, retry=policy, **options)
+        if retry is None:
+            client.use(patient)
+        return client
     endpoint = args.endpoint or DEFAULT_ENDPOINTS.get(target)
     if endpoint is None:
         raise SystemExit(f"--endpoint is needed for {target}")
@@ -702,57 +1255,131 @@ def make_client(target: str, prefix: str, args: argparse.Namespace) -> dynamoxy.
         region=args.region or "us-east-1",
         credentials=dynamoxy.Credentials("test", "test"),
         table_prefix=prefix,
+        **options,
     )
 
 
-async def delete_tables(client: dynamoxy.Client, prefix: str) -> list[str]:
-    """Deletes the tables named with ``prefix``, waiting for each to be active first.
+async def delete_tables(client: dynamoxy.Client, prefix: str, asked: Iterable[str] = ()) -> list[str]:
+    """Deletes the tables named with ``prefix``, eight at once, waiting for each to be active first.
+
+    ``asked`` names tables that may exist though ``ListTables``, which is eventually consistent, leaves them out.
 
     A table that cannot be deleted is reported on stderr and left: ``cleanup`` deletes it later.
     """
-    deleted = []
-    for name in await client.list_tables():
-        if not name.startswith(prefix):
-            continue
+    gate = asyncio.Semaphore(8)
+
+    async def delete(name: str) -> str | None:
         table = client.table(name.removeprefix(client.table_prefix))
+        async with gate:
+            try:
+                description = await table.describe()
+                if description.status == "DELETING":
+                    return None  # an interrupted run's deletion, still going
+                if not description.active:
+                    # Also an ACTIVE table whose index is still being created: DynamoDB refuses to
+                    # delete it ("Cannot delete table while indexes are being created").
+                    await table.wait_until_active(timeout=WAIT)
+                await table.delete_table(missing_ok=True)
+            except dynamoxy.ResourceNotFoundError:
+                return None  # deleted meanwhile
+            except dynamoxy.DynamoxyError as error:
+                say(f"could not delete {name} ({error}): run cleanup later")
+                return None
+        return name
+
+    names = sorted({*asked, *(name for name in await client.list_tables() if name.startswith(prefix))})
+    return [name for name in await asyncio.gather(*map(delete, names)) if name is not None]
+
+
+class Run:
+    """The scenarios of one run, all held to one budget."""
+
+    def __init__(self, args: argparse.Namespace, prefix: str, limit: Budget = BUDGET) -> None:
+        self.prefix = prefix
+        self.target: str = args.target
+        self._args = args
+        self._meters: list[Meter] = []
+        self.client = make_client(args.target, prefix, args)
+        self._meter(self.client, limit * 0.8)
+        # What is left is for the clients that some scenarios open, five at most.
+        self._share = limit * 0.04
+        self.probe = Probe(self.client, prefix, target=args.target, another=self._another)
+
+    def _meter(self, client: dynamoxy.Client, limit: Budget) -> None:
+        self._meters.append(Meter(client, limit, largest=LARGEST, default=4))
+
+    def _another(self, **options: Any) -> dynamoxy.Client:
+        if self.client.store is not None:
+            options["store"] = self.client.store
+        client = make_client(self.target, self.prefix, self._args, **options)
+        if len(self._meters) > 5:
+            raise AssertionError("more clients than the budget has shares for")
+        self._meter(client, self._share)
+        return client
+
+    @property
+    def spent(self) -> Budget:
+        return sum((meter.spent for meter in self._meters), Budget())
+
+    @property
+    def tables(self) -> set[str]:
+        """The tables that the scenarios asked for, by their whole names."""
+        return {name for meter in self._meters for name in meter.tables}
+
+    async def scenario(self, name: str) -> None:
+        probe = self.probe.of(name)
+        say(f"{name} ...")
+        started = time.monotonic()
         try:
-            description = await table.describe()
-            if description.status == "DELETING":
-                continue  # an interrupted run's deletion, still going
-            if not description.active:
-                # Also an ACTIVE table whose index is still being created: DynamoDB refuses to
-                # delete it ("Cannot delete table while indexes are being created").
-                await table.wait_until_active(timeout=WAIT)
-            await table.delete_table(missing_ok=True)
-        except dynamoxy.ResourceNotFoundError:
-            continue  # deleted meanwhile
-        except dynamoxy.DynamoxyError as error:
-            print(f"could not delete {name} ({error}): run cleanup later", file=sys.stderr)
-        else:
-            deleted.append(name)
-    return deleted
+            await SCENARIOS[name](probe)
+        except (Exception, BudgetError) as error:  # noqa: BLE001 - a scenario that breaks is a fact too
+            self.probe.facts[name]["scenario_failed"] = probe.error(error)
+        finally:
+            await probe.close()
+        say(f"{name} took {time.monotonic() - started:.0f} s")
+
+    async def waiting(self, names: list[str]) -> None:
+        """Those of ``names`` that mostly wait, at once."""
+        async with asyncio.TaskGroup() as group:
+            for name in names:
+                if name in WAITING:
+                    group.create_task(self.scenario(name))
+
+    async def working(self, names: list[str]) -> None:
+        """The others, one after the other."""
+        for name in names:
+            if name not in WAITING:
+                await self.scenario(name)
+
+    def result(self) -> dict[str, Any]:
+        return {"target": self.target, "dynamoxy": dynamoxy.__version__, "facts": self.probe.facts}
 
 
 async def run(args: argparse.Namespace) -> dict[str, Any]:
     prefix = f"{PREFIX}{secrets.token_hex(3)}-"
-    client = make_client(args.target, prefix, args)
-    probe = Probe(client, prefix)
-    selected = args.only or list(SCENARIOS)
+    selected = args.only or [name for name in SCENARIOS if not (args.fast and name in WAITING)]
+    say(f"at most {BUDGET.dollars:.2f} USD")
+    one = Run(args, prefix)
     try:
-        for scenario in selected:
-            probe.scenario = scenario
-            probe.facts[scenario] = {}
-            print(f"{scenario} ...", file=sys.stderr, flush=True)
-            try:
-                await SCENARIOS[scenario](probe)
-            except Exception as error:  # noqa: BLE001 - a scenario that breaks is a fact too
-                probe.facts[scenario]["scenario_failed"] = probe.error(error)
+        if args.target == "memory":  # whose clock scenarios set forward
+            for name in selected:
+                await one.scenario(name)
+        else:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(one.waiting(selected))
+                group.create_task(one.working(selected))
     finally:
         try:
-            await delete_tables(client, prefix)
+            await delete_tables(one.client, prefix)
         finally:
-            await client.close()
-    return {"target": args.target, "dynamoxy": dynamoxy.__version__, "facts": probe.facts}
+            await one.client.close()
+    say(f"spent: {json.dumps(one.spent.summary())}")
+    return one.result()
+
+
+def kilobytes(items: list[dict[str, Any]]) -> int:
+    """The size of items as DynamoDB counts it."""
+    return sum(dynamoxy._core.item_size(item)[0] for item in items) // KB
 
 
 def compare(reference: dict[str, Any], other: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
@@ -794,6 +1421,7 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--endpoint", help="the emulator's URL")
     run_parser.add_argument("--region", help="the AWS region (aws), us-east-1 for emulators")
     run_parser.add_argument("--only", nargs="*", choices=list(SCENARIOS), help="scenarios to run (all by default)")
+    run_parser.add_argument("--fast", action="store_true", help="leave out the scenarios that wait for minutes")
     run_parser.add_argument("--out", type=Path, help="where to write the facts (probe-<target>.json)")
     compare_parser = commands.add_parser("compare", help="list the facts that differ between two runs")
     compare_parser.add_argument("reference", type=Path)
