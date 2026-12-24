@@ -17,7 +17,7 @@ import types
 import weakref
 from collections.abc import Callable
 from types import MappingProxyType
-from typing import Any
+from typing import Any, override
 
 import pytest
 
@@ -288,6 +288,56 @@ async def scenario() -> list[Any]:
 
 
 EXPECTED = [{"pk": "a", "n": 1}, {"pk": "a", "n": 1}, {"pk": "a", "n": 1}, None]
+
+
+@pytest.mark.parametrize("scheduled", ["the caller's task", "the rest"])
+def test_what_a_signal_handler_raises_while_calls_are_answered_ends_the_loop(scheduled: str) -> None:
+    """As ``sys.exit()`` in a SIGTERM handler may: it was swallowed, and the process went on.
+
+    The handler runs in whatever Python code comes next, here the loop's ``call_soon()``. The other calls that
+    finished at the same time are answered when the loop runs again, as ``asyncio.run()`` runs it to clean up.
+    """
+    exits = 0
+
+    class ExitingLoop(asyncio.SelectorEventLoop):
+        @override
+        def call_soon(self, callback: Any, *args: Any, context: Any = None) -> asyncio.Handle:
+            nonlocal exits
+            if exits == 1 and scheduled == "the rest" and "Port" in repr(callback):
+                exits = 2
+                raise SystemExit(7)
+            handle = super().call_soon(callback, *args, context=context)
+            if exits == 1 and scheduled != "the rest" and sys._getframe(1).f_code is running:
+                exits = 2
+                raise SystemExit(7)
+            return handle
+
+    running = asyncio.Handle._run.__code__  # what calls the bridge, which has no Python frame of its own
+
+    async def main() -> list[Any]:
+        nonlocal exits
+        async with testing.memory_client() as client:
+            table = await items_table(client)
+            read = await large_page(client)
+            testing.inject_fault(client, operation="GetItem", latency=0.01, times=5)
+            testing.inject_fault(client, operation="Query", latency=0.01)
+            calls = [asyncio.ensure_future(table.get({"pk": "a"})) for _ in range(5)]
+            calls.append(asyncio.ensure_future(read()))
+            await asyncio.sleep(0)
+            exits = 1
+            return await asyncio.gather(*calls)
+
+    loop = ExitingLoop()
+    try:
+        task = loop.create_task(main())
+        with pytest.raises(SystemExit):
+            loop.run_until_complete(task)
+        assert exits == 2
+        answers = loop.run_until_complete(asyncio.wait_for(task, 10))
+    finally:
+        loop.close()
+    assert [answer["n"] for answer in answers[:5]] == [1] * 5
+    assert len(answers[5]["Items"] if isinstance(answers[5], dict) else answers[5]) > 0
 
 
 def test_loops_without_add_reader_are_woken_threadsafe() -> None:
