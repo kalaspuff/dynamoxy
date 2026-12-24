@@ -59,7 +59,8 @@ pub enum Error {
         /// old values), when there is one.
         item: Option<Item>,
     },
-    /// Credentials are missing or could not be loaded: nothing was sent.
+    /// Credentials are missing or could not be loaded: nothing was applied (an attempt may have been sent, and refused
+    /// for the ones before).
     #[error("could not load AWS credentials: {message}")]
     Credentials {
         /// What happened, and what to do about it. Never what a source answered or printed.
