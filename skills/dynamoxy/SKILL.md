@@ -38,7 +38,7 @@ uv run dynamoxy guide        # or: python -m dynamoxy guide
    never `scan()` on request paths. Give keys as values of fields
    (`users.get(User.user_id.eq("u1"))`, which type checkers check), or of the fields key templates
    use (`orders.get(Order.customer_id.eq("c1"), Order.order_id.eq("o1"))`); their text values must
-   not contain the template's separators (`#`). Fields that existing items hold only in their keys are
+   not contain the template's separators (`#`). Put one between any two values. Fields that existing items hold only in their keys are
    declared `field(from_key=True)`: read from the key, not stored, and refused in conditions (section 9). Refused key values raise `ValidationError` before
    any request.
 6. **Queries** (4): `where()` takes one sort key condition, other attributes go in `filter()`;
