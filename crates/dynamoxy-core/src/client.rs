@@ -2184,6 +2184,10 @@ impl Client {
 
     /// Waits until a table is `ACTIVE` with every global secondary index `ACTIVE` (`exists`), or
     /// until it no longer exists (`!exists`). Returns the final description (`None` when deleted).
+    ///
+    /// Once DynamoDB answered, a describe that fails with a retryable error after its attempts (an
+    /// outage of some seconds, throttling) does not end the wait, which may take an hour for a
+    /// restore: the table is described again until `timeout`, whose error names the last failure.
     pub async fn wait_for_table(
         &self,
         table_name: &str,
@@ -2191,16 +2195,22 @@ impl Client {
         timeout: Duration,
     ) -> Result<Option<TableDescription>> {
         let deadline = Instant::now() + timeout.min(crate::config::MAX_DURATION);
-        let timed_out = || {
+        let timed_out = |failure: Option<&Error>| {
             let state = if exists { "become ACTIVE" } else { "be deleted" };
+            let failure = failure.map(|error| format!(" (the last look at it failed: {error})")).unwrap_or_default();
             Error::Transport {
                 operation: "DescribeTable",
-                message: format!("table {table_name} did not {state} within {} seconds", timeout.as_secs_f64()),
+                message: format!(
+                    "table {table_name} did not {state} within {} seconds{failure}",
+                    timeout.as_secs_f64()
+                ),
                 retryable: true,
                 sent: true,
             }
         };
         let mut round = 0;
+        let mut answered = false;
+        let mut failure = None;
         loop {
             round += 1;
             // A describe that answers slowly (or retries) ends at the deadline too; a zero
@@ -2210,10 +2220,16 @@ impl Client {
             } else {
                 match tokio::time::timeout_at(deadline, self.describe_table(table_name)).await {
                     Ok(described) => described,
-                    Err(_) => return Err(timed_out()),
+                    Err(_) => return Err(timed_out(failure.as_ref())),
                 }
             };
-            match described.result {
+            let result = described.result;
+            let missing = result.as_ref().is_err_and(|error| error.kind() == Some(ErrorKind::ResourceNotFound));
+            if result.is_ok() || missing {
+                answered = true;
+                failure = None;
+            }
+            match result {
                 Ok(description) if exists => {
                     let indexes_ready = description
                         .global_secondary_indexes
@@ -2224,15 +2240,16 @@ impl Client {
                     }
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == Some(ErrorKind::ResourceNotFound) => {
+                Err(_) if missing => {
                     if !exists {
                         return Ok(None);
                     }
                 }
+                Err(error) if answered && error.is_retryable() => failure = Some(error),
                 Err(error) => return Err(error),
             }
             if Instant::now() >= deadline {
-                return Err(timed_out());
+                return Err(timed_out(failure.as_ref()));
             }
             if self.inner.memory.is_some() && round < 3 {
                 // The in-memory backend activates a table on the next poll (backend::memory::admin):

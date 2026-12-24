@@ -8,6 +8,12 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+### Fixed
+
+- **`restore_backup()` and `restore_to()` wait for up to an hour**, and take a `timeout=`. They gave up after 300 seconds, with a retryable error,
+  while DynamoDB went on restoring, which takes longer for many tables; the repeated call was then refused as the table exists.
+- Waiting for a table goes on after an outage of some seconds, rather than end with the first `DescribeTable` that fails after its retries.
+
 ### Performance
 
 - Reading a collection (several models of one table) decides once for each item which model it is, not twice: about 10% less time for a page of 100 items with entity names, 37% less when sort key prefixes tell the models apart (measured on the in-memory backend, as are the entries below).
