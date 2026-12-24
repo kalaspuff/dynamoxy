@@ -159,6 +159,11 @@ class Action:
         )
 
     @property
+    def changes_part(self) -> bool:
+        """Whether what it stores depends on the stored value."""
+        return not self.kind.startswith(("set_", "remove_"))
+
+    @property
     def data(self) -> Any:
         """The value a ``patch()`` gives the attribute (``None`` removes the handle)."""
         assert self.kind.startswith("set_") or self.kind == "remove_handle"
@@ -974,6 +979,46 @@ def test_a_create_settles_a_cut_update_of_an_item_that_another_application_chang
     before = members.reference
     members.create(held=held, style="repository")
     assert members.reference == before, "it wrote nothing"
+    members.consistent()
+
+
+@pytest.mark.parametrize("then", ["create", "put", "save"])
+@pytest.mark.parametrize("update", [Action("set_email", "b@x"), Action("increment", 1)], ids=repr)
+@pytest.mark.parametrize("start", ["loaded", "never written", "of another's item"])
+def test_what_was_assigned_before_a_cut_update_is_kept_or_refused(
+    members: MemberMachine, start: str, update: Action, then: str
+) -> None:
+    """The model follows ADR 0046: the values are put on the item that the update found if they were made from it."""
+    held = Held("held", members.new("m1", Values("a@x")))
+    if start == "loaded":
+        members.attempt(Operation([members.instance_step("create", held)]))
+    elif start == "of another's item":
+        other = Held("other", members.new("m1", Values("a@x", name="bo", visits=2)))
+        members.attempt(Operation([members.instance_step("create", other)]))
+    held.instance.name = "ann"
+    held.instance.visits = 3
+    members.fault_next("cancel_after_call_2" if update.kind == "set_email" else "cancel_after_call_1")
+    members.attempt(Operation([members.instance_step("update", held, chosen=(update,))]))
+    members.attempt(Operation([members.instance_step(then, held)]))
+    members.consistent()
+
+
+@pytest.mark.parametrize("applied", [(False, True), (True, False)], ids=["the second", "the first"])
+def test_of_two_cut_updates_only_the_one_that_was_applied_counts(
+    members: MemberMachine, applied: tuple[bool, bool]
+) -> None:
+    """One that was not applied may have been, before the other: what it set is stored again, or refused."""
+    held = Held("held", members.new("m1", Values("a@x")))
+    members.attempt(Operation([members.instance_step("create", held)]))
+    held.instance.name = "ann"
+    updates = [Action("set_name", "bo"), Action("increment", 1)]
+    if applied[0]:
+        updates.reverse()
+    for update, sent in zip(updates, applied, strict=True):
+        members.fault_next(f"cancel_{'after' if sent else 'before'}_call_1")
+        members.attempt(Operation([members.instance_step("update", held, chosen=(update,))]))
+    members.attempt(Operation([members.instance_step("save", held)]))
+    assert members.reference["m1"].name == ("ann" if applied[1] else "")
     members.consistent()
 
 

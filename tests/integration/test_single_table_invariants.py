@@ -19,7 +19,7 @@ attributes rendered from the values stored, and the models' reads must see their
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from datetime import date, datetime
 from typing import Any, override
 
@@ -120,6 +120,7 @@ class Stored:
 type Key = tuple[str, str]
 
 FIELDS = {"Shopper": ("name", "credit"), "Basket": ("status", "total"), "Memo": ("text",), "Visit": ("pages",)}
+DEFAULTS = {"name": "", "credit": 0, "status": "open", "total": 0, "text": "", "pages": 0}
 
 
 def key_of(kind: str, ids: tuple[Any, ...]) -> Key:
@@ -139,8 +140,7 @@ def stored(kind: str, **values: Any) -> Stored:
 
 def value_of_item(item: dict[str, Any]) -> Stored:
     kind = item.get("_type", "Visit" if item["sk"].startswith("VISIT#") else "Memo")
-    defaults = {"name": "", "credit": 0, "status": "open", "total": 0, "text": "", "pages": 0}
-    return Stored(kind, tuple((name, item.get(name, defaults[name])) for name in FIELDS[kind]))
+    return Stored(kind, tuple((name, item.get(name, DEFAULTS[name])) for name in FIELDS[kind]))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -150,6 +150,15 @@ class Action:
     name: str  # the field
     value: Any
     increment: bool = False
+
+    @property
+    def attribute(self) -> str:
+        return self.name
+
+    @property
+    def changes_part(self) -> bool:
+        """Whether what it stores depends on the stored value."""
+        return self.increment
 
     def build(self, model: Any) -> dynamoxy.UpdateAction:
         path = getattr(model, self.name)
@@ -458,11 +467,14 @@ class SingleTableMachine(InvariantMachine):
     # ---- rules: instances ---------------------------------------------------------------------
 
     @override
-    def merge_values(self, stored: Any, now: Any, then: Any) -> Any:
-        if now is None or then is None:
-            return now
-        changed = {name: value for (name, value), (_, was) in zip(now.fields, then.fields, strict=True) if value != was}
-        return stored.replace(**changed)
+    def fields_of(self, values: Stored) -> dict[str, Any]:
+        return dict(values.fields)
+
+    def defaults_of(self, values: Stored) -> dict[str, Any]:
+        return {name: DEFAULTS[name] for name in FIELDS[values.kind]}
+
+    def with_fields(self, values: Stored, changes: Mapping[str, Any]) -> Stored:
+        return values.replace(**changes)
 
     def instance_step(self, kind: str, held: Held, **options: Any) -> Step:
         instance = held.instance

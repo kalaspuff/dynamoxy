@@ -405,7 +405,16 @@ impl Port {
             // Gone: cancelled (its canceller removed it), or its loop closed.
             let Some(future) = future else { continue };
             let future = future.bind(py);
-            if !matches!(future.call_method0(intern!(py, "cancelled")).and_then(|value| value.is_truthy()), Ok(false)) {
+            let cancelled = future.call_method0(intern!(py, "cancelled")).and_then(|value| value.is_truthy());
+            if let Err(error) = &cancelled
+                && ends_loop(py, error)
+            {
+                // It says nothing about the call, which is answered when the loop runs again.
+                queue.push_front((id, finished));
+                raised = cancelled.err();
+                break;
+            }
+            if !matches!(cancelled, Ok(false)) {
                 let entry = port.calls.futures.lock().remove(&id);
                 drop(entry);
                 continue;
@@ -416,13 +425,17 @@ impl Port {
                 break;
             };
             let entry = port.calls.futures.lock().remove(&id);
-            if let Some((_, canceller)) = entry {
-                let _ = future.call_method1(intern!(py, "remove_done_callback"), (canceller,));
-            }
+            // Left in place by an error, the canceller finds a future that is not cancelled.
+            let removed = entry.map_or(Ok(()), |(_, canceller)| {
+                match future.call_method1(intern!(py, "remove_done_callback"), (canceller,)) {
+                    Err(error) if ends_loop(py, &error) => Err(error),
+                    _ => Ok(()),
+                }
+            });
             // The handler of a signal that arrived meanwhile runs here: what it raises on entry to the loop's
             // `call_soon()`, before that has queued anything, would lose the future's callbacks for good.
             let signals = py.check_signals();
-            if let Err(error) = resolve(future, outcome).and(signals) {
+            if let Err(error) = resolve(future, outcome).and(removed).and(signals) {
                 raised = Some(error);
                 break;
             }
@@ -452,18 +465,28 @@ impl Port {
     }
 }
 
+/// Whether `error` must end the event loop: what a signal handler raised (`KeyboardInterrupt`, `SystemExit` or
+/// the like) while Python code of the loop or of a future ran, and no answer of that code.
+fn ends_loop(py: Python<'_>, error: &PyErr) -> bool {
+    !error.is_instance_of::<PyException>(py)
+}
+
 /// Resolves a call's future with its outcome. Fails with what must end the loop, as it does when asyncio
 /// resolves a future: `KeyboardInterrupt`, `SystemExit` or the like, which a signal handler raised while the
 /// loop scheduled the future's callbacks.
 fn resolve(future: &Bound<'_, PyAny>, outcome: PyResult<Py<PyAny>>) -> PyResult<()> {
     let py = future.py();
-    let resolved = match outcome {
-        Ok(value) => future.call_method1(intern!(py, "set_result"), (value,)),
-        Err(error) => future.call_method1(intern!(py, "set_exception"), (error.into_value(py),)),
+    let (method, answer) = match outcome {
+        Ok(value) => (intern!(py, "set_result"), value),
+        Err(error) => (intern!(py, "set_exception"), error.into_value(py).into_any()),
     };
-    match resolved {
+    match future.call_method1(method, (&answer,)) {
         Ok(_) => Ok(()),
-        Err(error) if !error.is_instance_of::<PyException>(py) => Err(error),
+        Err(error) if ends_loop(py, &error) => {
+            // Raised before the future was done, it would leave its caller waiting; a future that is done refuses this.
+            let _ = future.call_method1(method, (answer,));
+            Err(error)
+        }
         // Cancelled, or its loop is closed: nobody waits for it.
         Err(_) => Ok(()),
     }
@@ -555,14 +578,16 @@ pub struct Canceller {
 #[pymethods]
 impl Canceller {
     fn __call__(&self, future: &Bound<'_, PyAny>) -> PyResult<()> {
-        if future.call_method0(intern!(future.py(), "cancelled"))?.is_truthy()? {
+        let cancelled = future.call_method0(intern!(future.py(), "cancelled")).and_then(|value| value.is_truthy());
+        // Also when it did not answer: the future is done, and nobody waits for the call any more.
+        if !matches!(cancelled, Ok(false)) {
             self.task.abort();
             if let Some(calls) = self.calls.upgrade() {
                 let entry = calls.futures.lock().remove(&self.id);
                 drop(entry);
             }
         }
-        Ok(())
+        cancelled.map(drop)
     }
 }
 
