@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import uuid
+import weakref
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -460,6 +462,36 @@ async def test_failed_conditions_of_raw_writes_hold_the_stored_item(client: dyna
         (error,) = caught.value.errors
         assert isinstance(error, dynamoxy.ConditionalCheckFailedError)
         assert error.item == stored
+
+
+async def test_transactions_are_freed_without_the_garbage_collector() -> None:
+    """A step that refers to its transaction is a cycle, which keeps the instances and costs time in collections."""
+    async with dynamoxy.testing.memory_client(tables=(User,)) as client:
+        users = client.model(User)
+        for name in ("saved", "updated", "deleted", "checked"):
+            await users.create(User(user_id=name, email=f"{name}@example.com", name="N"))
+        for raw in ("u1", "u2", "u3"):
+            await client.table("users").put({"user_id": raw})
+        saved, updated = [await users.get_or_raise(User.user_id.eq(name)) for name in ("saved", "updated")]
+        gc.collect()
+        gc.disable()
+        try:
+            async with client.transaction() as tx:
+                tx.create(User(user_id="new", email="new@example.com", name="N"))
+                tx.put(User(user_id="put", email="put@example.com", name="N"))
+                tx.save(saved)
+                tx.update(updated, User.name.set("M"))
+                tx.delete(User.user_id.eq("deleted"))
+                tx.check(User, User.user_id.eq("checked"), User.name.exists())
+                tx.put_item("users", {"user_id": "raw"})
+                tx.update_item("users", {"user_id": "u1"}, dynamoxy.F("n").set(1))
+                tx.delete_item("users", {"user_id": "u2"})
+                tx.check_item("users", {"user_id": "u3"}, dynamoxy.F("user_id").exists())
+            freed = weakref.ref(tx)
+            del tx
+            assert freed() is None
+        finally:
+            gc.enable()
 
 
 async def test_two_operations_on_one_item_are_refused_also_after_a_raw_put(client: dynamoxy.Client) -> None:
