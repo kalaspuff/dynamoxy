@@ -16,7 +16,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import dynamoxy
-from dynamoxy import _core, codecs
+from dynamoxy import Attr, _core, codecs
 from dynamoxy._utils import number_text, stored_identity
 from dynamoxy.codecs import DateTimeCodec, DecimalCodec, IntCodec, resolve_codec
 
@@ -757,6 +757,33 @@ def test_a_decimal_subclass_is_stored_as_its_number(annotation: Any) -> None:
         "L": [{"N": "1.005"}, {"M": {"a": {"N": "2.55"}}}]
     }
     assert number_text(Money("1.005")) == "1.005"
+
+
+@pytest.mark.parametrize(
+    ("held", "text"),
+    [
+        (timedelta(seconds=1, milliseconds=500), "1.5"),
+        (timedelta(seconds=90), "90"),
+        (timedelta(microseconds=1), "0.000001"),
+        (timedelta(seconds=-1, milliseconds=750), "-0.25"),
+    ],
+)
+def test_a_key_made_of_a_duration_keeps_its_text(held: timedelta, text: str) -> None:
+    """Another text would be another key: items stored before would not be found."""
+
+    class Job(dynamoxy.Model, table="duration-jobs"):
+        every: Attr[timedelta]
+        pk: Attr[str] = dynamoxy.partition_key(template="EVERY#{every}")
+
+    assert dict(Job.key(Job.every.eq(held))) == {"pk": f"EVERY#{text}"}
+
+
+def test_an_enum_with_a_member_that_cannot_be_stored_keeps_the_others() -> None:
+    limits = enum.Enum("limits", {"HALF": 0.5, "NONE": float("inf"), "UNKNOWN": float("nan"), "HUGE": 1e200})
+    codec = resolve_codec(limits)
+    assert codec.decode(Decimal("0.5")) is limits["HALF"]
+    with pytest.raises(ValueError, match="limits"):
+        codec.decode(Decimal("0.25"))
 
 
 def test_an_enum_whose_members_are_stored_alike_is_refused() -> None:

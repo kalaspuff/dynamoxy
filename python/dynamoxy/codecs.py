@@ -418,7 +418,6 @@ _DATETIME_FORMATS: tuple[DateTimeFormat, ...] = typing.get_args(DateTimeFormat._
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SECOND = timedelta(seconds=1)
-_MICROSECOND = timedelta(microseconds=1)
 _MILLISECOND = timedelta(milliseconds=1)
 
 
@@ -574,7 +573,10 @@ class TimedeltaCodec(Codec[timedelta]):
     def encode(self, value: timedelta) -> Decimal:
         if not value.microseconds:
             return Decimal(value.days * 86_400 + value.seconds)
-        return Decimal(f"{value // _MICROSECOND}E-6")  # exact: a constructor knows no context
+        # As the quotient, 1.5 and not 1.500000: a key template writes the text of this number.
+        return _EXACT.add(
+            Decimal(value.days * 86_400 + value.seconds), _EXACT.divide(Decimal(value.microseconds), Decimal(1_000_000))
+        )
 
     @override
     def decode(self, value: Any) -> timedelta:
@@ -642,7 +644,7 @@ class EnumCodec[E: enum.Enum](Codec[E]):
             try:
                 stored = _enum_identity(member.value)
                 other = self._stored.setdefault(stored, member)
-            except (TypeError, ValueError):  # a value that cannot be stored
+            except (TypeError, ValueError, ValidationError):  # a value that cannot be stored
                 continue
             if other is not member:
                 raise TypeError(
@@ -695,7 +697,7 @@ class EnumCodec[E: enum.Enum](Codec[E]):
         else:
             try:
                 return self._stored[_enum_identity(value)]
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, ValidationError):
                 pass  # the class may know the value itself: a combination of flags, _missing_()
         member = self.enum_type(value)
         # `True == 1`: a stored boolean only reads as a member whose value is a boolean.
